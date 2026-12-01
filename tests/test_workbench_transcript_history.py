@@ -27,6 +27,24 @@ class TranscriptHistoryTest(unittest.TestCase):
             segment_id=str(segment), revision=revision, occurred_at='2026-11-18T00:00:00Z',
             audio_start_ms=n, audio_end_ms=n+1, text='' if kind == 'retracted' else '本机合成发言'))
 
+    def test_paragraph_offsets_preserve_the_original_segment_through_history(self):
+        self.ingest(1, 1)
+        original = '先聊 A🌱。接着说第二件事。'
+        self.wb.audio(self.agent, self.mid, AudioEvent(
+            meeting_id=self.mid, capture_epoch='demo', stream_id='mic', seq=2,
+            source='microphone', type='transcript.final', segment_id='2', revision=1,
+            occurred_at='2026-11-18T00:00:00Z', audio_start_ms=1000, audio_end_ms=3200,
+            text=original, paragraph_breaks=[0, original.index('接')]))
+        snapshot = self.client.get(self.uri + '/snapshot', headers=self.headers).get_json()
+        history = self.client.get(self.uri + '/segments?before=100', headers=self.headers).get_json()
+        for page in (snapshot, history):
+            legacy, segment = page['segments']
+            self.assertNotIn('paragraph_breaks', legacy)
+            self.assertEqual(segment['paragraph_breaks'], [0, 6])
+            self.assertEqual(segment['text'], original)
+            self.assertEqual((segment['segment_id'], segment['revision'], segment['audio_end_ms']),
+                             ('demo:mic:2', 1, 3200))
+
     def test_page_to_start_without_gaps_then_retract_an_old_final(self):
         for n in range(1, 246):
             self.ingest(n, n)

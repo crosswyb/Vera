@@ -48,6 +48,22 @@ class WorkbenchFrontendContractTests(unittest.TestCase):
         for form in required:
             self.assertRegex(self.js, rf"\$\('{form}'\)\.addEventListener\('submit'")
 
+    def test_live_transcript_timestamp_survives_delayed_delivery(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const src = require('node:fs').readFileSync(process.argv[1], 'utf8');
+const functionBody = src.slice(src.indexOf('  function segmentTime('), src.indexOf('  function time('));
+const getSegmentTime = eval(functionBody + '; segmentTime');
+const occurred_at = '2026-12-01T10:40:32Z';
+const received_at = '2026-12-01T10:40:57Z';
+for (const source of ['system', 'microphone']) {
+  assert.equal(getSegmentTime({source, occurred_at, received_at}), occurred_at);
+  assert.equal(getSegmentTime({source, received_at}), received_at);
+}
+assert.equal(getSegmentTime({source:'manual', occurred_at, received_at}), received_at);
+"""
+        subprocess.run(['node', '-e', script, str(ROOT / 'static/workbench.js')], check=True)
+
     def test_editing_custom_model_name_preserves_pending_key_clear(self):
         script = r"""
 const assert = require('node:assert/strict');

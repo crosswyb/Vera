@@ -148,6 +148,8 @@ class AudioEvent(Contract):
     audio_start_ms: int | None = Field(default=None, ge=0)
     audio_end_ms: int | None = Field(default=None, ge=0)
     text: str | None = Field(default=None, max_length=5000)
+    # Accept events still queued by older local transcript test builds.
+    paragraph_breaks: list[int] | None = Field(default=None, max_length=64)
     level: float | None = Field(default=None, ge=0, le=1)
     status: str | None = Field(default=None, max_length=100)
     code: str | None = Field(default=None, max_length=100)
@@ -161,6 +163,11 @@ class AudioEvent(Contract):
 
     @model_validator(mode="after")
     def transcript(self):
+        if self.paragraph_breaks is not None and (
+                self.type != "transcript.final" or self.source == "file" or not self.text
+                or self.paragraph_breaks != sorted(set(self.paragraph_breaks))
+                or any(offset < 0 or offset >= len(self.text) for offset in self.paragraph_breaks)):
+            raise ValueError("invalid live transcript paragraph offsets")
         if self.type.startswith("transcript."):
             if not self.segment_id or self.revision is None or self.text is None:
                 raise ValueError("transcript requires segment, revision and text")

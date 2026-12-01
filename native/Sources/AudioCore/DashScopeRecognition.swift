@@ -230,7 +230,16 @@ final class DashScopeRecognition {
             payload["task"] = "asr"
             payload["function"] = "recognition"
             payload["model"] = model
-            payload["parameters"] = ["format": "pcm", "sample_rate": Self.sampleRate, "heartbeat": true]
+            payload["parameters"] = [
+                "format": "pcm",
+                "sample_rate": Self.sampleRate,
+                "heartbeat": true,
+                // Let Fun-ASR close sentences using its own acoustic and
+                // semantic signals. The client still renders interim updates
+                // in the current row until sentence_end arrives.
+                "semantic_punctuation_enabled": true,
+                "max_sentence_silence": 800
+            ]
         }
         let header = ["action": action, "task_id": taskID, "streaming": "duplex"]
         let data = try JSONSerialization.data(withJSONObject: ["header": header, "payload": payload])

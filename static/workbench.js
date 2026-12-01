@@ -149,7 +149,12 @@
     return provider ? `${source} · ${provider}` : source;
   }
   function audioTime(ms = 0) { const seconds = Math.floor(ms / 1000); return `${Math.floor(seconds / 3600) ? Math.floor(seconds / 3600) + ':' : ''}${String(Math.floor(seconds / 60) % 60).padStart(2,'0')}:${String(seconds % 60).padStart(2,'0')}`; }
-  function segmentTime(segment) { return segment.received_at || segment.occurred_at; }
+  function segmentTime(segment) {
+    if (segment.source === 'system' || segment.source === 'microphone') {
+      return segment.occurred_at || segment.received_at;
+    }
+    return segment.received_at || segment.occurred_at;
+  }
   function time(value, full = false) {
     const result = date(value);
     return result ? result.toLocaleString('zh-CN', full ? {month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false} : {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false}) : '时间未知';

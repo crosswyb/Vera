@@ -227,7 +227,8 @@ private final class CaptureStream {
                     break
                 }
                 self.observe(buffer)
-                self.recognition?.receive(buffer, voiced: self.lastRMS > (self.kind == .system ? 0.002 : 0.01))
+                let silenceFloor: Float = self.kind == .system ? 0.004 : 0.01
+                self.recognition?.receive(buffer, voiced: self.lastRMS > silenceFloor)
                 await Task.yield()
             }
         }

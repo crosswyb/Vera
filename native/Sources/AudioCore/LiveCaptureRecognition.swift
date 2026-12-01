@@ -45,10 +45,15 @@ final class LiveCaptureRecognition {
     private var accountedThroughMS = 0
     private var tail: [Input] = []
     private var open: [String: TranscriptChange] = [:]
+    private static let punctuationPauseSeconds = 0.55
+    private static let speechPauseSeconds = 1.10
+    private static let maximumUnfinalizedSeconds = 24.0
+
     private var appendedSeconds = 0.0
+    private var speechStartedAt: Double?
     private var voiceSeconds = 0.0
     private var silenceSeconds = 0.0
-    private var finalizedSeconds = 0.0
+    private var latestAppleText = ""
 
     init(config: AudioConfig, speech: SpeechSessionConfig?, lease: SpeechLease?,
          makeSocket: ((URLRequest) -> any DashScopeSocket)?,
@@ -259,13 +264,19 @@ final class LiveCaptureRecognition {
     private func scheduleAppleFinalize(_ apple: LocalRecognition, length: Double, voiced: Bool) {
         appendedSeconds += length
         if voiced {
+            if speechStartedAt == nil { speechStartedAt = appendedSeconds - length }
             voiceSeconds += length
             silenceSeconds = 0
         } else { silenceSeconds += length }
-        let elapsed = appendedSeconds - finalizedSeconds
-        guard !stopping, finalize == nil, voiceSeconds >= 0.25,
-              (silenceSeconds >= 0.8 && elapsed >= 1) || elapsed >= 12 else { return }
-        finalizedSeconds = appendedSeconds
+        guard !stopping, finalize == nil, voiceSeconds >= 0.25, let speechStartedAt else { return }
+        // Leading silence never consumes the timeout for the next utterance.
+        let elapsed = appendedSeconds - speechStartedAt
+        let hasSentencePunctuation = latestAppleText.last.map { "。！？；.!?;".contains($0) } ?? false
+        let pauseThreshold = hasSentencePunctuation ? Self.punctuationPauseSeconds : Self.speechPauseSeconds
+        let reachedPause = silenceSeconds >= pauseThreshold && elapsed >= 1.5
+        let reachedLimit = elapsed >= Self.maximumUnfinalizedSeconds
+        guard reachedPause || reachedLimit else { return }
+        self.speechStartedAt = nil
         voiceSeconds = 0
         silenceSeconds = 0
         let boundary = appendedSeconds
@@ -288,6 +299,10 @@ final class LiveCaptureRecognition {
                                      startMS: generationOriginMS + change.startMS,
                                      endMS: min(milliseconds(capturedFrames), generationOriginMS + change.endMS))
         guard value.startMS <= value.endMS else { return }
+        if provider == "apple_local" {
+            if value.type == "transcript.interim" { latestAppleText = value.text }
+            if value.type == "transcript.final" || value.type == "transcript.retracted" { latestAppleText = "" }
+        }
         if value.type == "transcript.interim" {
             open[value.segmentID] = value
         } else {
