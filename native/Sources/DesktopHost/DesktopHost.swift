@@ -70,6 +70,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let startupRetry = NSButton(title: "重试连接", target: nil, action: nil)
     private let startupCopyDiagnostics = NSButton(title: "复制诊断信息", target: nil, action: nil)
     private var startupFailed = false
+    private var workbenchConnected = false
+    private var workbenchConnectionTimeout: Task<Void, Never>?
     private var recoveryInProgress = false
     private var recoveryMessage: String?
     private var recoveryFragment: String?
@@ -567,6 +569,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func showStartupFailure(_ message: String) {
         guard !closing else { return }
+        workbenchConnectionTimeout?.cancel()
         startupFailed = true
         recoveryMessage = message
         diagnosticsCopied = false
@@ -825,7 +828,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let theme = String(data: try! JSONSerialization.data(withJSONObject: [themePreference]), encoding: .utf8)!
         let layout = String(data: try! JSONSerialization.data(withJSONObject: [layoutPreference]), encoding: .utf8)!
         let density = String(data: try! JSONSerialization.data(withJSONObject: [densityPreference]), encoding: .utf8)!
-        let script = "if(location.origin==='http://127.0.0.1:\(port)' && location.pathname==='/workbench'){sessionStorage.setItem('wb_access',\(encoded)[0]);window.__ZSJH_THEME_PREFERENCE__=\(theme)[0];window.__ZSJH_LAYOUT_PREFERENCE__=\(layout)[0];window.__ZSJH_DENSITY_PREFERENCE__=\(density)[0];}"
+        let script = """
+        if (location.origin === 'http://127.0.0.1:\(port)' && location.pathname === '/workbench') {
+            window.__ZSJH_WORKBENCH_ACCESS__ = \(encoded)[0];
+            window.__ZSJH_THEME_PREFERENCE__ = \(theme)[0];
+            window.__ZSJH_LAYOUT_PREFERENCE__ = \(layout)[0];
+            window.__ZSJH_DENSITY_PREFERENCE__ = \(density)[0];
+        }
+        """
         let scripts = webView.configuration.userContentController
         scripts.removeAllUserScripts()
         scripts.addUserScript(WKUserScript(source: script, injectionTime: .atDocumentStart, forMainFrameOnly: true))
@@ -932,6 +942,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+        workbenchConnectionTimeout?.cancel()
+        workbenchConnected = false
         pageLoaded = false; publishNativeState()
         showStartupProgress("正在加载应用…")
     }
@@ -943,13 +955,27 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             showStartupFailure("应用尚未成功连接本机服务。")
             return
         }
+        publishNativeState()
+        dispatchRecordingRoute()
+        if workbenchConnected {
+            finishWorkbenchStartup()
+        } else {
+            workbenchConnectionTimeout = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(30)) } catch { return }
+                self?.showStartupFailure("工作区连接超时。")
+            }
+        }
+    }
+
+    private func finishWorkbenchStartup() {
+        guard pageLoaded, workbenchConnected, hostReady, !startupFailed else { return }
+        workbenchConnectionTimeout?.cancel()
         recoveryMessage = nil
         recoveryFragment = nil
         diagnosticsCopied = false
         startupSpinner.stopAnimation(nil)
         startupView.removeFromSuperview()
         publishNativeState()
-        dispatchRecordingRoute()
         startUpdateChecks()
     }
 
@@ -995,6 +1021,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard !updates.installing || action == "requestState" else { return }
         switch action {
         case "requestState": publishNativeState()
+        case "workbenchConnected":
+            workbenchConnected = true
+            finishWorkbenchStartup()
+        case "workbenchConnectionFailed":
+            workbenchConnected = false
+            showStartupFailure("应用未能连接本机工作区。")
         case "reloadWorkbench": reloadWorkbench()
         case "reconnectBackend": reconnectHost()
         case "copyDiagnostics": copyDiagnostics()
@@ -2201,6 +2233,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        workbenchConnectionTimeout?.cancel()
         recordingStatusTimer?.invalidate(); replayTask?.cancel()
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()

@@ -1110,6 +1110,7 @@
     return question?.artifact_id || questionDocument(question)?.id || '';
   }
   function rememberToken(value) {
+    if (nativeAvailable()) return;
     try { value ? sessionStorage.setItem('wb_access', value) : sessionStorage.removeItem('wb_access'); } catch { /* Access can be disabled by browser settings. */ }
   }
   function logout(showMessage = true) {
@@ -1151,10 +1152,11 @@
     workbenchReady = false;
     pendingRecordingMeetingId = '';
     $('workspace').hidden = true;
-    $('login').hidden = false;
+    $('login').hidden = nativeAvailable();
     $('library-refresh-failure').hidden = true;
     setSync('尚未连接');
     document.querySelectorAll('dialog[open]').forEach((dialog) => dialog.close());
+    if (nativeAvailable()) nativePost('workbenchConnectionFailed');
     if (showMessage) notice('已退出真实交互');
   }
   async function login(token) {
@@ -1171,6 +1173,7 @@
     renderCapabilities();
     setSync('已连接');
     renderSnapshot();
+    if (nativeAvailable()) nativePost('workbenchConnected');
     await readRoute();
     if (state.token !== token) return;
     workbenchReady = true;
@@ -3161,6 +3164,7 @@
 
   $('login-form').addEventListener('submit', async (event) => {
     event.preventDefault();
+    if (nativeAvailable()) return;
     const token = $('access-code').value.trim();
     if (!token || $('login-submit').disabled) return;
     $('login-submit').disabled = true;
@@ -3861,7 +3865,18 @@
   }).observe(document.querySelector('.meeting-toolbar'));
   setInterval(() => { if (!document.hidden) { renderResearchClock(); refresh(); } }, 1000);
   setInterval(() => { if (!document.hidden) refreshHome(); }, 5000);
-  let saved = '';
-  try { saved = sessionStorage.getItem('wb_access') || ''; } catch { /* Session storage is optional. */ }
-  if (saved) login(saved).catch((error) => { logout(false); text($('login-error'), error.message); });
+  if (nativeAvailable()) {
+    const access = window.__ZSJH_WORKBENCH_ACCESS__;
+    delete window.__ZSJH_WORKBENCH_ACCESS__;
+    if (typeof access === 'string' && access) {
+      login(access).catch(() => { if (state.token) logout(false); });
+    } else {
+      nativePost('workbenchConnectionFailed');
+    }
+  } else {
+    $('login').hidden = false;
+    let saved = '';
+    try { saved = sessionStorage.getItem('wb_access') || ''; } catch { /* Session storage is optional. */ }
+    if (saved) login(saved).catch((error) => { logout(false); text($('login-error'), error.message); });
+  }
 })();

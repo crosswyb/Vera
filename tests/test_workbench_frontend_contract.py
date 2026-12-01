@@ -133,16 +133,69 @@ eval(source + '; globalThis.waitForCapture = stopCaptureAndWait;');
     def test_browser_keeps_native_command_and_event_contract(self):
         swift = (ROOT / 'native/Sources/DesktopHost/DesktopHost.swift').read_text()
         commands = set(re.findall(r"nativePost\('([A-Za-z]+)'", self.js))
-        required = set('checkModel chooseAudioFile chooseOutputDirectory importAudioFile installModel openMeetingAudio openMicrophoneSettings openOutput requestState setAudioSource setThemePreference setLayoutPreference startCapture stopCapture'.split())
+        required = set('checkModel chooseAudioFile chooseOutputDirectory importAudioFile installModel openMeetingAudio openMicrophoneSettings openOutput requestState setAudioSource setThemePreference setLayoutPreference startCapture stopCapture workbenchConnected workbenchConnectionFailed'.split())
         self.assertFalse(required - commands)
         for command in commands:
             self.assertIn('"' + command + '"', swift)
-        for marker in ('zsjh-native-state', 'zsjh-storage-changed', 'wb_access'):
+        for marker in ('zsjh-native-state', 'zsjh-storage-changed', '__ZSJH_WORKBENCH_ACCESS__'):
             self.assertIn(marker, self.js)
             self.assertIn(marker, swift)
         for marker in ('themePreference', '__ZSJH_THEME_PREFERENCE__', 'layoutPreference', '__ZSJH_LAYOUT_PREFERENCE__'):
             self.assertIn(marker, self.js)
             self.assertIn(marker, swift)
+
+    def test_desktop_reload_never_falls_back_to_manual_login(self):
+        login = next(attrs for _, attrs in self.doc.nodes if attrs.get('id') == 'login')
+        self.assertIn('hidden', login, 'The login panel must start hidden before scripts run.')
+        script = r"""
+const assert = require('node:assert/strict');
+const vm = require('node:vm');
+const src = require('node:fs').readFileSync(process.argv[1], 'utf8');
+const boot = src.slice(src.indexOf("  if (nativeAvailable()) {\n    const access"), src.lastIndexOf('})();'));
+const auth = src.slice(src.indexOf('  function rememberToken('), src.indexOf('  function renderMeetingOptions('));
+async function load({desktop, access, unavailable, saved='', routePending=false}) {
+  const nodes = new Map();
+  const $ = id => {
+    if (!nodes.has(id)) nodes.set(id, {hidden:true, replaceChildren() {}});
+    return nodes.get(id);
+  };
+  const state = {token:'', artifactCache:new Map(), artifactRequests:new Map()};
+  const calls = [], messages = [];
+  const run = vm.createContext({
+    $, state, window:{__ZSJH_WORKBENCH_ACCESS__:access}, nativeAvailable:() => desktop,
+    sessionStorage:{getItem(){ calls.push('read browser storage'); return saved; }, setItem(){}, removeItem(){}},
+    setSync(){}, api:async () => {
+      calls.push(state.token);
+      if (unavailable) throw new TypeError('Type error');
+      return {meetings:[]};
+    },
+    closeMeetingSearch(){}, materialShelf:{}, feishu:{reset(){}}, speech:{reset(){}}, meetingSearch:{},
+    resetSignatures(){}, document:{querySelectorAll:() => []},
+    renderMeetingOptions(){}, renderCapabilities(){}, renderSnapshot(){},
+    readRoute:() => routePending ? new Promise(() => {}) : Promise.resolve(),
+    nativePost:action => messages.push(action),
+  });
+  vm.runInContext('let preference, workbenchReady, pendingRecordingMeetingId;' + auth + boot, run);
+  await new Promise(resolve => setImmediate(resolve));
+  return {manual:$('login').hidden === false, workspace:$('workspace').hidden === false, calls, messages};
+}
+(async () => {
+  const connected = {manual:false, workspace:true, calls:['local-owner'], messages:['workbenchConnected', 'requestState']};
+  assert.deepEqual(await load({desktop:true, access:'local-owner'}), connected);
+  assert.deepEqual(await load({desktop:true, access:'local-owner', routePending:true}),
+    {...connected, messages:['workbenchConnected']});
+  assert.deepEqual(await load({desktop:true, access:'local-owner', unavailable:true}),
+    {manual:false, workspace:false, calls:['local-owner'], messages:['workbenchConnectionFailed']});
+  assert.deepEqual(await load({desktop:true}),
+    {manual:false, workspace:false, calls:[], messages:['workbenchConnectionFailed']});
+  assert.deepEqual(await load({desktop:true, access:'local-owner'}), connected);
+  assert.deepEqual(await load({desktop:false}),
+    {manual:true, workspace:false, calls:['read browser storage'], messages:[]});
+  assert.deepEqual(await load({desktop:false, saved:'browser-member'}),
+    {manual:false, workspace:true, calls:['read browser storage', 'browser-member'], messages:[]});
+})().catch(error => { console.error(error); process.exitCode = 1; });
+"""
+        subprocess.run(['node', '-e', script, str(ROOT / 'static/workbench.js')], check=True)
 
     def test_unconfirmed_delivery_does_not_invent_an_audio_time_range(self):
         script = r"""
