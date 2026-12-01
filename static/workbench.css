@@ -401,6 +401,21 @@ button.prefs-step { display:flex; align-items:center; justify-content:space-betw
   color:var(--text); background:var(--sidebar); border:1px solid var(--line); border-radius:12px;
   margin:18px 0 0; padding:20px 24px;
 }
+#prefs-pane-feishu .service-card,
+#prefs-pane-general .service-card {
+  background:var(--panel); border-color:var(--line);
+}
+#prefs-pane-feishu .service-card > .provider-heading,
+#prefs-pane-general .service-card > h2 {
+  margin-top:0;
+}
+#prefs-pane-general .service-card > h2 {
+  padding-bottom:12px; border-bottom:1px solid var(--line);
+  font-size:16px; font-weight:600;
+}
+#prefs-pane-general .service-card .setting-row {
+  border-bottom-color:var(--line);
+}
 :root[data-theme=dark] .service-card {
   --surface:#24313e; --sidebar:#202a34; --raised:#324253; --hover:#3b4c5f;
   --text:#f3f6fa; --muted:#bed0de; --line:#42505e; --border:#667889;

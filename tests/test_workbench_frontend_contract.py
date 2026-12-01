@@ -48,6 +48,18 @@ class WorkbenchFrontendContractTests(unittest.TestCase):
         for form in required:
             self.assertRegex(self.js, rf"\$\('{form}'\)\.addEventListener\('submit'")
 
+    def test_feishu_and_general_settings_use_themed_cards(self):
+        cards = {
+            attrs.get('id') or attrs.get('aria-labelledby')
+            for tag, attrs in self.doc.nodes
+            if tag == 'section' and 'service-card' in (attrs.get('class') or '')
+        }
+        self.assertIn('feishu-section', cards)
+        self.assertIn('update-settings-title', cards)
+        self.assertIn('appearance-title', cards)
+        self.assertIn('storage-settings-title', cards)
+        self.assertIn('archive-settings-title', cards)
+
     def test_live_transcript_timestamp_survives_delayed_delivery(self):
         script = r"""
 const assert = require('node:assert/strict');
