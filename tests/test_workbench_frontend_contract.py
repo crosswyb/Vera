@@ -43,7 +43,7 @@ class WorkbenchFrontendContractTests(unittest.TestCase):
 
     def test_dedicated_operation_forms_remain_reachable(self):
         forms = {a['id'] for t, a in self.doc.nodes if t == 'form' and 'id' in a}
-        required = set('login-form transcript-form service-settings-form meeting-form import-form permissions-form question-form search-query-form rename-meeting-form delete-meeting-form end-form switch-form'.split())
+        required = set('login-form transcript-form service-settings-form meeting-form import-form permissions-form question-form ask-form memory-rule-form memory-feedback-form search-query-form rename-meeting-form delete-meeting-form end-form switch-form'.split())
         self.assertFalse(required - forms)
         for form in required:
             self.assertRegex(self.js, rf"\$\('{form}'\)\.addEventListener\('submit'")
@@ -494,6 +494,7 @@ const $ = id => {
   return nodes.get(id);
 };
 const text = (node, value) => node.textContent = value;
+const memory = {syncAccess(){}};
 const state = {meetingId:'test', route:'meeting', pendingButtons:new Set(), snapshot:{
   meeting:{id:'test', title:'Synthetic', state:'ended', research_paused:true, coordinator_state:'idle'},
   segments:[], questions:[], automation_progress:{processed:12, pending:3, held_questions:0}

@@ -1,5 +1,6 @@
 """File input follows the existing research pipeline; no external calls here."""
 
+import hashlib
 import json
 import tempfile
 import time
@@ -9,7 +10,7 @@ from unittest.mock import patch
 
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, Decisions, MeetingPermissions, NewMeeting, NewQuestion
+from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, Decisions, MeetingPermissions, NewMeeting, NewQuestion, TranscriptCorrection
 from live.workbench_retention import purge
 from live.workbench_runtime import WorkbenchRuntime
 from live_api import create_app
@@ -45,6 +46,150 @@ class AudioImportTest(unittest.TestCase):
 
     def finish(self, state="completed"):
         return self.wb.finish_import(self.agent, self.mid, AudioImportFinish(import_id="file-test", state=state))
+
+    def saved_recording(self, text):
+        content = b"local audio fixture" * 8
+        self.job = self.job.model_copy(update={"bytes": len(content), "audio_digest": hashlib.sha256(content).hexdigest()})
+        meeting = self.begin()
+        self.wb.writer.path(meeting["audio_import"]["original_path"]).write_bytes(content)
+        self.wb.audio(self.agent, self.mid, self.event(type="audio.recording", stream_id="archive",
+            state="saved", audio_end_ms=self.job.duration_ms))
+        self.wb.audio(self.agent, self.mid, self.event(text=text))
+        self.finish()
+        self.wb.control(self.owner, self.mid, "end")
+        return self.wb.snapshot(self.owner, self.mid)
+
+    def retranscription(self, attempt):
+        renamed = self.job.model_copy(update={"import_id": attempt, "file_name": "另一文件名.m4a"})
+        return self.wb.begin_retranscription(self.agent, self.mid, renamed)
+
+    def stage(self, attempt, text, **changes):
+        event = self.event(text=text, capture_epoch=attempt, stream_id="file-" + attempt, **changes)
+        return self.wb.audio(self.agent, self.mid, event)
+
+    def finish_attempt(self, attempt, state="completed"):
+        return self.wb.finish_import(self.agent, self.mid, AudioImportFinish(import_id=attempt, state=state))
+
+    def assert_saved_transcripts(self, expected, stale):
+        meeting = self.wb.snapshot(self.owner, self.mid)["meeting"]
+        sources = [self.wb.transcript(self.owner, self.mid)["content"]]
+        for path in (meeting["base_files"]["transcript"]["path"], meeting["audio_import"]["transcript_path"]):
+            sources.append(self.wb.writer.path(path).read_text())
+        for content in sources:
+            self.assertIn(expected, content)
+            self.assertNotIn(stale, content)
+
+    def test_same_recording_renamed_and_resegmented_preserves_evidence(self):
+        original = self.saved_recording("先核对合同，再确认范围。")
+        self.assertEqual(self.wb.audio_source(self.owner, self.job.audio_digest)["meeting_id"], self.mid)
+        other_digest = hashlib.sha256(b"another recording").hexdigest()
+        self.assertEqual(self.wb.audio_source(self.owner, other_digest), {})
+        with self.assertRaises(LiveError):
+            self.wb.begin_retranscription(self.agent, self.mid,
+                self.job.model_copy(update={"import_id": "wrong-audio", "audio_digest": other_digest}))
+        memory = self.wb.business_memory
+        recipient = "offline-model"
+        memory.configure(self.owner, recipient, True)
+        memory.backfill(self.owner, recipient, [self.mid])
+        work = memory.claim(self.agent, recipient)
+        self.assertEqual(work["meeting_id"], self.mid)
+        memory.check_work(self.agent, work, recipient, dispatch=True)
+        self.assertTrue(memory.finish(self.agent, work, recipient, entries=[]))
+        for attempt in ("identical", "resegmented"):
+            with self.subTest(attempt=attempt):
+                self.retranscription(attempt)
+                if attempt == "identical":
+                    self.stage(attempt, "先核对合同，再确认范围。")
+                else:
+                    self.stage(attempt, "先核对合同", audio_end_ms=1250)
+                    self.stage(attempt, "再确认范围！", n=2, audio_start_ms=1250, audio_end_ms=1500)
+                self.finish_attempt(attempt)
+                latest = self.wb.snapshot(self.owner, self.mid)
+                self.assertEqual(latest["segments"], original["segments"])
+                self.assertEqual(latest["meeting"]["semantic_seq"], original["meeting"]["semantic_seq"])
+                self.assertEqual(latest["meeting"]["summary"], original["meeting"]["summary"])
+                self.assertEqual(latest["meeting"]["recordings"], original["meeting"]["recordings"])
+                self.assertIsNone(memory.claim(self.agent, recipient))
+        other = self.wb.create(self.owner, NewMeeting(title="另一场", input_kind="audio_file"))
+        with self.assertRaises(LiveError):
+            self.wb.begin_import(self.agent, other["id"], self.job.model_copy(update={"file_name": "改名.m4a"}))
+        self.wb.begin_import(self.agent, other["id"], self.job.model_copy(update={"audio_digest": other_digest}))
+
+    def test_aborted_staging_and_silent_retry_preserve_previous_transcript(self):
+        original = self.saved_recording("先核对合同。")
+        for reason in ("cancelled", "failed", "interrupted"):
+            with self.subTest(reason=reason):
+                self.retranscription(reason)
+                self.stage(reason, "这个临时结果应当丢弃。")
+                with self.assertRaises(LiveError):
+                    self.retranscription("competing")
+                if reason == "interrupted":
+                    self.wb.recover()
+                else:
+                    self.finish_attempt(reason, reason)
+                latest = self.wb.snapshot(self.owner, self.mid)
+                self.assertEqual(latest["meeting"]["audio_retranscription"]["state"], reason)
+                self.assertEqual(latest["segments"], original["segments"])
+                with self.assertRaises(LiveError):
+                    self.stage(reason, "迟到的结果")
+        self.retranscription("silent")
+        self.finish_attempt("silent")
+        latest = self.wb.snapshot(self.owner, self.mid)
+        self.assertEqual(latest["meeting"]["audio_retranscription"]["state"], "failed")
+        self.assertEqual(latest["segments"], original["segments"])
+        self.retranscription("final")
+        self.stage("final", "先核对预算。")
+        completed = self.finish_attempt("final")
+        self.assertEqual(completed["audio_retranscription"]["state"], "completed")
+        self.assertEqual(completed["audio_retranscription"]["disputed_count"], 1)
+        seed = original["segments"][0]
+        source = self.wb.transcript_source(self.owner, self.mid, seed["segment_id"])
+        self.assertTrue(source["transcript_disputed"])
+        self.wb.correct_transcript(self.owner, self.mid, seed["segment_id"],
+            TranscriptCorrection(expected_revision=source["revision"], text="先核对预算。"))
+        self.assert_saved_transcripts("先核对预算。", "先核对合同。")
+        self.assertEqual(self.wb.transcript(self.owner, self.mid)["segment_count"], 1)
+
+    def test_failed_copy_does_not_claim_the_only_usable_audio_identity(self):
+        self.job = self.job.model_copy(update={"audio_digest": hashlib.sha256(b"failed copy").hexdigest()})
+        self.begin()
+        self.finish("failed")
+        self.assertEqual(self.wb.audio_source(self.owner, self.job.audio_digest), {})
+        retry = self.wb.create(self.owner, NewMeeting(title="重试导入", input_kind="audio_file"))
+        accepted = self.wb.begin_import(self.agent, retry["id"], self.job)
+        self.assertEqual(accepted["audio_import"]["state"], "processing")
+
+    def test_human_correction_wins_over_late_results_and_subsequent_attempts(self):
+        original = self.saved_recording("按合同执行。")
+        seed = original["segments"][0]
+        self.retranscription("racing")
+        self.stage("racing", "按计划执行。")
+        corrected = self.wb.correct_transcript(self.owner, self.mid, seed["segment_id"],
+            TranscriptCorrection(expected_revision=seed["revision"], text="按签字稿执行。"))
+        self.assertTrue(corrected["manually_corrected"])
+        with self.assertRaises(LiveError):
+            self.finish_attempt("racing")
+        self.retranscription("later")
+        self.stage("later", "按计划执行。")
+        self.finish_attempt("later")
+        self.assertEqual(self.wb.transcript_source(self.owner, self.mid, seed["segment_id"]), corrected)
+        self.assert_saved_transcripts("按签字稿执行。", "按合同执行。")
+
+    def test_source_correction_is_only_available_after_the_meeting(self):
+        self.begin()
+        self.wb.audio(self.agent, self.mid, self.event(text="会议正在进行。"))
+        segment, = self.wb.snapshot(self.owner, self.mid)["segments"]
+        sid = segment["segment_id"]
+        url = f"/live/v2/meetings/{self.mid}/transcript/{sid}"
+        payload = {"expected_revision": segment["revision"], "text": "人工更正后的原话。"}
+        source = self.client.get(url, headers=self.owner_headers).get_json()
+        self.assertFalse(source["can_correct"])
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=payload).status_code, 409)
+        self.finish()
+        self.wb.control(self.owner, self.mid, "end")
+        source = self.client.get(url, headers=self.owner_headers).get_json()
+        self.assertTrue(source["can_correct"])
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=payload).status_code, 200)
 
     def researcher(self):
         quote = "工作流通过预先设定的步骤组织处理过程。"

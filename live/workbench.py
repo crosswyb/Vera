@@ -9,11 +9,14 @@ import json
 import shutil
 import time
 from collections import Counter
+from contextlib import nullcontext
 from pathlib import Path
 
 from live.artifact_writer import digest, render_document
-from live.meeting_archive import MeetingArchive, distinct_utterances
+from live.business_memory import BusinessMemory
+from live.meeting_archive import MeetingArchive, SUMMARY_REVISION_RECORD, distinct_utterances
 from live.meeting_storage import MeetingStorage
+from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
@@ -21,6 +24,7 @@ from live.source_reader import is_grounded_explanation, needs_internal_records, 
 from live.detection_recovery import DetectionRecovery
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.store import LiveError, require, uid
+from live.transcript_revision import compare_transcripts
 from live.workbench_contracts import AudioEvent, MeetingPermissions
 
 
@@ -71,6 +75,8 @@ def transient_detection_failure(details):
 class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkbench):
     def __init__(self, store, root, capabilities=None):
         self.store = store
+        self.memory_preferences = MemoryPreferences(store)
+        self.business_memory = BusinessMemory(self)
         self._init_storage(root)
         self.capabilities = capabilities or {}
         with store.transaction() as db:
@@ -138,7 +144,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return {'can_install': not reason, 'reason': reason}
 
     def create(self, principal, value):
-        with self.store.transaction() as db:
+        ask = getattr(self, 'meeting_ask', None)
+        with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"owner", "member"})
             project = self.store._get(db, "project", principal["project_id"])
             require(value.data_scope != "synthetic" or project.get("data_scope") == "synthetic", "合成会议必须位于独立合成项目", 409)
@@ -155,6 +162,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  "created_at": time.time(), "seq": 0, "semantic_seq": 0, "coordinator_cursor": 0,
                  "coordinator_state": "idle", "capture": {"status": "disconnected"}, "generation": 1,
                  "permissions": {**permissions.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}}
+            if permissions.model and ask:
+                m["permissions"]["model_recipient"] = ask._recipient(db)["recipient_id"]
             m["output_root"] = self.store._get(db, "wb_storage", "default")["output_root"]
             writer = self.writer_for(m)
             m["directory"] = writer.meeting_dir(m)
@@ -214,11 +223,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._acl(db, principal, m["project_id"], {"owner"})
             self._deletion_directory(db, m)
             require(m.get("audio_import", {}).get("state") != "processing"
+                    and m.get("audio_retranscription", {}).get("state") != "processing"
                     and not any(r["state"] in {"recording", "copying"} for r in m.get("recordings", [])),
                     "请先停止本场收听或取消音频导入，等待音频保存完成后再删除", 409)
             # Commit the fence first. A crash or partial file failure must never
             # let recovery or a late model result recreate the meeting's files.
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
+            db.execute("PRAGMA secure_delete=ON")
+            self.memory_preferences.forget_meeting(db, mid, m["project_id"])
+            self.business_memory.forget_meeting(db, mid, m["project_id"])
+            if ask := getattr(self, "meeting_ask", None):
+                ask.purge_meeting(db, mid, m["project_id"])
+            db.execute("DELETE FROM records WHERE kind='wb_history_grant' AND json_extract(data,'$.meeting_id')=?", (mid,))
             for question in self._items(db, "wb_question", mid):
                 if question["state"] in UNSTARTED | {"running", "waiting_dependency"}:
                     question.update(state="cancelled", stage="会议正在删除", generation=question["generation"] + 1)
@@ -242,7 +258,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:
-                for kind in ("wb_segment", "wb_question", "wb_document", "wb_feishu_job", "wb_detection_task", "wb_detection_action"):
+                for kind in ("wb_segment", "wb_retranscript", "wb_question", "wb_document", "wb_feishu_job",
+                             "wb_detection_task", "wb_detection_action", SUMMARY_REVISION_RECORD):
                     db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?", (kind, mid))
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind='wb_meeting' AND id=?", (mid,))
@@ -258,7 +275,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 AND id>=? AND id<? AND json_extract(data,'$.type')='transcript.final'
                 AND json_extract(data,'$.event_seq')<? ORDER BY json_extract(data,'$.event_seq') DESC LIMIT ?""",
                 (mid + ':', mid + ';', before, TRANSCRIPT_PAGE_SIZE + 1)).fetchall()
-            page = [json.loads(row[0]) for row in reversed(rows[:TRANSCRIPT_PAGE_SIZE])]
+            page = [self._public_utterance(json.loads(row[0])) for row in reversed(rows[:TRANSCRIPT_PAGE_SIZE])]
             more = len(rows) > TRANSCRIPT_PAGE_SIZE
             return {'segments': page, 'has_more': more, 'next_before': page[0]['event_seq'] if more else None,
                     'revision_epoch': m.get('transcript_revision_epoch', 0)}
@@ -291,7 +308,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             question_total = db.execute("SELECT COUNT(*) """ + question_filter,
                                         (mid, query)).fetchone()[0]
             return {"segments": [{key: segment.get(key) for key in
-                        ("segment_id", "revision", "event_seq", "text", "source", "occurred_at", "received_at", "audio_start_ms")}
+                        ("segment_id", "revision", "event_seq", "text", "source", "occurred_at", "received_at",
+                         "audio_start_ms", "transcript_disputed")}
                         for segment in segments],
                     "questions": [{key: question.get(key) for key in ("id", "title", "state", "version")}
                         for question in (json.loads(row[0]) for row in questions[:20])],
@@ -305,15 +323,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, mid)
             all_segments = sorted(self._items(db, "wb_segment", mid), key=lambda x: x["event_seq"])
             visible_segments = [s for s in all_segments if s["type"] != "transcript.retracted"]
-            segments = visible_segments[-TRANSCRIPT_PAGE_SIZE:]
+            segments = [self._public_utterance(s) for s in visible_segments[-TRANSCRIPT_PAGE_SIZE:]]
             has_earlier = any(s['type'] == 'transcript.final' for s in visible_segments[:-TRANSCRIPT_PAGE_SIZE])
             questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
+            for question in questions:
+                if question.get("memory_used"):
+                    selection = question["memory_used"]
+                    question["memory_used"] = (self.business_memory.public_entries(db, m["project_id"], selection)
+                                               if principal["role"] == "owner" else [])
             self._snapshot_failure_diagnostics(db, mid, questions)
             docs = self._items(db, "wb_document", mid)
             activity = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40", (mid,))][::-1]
             counts = dict(Counter(q["state"] for q in questions))
             counts["documents"] = sum(d["state"] == "saved" for d in docs)
-            final_segments = [s for s in all_segments if s["type"] == "transcript.final"]
+            final_segments = [s for s in all_segments if s["type"] == "transcript.final"
+                              and not s.get("transcript_disputed")]
             processed = sum(s["event_seq"] <= m["coordinator_cursor"] for s in final_segments)
             recovery = self.detection_task_snapshot(db, m)
             dismissed = sum(t['state'] == 'dismissed' for t in self._detection_tasks(db, mid))
@@ -335,6 +359,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "activity": activity, "speech_gaps": self._speech_gaps(db, m),
                     "counts": counts, "capabilities": self.capabilities,
                     "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
+
+    @staticmethod
+    def _public_utterance(segment):
+        return {key: value for key, value in segment.items() if not key.startswith("relisten_")}
 
     def _snapshot_failure_diagnostics(self, db, mid, questions):
         legacy = [q for q in questions if q["state"] in {"failed", "outcome_unknown"}
@@ -359,6 +387,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._acl(db, principal, m["project_id"], {"agent"})
             require(m.get("input_kind") == "audio_file" and m["state"] == "active", "请先创建音频导入会议", 409)
             require(not m.get("audio_import"), "本会议已有导入记录，请新建一次导入，避免重复转写", 409)
+            if value.audio_digest:
+                require(not self._audio_source(db, m["project_id"], value.audio_digest, skip=mid),
+                        "同一份录音已有会议，请在原会议重新转写", 409)
             require(value.file_name.strip() and not any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in value.file_name), "音频名称无效", 400)
             speech = self._configured_speech(m, value.provider, 'file', ['file'], value.settings_revision) if value.settings_revision is not None or value.provider != "apple_local" else {}
             m["audio_import"] = {**value.model_dump(exclude={"settings_revision"}), **speech,
@@ -374,6 +405,126 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "import.started", {"file_name": value.file_name})
             self._save(db, m)
             return m
+
+    def _audio_source(self, db, project, fingerprint, *, skip=None):
+        row = db.execute("""SELECT data FROM records WHERE kind='wb_meeting' AND id != ?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.audio_import.audio_digest')=?
+            AND json_extract(data,'$.state') IN ('active','ended')
+            AND (json_extract(data,'$.audio_import.original_state')='saved'
+                 OR json_extract(data,'$.audio_import.state')='processing')
+            ORDER BY coalesce(json_extract(data,'$.audio_import.original_state')='saved',0) DESC, id LIMIT 1""",
+            (skip or "", project, fingerprint)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def audio_source(self, principal, fingerprint):
+        require(len(fingerprint) == 64 and all(c in "0123456789abcdef" for c in fingerprint), "录音标识无效", 400)
+        with self.store.transaction() as db:
+            project = principal["project_id"]
+            self.store._acl(db, principal, project, {"owner"})
+            source = self._audio_source(db, project, fingerprint)
+            return {"meeting_id": source["id"], "title": source["title"]} if source else {}
+
+    def begin_retranscription(self, principal, mid, value):
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting["project_id"], {"agent"})
+            original = meeting.get("audio_import", {})
+            require(meeting["state"] in RESEARCH_MEETING_STATES and original.get("state") != "processing"
+                    and original.get("original_path") and original.get("original_state") == "saved",
+                    "需先有已保存的原始录音", 409)
+            require(meeting.get("audio_retranscription", {}).get("state") != "processing",
+                    "本场已在重新转写", 409)
+            require(value.provider == "apple_local" and value.audio_digest, "请使用本机语音模型重新转写", 409)
+            require(not original.get("audio_digest") or original["audio_digest"] == value.audio_digest,
+                    "录音与本场原音频不同", 409)
+            require(value.duration_ms == original["duration_ms"] and value.bytes == original["bytes"]
+                    and value.import_id != original["import_id"], "录音或版本信息不匹配", 409)
+            self._clear_retranscription(db, mid)
+            meeting["audio_retranscription"] = {
+                "import_id": value.import_id, "state": "processing", "provider": "apple_local",
+                "duration_ms": value.duration_ms, "original_path": original["original_path"],
+                "audio_digest": value.audio_digest, "processed_ms": 0,
+                "base_epoch": meeting.get("transcript_revision_epoch", 0),
+            }
+            self._save(db, meeting)
+            return meeting
+
+    @staticmethod
+    def _clear_retranscription(db, mid):
+        db.execute("DELETE FROM records WHERE kind='wb_retranscript' AND id>? AND id<?", (mid + ":", mid + ";"))
+
+    def _stage_retranscription(self, db, meeting, value, data):
+        job = meeting["audio_retranscription"]
+        require(job["state"] == "processing" and value.provider in {None, "apple_local"},
+                "不是当前本机重转写任务", 409)
+        if value.type.startswith("transcript."):
+            require(value.audio_end_ms <= job["duration_ms"], "转写时间超出音频范围", 400)
+            sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+            key = meeting["id"] + ":" + sid
+            row = db.execute("SELECT data FROM records WHERE kind='wb_retranscript' AND id=?", (key,)).fetchone()
+            if row:
+                prior = json.loads(row[0])
+                require(prior["revision"] < value.revision or prior == {**data, "id": sid, "segment_id": sid},
+                        "重复的转写版本", 409)
+            if value.type != "transcript.interim":
+                self.store._put(db, "wb_retranscript", key, {**data, "id": sid, "segment_id": sid})
+        elif value.type == "import.progress":
+            require(value.audio_end_ms is not None and job["processed_ms"] <= value.audio_end_ms <= job["duration_ms"],
+                    "无效的重新转写进度", 400)
+            job["processed_ms"] = value.audio_end_ms
+            self._save(db, meeting)
+        return {"type": value.type, "accepted": True}
+
+    def _finish_retranscription(self, db, meeting, principal, value):
+        mid = meeting["id"]
+        job = meeting["audio_retranscription"]
+        require(job["state"] == "processing", "重转写已结束", 409)
+        job.update(state=value.state, error=value.error)
+        if value.state == "completed":
+            require(job["base_epoch"] == meeting.get("transcript_revision_epoch", 0), "原话已有新版本", 409)
+            after = [row for row in self._items(db, "wb_retranscript", mid) if row["type"] == "transcript.final"]
+            if not after:
+                job.update(state="failed", error="没有识别出有效原话，保留已有转写")
+                self._clear_retranscription(db, mid)
+                self._save(db, meeting)
+                return
+            audio_epoch = meeting["audio_import"]["import_id"]
+            before = [row for row in self._items(db, "wb_segment", mid)
+                      if row["type"] == "transcript.final" and row.get("capture_epoch") == audio_epoch]
+            affected = []
+            original = meeting["audio_import"]
+            if not original.get("audio_digest"):
+                original["audio_digest"] = job["audio_digest"]
+            changed = False
+            for group in compare_transcripts(before, after):
+                old, new = group["before"], group["after"]
+                if group["status"] == "same":
+                    continue
+                has_manual_edit = any(row.get("manually_corrected") for row in old)
+                disputed = group["status"] == "disputed" or has_manual_edit or any(
+                    row.get("transcript_disputed") for row in old)
+                if disputed:
+                    for row in old:
+                        if not row.get("transcript_disputed") and not row.get("manually_corrected"):
+                            alternative = new[0]["text"] if len(old) == len(new) == 1 else ""
+                            self._replace_utterance(db, meeting, row, principal["id"], transcript_disputed=True,
+                                                    relisten_alternative=alternative)
+                            affected.append(row)
+                            changed = True
+                    continue
+                affected.extend(old)
+                changed = True
+                for row in old:
+                    self._replace_utterance(db, meeting, row, principal["id"], type="transcript.retracted", text="")
+                for row in new:
+                    self._replace_utterance(db, meeting, {**row, "capture_epoch": audio_epoch, "revision": 0,
+                                                         "received_at": time.time()}, principal["id"])
+            if changed:
+                self._refresh_transcript_dependents(db, meeting, affected, reconsider=True)
+            job["processed_ms"] = job["duration_ms"]
+            job["disputed_count"] = sum(bool(row.get("transcript_disputed")) for row in self._items(db, "wb_segment", mid))
+        self._clear_retranscription(db, mid)
+        self._save(db, meeting)
 
     def resume_import(self, principal, mid, value):
         with self.store.transaction() as db:
@@ -416,6 +567,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return m
 
     def finish_import(self, principal, mid, value):
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting["project_id"], {"agent"})
+            replacement = meeting.get("audio_retranscription", {}).get("import_id") == value.import_id
+            if replacement:
+                self._finish_retranscription(db, meeting, principal, value)
+        if replacement:
+            self.archive_meeting(mid)
+            self.publish_index(mid)
+            return self.snapshot(principal, mid)["meeting"]
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
@@ -469,8 +630,111 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议转写已按期限清理", 409)
-            segments = final_segments(self, db, m)
+            segments = final_segments(self, db, m, include_disputed=True)
             return {"content": render_transcript(m, segments), "filename": "会议转写-" + mid + ".md", "segment_count": len(segments)}
+
+    def transcript_source(self, principal, mid, sid):
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            require(meeting["state"] in RESEARCH_MEETING_STATES, "会议原话不可用", 409)
+            segment = self.store._get(db, "wb_segment", mid + ":" + sid)
+            require(segment["type"] == "transcript.final", "这段发言已撤回", 409)
+            source = {key: segment.get(key) for key in (
+                "segment_id", "text", "revision", "event_seq", "occurred_at", "audio_start_ms", "audio_end_ms",
+                "transcript_disputed", "manually_corrected")}
+            source["title"] = meeting["title"]
+            source["can_correct"] = principal["role"] == "owner" and meeting["state"] == "ended"
+            start, end = source["audio_start_ms"], source["audio_end_ms"]
+            if isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
+                source["recording_id"] = next((r["id"] for r in meeting.get("recordings", [])
+                    if r["epoch"] == segment.get("capture_epoch") and r["source"] == segment.get("source")
+                    and r["state"] in {"saved", "partial"}
+                    and (r.get("duration_ms") or 0) >= end), None)
+            return source
+
+    def correct_transcript(self, principal, mid, sid, value):
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting["project_id"], {"owner"})
+            require(meeting["state"] == "ended", "会议结束后才能更正原话", 409)
+            segment = self.store._get(db, "wb_segment", mid + ":" + sid)
+            require(segment["type"] == "transcript.final" and segment["revision"] == value.expected_revision,
+                    "这段原话已更新，请重新打开", 409, code="source_revision_stale")
+            corrected = value.text.strip()
+            require(bool(corrected), "原话不能为空", 400)
+            if corrected != segment["text"] or segment.get("transcript_disputed"):
+                if meeting.get("audio_retranscription", {}).get("state") == "processing":
+                    meeting["audio_retranscription"].update(state="cancelled", error="原话已由用户更正，保留当前版本。")
+                    self._clear_retranscription(db, mid)
+                self._replace_utterance(db, meeting, segment, principal["id"],
+                                        text=corrected, manually_corrected=True)
+                self._refresh_transcript_dependents(db, meeting, [segment], reconsider=True)
+                self._save(db, meeting)
+        self.archive_meeting(mid)
+        self.publish_index(mid)
+        return self.transcript_source(principal, mid, sid)
+
+    def _replace_utterance(self, db, meeting, previous, actor, **changes):
+        segment = dict(previous)
+        segment.pop("relisten_alternative", None)
+        segment.pop("relisten_attempt", None)
+        segment.pop("relisten_support", None)
+        segment.update(revision=previous["revision"] + 1, transcript_disputed=False)
+        segment.update(changes)
+        segment.setdefault("transcript_order", previous.get("event_seq", meeting["seq"] + 1))
+        segment["event_seq"] = meeting["seq"] + 1
+        self.store._put(db, "wb_segment", meeting["id"] + ":" + segment["id"], segment)
+        semantic = segment["type"] == "transcript.final" and not segment["transcript_disputed"]
+        self.store._append(db, meeting, uid("repair"), segment["type"], actor,
+                           self._public_utterance(segment), semantic)
+        return segment
+
+    def _refresh_transcript_dependents(self, db, meeting, previous, *, reconsider=False):
+        from live.transcript_relisten import invalidate_relisten_support
+        previous = invalidate_relisten_support(self, db, meeting, previous)
+        mid = meeting["id"]
+        revisions = {segment["id"]: segment["revision"] for segment in previous}
+        meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
+        meeting["transcript_archive_pending"] = True
+        old_summary = meeting.get("summary", {})
+        meeting["summary"] = {"state": "local_only", "generation": old_summary.get("generation", 0) + 1}
+        for record in meeting.get("base_files", {}).values():
+            record["state"] = "stale"
+        if meeting.get("audio_import", {}).get("transcript_path"):
+            meeting["audio_import"]["transcript_state"] = "stale"
+        if replacement := meeting.get("audio_retranscription"):
+            replacement["disputed_count"] = db.execute("""SELECT COUNT(*) FROM records
+                WHERE kind='wb_segment' AND id>? AND id<?
+                AND json_extract(data,'$.transcript_disputed')=1""", (mid + ":", mid + ";")).fetchone()[0]
+        if reconsider:
+            self._carry_completed_publications(db, meeting)
+            meeting["generation"] += 1
+        epoch = meeting["transcript_revision_epoch"]
+        changes = [{"epoch": epoch, "segment_id": sid, "revision": revision + 1}
+                   for sid, revision in revisions.items()]
+        meeting["transcript_revision_changes"] = (meeting.get("transcript_revision_changes", []) + changes)[-64:]
+        for sid, revision in revisions.items():
+            self.invalidate_detection_tasks(db, meeting, sid, revision + 1)
+            if ask := getattr(self, "meeting_ask", None):
+                ask.purge_segment(db, mid, meeting["project_id"], sid, revision)
+        self.business_memory.invalidate_segments(db, meeting, revisions)
+        for question in self._items(db, "wb_question", mid):
+            refs = question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", [])
+            refs += question.get("transcript_dependencies", [])
+            if not any(ref["segment_id"] in revisions for ref in refs):
+                continue
+            question.update(state="needs_review", generation=question["generation"] + 1, basis_stale=True,
+                            stage="原话已更正，正在重新判断", updated_at=time.time())
+            if reconsider and question["origin"] != "manual":
+                question.update(state="superseded", stage="原话已更正，重新识别问题")
+            question.pop("progress", None)
+            self._mark_document_stale(db, question)
+            self.store._put(db, "wb_question", question["id"], question)
+        if reconsider and not meeting.get("coordinator_error"):
+            if meeting["semantic_seq"] > meeting["coordinator_cursor"]:
+                meeting.update(coordinator_state="pending", pending_since=time.time())
+            elif meeting["coordinator_state"] == "running":
+                meeting["coordinator_state"] = "idle"
 
     def _validate_permissions(self, value):
         require(not value.model or self.capabilities.get("model_enabled"), "请先在设置中配置并启用文字模型", 409)
@@ -479,12 +743,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         require(not value.auto_search or value.search, "自动检索需要同时允许搜索服务", 400)
 
     def permissions(self, principal, mid, value):
-        with self.store.transaction() as db:
+        ask = getattr(self, 'meeting_ask', None)
+        with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             self._validate_permissions(value)
             m["permissions"] = {**value.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}
+            if value.model and ask:
+                m["permissions"]["model_recipient"] = ask._recipient(db)["recipient_id"]
             for q in self._items(db, "wb_question", mid):
                 automatic_query_revoked = not value.auto_search and q.get("public_query_origin") == "model"
                 if automatic_query_revoked:
@@ -497,6 +764,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["coordinator_state"] = "pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle"
             self._event(db, m, "meeting.permissions", value.model_dump())
             self._save(db, m)
+            self.business_memory.invalidate_source(db, m)
             return m
 
     def utterance(self, principal, mid, value):
@@ -515,6 +783,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, mid, True)
             if not manual:
                 self.store._acl(db, principal, m["project_id"], {"agent"})
+                if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
+                    return self._stage_retranscription(db, m, value, data)
             source = f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}"
             if manual:
                 source = "manual:" + (event_id or f"{principal['id']}:{value.segment_id}:{value.revision}")
@@ -549,25 +819,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 previous_segment = json.loads(row[0]) if row else None
                 require(m["state"] != "ended" or previous_segment is not None, "结束后只接受已有片段的尾部修订", 409)
                 if previous_segment:
+                    if previous_segment.get("manually_corrected"):
+                        return {"type": value.type, "accepted": True}
                     require(value.revision > previous_segment["revision"], "片段修订过期", 409)
                 segment = {**data, "id": sid, "segment_id": sid, "meeting_id": mid,
                            "event_seq": m["seq"] + 1, "received_at": time.time()}
+                if previous_segment and previous_segment["type"] != "transcript.interim":
+                    segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
                 self.store._put(db, "wb_segment", key, segment)
                 if previous_segment and previous_segment["type"] != "transcript.interim":
-                    self.invalidate_detection_tasks(db, m, sid, value.revision)
-                    m['transcript_revision_epoch'] = m.get('transcript_revision_epoch', 0) + 1
-                    # A short ID-only journal lets a reader keep already-loaded
-                    # pages while removing edited or withdrawn rows.
-                    m['transcript_revision_changes'] = (m.get('transcript_revision_changes', []) + [{
-                        'epoch': m['transcript_revision_epoch'], 'segment_id': sid, 'revision': value.revision,
-                    }])[-64:]
-                    for q in self._items(db, "wb_question", mid):
-                        answer_refs = (q.get("result") or {}).get("meeting_evidence", [])
-                        if any(ref["segment_id"] == sid for ref in q["source_refs"] + answer_refs):
-                            q.update(state="needs_review", generation=q["generation"] + 1, basis_stale=True,
-                                     stage="依据已更正，请确认问题范围", updated_at=time.time())
-                            self.store._put(db, "wb_question", q["id"], q)
-                            refresh_index = self._mark_document_stale(db, q) or refresh_index
+                    refresh_index = True
                 if value.type != "transcript.interim" and not m.get("coordinator_error") and m["coordinator_state"] not in {"failed", "outcome_unknown", "running", "retry_wait"}:
                     if m["coordinator_state"] != "pending":
                         m["pending_since"] = time.time()
@@ -601,6 +862,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             event = self.store._append(db, m, source, value.type, principal["id"], data,
                                              is_transcript and value.type != "transcript.interim")
             self._save(db, m)
+            if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
+                self._refresh_transcript_dependents(db, m, [previous_segment])
+                self._save(db, m)
         if refresh_index or value.type == "audio.recording":
             self.publish_index(mid)
         if is_transcript and value.type != "transcript.interim" and m["state"] == "ended":
@@ -612,7 +876,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _refs(self, db, m, refs):
         for ref in refs:
             s = self.store._get(db, "wb_segment", m["id"] + ":" + ref["segment_id"])
-            require(s["revision"] == ref["revision"] and s["type"] == "transcript.final", "依据发言已被更正或撤回", 409,
+            require(s["revision"] == ref["revision"] and s["type"] == "transcript.final"
+                    and not s.get("transcript_disputed"), "依据发言已被更正或撤回", 409,
                     code='source_revision_stale')
 
     def _discussion_context(self, db, meeting, question, *, segments=None):
@@ -638,7 +903,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def _final_utterances(self, db, meeting):
         return sorted((s for s in self._items(db, "wb_segment", meeting["id"])
-                       if s["type"] == "transcript.final"), key=lambda s: s["event_seq"])
+                       if s["type"] == "transcript.final" and not s.get("transcript_disputed")),
+                      key=lambda s: s["event_seq"])
 
     def _related_utterances(self, question, segments, context):
         terms = relevance_terms(question['title'] + ' ' + (question.get('grounding_quote') or ''))
@@ -720,6 +986,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
             require(bool(value.title.strip()), "问题不能为空", 400)
+            stored_meeting_evidence = (q.get("result") or {}).get("meeting_evidence")
             q["history"].append({"version": q["version"], "title": q["title"], "state": q["state"], "result": q["result"]})
             q.update(title=value.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
                      state="queued", stage="范围已更新，等待研究", public_query="", result=None, error=None, error_details=None,
@@ -744,6 +1011,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question.revised", {"question_id": qid, "version": q["version"]})
             self._save(db, m)
+            if m["state"] == "ended" and stored_meeting_evidence:
+                self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
         return q
 
@@ -753,6 +1022,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, q["meeting_id"], True)
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
+            was_completed = q["state"] == "completed"
             if value.web_search_requested:
                 require(value.action == "approve" and value.public_query.strip(), "请确认允许外发的检索词后再联网查证", 400)
             if value.action == "prioritize":
@@ -775,6 +1045,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question." + value.action, {"question_id": qid})
             self._save(db, m)
+            if (m["state"] == "ended" and was_completed and q["state"] != "completed"
+                    and (q.get("result") or {}).get("meeting_evidence")):
+                self.business_memory.refresh_learning_sources(db, m)
             return q
 
     def control(self, principal, mid, action):
@@ -942,6 +1215,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 context = self._discussion_context(db, m, q, segments=segments)
                 local = needs_internal_records(q) and not q.get('web_search_requested')
                 related = self._related_utterances(q, segments, context) if local else []
+                q["transcript_dependencies"] = [
+                    {"segment_id": ref["segment_id"], "revision": ref["revision"]} for ref in context + related]
+                self.store._put(db, "wb_question", q["id"], q)
                 return {"meeting": m, "question": {**q, "discussion_context": context or (related[:3] if local else []),
                                                     "related_context": related if context else related[3:],
                                                     "restricted_context": restricted}}
@@ -1064,13 +1340,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         require(m["state"] in RESEARCH_MEETING_STATES and q["state"] == "running"
                 and q["generation"] == expected["generation"] and q["version"] == expected["version"]
                 and q.get("lease_id") == expected.get("lease_id"), "任务已取消、暂停或更正，忽略晚到结果", 409)
-        self._refs(db, m, q["source_refs"])
+        self._refs(db, m, q["source_refs"] + expected.get("transcript_dependencies", []))
         return q, m
 
     def finish(self, principal, work, result):
         result = validate_result(result)
         with self.store.transaction() as db:
             q, m = self._valid_work(db, principal, work)
+            if verify_memory := work.get("verify_memory"):
+                verify_memory(db, m)
+                require(not self.blocked_reason(m, q), "本场查证尚未授权", 403)
+                segments = work["question"]["discussion_context"] + work["question"]["related_context"]
+                self._refs(db, m, segments)
+            if work.get("memory_entries"):
+                q["memory_used"] = work["memory_entries"]
+            else:
+                q.pop("memory_used", None)
             refs = result.get('meeting_evidence', [])
             self._refs(db, m, refs)
             for ref in refs:
@@ -1095,6 +1380,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_question", q["id"], q)
             self._event(db, m, "research.completed", {"question_id": q["id"], "evidence_status": result["evidence_status"]})
             self._save(db, m)
+            if m["state"] == "ended" and q["state"] == "completed" and not q.get("memory_used") and refs:
+                self.business_memory.refresh_learning_sources(db, m)
         self.publish(did)
         return q
 
@@ -1171,7 +1458,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
             for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
                 base = m.get("base_files", {}).get(kind)
-                if base:
+                if base and base["state"] != "stale":
                     lines += [f"- [{label}]({quote(base['path'].split('/')[-1])}) · {base['state']}"]
             lines += [""]
             if m.get("audio_import", {}).get("transcript_state") == "saved":
@@ -1212,6 +1499,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.publish(did)
         interrupted = []
         with self.store.transaction() as db:
+            self.business_memory.recover(db)
             for q in self.store._all(db, "wb_question"):
                 if q["state"] == "running":
                     q.update(state="outcome_unknown", stage="上次执行被中断，请确认后重试", generation=q["generation"] + 1)
@@ -1226,6 +1514,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     m.update(state="delete_failed", deletion_error=m.get("deletion_error") or "上次删除被中断，请在会议列表重试删除")
                     self._save(db, m)
                     continue
+                if m.get("transcript_archive_pending") and m["state"] in RESEARCH_MEETING_STATES:
+                    interrupted.append(m["id"])
                 m["capture"] = {"status": "disconnected"}
                 for recording in m.get("recordings", []):
                     if recording["state"] in {"recording", "copying", "unavailable"}:
@@ -1247,6 +1537,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status="outcome_unknown"), "03-会议纪要-状态")
                 if m.get("audio_import", {}).get("state") == "processing":
                     m["audio_import"].update(state="interrupted", failed_at_ms=m["audio_import"]["processed_ms"], error="应用退出中断了导入；已有转写保留，可重新导入为一场新会议。")
+                if m.get("audio_retranscription", {}).get("state") == "processing":
+                    m["audio_retranscription"].update(state="interrupted", error="重新转写已中断，原话仍可使用。")
+                    self._clear_retranscription(db, m["id"])
                 recovery_pending = self.recover_detection_tasks(db, m)
                 unfinished = recovery_pending or m["coordinator_state"] in {"running", "pending", "retry_wait"} or any(q["state"] in {"paused", "outcome_unknown"} for q in self._items(db, "wb_question", m["id"]))
                 if m["coordinator_state"] == "running":
@@ -1280,7 +1573,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 retry = m.get("coordinator_retry", {})
                 if m["coordinator_state"] == "retry_wait" and time.time() < retry.get("next_at", 0):
                     continue
-                segments = sorted((s for s in self._items(db, "wb_segment", m["id"]) if s["type"] == "transcript.final"), key=lambda s: s["event_seq"])
+                segments = self._final_utterances(db, m)
                 unread = [s for s in segments if s["event_seq"] > m["coordinator_cursor"]]
                 importing = m.get("input_kind") == "audio_file"
                 if importing and unread and m.get("audio_import", {}).get("state") == "processing":
@@ -1352,6 +1645,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, work["meeting"]["id"])
             require(m["state"] in RESEARCH_MEETING_STATES and m["generation"] == work["meeting"]["generation"], "协调上下文已失效", 409)
             require(not self.blocked_reason(m), "本场问题识别尚未授权", 403)
+            self._refs(db, m, [{"segment_id": s["id"], "revision": s["revision"]} for s in work["segments"]])
+            if verify_memory := work.get("verify_memory"):
+                verify_memory(db, m)
+
+    def validate_memory_research_request(self, principal, work):
+        with self.store.transaction() as db:
+            q, m = self._valid_work(db, principal, work)
+            require(not self.blocked_reason(m, q), "本场查证尚未授权", 403)
+            work["verify_memory"](db, m)
+            segments = work["question"]["discussion_context"] + work["question"]["related_context"]
+            self._refs(db, m, segments)
 
     def commit_decisions(self, principal, work, decisions):
         refresh_index = False
@@ -1384,6 +1688,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def _commit_detection_actions(self, db, m, work, decisions):
         refresh_index = False
+        refresh_memory = False
         action_limit = work.get("action_limit", 4)
         require(len(decisions.actions) <= action_limit, "问题识别动作超过本批上限", 400)
         visible = {(s["id"], s["revision"]) for s in work["segments"]}
@@ -1426,6 +1731,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(q["generation"] == supplied["generation"], '问题操作状态已变化', 409, code='question_state_stale')
                 require(q["state"] not in {"cancelled", "paused", "outcome_unknown"} and not q["basis_stale"],
                         '问题当前状态不允许自动补充', 409, code='question_unavailable')
+                had_meeting_evidence = q["state"] == "completed" and bool((q.get("result") or {}).get("meeting_evidence"))
                 if decision.kind == "cancel_candidate":
                     require(q["state"] == "candidate", "模型只能直接取消尚未批准的候选", 409)
                     q.update(state="cancelled", generation=q["generation"] + 1)
@@ -1451,6 +1757,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             refresh_index = self._mark_document_stale(db, q) or refresh_index
                             self.store._put(db, 'wb_question', q['id'], q)
                             self._event(db, m, 'question.meeting_evidence_added', {'question_id': q['id'], 'source_refs': refs})
+                            refresh_memory |= had_meeting_evidence
                             progress += 1
                             continue
                         progress += self._mention_question(db, m, q, refs, decision.evidence_need, grounding, query)
@@ -1477,7 +1784,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     wait_for_public_query(m, q)
                     refresh_index = self._mark_document_stale(db, q) or refresh_index
                 self.store._put(db, "wb_question", q["id"], q)
+                refresh_memory |= had_meeting_evidence
                 progress += 1
+        if refresh_memory and m["state"] == "ended":
+            self.business_memory.refresh_learning_sources(db, m)
         return progress, refresh_index
 
     def _mention_question(self, db, meeting, question, refs, evidence_need=None, grounding=None, public_query=''):

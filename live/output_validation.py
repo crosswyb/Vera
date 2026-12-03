@@ -8,7 +8,8 @@ from pydantic import ValidationError
 FIELDS = {"actions", "title", "question_id", "expected_version", "source_refs", "segment_id", "revision", "public_query",
           "answer", "claims", "text", "source_id", "quote", "uncertainty", "evidence_status", "overview", "topics",
           "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points", "caveat", "kind", "claim_indices",
-          "evidence_ids"}
+          "evidence_ids", "entries", "subject", "key", "aliases", "effective_on", "scope", "confidence", "change",
+          "verdict", "entry", "details"}
 LABELS = {"actions": "问题识别动作", "title": "问题标题", "source_refs": "发言依据", "public_query": "公开检索词",
           "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答"}
 

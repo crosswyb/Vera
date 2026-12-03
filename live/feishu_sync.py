@@ -48,6 +48,8 @@ def _result_signature(question):
 
 class FeishuSync:
     def _shareable(self, db, meeting, question):
+        if question.get('memory_used'):
+            return False
         if meeting.get('data_scope') != 'real':
             return True
         result = question.get('result') or {}

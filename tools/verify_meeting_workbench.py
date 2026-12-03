@@ -37,6 +37,7 @@ def main():
                    "skipped": len(result.skipped),
                    "seconds": round(time.monotonic() - started, 3), "evidence": "workbench-unittest.log"})
     commands = [("javascript_syntax", ["node", "--check", "static/workbench.js"]),
+                ("memory_javascript_syntax", ["node", "--check", "static/workbench-memory.js"]),
                 ("speech_javascript_syntax", ["node", "--check", "static/workbench-speech.js"]),
                 ("tracked_diff_whitespace", ["git", "diff", "--check"])]
     if args.native:

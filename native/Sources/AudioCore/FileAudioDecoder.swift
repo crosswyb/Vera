@@ -10,17 +10,19 @@ final class FileAudioDecoder: @unchecked Sendable {
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
 
-    static func open(_ asset: AVURLAsset, format: AVAudioFormat? = nil) async throws -> FileAudioDecoder {
+    static func open(_ asset: AVURLAsset, format: AVAudioFormat? = nil,
+                     range: CMTimeRange? = nil) async throws -> FileAudioDecoder {
         let tracks = try await asset.loadTracks(withMediaType: .audio)
         try Task.checkCancellation()
         guard let track = tracks.first else {
             throw AudioCoreError.invalidConfig("文件中没有可读取的音轨。")
         }
-        return try FileAudioDecoder(asset: asset, track: track, format: format)
+        return try FileAudioDecoder(asset: asset, track: track, format: format, range: range)
     }
 
-    private init(asset: AVURLAsset, track: AVAssetTrack, format: AVAudioFormat?) throws {
+    private init(asset: AVURLAsset, track: AVAssetTrack, format: AVAudioFormat?, range: CMTimeRange?) throws {
         reader = try AVAssetReader(asset: asset)
+        if let range { reader.timeRange = range }
         let settings: [String: Any] = format?.settings ?? [
             AVFormatIDKey: kAudioFormatLinearPCM,
             AVLinearPCMBitDepthKey: 32,

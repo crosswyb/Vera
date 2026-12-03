@@ -75,6 +75,7 @@ class AudioImport(Contract):
     bytes: int = Field(gt=0, le=2000000000)
     provider: Literal["apple_local", "dashscope", "deepseek"] = "apple_local"
     settings_revision: int | None = Field(default=None, ge=0)
+    audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
 
 class AudioImportFinish(Contract):
@@ -85,6 +86,11 @@ class AudioImportFinish(Contract):
 
 class AudioImportResume(Contract):
     import_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+class TranscriptCorrection(Contract):
+    expected_revision: int = Field(ge=1)
+    text: str = Field(min_length=1, max_length=5000)
 
 
 class RecordingStart(Contract):
@@ -251,6 +257,16 @@ class SummaryRetry(Contract):
     regenerate: bool = False
 
 
+class SummaryRevisionVersion(Contract):
+    expected_revision: int = Field(ge=1)
+
+
+class SummaryRevisionEdit(Contract):
+    expected_revision: int = Field(ge=0)
+    summary_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    text: str = Field(min_length=1, max_length=1200)
+
+
 class Claim(Contract):
     text: str = Field(min_length=1, max_length=1000)
     source_id: str = Field(min_length=1, max_length=100)
@@ -316,6 +332,19 @@ class MeetingReply(Contract):
 
 class MeetingEvidence(SourceRef):
     quote: str = Field(min_length=1, max_length=500)
+
+
+class MemoryVerification(Contract):
+    """A historical hint can select a local citation and a kind of record."""
+
+    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(default_factory=list, max_length=4)
+    missing_record: Literal["none", "test", "approval", "measurement", "inventory", "delivery", "version", "other"] = "other"
+
+    @model_validator(mode="after")
+    def supported(self):
+        if self.missing_record == "none" and not self.evidence_ids:
+            raise ValueError("a complete verification needs current meeting evidence")
+        return self
 
 
 class ResearchAnswer(Contract):

@@ -4,18 +4,67 @@ import os
 import secrets
 import threading
 import time
+from typing import Literal
 
 from flask import g, jsonify, render_template, request
+from pydantic import Field
 
+from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
 from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.store import LiveError, require
 from live.workbench import Workbench
-from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, DeleteMeeting,
+from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, Contract, DeleteMeeting,
     EditQuestion, MeetingControl, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, RecordingStart,
-    RenameMeeting, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, Utterance, AudioImportResume)
+    RenameMeeting, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
+    SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
+
+
+class AskSessionStart(Contract):
+    meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+class BusinessMemoryConsent(Contract):
+    recipient_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    enabled: bool
+    realtime: bool = False
+    history: bool = False
+    learn_completed: bool | None = None
+    learn_future: bool | None = None
+    allow_history_questions: bool | None = None
+    allow_archive_sources: bool | None = None
+
+
+class BusinessMemoryBackfill(Contract):
+    recipient_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    meeting_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+class BusinessMemoryNewBackfill(BusinessMemoryBackfill):
+    allow_archive_sources: Literal[True] | None = None
+
+
+class BusinessMemoryLearningControl(Contract):
+    recipient_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    action: Literal["pause", "resume", "stop"]
+
+
+class BusinessMemoryExclusion(Contract):
+    excluded: bool
+
+
+class BusinessMemoryAction(Contract):
+    action: str
+    meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
+    question_id: str | None = Field(default=None, min_length=1, max_length=120)
+    expected_version: int | None = Field(default=None, ge=1)
+
+
+class TranscriptRelistenResult(Contract):
+    lease: str = Field(pattern=r"^[a-f0-9]{32}$")
+    text: str = Field(max_length=5000)
 
 
 def register_workbench(app, store):
@@ -34,6 +83,10 @@ def register_workbench(app, store):
     root = app.config.get("WORKBENCH_ROOT") or os.getenv("ZSJH_WB_OUTPUT_ROOT") or store.path.parent / "workbench-meetings"
     wb = Workbench(store, root, caps)
     wb.provider_settings = settings
+    ask = MeetingAsk(wb, settings)
+    wb.meeting_ask = ask
+    ask.sync_recipient()
+    app.extensions["meeting_ask"] = ask
     from live.feishu_api import register_feishu
     register_feishu(app, wb)
     app.extensions["workbench"] = wb
@@ -146,6 +199,7 @@ def register_workbench(app, store):
                 runtime.install_configuration(services, candidate.capabilities())
             else:
                 caps.update(candidate.capabilities())
+            ask.sync_recipient()
             return jsonify(**settings.public(), capabilities=dict(caps))
 
     @app.post("/live/v2/settings/test/<kind>")
@@ -205,6 +259,186 @@ def register_workbench(app, store):
             raise LiveError("请求必须是 JSON 对象")
         return contract.model_validate(data)
 
+    @app.get("/live/v2/settings/memory")
+    def workbench_memory():
+        return jsonify(wb.memory_preferences.list(g.member))
+
+    @app.post("/live/v2/settings/memory")
+    def workbench_add_memory():
+        return jsonify(wb.memory_preferences.create(g.member, request.get_json(silent=True))), 201
+
+    @app.patch("/live/v2/settings/memory/<rule_id>")
+    def workbench_edit_memory(rule_id):
+        return jsonify(wb.memory_preferences.update(g.member, rule_id, request.get_json(silent=True)))
+
+    @app.delete("/live/v2/settings/memory/<rule_id>")
+    def workbench_delete_memory(rule_id):
+        require(request.get_json(silent=True) == {}, "删除只接收偏好编号", 400)
+        return jsonify(wb.memory_preferences.delete(g.member, rule_id))
+
+    @app.post("/live/v2/settings/memory/candidates/<candidate_id>")
+    def workbench_resolve_memory(candidate_id):
+        value = request.get_json(silent=True)
+        require(isinstance(value, dict) and set(value) == {"action"} and
+                value["action"] in ("confirm", "ignore"), "请选择确认或忽略", 400)
+        return jsonify(wb.memory_preferences.resolve(g.member, candidate_id, value["action"]))
+
+    @app.get("/live/v2/settings/memory/history")
+    def workbench_memory_history():
+        return jsonify(ask.history_settings(g.member))
+
+    @app.put("/live/v2/settings/memory/history/<mid>")
+    def workbench_save_memory_history(mid):
+        return jsonify(ask.set_history_grant(g.member, mid, body(HistoryGrant)))
+
+    def memory_recipient(expected=None, *, enabled=False):
+        with store.transaction() as db:
+            recipient = ask._recipient(db)
+        require(expected is None or recipient["recipient_id"] == expected, "模型接收方已变更，请重新确认用途", 409)
+        if enabled:
+            require(settings.current.model.enabled and settings.current.model.configured,
+                    "请先配置并启用文字模型", 409)
+        return recipient
+
+    @app.get("/live/v2/settings/business-memory")
+    def workbench_business_memory():
+        settings_owner()
+        with settings.lock:
+            recipient = memory_recipient()
+            value = wb.business_memory.settings(g.member, recipient["recipient_id"])
+            return jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
+
+    @app.put("/live/v2/settings/business-memory")
+    def workbench_save_business_memory():
+        settings_owner()
+        value = body(BusinessMemoryConsent)
+        with settings.lock:
+            recipient = memory_recipient(value.recipient_id, enabled=value.enabled)
+            require(value.enabled or value.allow_history_questions is None,
+                    "关闭记忆时不改变往期问答授权", 400)
+            with store.transaction() as db:
+                if value.allow_history_questions is not None:
+                    ask.set_history_default(db, g.member, recipient["recipient_id"], value.allow_history_questions)
+                wb.business_memory.configure(g.member, recipient["recipient_id"], value.enabled,
+                                             realtime=value.realtime, history=value.history,
+                                             learn_completed=value.learn_completed,
+                                             learn_future=value.learn_future,
+                                             allow_archive_sources=value.allow_archive_sources,
+                                             connection=db)
+            return workbench_business_memory()
+
+    @app.post("/live/v2/settings/business-memory/backfill")
+    def workbench_backfill_memory():
+        settings_owner()
+        value = body(BusinessMemoryNewBackfill)
+        with settings.lock:
+            recipient = memory_recipient(value.recipient_id, enabled=True)
+            wb.business_memory.backfill(g.member, recipient["recipient_id"], value.meeting_ids,
+                                       allow_archive_sources=value.allow_archive_sources is True)
+            return workbench_business_memory()
+
+    @app.post("/live/v2/settings/business-memory/recheck")
+    def workbench_recheck_memory():
+        settings_owner()
+        value = body(BusinessMemoryBackfill)
+        with settings.lock:
+            recipient = memory_recipient(value.recipient_id, enabled=True)
+            wb.business_memory.recheck(g.member, recipient["recipient_id"], value.meeting_ids)
+            return workbench_business_memory()
+
+    @app.post("/live/v2/settings/business-memory/learning")
+    def workbench_control_business_memory_learning():
+        settings_owner()
+        value = body(BusinessMemoryLearningControl)
+        with settings.lock:
+            recipient = memory_recipient(value.recipient_id, enabled=True)
+            wb.business_memory.control_learning(g.member, recipient["recipient_id"], value.action)
+            return workbench_business_memory()
+
+    @app.put("/live/v2/settings/business-memory/meetings/<mid>")
+    def workbench_exclude_memory_meeting(mid):
+        settings_owner()
+        wb.business_memory.exclude(g.member, mid, body(BusinessMemoryExclusion).excluded)
+        return workbench_business_memory()
+
+    @app.post("/live/v2/settings/business-memory/entries")
+    def workbench_add_business_memory():
+        settings_owner()
+        wb.business_memory.edit(g.member, request.get_json(silent=True))
+        return workbench_business_memory(), 201
+
+    @app.patch("/live/v2/settings/business-memory/entries/<entry_id>")
+    def workbench_edit_business_memory(entry_id):
+        settings_owner()
+        wb.business_memory.edit(g.member, request.get_json(silent=True), entry_id)
+        return workbench_business_memory()
+
+    @app.post("/live/v2/settings/business-memory/entries/<entry_id>/action")
+    def workbench_act_on_business_memory(entry_id):
+        settings_owner()
+        value = body(BusinessMemoryAction)
+        wb.business_memory.action(g.member, entry_id, value.action, value.meeting_id,
+                                  expected_version=value.expected_version, question_id=value.question_id)
+        return workbench_business_memory()
+
+    @app.get("/live/v2/ask/sessions")
+    def workbench_ask_sessions():
+        return jsonify(ask.list_sessions(g.member))
+
+    @app.get("/live/v2/ask/models")
+    def workbench_ask_models():
+        return jsonify(ask.model_catalog(g.member))
+
+    @app.post("/live/v2/ask/session")
+    def workbench_start_global_ask():
+        return jsonify(ask.create_session(g.member, body(AskSessionStart).meeting_id, durable=True)), 201
+
+    @app.get("/live/v2/ask/session/<sid>")
+    def workbench_open_ask(sid):
+        return jsonify(ask.get_session(g.member, sid))
+
+    @app.delete("/live/v2/ask/session/<sid>")
+    def workbench_clear_global_ask(sid):
+        require(request.get_json(silent=True) == {}, "清空问答只接收会话编号", 400)
+        return jsonify(ask.clear_session(g.member, None, sid, any_scope=True))
+
+    @app.post("/live/v2/ask")
+    def workbench_global_ask():
+        return jsonify(ask.ask(g.member, None, body(AskRequest), any_scope=True))
+
+    @app.post("/live/v2/meetings/<mid>/ask/session")
+    def workbench_start_ask(mid):
+        require(request.get_json(silent=True) == {}, "创建问答不接收额外参数", 400)
+        return jsonify(ask.create_session(g.member, mid)), 201
+
+    @app.post("/live/v2/meetings/<mid>/ask/workspace-session")
+    def workbench_start_meeting_workspace_ask(mid):
+        require(request.get_json(silent=True) == {}, "本场问答从会议详情发起", 400)
+        return jsonify(ask.create_session(g.member, mid, durable=True, meeting_entry=True)), 201
+
+    @app.delete("/live/v2/meetings/<mid>/ask/session/<sid>")
+    def workbench_clear_ask(mid, sid):
+        require(request.get_json(silent=True) == {}, "清空问答只接收会话编号", 400)
+        return jsonify(ask.clear_session(g.member, mid, sid))
+
+    @app.post("/live/v2/meetings/<mid>/ask")
+    def workbench_ask(mid):
+        return jsonify(ask.ask(g.member, mid, body(AskRequest)))
+
+    @app.post("/live/v2/meetings/<mid>/memory-feedback")
+    def workbench_memory_feedback(mid):
+        value = request.get_json(silent=True)
+        require(isinstance(value, dict), "反馈必须是 JSON 对象", 400)
+        if value.get("surface") == "answer":
+            session_id, turn_id = value.pop("session_id", None), value.pop("turn_id", None)
+            source_meeting_id = value.pop("source_meeting_id", None)
+            require(isinstance(session_id, str) and isinstance(turn_id, str)
+                    and len(session_id) == len(turn_id) == 32, "请在已显示的回答上提交写法反馈", 400)
+            require(source_meeting_id is None or isinstance(source_meeting_id, str)
+                    and 0 < len(source_meeting_id) <= 120, "反馈来源格式无效", 400)
+            mid = ask.check_feedback(g.member, mid, session_id, turn_id, source_meeting_id)
+        return jsonify(wb.memory_preferences.feedback(g.member, mid, value))
+
     @app.get("/workbench")
     def workbench_page():
         return render_template("workbench.html")
@@ -227,7 +461,9 @@ def register_workbench(app, store):
 
     @app.delete("/live/v2/meetings/<mid>")
     def workbench_delete(mid):
-        return jsonify(wb.delete_meeting(g.member, mid, body(DeleteMeeting).confirmation))
+        result = wb.delete_meeting(g.member, mid, body(DeleteMeeting).confirmation)
+        ask.forget_meeting(mid)
+        return jsonify(result)
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
@@ -271,6 +507,32 @@ def register_workbench(app, store):
         require_native_speech()
         return jsonify(wb.resume_import(g.member, mid, body(AudioImportResume)))
 
+    @app.get("/live/v2/audio-source/<fingerprint>")
+    def workbench_audio_source(fingerprint):
+        return jsonify(wb.audio_source(g.member, fingerprint))
+
+    @app.post("/internal/live/v2/meetings/<mid>/audio-import/retranscribe")
+    def workbench_retranscribe(mid):
+        require_native_speech()
+        require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
+        return jsonify(wb.begin_retranscription(g.member, mid, body(AudioImport)))
+
+    @app.post("/internal/live/v2/transcript-relisten/claim")
+    def workbench_claim_relisten():
+        from live.transcript_relisten import claim_relisten
+        require_native_speech()
+        require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
+        require(request.get_json(silent=True) == {}, "请求不接收额外参数", 400)
+        return jsonify(claim_relisten(wb, g.member))
+
+    @app.post("/internal/live/v2/meetings/<mid>/transcript-relisten/finish")
+    def workbench_finish_relisten(mid):
+        from live.transcript_relisten import finish_relisten
+        require_native_speech()
+        require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
+        value = body(TranscriptRelistenResult)
+        return jsonify(finish_relisten(wb, g.member, mid, value.lease, value.text))
+
     @app.post("/internal/live/v2/meetings/<mid>/recordings")
     def workbench_recording(mid):
         require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
@@ -302,6 +564,12 @@ def register_workbench(app, store):
     def workbench_transcript(mid):
         return jsonify(wb.transcript(g.member, mid))
 
+    @app.route("/live/v2/meetings/<mid>/transcript/<sid>", methods=["GET", "PUT"])
+    def workbench_transcript_source(mid, sid):
+        if request.method == "PUT":
+            return jsonify(wb.correct_transcript(g.member, mid, sid, body(TranscriptCorrection)))
+        return jsonify(wb.transcript_source(g.member, mid, sid))
+
     @app.get("/live/v2/meetings/<mid>/files/<kind>")
     def workbench_meeting_file(mid, kind):
         return jsonify(wb.meeting_file(g.member, mid, kind))
@@ -314,6 +582,20 @@ def register_workbench(app, store):
     @app.post("/live/v2/meetings/<mid>/summary")
     def workbench_summary(mid):
         return jsonify(wb.retry_summary(g.member, mid, regenerate=body(SummaryRetry).regenerate))
+
+    @app.get("/live/v2/meetings/<mid>/summary-revisions")
+    def workbench_summary_revisions(mid):
+        return jsonify(wb.summary_revisions(g.member, mid))
+
+    @app.route("/live/v2/meetings/<mid>/summary-revisions/<anchor>", methods=["GET", "PUT", "DELETE"])
+    def workbench_summary_revision(mid, anchor):
+        if request.method == "PUT":
+            return jsonify(wb.edit_summary_revision(g.member, mid, anchor, body(SummaryRevisionEdit)))
+        if request.method == "DELETE":
+            return jsonify(wb.edit_summary_revision(g.member, mid, anchor, body(SummaryRevisionVersion), withdraw=True))
+        revision = request.args.get("revision", type=int)
+        require(revision is not None and revision > 0, "缺少有效的纪要修订版本", 400)
+        return jsonify(wb.get_summary_revision(g.member, mid, anchor, revision))
 
     @app.post("/live/v2/meetings/<mid>/permissions")
     def workbench_permissions(mid):

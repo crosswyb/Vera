@@ -1,0 +1,1297 @@
+"""Meeting conversations, local history and explicit historical disclosure."""
+
+import hashlib
+import hmac
+import json
+import re
+import secrets
+import threading
+import time
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from pydantic import Field, model_validator
+
+from live import ask_model_profiles
+from live.meeting_ask_evidence import (
+    MeetingAskEvidence,
+    _is_adjacent_continuation,
+    _is_mid_sentence_truncated,
+    _is_single_meeting_overview,
+    _meeting_date,
+    _named_meeting,
+    is_followup,
+)
+from live.memory_preferences import folded
+from live.model_budget import ModelBudget
+from live.model_transport import ModelHTTPError, ModelRequestError
+from live.output_validation import OutputValidationError
+from live.source_reader import relevance_terms
+from live.store import LiveError, require
+from live.workbench_contracts import Contract, SourceRef
+from live.workbench_runtime import OutcomeUnknown, TextModel
+
+
+SESSION_TTL = 2 * 3600
+APPROVAL_TTL = 10 * 60
+MAX_SESSIONS = 96
+MAX_TURNS = 8
+GRANT_KIND = "wb_history_grant"
+DEFAULT_GRANT_KIND = "wb_history_default"
+SESSION_KIND = "wb_ask_session"
+TURN_KIND = "wb_ask_turn"
+_SOURCE_LABEL_REF = re.compile(r"(?<![A-Za-z0-9])会议(\d+)(?!\d)")
+_LABEL_OPENERS = set("《「【\"'")
+_LABEL_CLOSERS = set("》」】\"'")
+
+
+def _localize_source_labels(text, label_to_title):
+    if not text or not label_to_title:
+        return text
+
+    def replace(match):
+        label = f"会议{match.group(1)}"
+        title = label_to_title.get(label)
+        if not title:
+            return match.group(0)
+        start, end = match.span()
+        if (start > 0 and text[start - 1] in _LABEL_OPENERS) or (end < len(text) and text[end] in _LABEL_CLOSERS):
+            return title
+        return f"「{title}」"
+
+    return _SOURCE_LABEL_REF.sub(replace, text)
+
+
+def _complete_citations(sent_citations, evidence_ids, answer_text, label_to_mid):
+    """Fill omitted citations for named meetings and immediate mid-sentence continuations."""
+    chosen = [index - 1 for index in dict.fromkeys(evidence_ids)]
+    if answer_text and label_to_mid:
+        cited_mids = {sent_citations[idx]["meeting_id"] for idx in chosen}
+        mentioned_labels = list(dict.fromkeys(f"会议{m.group(1)}" for m in _SOURCE_LABEL_REF.finditer(answer_text)))
+        clauses = [part.strip() for part in re.split(r"[。！？?!；;\n]+", answer_text) if part.strip()]
+        for label in mentioned_labels:
+            mid = label_to_mid.get(label)
+            if not mid or mid in cited_mids:
+                continue
+            label_clauses = [part for part in clauses if re.search(rf"(?<![A-Za-z0-9]){re.escape(label)}(?!\d)", part)]
+            clause_terms = relevance_terms(folded(" ".join(label_clauses)))
+            candidates = [i for i, src in enumerate(sent_citations) if src["meeting_id"] == mid and i not in chosen]
+            if candidates:
+                best = max(
+                    candidates,
+                    key=lambda i: (len(clause_terms & relevance_terms(folded(sent_citations[i]["text"]))), -i),
+                )
+                chosen.append(best)
+                cited_mids.add(mid)
+    final_indices, seen = [], set()
+    for idx in chosen:
+        if idx not in seen:
+            seen.add(idx)
+            final_indices.append(idx)
+        cited = sent_citations[idx]
+        if not _is_mid_sentence_truncated(cited):
+            continue
+        stream = (cited.get("capture_epoch"), cited.get("source"))
+        for j in range(idx + 1, len(sent_citations)):
+            cand = sent_citations[j]
+            if cand["meeting_id"] == cited["meeting_id"] and (cand.get("capture_epoch"), cand.get("source")) == stream:
+                if j not in seen and _is_adjacent_continuation(cited, cand):
+                    seen.add(j)
+                    final_indices.append(j)
+                break
+    return [sent_citations[i] for i in final_indices]
+
+
+class AskRequest(Contract):
+    session_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    question: str | None = Field(default=None, max_length=1000)
+    source_refs: list[SourceRef] = Field(default_factory=list, max_length=6)
+    turn_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
+    approval_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$")
+    display: bool = False
+    cancel: bool = False
+    scope_meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
+    use_available: bool = False
+    model_profile_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    model_profile_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    reasoning_effort: str | None = Field(default=None, max_length=16)
+
+    @model_validator(mode="after")
+    def one_action(self):
+        model_fields = {"model_profile_id", "model_profile_version", "reasoning_effort"}
+        actions = sum(value is not None for value in (self.meeting_id, self.approval_id))
+        actions += self.display + self.cancel + self.use_available
+        if self.question is not None:
+            require(self.question.strip() and not self.turn_id and not actions, "请输入一个问题", 400)
+        else:
+            require(self.turn_id and actions == 1 and not self.source_refs and
+                    not self.model_fields_set.intersection(model_fields | {"scope_meeting_id"}),
+                    "请选择一个问答操作", 400)
+        return self
+
+
+class HistoryGrant(Contract):
+    allowed: bool
+    recipient_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    excluded: bool = False
+
+
+@dataclass
+class AskTurn:
+    question: str
+    id: str = field(default_factory=lambda: uuid4().hex)
+    state: str = "working"
+    source: str = ""
+    topic: str = ""
+    candidates: list = field(default_factory=list)
+    citations: list = field(default_factory=list)
+    dependencies: list = field(default_factory=list)
+    context: list = field(default_factory=list)
+    recipient: str = ""
+    origin_permission: float | None = None
+    grant_id: str = ""
+    one_time: bool = False
+    approval_id: str = ""
+    expires: float = 0
+    answer: str = ""
+    uncertainty: list = field(default_factory=list)
+    provenance: dict = field(default_factory=dict)
+    shown: bool = False
+    scope: str | None = None
+    scope_explicit: bool = False
+    model_topic: str = ""
+    source_ids: list = field(default_factory=list)
+    authorized_sources: dict = field(default_factory=dict)
+    pending_sources: set = field(default_factory=set)
+    coverage: list = field(default_factory=list)
+    model_choice: tuple = (None, None, None)
+    model_config: object = None
+    replay: object = None
+    replay_aliases: tuple | None = None
+    replay_anchors: dict | None = None
+    replay_hints: dict = field(default_factory=dict)
+    replay_hints_disabled: bool = False
+    replay_reprepared: bool = False
+    recall_topic: str = ""
+    recall_aliases: tuple = ()
+    user_anchors: tuple = ()
+    memory_anchors: dict = field(default_factory=dict)
+
+
+@dataclass
+class AskSession:
+    owner: str
+    origin: str | None
+    id: str = field(default_factory=lambda: uuid4().hex)
+    touched: float = field(default_factory=time.monotonic)
+    turns: dict = field(default_factory=dict)
+    durable: bool = False
+    meeting_binding: dict | None = None
+
+
+class MeetingAsk:
+    def __init__(self, workbench, settings):
+        self.wb = workbench
+        self.store = workbench.store
+        self.settings = settings
+        self.evidence = MeetingAskEvidence(workbench)
+        self.replay = None  # Only set by the isolated offline replay driver.
+        self.lock = threading.RLock()
+        self.sessions = {}
+        with self.store.transaction() as db:
+            row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='recipient_key'").fetchone()
+            if row is None:
+                key = secrets.token_hex(32)
+                self.store._put(db, "wb_history_private", "recipient_key", {"key": key})
+            else:
+                key = json.loads(row[0])["key"]
+        self.recipient_key = bytes.fromhex(key)
+
+    def _recipient(self, db, model=None):
+        active = self.settings.current.model
+        model = active if model is None else model
+        identity = json.dumps([*model.profile_key(), model.base_url, model.api_key])
+        fingerprint = hmac.new(self.recipient_key, identity.encode(), hashlib.sha256).hexdigest()
+        if (model.profile_key(), model.base_url, model.api_key) != (active.profile_key(), active.base_url, active.api_key):
+            recipient_id = hmac.new(self.recipient_key, ("ask-profile:" + fingerprint).encode(), hashlib.sha256).hexdigest()
+            return {"recipient_id": recipient_id, "name": model.name, "base_url": model.base_url}
+        row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='active_recipient'").fetchone()
+        binding = json.loads(row[0]) if row else {}
+        if binding.get("fingerprint") != fingerprint:
+            binding = {"fingerprint": fingerprint, "recipient_id": secrets.token_hex(32)}
+            self.store._put(db, "wb_history_private", "active_recipient", binding)
+        return {"recipient_id": binding["recipient_id"], "name": model.name, "base_url": model.base_url}
+
+    def sync_recipient(self):
+        # Persist transitions without changing the provider file schema. A
+        # restart after an interrupted save still detects any changed recipient.
+        with self.settings.lock, self.store.transaction() as db:
+            self._recipient(db)
+
+    def _owned_meeting(self, db, principal, mid):
+        m = self.evidence.check_meeting(db, principal, mid)
+        self.store._acl(db, principal, m["project_id"], {"owner"})
+        return m
+
+    def _prune(self):
+        now = time.monotonic()
+        expired = [sid for sid, session in self.sessions.items() if now - session.touched >= SESSION_TTL]
+        for sid in expired:
+            del self.sessions[sid]
+
+    def _session(self, principal, mid, sid, *, any_scope=False):
+        self._prune()
+        session = self.sessions.get(sid)
+        if any_scope:
+            with self.store.transaction() as db:
+                saved = self._saved_session(db, principal, sid)
+                if session is None:
+                    session = AskSession(saved["owner"], saved["meeting_id"], id=sid, durable=True,
+                                         meeting_binding=saved.get("meeting_binding"))
+                    rows = self._saved_turns(db, sid, limit=MAX_TURNS)
+                    session.turns = {record["turn_id"]: self._restore_turn(db, principal, record)
+                                     for record in reversed(rows)}
+                else:
+                    session.origin = saved["meeting_id"]
+                    session.meeting_binding = saved.get("meeting_binding") if session.origin else None
+            self.sessions[sid] = session
+        require(session and session.owner == principal["id"] and
+                (session.durable if any_scope else not session.durable and session.origin == mid),
+                "问答已清空或过期，请重新开始", 409, code="ask_session_closed")
+        session.touched = time.monotonic()
+        return session
+
+    def create_session(self, principal, mid=None, *, durable=False, meeting_entry=False):
+        require(durable or mid is not None, "请选择会议", 400)
+        session = AskSession(principal["id"], mid, durable=durable)
+        with self.settings.lock, self.store.transaction() as db:
+            if mid is not None:
+                meeting = self._owned_meeting(db, principal, mid)
+                recipient = self._recipient(db)["recipient_id"]
+                if meeting_entry and self._meeting_allowed(meeting, recipient):
+                    session.meeting_binding = {"meeting_id": mid, "permission": self._permission(meeting),
+                                               "recipient": recipient}
+            project = principal["project_id"]
+            self.store._acl(db, principal, project, {"owner"})
+            if durable:
+                self.store._put(db, SESSION_KIND, session.id, {
+                    "session_id": session.id, "meeting_id": mid, "project": project,
+                    "owner": principal["id"], "updated_at": time.time(),
+                    "meeting_binding": session.meeting_binding,
+                })
+        with self.lock:
+            self._prune()
+            if len(self.sessions) >= MAX_SESSIONS:
+                idle = [item for item in self.sessions.values()
+                        if not any(turn.state == "working" for turn in item.turns.values())]
+                if idle:
+                    oldest = min(idle, key=lambda item: item.touched)
+                    del self.sessions[oldest.id]
+            self.sessions[session.id] = session
+            return {"session_id": session.id}
+
+    def _saved_session(self, db, principal, sid):
+        project = principal["project_id"]
+        self.store._acl(db, principal, project, {"owner"})
+        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (SESSION_KIND, sid)).fetchone()
+        saved = json.loads(row[0]) if row else {}
+        require(saved.get("owner") == principal["id"] and saved.get("project") == project,
+                "问答已清空或过期，请重新开始", 409, code="ask_session_closed")
+        return saved
+
+    @staticmethod
+    def _saved_turns(db, sid, limit=-1):
+        rows = db.execute(
+            """SELECT data FROM records WHERE kind=? AND id>? AND id<?
+               ORDER BY json_extract(data,'$.sequence') DESC LIMIT ?""",
+            (TURN_KIND, sid + ":", sid + ";", limit),
+        )
+        return [json.loads(row[0]) for row in rows]
+
+    def list_sessions(self, principal):
+        with self.store.transaction() as db:
+            project = principal["project_id"]
+            self.store._acl(db, principal, project, {"owner"})
+            rows = db.execute(
+                """SELECT data FROM records WHERE kind=? AND json_extract(data,'$.owner')=?
+                   AND json_extract(data,'$.project')=? ORDER BY json_extract(data,'$.updated_at') DESC""",
+                (SESSION_KIND, principal["id"], project),
+            )
+            sessions = []
+            for row in rows:
+                saved = json.loads(row[0])
+                if not saved.get("sequence"):
+                    continue
+                title = saved.get("title") or "问 Vera"
+                sessions.append({key: saved[key] for key in ("session_id", "meeting_id", "updated_at")} |
+                                {"title": title})
+            return {"sessions": sessions}
+
+    def get_session(self, principal, sid):
+        with self.store.transaction() as db:
+            saved = self._saved_session(db, principal, sid)
+            turns = []
+            for record in reversed(self._saved_turns(db, sid)):
+                turn = self._restore_turn(db, principal, record)
+                turns.append({"question": turn.question, "meeting_id": turn.scope,
+                              **self._response(turn, include_answer=True)})
+            return {"session_id": sid, "meeting_id": saved["meeting_id"], "turns": turns}
+
+    def _restore_turn(self, db, principal, saved):
+        turn = AskTurn(saved["question"], id=saved["turn_id"], state=saved["status"], scope=saved["meeting_id"],
+                       scope_explicit=saved.get("scope_explicit", False))
+        turn.shown = True
+        if turn.state == "forgotten":
+            turn.answer = "这条回答的会议依据已删除或修订。"
+            return turn
+        try:
+            self.evidence.check(db, principal, saved["provenance"], check_metadata=False)
+            for ref in saved["provenance"]:
+                if not ref.get("transcript_disputed"):
+                    continue
+                mid = ref["meeting_id"]
+                meeting = self._owned_meeting(db, principal, mid)
+                authorization = saved["authorized_sources"].get(mid, {})
+                recipient = saved["recipient"]
+                if authorization.get("mode") == "meeting":
+                    allowed = self._meeting_allowed(meeting, recipient) and self._permission(meeting) == authorization["version"]
+                else:
+                    version, granted, excluded = self._history_policy(db, principal, mid, recipient)
+                    allowed = granted and not excluded and version == authorization.get("version")
+                require(allowed, "会议授权已变更", 409)
+        except LiveError:
+            turn.state = "forgotten"
+            turn.answer = "这条回答的会议依据已删除或修订。"
+            return turn
+        turn.source = saved["source"]
+        turn.topic, turn.answer, turn.uncertainty = saved["topic"], saved["answer"], saved["uncertainty"]
+        turn.recipient = saved["recipient"]
+        turn.citations, turn.coverage = saved["citations"], saved["coverage"]
+        turn.authorized_sources = saved["authorized_sources"]
+        turn.source_ids = list(turn.authorized_sources)
+        turn.provenance = {self._source_key(ref): ref for ref in saved["provenance"]}
+        return turn
+
+    def _save_turn(self, db, principal, session, turn):
+        if not session.durable:
+            return
+        saved = self._saved_session(db, principal, session.id)
+        key = f"{session.id}:{turn.id}"
+        if db.execute("SELECT 1 FROM records WHERE kind=? AND id=?", (TURN_KIND, key)).fetchone():
+            return
+        sequence = saved.get("sequence", 0) + 1
+        self.store._put(db, TURN_KIND, key, {
+            "turn_id": turn.id, "sequence": sequence, "status": turn.state, "question": turn.question,
+            "meeting_id": turn.scope, "scope_explicit": turn.scope_explicit,
+            "source": turn.source, "topic": turn.topic, "answer": turn.answer,
+            "citations": turn.citations, "coverage": turn.coverage, "uncertainty": turn.uncertainty,
+            "recipient": turn.recipient, "provenance": list(turn.provenance.values()),
+            "authorized_sources": turn.authorized_sources, "project": saved["project"],
+        })
+        saved.update(sequence=sequence, updated_at=time.time(), title=saved.get("title") or turn.question[:60])
+        self.store._put(db, SESSION_KIND, session.id, saved)
+
+    def clear_session(self, principal, mid, sid, *, any_scope=False):
+        with self.lock:
+            session = self.sessions.get(sid)
+            if any_scope:
+                with self.store.transaction() as db:
+                    self._saved_session(db, principal, sid)
+                    self._delete_saved_session(db, sid)
+            if session and session.owner == principal["id"] and (
+                    session.durable if any_scope else not session.durable and session.origin == mid):
+                del self.sessions[sid]
+        return {"cleared": True}
+
+    @staticmethod
+    def _delete_saved_session(db, sid):
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute("DELETE FROM records WHERE kind=? AND id=?", (SESSION_KIND, sid))
+        db.execute("DELETE FROM records WHERE kind=? AND id>? AND id<?",
+                   (TURN_KIND, sid + ":", sid + ";"))
+
+    @staticmethod
+    def _purge_source_turns(db, mid, project, segment_id=None, revision=None):
+        db.execute("PRAGMA secure_delete=ON")
+        db.execute(
+            """UPDATE records SET data=json_set(data,'$.status','forgotten','$.source','',
+                 '$.topic','','$.answer','','$.citations',json('[]'),
+                 '$.coverage',json('[]'),'$.uncertainty',json('[]'),
+                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','')
+               WHERE kind=? AND json_extract(data,'$.project')=?
+                 AND EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
+                            WHERE json_extract(ref.value,'$.meeting_id')=?
+                            AND (? IS NULL OR (json_extract(ref.value,'$.segment_id')=?
+                            AND json_extract(ref.value,'$.revision')=?)))""",
+            (TURN_KIND, project, mid, segment_id, segment_id, revision),
+        )
+
+    def purge_segment(self, db, mid, project, segment_id, revision):
+        self._purge_source_turns(db, mid, project, segment_id, revision)
+
+    def purge_meeting(self, db, mid, project):
+        """Run inside the meeting deletion fence. In-flight readers must recheck it."""
+        self._purge_source_turns(db, mid, project)
+        db.execute(
+            """UPDATE records SET data=json_set(data,'$.meeting_id',NULL,'$.meeting_binding',NULL,'$.title','问 Vera')
+               WHERE kind=? AND json_extract(data,'$.project')=? AND json_extract(data,'$.meeting_id')=?""",
+            (SESSION_KIND, project, mid),
+        )
+        db.execute(
+            """UPDATE records SET data=json_set(data,'$.meeting_id',NULL)
+               WHERE kind=? AND json_extract(data,'$.project')=? AND json_extract(data,'$.meeting_id')=?""",
+            (TURN_KIND, project, mid),
+        )
+
+    def forget_meeting(self, mid):
+        with self.lock:
+            for sid, session in list(self.sessions.items()):
+                if session.origin == mid and not session.durable:
+                    del self.sessions[sid]
+                    continue
+                if session.durable and session.origin == mid:
+                    session.origin = None
+                    session.meeting_binding = None
+                for turn_id, turn in session.turns.items():
+                    if (turn.source == mid or mid in turn.source_ids or
+                            any(candidate["meeting_id"] == mid for candidate in turn.candidates) or
+                            any(ref["meeting_id"] == mid for ref in turn.provenance.values())):
+                        session.turns[turn_id] = AskTurn(turn.question, id=turn_id, state="forgotten")
+                    elif turn.scope == mid:
+                        turn.scope = None
+
+    def _check_session(self, session):
+        require(self.sessions.get(session.id) is session, "本场问答已清空", 409, code="ask_session_closed")
+
+    @staticmethod
+    def _grant_key(principal, mid):
+        return principal["id"] + ":" + mid
+
+    def _history_policy(self, db, principal, mid, recipient_id, *, meeting=None):
+        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?",
+                         (GRANT_KIND, self._grant_key(principal, mid))).fetchone()
+        value = json.loads(row[0]) if row else {}
+        default = self._history_default(db, principal)
+        meeting = meeting or self.evidence.check_meeting(db, principal, mid)
+        default_applies = (default.get("recipient_id") == recipient_id and default.get("allowed") and
+                           meeting["state"] == "ended" and meeting.get("mode") != "demo")
+        allowed = (value.get("recipient_id") == recipient_id if value.get("allowed") else
+                   bool(default_applies and not value))
+        version = str(value.get("version", "")) + ":" + str(default.get("version", ""))
+        return version, allowed and not value.get("excluded"), bool(value.get("excluded"))
+
+    def _grant(self, db, principal, mid, recipient_id):
+        return self._history_policy(db, principal, mid, recipient_id)[:2]
+
+    @staticmethod
+    def _history_default(db, principal):
+        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?",
+                         (DEFAULT_GRANT_KIND, principal["id"])).fetchone()
+        return json.loads(row[0]) if row else {}
+
+    def set_history_default(self, db, principal, recipient_id, allowed):
+        self.store._acl(db, principal, principal["project_id"], {"owner"})
+        previous = self._history_default(db, principal)
+        if previous.get("recipient_id") != recipient_id or previous.get("allowed") != allowed:
+            self.store._put(db, DEFAULT_GRANT_KIND, principal["id"], {
+                "recipient_id": recipient_id, "allowed": allowed, "version": uuid4().hex})
+
+    def history_settings(self, principal):
+        with self.settings.lock, self.store.transaction() as db:
+            project = principal["project_id"]
+            self.store._acl(db, principal, project, {"owner"})
+            recipient = self._recipient(db)
+            default = self._history_default(db, principal)
+            meetings = []
+            for m in self.store._all(db, "wb_meeting"):
+                if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
+                    continue
+                _, allowed, excluded = self._history_policy(db, principal, m["id"], recipient["recipient_id"])
+                meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
+                                 "allowed": allowed, "excluded": excluded})
+            return {"recipient": recipient, "default_allowed": bool(default.get("allowed") and
+                    default.get("recipient_id") == recipient["recipient_id"]),
+                    "meetings": sorted(meetings, key=lambda m: m["created_at"], reverse=True)}
+
+    def set_history_grant(self, principal, mid, value):
+        with self.settings.lock, self.store.transaction() as db:
+            self._owned_meeting(db, principal, mid)
+            recipient_id = self._recipient(db)["recipient_id"]
+            require(value.recipient_id == recipient_id, "模型接收方已变更，请重新打开记忆设置", 409)
+            if value.allowed:
+                model = self.settings.current.model
+                require(model.enabled and model.configured, "请先启用文字模型", 409)
+            self.store._put(db, GRANT_KIND, self._grant_key(principal, mid), {
+                "meeting_id": mid, "recipient_id": recipient_id, "allowed": value.allowed and not value.excluded,
+                "excluded": value.excluded, "version": uuid4().hex})
+            return {"allowed": value.allowed and not value.excluded}
+
+    def model_catalog(self, principal):
+        with self.store.transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"owner"})
+        return ask_model_profiles.catalog(self.settings, self.recipient_key)
+
+    def _selected_config(self, turn):
+        try:
+            return ask_model_profiles.select(self.settings, self.recipient_key, *turn.model_choice)
+        except ValueError as error:
+            raise LiveError(str(error), 409, code="ask_model_changed") from None
+
+    def _response(self, turn, include_answer=False):
+        value = {"turn_id": turn.id, "status": turn.state}
+        if turn.source:
+            value["source_meeting_id"] = turn.source
+        if turn.state == "choose":
+            value["candidates"] = turn.candidates
+        elif turn.state in {"local", "forgotten"} or (turn.state == "answered" and include_answer):
+            value.update(answer=turn.answer, uncertainty=turn.uncertainty, citations=turn.citations,
+                         coverage=turn.coverage, meeting_id=turn.scope, scope_explicit=turn.scope_explicit)
+        return value
+
+    def _local(self, principal, session, turn, answer):
+        with self.lock, self.store.transaction() as db:
+            self._check_active(db, principal, session, turn)
+            turn.state, turn.answer = "local", answer
+            self._save_turn(db, principal, session, turn)
+            return self._response(turn)
+
+    def _start(self, session, value):
+        require(all(turn.state != "working" for turn in session.turns.values()), "本场已有问题正在回答", 409)
+        # A new question supersedes unfinished local choices or approval previews.
+        recent = next(reversed(session.turns.values()), None)
+        if recent and (recent.state in {"choose", "approve"} or
+                       session.durable and recent.state == "answered" and not recent.shown):
+            session.turns[recent.id] = AskTurn("", id=recent.id, state="cancelled")
+        scope_explicit = "scope_meeting_id" in value.model_fields_set
+        scope = value.scope_meeting_id if scope_explicit else session.origin
+        turn = AskTurn(value.question.strip(), scope=scope, scope_explicit=scope_explicit, replay=self.replay)
+        turn.model_choice = (value.model_profile_id, value.model_profile_version, value.reasoning_effort)
+        session.turns[turn.id] = turn
+        if len(session.turns) > MAX_TURNS:
+            del session.turns[next(iter(session.turns))]
+        return turn, recent if recent and recent.shown else None
+
+    def ask(self, principal, mid, value, *, any_scope=False):
+        with self.settings.lock, self.lock:
+            session = self._session(principal, mid, value.session_id, any_scope=any_scope)
+            if not any_scope:
+                require("scope_meeting_id" not in value.model_fields_set and not value.use_available,
+                        "请从全局问答调整查找范围", 400)
+            if value.question is not None:
+                require(any_scope or not any((value.model_profile_id, value.model_profile_version, value.reasoning_effort)),
+                        "请从 Vera 会话选择模型", 400)
+                if any_scope:
+                    probe = AskTurn(value.question, model_choice=(value.model_profile_id, value.model_profile_version,
+                                                                 value.reasoning_effort))
+                    probe.model_config = self._selected_config(probe)
+                turn, previous = self._start(session, value)
+                if any_scope:
+                    turn.model_config = probe.model_config
+            else:
+                turn = session.turns.get(value.turn_id)
+                require(turn, "这条问答已过期，请重新提问", 409)
+                if value.cancel:
+                    require(turn.state in {"choose", "approve"}, "本轮已处理", 409)
+                    session.turns[turn.id] = AskTurn("", id=turn.id, state="cancelled")
+                    return {"turn_id": turn.id, "status": "cancelled"}
+                if value.display:
+                    previous = None
+                elif value.meeting_id:
+                    require(turn.state == "choose" and any(m["meeting_id"] == value.meeting_id for m in turn.candidates),
+                            "请从当前问答列出的会议中选择", 409)
+                    turn.source = value.meeting_id
+                    turn.candidates.clear()
+                    turn.state = "working"
+                    previous = None
+                else:
+                    require(turn.state == "approve" and time.monotonic() < turn.expires and
+                            (value.use_available or turn.approval_id == value.approval_id),
+                            "本次授权确认已使用或过期，请重新提问", 409)
+                    if session.durable:
+                        if value.use_available:
+                            turn.citations = [ref for ref in turn.citations
+                                              if ref["meeting_id"] not in turn.pending_sources]
+                            turn.source_ids = [mid for mid in turn.source_ids if mid not in turn.pending_sources]
+                        else:
+                            for mid in turn.pending_sources:
+                                turn.authorized_sources[mid]["mode"] = "once"
+                        turn.authorized_sources = {mid: turn.authorized_sources[mid] for mid in turn.source_ids}
+                        turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
+                        turn.pending_sources.clear()
+                    turn.state = "working"
+                    turn.approval_id = ""
+                    previous = None
+        if value.display:
+            return self._display(principal, session, turn)
+        anchors = [ref.model_dump() for ref in value.source_refs]
+        try:
+            if value.approval_id or value.use_available:
+                if not turn.citations:
+                    return self._local(principal, session, turn, "没有已授权的会议可用于回答本轮问题。")
+                return self._complete(
+                    principal, session, turn,
+                    topic=turn.recall_topic, aliases=turn.recall_aliases,
+                    anchors=turn.user_anchors, memory_anchors=turn.memory_anchors,
+                )
+            if session.durable:
+                if value.meeting_id:
+                    return self._prepare_global(principal, session, turn, [turn.source])
+                return self._scope_global(principal, session, turn, previous, anchors)
+            if value.meeting_id:
+                return self._prepare(principal, session, turn, topic=turn.topic)
+            return self._scope(principal, session, turn, previous, anchors)
+        except LiveError as error:
+            code = error.details.get("code")
+            if (turn.replay and code in {"ask_recall_changed", "ask_replay_archive_changed", "source_revision_stale"}
+                    and not turn.provenance and not turn.replay_reprepared):
+                # At most one fresh preparation, dropping any invalid hint.
+                # Once any payload has been handed off, the result must fail.
+                with self.lock:
+                    fresh = AskTurn(turn.question, id=turn.id, scope=turn.scope, scope_explicit=turn.scope_explicit,
+                                    model_choice=turn.model_choice, model_config=turn.model_config,
+                                    replay=turn.replay, replay_reprepared=True,
+                                    replay_hints_disabled=code == "ask_recall_changed")
+                    session.turns[turn.id] = fresh
+                try:
+                    return self._scope_global(principal, session, fresh, previous, anchors)
+                except Exception:
+                    with self.lock:
+                        if fresh.state == "working":
+                            fresh.state = "failed"
+                    raise
+            with self.lock:
+                if turn.state == "working":
+                    turn.state = "failed"
+            raise
+        except Exception:
+            with self.lock:
+                if turn.state == "working":
+                    turn.state = "failed"
+            raise
+
+    def _scope(self, principal, session, turn, previous, anchors):
+        with self.store.transaction() as db:
+            origin = self._owned_meeting(db, principal, session.origin)
+            aliases = self.wb.memory_preferences.aliases(db, origin["project_id"])
+        direct_history = self.evidence.history_requested(principal, session.origin, turn.question)
+        followup = previous and is_followup(turn.question)
+        history_followup = direct_history and re.fullmatch(
+            r"(?:那(?:么)?[，, ]*)?(?:上(?:一)?次|上一场)(?:是)?(?:怎么(?:定的|决定的|做的)|定了什么)[？?。]?",
+            turn.question)
+        topic = (previous.topic or previous.question) if previous and (followup or history_followup) else ""
+        turn.topic = topic
+        if direct_history:
+            candidates = self.evidence.candidates(principal, session.origin, turn.question, topic=topic, aliases=aliases)
+            if not candidates:
+                return self._local(principal, session, turn, "往期会议中暂未找到对应记录。可以补充会议名称、日期或议题。")
+            if len(candidates) > 1:
+                with self.lock:
+                    self._check_session(session)
+                    turn.state, turn.candidates = "choose", candidates
+                    return self._response(turn)
+            turn.source = candidates[0]["meeting_id"]
+        elif followup and previous.source != session.origin:
+            with self.store.transaction() as db:
+                self._owned_meeting(db, principal, previous.source)
+            turn.source = previous.source
+        else:
+            turn.source = session.origin
+        return self._prepare(principal, session, turn, topic=topic, anchors=anchors,
+                             previous=previous if followup and not direct_history else None)
+
+    def _scope_global(self, principal, session, turn, previous, anchors):
+        project = principal["project_id"]
+        with self.settings.lock, self.store.transaction() as db:
+            self.store._acl(db, principal, project, {"owner"})
+            selected = self._owned_meeting(db, principal, turn.scope) if turn.scope else None
+            aliases, memory_anchors = self._recall(db, principal, session, turn) if not turn.replay else ((), {})
+            if previous and (previous.state != "answered" and not any(
+                             ref.get("transcript_disputed") for ref in previous.provenance.values())
+                             or previous.scope != turn.scope
+                             or previous.scope_explicit != turn.scope_explicit):
+                previous = None
+            if previous:
+                try:
+                    self.evidence.check(db, principal, previous.provenance.values(), check_metadata=False)
+                    self._check_replay_hints(db, principal, session, previous)
+                except LiveError:
+                    previous = None
+        followup = previous is not None and is_followup(turn.question)
+        history_followup = previous is not None and re.fullmatch(
+            r"(?:那(?:么)?[，, ]*)?(?:上(?:一)?次|上一场)(?:是)?(?:怎么(?:定的|决定的|做的)|定了什么)[？?。]?",
+            turn.question)
+        if followup or history_followup:
+            turn.topic = previous.topic or previous.question
+        if followup and turn.replay and previous.replay_hints:
+            with self.settings.lock, self.store.transaction() as db:
+                self._recall_aliases(db, principal, session, turn)
+                followup = all(turn.replay_hints.get(pair) == binding
+                               for pair, binding in previous.replay_hints.items())
+            if not followup:
+                previous = None
+                turn.topic = ""
+                turn.replay_aliases = None
+                turn.replay_anchors = None
+                turn.replay_hints = {}
+        if followup and previous.state == "local" and previous.source_ids:
+            if disputed := self._disputed_answer(principal, session, turn, previous.source_ids):
+                return disputed
+            return self._local(principal, session, turn, "这段依据已更新，请带上议题重新提问。")
+        compare = self.evidence.compares_meetings(principal, turn.question)
+        history = selected is not None and self.evidence.history_requested(principal, turn.scope, turn.question)
+        if turn.scope_explicit and selected and (compare or history):
+            return self._local(principal, session, turn, "当前范围只包含已选会议。请切换到「全部会议」再查询其他会议。")
+        require(not anchors or (selected and not compare and not history), "请先选择引文所在的会议", 400)
+        if selected is None and self.evidence.needs_scope(turn.question):
+            return self._local(principal, session, turn, "请先选择这次想查找的会议，再提交问题。")
+        if anchors:
+            return self._prepare_global(principal, session, turn, [turn.scope], anchors=anchors)
+        if turn.replay:
+            with self.settings.lock, self.store.transaction() as db:
+                aliases, memory_anchors = self._recall(db, principal, session, turn)
+        if compare or (selected is None and not followup):
+            matches, choose = self.evidence.global_candidates(
+                principal, turn.question, origin=selected, topic=turn.topic, aliases=aliases,
+                memory_anchors=memory_anchors)
+        elif history:
+            matches = self.evidence.candidates(principal, turn.scope, turn.question, topic=turn.topic, aliases=aliases,
+                                               memory_anchors=memory_anchors)
+            choose = len(matches) > 1
+        elif followup and previous.source_ids:
+            ids = previous.source_ids
+            return self._prepare_global(principal, session, turn, ids, anchors=anchors, previous=previous)
+        elif selected:
+            return self._prepare_global(principal, session, turn, [turn.scope], anchors=anchors)
+        else:
+            matches, choose = self.evidence.global_candidates(
+                principal, turn.question, topic=turn.topic, aliases=aliases, memory_anchors=memory_anchors)
+        if not matches:
+            return self._local(principal, session, turn, "暂未找到对应的会议记录。可以补充会议名称、日期或议题。")
+        if choose:
+            with self.lock, self.store.transaction() as db:
+                self._check_active(db, principal, session, turn)
+                visible = [entry for entry in matches if self._available_meeting(db, principal, entry["meeting_id"])]
+                require(visible, "候选会议已不可用，请重新提问", 409)
+                turn.state, turn.candidates = "choose", visible
+                return self._response(turn)
+        return self._prepare_global(principal, session, turn, [match["meeting_id"] for match in matches],
+                                    previous=previous if followup else None)
+
+    def _available_meeting(self, db, principal, mid):
+        try:
+            return self._owned_meeting(db, principal, mid)
+        except LiveError as error:
+            if error.status not in {404, 409}:
+                raise
+            return None
+
+    @staticmethod
+    def _coverage(citations):
+        meetings = {}
+        for ref in citations:
+            meetings.setdefault(ref["meeting_id"], {key: ref[key] for key in ("meeting_id", "title", "created_at", "date")})
+        return list(meetings.values())
+
+    def _disputed_answer(self, principal, session, turn, source_ids, citations=(), *, comparing=False):
+        """A transcription disagreement is resolved locally before any dispatch."""
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check_active(db, principal, session, turn)
+            recipient = self._recipient(db, turn.model_config)["recipient_id"]
+            for mid in source_ids:
+                meeting = self._available_meeting(db, principal, mid)
+                if not meeting:
+                    continue
+                version, allowed, excluded = self._history_policy(db, principal, mid, recipient)
+                turn.recipient = recipient
+                own_scope = (self._meeting_binding_matches(session, turn, meeting) if session.durable
+                             else session.origin == mid and self._meeting_allowed(meeting, recipient))
+                if not own_scope and (excluded or not allowed):
+                    continue
+                dispute = self.evidence.disputed(db, meeting, turn.question, turn.topic)
+                if dispute:
+                    strength, ref = dispute
+                    if any(
+                        (candidate["meeting_id"] == mid or not turn.scope and not comparing
+                         and self._history_policy(db, principal, candidate["meeting_id"], recipient)[1:3] == (True, False))
+                        and self.evidence.dispute_relevance(candidate["text"], turn.question, turn.topic) > strength
+                        for candidate in citations
+                    ):
+                        continue
+                    turn.state = "local"
+                    turn.shown = True
+                    turn.answer = "目前无法确认。这段录音的转写有分歧，可以打开出处核对原音。"
+                    turn.citations = [{**ref, "text": "", "transcript_disputed": True}]
+                    turn.source = mid
+                    turn.source_ids = [mid]
+                    turn.recipient = recipient
+                    turn.authorized_sources = {mid: {"mode": "meeting" if own_scope else "grant",
+                                                     "version": self._permission(meeting) if own_scope else version}}
+                    # Keep the source version, not disputed words, in the saved answer.
+                    turn.provenance = {self._source_key(ref): {**ref, "transcript_disputed": True}}
+                    self._save_turn(db, principal, session, turn)
+                    return self._response(turn)
+            return None
+
+    def _prepare_global(self, principal, session, turn, source_ids, *, anchors=(), previous=None):
+        with self.settings.lock, self.store.transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"owner"})
+            aliases, memory_anchors = self._recall(db, principal, session, turn)
+            if len(source_ids) == 1 and not turn.replay and not memory_anchors.get(source_ids[0]):
+                target_mid = source_ids[0]
+                target_meeting = self._available_meeting(db, principal, target_mid)
+                if target_meeting and _is_single_meeting_overview(
+                        turn.question, target_meeting["title"], turn.topic, aliases):
+                    def overview_allowed(mid):
+                        meeting = self._available_meeting(db, principal, mid)
+                        return bool(meeting and (self._meeting_binding_matches(session, turn, meeting) or
+                                                self._grant(db, principal, mid, turn.recipient)[1]))
+                    overview_anchors = self.wb.business_memory.ask_meeting_overview_anchors(
+                        db, principal["project_id"], turn.recipient, target_mid, overview_allowed)
+                    if overview_anchors:
+                        memory_anchors = {**memory_anchors, target_mid: overview_anchors}
+        citations = [
+            ref for mid in source_ids
+            for ref in self.evidence.select(principal, mid, turn.question, topic=turn.topic, aliases=aliases,
+                                            anchor=anchors if mid == turn.scope else (),
+                                            memory_anchor=memory_anchors.get(mid, ()),
+                                            minimize=len(source_ids) > 1)
+        ]
+        comparing = len(source_ids) > 1 and self.evidence.compares_meetings(principal, turn.question)
+        if disputed := self._disputed_answer(principal, session, turn, source_ids, citations, comparing=comparing):
+            return disputed
+        if not citations:
+            return self._local(principal, session, turn, "这场会议的定稿转写里暂时找不到足够依据。可以补充议题后再问。")
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check_active(db, principal, session, turn)
+            self._check_model_config(turn)
+            self.evidence.check(db, principal, citations)
+            recipient = self._recipient(db, turn.model_config)
+            turn.recipient, turn.citations = recipient["recipient_id"], citations
+            turn.recall_topic = turn.topic
+            turn.recall_aliases = tuple(aliases)
+            turn.user_anchors = tuple(anchors)
+            turn.memory_anchors = memory_anchors
+            turn.source_ids = list(dict.fromkeys(ref["meeting_id"] for ref in citations))
+            turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
+            for mid in turn.source_ids:
+                meeting = self._owned_meeting(db, principal, mid)
+                version, allowed, excluded = self._history_policy(db, principal, mid, turn.recipient)
+                if self._meeting_binding_matches(session, turn, meeting):
+                    authorization = {"mode": "meeting", "version": self._permission(meeting)}
+                elif excluded:
+                    continue
+                else:
+                    authorization = {"mode": "grant", "version": version}
+                    if not allowed:
+                        turn.pending_sources.add(mid)
+                turn.authorized_sources[mid] = authorization
+            turn.source_ids = list(turn.authorized_sources)
+            turn.citations = [ref for ref in citations if ref["meeting_id"] in turn.authorized_sources]
+            turn.source = turn.source_ids[0] if len(turn.source_ids) == 1 else ""
+            if not turn.source_ids:
+                turn.state, turn.answer = "local", "这场会议已从往期问答中排除。可在记忆设置中恢复授权。"
+                self._save_turn(db, principal, session, turn)
+                return self._response(turn)
+            if (previous and previous.recipient == turn.recipient
+                    and all(authorization["mode"] != "once"
+                            and authorization == turn.authorized_sources.get(mid)
+                            and mid not in turn.pending_sources
+                            for mid, authorization in previous.authorized_sources.items())):
+                # Follow-up retrieval can use the prior user topic locally.
+                # Only compatible authorizations allow that topic on the wire.
+                turn.model_topic = turn.topic
+            if turn.pending_sources:
+                turn.approval_id = uuid4().hex
+                turn.expires = time.monotonic() + APPROVAL_TTL
+                turn.state = "approve"
+                pending = [ref for ref in turn.citations if ref["meeting_id"] in turn.pending_sources]
+                meetings = self._coverage(pending)
+                return {**self._response(turn), "approval_id": turn.approval_id, "recipient": recipient,
+                        "topic": turn.model_topic, "meetings": meetings, "citations": pending,
+                        "can_use_available": len(turn.source_ids) > len(turn.pending_sources)}
+        return self._complete(principal, session, turn, topic=turn.topic, aliases=aliases, anchors=anchors,
+                              memory_anchors=memory_anchors)
+
+    @staticmethod
+    def _permission(meeting):
+        return (meeting.get("permissions") or {}).get("updated_at")
+
+    def _meeting_allowed(self, meeting, recipient):
+        permissions = meeting.get("permissions") or {}
+        return meeting["data_scope"] == "synthetic" or bool(
+            permissions.get("model") and recipient and permissions.get("model_recipient") == recipient)
+
+    def _allow_origin(self, meeting, recipient):
+        require(self._meeting_allowed(meeting, recipient), "请在会议权限中确认允许本场转写发给当前文字模型", 403)
+
+    def _meeting_binding_matches(self, session, turn, meeting):
+        binding = session.meeting_binding
+        return bool(binding and turn.scope == meeting["id"] and binding["meeting_id"] == meeting["id"]
+                    and binding["recipient"] == turn.recipient and binding["permission"] == self._permission(meeting)
+                    and self._meeting_allowed(meeting, turn.recipient))
+
+    def _recall(self, db, principal, session, turn):
+        self._check_model_config(turn)
+        turn.recipient = self._recipient(db, turn.model_config)["recipient_id"]
+        project = principal["project_id"]
+        if turn.replay:
+            require(turn.recipient == turn.replay.recipient, "回放的模型接收方已变更", 409)
+            if turn.replay_aliases is None or turn.replay_anchors is None:
+                configured = self.wb.memory_preferences.aliases(db, project)
+                replay_anchors = {}
+                if turn.replay.hint_sources and not turn.replay_hints_disabled:
+                    configured_terms = {folded(alias) for alias, _ in configured}
+                    recalled = self._replay_recall(db, principal, session, turn, configured_terms=configured_terms)
+                    hints = {pair: binding for pair, binding in recalled["aliases"].items()
+                             if folded(pair[0]) not in configured_terms}
+                    hints.update(recalled["anchor_bindings"])
+                    turn.replay_hints = hints
+                    replay_anchors = recalled["anchors"]
+                turn.replay_aliases = tuple(configured) + tuple(
+                    pair for pair in turn.replay_hints if not (len(pair) == 2 and pair[0] == "__anchor__"))
+                turn.replay_anchors = replay_anchors
+            return turn.replay_aliases, turn.replay_anchors
+
+        def allowed(mid):
+            meeting = self._available_meeting(db, principal, mid)
+            return bool(meeting and (self._meeting_binding_matches(session, turn, meeting) or
+                                    self._grant(db, principal, mid, turn.recipient)[1]))
+
+        recalled = self.wb.business_memory.ask_recall(
+            db, project, turn.recipient, turn.scope, allowed, turn.question + "\n" + turn.topic)
+        return self.wb.memory_preferences.aliases(db, project) + recalled["aliases"], recalled["anchors"]
+
+    def _recall_aliases(self, db, principal, session, turn):
+        return self._recall(db, principal, session, turn)[0]
+
+    def _replay_grant(self, db, principal, session, turn, mid):
+        # A global hint can come from a meeting outside the answer archive.
+        # It still needs its own current Ask authorization.
+        try:
+            meeting = self.wb._meeting(db, principal, mid)
+        except LiveError as error:
+            if error.status == 404:
+                return None
+            raise
+        if meeting["state"] != "ended":
+            return None
+        if self._meeting_binding_matches(session, turn, meeting):
+            return "meeting", self._permission(meeting)
+        version, allowed, excluded = self._history_policy(db, principal, mid, turn.recipient, meeting=meeting)
+        return ("grant", version) if allowed and not excluded else None
+
+    def _replay_recall(self, db, principal, session, turn, *, configured_terms=None):
+        if configured_terms is None:
+            configured_terms = {folded(alias) for alias, _ in self.wb.memory_preferences.aliases(db, principal["project_id"])}
+        return self.wb.business_memory.ask_replay_recall(
+            db, principal["project_id"], turn.recipient, turn.scope, turn.question + "\n" + turn.topic,
+            as_of=turn.replay.as_of,
+            grant=lambda mid: self._replay_grant(db, principal, session, turn, mid),
+            source_id=turn.replay.hint_source, configured_terms=configured_terms)
+
+    def _replay_hints(self, db, principal, session, turn):
+        recalled = self._replay_recall(db, principal, session, turn)
+        return {**recalled["aliases"], **recalled["anchor_bindings"]}
+
+    def _check_replay_hints(self, db, principal, session, turn):
+        if turn.replay_hints:
+            self._check_model_config(turn)
+            require(self._recipient(db, turn.model_config)["recipient_id"] == turn.recipient,
+                    "模型接收方已变更，请重新提问", 409)
+            current = self._replay_hints(db, principal, session, turn)
+            require(all(current.get(pair) == binding for pair, binding in turn.replay_hints.items()),
+                    "回放的记忆线索已变更", 409, code="ask_recall_changed")
+
+    def _prepare(self, principal, session, turn, *, topic="", anchors=(), previous=None):
+        with self.store.transaction() as db:
+            origin = self._owned_meeting(db, principal, session.origin)
+            aliases = self.wb.memory_preferences.aliases(db, origin["project_id"])
+        history = turn.source != session.origin
+        citations = self.evidence.select(principal, turn.source, turn.question, topic=topic, aliases=aliases,
+                                         anchor=None if history else anchors, minimize=history)
+        if disputed := self._disputed_answer(principal, session, turn, [turn.source], citations):
+            return disputed
+        if not citations:
+            citations = self.evidence.select(principal, turn.source, turn.question, topic=topic, aliases=aliases,
+                                             anchor=None if history else anchors, expanded=True, minimize=history)
+        if not citations:
+            return self._local(principal, session, turn, "这场会议的定稿转写里暂时找不到足够依据。可以补充议题，或粘贴一句相关发言再问。")
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check_session(session)
+            require(session.turns.get(turn.id) is turn, "这条问答的会议已不可用", 409)
+            origin = self._owned_meeting(db, principal, session.origin)
+            self.evidence.check(db, principal, citations)
+            recipient = self._recipient(db)
+            turn.recipient = recipient["recipient_id"]
+            self._allow_origin(origin, turn.recipient)
+            turn.origin_permission = self._permission(origin)
+            turn.citations = citations
+            turn.recall_topic = topic
+            turn.recall_aliases = tuple(aliases)
+            turn.user_anchors = tuple(anchors)
+            if history:
+                turn.grant_id, allowed, excluded = self._history_policy(db, principal, turn.source, turn.recipient)
+                require(not excluded, "这场会议已从往期问答中排除", 403)
+                if not allowed:
+                    self._model()
+                    turn.one_time = True
+                    turn.approval_id = uuid4().hex
+                    turn.expires = time.monotonic() + APPROVAL_TTL
+                    turn.state = "approve"
+                    return {**self._response(turn), "approval_id": turn.approval_id, "recipient": recipient,
+                            "topic": turn.topic,
+                            "meeting": {key: citations[0][key] for key in ("meeting_id", "title", "created_at")},
+                            "citations": citations}
+            elif previous and previous.source == session.origin and previous.recipient == turn.recipient:
+                # Old history is never sent as conversational context. Only a
+                # still-valid local answer with its full transitive basis can be reused.
+                dependencies = list(previous.provenance.values())
+                if self._permission(origin) == previous.origin_permission and len(dependencies) <= 24:
+                    try:
+                        self.evidence.check(db, principal, dependencies)
+                    except LiveError:
+                        pass
+                    else:
+                        turn.context = [{"question": previous.question, "answer": previous.answer}]
+                        turn.dependencies = dependencies
+        return self._complete(principal, session, turn, topic=topic, aliases=aliases, anchors=anchors)
+
+    def _model(self):
+        service = self.settings.current.model
+        model = getattr(getattr(self.wb, "runtime", None), "model", None)
+        require(service.configured and service.enabled and model is not None and model.config == service,
+                "文字模型尚未配置或启用，可在设置中检查", 409)
+        return model
+
+    def _check_model_config(self, turn):
+        if turn.model_config is not None:
+            require(self._selected_config(turn) == turn.model_config, "文字模型配置已变更，请重新选择",
+                    409, code="ask_model_changed")
+        else:
+            self._model()
+
+    @staticmethod
+    def _source_key(source):
+        return (source["meeting_id"], source["segment_id"], source["revision"], source.get("text_start", 0),
+                len(source["text"]))
+
+    def _check_active(self, db, principal, session, turn):
+        self._check_session(session)
+        require(session.turns.get(turn.id) is turn, "这条问答的会议已不可用", 409)
+        if session.durable:
+            self._saved_session(db, principal, session.id)
+            if turn.scope:
+                self._owned_meeting(db, principal, turn.scope)
+        if turn.replay:
+            turn.replay.check()
+        self._check_replay_hints(db, principal, session, turn)
+
+    def _check_global(self, db, principal, session, turn):
+        changed = {"code": "ask_replay_archive_changed"} if turn.replay else {}
+        for mid, authorization in turn.authorized_sources.items():
+            meeting = self._available_meeting(db, principal, mid)
+            require(meeting, "所选会议已不可用，请重新提问", 409, **changed)
+            mode, expected = authorization["mode"], authorization["version"]
+            if mode == "meeting":
+                require(self._meeting_binding_matches(session, turn, meeting) and self._permission(meeting) == expected,
+                        "本场模型授权已变更，请重新提问", 409, **changed)
+            else:
+                version, allowed, excluded = self._history_policy(db, principal, mid, turn.recipient)
+                require(not excluded and version == expected and (allowed or (mode == "once" and time.monotonic() < turn.expires)),
+                        "往期会议授权已变更或失效，请重新提问", 409, **changed)
+
+    def _check(self, db, principal, session, turn):
+        self._check_active(db, principal, session, turn)
+        self._check_model_config(turn)
+        require(self._recipient(db, turn.model_config)["recipient_id"] == turn.recipient,
+                "模型接收方已变更，请重新提问", 409)
+        if session.durable:
+            self._check_global(db, principal, session, turn)
+            self.evidence.check(db, principal, [*turn.citations, *turn.provenance.values()])
+            return
+        origin = self._owned_meeting(db, principal, session.origin)
+        self._allow_origin(origin, turn.recipient)
+        require(self._permission(origin) == turn.origin_permission,
+                "本场模型授权已变更，请重新提问", 409)
+        if turn.source != session.origin:
+            try:
+                self.evidence.check_meeting(db, principal, turn.source)
+            except LiveError as error:
+                if error.status != 404:
+                    raise
+                raise LiveError("所选往期会议已被删除，请重新提问", 409) from None
+            version, allowed, excluded = self._history_policy(db, principal, turn.source, turn.recipient)
+            require(not excluded and version == turn.grant_id and (allowed or (turn.one_time and time.monotonic() < turn.expires)),
+                    "往期会议授权已变更或失效，请重新提问", 409)
+        self.evidence.check(db, principal, [*turn.citations, *turn.dependencies, *turn.provenance.values()])
+
+    def _complete(self, principal, session, turn, *, topic="", aliases=(), anchors=(), memory_anchors=None):
+        if turn.replay_aliases is not None:
+            topic, aliases = turn.topic, turn.replay_aliases
+        if turn.replay_anchors is not None:
+            memory_anchors = turn.replay_anchors
+        with self.settings.lock:
+            self._check_model_config(turn)
+            runtime_model = getattr(getattr(self.wb, "runtime", None), "model", None)
+            if turn.model_config is None or runtime_model and runtime_model.config == turn.model_config:
+                model = self._model()
+                temporary_model = False
+            else:
+                budget = runtime_model.budget if runtime_model else ModelBudget(
+                    limit=self.wb.capabilities.get("model_request_limit") if
+                    self.wb.capabilities.get("model_request_limit") is not None else "unlimited")
+                model = TextModel(budget, turn.model_config)
+                temporary_model = True
+
+        def check(*, dispatch=False):
+            with self.settings.lock, self.lock, self.store.transaction() as db:
+                if turn.model_config is None:
+                    require(self._model() is model, "文字模型配置已变更，请重新提问", 409)
+                self._check(db, principal, session, turn)
+                if dispatch:
+                    for source in [*turn.citations, *turn.dependencies]:
+                        turn.provenance[self._source_key(source)] = source
+
+        if session.durable and not turn.replay and len(turn.source_ids) > 1:
+            meeting_order = {}
+            for source in turn.citations:
+                mid = source["meeting_id"]
+                if mid not in meeting_order:
+                    meeting_order[mid] = (source.get("created_at") or 0, mid)
+            turn.citations.sort(key=lambda source: meeting_order[source["meeting_id"]])
+
+        def run():
+            with self.settings.lock, self.lock, self.store.transaction() as db:
+                self._check(db, principal, session, turn)
+                preferences = self.wb.memory_preferences.model_preferences(
+                    db, principal["project_id"], "answer", [turn.question, *(s["text"] for s in turn.citations)])
+                if not turn.replay:
+                    corrected_terms = self.wb.business_memory.ask_corrected_terms(
+                        db, principal["project_id"], turn.recipient, turn.citations)
+                    if corrected_terms:
+                        existing = preferences.setdefault("preferred_terms", [])
+                        seen_mentioned = {item["mentioned_as"] for item in existing}
+                        for term in corrected_terms:
+                            if term["mentioned_as"] not in seen_mentioned:
+                                seen_mentioned.add(term["mentioned_as"])
+                                existing.append(term)
+            utterances = [{"id": i, "quote": source["text"]}
+                          for i, source in enumerate(turn.citations, start=1)]
+            label_to_title = {}
+            label_to_mid = {}
+            if session.durable:
+                scope = "限定会议" if len(turn.source_ids) == 1 else "多场会议"
+                labels = {}
+                needs_date = bool(
+                    re.search(r"日期|哪天|什么时候|何时|几月|几号|上周|本周|下周|昨天|今天|明天", turn.question)
+                    or _meeting_date(turn.question)
+                )
+                title_counts = {}
+                if not turn.replay:
+                    for mid_title in {s["meeting_id"]: s.get("title") or "" for s in turn.citations}.values():
+                        if mid_title:
+                            title_counts[mid_title] = title_counts.get(mid_title, 0) + 1
+                for utterance, source in zip(utterances, turn.citations):
+                    if turn.replay:
+                        utterance.update(turn.replay.meeting_label(source))
+                    else:
+                        label = labels.setdefault(source["meeting_id"], f"会议{len(labels) + 1}")
+                        utterance["source_label"] = label
+                        label_to_mid[label] = source["meeting_id"]
+                        title = source.get("title") or ""
+                        if title:
+                            label_to_title[label] = (
+                                f"{title}（{source['date']}）"
+                                if title_counts.get(title, 0) > 1 and source.get("date")
+                                else title
+                            )
+                        if source["title"] and (source["title"] in turn.question or _named_meeting(turn.question, source["title"])):
+                            utterance["meeting_title"] = source["title"]
+                        if needs_date:
+                            utterance["meeting_date"] = source["date"]
+            else:
+                scope = "本场" if turn.source == session.origin else "已选往期会议"
+            if turn.replay and turn.replay.dataset.scope == "real":
+                # User-defined names are useful for local retrieval. Only the
+                # frozen archive and public writing options may leave this replay.
+                preferences.pop("preferred_terms", None)
+            content = {"question": turn.question, "scope": scope, "utterances": utterances, **preferences}
+            if turn.context:
+                content["previous_turns"] = turn.context
+            if session.durable and turn.model_topic:
+                content["topic_from_user"] = turn.model_topic
+            elif not session.durable and turn.source != session.origin and turn.topic:
+                content["topic_from_user"] = turn.topic
+            reply = model.ask_from_meeting(content, request_id=turn.id, before_request=check,
+                                           before_dispatch=lambda: check(dispatch=True),
+                                           **({"observe_dispatch": lambda size: turn.replay.observe_dispatch(
+                                               size, turn.citations, turn.replay_hints)} if turn.replay else {}))
+            return reply, label_to_title, label_to_mid
+
+        try:
+            reply, label_to_title, label_to_mid = run()
+            if session.durable:
+                expand = turn.source and turn.source == turn.scope and turn.authorized_sources[turn.source]["mode"] == "meeting"
+            else:
+                expand = turn.source == session.origin
+            if reply.status == "missing" and expand:
+                expanded = self.evidence.select(
+                    principal, turn.source, turn.question, topic=topic, aliases=aliases,
+                    anchor=anchors, memory_anchor=(memory_anchors or {}).get(turn.source, ()), expanded=True)
+                if expanded and expanded != turn.citations:
+                    turn.citations = expanded
+                    reply, label_to_title, label_to_mid = run()
+        except OutcomeUnknown:
+            raise LiveError("模型请求结果未知。可以手动重新提问", 502) from None
+        except ModelRequestError as exc:
+            raise LiveError(exc.public_message(), 502) from None
+        except (ModelHTTPError, OutputValidationError, ValueError, RuntimeError):
+            raise LiveError("文字模型未能给出有效回答。请检查模型连接和额度，再手动重试", 502) from None
+        finally:
+            if temporary_model:
+                model.close()
+
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check(db, principal, session, turn)
+            if session.durable:
+                turn.coverage = self._coverage(turn.provenance.values())
+            if turn.replay:
+                turn.citations = [turn.citations[index - 1] for index in dict.fromkeys(reply.evidence_ids)]
+            else:
+                turn.citations = _complete_citations(
+                    turn.citations, reply.evidence_ids, reply.short_answer, label_to_mid)
+            turn.answer = _localize_source_labels(reply.short_answer, label_to_title)
+            turn.uncertainty = [_localize_source_labels(reply.gap, label_to_title)] if reply.gap else []
+            turn.state = "answered"
+            return self._response(turn)
+
+    def _display(self, principal, session, turn):
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            require(turn.state == "answered", "这条回答已失效，请重新提问", 409)
+            if session.durable and turn.shown:
+                self._check_active(db, principal, session, turn)
+                self.evidence.check(db, principal, turn.provenance.values(), check_metadata=False)
+            else:
+                self._check(db, principal, session, turn)
+                self._save_turn(db, principal, session, turn)
+            turn.shown = True
+            return self._response(turn, include_answer=True)
+
+    def check_feedback(self, principal, mid, session_id, turn_id, source_meeting_id=None):
+        with self.lock:
+            cached = self.sessions.get(session_id)
+            session = self._session(principal, mid, session_id, any_scope=cached is None or cached.durable)
+            with self.store.transaction() as db:
+                self._owned_meeting(db, principal, mid)
+                require(session.origin == mid, "请在已显示的回答上提交写法反馈", 409)
+                turn = session.turns.get(turn_id)
+                require(turn and turn.shown and turn.state == "answered",
+                        "请在已显示的回答上提交写法反馈", 409)
+                self.evidence.check(db, principal, turn.provenance.values(), check_metadata=False)
+                source_meetings = {ref["meeting_id"] for ref in turn.provenance.values()}
+                require(source_meetings, "这轮回答没有可用于反馈的来源", 409)
+                if source_meeting_id is None and len(source_meetings) == 1:
+                    source_meeting_id = next(iter(source_meetings))
+                require(source_meeting_id in source_meetings, "反馈来源与这轮回答不一致", 409)
+                return source_meeting_id

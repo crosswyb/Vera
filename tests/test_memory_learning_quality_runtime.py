@@ -1,0 +1,560 @@
+"""Exercise the direct full-meeting and chapter map-reduce learning pipeline against loopback model and SQLite."""
+
+import tempfile
+import threading
+import time
+import unittest
+from collections import Counter
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+from live.meeting_archive import SUMMARY_REVISION_RECORD
+from live.memory_learning_quality import contains_credential_instruction, surface_conflict
+from live.model_transport import ModelHTTPError
+from live.provider_settings import ModelService
+from live.source_reader import Researcher
+from live.store import LiveError
+from live.workbench_contracts import NewMeeting, SummaryRevisionVersion, TranscriptCorrection, Utterance
+from live.workbench_runtime import LearningQuote, WorkbenchRuntime, learning_entries, learning_nominations
+from live_api import create_app
+from tests.test_workbench_ask_session import CaptureModel
+
+
+OPENING = "星桥项目的归档口径确认，星桥项目先做校验，后做归档。"
+LATER = "星桥项目的交付流程最终改为先做归档，再做校验。"
+MATERIAL = "星桥项目的归档由交付组登记归档清单。"
+
+
+def draft(text, refs, *, key="归档口径", scope="", subject="星桥项目", kind="rule",
+          change="new", confidence="explicit", details=None):
+    item = {"kind": kind, "subject": subject, "key": key, "text": text, "scope": scope,
+            "confidence": confidence, "change": change, "evidence_ids": refs}
+    if details is not None:
+        item["details"] = details
+    return item
+
+
+def evidence_id(prompt, text):
+    return next((segment["id"] for segment in prompt.get("segments", [])
+                 if segment.get("text") == text and "id" in segment), None)
+
+
+class MemoryQualityRuntimeTest(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.model = ThreadingHTTPServer(("127.0.0.1", 0), CaptureModel)
+        self.model.calls, self.model.on_call = [], self.fixture_reply
+        self.model_reply = self.default_reply
+        worker = threading.Thread(target=self.model.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(self.model.server_close)
+        self.addCleanup(self.model.shutdown)
+        env = {"ZSJH_LIVE_MODEL_ENDPOINT": f"http://127.0.0.1:{self.model.server_port}",
+               "ZSJH_LIVE_MODEL_PROVIDER": "openai_compatible", "ZSJH_LIVE_MODEL_NAME": "fixture-model",
+               "ZSJH_LIVE_MODEL_API_KEY": "fixture-key", "ZSJH_ALLOW_LOOPBACK_PROVIDER": "true",
+               "ZSJH_WB_MODEL_APPROVED": "true", "ZSJH_WB_MODEL_REQUEST_LIMIT": "unlimited"}
+        self.addCleanup(patch.stopall)
+        patch.dict("os.environ", env, clear=True).start()
+        app = create_app(root / "test.sqlite", {"TESTING": True, "WORKBENCH_ROOT": root / "meetings",
+                         "WORKBENCH_SETTINGS_PATH": root / "providers.json",
+                         "WORKBENCH_CAPABILITIES": {"memory_learning_quality_trial": True}})
+        self.wb = app.extensions["workbench"]
+        self.store = self.wb.store
+        self.store.seed(fixture=True)
+        self.owner = self.store.authenticate("fixture-owner-0")
+        self.runtime = WorkbenchRuntime.configured(self.wb)
+        self.addCleanup(self.runtime.close)
+        self.agent = self.runtime.principals()[0]
+        self.memory = self.wb.business_memory
+        self.recipient = self.runtime._recipient_for(self.runtime.model)
+        self.memory.configure(self.owner, self.recipient, True)
+
+    def meeting(self, transcripts):
+        mid = self.wb.create(self.owner, NewMeeting(title="合成会议", data_scope="synthetic"))["id"]
+        for text in transcripts:
+            self.wb.utterance(self.owner, mid, Utterance(text=text))
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting.update(state="ended", ended_at=time.time(), summary={"state": "local_only"})
+            self.wb._save(db, meeting)
+        self.memory.backfill(self.owner, self.recipient, [mid])
+        return mid
+
+    def fixture_reply(self, prompt):
+        return self.model_reply(prompt)
+
+    @staticmethod
+    def default_reply(prompt):
+        later_ref = evidence_id(prompt, LATER)
+        opening_ref = evidence_id(prompt, OPENING)
+        material_ref = evidence_id(prompt, MATERIAL)
+        if later_ref:
+            details = [{"text": MATERIAL, "evidence_ids": [material_ref]}] if material_ref else None
+            return {"entries": [draft(LATER, [later_ref], key="交付流程", details=details)]}
+        if opening_ref:
+            details = [{"text": MATERIAL, "evidence_ids": [material_ref]}] if material_ref else None
+            return {"entries": [draft(OPENING, [opening_ref], key="归档口径", details=details)]}
+        return {"entries": []}
+
+    def tick(self):
+        work = self.memory.claim(self.agent, self.recipient)
+        if work:
+            self.runtime._learn(self.agent, work, self.runtime.model)
+        return work
+
+    def drain(self):
+        for _ in range(32):
+            if self.tick() is None:
+                return
+        self.fail("Learning did not settle")
+
+    def rows(self):
+        return self.memory.settings(self.owner, self.recipient)["entries"]
+
+    def learning_diagnostics(self, mid):
+        with self.store.transaction() as db:
+            job = self.store._get(db, "wb_business_memory_job", self.owner["project_id"] + ":" + mid)
+        self.assertEqual(job["status"], "done")
+        return job["review_diagnostics"]
+
+    def test_learning_normalizes_rewritten_subject_to_the_quoted_project(self):
+        quote = LearningQuote(id=1, quote="星桥项目的交付流程确认先做归档，再做校验。")
+        raw = {"entries": [draft(quote.quote, [1], key="交付流程") | {"subject": "星桥交付流程"}]}
+        entries = learning_entries(raw, {1: quote}, strict=True)
+        self.assertEqual([entry.subject for entry in entries], ["星桥项目"])
+
+    def test_learning_preserves_a_quoted_mixed_language_object_span(self):
+        quote = LearningQuote(id=1, quote="场景-FDE负责理解交付产品，不负责一般实施对接。")
+        raw = {"entries": [draft(quote.quote, [1], key="岗位边界") | {"subject": "场景 FDE"}]}
+        entries = learning_entries(raw, {1: quote}, strict=True)
+        self.assertEqual([entry.subject for entry in entries], ["场景-FDE"])
+
+    def test_learning_rejects_when_no_core_anchor_is_quoted(self):
+        quote = LearningQuote(id=1, quote="星桥项目的交付流程确认先做归档，再做校验。")
+        raw = {"entries": [draft(quote.quote, [1], key="发射窗口") | {
+            "subject": "月面基地", "aliases": ["火星预算"]
+        }]}
+        self.assertEqual(learning_entries(raw, {1: quote}, strict=True), [])
+
+    def test_learning_rejects_another_project_with_the_same_topic_or_alias(self):
+        quote = LearningQuote(id=1, quote="星桥项目的交付流程确认先做归档，再做校验。")
+        for subject, aliases in (("南岬交付流程", []), ("南岬项目", ["星桥项目"])):
+            with self.subTest(subject=subject):
+                raw = {"entries": [draft(quote.quote, [1], key="交付流程") | {
+                    "subject": subject, "aliases": aliases
+                }]}
+                self.assertEqual(learning_entries(raw, {1: quote}, strict=True), [])
+
+    def test_collection_keeps_a_minimal_nomination_for_reviewer_normalization(self):
+        quote = LearningQuote(id=1, quote=OPENING)
+        raw = {"entries": [{"kind": "rule", "text": OPENING, "evidence_ids": [1]}]}
+        nominations = learning_nominations(raw, {1: quote})
+        self.assertEqual(len(nominations), 1)
+        self.assertEqual((nominations[0].subject, nominations[0].key), ("", ""))
+
+    def test_one_malformed_nomination_does_not_discard_valid_candidates(self):
+        quote = LearningQuote(id=1, quote=OPENING)
+        raw = {"entries": [
+            {"kind": "term", "text": "星桥项目使用归档口径。", "evidence_ids": [999]},
+            {"kind": "rule", "text": OPENING, "evidence_ids": [1]},
+        ]}
+        counts = Counter()
+        nominations = learning_nominations(raw, {1: quote}, counts=counts)
+        self.assertEqual([item.text for item in nominations], [OPENING])
+        self.assertEqual(counts["returned"], 2)
+
+    def test_future_intent_is_not_published_as_a_confirmed_rule(self):
+        self.assertTrue(surface_conflict(
+            "海南承担的流程型场景扩大到利润计划。",
+            "", "将来这个计划需要重新考虑。", confirmed=True))
+        self.assertFalse(surface_conflict(
+            "后续将重新考虑利润计划。",
+            "", "将来这个计划需要重新考虑。", confirmed=True))
+
+    def test_learning_trial_leaves_active_detection_and_verification_requests_identical(self):
+        self.meeting([OPENING])
+        self.drain()
+        self.assertEqual([entry["text"] for entry in self.rows()], [OPENING])
+
+        mid = self.wb.create(self.owner, NewMeeting(title="合成实时验证", data_scope="synthetic"))["id"]
+        utterance = "星桥项目本场需要核对归档记录。"
+        self.wb.utterance(self.owner, mid, Utterance(text=utterance))
+        self.wb.capabilities["debounce_seconds"] = 0
+        detection = self.wb.coordinator_work(self.agent, lane="realtime")
+        segment = detection["segments"][0]
+        question = {"title": "星桥项目需要查什么记录？", "evidence_need": "internal",
+                    "discussion_context": [
+                        {"text": utterance, "segment_id": segment["id"], "revision": segment["revision"]}]}
+        verification = {"meeting": detection["meeting"], "question": question}
+        researcher = Researcher(None, self.runtime.model)
+        self.model.payloads = []
+        self.model_reply = lambda prompt: CaptureModel.reply(prompt) if "utterances" in prompt else {"actions": []}
+        with (patch.object(self.runtime, "_with_memory") as recall,
+              patch.object(self.wb, "commit_detection") as commit,
+              patch.object(self.wb, "stage"), patch.object(self.wb, "progress"),
+              patch.object(self.wb, "finish") as finish):
+            for enabled in (False, True):
+                self.wb.capabilities["memory_learning_quality_trial"] = enabled
+                self.runtime._coordinate(self.agent, detection)
+                self.runtime._research(self.agent, verification, researcher)
+            recall.assert_not_called()
+            self.assertEqual((commit.call_count, finish.call_count), (2, 2))
+        first_detection, first_verification, second_detection, second_verification = self.model.payloads
+        self.assertEqual(first_detection, second_detection)
+        self.assertEqual(first_verification, second_verification)
+
+    def test_direct_extract_blocks_credential_derivation_rules(self):
+        examples = (
+            ("星桥项目的演示密码为演示编号加测试后缀。", True),
+            ("星桥项目的演示密码就是测试账号的编号。", True),
+            ("星桥项目密码使用双因素验证。", False),
+        )
+        for quote, credential in examples:
+            with self.subTest(quote=quote):
+                mid = self.meeting([quote])
+                self.model_reply = lambda prompt, q=quote: (
+                    {"entries": [draft(q, [evidence_id(prompt, q)], key="演示登录")]}
+                    if evidence_id(prompt, q) else {"entries": []}
+                )
+                self.drain()
+                self.assertEqual(quote in {row["text"] for row in self.rows()}, not credential)
+                diagnostics = self.learning_diagnostics(mid)
+                if credential:
+                    self.assertEqual(diagnostics["rejected"].get("credential_instruction"), 1)
+                else:
+                    self.assertEqual(diagnostics["accepted"], 1)
+        self.assertFalse(contains_credential_instruction("密码由系统管理", "密码为机密"))
+
+    def test_direct_extract_blocks_unresolved_pronoun_references(self):
+        mid = self.meeting([OPENING])
+        self.model_reply = lambda prompt: {
+            "entries": [draft("星桥项目的归档口径由对方先校验，再归档。", [evidence_id(prompt, OPENING)])]
+        }
+        self.drain()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.learning_diagnostics(mid)["rejected"].get("unresolved_reference"), 1)
+
+    def test_direct_extract_accepts_equivalent_unit_spelling_in_single_call(self):
+        statement = "星桥项目浓度超过30毫克每升时由质检组复测。"
+        equivalent = statement.replace("毫克每升", "mg/L")
+        self.meeting([statement])
+        self.model_reply = lambda prompt: {
+            "entries": [draft(equivalent, [evidence_id(prompt, statement)], key="浓度")]
+        }
+        self.drain()
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual([row["text"] for row in self.rows()], [equivalent])
+
+    def test_direct_extract_cannot_change_grounded_quantity_unit_or_comparator(self):
+        statement = "星桥项目浓度超过 30 毫克每升时由质检组复测。"
+        for wrong in (statement.replace("毫克每升", "g/L"), statement.replace("毫克每升", "Mg/L"),
+                      statement.replace("毫克每升", "mg/kg"), statement.replace("30", "31"),
+                      statement.replace("超过", "低于")):
+            with self.subTest(wrong=wrong):
+                mid = self.meeting([statement])
+                self.model_reply = lambda prompt, w=wrong: {
+                    "entries": [draft(w, [evidence_id(prompt, statement)], key="浓度")]
+                }
+                self.drain()
+                self.assertEqual(self.learning_diagnostics(mid)["rejected"].get("quantity_mismatch"), 1)
+                self.assertEqual(self.rows(), [])
+
+    def test_project_mismatch_guardrail_allows_generic_project_mentions_when_subject_is_quoted(self):
+        quote = "星桥项目确认这个项目第一期由交付组负责归档。"
+        mid = self.meeting([quote])
+        self.model_reply = lambda prompt: {
+            "entries": [draft("星桥项目第一期由交付组负责归档。", [evidence_id(prompt, quote)],
+                              subject="星桥项目", key="一期归档")]
+        }
+        self.drain()
+        self.assertEqual(len(self.rows()), 1)
+        self.assertEqual(self.learning_diagnostics(mid)["rejected"], {})
+
+        mismatch_mid = self.meeting(["星桥项目确认第一期由交付组负责归档。"])
+        self.model_reply = lambda prompt: {
+            "entries": [draft("南岬项目第一期由交付组负责归档。",
+                              [evidence_id(prompt, "星桥项目确认第一期由交付组负责归档。")],
+                              subject="南岬项目", key="一期归档")]
+        }
+        self.drain()
+        self.assertEqual(self.learning_diagnostics(mismatch_mid)["rejected"].get("project_mismatch"), 1)
+
+    def test_direct_extract_rejects_reversed_order_semantic_conflict(self):
+        mid = self.meeting([OPENING])
+        self.model_reply = lambda prompt: {
+            "entries": [draft("星桥项目先归档，再校验。", [evidence_id(prompt, OPENING)])]
+        }
+        self.drain()
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.learning_diagnostics(mid)["rejected"].get("semantic_conflict"), 1)
+
+    def test_memory_phase_effort_is_request_scoped_for_configured_go_model(self):
+        config = ModelService(provider="openai_compatible", base_url="https://opencode.ai/zen/go/v1",
+                              name="deepseek-v4.1-flash", thinking="disabled")
+        collect = config.payload("system", {}, memory_phase="collect")
+        review = config.payload("system", {}, memory_phase="review")
+        self.assertEqual(collect["thinking"], {"type": "disabled"})
+        self.assertEqual((review["thinking"], review["reasoning_effort"]), ({"type": "enabled"}, "high"))
+        self.assertNotIn("thinking", config.payload("system", {}, detection=True))
+        self.assertEqual(config.thinking, "disabled")
+
+    def test_malformed_or_rate_limited_direct_extract_is_not_an_empty_success(self):
+        for error, reason in ((None, "invalid_output"), (ModelHTTPError(429), "request_failed")):
+            with self.subTest(reason=reason):
+                mid = self.meeting([OPENING])
+
+                def respond(_system, _prompt, **kwargs):
+                    kwargs["before_dispatch"]()
+                    if error:
+                        raise error
+                    return {"not_entries": "bad"}
+
+                with patch.object(self.runtime.model, "call", side_effect=respond) as call:
+                    self.drain()
+                self.assertEqual(call.call_count, 1 if error else 2)
+                with self.store.transaction() as db:
+                    job = self.store._get(db, "wb_business_memory_job", self.owner["project_id"] + ":" + mid)
+                self.assertEqual((job["status"], job["error"]), ("failed", reason))
+                self.assertEqual(self.rows(), [])
+
+    def test_publication_reports_unsupported_date_separately(self):
+        statement = "星桥项目统一按月归档交付记录。"
+        mid = self.meeting([statement])
+        self.model_reply = lambda prompt: {
+            "entries": [draft(statement, [evidence_id(prompt, statement)]) | {"effective_on": "2099-05-01"}]
+        }
+        self.drain()
+        diagnostics = self.learning_diagnostics(mid)
+        self.assertEqual(diagnostics["publication"].get("effective_date_not_supported"), 1)
+        self.assertEqual(self.rows(), [])
+
+    def test_old_empty_run_can_be_rechecked_without_automatic_dispatch(self):
+        mid = self.meeting([OPENING])
+        self.model_reply = lambda _: {"entries": []}
+        self.drain()
+
+        def can_relearn():
+            return next(row["can_relearn"] for row in self.memory.settings(self.owner, self.recipient)["sources"]
+                        if row["meeting_id"] == mid)
+
+        self.assertFalse(can_relearn())
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            old = self.store._get(db, "wb_business_memory_job", key)
+            old["review_diagnostics"].pop("collection")
+            self.store._put(db, "wb_business_memory_job", key, old)
+        self.assertTrue(can_relearn())
+        self.assertIsNone(self.tick())
+        self.model_reply = self.default_reply
+        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.drain()
+        self.assertFalse(can_relearn())
+        self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+
+    def test_unstarted_older_trial_job_requires_explicit_relearning(self):
+        mid = self.meeting([OPENING])
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            old = self.store._get(db, "wb_business_memory_job", key)
+            old.pop("review_pipeline")
+            old.update(processed=1, cursor=old["last_seq"], candidates=[{"draft": "legacy draft"}])
+            self.store._put(db, "wb_business_memory_job", key, old)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.assertEqual(self.tick()["phase"], "direct_extract")
+        self.drain()
+        self.assertEqual([entry["text"] for entry in self.rows()], [OPENING])
+
+    def test_opposite_orders_for_distinct_projects_do_not_conflict(self):
+        first = "星桥甲项目确认交付流程先做校验，再做归档。"
+        second = "星桥乙项目确认交付流程先做归档，再做校验。"
+        self.meeting([first, second])
+        self.model_reply = lambda prompt: {
+            "entries": [
+                draft(text, [ref], key="交付流程", subject=subject)
+                for text, subject in ((first, "星桥甲项目"), (second, "星桥乙项目"))
+                if (ref := evidence_id(prompt, text))
+            ]
+        }
+        self.drain()
+        self.assertEqual({entry["text"] for entry in self.rows()}, {first, second})
+
+    def test_explicit_replacement_with_changed_equipment_count_supersedes_old_count(self):
+        earlier = "星桥项目演示部署确认使用两台虚拟机。"
+        later = "星桥项目演示部署最终改为使用三台虚拟机。"
+        separate = "星桥项目演示部署值班负责人最终改为交付组。"
+        self.meeting([earlier, later, separate])
+        self.model_reply = lambda prompt: {
+            "entries": [
+                draft(earlier, [evidence_id(prompt, earlier)], key="演示部署", change="new"),
+                draft(later, [evidence_id(prompt, later)], key="演示部署", change="replace"),
+                draft(separate, [evidence_id(prompt, separate)], key="演示部署", change="replace"),
+            ]
+        }
+        self.drain()
+        self.assertEqual({entry["text"] for entry in self.rows()}, {later, separate})
+
+    def test_transcript_only_is_not_delayed_by_pending_minutes(self):
+        mid = self.meeting([OPENING])
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting["summary"] = {"state": "pending"}
+            self.wb._save(db, meeting)
+        self.assertEqual(self.tick()["phase"], "direct_extract")
+        self.assertEqual(self.model.calls[-1]["summary_hints"], [])
+
+    def test_late_allowed_archive_restarts_definitive_reply_once(self):
+        mid = self.meeting([OPENING])
+        key = self.owner["project_id"] + ":" + mid
+        version = {"version": "initial", "summary_hints": [], "manual_revisions": [], "verification_hints": []}
+        with patch.object(self.wb, "memory_learning_sources", return_value=version):
+            self.memory.backfill(self.owner, self.recipient, [mid], allow_archive_sources=True)
+
+            def refresh_then_reply(prompt):
+                self.model_reply = self.default_reply
+                with self.store.transaction() as db:
+                    version["version"] = "updated"
+                    meeting = self.store._get(db, "wb_meeting", mid)
+                    self.memory.refresh_learning_sources(db, meeting)
+                return self.default_reply(prompt)
+
+            self.model_reply = refresh_then_reply
+            self.assertEqual(self.tick()["phase"], "direct_extract")
+            with self.store.transaction() as db:
+                job = self.store._get(db, "wb_business_memory_job", key)
+                self.assertEqual((job["archive_version"], job["status"], job["processed"]),
+                                 ("updated", "queued", 0))
+            self.drain()
+            self.assertEqual(len(self.rows()), 1)
+
+    def test_withdrawn_revision_invalidates_memory_learned_from_archive(self):
+        self.check_revision_pruning(withdraw=True)
+
+    def test_transcript_correction_erases_memory_dependent_on_invalidated_minutes(self):
+        self.check_revision_pruning(withdraw=False)
+
+    def check_revision_pruning(self, *, withdraw):
+        mid = self.meeting([OPENING, LATER])
+        anchor = "minutes-" + "a" * 24
+        revised = "归档口径需以交付环节最后的确认内容为准。"
+        with self.store.transaction() as db:
+            final = next(segment for segment in self.store._all(db, "wb_segment") if segment["text"] == OPENING)
+            record = {"anchor": anchor, "revision": 1, "text": revised, "withdrawn": False,
+                      "source_refs": [{"segment_id": final["id"], "revision": final["revision"], "quote": OPENING}]}
+            self.store._put(db, SUMMARY_REVISION_RECORD, mid + ":" + anchor, record)
+        self.memory.backfill(self.owner, self.recipient, [mid], allow_archive_sources=True)
+
+        def final_with_revision(prompt):
+            rev_ref = evidence_id(prompt, revised)
+            later_ref = evidence_id(prompt, LATER)
+            if rev_ref and later_ref:
+                return {"entries": [draft(LATER, [later_ref, rev_ref], key="交付流程")]}
+            return {"entries": []}
+
+        self.model_reply = final_with_revision
+        self.drain()
+        self.assertEqual([row["text"] for row in self.rows()], [LATER])
+        self.memory.configure(self.owner, self.recipient, False)
+        key = self.owner["project_id"] + ":" + mid
+        if withdraw:
+            self.wb.edit_summary_revision(self.owner, mid, anchor, SummaryRevisionVersion(expected_revision=1), withdraw=True)
+        else:
+            self.wb.correct_transcript(self.owner, mid, final["id"], TranscriptCorrection(
+                expected_revision=final["revision"], text="星桥项目正在讨论交付归档有何要求。"))
+        with self.store.transaction() as db:
+            self.assertNotIn("candidates", self.store._get(db, "wb_business_memory_job", key))
+            self.assertFalse(any(LATER in entry["text"]
+                                 for entry in self.store._all(db, "wb_business_memory_entry")))
+        self.assertEqual(self.rows(), [])
+
+    def test_archive_authorization_revocation_invalidates_inflight_work_and_preserves_transcript_grant(self):
+        mid = self.meeting([OPENING])
+        self.memory.backfill(self.owner, self.recipient, [mid], allow_archive_sources=True)
+        leased = self.memory.claim(self.agent, self.recipient)
+        self.memory.check_work(self.agent, leased, self.recipient, dispatch=True)
+        state = self.memory.configure(self.owner, self.recipient, True, allow_archive_sources=False)
+        self.assertFalse(state["archive_sources_allowed"])
+        job, = state["sources"]
+        self.assertEqual(job["error"], "outcome_unknown")
+        with self.assertRaises(LiveError):
+            self.memory.check_work(self.agent, leased, self.recipient)
+        self.assertEqual(self.model.calls, [])
+        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.drain()
+        self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+
+    def test_late_archive_cannot_unpause_automatic_opt_out(self):
+        mid = self.meeting([OPENING])
+        key = self.owner["project_id"] + ":" + mid
+        version = {"version": "new", "summary_hints": [], "manual_revisions": [], "verification_hints": []}
+        self.memory.configure(self.owner, self.recipient, True, learn_completed=True)
+        with self.store.transaction() as db:
+            source = self.store._get(db, "wb_business_memory_source", key)
+            source.update(automatic=True, allow_archive_sources=True, archive_version="old")
+            self.store._put(db, "wb_business_memory_source", key, source)
+        self.memory.configure(self.owner, self.recipient, True, learn_completed=False)
+        with patch.object(self.wb, "memory_learning_sources", return_value=version):
+            with self.store.transaction() as db:
+                self.memory.refresh_learning_sources(db, self.store._get(db, "wb_meeting", mid))
+                self.assertEqual(self.store._get(db, "wb_business_memory_job", key)["status"], "paused")
+            self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+
+    def test_exclusion_during_direct_extract_drops_in_flight_reply(self):
+        mid = self.meeting([OPENING])
+
+        def exclude_then_reply(prompt):
+            self.memory.exclude(self.owner, mid, True)
+            return self.default_reply(prompt)
+
+        self.model_reply = exclude_then_reply
+        self.assertEqual(self.tick()["phase"], "direct_extract")
+        self.drain()
+        self.assertEqual(self.rows(), [])
+        with self.store.transaction() as db:
+            key = self.owner["project_id"] + ":" + mid
+            job = self.store._get(db, "wb_business_memory_job", key)
+            self.assertNotIn("candidates", job)
+            self.assertNotIn("reviewed", job)
+
+    def test_live_meeting_pauses_direct_learning_until_meeting_ends(self):
+        mid = self.meeting([OPENING])
+        active_mid = self.wb.create(self.owner, NewMeeting(title="合成实时会议", data_scope="synthetic"))["id"]
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        self.wb.control(self.owner, active_mid, "end")
+        self.drain()
+        self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+
+    def test_legacy_automatic_is_hidden_until_rechecked_without_a_new_grant(self):
+        self.wb.capabilities["memory_learning_quality_trial"] = False
+        mid = self.meeting([OPENING])
+        self.drain()
+        row, = self.rows()
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            grant = self.store._get(db, "wb_business_memory_source", key)["grant_id"]
+        self.wb.capabilities["memory_learning_quality_trial"] = True
+        self.assertEqual(self.rows(), [])
+        self.assertIsNone(self.tick())  # Opening the upgraded app does not replay a completed meeting.
+        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.drain()
+        refreshed, = self.rows()
+        self.assertEqual(refreshed["id"], row["id"])
+        with self.store.transaction() as db:
+            source = self.store._get(db, "wb_business_memory_source", key)
+            self.assertEqual(source["grant_id"], grant)
+            source["permission"] = "superseded-permission"
+            self.store._put(db, "wb_business_memory_source", key, source)
+        self.assertEqual(self.rows(), [])
+        self.assertIsNone(self.tick())
+        with self.store.transaction() as db:
+            self.assertEqual(self.store._get(db, "wb_business_memory_source", key)["grant_id"], grant)
+
+
+if __name__ == "__main__":
+    unittest.main()

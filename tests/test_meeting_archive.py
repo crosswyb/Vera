@@ -7,9 +7,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from live.meeting_archive import distinct_utterances, final_segments, render_summary, render_transcript, transcript_anchor
+from live.meeting_archive import (SUMMARY_REVISION_RECORD, distinct_utterances, final_segments, render_summary,
+    render_transcript, transcript_anchor)
 from live.store import LiveError
-from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, MeetingPermissions, NewMeeting, RecordingStart, Utterance
+from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, MeetingPermissions, NewMeeting,
+    RecordingStart, TranscriptCorrection, Utterance)
 from live.workbench_retention import purge
 from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
 from live_api import create_app
@@ -302,6 +304,130 @@ class MeetingArchiveTest(unittest.TestCase):
         work = self.wb.summary_work(self.agent); self.wb.finish_summary(self.agent, work, self.result(work))
         self.assertEqual(path.read_text(), "用户自己的纪要内容")
         self.assertNotEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["base_files"]["summary"]["path"], m["base_files"]["summary"]["path"])
+
+    def learning_sources(self):
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            return self.wb.memory_learning_sources(db, meeting)
+
+    def test_only_current_structured_minutes_are_learning_hints(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="先完成本机验证。"))
+        self.wb.control(self.owner, self.mid, "end")
+        self.assertEqual(self.learning_sources()["summary_hints"], [])
+        work = self.wb.summary_work(self.agent)
+        result = self.result(work)
+        self.wb.finish_summary(self.agent, work, result=result)
+        current = self.learning_sources()
+        self.assertEqual([hint["text"] for hint in current["summary_hints"]], ["先完成本机验证。"] * 2)
+        path = self.wb.meeting_file(self.owner, self.mid, "summary")["path"]
+        Path(path).write_text("私下改过的磁盘纪要。", encoding="utf-8")
+        self.assertEqual(self.learning_sources(), current)
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary")["content"], "私下改过的磁盘纪要。")
+
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, result={**result, "overview": "只重写了会议概述。"})
+        self.assertEqual(self.learning_sources(), current)
+
+    def test_owner_minutes_revision_is_exact_private_and_separate_from_regeneration(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="先完成本机验证。"))
+        self.wb.control(self.owner, self.mid, "end")
+        work = self.wb.summary_work(self.agent)
+        result = self.result(work)
+        self.wb.finish_summary(self.agent, work, result=result)
+        listing = f"/live/v2/meetings/{self.mid}/summary-revisions"
+        data = self.client.get(listing, headers=self.owner_headers).json
+        point = next(point for point in data["points"] if point["section"] == "decisions")
+        url = listing + "/" + point["anchor"]
+        correction = {"expected_revision": 0, "summary_version": data["summary_version"],
+                      "text": "本机验证只适用于内网环境。"}
+        member = {"Authorization": "Bearer fixture-member-1"}
+        self.assertEqual(self.client.get(listing, headers=member).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=member, json=correction).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json={
+            **correction, "text": point["text"]}).status_code, 400)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json={
+            **correction, "summary_version": "0" * 64}).status_code, 409)
+        saved = self.client.put(url, headers=self.owner_headers, json=correction)
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.json["revision"], 1)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=correction).status_code, 409)
+        self.assertNotIn(correction["text"], str(self.wb.snapshot(self.member, self.mid)))
+        self.assertNotIn(correction["text"], str(self.wb.home(self.member)))
+        self.assertEqual(self.client.get(url + "?revision=1", headers=member).status_code, 403)
+        sources = self.learning_sources()
+        self.assertEqual(len(sources["manual_revisions"]), 1)
+        self.assertEqual(sources["manual_revisions"][0]["text"], correction["text"])
+        self.assertEqual(sources["manual_revisions"][0]["author_id"], self.owner["id"])
+        self.assertEqual([hint["section"] for hint in sources["summary_hints"]], ["topics"])
+
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        self.wb.finish_summary(self.agent, self.wb.summary_work(self.agent),
+                               result={**result, "overview": "另一次整理。"})
+        self.assertEqual(self.learning_sources(), sources)
+        self.assertEqual(self.client.get(url + "?revision=1", headers=self.owner_headers).json["text"], correction["text"])
+        self.assertEqual(self.client.delete(url, headers=self.owner_headers,
+                                           json={"expected_revision": 1}).json["revision"], 2)
+        self.assertEqual(self.client.get(url + "?revision=1", headers=self.owner_headers).status_code, 409)
+        self.assertEqual(self.learning_sources()["manual_revisions"], [])
+        reopened = self.client.get(listing, headers=self.owner_headers).json
+        point = next(point for point in reopened["points"] if point["anchor"] == saved.json["anchor"])
+        self.assertEqual(point["revision"], 2)
+        self.wb.delete_meeting(self.owner, self.mid, self.mid)
+        with self.wb.store.transaction() as db:
+            self.assertFalse(self.wb.store._all(db, SUMMARY_REVISION_RECORD))
+
+    def test_verification_can_only_nominate_current_verbatim_method_evidence(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="核验归档版本时，逐条核对交接清单。一般进度正常。"))
+        self.wb.control(self.owner, self.mid, "end")
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, result=self.result(work))
+        segment = work["segments"][0]
+        quote = "核验归档版本时，逐条核对交接清单。"
+        original = {"segment_id": segment["id"], "revision": segment["revision"], "quote": quote}
+        with self.wb.store.transaction() as db:
+            for index, (ref, flags) in enumerate([
+                (original, {}),
+                (original, {"basis_stale": True}),
+                (original, {"memory_used": {"entries": [{"id": "learned"}]}}),
+                ({**original, "quote": "核验前先删除文档。"}, {}),
+                ({**original, "revision": segment["revision"] + 1}, {}),
+                ({**original, "quote": "一般进度正常。"}, {}),
+            ]):
+                qid = f"verification-{index}"
+                self.wb.store._put(db, "wb_question", qid, {
+                    "id": qid, "meeting_id": self.mid, "state": "completed", "version": 1,
+                    "result": {"answer": "这段模型答案不可作为方法证据。", "meeting_evidence": [ref]},
+                    **flags})
+        self.assertEqual(self.learning_sources()["verification_hints"], [
+            {"text": quote, "source_refs": [original], "question_id": "verification-0", "question_version": 1}
+        ])
+
+    def test_editing_associated_transcript_makes_only_its_minutes_revision_unavailable(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="先完成本机验证。"))
+        self.wb.utterance(self.owner, self.mid, Utterance(text="归档按月保留。"))
+        self.wb.control(self.owner, self.mid, "end")
+        work = self.wb.summary_work(self.agent)
+        first, second = work["segments"]
+        points = [
+            {"text": segment["text"], "source_refs": [{"segment_id": segment["id"], "revision": segment["revision"]}]}
+            for segment in work["segments"]
+        ]
+        self.wb.finish_summary(self.agent, work, result={"topics": points})
+        listing = f"/live/v2/meetings/{self.mid}/summary-revisions"
+        data = self.client.get(listing, headers=self.owner_headers).json
+        for point, revision in zip(data["points"], ("先在隔离的本机环境完成验证。", "归档按自然月保留。")):
+            self.assertEqual(self.client.put(listing + "/" + point["anchor"], headers=self.owner_headers, json={
+                "expected_revision": 0, "summary_version": data["summary_version"], "text": revision
+            }).status_code, 200)
+        self.wb.correct_transcript(self.owner, self.mid, first["id"], TranscriptCorrection(
+            expected_revision=first["revision"], text="先完成远端环境验证。"))
+        changed = self.learning_sources()
+        self.assertEqual(changed["summary_hints"], [])
+        self.assertEqual([row["text"] for row in changed["manual_revisions"]], ["归档按自然月保留。"])
+        statuses = self.client.get(listing, headers=self.owner_headers).json["revisions"]
+        self.assertEqual({row["source_refs"][0]["segment_id"]: row["current_basis"] for row in statuses},
+                         {first["id"]: False, second["id"]: True})
 
     def test_regenerate_reviews_all_content_and_preserves_existing_archive_on_failure(self):
         self.wb.utterance(self.owner, self.mid, Utterance(text="先打开文档。实施组周五核对清单。"))

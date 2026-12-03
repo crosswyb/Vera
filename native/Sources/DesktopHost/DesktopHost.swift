@@ -1,5 +1,7 @@
 import AppKit
 import AudioCore
+import AVFoundation
+import CryptoKit
 import Darwin
 import Foundation
 import UniformTypeIdentifiers
@@ -147,7 +149,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var themePreference = UserDefaults.standard.string(forKey: "themePreference") ?? "system"
     private var layoutPreference = UserDefaults.standard.string(forKey: "layoutPreference") == "b" ? "b" : "a"
     private var densityPreference = UserDefaults.standard.string(forKey: "densityPreference") == "compact" ? "compact" : "comfortable"
-    private var beginningCapture = false { didSet { publishNativeState() } }
+    private var beginningCapture = false {
+        didSet {
+            if beginningCapture { interruptRelisten() }
+            publishNativeState()
+        }
+    }
     private var captureGeneration = 0
     private var pageLoaded = false
     private var captureProblem: String?
@@ -166,7 +173,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let id: String
         let url: URL
         let info: AudioFileInfo
+        let digest: String
     }
+    private var transcriptPlayer: AVAudioPlayer?
+    private var transcriptPlayback: Task<Void, Never>?
+    private var relistenTimer: Timer?
+    private var relistenTask: Task<Void, Never>?
+    private var relistenWorker: FileTranscription?
     private var selectedAudio: SelectedAudio?
     private var selectedAudioError = ""
     private var audioSelectionTask: Task<Void, Never>?
@@ -824,6 +837,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func loadWorkbench(fragment: String? = nil) {
+        if relistenTimer == nil {
+            relistenTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                Task { @MainActor in self?.claimRelistenIfIdle() }
+            }
+            relistenTimer?.tolerance = 5
+        }
         let encoded = String(data: try! JSONSerialization.data(withJSONObject: [ownerToken]), encoding: .utf8)!
         let theme = String(data: try! JSONSerialization.data(withJSONObject: [themePreference]), encoding: .utf8)!
         let layout = String(data: try! JSONSerialization.data(withJSONObject: [layoutPreference]), encoding: .utf8)!
@@ -934,7 +953,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "captureProblem": captureProblem as Any? ?? NSNull(), "captureProblemCode": captureProblemCode as Any? ?? NSNull(),
             "lastMeetingId": lastMeeting as Any? ?? NSNull(),
             "audioFile": selectedAudio.map { ["id": $0.id, "name": $0.info.name,
-                "durationMS": $0.info.durationMS, "bytes": $0.info.bytes] as [String: Any] } as Any? ?? NSNull(),
+                "durationMS": $0.info.durationMS, "bytes": $0.info.bytes, "digest": $0.digest] as [String: Any] } as Any? ?? NSNull(),
         ]
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let encoded = String(data: data, encoding: .utf8) else { return }
@@ -1016,8 +1035,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "workbench", message.webView === webView, isWorkbench(webView.url),
               isWorkbenchFrame(message.frameInfo), let body = message.body as? [String: Any],
-              body.count <= 5, Set(body.keys).isSubset(of: ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference", "densityPreference", "testId"]),
-              let action = body["action"] as? String else { return }
+              body.count <= 5, let action = body["action"] as? String else { return }
+        let allowedKeys: Set<String> = action == "playTranscriptSource"
+            ? ["action", "meetingId", "segmentId", "revision"]
+            : ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
+               "densityPreference", "testId"]
+        guard Set(body.keys).isSubset(of: allowedKeys) else { return }
         guard !updates.installing || action == "requestState" else { return }
         switch action {
         case "requestState": publishNativeState()
@@ -1090,6 +1113,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard let id = body["meetingId"] as? String, validMeetingID(id),
                   let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
             beginFileImport(meeting: id, fileID: fileID, resume: true)
+        case "retranscribeAudioFile":
+            guard let id = body["meetingId"] as? String, validMeetingID(id),
+                  let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
+            beginFileImport(meeting: id, fileID: fileID, replacing: true)
+        case "playTranscriptSource":
+            guard let id = body["meetingId"] as? String, validMeetingID(id),
+                  let segment = body["segmentId"] as? String,
+                  let revision = body["revision"] as? Int else { return }
+            playTranscriptSource(meeting: id, segmentID: segment, revision: revision)
         case "startCapture", "stopCapture":
             guard let id = body["meetingId"] as? String, validMeetingID(id), pageLoaded else { return }
             if action == "startCapture" {
@@ -1602,14 +1634,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         (try await meetingSnapshot(id)["meeting"] as? [String: Any])?["state"] as? String ?? "unknown"
     }
 
-    private func validateCaptureMeeting(_ id: String, inputKind: String = "live") async throws {
+    private func validateCaptureMeeting(_ id: String, inputKind: String = "live", replacing: Bool = false) async throws {
         let homeData = try await request("/live/v2/home")
         guard let home = try JSONSerialization.jsonObject(with: homeData) as? [String: Any],
               let member = home["member"] as? [String: Any], member["role"] as? String == "agent",
               member["enabled"] as? Bool == true, let projectID = member["project_id"] as? String,
               !projectID.isEmpty else { throw DesktopError(message: "本机采音身份不可用，请重新打开应用。") }
         let snapshot = try await meetingSnapshot(id)
-        guard let meeting = snapshot["meeting"] as? [String: Any], meeting["state"] as? String == "active" else {
+        guard let meeting = snapshot["meeting"] as? [String: Any],
+              let state = meeting["state"] as? String, state == "active" || (replacing && state == "ended") else {
             throw DesktopError(message: "当前会议已结束，请新建或选择会议。")
         }
         guard meeting["project_id"] as? String == projectID,
@@ -1629,6 +1662,117 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     @objc private func startCapture() { beginCapture(expectedMeeting: nil) }
+
+    nonisolated private static func audioDigest(_ url: URL) async throws -> String {
+        try await Task.detached(priority: .utility) {
+            let file = try FileHandle(forReadingFrom: url)
+            defer { try? file.close() }
+            var digest = SHA256()
+            var size = 0
+            while let bytes = try file.read(upToCount: 1_048_576), !bytes.isEmpty {
+                size += bytes.count
+                guard size <= 2_000_000_000 else { throw DesktopError(message: "录音已变化，请重新选择。") }
+                digest.update(data: bytes)
+            }
+            return digest.finalize().map { String(format: "%02x", $0) }.joined()
+        }.value
+    }
+
+    private func playTranscriptSource(meeting: String, segmentID: String, revision: Int) {
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ":_-"))
+        guard segmentID.count <= 400, let key = segmentID.addingPercentEncoding(withAllowedCharacters: allowed) else { return }
+        transcriptPlayback?.cancel()
+        transcriptPlayer?.stop()
+        transcriptPlayback = Task {
+            do {
+                let data = try await request("/live/v2/meetings/\(meeting)/transcript/\(key)", owner: true)
+                let snapshot = try await meetingSnapshot(meeting)
+                try Task.checkCancellation()
+                guard let source = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      source["revision"] as? Int == revision,
+                      let recordID = source["recording_id"] as? String,
+                      let start = source["audio_start_ms"] as? Int, let end = source["audio_end_ms"] as? Int,
+                      let info = snapshot["meeting"] as? [String: Any],
+                      let recordings = info["recordings"] as? [[String: Any]],
+                      let record = recordings.first(where: { $0["id"] as? String == recordID }),
+                      let path = record["path"] as? String else {
+                    throw DesktopError(message: "这段原音不可用，请重新查看出处。")
+                }
+                let player = try AVAudioPlayer(contentsOf: meetingFileURL(path, meeting: info))
+                let from = Double(max(0, start - 2000)) / 1000
+                let until = min(player.duration, Double(end + 2000) / 1000)
+                guard Double(end) / 1000 <= player.duration + 0.05, from < until else {
+                    throw DesktopError(message: "原音时间超出录音范围。")
+                }
+                transcriptPlayer = player
+                player.currentTime = from
+                guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
+                defer { player.stop() }
+                try await Task.sleep(for: .seconds(until - from))
+            } catch is CancellationError {
+                return
+            } catch { showNativeError(error.localizedDescription) }
+        }
+    }
+
+    private var canRelisten: Bool {
+        hostReady && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
+            fileTask == nil && speechTestID == nil && fileModelState == "installed"
+    }
+
+    private func interruptRelisten() {
+        relistenTask?.cancel()
+        if let worker = relistenWorker { Task { await worker.cancel() } }
+    }
+
+    private func claimRelistenIfIdle() {
+        guard canRelisten, relistenTask == nil else { return }
+        relistenTask = Task(priority: .utility) { [self] in
+            defer { relistenWorker = nil; relistenTask = nil }
+            guard let claim = try? await request("/internal/live/v2/transcript-relisten/claim",
+                                                  body: Data("{}".utf8), speech: true),
+                  let job = try? JSONSerialization.jsonObject(with: claim) as? [String: Any],
+                  let meeting = job["meeting_id"] as? String, validMeetingID(meeting),
+                  let recording = job["recording_id"] as? String, let lease = job["lease"] as? String,
+                  let start = job["start_ms"] as? Int, let end = job["end_ms"] as? Int,
+                  let from = job["from_ms"] as? Int, let until = job["until_ms"] as? Int,
+                  0 <= from, from <= start, start < end, end <= until, until - from <= 34_000,
+                  canRelisten, !Task.isCancelled else { return }
+            var text = ""
+            do {
+                let snapshot = try await meetingSnapshot(meeting)
+                guard let info = snapshot["meeting"] as? [String: Any],
+                      let records = info["recordings"] as? [[String: Any]],
+                      let record = records.first(where: { $0["id"] as? String == recording }),
+                      ["saved", "partial"].contains(record["state"] as? String ?? ""),
+                      let path = record["path"] as? String, canRelisten, !Task.isCancelled else { return }
+                let url = try meetingFileURL(path, meeting: info)
+                let worker = FileTranscription()
+                relistenWorker = worker
+                worker.onEvent = { [weak self] event in
+                    guard self?.canRelisten == true, !Task.isCancelled else { throw CancellationError() }
+                    guard event.type == "transcript.final", let a = event.audioStartMS,
+                          let b = event.audioEndMS, a >= max(0, start - 120), b <= end + 120,
+                          a < end, b > start, let words = event.text else { return }
+                    text.append(words)
+                    if text.count > 5000 { throw DesktopError(message: "复听未能定位到这句原话。") }
+                }
+                let timeout = Task {
+                    try await Task.sleep(for: .seconds(45))
+                    await worker.cancel()
+                }
+                defer { timeout.cancel() }
+                try await worker.run(url: url, meetingID: meeting, epoch: lease, localWindowMS: from..<until)
+            } catch {
+                text = ""
+            }
+            guard canRelisten, !Task.isCancelled else { return }
+            if let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text]) {
+                _ = try? await request("/internal/live/v2/meetings/\(meeting)/transcript-relisten/finish",
+                                       body: body, speech: true)
+            }
+        }
+    }
 
     private func chooseAudioFile() {
         guard hostReady, activeMeeting == nil, !beginningCapture, let window else {
@@ -1650,7 +1794,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     let info = try await AudioFileInfo.inspect(url)
                     try Task.checkCancellation()
                     guard info.name.count <= 255 else { throw DesktopError(message: "文件名过长，请缩短后重试。") }
-                    self.selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info)
+                    let digest = try await Self.audioDigest(url)
+                    try Task.checkCancellation()
+                    self.selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
                 } catch {
                     guard !Task.isCancelled else { return }
                     self.selectedAudioError = error.localizedDescription
@@ -1674,8 +1820,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                       let relative = record["path"] as? String else { throw DesktopError(message: "找不到已保存的录音。") }
                 let url = try meetingFileURL(relative, meeting: source)
                 let info = try await AudioFileInfo.inspect(url)
+                let digest = try await Self.audioDigest(url)
                 guard !Task.isCancelled, activeMeeting == nil, !beginningCapture else { return }
-                selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info)
+                selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
                 selectedAudioError = ""
             } catch {
                 guard !Task.isCancelled else { return }
@@ -1685,8 +1832,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    private func beginFileImport(meeting: String, fileID: String, resume: Bool = false) {
-        guard let selection = selectedAudio, selection.id == fileID, (resume || canImport) else {
+    private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false) {
+        guard let selection = selectedAudio, selection.id == fileID, (resume || replacing || canImport),
+              activeMeeting == nil, !beginningCapture, !replacing || fileModelState == "installed" else {
             selectedAudioError = "所选文件转写服务尚未就绪，或当前已有任务。"; publishNativeState(); return
         }
         beginningCapture = true
@@ -1698,13 +1846,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             var initialSequence = 0
             do {
                 guard try await selectedMeeting() == meeting else { throw DesktopError(message: "会议已切换，请重新导入。") }
-                try await validateCaptureMeeting(meeting, inputKind: "audio_file")
+                try await validateCaptureMeeting(meeting, inputKind: "audio_file", replacing: replacing)
                 guard hostReady, !quitting, try await selectedMeeting() == meeting, activeMeeting == nil else {
                     throw DesktopError(message: "应用状态已变化，请重新导入。")
                 }
                 try await refreshSpeechConfiguration()
                 let info = try await AudioFileInfo.inspect(selection.url)
-                var provider = speechFileProvider
+                var provider = replacing ? "apple_local" : speechFileProvider
                 let registeredData: Data
                 if resume {
                     let snapshot = try await meetingSnapshot(meeting)
@@ -1725,12 +1873,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     }
                     let body = try JSONSerialization.data(withJSONObject: ["import_id": epoch, "file_name": info.name,
                         "duration_ms": info.durationMS, "bytes": info.bytes, "provider": provider,
-                        "settings_revision": speechRevision])
-                    registeredData = try await request("/internal/live/v2/meetings/\(meeting)/audio-import", body: body, speech: true)
+                        "settings_revision": speechRevision, "audio_digest": selection.digest])
+                    let route = replacing ? "audio-import/retranscribe" : "audio-import"
+                    registeredData = try await request("/internal/live/v2/meetings/\(meeting)/\(route)", body: body, speech: true)
                 }
                 registered = true
                 guard let registeredMeeting = try JSONSerialization.jsonObject(with: registeredData) as? [String: Any],
-                      let job = registeredMeeting["audio_import"] as? [String: Any],
+                      let job = registeredMeeting[replacing ? "audio_retranscription" : "audio_import"] as? [String: Any],
                       let relative = job["original_path"] as? String else { throw DesktopError(message: "音频归档位置不可用。") }
                 if let resumeFrom = job["resume_from_ms"] as? Int { startMS = max(0, resumeFrom) }
                 if let resumeCount = job["resume_count"] as? Int { revision = max(1, resumeCount + 1) }
@@ -1741,7 +1890,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 captureFinish = nil; captureFinishMeetingId = meeting
                 activeEpoch = epoch; activeMeeting = meeting; lastMeeting = meeting; captureState = "importing"
                 beginningCapture = false
-                if resume {
+                if replacing {
+                    guard try await Self.audioDigest(destination) == selection.digest else {
+                        throw DesktopError(message: "原始录音内容已变化，保留上一版转写。")
+                    }
+                } else if resume {
                     status = "正在从 \(formatDuration(startMS)) 继续转写…"
                 } else {
                     status = "正在保存原始音频副本…"
@@ -1754,6 +1907,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: part.path)
                         try FileManager.default.moveItem(at: part, to: destination)
                     }.value
+                    guard try await Self.audioDigest(destination) == selection.digest else {
+                        throw DesktopError(message: "选择后录音内容已变化，请重新导入。")
+                    }
                     var recordingEvent = AudioEvent(meetingID: meeting, captureEpoch: epoch, streamID: "archive-\(epoch)",
                         seq: 1, type: "audio.recording", source: .file)
                     recordingEvent.state = "saved"; recordingEvent.audioEndMS = info.durationMS
@@ -1781,9 +1937,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 try Task.checkCancellation()
                 captureState = "stopping"; status = "正在保存完整转写…"
                 let finish = try JSONSerialization.data(withJSONObject: ["import_id": epoch, "state": "completed"])
-                _ = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/finish", body: finish)
-                status = "文件转写已完成，查证可继续进行"
-                captureState = "stopped"; captureFinish = "complete"
+                let response = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/finish", body: finish)
+                let completed = try JSONSerialization.jsonObject(with: response) as? [String: Any]
+                let finalJob = completed?[replacing ? "audio_retranscription" : "audio_import"] as? [String: Any]
+                if finalJob?["state"] as? String == "completed" {
+                    status = "文件转写已完成，查证可继续进行"
+                    captureState = "stopped"; captureFinish = "complete"
+                } else {
+                    status = finalJob?["error"] as? String ?? "无法确认转写是否完成。"
+                    captureState = "error"; captureFinish = "with_gaps"
+                }
             } catch {
                 let cancelled = error is CancellationError || Task.isCancelled
                 if registered, !closing {
@@ -2233,6 +2396,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        relistenTimer?.invalidate()
+        interruptRelisten()
         workbenchConnectionTimeout?.cancel()
         recordingStatusTimer?.invalidate(); replayTask?.cancel()
         updateTask?.cancel(); updateReadinessTask?.cancel()

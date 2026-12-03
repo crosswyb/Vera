@@ -1,0 +1,3427 @@
+"""Personal meeting knowledge and its source-bound learning and use permissions."""
+
+import hashlib
+import json
+import re
+import sqlite3
+import time
+import unicodedata
+from collections import Counter
+from contextlib import closing, nullcontext
+from datetime import date, datetime
+from typing import Annotated, Any, Literal
+from uuid import uuid4
+
+from pydantic import Field, ValidationError, field_validator
+
+from live.detection import utterance_spans
+from live.memory_learning_quality import (
+    CHAPTER_CHARS, DIRECT_MAX_EVIDENCE, DIRECT_MEETING_CHARS,
+    MAX_CANDIDATES, QUALITY_REVISION, REVIEW_CONTEXT_RADIUS, REVIEW_INPUT_CHARS, REVIEW_MAX_FINAL_CUES,
+    REVIEW_PIPELINE, SUMMARY_WAIT_SECONDS,
+    confirmed_order_correction, confirmed_replacement, contains_credential_instruction, group_learning_topics, missing_prerequisite,
+    current_order_conflict, reversed_steps, surface_conflict,
+)
+from live.memory_preferences import folded, mentions
+from live.memory_read_model import build_memory_overview
+from live.source_reader import relevance_terms
+from live.store import LiveError, require
+from live.workbench_contracts import Contract
+
+
+class LearningPaused(LiveError):
+    """The meeting gate returned the lease to the queue before sending."""
+
+
+_SETTINGS = "wb_business_memory_settings"
+_SOURCE = "wb_business_memory_source"
+_JOB = "wb_business_memory_job"
+_ENTRY = "wb_business_memory_entry"
+_FORGOTTEN = "wb_business_memory_forgotten"
+_FINAL_DECISION_CUE = re.compile(
+    r"最终(?:确认|决定|定为)|(?:那|就)按.{1,30}(?:执行|办理)|"
+    r"大家照办|就这么定|(?:大家|各位)(?:就)?(?:按|照).{1,30}(?:走|执行|办)"
+)
+_MODEL_ERROR = {"request_failed", "outcome_unknown", "interrupted", "stopped", "invalid_output", "review_limit"}
+_MAX_CONTEXT_CHARS = 900
+_MAX_INPUT_CHARS = 12000
+_MAX_BATCH_SEGMENTS = 24
+_TOPIC_BATCH_SEGMENTS = 80
+_TOPIC_SCAN_CHARS = 22000
+_MAX_REVIEW_TOPICS = 12
+_LEARNING_CONTEXT_SEGMENTS = 3
+_LEARNING_CONTEXT_CHARS = 1500
+_LEARNING_REVISION = 3
+MAX_LEARNING_ENTRIES = 12
+LEARNING_QUOTE_LIMIT = 500
+_HISTORY_SCAN_PAGE = 24
+_MATCH_SECONDS = 0.035
+_LEASE_SECONDS = 180
+_MAX_MATCH_CANDIDATES = 48
+_MAX_MATCH_ENTRIES = 3
+_MAX_RECALL_CANDIDATES = 192
+_MAX_RECALL_MEETINGS = 4
+_MAX_RECALL_ANCHORS = 4
+_RECALL_COMMON_BIGRAMS = frozenset({
+    "怎么", "如何", "什么", "哪些", "时候", "可以", "需要", "应该", "是否", "有没有",
+    "规则", "口径", "方法", "方式", "做法", "定成", "核验", "验收", "确认", "决定",
+    "项目", "问题", "会议", "讨论", "方案", "要求", "条件", "标准", "情况", "进行",
+    "处理", "安排", "计划",
+})
+_CORRECTED_TERM_STOP_CHARS = frozenset(
+    "不没是的了有在这那为和与或就都也很太更最先再才只还把被让给从到向按对于用光要能会可去来上中下大小多少前后左右"
+)
+
+
+def _recall_query_terms(text):
+    return {
+        term for term in relevance_terms(text)
+        if len(term) >= 2 and term not in _RECALL_COMMON_BIGRAMS
+    }
+
+
+def _recall_match(entry, context, query_terms):
+    """Score a memory entry against the question; returns (score, term_alias_hit)."""
+    subject = (entry.get("subject") or "").strip()
+    key_and_aliases = [word for word in (entry["key"], *entry["aliases"]) if len(word.strip()) >= 2]
+    names = [word for word in (subject, *key_and_aliases) if len(word.strip()) >= 2]
+    term_hit = entry["kind"] == "term" and any(mentions(context, word) for word in names)
+    direct = 0
+    if any(mentions(context, word) for word in key_and_aliases):
+        direct += 8
+    if len(subject) >= 2 and mentions(context, subject):
+        direct += 8
+    entry_text = " ".join(filter(None, (subject, entry.get("key"), entry.get("scope"), entry.get("text"), *entry["aliases"])))
+    overlap = len(query_terms & _recall_query_terms(folded(entry_text)))
+    if direct >= 8 or overlap >= 2:
+        return direct + overlap * 2, term_hit
+    return 0, False
+_NEGATED = re.compile(r"不(?:得|再|能|用|适用|计|看|以|需要|达到|作为|包含|按|满足)|无需|无须|未(?:达到|满足)|\b(?:must not|does not|never)\b")
+_UNRESOLVED_REFERENCE = re.compile(
+    r"我方|对方|咱们|咱方|贵方|你们|他们|这件事|这(?:个|一)事项|那件事|"
+    r"由(?:该|本)(?:项目|试点|事项)主导方(?:负责|牵头)|\b(?:our side|the other side)\b", re.IGNORECASE
+)
+_MEETING_SPECIFIC_SCOPE = re.compile(r"^(?:本次|本场|这次|这场|仅本次|仅本场|this (?:meeting|session|demo)\b)")
+_TYPED_EQUIPMENT_COUNT = re.compile(
+    r"(\d+|[零一二两三四五六七八九十百千万]+)\s*(台|套)\s*(虚拟机|物理机|裸金属服务器|服务器|主机|容器)"
+)
+_MODEL_CODE = r"[a-z]{1,12}[-_]?[0-9][a-z0-9_-]{0,19}"
+_EQUIPMENT_IDENTIFIER = re.compile(rf"(?<![a-z0-9_-]){_MODEL_CODE}(?![a-z0-9_-])")
+_MODEL_COUNT = re.compile(
+    rf"(?<![a-z0-9_-])(?P<model>{_MODEL_CODE})(?![a-z0-9_-])\s*(?:型(?:号)?\s*)?"
+    r"(?:设备\s*)?(?:数量\s*)?(?:共|为|有|使用|采用|用|[:：=])?\s*(?P<count>\d+|[零一二两三四五六七八九十百]+)\s*(?P<unit>[台套])"
+    rf"|(?P<preceding_count>\d+|[零一二两三四五六七八九十百]+)\s*(?P<preceding_unit>[台套])\s*(?P<following_model>{_MODEL_CODE})(?![a-z0-9_-])"
+)
+_COUNT_CHANGE_CUE = re.compile(r"最终(?:确认|改为|定为)|(?:确认|决定|改为|改成|调整为|变更为|定为)(?:使用|采用)?|使用|采用")
+_MEASURED_QUANTITY = re.compile(
+    r"(大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|[<>≤≥=]{1,2})?"
+    r"\s*(-?\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)\s*"
+    r"(毫克每升|微克每升|克每升|毫克/升|微克/升|克/升|(?:[mMμµ])?g/[a-zA-Z0-9]+|"
+    r"兆帕|千帕|帕|[mM][pP][aA]|[kK][pP][aA]|[pP][aA]|摄氏度|°[cC]|℃|毫升|升|千克|毫克|微克|克|公斤|吨|%)"
+    r"(?![a-zA-Z/])"
+)
+_RELATION_EQUIV = {
+    "超过": ">", "高于": ">", "大于": ">", ">": ">",
+    "低于": "<", "小于": "<", "<": "<",
+    "不低于": "≥", "不少于": "≥", "至少": "≥", "大于等于": "≥", ">=": "≥", "≥": "≥",
+    "不高于": "≤", "不超过": "≤", "至多": "≤", "小于等于": "≤", "<=": "≤", "≤": "≤",
+    "等于": "=", "=": "=", "==": "=",
+}
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000}
+_CN_NUMERAL = re.compile(r"[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?")
+_COMPARISON_EXPR = re.compile(
+    r"(大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|[<>≤≥=]{1,2})"
+    r"\s*(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)"
+)
+_CONCENTRATION_UNIT_SPELLINGS = {
+    "mg/l": "毫克每升", "mg/L": "毫克每升", "毫克/升": "毫克每升",
+    "μg/l": "微克每升", "μg/L": "微克每升", "微克/升": "微克每升",
+    "g/l": "克每升", "g/L": "克每升", "克/升": "克每升",
+}
+_MemoryKind = Literal["term", "rule", "verification"]
+_Alias = Annotated[str, Field(min_length=2, max_length=80)]
+
+
+def _parse_cn_int(token):
+    if not token:
+        return None
+    if all(ch in _CN_DIGITS for ch in token):
+        if len(token) == 1:
+            return _CN_DIGITS[token]
+        return int("".join(str(_CN_DIGITS[ch]) for ch in token))
+    total = 0
+    section = 0
+    number = 0
+    has_digit = False
+    for ch in token:
+        if ch in _CN_DIGITS:
+            number = _CN_DIGITS[ch]
+            has_digit = True
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            if not has_digit and unit == 10:
+                number = 1
+            section += number * unit
+            number = 0
+            has_digit = False
+        elif ch == "万":
+            section = (section + number) * 10000
+            total += section
+            section = 0
+            number = 0
+            has_digit = False
+        else:
+            return None
+    return total + section + number
+
+
+def _parse_cn_numeral(token):
+    if "点" in token:
+        whole, frac = token.split("点", 1)
+        if not frac or not all(ch in _CN_DIGITS for ch in frac):
+            return []
+        int_val = _parse_cn_int(whole) if whole else 0
+        if int_val is None:
+            return []
+        return [f"{int_val}.{''.join(str(_CN_DIGITS[ch]) for ch in frac)}"]
+    value = _parse_cn_int(token)
+    if value is None:
+        return []
+    out = [str(value)]
+    if token.endswith("万") and len(token) > 1:
+        prefix = _parse_cn_int(token[:-1])
+        if prefix is not None:
+            out.append(str(prefix))
+    return out
+
+
+def _extract_figures(text):
+    norm = folded(text)
+    figures = set(re.findall(r"\d+(?:\.\d+)?", norm))
+    for match in _CN_NUMERAL.findall(norm):
+        figures.update(_parse_cn_numeral(match))
+    return figures
+
+
+def _normalized_comparisons(text):
+    pairs = set()
+    for op, num in _COMPARISON_EXPR.findall(_claim_text(text)):
+        norm_op = _RELATION_EQUIV.get(op, op)
+        if re.fullmatch(r"\d+(?:\.\d+)?", num):
+            pairs.add((norm_op, num))
+        else:
+            for parsed in _parse_cn_numeral(num):
+                pairs.add((norm_op, parsed))
+    return pairs
+
+
+def _clean(value):
+    return re.sub(r"\s+", " ", value).strip()
+
+
+def _canonical(value):
+    return "".join(char for char in folded(value) if char.isalnum())
+
+
+def _claim_text(value):
+    return _clean(folded(value))
+
+
+def _measured_quantities(value):
+    items = set()
+    norm = unicodedata.normalize("NFKC", value)
+    for relation, number, unit in _MEASURED_QUANTITY.findall(norm):
+        norm_rel = _RELATION_EQUIV.get(relation, relation)
+        norm_unit = _CONCENTRATION_UNIT_SPELLINGS.get(unit, unit)
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", number):
+            items.add((norm_rel, number, norm_unit))
+        else:
+            for parsed in _parse_cn_numeral(number):
+                items.add((norm_rel, parsed, norm_unit))
+    for relation, number in re.findall(
+        r"(大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|[<>≤≥=]{1,2})?"
+        r"\s*百分之\s*(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)",
+        norm,
+    ):
+        norm_rel = _RELATION_EQUIV.get(relation, relation)
+        if re.fullmatch(r"\d+(?:\.\d+)?", number):
+            items.add((norm_rel, number, "%"))
+        else:
+            for parsed in _parse_cn_numeral(number):
+                items.add((norm_rel, parsed, "%"))
+    return items
+
+
+def _model_counts(text):
+    return {(match["model"] or match["following_model"], match["count"] or match["preceding_count"],
+             match["unit"] or match["preceding_unit"]) for match in _MODEL_COUNT.finditer(text)}
+
+
+def _concentration_spellings(value):
+    return _MEASURED_QUANTITY.sub(
+        lambda match: match[0].removesuffix(match[3]) + _CONCENTRATION_UNIT_SPELLINGS.get(match[3], match[3]),
+        unicodedata.normalize("NFKC", value))
+
+
+def _token(value):
+    return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _pairs(value, size=2):
+    return {value[i:i + size] for i in range(len(value) - size + 1)}
+
+
+def _today(stamp=None):
+    return datetime.fromtimestamp(stamp).date().isoformat() if stamp else date.today().isoformat()
+
+
+def _entry_key(project, entry_id):
+    return project + ":" + entry_id
+
+
+def _entry_words(entry):
+    return [entry["subject"], entry["key"], *entry["aliases"]]
+
+
+def _has(word, text):
+    return bool(word and (mentions(folded(text), word) or
+                          not word.isascii() and not re.search(r"[<>≤≥=+%\d]", word)
+                          and len(_canonical(word)) >= 3 and _canonical(word) in _canonical(text)))
+
+
+def _same_equipment_count_claim(left, right):
+    first, second = (_TYPED_EQUIPMENT_COUNT.findall(folded(text)) for text in (left, right))
+    if len(first) != 1 or len(second) != 1 or first[0][0] == second[0][0] or first[0][1:] != second[0][1:]:
+        return False
+    def without_count_or_cue(text):
+        return _canonical(_COUNT_CHANGE_CUE.sub("", _TYPED_EQUIPMENT_COUNT.sub(
+            lambda match: match[2] + match[3], folded(text))))
+    return without_count_or_cue(left) == without_count_or_cue(right)
+
+
+def _date_stated(effective_on, meeting_date, quotes):
+    effective = date.fromisoformat(effective_on)
+    meeting = date.fromisoformat(meeting_date)
+    if effective == meeting:
+        return True
+    words = folded(quotes)
+    for year, month, day in re.findall(r"(?:(\d{4})\s*年\s*)?(\d{1,2})\s*月\s*(\d{1,2})\s*[日起号]",
+                                       words):
+        if (int(year or meeting.year), int(month), int(day)) == (effective.year, effective.month, effective.day):
+            return True
+    if effective_on in words:
+        return True
+    if "下月" in words and effective.day == 1:
+        return (effective.year * 12 + effective.month) - (meeting.year * 12 + meeting.month) == 1
+    return False
+
+
+class MemoryItem(Contract):
+    kind: _MemoryKind
+    subject: str = Field(min_length=2, max_length=80)
+    key: str = Field(min_length=2, max_length=80)
+    text: str = Field(min_length=4, max_length=400)
+    aliases: list[_Alias] = Field(default_factory=list, max_length=6)
+    effective_on: str | None = None
+    scope: str = Field(default="", max_length=120)
+
+    @field_validator("subject", "key", "text")
+    @classmethod
+    def meaningful(cls, value):
+        value = _clean(value)
+        if len(_canonical(value)) < 2 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+            raise ValueError("记忆内容缺少可用文字")
+        return value
+
+    @field_validator("aliases")
+    @classmethod
+    def meaningful_aliases(cls, aliases):
+        return list(dict.fromkeys(_clean(v) for v in aliases if len(_canonical(v)) >= 2))
+
+    @field_validator("effective_on")
+    @classmethod
+    def date_only(cls, value):
+        if value is None:
+            return value
+        parsed = date.fromisoformat(value)
+        if parsed.isoformat() != value:
+            raise ValueError("日期格式应为 YYYY-MM-DD")
+        return value
+
+    @field_validator("scope")
+    @classmethod
+    def clean_scope(cls, value):
+        return _clean(value)
+
+
+class MemoryEdit(MemoryItem):
+    pinned: bool = False
+
+
+def learning_spans(text):
+    """Partition the original text, keeping adjacent sentences together when they fit."""
+    limit = LEARNING_QUOTE_LIMIT
+    if len(text) <= limit:
+        yield 0, len(text)
+        return
+    boundaries = [end for _, end in utterance_spans(text, limit)]
+    boundaries.append(len(text))
+    start = previous = 0
+    for end in boundaries:
+        if end - start > limit and previous > start:
+            yield start, previous
+            start = previous
+        while end - start > limit:
+            yield start, start + limit
+            start += limit
+        previous = end
+    if start < len(text):
+        yield start, len(text)
+
+
+class LearningQuote(Contract):
+    id: int = Field(ge=1)
+    quote: str = Field(min_length=4, max_length=LEARNING_QUOTE_LIMIT)
+    offset: int | None = Field(default=None, ge=0)
+
+    @staticmethod
+    def is_eligible(text):
+        return 4 <= len(text) <= LEARNING_QUOTE_LIMIT and len(_canonical(text)) >= 4
+
+
+class LearningCandidate(MemoryItem):
+    confidence: Literal["explicit", "inferred"]
+    change: Literal["new", "replace", "exception"]
+
+
+class LearnedMemory(LearningCandidate):
+    sources: list[LearningQuote] = Field(min_length=1, max_length=DIRECT_MAX_EVIDENCE)
+
+
+class LearningDraft(LearningCandidate):
+    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=DIRECT_MAX_EVIDENCE)
+
+
+class LearningNomination(Contract):
+    """A low-friction candidate; the reviewer supplies the final normalized fields."""
+
+    kind: _MemoryKind
+    text: str = Field(min_length=4, max_length=240)
+    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=4)
+    subject: str = Field(default="", max_length=80)
+    key: str = Field(default="", max_length=80)
+    aliases: list[_Alias] = Field(default_factory=list, max_length=6)
+    effective_on: str | None = None
+    scope: str = Field(default="", max_length=120)
+    confidence: Literal["explicit", "inferred"] = "inferred"
+    change: Literal["new", "replace", "exception"] = "new"
+
+
+class LearnedNomination(LearningNomination):
+    sources: list[LearningQuote] = Field(min_length=1, max_length=4)
+
+
+class LearningEnvelope(Contract):
+    entries: list[Any] = Field(max_length=MAX_LEARNING_ENTRIES)
+
+
+class LearningResult(LearningEnvelope):
+    entries: list[LearningNomination] = Field(max_length=MAX_LEARNING_ENTRIES)
+
+
+class BusinessMemory:
+    def __init__(self, workbench):
+        self.wb = workbench
+        self.store = workbench.store
+        with self.store.transaction() as db:
+            db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_terms (
+                project TEXT NOT NULL, prefix TEXT NOT NULL, entry_id TEXT NOT NULL,
+                PRIMARY KEY (project,prefix,entry_id))""")
+
+    @staticmethod
+    def _read(db, kind, key):
+        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _delete(db, kind, key):
+        db.execute("DELETE FROM records WHERE kind=? AND id=?", (kind, key))
+
+    @staticmethod
+    def _project_rows(db, kind, project):
+        prefix = project + ":"
+        return [json.loads(row[0]) for row in db.execute(
+            "SELECT data FROM records WHERE kind=? AND id>=? AND id<?",
+            (kind, prefix, project + ";"),
+        )]
+
+    def _owner(self, db, principal):
+        project = principal["project_id"]
+        self.store._acl(db, principal, project, {"owner"})
+        return project
+
+    def _config(self, db, project):
+        return self._read(db, _SETTINGS, project) or {
+            "enabled": False, "recipient_id": "", "epoch": "", "enabled_since": 0,
+            "realtime": False, "history": False, "memory_revision": "", "learning_paused": False,
+        }
+
+    @staticmethod
+    def _permission(meeting):
+        return (meeting.get("permissions") or {}).get("updated_at")
+
+    @staticmethod
+    def _current_model_allowed(meeting):
+        return bool(meeting.get("permissions", {}).get("model"))
+
+    def _source_allowed(self, source, config, meeting):
+        return bool(source and not source.get("excluded") and meeting
+                    and meeting["state"] == "ended" and meeting.get("mode") != "demo"
+                    and source["recipient_id"] == config["recipient_id"]
+                    and source["permission"] == self._permission(meeting))
+
+    def _meeting(self, db, project, mid):
+        meeting = self._read(db, "wb_meeting", mid)
+        return meeting if meeting and meeting["project_id"] == project else None
+
+    @staticmethod
+    def _active(config, recipient_id, *, realtime=False):
+        return bool(config["enabled"] and recipient_id and config["recipient_id"] == recipient_id
+                    and (not realtime or config["realtime"]))
+
+    def _quality_trial(self):
+        return self.wb.capabilities.get("memory_learning_quality_trial") is True
+
+    def _learning_revision(self):
+        return QUALITY_REVISION if self._quality_trial() else _LEARNING_REVISION
+
+    @staticmethod
+    def _revisions_version(archive):
+        if "revisions_version" in archive:
+            return archive["revisions_version"]
+        return _token(json.dumps(archive.get("manual_revisions", ()), sort_keys=True))
+
+    def _archive_sources(self, db, meeting):
+        source = self._read(db, _SOURCE, _entry_key(meeting["project_id"], meeting["id"]))
+        if source and source.get("allow_archive_sources") is True:
+            return self.wb.memory_learning_sources(db, meeting)
+        return {"version": "", "summary_hints": [], "manual_revisions": [], "verification_hints": []}
+
+    def _quality_snapshot(self, db, meeting, config):
+        key = _entry_key(meeting["project_id"], meeting["id"])
+        source = self._read(db, _SOURCE, key) or {}
+        return {**self._snapshot(db, meeting),
+                "archive_version": source.get("archive_version", "initial") if source.get("allow_archive_sources") else "",
+                "corrections_version": config.get("corrections_version", "")}
+
+    def refresh_learning_sources(self, db, meeting, *, invalidated_revisions=()):
+        project, mid = meeting["project_id"], meeting["id"]
+        key = _entry_key(project, mid)
+        config = self._config(db, project)
+        source = self._read(db, _SOURCE, key)
+        if invalidated_revisions:
+            self._strip_source(db, project, mid, summary_revisions=invalidated_revisions)
+            job = self._read(db, _JOB, key)
+            if job and job.get("learning_revision") == QUALITY_REVISION:
+                if job["status"] == "running" and job.get("dispatched"):
+                    self._cancel(db, project, mid, error="outcome_unknown")
+                else:
+                    self._clear_drafts(job)
+                    job.update(lease="", dispatched=False)
+                    if job["status"] == "running":
+                        job["status"] = "queued"
+                    self.store._put(db, _JOB, key, job)
+        if not (source and source.get("allow_archive_sources")):
+            return
+        archive = self._archive_sources(db, meeting)
+        version = archive["version"]
+        if source.get("archive_version") == version:
+            return
+        rev_version = self._revisions_version(archive)
+        job = self._read(db, _JOB, key)
+        revisions_changed = (
+            bool(invalidated_revisions)
+            or (source.get("archive_revisions_version") is not None
+                and source.get("archive_revisions_version") != rev_version)
+            or (source.get("archive_revisions_version") is None and bool(archive.get("manual_revisions")))
+        )
+        if job and job.get("status") == "done" and not revisions_changed:
+            return
+        updated_source = {**source, "archive_version": version, "archive_revisions_version": rev_version}
+        self.store._put(db, _SOURCE, key, updated_source)
+        if (self._quality_trial() and config["enabled"] and job
+                and self._source_allowed(updated_source, config, meeting)):
+            self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config))
+
+    def recheck(self, principal, recipient_id, meeting_ids):
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            config = self._config(db, project)
+            require(self._quality_trial() and self._active(config, recipient_id), "请先启用当前模型的记忆", 409)
+            require(0 < len(meeting_ids) <= 60, "请选择 1～60 场会议", 400)
+            if config.get("learning_paused"):
+                config["learning_paused"] = False
+                self.store._put(db, _SETTINGS, project, config)
+            for mid in dict.fromkeys(meeting_ids):
+                meeting = self._meeting(db, project, mid)
+                key = _entry_key(project, mid)
+                require(self._source_allowed(self._read(db, _SOURCE, key), config, meeting),
+                        "这场会议原有的学习授权已失效", 409)
+                self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config), explicit=True)
+            return self._view(db, project, recipient_id)
+
+    @staticmethod
+    def _clear_drafts(job):
+        for field in ("candidates", "reviewed", "review_index", "manual_cursor", "summary_cursor", "leased_phase",
+                      "topics_grouped", "nomination_count", "topics_unreviewed",
+                      "collection_failure", "review_incomplete", "collection_counts", "review_repair_counts",
+                      "chapter_ranges", "chapter_index", "chapter_drafts",
+                      "direct_done", "direct_results", "direct_rejected"):
+            job.pop(field, None)
+
+    def _upgrade_legacy_job(self, db, key, job, config, *, explicit=None, paused=False, paused_by_user=None):
+        """Reschedule a legacy rev!=QUALITY_REVISION job cleanly when quality_trial is enabled."""
+        project = key.split(":", 1)[0]
+        mid = job["meeting_id"]
+        try:
+            meeting = self._meeting(db, project, mid)
+        except LiveError:
+            self._cancel(db, project, mid)
+            return
+        source = self._read(db, _SOURCE, key)
+        if not (self._source_allowed(source, config, meeting) and source["grant_id"] == job.get("grant_id")):
+            self._cancel(db, project, mid)
+            return
+        self._schedule(
+            db, key, meeting, config, self._quality_snapshot(db, meeting, config),
+            explicit=bool(job.get("explicit")) if explicit is None else explicit,
+        )
+        upgraded = self._read(db, _JOB, key)
+        if upgraded and paused and upgraded["status"] == "queued":
+            upgraded.update(status="paused")
+            if paused_by_user is not None:
+                if paused_by_user:
+                    upgraded["paused_by_user"] = True
+                else:
+                    upgraded.pop("paused_by_user", None)
+            self.store._put(db, _JOB, key, upgraded)
+
+    def _cancel(self, db, project, meeting_id, *, error=None):
+        key = project + ":" + meeting_id
+        job = self._read(db, _JOB, key)
+        if job and (job["status"] in {"queued", "running", "paused"} or
+                    job["status"] == "failed" and job.get("learning_revision") == QUALITY_REVISION):
+            if error is None and job["status"] == "running" and job.get("dispatched"):
+                error = "outcome_unknown"
+            if job.get("learning_revision") == QUALITY_REVISION:
+                self._clear_drafts(job)
+            job.update(status="failed" if error else "cancelled", error=error, lease="")
+            self.store._put(db, _JOB, key, job)
+
+    def recover(self, db):
+        for key, data in db.execute("SELECT id,data FROM records WHERE kind=?", (_JOB,)).fetchall():
+            job = json.loads(data)
+            if job["status"] == "running":
+                dispatched = job.get("dispatched", False)
+                if dispatched and job.get("review_pipeline") == REVIEW_PIPELINE:
+                    self._record_quality_failure(db, key, job, "interrupted")
+                elif (not dispatched and self._quality_trial()
+                      and (job.get("learning_revision") != QUALITY_REVISION
+                           or job.get("review_pipeline") != REVIEW_PIPELINE)):
+                    project = key.split(":", 1)[0]
+                    self._upgrade_legacy_job(db, key, job, self._config(db, project), explicit=True)
+                else:
+                    if dispatched and job.get("learning_revision") == QUALITY_REVISION:
+                        self._clear_drafts(job)
+                    job.update(status="failed" if dispatched else "queued",
+                               error="interrupted" if dispatched else None, lease="", dispatched=False)
+                    self.store._put(db, _JOB, key, job)
+
+    def configure(self, principal, recipient_id, enabled, *, realtime=False, history=False,
+                  learn_completed=None, learn_future=None, allow_archive_sources=None, connection=None):
+        with (nullcontext(connection) if connection is not None else self.store.transaction()) as db:
+            project = self._owner(db, principal)
+            config = self._config(db, project)
+            if allow_archive_sources is not None:
+                require(self._quality_trial(), "当前版本不支持学习纪要修订", 409)
+                require(enabled or not allow_archive_sources, "开启记忆后才能授权学习纪要", 409)
+            archive_grants = []
+            if allow_archive_sources is False:
+                archive_grants = [(key, json.loads(data)) for key, data in db.execute(
+                    """SELECT id,data FROM records WHERE kind=? AND id>? AND id<?
+                       AND json_extract(data,'$.allow_archive_sources')=1""",
+                    (_SOURCE, project + ":", project + ";"))]
+            if enabled:
+                require(recipient_id and self.wb.capabilities.get("model_enabled"), "请先配置并启用文字模型", 409)
+                require(not history or realtime, "会中查证原话需要允许使用短记忆", 400)
+                settings = {"enabled": True, "recipient_id": recipient_id, "realtime": realtime, "history": history}
+                if allow_archive_sources is not None:
+                    settings["allow_archive_sources"] = bool(allow_archive_sources)
+                elif config["recipient_id"] != recipient_id:
+                    settings["allow_archive_sources"] = False
+                if learn_completed is not None:
+                    settings["learn_completed"] = learn_completed
+                    if learn_future is None:
+                        settings["learn_future"] = learn_completed
+                elif config["recipient_id"] != recipient_id:
+                    settings["learn_completed"] = False
+                if learn_future is not None:
+                    settings["learn_future"] = bool(learn_future)
+                elif config["recipient_id"] and config["recipient_id"] != recipient_id and learn_completed is None:
+                    settings["learn_future"] = False
+                if not archive_grants and all(config.get(key) == value for key, value in settings.items()):
+                    return self._view(db, project, recipient_id)
+                same_active_period = config["enabled"] and config["recipient_id"] == recipient_id
+                enabling_future = settings.get("learn_future") is True and not (
+                    same_active_period and config.get("learn_future") is True
+                )
+                if settings.get("learn_completed", config.get("learn_completed")) and (
+                    not config.get("learn_completed") or not same_active_period or
+                    settings.get("allow_archive_sources", config.get("allow_archive_sources")) != config.get("allow_archive_sources")
+                ):
+                    config["scan_after"] = ""
+                config.update(settings, epoch=uuid4().hex,
+                              learning_paused=config.get("learning_paused", False) if same_active_period else False,
+                              enabled_since=time.time() if (not same_active_period or enabling_future) else config["enabled_since"])
+            elif config["enabled"] or (allow_archive_sources is False and
+                                      (config.get("allow_archive_sources") or archive_grants)):
+                config.update(enabled=False, learning_paused=False, epoch=uuid4().hex)
+                if allow_archive_sources is False:
+                    config["allow_archive_sources"] = False
+            else:
+                return self._view(db, project, recipient_id)
+            self.store._put(db, _SETTINGS, project, config)
+            for key, source in archive_grants:
+                mid = key.split(":", 1)[1]
+                source.pop("allow_archive_sources")
+                source.pop("archive_version", None)
+                self.store._put(db, _SOURCE, key, source)
+                self._strip_source(db, project, mid, archive_only=True)
+                self._cancel(db, project, mid)
+                if enabled and self._read(db, _JOB, key):
+                    meeting = self._meeting(db, project, mid)
+                    if self._source_allowed(source, config, meeting):
+                        self.schedule(db, meeting)
+            if enabled and allow_archive_sources is True:
+                grants = db.execute("SELECT id,data FROM records WHERE kind=? AND id>? AND id<?",
+                                    (_SOURCE, project + ":", project + ";")).fetchall()
+                for key, encoded_grant in grants:
+                    source = json.loads(encoded_grant)
+                    meeting = self._meeting(db, project, key.split(":", 1)[1])
+                    if not source.get("allow_archive_sources") and self._source_allowed(source, config, meeting):
+                        self._authorize_source(db, key, meeting, config, automatic=source.get("automatic", True),
+                                               allow_archive_sources=True)
+            for job in self._project_rows(db, _JOB, project):
+                if job["recipient_id"] != config["recipient_id"]:
+                    self._cancel(db, project, job["meeting_id"])
+                elif job["status"] == "running" and job.get("dispatched"):
+                    self._cancel(db, project, job["meeting_id"], error="outcome_unknown")
+                elif job["status"] in {"queued", "running", "paused"}:
+                    key = project + ":" + job["meeting_id"]
+                    source = self._read(db, _SOURCE, key) or {}
+                    auto_paused = config.get("learn_future") is False and source.get("automatic", True)
+                    resume = enabled and not config.get("learning_paused") and not auto_paused
+                    if (enabled and self._quality_trial()
+                            and (job.get("learning_revision") != QUALITY_REVISION
+                                 or job.get("review_pipeline") != REVIEW_PIPELINE)):
+                        self._upgrade_legacy_job(
+                            db, key, job, config, explicit=True, paused=not resume,
+                            paused_by_user=bool(config.get("learning_paused") and not auto_paused),
+                        )
+                        continue
+                    if resume or not enabled or auto_paused:
+                        job.pop("paused_by_user", None)
+                    elif enabled and config.get("learning_paused"):
+                        job["paused_by_user"] = True
+                    job.update(epoch=config["epoch"], status="queued" if resume else "paused", lease="", dispatched=False)
+                    self.store._put(db, _JOB, key, job)
+            return self._view(db, project, recipient_id)
+
+    def exclude(self, principal, meeting_id, excluded):
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            meeting = self._meeting(db, project, meeting_id)
+            require(meeting and meeting["state"] in {"active", "ended"}, "会议已不可用", 404)
+            key = project + ":" + meeting_id
+            source = self._read(db, _SOURCE, key)
+            if excluded:
+                source = {"excluded": True, "recipient_id": "", "permission": None}
+                self._cancel(db, project, meeting_id)
+                self._strip_source(db, project, meeting_id)
+            elif source and source.get("excluded"):
+                self._delete(db, _SOURCE, key)
+                self.schedule(db, meeting, restoring=True)
+                return {"excluded": False}
+            else:
+                return {"excluded": False}
+            self.store._put(db, _SOURCE, key, source)
+            return {"excluded": True}
+
+    def backfill(self, principal, recipient_id, meeting_ids, *, allow_archive_sources=False):
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            config = self._config(db, project)
+            require(self._active(config, recipient_id), "请先为当前文字模型开启记忆", 409)
+            require(0 < len(meeting_ids) <= 60, "请选择 1～60 场会议", 400)
+            require(not allow_archive_sources or self._quality_trial(), "当前版本不支持学习纪要修订", 409)
+            selected = []
+            for mid in dict.fromkeys(meeting_ids):
+                meeting = self._meeting(db, project, mid)
+                require(meeting and meeting["state"] == "ended" and meeting.get("mode") != "demo",
+                        "只可补学已完成的会议", 409)
+                key = project + ":" + mid
+                source = self._read(db, _SOURCE, key)
+                require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
+                refs = self._snapshot(db, meeting)
+                require(refs["total"], "所选会议暂无定稿转写", 409)
+                selected.append((key, meeting, refs))
+            if config.get("learning_paused"):
+                config["learning_paused"] = False
+                self.store._put(db, _SETTINGS, project, config)
+            for key, meeting, refs in selected:
+                self._authorize_source(db, key, meeting, config, allow_archive_sources=allow_archive_sources)
+                self._schedule(db, key, meeting, config, refs, explicit=True)
+            return self._view(db, project, recipient_id)
+
+    def control_learning(self, principal, recipient_id, action):
+        """Pause, resume, or immediately stop background learning without disabling memory usage."""
+        require(action in {"pause", "resume", "stop"}, "不支持的学习队列操作", 400)
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            config = self._config(db, project)
+            require(self._active(config, recipient_id), "请先为当前文字模型开启记忆", 409)
+            paused = action in {"pause", "stop"}
+            config["learning_paused"] = paused
+            self.store._put(db, _SETTINGS, project, config)
+            now = time.time()
+            for job in self._project_rows(db, _JOB, project):
+                if job.get("recipient_id") != recipient_id:
+                    continue
+                mid = job["meeting_id"]
+                key = project + ":" + mid
+                if paused:
+                    if job["status"] == "queued" or (job["status"] == "running" and not job.get("dispatched")):
+                        job.update(status="paused", paused_by_user=True, lease="", dispatched=False)
+                        self.store._put(db, _JOB, key, job)
+                    elif action == "stop" and job["status"] == "running" and job.get("dispatched"):
+                        if job.get("review_pipeline") == REVIEW_PIPELINE:
+                            self._record_quality_failure(db, key, job, "stopped")
+                        else:
+                            self._cancel(db, project, mid, error="stopped")
+                else:
+                    if job["status"] == "paused":
+                        if not job.get("paused_by_user"):
+                            continue
+                        source = self._read(db, _SOURCE, key) or {}
+                        if config.get("learn_future") is False and source.get("automatic", True):
+                            continue
+                        if (self._quality_trial()
+                                and (job.get("learning_revision") != QUALITY_REVISION
+                                     or job.get("review_pipeline") != REVIEW_PIPELINE)):
+                            self._upgrade_legacy_job(db, key, job, config)
+                            continue
+                        job.pop("paused_by_user", None)
+                        job.update(status="queued", lease="", dispatched=False, after=now)
+                        self.store._put(db, _JOB, key, job)
+                    elif job["status"] == "failed" and job.get("error") in {"interrupted", "stopped"}:
+                        meeting = self._meeting(db, project, mid)
+                        source = self._read(db, _SOURCE, key)
+                        if not (self._source_allowed(source, config, meeting)
+                                and job.get("grant_id") == source["grant_id"]):
+                            continue
+                        if self._quality_trial() and (
+                                job.get("learning_revision") != QUALITY_REVISION
+                                or job.get("review_pipeline") != REVIEW_PIPELINE):
+                            self._upgrade_legacy_job(db, key, job, config, explicit=True)
+                            continue
+                        quality = job.get("learning_revision") == QUALITY_REVISION
+                        snapshot = (self._quality_snapshot(db, meeting, config)
+                                    if quality else self._snapshot(db, meeting))
+                        if (job.get("epoch") == config["epoch"]
+                                and all(job.get(field) == value for field, value in snapshot.items())):
+                            job.pop("collection_failure", None)
+                            job.pop("paused_by_user", None)
+                            job.update(status="queued", error=None, lease="", dispatched=False, after=now)
+                            if quality:
+                                job["review_pending"] = 0
+                            self.store._put(db, _JOB, key, job)
+                        else:
+                            self._schedule(db, key, meeting, config, snapshot, explicit=True)
+            return self._view(db, project, recipient_id)
+
+    def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False):
+        source = self._read(db, _SOURCE, key)
+        if not self._source_allowed(source, config, meeting):
+            source = {"recipient_id": config["recipient_id"], "excluded": False, "automatic": automatic,
+                      "permission": self._permission(meeting), "grant_id": uuid4().hex}
+        else:
+            source = dict(source)
+            if not automatic:
+                source["automatic"] = False
+        if allow_archive_sources and not source.get("allow_archive_sources"):
+            archive = self.wb.memory_learning_sources(db, meeting)
+            source["allow_archive_sources"] = True
+            source["archive_version"] = archive["version"]
+            source["archive_revisions_version"] = self._revisions_version(archive)
+        self.store._put(db, _SOURCE, key, source)
+
+    def schedule(self, db, meeting, *, restoring=False):
+        """Called after archiving finalized speech, inside the same transaction."""
+        if meeting["state"] != "ended" or meeting.get("mode") == "demo":
+            return
+        project, mid = meeting["project_id"], meeting["id"]
+        key = project + ":" + mid
+        config = self._config(db, project)
+        if not config["enabled"]:
+            return
+        source = self._read(db, _SOURCE, key)
+        if config.get("learn_future") is False and (not source or source.get("automatic", True)):
+            return
+        if not self._source_allowed(source, config, meeting):
+            if (source and source.get("excluded")) or (self._quality_trial() and not restoring and self._read(db, _JOB, key)):
+                return
+            broad_consent = config.get("learn_completed") is True
+            future_consent = (config.get("learn_future") is True
+                              and (meeting.get("ended_at") or 0) >= config["enabled_since"])
+            legacy_consent = (not source and "learn_future" not in config
+                              and (meeting.get("ended_at") or 0) >= config["enabled_since"]
+                              and self._current_model_allowed(meeting))
+            if not (broad_consent or future_consent or legacy_consent):
+                return
+            self._authorize_source(db, key, meeting, config, automatic=True,
+                                   allow_archive_sources=self._quality_trial() and config.get("allow_archive_sources") is True)
+        elif (self._quality_trial() and (config.get("learn_completed") is True or config.get("learn_future") is True)
+              and config.get("allow_archive_sources") is True and not source.get("allow_archive_sources")
+              and source.get("automatic", True)):
+            self._authorize_source(db, key, meeting, config, automatic=True, allow_archive_sources=True)
+        refs = self._snapshot(db, meeting)
+        if refs["total"] or self._read(db, _JOB, key):
+            self._schedule(db, key, meeting, config, refs)
+
+    def _scan_history_page(self, db, project, config):
+        if not config.get("learn_completed") or config.get("scan_after") is None:
+            return
+        rows = db.execute("""SELECT id, data FROM records WHERE kind='wb_meeting' AND id>?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='ended'
+            ORDER BY id LIMIT ?""", (config["scan_after"], project, _HISTORY_SCAN_PAGE)).fetchall()
+        for row in rows:
+            self.schedule(db, json.loads(row["data"]))
+        config["scan_after"] = rows[-1]["id"] if len(rows) == _HISTORY_SCAN_PAGE else None
+        self.store._put(db, _SETTINGS, project, config)
+
+    @staticmethod
+    def _snapshot(db, meeting):
+        mid = meeting["id"]
+        row = db.execute("""SELECT count(*), coalesce(max(json_extract(data,'$.event_seq')),0)
+            FROM records WHERE kind='wb_segment' AND id>? AND id<?
+            AND json_extract(data,'$.type')='transcript.final'
+            AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (mid + ":", mid + ";")).fetchone()
+        return {"transcript_epoch": meeting.get("transcript_revision_epoch", 0),
+                "total": row[0], "last_seq": row[1]}
+
+    def _schedule(self, db, key, meeting, config, refs, *, explicit=False):
+        revision = self._learning_revision()
+        if revision == QUALITY_REVISION and "archive_version" not in refs:
+            refs = self._quality_snapshot(db, meeting, config)
+        old = self._read(db, _JOB, key)
+        source = self._read(db, _SOURCE, key)
+        if (revision == QUALITY_REVISION and not explicit and config.get("learn_future") is False
+                and source.get("automatic", True)):
+            return
+        same_recipient = old and old["recipient_id"] == config["recipient_id"]
+        same_grant = same_recipient and old.get("grant_id") == source["grant_id"]
+        same = same_grant and all(old.get(field) == value for field, value in refs.items())
+        current_revision = old is not None and old.get("learning_revision") == revision
+        outdated_trial = revision == QUALITY_REVISION and old and (
+            old.get("review_pipeline") != REVIEW_PIPELINE or self._unclassified_empty_run(old))
+        if (revision == QUALITY_REVISION and not explicit and old and current_revision
+                and old.get("review_pipeline") != REVIEW_PIPELINE
+                and same_grant and (old["status"] != "done" or same)):
+            return
+        if same and current_revision and old["status"] in {"queued", "running", "done"}:
+            if (old["status"] == "running" or not outdated_trial
+                    or old["status"] == "done" and not explicit):
+                return
+        if same and current_revision and self._at_collection_limit(old):
+            # The unchanged snapshot would hit the same deterministic limit
+            # after sending the same collection window again.
+            return
+        if (same and current_revision and explicit and old["status"] == "failed"
+                and old.get("review_pipeline") == REVIEW_PIPELINE
+                and old["epoch"] == config["epoch"]):
+            candidates = old.get("candidates", [])
+            resumable = sorted((i for i, candidate in enumerate(candidates)
+                                if candidate.get("outcome") in {"failed", "deferred"}),
+                               key=lambda i: candidates[i]["outcome"] == "deferred")
+            for i in resumable[:_MAX_REVIEW_TOPICS]:
+                candidates[i]["outcome"] = "pending"
+            old.pop("collection_failure", None)
+            old.update(status="queued", lease="", error=None, explicit=True, dispatched=False,
+                       review_index=0, direct_done=False, after=time.time())
+            self.store._put(db, _JOB, key, old)
+            return
+        if (revision == QUALITY_REVISION and old and old.get("learning_revision") == QUALITY_REVISION
+                and old["status"] == "running"):
+            # The current worker will release its lease once the disposition
+            # of the in-flight HTTP request is known.
+            return
+        if same_recipient and (old.get("error") in {"outcome_unknown", "interrupted", "stopped"}
+                               or old["status"] == "running" and old.get("dispatched")) and not explicit:
+            err = old.get("error") if old.get("error") in {"interrupted", "stopped"} else "outcome_unknown"
+            if old["status"] == "running" or err == "outcome_unknown":
+                self._cancel(db, meeting["project_id"], meeting["id"], error=err)
+            return
+        if same_grant and old["status"] == "running" and old.get("dispatched"):
+            return
+        if not explicit and ((same and current_revision and not (outdated_trial and old["status"] == "queued")) or
+                             (revision == QUALITY_REVISION and old and not current_revision and old["status"] == "done"
+                              and same_grant and all(old.get(field) == refs[field] for field in
+                                                     ("transcript_epoch", "total", "last_seq")))):
+            return
+        # A changed revision receives a fresh event sequence. Resume from the
+        # last committed batch and leave unchanged earlier segments in place.
+        cursor = old["cursor"] if revision != QUALITY_REVISION and same_grant and current_revision else 0
+        recheck = dict(old.get("recheck", {})) if cursor else {}
+        recheck.update(meeting.pop("memory_recheck", {}))
+        processed = 0
+        if cursor:
+            mid = meeting["id"]
+            processed = db.execute("""SELECT count(*) FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                AND json_extract(data,'$.type')='transcript.final'
+                AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)
+                AND json_extract(data,'$.event_seq')<=?""", (mid + ":", mid + ";", cursor)).fetchone()[0]
+        needs_work = processed < refs["total"] or recheck or revision == QUALITY_REVISION
+        next_status = ("done" if not needs_work
+                       else "paused" if (not explicit and config.get("learning_paused"))
+                       else "queued")
+        self.store._put(db, _JOB, key, {
+            **refs, "meeting_id": meeting["id"], "project_id": meeting["project_id"],
+            "recipient_id": config["recipient_id"], "epoch": config["epoch"],
+            "grant_id": source["grant_id"],
+            "learning_revision": revision,
+            "status": next_status,
+            **({"paused_by_user": True} if next_status == "paused" else {}),
+            "processed": processed, "cursor": cursor, "error": None, "recheck": recheck,
+            "lease": "", "dispatched": False, "created_at": time.time(),
+            **({"explicit": explicit, "review_pipeline": REVIEW_PIPELINE} if revision == QUALITY_REVISION else {}),
+            "after": time.time() + (0 if explicit else 6),
+        })
+
+    @staticmethod
+    def _at_collection_limit(job):
+        return (job.get("status") == "failed" and job.get("review_pipeline") == REVIEW_PIPELINE
+                and job.get("collection_failure", {}).get("reason") in {"collection_limit", "review_limit"})
+
+    @staticmethod
+    def _unclassified_empty_run(job):
+        # Completed runs predating the new evidence diagnostics can be retried
+        # on request. Do not requeue them automatically or hide saved memories.
+        return (job.get("status") == "done" and job.get("review_completed") == 0
+                and "collection" not in job.get("review_diagnostics", {}))
+
+    @staticmethod
+    def _learning_blocked(db):
+        return db.execute(
+            "SELECT 1 FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='active' LIMIT 1"
+        ).fetchone() is not None
+
+    def claim(self, actor, recipient_id):
+        with self.store.transaction() as db:
+            project = actor["project_id"]
+            self.store._acl(db, actor, project, {"agent"})
+            config = self._config(db, project)
+            if not self._active(config, recipient_id) or config.get("learning_paused") or self._learning_blocked(db):
+                return None
+            self._scan_history_page(db, project, config)
+            now = time.time()
+            for job in sorted(self._project_rows(db, _JOB, project), key=lambda row: row["created_at"]):
+                mid = job["meeting_id"]
+                key = project + ":" + mid
+                if job["status"] == "running" and job.get("deadline", 0) <= now:
+                    # A process may have exited after dispatch. There is no
+                    # automatic resend when delivery cannot be determined.
+                    if job.get("dispatched"):
+                        if job.get("review_pipeline") == REVIEW_PIPELINE and self._current_job(db, project, config, job):
+                            self._record_quality_failure(db, key, job, "outcome_unknown")
+                        else:
+                            self._cancel(db, project, mid, error="outcome_unknown")
+                    else:
+                        job.update(status="queued", lease="")
+                        self.store._put(db, _JOB, key, job)
+                    continue
+                if job["status"] != "queued" or job["after"] > now:
+                    continue
+                if (job.get("learning_revision") == QUALITY_REVISION
+                        and job.get("review_pipeline") != REVIEW_PIPELINE):
+                    self._cancel(db, project, mid, error=job.get("error"))
+                    continue
+                if not self._current_job(db, project, config, job):
+                    self._cancel(db, project, mid)
+                    if job.get("learning_revision") == QUALITY_REVISION:
+                        meeting = self._meeting(db, project, mid)
+                        source = self._read(db, _SOURCE, key)
+                        if self._source_allowed(source, config, meeting) and source["grant_id"] == job["grant_id"]:
+                            self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
+                                           explicit=bool(job.get("explicit")))
+                    continue
+                quality = self._quality_trial() and job.get("learning_revision") == QUALITY_REVISION
+                if not self._quality_trial() and job.get("learning_revision") == QUALITY_REVISION:
+                    continue
+                if self._quality_trial() and not quality:
+                    self._upgrade_legacy_job(db, key, job, config, explicit=True)
+                    continue
+                meeting = self._meeting(db, project, mid)
+                if (quality and job.get("archive_version")
+                        and meeting.get("summary", {}).get("state") in {"pending", "running"}
+                        and now < job["created_at"] + SUMMARY_WAIT_SECONDS):
+                    continue
+                archive = self._archive_sources(db, meeting) if quality else None
+                if quality:
+                    work = self._claim_direct(db, project, key, job, meeting, now, archive)
+                    if work:
+                        return work
+                    continue
+                if job.get("learning_revision") != self._learning_revision() and not self._quality_trial():
+                    job.update(learning_revision=self._learning_revision(), cursor=0, processed=0)
+                lower, upper = mid + ":", mid + ";"
+                segment_limit = _TOPIC_BATCH_SEGMENTS if quality else _MAX_BATCH_SEGMENTS
+                char_limit = _TOPIC_SCAN_CHARS if quality else _MAX_INPUT_CHARS
+                rows = db.execute("""SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                    AND json_extract(data,'$.type')='transcript.final'
+                    AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)
+                    AND json_extract(data,'$.event_seq')>? ORDER BY json_extract(data,'$.event_seq') LIMIT ?""",
+                    (lower, upper, job["cursor"], segment_limit + _LEARNING_CONTEXT_SEGMENTS))
+                following = [json.loads(row[0]) for row in rows]
+                pending = {sid: segment for sid, revision in job.get("recheck", {}).items()
+                           if (segment := self._segment(db, mid, sid)) and segment["revision"] == revision}
+                job["recheck"] = {sid: segment["revision"] for sid, segment in pending.items()}
+                recheck = [segment for segment in pending.values() if segment["event_seq"] <= job["cursor"]]
+                if recheck:
+                    following = [min(recheck, key=self._discussion_position)]
+                batch, length = [], 0
+                for segment in following[:segment_limit]:
+                    if batch and (segment.get("transcript_order") or following[0].get("transcript_order")):
+                        # A corrected early utterance has a new event cursor but
+                        # must not be joined to unrelated later discussion.
+                        break
+                    text = segment["text"]
+                    if length + len(text) > char_limit and batch:
+                        break
+                    batch.append({"id": len(batch) + 1, "text": text, "segment_id": segment["segment_id"],
+                                  "revision": segment["revision"], "event_seq": segment["event_seq"]})
+                    length += len(text)
+                if not batch:
+                    if quality:
+                        self._record_quality_failure(db, key, job, "request_failed")
+                    else:
+                        job.update(status="done", lease="")
+                        self.store._put(db, _JOB, key, job)
+                    continue
+                previous = self._discussion_context(db, mid, following[0], before=True)
+                later = self._discussion_context(db, mid, following[len(batch) - 1], before=False)
+                next_id = len(batch) + 1
+                before = self._learning_context(previous, next_id)[::-1]
+                after = self._learning_context(later, next_id + len(before))
+                meeting = self._meeting(db, project, mid)
+                job.update(status="running", lease=uuid4().hex, dispatched=False, deadline=now + _LEASE_SECONDS)
+                if quality:
+                    job["leased_phase"] = "collect"
+                self.store._put(db, _JOB, key, job)
+                work = {"meeting_id": mid, "recipient_id": job["recipient_id"], "lease": job["lease"],
+                        "meeting_date": _today(meeting["created_at"]), "segments": batch,
+                        "before": before, "after": after, "rechecking": bool(recheck)}
+                if quality:
+                    work.update(phase="collect", archive=archive)
+                return work if quality else {**job, **work}
+            return None
+
+    @staticmethod
+    def _manual_segment(revision, number):
+        return {"id": number, "segment_id": "", "summary_anchor": revision["anchor"], "revision": revision["revision"],
+                "text": revision["text"], "event_seq": 0}
+
+    @staticmethod
+    def _direct_hints(archive, use_archive):
+        if not use_archive or not archive:
+            return [], []
+        summary_hints = [hint["text"][:350] for hint in archive.get("summary_hints", ())
+                         if hint.get("text") and not contains_credential_instruction(hint["text"])]
+        verification_hints = [hint["text"][:350] for hint in archive.get("verification_hints", ())
+                              if hint.get("text") and not contains_credential_instruction(hint["text"])]
+        return summary_hints[:20], verification_hints[:12]
+
+    def _claim_direct(self, db, project, key, job, meeting, now, archive):
+        lower, upper = meeting["id"] + ":", meeting["id"] + ";"
+        ordered = sorted((json.loads(row[0]) for row in db.execute(
+            """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+            AND json_extract(data,'$.type')='transcript.final'
+            AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
+            key=self._discussion_position)
+        use_archive = bool(job.get("archive_version"))
+        revisions = archive["manual_revisions"] if use_archive and archive else []
+        if not ordered and not revisions:
+            if db.execute(
+                    """SELECT 1 FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                    AND json_extract(data,'$.type')='transcript.final'
+                    AND json_extract(data,'$.transcript_disputed')=1 LIMIT 1""", (lower, upper)).fetchone():
+                self._record_quality_failure(db, key, job, "evidence_unavailable", phase="direct_extract")
+                return None
+            job.update(direct_done=True, direct_results=[], direct_rejected=[])
+            self._publish_direct(db, project, key, job, meeting)
+            return None
+        if job.get("direct_done"):
+            self._publish_direct(db, project, key, job, meeting)
+            return None
+
+        summary_hints, verification_hints = self._direct_hints(archive, use_archive)
+        total_chars = sum(len(s["text"]) for s in ordered) + sum(len(r["text"]) for r in revisions)
+        if total_chars <= DIRECT_MEETING_CHARS:
+            segments = [{**segment, "id": n} for n, segment in enumerate(ordered, 1)]
+            segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
+                revisions, len(segments) + 1))
+            job.update(status="running", leased_phase="direct_extract", lease=uuid4().hex,
+                       dispatched=False, deadline=now + _LEASE_SECONDS)
+            self.store._put(db, _JOB, key, job)
+            return {"phase": "direct_extract", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                    "before": [], "segments": segments, "after": [],
+                    "summary_hints": summary_hints, "verification_hints": verification_hints}
+
+        # Long meeting (> DIRECT_MEETING_CHARS): sequential chapter Map-Reduce.
+        ranges = job.get("chapter_ranges")
+        if not ranges:
+            ranges, start, size = [], 0, 0
+            for idx, seg in enumerate(ordered):
+                length = len(seg["text"])
+                if idx > start and size + length > CHAPTER_CHARS:
+                    ranges.append([start, idx])
+                    start, size = idx, 0
+                size += length
+            if start < len(ordered):
+                ranges.append([start, len(ordered)])
+            job["chapter_ranges"] = ranges
+            job.setdefault("chapter_index", 0)
+            job.setdefault("chapter_drafts", [])
+
+        chapter_index = job.get("chapter_index", 0)
+        if chapter_index < len(ranges):
+            start, end = ranges[chapter_index]
+            chapter = ordered[start:end]
+            before_raw = ordered[max(0, start - _LEARNING_CONTEXT_SEGMENTS):start]
+            after_raw = ordered[end:end + _LEARNING_CONTEXT_SEGMENTS]
+            segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
+            next_id = len(segments) + 1
+            before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
+            after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
+            job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
+                       dispatched=False, deadline=now + _LEASE_SECONDS)
+            self.store._put(db, _JOB, key, job)
+            return {"phase": "chapter_extract", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                    "before": before, "segments": segments, "after": after,
+                    "chapter_index": chapter_index, "chapter_total": len(ranges),
+                    "summary_hints": summary_hints,
+                    "verification_hints": verification_hints if chapter_index == 0 else []}
+
+        # Final Reduce pass: assemble cited segments + neighbors + manual revisions within DIRECT_MEETING_CHARS.
+        chapter_drafts = job.get("chapter_drafts", [])
+        if not chapter_drafts and not revisions:
+            job.update(direct_done=True, direct_results=[], direct_rejected=[])
+            self._publish_direct(db, project, key, job, meeting)
+            return None
+        cited_ids = {sid for draft in chapter_drafts for sid in draft.get("segment_ids", ())}
+        selected_indices = []
+        used = sum(len(r["text"]) for r in revisions)
+        primary_pos = [i for i, s in enumerate(ordered) if s["segment_id"] in cited_ids]
+        neighbor_pos = sorted({j for i in primary_pos for j in range(max(0, i - 1), min(len(ordered), i + 2))})
+        for idx in [*primary_pos, *neighbor_pos]:
+            if idx in selected_indices:
+                continue
+            length = len(ordered[idx]["text"])
+            if used + length <= DIRECT_MEETING_CHARS:
+                selected_indices.append(idx)
+                used += length
+        segments = [{**ordered[i], "id": n} for n, i in enumerate(sorted(selected_indices), 1)]
+        segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
+            revisions, len(segments) + 1))
+        job.update(status="running", leased_phase="chapter_reduce", lease=uuid4().hex,
+                   dispatched=False, deadline=now + _LEASE_SECONDS)
+        self.store._put(db, _JOB, key, job)
+        return {"phase": "chapter_reduce", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                "before": [], "segments": segments, "after": [],
+                "summary_hints": summary_hints, "verification_hints": verification_hints,
+                "chapter_candidates": [d["draft"] for d in chapter_drafts[:24]]}
+
+    def _finish_direct(self, db, project, key, job, work, reviewed, collection_counts):
+        sources = {segment["id"]: segment for segment in (*work["before"], *work["segments"], *work["after"])}
+        meeting = self._meeting(db, project, work["meeting_id"])
+        phase = work["phase"]
+        if phase == "chapter_extract":
+            drafts = job.setdefault("chapter_drafts", [])
+            for entry, details, reason, _ in reviewed or ():
+                if not entry:
+                    continue
+                used = [sources[q.id] for q in entry.sources if q.id in sources]
+                seg_ids = sorted({part["segment_id"] for part in used if part.get("segment_id")})
+                drafts.append({"draft": entry.model_dump(exclude={"sources"}), "segment_ids": seg_ids})
+            job["chapter_index"] = job.get("chapter_index", 0) + 1
+            job["processed"] = min(job["total"], job.get("processed", 0) + len(work["segments"]))
+            paused = self._config(db, project).get("learning_paused")
+            if paused:
+                job["paused_by_user"] = True
+            else:
+                job.pop("paused_by_user", None)
+            job.update(status="paused" if paused else "queued", lease="", dispatched=False)
+            self.store._put(db, _JOB, key, job)
+            return True
+
+        accepted, rejected = [], []
+        manual_refs = [{"anchor": segment["summary_anchor"], "revision": segment["revision"]}
+                       for segment in sources.values() if segment.get("summary_anchor")]
+        for entry, details, reason, _ in reviewed or ():
+            if not entry:
+                rejected.append(reason)
+                continue
+            refs, problem = self._learning_refs(entry, sources, meeting, allow_summary=True, direct_mode=True)
+            if problem:
+                rejected.append(problem)
+                continue
+            extras = []
+            for text, quotes in details:
+                if _canonical(text) in _canonical(entry.text):
+                    continue
+                detail = entry.model_copy(update={"text": text, "sources": quotes})
+                detail_refs, detail_problem = self._learning_refs(
+                    detail, sources, meeting, allow_summary=True, direct_mode=True)
+                if not detail_problem:
+                    extras.append({"text": text, "quotes": detail_refs})
+            manual_versions = [{"anchor": segment["summary_anchor"], "revision": segment["revision"]}
+                               for segment in sources.values() if segment.get("summary_anchor")
+                               and any(_has(term, segment["text"]) for term in (entry.subject, entry.key, *entry.aliases))]
+            accepted.append({
+                "entry": entry.model_dump(), "refs": refs, "details": extras,
+                "review_manual_refs": manual_refs, "manual_versions": manual_versions,
+                "claim_evidence": [],
+            })
+        job["direct_done"] = True
+        job["direct_results"] = accepted
+        job["direct_rejected"] = rejected
+        if collection_counts:
+            job.setdefault("collection_counts", {})[phase] = dict(collection_counts)
+        job["processed"] = job["total"]
+        self._publish_direct(db, project, key, job, meeting)
+        return True
+
+    def _publish_direct(self, db, project, key, job, meeting):
+        results = job.get("direct_results", [])
+        rejected = job.get("direct_rejected", [])
+        reviewed = {}
+        for slot, result in enumerate(results):
+            entry = LearnedMemory.model_validate(result["entry"])
+            topics = sorted(self._review_topics(result["entry"]))
+            reviewed[0, slot] = (entry, result, topics)
+
+        conflicts = self._review_conflicts(db, meeting, reviewed)
+        publication = Counter()
+        seen, evidence_claims = set(), set()
+        for index, (entry, result, _) in list(reviewed.items()):
+            identity = (entry.kind, _canonical(entry.subject), _claim_text(entry.text),
+                        _claim_text(entry.scope), entry.effective_on)
+            claim = re.sub(r"^(?:会议已确认|会议确认|经会议确认)[：:，,]\s*", "", entry.text)
+            evidence_identity = (
+                entry.kind, _canonical(entry.subject), _canonical(entry.key), _claim_text(claim),
+                _claim_text(entry.scope), entry.effective_on, entry.confidence, entry.change,
+                frozenset((ref["segment_id"], ref.get("summary_anchor"), ref["revision"], ref["digest"])
+                          for ref in result["refs"]),
+                frozenset(detail["text"] for detail in result["details"]),
+            )
+            if index in conflicts:
+                publication[conflicts[index]] += 1
+                reviewed.pop(index)
+            elif identity in seen or evidence_identity in evidence_claims:
+                publication["duplicate_candidate"] += 1
+                reviewed.pop(index)
+            else:
+                seen.add(identity)
+                evidence_claims.add(evidence_identity)
+
+        run = job["created_at"]
+        for entry in self._project_rows(db, _ENTRY, project):
+            if entry["origin"] != "learned" or entry["status"] != "active" or entry.get("only_meeting_selected"):
+                continue
+            retained = [group for group in entry["groups"] if not (
+                group["meeting_id"] == meeting["id"] and group.get("learning_revision") == QUALITY_REVISION
+                and not (entry["pinned"] and group.get("review_pipeline") != REVIEW_PIPELINE))]
+            if len(retained) != len(entry["groups"]):
+                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": retained})
+
+        snapshot, published_at = self._snapshot(db, meeting), int(time.time())
+        for (_, slot), (entry, result, topics) in reviewed.items():
+            disposition = self._remember(db, project, entry, result["refs"], meeting, job["grant_id"], True, quality={
+                "snapshot": snapshot, "details": result["details"], "review_topics": topics,
+                "review_pipeline": REVIEW_PIPELINE, "review_run": run, "review_candidate": f"direct:{slot}",
+                "published_at": published_at,
+                "archive_used": bool(job.get("archive_version")), "archive_version": job.get("archive_version", ""),
+                "manual_versions": result["manual_versions"], "review_manual_refs": result["review_manual_refs"],
+                "claim_evidence": []})
+            publication[disposition] += 1
+
+        published = 0
+        for entry in self._project_rows(db, _ENTRY, project):
+            if entry.get("quality_only") and entry["origin"] == "learned" and not entry["groups"] and entry["status"] != "forgotten":
+                self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+            elif any(group["meeting_id"] == meeting["id"] and group.get("review_run") == run
+                     for group in entry["groups"]):
+                published += 1
+
+        job["review_diagnostics"] = {
+            "mode": "chapter_map_reduce" if job.get("chapter_ranges") else "direct",
+            "chapters": len(job.get("chapter_ranges") or ()),
+            "accepted": len(results),
+            "rejected": dict(Counter(rejected)),
+            "request_counts": job.get("request_counts", {}),
+            "collection": job.get("collection_counts", {}),
+            "publication": dict(publication),
+        }
+        job.update(status="done", error=None, review_completed=published, review_pending=0,
+                   lease="", dispatched=False)
+        for field in ("direct_results", "direct_rejected", "chapter_drafts", "chapter_ranges",
+                      "chapter_index", "direct_done"):
+            job.pop(field, None)
+        self._clear_drafts(job)
+        self.store._put(db, _JOB, key, job)
+
+    def _claim_summary(self, db, key, job, meeting, now, archive):
+        # A source window is selected from the current transcript by the
+        # minutes' versioned anchors. The minutes themselves are never evidence.
+        hints = [*archive["summary_hints"], *archive["verification_hints"]]
+        hints.sort(key=lambda hint: hint.get("section") != "decisions")
+        unique = {}
+        for hint in hints:
+            refs = tuple(sorted({(ref["segment_id"], ref["revision"]) for ref in hint["source_refs"]}))
+            unique.setdefault((hint["text"], refs), hint)
+        hints = list(unique.values())
+        cursor = job.get("summary_cursor", 0)
+        selected, catalog = [], {}
+        while cursor < len(hints) and len(selected) < 10:
+            hint = hints[cursor]
+            cursor += 1
+            anchored = [segment for ref in hint["source_refs"] if
+                        (segment := self._segment(db, meeting["id"], ref["segment_id"]))
+                        and segment["revision"] == ref["revision"]]
+            if not anchored:
+                job["summary_without_current_anchor"] = job.get("summary_without_current_anchor", 0) + 1
+                continue
+            addition = {segment["segment_id"]: segment for segment in anchored}
+            if sum(len(segment["text"]) for segment in (catalog | addition).values()) > _TOPIC_SCAN_CHARS:
+                if selected:
+                    cursor -= 1
+                    break
+                job["summary_context_over_limit"] = job.get("summary_context_over_limit", 0) + 1
+                continue
+            catalog.update(addition)
+            selected.append((hint, anchored))
+        if not selected:
+            job["summary_cursor"] = cursor
+            return None
+        length = sum(len(segment["text"]) for segment in catalog.values())
+        for _, anchored in selected:
+            for anchor in anchored:
+                for before in (True, False):
+                    for context in self._discussion_context(db, meeting["id"], anchor, before=before):
+                        segment_id = context["segment_id"]
+                        if segment_id not in catalog and length + len(context["text"]) <= _TOPIC_SCAN_CHARS:
+                            catalog[segment_id] = context
+                            length += len(context["text"])
+        ordered = sorted(catalog.values(), key=self._discussion_position)
+        segments = [{**segment, "id": n} for n, segment in enumerate(ordered, 1)]
+        segment_numbers = {segment["segment_id"]: segment["id"] for segment in segments}
+        hint_items = []
+        for hint, anchored in selected:
+            current = {segment["segment_id"] for segment in anchored}
+            source = {"archive_version": archive["version"]}
+            if "anchor" in hint:
+                source.update(kind="summary", anchor=hint["anchor"], section=hint["section"])
+            else:
+                source.update(kind="verification", question_id=hint["question_id"],
+                              question_version=hint["question_version"])
+            hint_items.append({"source": source, "text": hint["text"][:350], "evidence": [
+                (segment_numbers[ref["segment_id"]], ref.get("quote", ""))
+                for ref in hint["source_refs"] if ref["segment_id"] in current]})
+        job.update(status="running", leased_phase="collect_summary", lease=uuid4().hex,
+                   deadline=now + _LEASE_SECONDS, dispatched=False)
+        self.store._put(db, _JOB, key, job)
+        return {"phase": "collect_summary", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                "before": [], "segments": segments, "after": [], "hint_items": hint_items,
+                "summary_cursor": cursor}
+
+    def _claim_review(self, db, project, key, job, meeting, now, revisions):
+        cursor = job.get("manual_cursor", 0)
+        if cursor < len(revisions):
+            batch = revisions[cursor:cursor + 6]
+            segments = [self._manual_segment(revision, n) for n, revision in enumerate(batch, 1)]
+            job.update(status="running", leased_phase="collect_manual", lease=uuid4().hex,
+                       dispatched=False, deadline=now + _LEASE_SECONDS)
+            self.store._put(db, _JOB, key, job)
+            return {"phase": "collect_manual", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                    "before": [], "segments": segments, "after": []}
+        candidates = job.get("candidates", [])
+        if not job.get("topics_grouped"):
+            grouped = group_learning_topics(candidates, normalize=_canonical)
+            ranked = sorted(enumerate(grouped),
+                            key=lambda indexed: (-len(indexed[1]["origins"]),
+                                                 -len(indexed[1]["evidence_anchors"]), indexed[0]))
+            selected = {index for index, _ in ranked[:_MAX_REVIEW_TOPICS]}
+            for i, topic in enumerate(grouped):
+                if i not in selected:
+                    topic.update(outcome="deferred", reason="review_limit")
+            candidates = job["candidates"] = grouped
+            job.update(topics_grouped=True, nomination_count=sum(len(topic["topic_hints"]) for topic in grouped))
+        if not candidates and not job["total"] and db.execute(
+                """SELECT 1 FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                AND json_extract(data,'$.type')='transcript.final'
+                AND json_extract(data,'$.transcript_disputed')=1 LIMIT 1""",
+                (meeting["id"] + ":", meeting["id"] + ";")).fetchone():
+            self._record_quality_failure(db, key, job, "evidence_unavailable", phase="collect")
+            return None
+        index = job.get("review_index", 0)
+        ordered = None
+        while index < len(candidates):
+            candidate = candidates[index]
+            if candidate.get("outcome", "pending") != "pending":
+                index += 1
+                continue
+            if ordered is None:
+                lower, upper = meeting["id"] + ":", meeting["id"] + ";"
+                ordered = sorted((json.loads(row[0]) for row in db.execute(
+                    """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                    AND json_extract(data,'$.type')='transcript.final'
+                    AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (lower, upper))),
+                    key=self._discussion_position)
+            segments = self._review_segments(ordered, candidate, revisions)
+            if segments:
+                job.update(status="running", leased_phase="review", lease=uuid4().hex, dispatched=False,
+                           deadline=now + _LEASE_SECONDS, review_index=index)
+                self.store._put(db, _JOB, key, job)
+                return {"phase": "review", "meeting_id": meeting["id"], "recipient_id": job["recipient_id"],
+                        "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                        "before": [], "segments": segments, "after": [],
+                        "candidate": {**candidate["draft"],
+                                      "evidence_ids": self._review_evidence_ids(segments, candidate)},
+                        "review_checkpoint": candidate.get("review_checkpoint"),
+                        "topic_hints": [{k: v for k, v in hint.items() if k != "evidence_ids"}
+                                        for hint in candidate["topic_hints"][:12]]}
+            candidate.update(outcome="failed" if segments is None else "rejected",
+                             reason="review_limit" if segments is None else "evidence_unavailable")
+            index += 1
+        self._publish_quality(db, project, key, job, meeting)
+        return None
+
+    @staticmethod
+    def _review_evidence_ids(segments, candidate):
+        # Number eligible spans in the same order as the review payload.
+        anchors = {tuple(ref) for ref in candidate.get("evidence_anchors", [])}
+        refs = []
+        number = 0
+        for segment in segments:
+            for start, end in learning_spans(segment["text"]):
+                if not LearningQuote.is_eligible(segment["text"][start:end]):
+                    continue
+                number += 1
+                source_kind = "minutes" if segment.get("summary_anchor") else "transcript"
+                source_id = segment.get("summary_anchor") or segment["segment_id"]
+                if (source_kind, source_id, start, end) in anchors:
+                    refs.append(number)
+        return refs if candidate.get("topic_hints") else refs[:4]
+
+    def _review_segments(self, ordered, candidate, revisions):
+        terms = list(dict.fromkeys(term for draft in candidate.get("topic_hints", [candidate["draft"]])
+                                  for term in (draft.get("subject", ""), draft.get("key", ""),
+                                               *draft.get("aliases", [])) if term))
+        direct = set(candidate["segment_ids"])
+        primary = {i for i, segment in enumerate(ordered) if segment["segment_id"] in direct}
+        # Include adjacent turns because they frequently contain a pronoun or a
+        # correction. Keep a bounded local window so a generic subject cannot
+        # pull the entire long meeting into one review request.
+        amendments = re.compile(
+            r"改口|顺序反|前面说反|推翻|刚才.{0,28}(?:改|错|反|不算|最终)|"
+            r"(?:前面|之前|原先).{0,28}(?:不再|作废|不用|改为|改成)|"
+            r"(?:最终|实际).{0,20}(?:改为|改成)|更正一下")
+        first_evidence = min(primary, default=-1)
+        manual = [revision for revision in revisions
+                  if revision["anchor"] in candidate.get("manual_anchors", [])
+                  or any(_has(word, revision["text"]) for word in terms)]
+
+        direct_anchors = {(kind, source) for kind, source, *_ in candidate.get("evidence_anchors", [])}
+        cited = {i for i in primary if ("transcript", ordered[i]["segment_id"]) in direct_anchors}
+        selected_manual = [revision for revision in manual if ("minutes", revision["anchor"]) in direct_anchors]
+        used = sum(len(revision["text"]) for revision in selected_manual)
+        if used > REVIEW_INPUT_CHARS:
+            return None
+
+        def priority_indices():
+            if primary:
+                anchors = sorted(primary)
+            else:
+                # Summary-only candidates have no transcript segment IDs. Use
+                # the first few matching turns as anchors instead of falling
+                # back to the whole meeting.
+                anchors = [i for i, segment in enumerate(ordered)
+                           if any(_has(term, segment["text"]) for term in terms)][:3]
+            focused = set()
+            for anchor in anchors:
+                focused.update(range(max(0, anchor - REVIEW_CONTEXT_RADIUS),
+                                     min(len(ordered), anchor + REVIEW_CONTEXT_RADIUS + 1)))
+            # Prefer turns close to the evidence, then a few late correction or
+            # final-decision turns, then the tail as a last-resort tie-breaker.
+            local_terms = {i for i, segment in enumerate(ordered)
+                           if any(_has(term, segment["text"]) for term in terms)
+                           and any(abs(i - anchor) <= REVIEW_CONTEXT_RADIUS * 3 for anchor in anchors)}
+            cue_indices = [i for i, segment in enumerate(ordered)
+                           if i > first_evidence and (amendments.search(segment["text"])
+                                                      or _FINAL_DECISION_CUE.search(segment["text"]))]
+            same_topic_cues = [i for i in cue_indices
+                               if any(_has(term, ordered[i]["text"]) for term in terms)]
+            other_cues = [i for i in cue_indices if i not in same_topic_cues]
+            tail = range(max(0, len(ordered) - REVIEW_CONTEXT_RADIUS), len(ordered))
+            return [*reversed(same_topic_cues[-REVIEW_MAX_FINAL_CUES:]), *sorted(cited, reverse=True), *sorted(primary),
+                    *sorted(focused | local_terms),
+                    *other_cues[-REVIEW_MAX_FINAL_CUES:], *tail]
+
+        priorities = priority_indices()
+        selected_indices = []
+        for index in priorities:
+            if index in selected_indices:
+                continue
+            length = len(ordered[index]["text"])
+            if used + length <= REVIEW_INPUT_CHARS:
+                selected_indices.append(index)
+                used += length
+        if not cited.issubset(selected_indices):
+            # Losing a nominated source can hide a change of scope or a late
+            # reversal from both the writer and the independent reviewer.
+            return None
+        if primary and not primary.intersection(selected_indices) and not selected_manual:
+            return None
+        # Only use the whole sequence when it fits; the bounded path above is
+        # intentionally local for long meetings.
+        if sum(len(segment["text"]) for segment in ordered) + sum(len(r["text"]) for r in manual) <= REVIEW_INPUT_CHARS:
+            selected_indices = list(range(len(ordered)))
+            used = sum(len(segment["text"]) for segment in ordered) + sum(len(r["text"]) for r in selected_manual)
+        for revision in manual:
+            if revision in selected_manual:
+                continue
+            length = len(revision["text"])
+            if used + length <= REVIEW_INPUT_CHARS:
+                selected_manual.append(revision)
+                used += length
+        result = [{**ordered[i], "id": n, "review_ordinal": i}
+                  for n, i in enumerate(sorted(selected_indices), 1)]
+        result.extend(self._manual_segment(revision, n) for n, revision in enumerate(
+            selected_manual, len(result) + 1))
+        return result
+
+    @staticmethod
+    def _review_topics(draft):
+        key = _canonical(draft.get("key", ""))
+        if not key:
+            return set()
+        names = {_canonical(word) for word in (draft.get("subject", ""), *draft.get("aliases", []))}
+        return {_token(f"topic:{name}:{key}") for name in names if name}
+
+    def _record_quality_failure(self, db, key, job, error, issues=(), *, phase=None):
+        phase = phase or job.get("leased_phase", "collect")
+        if phase in {"direct_extract", "chapter_extract", "chapter_reduce"}:
+            job["collection_failure"] = {"phase": phase, "reason": error, "issues": list(issues)}
+            job.update(status="failed", error=error, lease="", dispatched=False, review_pending=1)
+            self.store._put(db, _JOB, key, job)
+            return
+        if phase == "review":
+            at = job["review_index"]
+            job["candidates"][at].update(outcome="failed", reason=error,
+                                         issues=list(issues))
+            job["review_index"] = at + 1
+        else:
+            job["collection_failure"] = {"phase": phase, "reason": error, "issues": list(issues)}
+        # The failed candidate remains parked, even when its HTTP outcome
+        # is unknown. Other candidates have separate review requests.
+        continue_review = phase == "review"
+        job.update(status="queued" if continue_review else "failed", error=error, lease="", dispatched=False)
+        if not continue_review:
+            job["review_pending"] = self._pending_reviews(job)
+        self.store._put(db, _JOB, key, job)
+
+    @staticmethod
+    def _pending_reviews(job):
+        return sum(candidate.get("outcome", "pending") in {"pending", "failed", "deferred"}
+                   for candidate in job.get("candidates", []))
+
+    def _finish_quality(self, db, project, key, job, work, entries, reviewed, collection_counts, review_repair):
+        if work.get("phase") in {"direct_extract", "chapter_extract", "chapter_reduce"}:
+            return self._finish_direct(db, project, key, job, work, reviewed, collection_counts)
+        sources = {segment["id"]: segment for segment in (*work["before"], *work["segments"], *work["after"])}
+        meeting = self._meeting(db, project, work["meeting_id"])
+        phase = work["phase"]
+        if phase in {"collect", "collect_summary", "collect_manual"}:
+            counts = Counter(collection_counts or {})
+            drafts = job.setdefault("candidates", [])
+            primary = {segment["id"] for segment in work["segments"]}
+            for entry in entries or ():
+                if not any(quote.id in primary or sources[quote.id].get("summary_anchor") for quote in entry.sources):
+                    counts["context_only"] += 1
+                    continue
+                draft = entry.model_dump(exclude={"sources"})
+                used = [sources[quote.id] for quote in entry.sources]
+                evidence_anchors = [
+                    ("minutes" if sources[quote.id].get("summary_anchor") else "transcript",
+                     sources[quote.id].get("summary_anchor") or sources[quote.id]["segment_id"],
+                     quote.offset, quote.offset + len(quote.quote))
+                    for quote in entry.sources if quote.offset is not None
+                ]
+                candidate = {"draft": draft, "outcome": "pending", "origins": [phase],
+                             "evidence_anchors": evidence_anchors,
+                             "segment_ids": sorted({part["segment_id"] for part in used if part["segment_id"]}),
+                             "manual_anchors": sorted({part["summary_anchor"] for part in used if part.get("summary_anchor")})}
+                same = next((saved for saved in drafts if saved["draft"] == draft), None)
+                if same:
+                    prior_anchors = [tuple(ref) for ref in same.get("evidence_anchors", [])]
+                    anchors = list(dict.fromkeys(prior_anchors + evidence_anchors))
+                    same["evidence_anchors"] = anchors
+                    for field in ("segment_ids", "manual_anchors", "origins"):
+                        same[field] = sorted(set(same.get(field, [])) | set(candidate[field]))
+                else:
+                    drafts.append(candidate)
+            by_phase = job.setdefault("collection_counts", {})
+            by_phase[phase] = dict(Counter(by_phase.get(phase, {})) + counts)
+            if len(drafts) > MAX_CANDIDATES:
+                # Repeated leads about one topic are expected in long meetings.
+                # Keep their source anchors while bounding stored wording variants.
+                compacted = group_learning_topics(drafts, normalize=_canonical)
+                for topic in compacted:
+                    topic.pop("topic_hints", None)
+                drafts[:] = compacted
+            if len(drafts) > MAX_CANDIDATES:
+                saved = self._read(db, _JOB, key)
+                saved["review_diagnostics"] = {"nominations": len(drafts), "outcomes": {"collection_limit": 1},
+                                               "collection": by_phase}
+                self._record_quality_failure(db, key, saved, "collection_limit", phase=phase)
+                return False
+            if phase == "collect_summary":
+                job["summary_cursor"] = work["summary_cursor"]
+            elif phase == "collect_manual":
+                job["manual_cursor"] = job.get("manual_cursor", 0) + len(primary)
+            else:
+                for segment in work["segments"]:
+                    job.get("recheck", {}).pop(segment["segment_id"], None)
+                if not work.get("rechecking"):
+                    job.update(processed=job["processed"] + len(primary), cursor=work["segments"][-1]["event_seq"])
+        else:
+            index = job["review_index"]
+            candidate = job["candidates"][index]
+            if review_repair:
+                repairs = job.setdefault("review_repair_counts", {})
+                repairs[review_repair] = repairs.get(review_repair, 0) + 1
+            results = []
+            reasons = []
+            for entry, details, reason, claims in reviewed or [(None, [], "review_rejected", [])]:
+                if entry:
+                    result, reason = self._review_result(entry, details, claims, sources, meeting)
+                    if result:
+                        results.append(result)
+                reasons.append(reason)
+            candidate.update(outcome="reviewed" if results else "rejected",
+                             reason="evidence_confirmed" if results else reasons[0], reviewed=results,
+                             entry_outcomes=reasons)
+            candidate.pop("issues", None)
+            candidate.pop("review_checkpoint", None)
+            job["review_index"] = index + 1
+        job.update(status="queued", lease="", dispatched=False)
+        self.store._put(db, _JOB, key, job)
+        return True
+
+    def _review_result(self, entry, details, claims, sources, meeting):
+        """Rebind reviewed evidence to its authoritative storage snapshot."""
+        refs, problem = self._learning_refs(entry, sources, meeting, allow_summary=True,
+                                            topic_verified=bool(claims))
+        if problem:
+            return None, problem
+        evidence = "。".join(source.quote for source in entry.sources)
+        manual = any(ref.get("summary_anchor") for ref in refs)
+        if surface_conflict(entry.text, entry.scope, evidence, confirmed=entry.confidence == "explicit",
+                            manual=manual, semantic_checked=bool(claims)):
+            return None, "semantic_conflict"
+        extras = []
+        for text, quotes in details:
+            if _canonical(text) in _canonical(entry.text):
+                continue
+            detail = entry.model_copy(update={"text": text, "sources": quotes})
+            detail_refs, detail_problem = self._learning_refs(
+                detail, sources, meeting, allow_summary=True, topic_verified=bool(claims))
+            if not detail_problem and (claims or not surface_conflict(
+                    text, entry.scope, "。".join(q.quote for q in quotes), confirmed=True,
+                    manual=any(ref.get("summary_anchor") for ref in detail_refs))):
+                extras.append({"text": text, "quotes": detail_refs})
+        manual_refs = [{"anchor": segment["summary_anchor"], "revision": segment["revision"]}
+                       for segment in sources.values() if segment.get("summary_anchor")]
+        manual_versions = [{"anchor": segment["summary_anchor"], "revision": segment["revision"]}
+                           for segment in sources.values() if segment.get("summary_anchor")
+                           and any(_has(term, segment["text"]) for term in (entry.subject, entry.key, *entry.aliases))]
+        return {"entry": entry.model_dump(), "refs": refs, "details": extras,
+                "review_manual_refs": manual_refs, "manual_versions": manual_versions,
+                "claim_evidence": self._bind_review_claims(meeting, sources, claims)}, "evidence_confirmed"
+
+    @staticmethod
+    def _bind_review_claims(meeting, sources, claims):
+        if not claims:
+            return []
+        wanted = {number for claim in claims for field in ("evidence_ids", "contrary_evidence_ids")
+                  for number in claim[field]}
+        matched = {}
+        number = 0
+        for source in sources.values():
+            for start, end in learning_spans(source["text"]):
+                quote = source["text"][start:end]
+                if not LearningQuote.is_eligible(quote):
+                    continue
+                number += 1
+                if number in wanted:
+                    matched[number] = BusinessMemory._learning_quote_reference(meeting, source, start, quote)
+        return [{"role": claim["role"], "text": claim["text"],
+                 "quotes": [matched[number] for number in claim["evidence_ids"]],
+                 "contrary_quotes": [matched[number] for number in claim["contrary_evidence_ids"]]}
+                for claim in claims]
+
+    def _candidate_topics(self, candidate):
+        return set().union(*(self._review_topics(draft) for draft in candidate.get("topic_hints", [candidate["draft"]])))
+
+    def _publish_quality(self, db, project, key, job, meeting):
+        candidates = job.get("candidates", [])
+        failed = [candidate for candidate in candidates if candidate.get("outcome") in {"failed", "deferred"}]
+        blocked_topics = set().union(*(self._candidate_topics(candidate) for candidate in failed))
+        reviewed, completed_topics = {}, set()
+        publication = Counter()
+        for index, candidate in enumerate(candidates):
+            topics = self._candidate_topics(candidate)
+            if topics & blocked_topics:
+                publication["blocked_by_incomplete_review"] += len(candidate.get("reviewed", []))
+                continue
+            completed_topics.update(topics)
+            for slot, result in enumerate(candidate.get("reviewed", [])):
+                result_topics = topics | self._review_topics(result["entry"])
+                if result_topics & blocked_topics:
+                    publication["blocked_by_incomplete_review"] += 1
+                    continue
+                entry = LearnedMemory.model_validate(result["entry"])
+                reviewed[index, slot] = (entry, result, sorted(result_topics))
+
+        conflicts = self._review_conflicts(db, meeting, reviewed)
+        unresolved = []
+        seen = set()
+        evidence_claims = set()
+        for index, (entry, result, _) in list(reviewed.items()):
+            identity = (entry.kind, _canonical(entry.subject), _claim_text(entry.text),
+                        _claim_text(entry.scope), entry.effective_on)
+            # Only ignore boilerplate confirmation wording when the remaining
+            # claim and all evidence agree. Similarity alone loses qualifiers.
+            claim = re.sub(r"^(?:会议已确认|会议确认|经会议确认)[：:，,]\s*", "", entry.text)
+            evidence_identity = (
+                entry.kind, _canonical(entry.subject), _canonical(entry.key), _claim_text(claim),
+                _claim_text(entry.scope), entry.effective_on, entry.confidence, entry.change,
+                frozenset((ref["segment_id"], ref.get("summary_anchor"), ref["revision"], ref["digest"])
+                          for ref in result["refs"]),
+                frozenset(detail["text"] for detail in result["details"]),
+            )
+            if index in conflicts:
+                publication[conflicts[index]] += 1
+                candidates[index[0]]["reason"] = conflicts[index]
+                if conflicts[index] == "unresolved_order_conflict":
+                    candidates[index[0]]["outcome"] = "failed"
+                    candidates[index[0]].pop("reviewed", None)
+                    if candidates[index[0]] not in unresolved:
+                        unresolved.append(candidates[index[0]])
+                reviewed.pop(index)
+            elif identity in seen or evidence_identity in evidence_claims:
+                publication["duplicate_candidate"] += 1
+                reviewed.pop(index)
+            else:
+                seen.add(identity)
+                evidence_claims.add(evidence_identity)
+
+        for index in list(reviewed):
+            if candidates[index[0]]["outcome"] == "failed":
+                reviewed.pop(index)
+        retained_keys = {f"{index}:{slot}" for index, slot in reviewed}
+
+        # Replace only the groups covered by a complete adjudication. Existing
+        # groups of ambiguous provenance stay separate during partial review.
+        run = job["created_at"]
+        for entry in self._project_rows(db, _ENTRY, project):
+            if entry["origin"] != "learned" or entry["status"] != "active" or entry.get("only_meeting_selected"):
+                continue
+            retained = [group for group in entry["groups"] if not (
+                group["meeting_id"] == meeting["id"] and group.get("learning_revision") == QUALITY_REVISION
+                and not (entry["pinned"] and group.get("review_pipeline") != REVIEW_PIPELINE)
+                and not (group.get("review_run") == run and group.get("review_candidate") in retained_keys)
+                and (not failed or set(group.get("review_topics", [])) & completed_topics
+                     and not set(group["review_topics"]) & blocked_topics))]
+            if len(retained) != len(entry["groups"]):
+                self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": retained})
+        snapshot, published_at = self._snapshot(db, meeting), int(time.time())
+        for (index, slot), (entry, result, topics) in reviewed.items():
+            disposition = self._remember(db, project, entry, result["refs"], meeting, job["grant_id"], True, quality={
+                "snapshot": snapshot, "details": result["details"], "review_topics": topics,
+                "review_pipeline": REVIEW_PIPELINE, "review_run": run, "review_candidate": f"{index}:{slot}",
+                "published_at": published_at,
+                "archive_used": bool(job.get("archive_version")), "archive_version": job.get("archive_version", ""),
+                "manual_versions": result["manual_versions"], "review_manual_refs": result["review_manual_refs"],
+                "claim_evidence": result.get("claim_evidence", [])})
+            publication[disposition] += 1
+        published = 0
+        for entry in self._project_rows(db, _ENTRY, project):
+            if entry.get("quality_only") and entry["origin"] == "learned" and not entry["groups"] and entry["status"] != "forgotten":
+                self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+            elif any(group["meeting_id"] == meeting["id"] and group.get("review_run") == run
+                     for group in entry["groups"]):
+                published += 1
+        failed.extend(unresolved)
+        pending = len(failed)
+        job["review_diagnostics"] = {
+            "nominations": job.get("nomination_count", len(candidates)),
+            "topics": len(candidates),
+            "topics_unreviewed": sum(candidate.get("outcome") == "deferred" for candidate in candidates),
+            "nominations_by_kind": dict(Counter(draft["kind"] for candidate in candidates
+                                               for draft in candidate["topic_hints"])),
+            "origins": dict(Counter(origin for candidate in candidates for origin in candidate.get("origins", ()))),
+            "outcomes": dict(Counter(candidate["reason"] for candidate in candidates if candidate.get("reason"))),
+            "candidate_results": [
+                {"kind": candidate["draft"]["kind"], "outcome": candidate.get("outcome", "pending"),
+                 "reason": candidate.get("reason"), "entry_outcomes": candidate.get("entry_outcomes", [])}
+                for candidate in candidates
+            ],
+            "attempts": sum(candidate.get("attempts", 0) for candidate in candidates),
+            "request_counts": job.get("request_counts", {}),
+            "collection": job.get("collection_counts", {}),
+            "review_repairs": job.get("review_repair_counts", {}),
+            "publication": dict(publication),
+        }
+        job.update(status="failed" if pending else "done", error=failed[0]["reason"] if failed else None,
+                   review_completed=published, review_pending=pending, lease="", dispatched=False)
+        if not pending:
+            self._clear_drafts(job)
+        self.store._put(db, _JOB, key, job)
+
+    def _review_conflicts(self, db, meeting, reviewed):
+        """An independently accepted quote can still be superseded in the same meeting."""
+        conflicting = {}
+        meeting_date = _today(meeting["created_at"])
+        for index, (entry, result, _) in reviewed.items():
+            for other_index, (other, other_result, _) in reviewed.items():
+                if other_index >= index or entry.kind != other.kind or entry.kind not in {"rule", "decision"}:
+                    continue
+                if (_canonical(entry.subject), _claim_text(entry.scope), entry.effective_on or meeting_date) != (
+                        _canonical(other.subject), _claim_text(other.scope), other.effective_on or meeting_date):
+                    continue
+                opposite_order = reversed_steps(entry.text, other.text)
+                same_key = _canonical(entry.key) == _canonical(other.key)
+                if not opposite_order and not (
+                        same_key and "replace" in (entry.change, other.change)
+                        and _same_equipment_count_claim(entry.text, other.text)):
+                    continue
+                if self._later_correction(db, meeting, entry, result, other, other_result, opposite_order):
+                    conflicting[other_index] = "superseded_in_meeting"
+                elif self._later_correction(db, meeting, other, other_result, entry, result, opposite_order):
+                    conflicting[index] = "superseded_in_meeting"
+                elif opposite_order:
+                    conflicting.setdefault(index, "unresolved_order_conflict")
+                    conflicting.setdefault(other_index, "unresolved_order_conflict")
+        return conflicting
+
+    def _later_correction(self, db, meeting, entry, newer, prior, older, opposite_order):
+        if entry.confidence != "explicit" or not opposite_order and entry.change != "replace":
+            return False
+
+        def transcript_quotes(result):
+            quotes = []
+            for ref in result["refs"]:
+                if ref.get("summary_anchor"):
+                    continue
+                segment = self._segment(db, meeting["id"], ref["segment_id"])
+                if segment and segment["revision"] == ref["revision"]:
+                    offset = ref["offset"]
+                    quotes.append((self._discussion_position(segment), segment["text"][offset:offset + ref["length"]]))
+            return quotes
+
+        earlier = transcript_quotes(older)
+        return (bool(earlier) and len(earlier) == len(older["refs"])
+                and any(position > max(ordinal for ordinal, _ in earlier)
+                        and (confirmed_order_correction(quote, prior.text) if opposite_order
+                             else confirmed_replacement(quote))
+                        for position, quote in transcript_quotes(newer)))
+
+    @staticmethod
+    def _discussion_position(segment):
+        order = segment.get("audio_start_ms") if segment.get("source") == "file" else None
+        if order is None:
+            order = segment.get("transcript_order", segment["event_seq"])
+        return order, segment["event_seq"]
+
+    def _discussion_context(self, db, mid, anchor, *, before):
+        order_sql = """coalesce(CASE WHEN json_extract(data,'$.source')='file'
+                     THEN json_extract(data,'$.audio_start_ms') END,
+                     json_extract(data,'$.transcript_order'), json_extract(data,'$.event_seq'))"""
+        seq_sql = "json_extract(data,'$.event_seq')"
+        comparison, direction = ("<", "DESC") if before else (">", "ASC")
+        rows = db.execute(f"""SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+            AND json_extract(data,'$.type')='transcript.final'
+            AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)
+            AND ({order_sql}, {seq_sql}) {comparison} (?, ?)
+            ORDER BY {order_sql} {direction}, {seq_sql} {direction} LIMIT ?""",
+            (mid + ":", mid + ";", *self._discussion_position(anchor), _LEARNING_CONTEXT_SEGMENTS))
+        return [json.loads(row[0]) for row in rows]
+
+    @staticmethod
+    def _learning_context(segments, first_id):
+        context, length = [], 0
+        for segment in segments[:_LEARNING_CONTEXT_SEGMENTS]:
+            length += len(segment["text"])
+            if length > _LEARNING_CONTEXT_CHARS:
+                break
+            context.append({**segment, "id": first_id + len(context)})
+        return context
+
+    def _current_job(self, db, project, config, job):
+        mid = job["meeting_id"]
+        meeting = self._meeting(db, project, mid)
+        source = self._read(db, _SOURCE, project + ":" + mid)
+        if (job["recipient_id"] != config["recipient_id"] or job["epoch"] != config["epoch"]
+                or not self._source_allowed(source, config, meeting) or job.get("grant_id") != source["grant_id"]):
+            return False
+        if (job.get("learning_revision") == QUALITY_REVISION and not job.get("explicit")
+                and config.get("learn_future") is False and source.get("automatic", True)):
+            return False
+        snapshot = (self._quality_snapshot(db, meeting, config) if job.get("learning_revision") == QUALITY_REVISION
+                    else self._snapshot(db, meeting))
+        return all(job.get(field) == value for field, value in snapshot.items())
+
+    def _check_work(self, db, actor, work, recipient_id):
+        project = actor["project_id"]
+        self.store._acl(db, actor, project, {"agent"})
+        config = self._config(db, project)
+        key = project + ":" + work["meeting_id"]
+        job = self._read(db, _JOB, key)
+        require(self._active(config, recipient_id) and job and job["status"] == "running"
+                and job["lease"] == work["lease"] and job["deadline"] > time.time()
+                and self._current_job(db, project, config, job), "本次学习已停止或依据已变更", 409)
+        for item in (*work["before"], *work["segments"], *work["after"]):
+            if item.get("summary_anchor"):
+                continue  # The archive revision is covered by the same transactional snapshot.
+            segment = self._segment(db, work["meeting_id"], item["segment_id"])
+            require(segment and segment["text"] == item["text"] and segment["revision"] == item["revision"]
+                    and segment["event_seq"] == item["event_seq"], "学习依据已变更", 409)
+        return project, key, job
+
+    def check_work(self, actor, work, recipient_id, *, dispatch=False, correcting=False, request_timeout=None,
+                   request_stage=None):
+        requeued = False
+        with self.store.transaction() as db:
+            _, key, job = self._check_work(db, actor, work, recipient_id)
+            blocked = self._learning_blocked(db)
+            # The first response has arrived and the second request has yet
+            # to reach the adapter. A transport failure does not take this path.
+            unsent_correction = correcting and job.get("leased_phase") in {
+                "collect", "collect_summary", "collect_manual", "review"}
+            if blocked and (not job["dispatched"] or unsent_correction):
+                job.update(status="queued", lease="", dispatched=False)
+                self.store._put(db, _JOB, key, job)
+                requeued = True
+            if not blocked and dispatch:
+                first_dispatch = not job["dispatched"]
+                job["dispatched"] = True
+                if request_timeout is not None:
+                    job["deadline"] = time.time() + max(_LEASE_SECONDS, request_timeout + 30)
+                if request_stage and job.get("review_pipeline") == REVIEW_PIPELINE:
+                    repeated_stage = not first_dispatch and job.get("request_stage") == request_stage
+                    stage = request_stage + ("_correction" if repeated_stage else "")
+                    job["request_stage"] = request_stage
+                    counts = job.setdefault("request_counts", {})
+                    counts[stage] = counts.get(stage, 0) + 1
+                if (first_dispatch and request_stage == "review" and job.get("review_pipeline") == REVIEW_PIPELINE
+                        and job.get("candidates")):
+                    candidate = job["candidates"][job["review_index"]]
+                    candidate["attempts"] = candidate.get("attempts", 0) + 1
+                self.store._put(db, _JOB, key, job)
+        if requeued:
+            raise LearningPaused("会议正在进行，会后学习已暂停", 409)
+        require(not blocked, "会议正在进行，会后学习已暂停", 409)
+
+    def save_review_checkpoint(self, actor, work, recipient_id, checkpoint):
+        with self.store.transaction() as db:
+            _, key, job = self._check_work(db, actor, work, recipient_id)
+            require(job.get("leased_phase") == "review" and job["dispatched"], "复核结果无法保存", 409)
+            job["candidates"][job["review_index"]]["review_checkpoint"] = checkpoint
+            job["dispatched"] = False
+            self.store._put(db, _JOB, key, job)
+
+    def finish(self, actor, work, recipient_id, *, entries=None, error=None, reviewed=None, issues=(),
+               collection_counts=None, review_repair=None):
+        with self.store.transaction() as db:
+            key = actor["project_id"] + ":" + work["meeting_id"]
+            try:
+                project, key, job = self._check_work(db, actor, work, recipient_id)
+            except LiveError:
+                self.store._acl(db, actor, actor["project_id"], {"agent"})
+                current = self._read(db, _JOB, key)
+                if current and current["status"] == "running" and current["lease"] == work["lease"]:
+                    project, mid = actor["project_id"], work["meeting_id"]
+                    if current.get("learning_revision") == QUALITY_REVISION and error != "outcome_unknown":
+                        config = self._config(db, project)
+                        meeting = self._meeting(db, project, mid)
+                        source = self._read(db, _SOURCE, key)
+                        self._cancel(db, project, mid, error="request_failed" if current["dispatched"] else None)
+                        if (current["deadline"] > time.time() and self._active(config, recipient_id)
+                                and current["epoch"] == config["epoch"]
+                                and self._source_allowed(source, config, meeting)
+                                and source["grant_id"] == current["grant_id"]):
+                            self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
+                                           explicit=bool(current.get("explicit")))
+                    else:
+                        self._cancel(db, project, mid, error="outcome_unknown" if current.get("dispatched") else None)
+                return False
+            if error:
+                code = error if error in _MODEL_ERROR else "request_failed"
+                if job.get("review_pipeline") == REVIEW_PIPELINE and (job["dispatched"] or work.get("review_checkpoint")):
+                    self._record_quality_failure(db, key, job, code, issues)
+                else:
+                    self._cancel(db, project, work["meeting_id"], error=code)
+                return False
+            if not job["dispatched"]:
+                self._cancel(db, project, work["meeting_id"])
+                return False
+            if job.get("learning_revision") == QUALITY_REVISION:
+                # Persist the definitive reply privately even if a call has
+                # just started. claim() will defer all dispatch and publication.
+                return self._finish_quality(db, project, key, job, work, entries, reviewed, collection_counts,
+                                            review_repair)
+            primary = {segment["id"] for segment in work["segments"]}
+            sources = {segment["id"]: segment for segment in (*work["before"], *work["segments"], *work["after"])}
+            meeting = self._meeting(db, project, work["meeting_id"])
+            for entry in entries or ():
+                if not any(quote.id in primary for quote in entry.sources):
+                    continue
+                refs, evidence_problem = self._learning_refs(entry, sources, meeting)
+                if refs:
+                    dependencies = {item["segment_id"]: item["revision"] for item in sources.values()}
+                    self._remember(db, project, entry, refs, meeting, job["grant_id"], not evidence_problem,
+                                   dependencies=dependencies)
+            for segment in work["segments"]:
+                job.get("recheck", {}).pop(segment["segment_id"], None)
+            if not work.get("rechecking"):
+                job.update(processed=job["processed"] + len(primary), cursor=work["segments"][-1]["event_seq"])
+            paused = self._config(db, project).get("learning_paused")
+            done = job["processed"] >= job["total"] and not job.get("recheck")
+            if not done and paused:
+                job["paused_by_user"] = True
+            else:
+                job.pop("paused_by_user", None)
+            job.update(lease="", dispatched=False, status="done" if done else "paused" if paused else "queued")
+            self.store._put(db, _JOB, key, job)
+            return True
+
+    @staticmethod
+    def _segment(db, mid, sid):
+        value = BusinessMemory._read(db, "wb_segment", mid + ":" + sid)
+        return value if value and value["type"] == "transcript.final" and not value.get("transcript_disputed") else None
+
+    @staticmethod
+    def _learning_quote_reference(meeting, segment, offset, quote):
+        return {"meeting_id": meeting["id"], "segment_id": segment["segment_id"],
+                **({"summary_anchor": segment["summary_anchor"]} if segment.get("summary_anchor") else {}),
+                "revision": segment["revision"], "event_seq": segment["event_seq"],
+                "offset": offset, "length": len(quote),
+                "digest": _token(quote), "quote_key": _token(_canonical(quote)),
+                "segment_key": _token(_canonical(segment["text"]))}
+
+    @staticmethod
+    def _learning_refs(entry, sources, meeting, *, allow_summary=False, topic_verified=False, direct_mode=False):
+        if contains_credential_instruction(entry.text, entry.subject, entry.key, entry.scope, *entry.aliases,
+                                           *(source.quote for source in entry.sources)):
+            return [], "credential_instruction"
+        if _UNRESOLVED_REFERENCE.search(entry.text):
+            return [], "unresolved_reference"
+        refs = []
+        for source in entry.sources:
+            segment = sources.get(source.id)
+            if not segment or not LearningQuote.is_eligible(source.quote):
+                return [], "quote_not_in_source"
+            text = segment["text"]
+            offset = text.find(source.quote) if source.offset is None else source.offset
+            if offset < 0 or text[offset:offset + len(source.quote)] != source.quote:
+                return [], "quote_not_in_source"
+            if segment.get("summary_anchor") and not allow_summary:
+                return [], "quote_not_in_source"
+            refs.append(BusinessMemory._learning_quote_reference(meeting, segment, offset, source.quote))
+        # Object and question labels can be established in nearby input lines.
+        # Substantive figures in a proposed instruction must occur in its quotes.
+        figures = set(re.findall(r"\d+(?:\.\d+)?", folded(entry.text)))
+        quoted_text = " ".join(source.quote for source in entry.sources)
+        if allow_summary and not topic_verified and not direct_mode and entry.scope and not _has(entry.scope, quoted_text):
+            return [], "scope_not_in_quotes"
+        if (allow_summary and not topic_verified and not direct_mode and entry.confidence == "explicit"
+                and not any(ref.get("summary_anchor") for ref in refs)
+                and missing_prerequisite(entry.text, entry.scope, quoted_text)):
+            return [], "missing_prerequisite"
+        if allow_summary and not direct_mode and not _has(entry.subject, quoted_text):
+            return [], "subject_not_in_quotes"
+        if direct_mode:
+            if not figures.issubset(_extract_figures(quoted_text)):
+                return [], "quantity_mismatch"
+        elif not figures.issubset(re.findall(r"\d+(?:\.\d+)?", folded(quoted_text))):
+            return [], "quantity_mismatch"
+        if allow_summary and not _measured_quantities(entry.text).issubset(
+                quantity for source in entry.sources for quantity in _measured_quantities(source.quote)):
+            return [], "quantity_mismatch"
+        # Keep counts tied to the specific equipment originally named. A bare
+        # count from one arrangement cannot inherit a type from another.
+        equipment = set(_TYPED_EQUIPMENT_COUNT.findall(folded(entry.text)))
+        if equipment and not equipment.issubset(
+                quantity for source in entry.sources for quantity in _TYPED_EQUIPMENT_COUNT.findall(folded(source.quote))):
+            return [], "quantity_mismatch"
+        if allow_summary:
+            if not set(_EQUIPMENT_IDENTIFIER.findall(folded(entry.text))).issubset(
+                    identifier for source in entry.sources for identifier in _EQUIPMENT_IDENTIFIER.findall(folded(source.quote))):
+                return [], "quantity_mismatch"
+            if not _model_counts(folded(entry.text)).issubset(
+                    pair for source in entry.sources for pair in _model_counts(folded(source.quote))):
+                return [], "quantity_mismatch"
+        if direct_mode:
+            if entry.subject.endswith("项目") and not _has(entry.subject, quoted_text):
+                named = re.findall(r"[A-Za-z0-9\u3400-\u9fff_-]{2,24}?项目", quoted_text)
+                if named and any(not _has(entry.subject, name) for name in named):
+                    return [], "project_mismatch"
+            if current_order_conflict(entry.text, "。".join(source.quote for source in entry.sources)):
+                return [], "semantic_conflict"
+            comparisons = re.findall(r"([<>≤≥=]+)\s*(\d+(?:\.\d+)?)", _claim_text(entry.text))
+            if comparisons:
+                quoted_comparisons = _normalized_comparisons(quoted_text)
+                if any((_RELATION_EQUIV.get(op, op), num) not in quoted_comparisons for op, num in comparisons):
+                    return [], "quantity_mismatch"
+            return list({(ref["segment_id"], ref.get("summary_anchor"), ref["offset"], ref["length"]): ref
+                         for ref in refs}.values()), None
+        batch_text = folded(" ".join(s["text"] for s in sources.values()))
+        if not any(_has(term, batch_text) for term in [entry.subject, *entry.aliases]):
+            return [], "subject_not_in_quotes"
+        if topic_verified:
+            if current_order_conflict(entry.text, "。".join(source.quote for source in entry.sources)):
+                return [], "semantic_conflict"
+            comparisons = re.findall(r"[<>≤≥=]+\s*\d+(?:\.\d+)?", _claim_text(entry.text))
+            if any(comparison not in _claim_text(quoted_text) for comparison in comparisons):
+                return [], "quantity_mismatch"
+            return refs, None
+        review_ordinals = [segment["review_ordinal"] for segment in sources.values() if "review_ordinal" in segment]
+        after_transcript = max(review_ordinals, default=-1) + _LEARNING_CONTEXT_SEGMENTS + 1
+        ordinals = {sid: segment.get("review_ordinal", after_transcript + index if review_ordinals else index)
+                    for index, (sid, segment) in enumerate(sources.items())}
+        positions = sorted({ordinals[source.id] for source in entry.sources})
+        nearby = all(right - left <= _LEARNING_CONTEXT_SEGMENTS for left, right in zip(positions, positions[1:]))
+        # A definition can be expanded across turns, but each distant quote
+        # must independently name the exact term and contribute definition text.
+        linked_definition = False
+        if not nearby and allow_summary and entry.kind == "term" and entry.change == "new":
+            term, subject = _canonical(entry.key), _canonical(entry.subject)
+            definition_pairs = _pairs(_canonical(entry.text).replace(term, "").replace(subject, ""))
+            linked_definition = (
+                not any(ref.get("summary_anchor") for ref in refs)
+                and not _NEGATED.search(folded(quoted_text))
+                and all(_has(entry.key, source.quote) and _has(entry.subject, source.quote)
+                        and not confirmed_replacement(source.quote)
+                        and len(definition_pairs & _pairs(
+                            _canonical(source.quote).replace(term, "").replace(subject, ""))) >= 2
+                        for source in entry.sources)
+            )
+        if nearby or linked_definition:
+            problem = BusinessMemory._claim_evidence_problem(entry, quoted_text, normalize_units=allow_summary)
+        else:
+            # Distant quotes must each support the whole claim.
+            problem = ("distant_evidence" if any(
+                BusinessMemory._claim_evidence_problem(entry, source.quote, normalize_units=allow_summary)
+                for source in entry.sources) else None)
+        return list({(ref["segment_id"], ref.get("summary_anchor"), ref["offset"], ref["length"]): ref
+                     for ref in refs}.values()), problem
+
+    @staticmethod
+    def _claim_evidence_problem(entry, quote, *, normalize_units):
+        if not _has(entry.subject, quote):
+            return "subject_not_in_quotes"
+        if entry.subject.endswith("项目"):
+            named = re.findall(r"[A-Za-z0-9\u3400-\u9fff_-]{2,24}?项目", quote)
+            if any(not _has(entry.subject, name) for name in named):
+                return "project_mismatch"
+        claim = _claim_text(entry.text)
+        statement = _claim_text(quote)
+        if bool(_NEGATED.search(claim)) != bool(_NEGATED.search(statement)):
+            return "negation_mismatch"
+        comparators = re.findall(r"[<>≤≥=]+\s*\d+(?:\.\d+)?", claim)
+        if any(comparison not in statement for comparison in comparators):
+            return "quantity_mismatch"
+        if normalize_units:
+            claim = _claim_text(_concentration_spellings(entry.text))
+            statement = _claim_text(_concentration_spellings(quote))
+        proposition = _canonical(claim).replace(_canonical(entry.subject), "").replace(_canonical(entry.key), "")
+        pairs = _pairs(proposition)
+        quote_pairs = _pairs(_canonical(statement))
+        if len(pairs.intersection(quote_pairs)) < max(2, (len(pairs) * 2 + 4) // 5):
+            return "claim_wording_mismatch"
+        return None
+
+    def _bump_memory(self, db, project):
+        config = self._config(db, project)
+        config["memory_revision"] = uuid4().hex
+        self.store._put(db, _SETTINGS, project, config)
+
+    def _save_entry(self, db, project, entry):
+        project_key = _entry_key(project, entry["id"])
+        if entry["subject"] and entry["key"]:
+            entry["family_digest"] = self._family(entry)
+            entry["scope_digest"] = _token(_claim_text(entry["scope"]))
+        self.store._put(db, _ENTRY, project_key, entry)
+        db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?", (project, entry["id"]))
+        if not entry.get("quality_only") and entry["status"] not in {"disabled", "forgotten", "unavailable"}:
+            prefixes = {_canonical(word)[:2] for word in _entry_words(entry) if len(_canonical(word)) >= 2}
+            db.executemany("INSERT INTO wb_business_memory_terms VALUES (?,?,?)",
+                           [(project, prefix, entry["id"]) for prefix in prefixes])
+        self._bump_memory(db, project)
+
+    def _revise(self, db, project, entry, **changes):
+        entry.update(changes, version=entry["version"] + 1, updated_at=time.time())
+        self._save_entry(db, project, entry)
+
+    def _new_entry(self, db, project, item, **changes):
+        now = time.time()
+        entry = {**item, "id": uuid4().hex, "version": 1, "created_at": now, "updated_at": now,
+                 "status": "active", "origin": "learned", "pinned": item.get("pinned", False), "groups": [],
+                 "meeting_id": None, "superseded_on": None, "superseded_by": None, **changes}
+        if entry["origin"] == "manual":
+            entry["asserted_at"] = now
+        self._save_entry(db, project, entry)
+        return entry
+
+    @staticmethod
+    def _family(entry):
+        return _token(":".join((entry["kind"], _canonical(entry["subject"]), _canonical(entry["key"]))))
+
+    @staticmethod
+    def _fingerprint(entry):
+        return {
+            "kind": entry["kind"],
+            "subjects": sorted({_token(_canonical(word)) for word in (entry["subject"], *entry["aliases"])}),
+            "key": _token(_canonical(entry["key"])),
+            "scope": _token(_claim_text(entry["scope"])),
+            "effective_on": entry["effective_on"],
+            "claim_grams": sorted(_token(word) for word in _pairs(_canonical(entry["text"]), 3)),
+        }
+
+    def _prevent_relearning(self, tombstones, item, *, changed_scope=False, changed_date=False, meeting_id=None):
+        if not tombstones:
+            return False
+        proposed = self._fingerprint(item)
+        proposed_grams = set(proposed["claim_grams"])
+        for forgotten in tombstones:
+            if (item.get("id") == forgotten["entry_id"] and forgotten["allowed_meeting"]
+                    and forgotten["allowed_meeting"] == meeting_id):
+                continue
+            if item.get("asserted_at", 0) > forgotten["created_at"]:
+                continue
+            if forgotten["kind"] != proposed["kind"] or not set(forgotten["subjects"]).intersection(proposed["subjects"]):
+                continue
+            overlap = set(forgotten["claim_grams"]) & proposed_grams
+            related = len(overlap) >= 3 and len(overlap) / max(1, len(proposed_grams)) >= 0.48
+            if forgotten["key"] != proposed["key"] and not related:
+                continue
+            if changed_scope and forgotten["scope"] != proposed["scope"]:
+                continue
+            if changed_date and proposed["effective_on"] > forgotten["effective_on"]:
+                continue
+            return True
+        return False
+
+    def _remember(self, db, project, learned, refs, meeting, grant_id, grounded, *, dependencies=None, quality=None):
+        item = learned.model_dump(exclude={"sources", "confidence", "change"})
+        meeting_date = _today(meeting["created_at"])
+        item["effective_on"] = item["effective_on"] or meeting_date
+        quotes = " ".join(source.quote for source in learned.sources)
+        explicit = grounded and learned.confidence == "explicit" and (quality is not None or not re.search(
+            r"可能|也许|猜测|假设|是不是|暂定|待确认|未定|\bperhaps|\bprobably|\bmaybe", folded(quotes)))
+        exception = (learned.change == "exception" or _MEETING_SPECIFIC_SCOPE.match(folded(item["scope"])) is not None
+                     or quality is not None and bool(re.search(
+                         r"(?:仅限?|只限?|只用于)?(?:本|这|此)(?:次|轮|场|批)", folded(quotes))))
+        replaces = explicit and not exception and learned.change == "replace" and bool(re.search(
+            r"改为|改成|调整为|变更为|取代|替代|开始执行|不再|更换|生效|起执行|以后|从今|下月|明年|\breplac|\bchang|\beffective",
+            folded(quotes)))
+        if item["effective_on"] != meeting_date and (not replaces or not _date_stated(item["effective_on"], meeting_date, quotes)):
+            return "effective_date_not_supported"
+        if item["scope"] and not _has(item["scope"], quotes) and (quality or {}).get("review_pipeline") != REVIEW_PIPELINE:
+            # An independently checked scope may collapse a spoken repeated
+            # conjunction in its own cited passage.
+            scope_quotes = (ref for claim in (quality or {}).get("claim_evidence", ())
+                            if claim["role"] == "scope" and _has(item["scope"], claim["text"])
+                            for ref in claim["quotes"])
+            if not any(_has(item["scope"], re.sub(r"([和与及])\1+", r"\1", original["quote"]))
+                       for ref in scope_quotes if (original := self._quote(db, meeting, ref))):
+                return "scope_not_in_quotes"
+        item["aliases"] = [alias for alias in item["aliases"] if _has(alias, quotes)]
+        dated_change = replaces and learned.effective_on is not None and (
+            item["effective_on"] != meeting_date or bool(re.search(r"今起|今天起|即日起|effective immediately",
+                                                                  folded(quotes))))
+        if self._prevent_relearning(self._project_rows(db, _FORGOTTEN, project), item,
+                                    changed_scope=explicit and bool(item["scope"]), changed_date=dated_change):
+            return "forgotten_memory"
+        scoped_meeting = meeting["id"] if exception else None
+        group = {"meeting_id": meeting["id"], "explicit": explicit, "quotes": refs,
+                 "meeting_date": meeting_date, "meeting_at": meeting.get("ended_at") or meeting["created_at"],
+                 "aliases": item["aliases"], "effective_on": item["effective_on"], "dated_change": dated_change,
+                 "grant_id": grant_id, "grounded": grounded,
+                 "learning_revision": QUALITY_REVISION if quality is not None else _LEARNING_REVISION,
+                 "dependencies": dependencies or {}}
+        if quality is not None:
+            group.update(quality)
+        siblings = [row for row in self._project_rows(db, _ENTRY, project)
+                    if row["status"] != "forgotten" and row["family_digest"] == self._family(item)
+                    and row["scope_digest"] == _token(_claim_text(item["scope"]))
+                    and row["meeting_id"] == scoped_meeting]
+        if quality is not None:
+            return self._remember_reviewed(db, project, item, group, siblings, scoped_meeting)
+        siblings = [entry for entry in siblings if not entry.get("quality_only")]
+        last_evidence = max(ref["event_seq"] for ref in refs)
+        for sibling in siblings:
+            if sibling["origin"] != "learned" or _claim_text(sibling["text"]) == _claim_text(item["text"]):
+                continue
+            for saved in sibling["groups"]:
+                if (saved["meeting_id"] == meeting["id"] and saved.get("replacement_utterance")
+                        and saved["effective_on"] == item["effective_on"]
+                        and min(ref["event_seq"] for ref in saved["quotes"]) > last_evidence):
+                    return  # This discussion already contains a later explicit correction.
+        if replaces:
+            group["replacement_utterance"] = True
+            for sibling in siblings:
+                if sibling["pinned"] or sibling["origin"] != "learned" or sibling["status"] != "active":
+                    continue
+                if _claim_text(sibling["text"]) == _claim_text(item["text"]):
+                    continue
+                first_evidence = min(ref["event_seq"] for ref in refs)
+                older = [saved for saved in sibling["groups"] if saved["meeting_id"] == meeting["id"]
+                         and saved["effective_on"] == item["effective_on"]
+                         and max(ref["event_seq"] for ref in saved["quotes"]) < first_evidence]
+                if older and len(older) == len(sibling["groups"]):
+                    # Keep the old evidence as history. Same-source correction
+                    # must not overwrite a separately corroborated conclusion.
+                    self._revise(db, project, sibling, superseded_on=item["effective_on"])
+        for entry in siblings:
+            same_meeting = [saved for saved in entry["groups"] if saved["meeting_id"] == meeting["id"]]
+            if same_meeting and (entry["origin"] == "corrected" or entry["status"] == "disabled"):
+                return
+            if entry["origin"] != "learned" or entry["status"] == "disabled" or _claim_text(entry["text"]) != _claim_text(item["text"]):
+                continue
+            # A later explicit replacement of an expired version is a new interval.
+            if entry["superseded_on"] and item["effective_on"] >= entry["superseded_on"]:
+                if replaces:
+                    continue
+                return
+            # A late older source can't rewrite the start date of an explicit replacement.
+            if item["effective_on"] < entry["effective_on"] and entry.get("replacement"):
+                continue
+            if any(saved["grant_id"] == grant_id and saved.get("learning_revision") == _LEARNING_REVISION
+                   for saved in same_meeting):
+                return
+            quality_groups = [saved for saved in entry["groups"] if saved.get("learning_revision") == QUALITY_REVISION]
+            other_groups = [saved for saved in entry["groups"] if saved["meeting_id"] != meeting["id"]
+                            and saved.get("learning_revision") != QUALITY_REVISION]
+            recording = meeting.get("audio_import", {}).get("audio_digest")
+            known_recordings = [self._meeting(db, project, saved["meeting_id"]) for saved in other_groups]
+            potentially_duplicate = [saved for saved, source in zip(other_groups, known_recordings)
+                                     if not recording or not source or not source.get("audio_import", {}).get("audio_digest")]
+            if any({quote[field] for saved in potentially_duplicate for quote in saved["quotes"]}
+                   .intersection(quote[field] for quote in refs) for field in ("quote_key", "segment_key")):
+                return
+            groups = [*other_groups, group]
+            self._revise(db, project, entry, groups=[*groups, *quality_groups],
+                         aliases=list(dict.fromkeys(alias for group in groups for alias in group["aliases"]))[:6],
+                         effective_on=min(group["effective_on"] for group in groups))
+            return
+        later = [row for row in siblings if row.get("replacement") and row["effective_on"] > item["effective_on"]]
+        successor = min(later, key=lambda row: row["effective_on"]) if later else None
+        entry = self._new_entry(db, project, item, groups=[group], meeting_id=scoped_meeting,
+                                replacement=replaces, superseded_on=successor["effective_on"] if successor else None,
+                                superseded_by=successor["id"] if successor else None)
+        if replaces:
+            for sibling in siblings:
+                if (sibling["pinned"] or sibling["origin"] != "learned"
+                        or sibling["effective_on"] >= entry["effective_on"]
+                        or max((source["meeting_date"] for source in sibling["groups"]), default="") > meeting_date
+                        or sibling["superseded_on"] and sibling["superseded_on"] <= entry["effective_on"]):
+                    continue
+                self._revise(db, project, sibling, superseded_on=entry["effective_on"], superseded_by=entry["id"])
+
+    def _remember_reviewed(self, db, project, item, group, siblings, scoped_meeting):
+        mid = group["meeting_id"]
+        for entry in self._project_rows(db, _ENTRY, project):
+            if entry["origin"] != "corrected" and entry["status"] != "disabled":
+                continue
+            if (any(saved["meeting_id"] == mid for saved in entry["groups"]) and
+                    entry["kind"] == item["kind"] and _has(entry["subject"], item["subject"])):
+                return "owner_override"
+        for entry in siblings:
+            if (entry["origin"] != "learned" or entry["status"] != "active"
+                    or _claim_text(entry["text"]) != _claim_text(item["text"])):
+                continue
+            if any(saved["meeting_id"] == mid and saved.get("review_pipeline") == REVIEW_PIPELINE
+                   for saved in entry["groups"]):
+                return "duplicate_existing"
+            # Keep the ID and pin of identical older memories, without changing
+            # the version or data that existing live consumers have approved.
+            self.store._put(db, _ENTRY, _entry_key(project, entry["id"]), {**entry, "groups": [*entry["groups"], group]})
+            return "merged"
+        self._new_entry(db, project, item, groups=[group], meeting_id=scoped_meeting, quality_only=True)
+        return "written"
+
+    def _strip_source(self, db, project, meeting_id, *, segment_id=None, segment_ids=None,
+                      summary_revisions=(), archive_only=False):
+        db.execute("PRAGMA secure_delete=ON")
+        affected = segment_ids if segment_ids is not None else ({segment_id} if segment_id else None)
+
+        def invalidated(group):
+            if group["meeting_id"] != meeting_id:
+                return False
+            if archive_only:
+                return group.get("archive_used", False)
+            claim_refs = [ref for claim in group.get("claim_evidence", ())
+                          for ref in (*claim["quotes"], *claim["contrary_quotes"])]
+            if summary_revisions:
+                refs = [*group.get("review_manual_refs", ()), *group.get("manual_versions", ()),
+                        *group["quotes"], *claim_refs,
+                        *(quote for detail in group.get("details", ()) for quote in detail["quotes"])]
+                return any((ref.get("summary_anchor") or ref.get("anchor"), ref["revision"]) in summary_revisions
+                           for ref in refs)
+            return (affected is None or any(ref["segment_id"] in affected for ref in (*group["quotes"], *claim_refs))
+                    or any(sid in affected for sid in group.get("dependencies", {})))
+
+        for entry in self._project_rows(db, _ENTRY, project):
+            groups = [group for group in entry["groups"] if not invalidated(group)]
+            if len(groups) == len(entry["groups"]):
+                if affected is None and not archive_only and not summary_revisions and entry["meeting_id"] == meeting_id:
+                    self._delete(db, _ENTRY, _entry_key(project, entry["id"]))
+                    db.execute("DELETE FROM wb_business_memory_terms WHERE project=? AND entry_id=?",
+                               (project, entry["id"]))
+                    self._bump_memory(db, project)
+                continue
+            if not groups or entry["origin"] == "corrected":
+                groups = []
+                entry.update(text="", aliases=[], subject="", key="", scope="", status="unavailable")
+            else:
+                entry["aliases"] = list(dict.fromkeys(alias for group in groups for alias in group["aliases"]))[:6]
+                entry["effective_on"] = min(group["effective_on"] for group in groups)
+            self._revise(db, project, entry, groups=groups)
+
+    def forget_meeting(self, db, meeting_id, project_id):
+        self._strip_source(db, project_id, meeting_id)
+        self._delete(db, _SOURCE, _entry_key(project_id, meeting_id))
+        self._delete(db, _JOB, _entry_key(project_id, meeting_id))
+
+    def invalidate_source(self, db, meeting, *, segment_id=None):
+        project, mid = meeting["project_id"], meeting["id"]
+        key = _entry_key(project, mid)
+        source = self._read(db, _SOURCE, key)
+        if not source or source.get("excluded"):
+            return
+        self._strip_source(db, project, mid, segment_id=segment_id)
+        if segment_id is None:
+            self._cancel(db, project, mid)
+        if source["permission"] == self._permission(meeting):
+            self.schedule(db, meeting)
+
+    def invalidate_segments(self, db, meeting, revisions):
+        project, mid = meeting["project_id"], meeting["id"]
+        source = self._read(db, _SOURCE, _entry_key(project, mid))
+        if source and not source.get("excluded"):
+            before = self._project_rows(db, _ENTRY, project)
+            dependent = {sid for entry in before for group in entry["groups"] if group["meeting_id"] == mid
+                         and (any(ref["segment_id"] in revisions for ref in group["quotes"])
+                              or any(sid in revisions for sid in group.get("dependencies", {})))
+                         for sid in (*group.get("dependencies", {}), *(ref["segment_id"] for ref in group["quotes"]))}
+            self._strip_source(db, project, mid, segment_ids=revisions)
+            invalidated = {(item["anchor"], item["revision"]) for item in self.wb._summary_revisions(db, mid)
+                           if not item.get("withdrawn") and any(
+                               revisions.get(ref["segment_id"]) == ref["revision"] for ref in item["source_refs"])}
+            if invalidated:
+                self.refresh_learning_sources(db, meeting, invalidated_revisions=invalidated)
+            for sid in dependent - revisions.keys():
+                if segment := self._segment(db, mid, sid):
+                    meeting.setdefault("memory_recheck", {})[sid] = segment["revision"]
+            self.schedule(db, meeting)
+
+    def _quote(self, db, meeting, ref):
+        if anchor := ref.get("summary_anchor"):
+            revision = self.wb.summary_revision_source(db, meeting, anchor, ref["revision"])
+            if not revision:
+                return None
+            quote = revision["text"][ref["offset"]:ref["offset"] + ref["length"]]
+            if _token(quote) != ref["digest"]:
+                return None
+            return {"meeting_id": meeting["id"], "title": meeting["title"], "summary_anchor": anchor,
+                    "revision": ref["revision"], "quote": quote}
+        segment = self._segment(db, meeting["id"], ref["segment_id"])
+        if (not segment or segment.get("transcript_disputed")
+                or segment["revision"] != ref["revision"] or segment["event_seq"] != ref["event_seq"]):
+            return None
+        quote = segment["text"][ref["offset"]:ref["offset"] + ref["length"]]
+        if _token(quote) != ref["digest"]:
+            return None
+        return {"meeting_id": meeting["id"], "title": meeting["title"], "segment_id": ref["segment_id"],
+                "revision": ref["revision"], "event_seq": ref["event_seq"], "quote": quote,
+                "occurred_at": segment.get("occurred_at"), "audio_start_ms": segment.get("audio_start_ms")}
+
+    def _relevant_manual_versions(self, db, meeting, entry, group):
+        terms = (entry["subject"], entry["key"], *group["aliases"])
+        return [{"anchor": item["anchor"], "revision": item["revision"]}
+                for item in self.wb._summary_revisions(db, meeting["id"])
+                if not item.get("withdrawn") and any(_has(term, item["text"]) for term in terms)
+                and self.wb.summary_revision_source(db, meeting, item["anchor"], item["revision"])]
+
+    def _valid_groups(self, db, project, entry, config, *, before=None, include_legacy=False, local_preview=False,
+                      quality_view=False):
+        if entry.get("quality_only") and entry["origin"] == "learned" and not (include_legacy or quality_view):
+            return []
+        if entry["origin"] == "learned" and contains_credential_instruction(
+                entry["text"], entry["subject"], entry["key"], entry["scope"], *entry["aliases"]):
+            return []
+        result = []
+        for group in entry["groups"]:
+            quality = group.get("learning_revision") == QUALITY_REVISION
+            if not include_legacy:
+                if quality and not quality_view:
+                    continue
+                if quality_view and entry["origin"] == "learned" and not quality:
+                    continue
+                if (quality and entry["origin"] == "learned" and not entry["pinned"]
+                        and group.get("review_pipeline") != REVIEW_PIPELINE):
+                    continue
+            if (not quality and not include_legacy and entry["origin"] == "learned" and not entry["pinned"]
+                    and group.get("learning_revision") != _LEARNING_REVISION
+                    and not (local_preview and group.get("learning_revision") == 2)):
+                continue
+            mid = group["meeting_id"]
+            if before is not None and group["meeting_at"] > before:
+                continue
+            meeting = self._meeting(db, project, mid)
+            source = self._read(db, _SOURCE, _entry_key(project, mid))
+            if not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
+                continue
+            if (group.get("learning_revision") == 2 and not group.get("dependencies")
+                    and meeting.get("transcript_revision_epoch")):
+                # Older extraction did not record unquoted context dependencies.
+                continue
+            if quality and (group.get("snapshot") != self._snapshot(db, meeting)
+                            or group.get("archive_used") and (source.get("allow_archive_sources") is not True
+                                or "archive_version" in group and group["archive_version"] != source.get("archive_version"))
+                            or any(not self.wb.summary_revision_source(db, meeting, ref["anchor"], ref["revision"])
+                                   for ref in group.get("review_manual_refs", ()))
+                            or (entry["origin"] == "learned" and source.get("allow_archive_sources") is True
+                                and group.get("manual_versions", []) != self._relevant_manual_versions(db, meeting, entry, group))):
+                continue
+            quotes = [self._quote(db, meeting, ref) for ref in group["quotes"]]
+            if all(quotes) and (entry["origin"] != "learned" or
+                                not contains_credential_instruction(*(quote["quote"] for quote in quotes))):
+                recording = meeting.get("audio_import", {}).get("audio_digest")
+                result.append(({**group, "recording": recording} if recording else group, quotes))
+        return result
+
+    @staticmethod
+    def _independent_sources(groups):
+        return len({group.get("recording") or group["meeting_id"] for group, _ in groups if group["grounded"]})
+
+    @staticmethod
+    def _qualified(entry, groups):
+        if entry["origin"] == "corrected":
+            return bool(entry["text"] and groups and len(groups) == len(entry["groups"]))
+        return bool(entry["text"] and (entry["origin"] == "manual"
+                    or any(group["explicit"] for group, _ in groups) or BusinessMemory._independent_sources(groups) >= 2))
+
+    @staticmethod
+    def _qualified_for_detection(entry, groups):
+        if entry["origin"] == "manual":
+            return bool(entry["pinned"] and (entry["meeting_id"] or entry["scope"]))
+        if entry["origin"] == "corrected":
+            return False
+        return BusinessMemory._independent_sources(groups) >= 2 and any(group["explicit"] for group, _ in groups)
+
+    def _may_use(self, entry, groups, meeting_id, tombstones):
+        return self._qualified(entry, groups) and not self._prevent_relearning(
+            tombstones, entry, meeting_id=meeting_id,
+            changed_scope=bool(entry["scope"]) and any(group["explicit"] for group, _ in groups),
+            changed_date=any(group["dated_change"] for group, _ in groups))
+
+    @staticmethod
+    def _with_supported_fields(entry, groups):
+        if entry["origin"] != "learned" or not groups:
+            return entry
+        aliases = list(dict.fromkeys(alias for group, _ in groups for alias in group["aliases"]))[:6]
+        effective_on = min(group["effective_on"] for group, _ in groups)
+        return {**entry, "aliases": aliases, "effective_on": effective_on}
+
+    @staticmethod
+    def _plain(entry):
+        return {key: entry[key] for key in (
+            "id", "version", "kind", "subject", "key", "scope", "text", "aliases", "effective_on",
+            "meeting_id", "created_at", "updated_at", "pinned", "origin")}
+
+    def _present(self, entry, groups, *, as_of):
+        view = self._plain(entry)
+        status = entry["status"]
+        if status != "forgotten" and entry["origin"] == "corrected" and not self._qualified(entry, groups):
+            status = "unavailable"
+        if status == "active":
+            if entry["superseded_on"] and entry["superseded_on"] <= as_of:
+                status = "superseded"
+            elif self._qualified(entry, groups):
+                status = "ready" if entry["effective_on"] <= as_of else "pending"
+            else:
+                status = "pending" if groups else "unavailable"
+        if status in {"forgotten", "unavailable"}:
+            view["text"] = ""
+        view.update(status=status, qualified=self._qualified(entry, groups), superseded_by=entry["superseded_by"], sources=[
+            {key: value for key, value in quote.items() if key != "quote"}
+            for _, quotes in groups for quote in quotes
+        ])
+        return view
+
+    def _view(self, db, project, recipient_id):
+        config = self._config(db, project)
+        entries = []
+        current_claims = {}
+        quality_view = self._quality_trial()
+        for entry in self._project_rows(db, _ENTRY, project):
+            if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
+                continue
+            groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view)
+            if quality_view and entry["origin"] == "learned" and not groups and entry["status"] != "forgotten":
+                continue
+            view = self._present(self._with_supported_fields(entry, groups), groups, as_of=_today())
+            if quality_view and view["status"] in {"ready", "pending"} and entry["origin"] == "learned":
+                details = {}
+                for group, _ in groups:
+                    meeting = self._meeting(db, project, group["meeting_id"])
+                    for detail in group.get("details", []):
+                        quotes = [self._quote(db, meeting, ref) for ref in detail["quotes"]]
+                        if all(quotes) and not contains_credential_instruction(
+                                detail["text"], *(quote["quote"] for quote in quotes)):
+                            details.setdefault(_canonical(detail["text"]), {"text": detail["text"], "sources": [
+                                {key: value for key, value in quote.items() if key != "quote"} for quote in quotes]})
+                view["details"] = list(details.values())
+            view["previous_learning"] = bool(groups) and all(
+                group.get("learning_revision") == 2 for group, _ in groups)
+            entries.append(view)
+            if view["status"] == "ready":
+                scope = (entry["family_digest"], entry["scope_digest"], entry["meeting_id"])
+                current_claims.setdefault(scope, []).append(view)
+        for claims in current_claims.values():
+            if len({_claim_text(claim["text"]) for claim in claims}) > 1:
+                for claim in claims:
+                    claim["status"] = "conflict"
+        sources = []
+        archive_allowed = bool(recipient_id and config["recipient_id"] == recipient_id
+                               and config.get("allow_archive_sources") is True)
+        for meeting in self.store._all(db, "wb_meeting"):
+            if (meeting["project_id"] != project or meeting["state"] not in {"active", "ended"}
+                    or meeting.get("mode") == "demo"):
+                continue
+            mid = meeting["id"]
+            source = self._read(db, _SOURCE, _entry_key(project, mid)) or {}
+            if (recipient_id and source.get("recipient_id") == recipient_id
+                    and not source.get("excluded") and source.get("allow_archive_sources") is True):
+                archive_allowed = True
+            job = self._read(db, _JOB, _entry_key(project, mid)) or {}
+            if job.get("recipient_id") != recipient_id:
+                job = {}
+            is_current = self._source_allowed(source, config, meeting) and (
+                job.get("grant_id") == source["grant_id"] or job.get("error") in {"outcome_unknown", "interrupted", "stopped"})
+            seg_row = db.execute(
+                """SELECT count(*), coalesce(sum(length(coalesce(json_extract(data,'$.text'),''))), 0)
+                   FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                     AND json_extract(data,'$.type')='transcript.final'
+                     AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""",
+                (mid + ":", mid + ";"),
+            ).fetchone()
+            seg_total, transcript_chars = int(seg_row[0] or 0), int(seg_row[1] or 0)
+            if is_current:
+                status = job.get("status", "not_started")
+            elif meeting["state"] == "ended" and not source.get("excluded") and not seg_total:
+                status = "skipped"
+            else:
+                status = "not_started"
+            collection_limit = is_current and self._at_collection_limit(job)
+            sources.append({"meeting_id": mid, "title": meeting["title"], "created_at": meeting["created_at"],
+                            "ended_at": meeting.get("ended_at"), "state": meeting["state"],
+                            "excluded": bool(source.get("excluded")),
+                            "transcript_chars": transcript_chars,
+                            "status": status,
+                            "paused_by_user": bool(is_current and status == "paused" and job.get("paused_by_user")),
+                            "can_relearn": (not collection_limit and self._source_allowed(source, config, meeting) and
+                                            ((quality_view and (status in {"not_started", "failed", "cancelled"}
+                                                                or status == "done" and (
+                                                                    job.get("review_pipeline") != REVIEW_PIPELINE
+                                                                    or self._unclassified_empty_run(job))))
+                                             or (status in {"done", "failed"} and
+                                                 job.get("learning_revision") != self._learning_revision()))),
+                            **({"phase": "review" if job.get("total") and job.get("processed", 0) >= job["total"]
+                                else "collect",
+                                "learning_phase": (job.get("leased_phase")
+                                                   if is_current and job.get("learning_revision") == QUALITY_REVISION
+                                                   else None),
+                                "chapter_index": ((job.get("chapter_index", 0) + 1)
+                                                  if is_current and job.get("chapter_ranges") else 0),
+                                "chapter_total": (len(job.get("chapter_ranges") or [])
+                                                  if is_current else 0)} if quality_view else {}),
+                            "processed": job.get("processed", 0) if is_current else 0,
+                            "total": job.get("total", 0) if is_current else 0,
+                            **({"review_completed": job.get("review_completed", 0) if is_current else 0,
+                                "review_pending": self._pending_reviews(job) if is_current else 0,
+                                "collection_incomplete": bool(is_current and job.get("collection_failure")),
+                                "partial": bool(is_current and status == "failed" and job.get("review_pending")
+                                                and job.get("review_completed"))} if quality_view else {}),
+                            "error": ("collection_limit" if collection_limit else job.get("error")) if is_current else None})
+        entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
+        sources.sort(key=lambda item: -item["created_at"])
+        return {"enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
+                **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
+                   if quality_view else {}),
+                "overview": build_memory_overview(entries, sources),
+                "learn_completed": bool(config.get("learn_completed")),
+                "learning_consent": config.get("learn_future"),
+                "learning_paused": bool(config.get("learning_paused")),
+                "scanning_history": bool(config.get("learn_completed") and config.get("scan_after") is not None),
+                "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
+                "entries": entries, "sources": sources}
+
+    def settings(self, principal, recipient_id):
+        with self.store.transaction() as db:
+            return self._view(db, self._owner(db, principal), recipient_id)
+
+    def ask_recall(self, db, project, recipient_id, scope, authorized, question):
+        """Return authorized local aliases and transcript segment anchors across all memory kinds."""
+        config = self._config(db, project)
+        if not self._active(config, recipient_id):
+            return {"aliases": [], "anchors": {}}
+        quality_view = self._quality_trial()
+        today = _today()
+        aliases, seen_aliases = [], set()
+        allowed = {}
+        sql_quality = (
+            "" if quality_view else
+            "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
+        )
+        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
+            AND json_extract(data,'$.status')='active'
+            {sql_quality}
+            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
+                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+        context = folded(question)
+        query_terms = _recall_query_terms(context)
+        candidates = []
+        qualified_cache = {}
+        for row in rows:
+            entry = json.loads(row[0])
+            if (entry["meeting_id"] and entry["meeting_id"] != scope
+                    or entry["superseded_on"] and entry["superseded_on"] <= today):
+                continue
+            candidates.append(entry)
+
+        def validate_entry(entry):
+            if entry["id"] in qualified_cache:
+                return qualified_cache[entry["id"]]
+            groups = []
+            for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view):
+                mid = group["meeting_id"]
+                if group["effective_on"] > today or (scope and mid != scope):
+                    continue
+                if mid not in allowed:
+                    allowed[mid] = authorized(mid)
+                if allowed[mid]:
+                    groups.append((group, quotes))
+            effective = self._with_supported_fields(entry, groups)
+            ok = effective["effective_on"] <= today and self._qualified(entry, groups)
+            qualified_cache[entry["id"]] = (ok, effective, groups)
+            return ok, effective, groups
+
+        canonical_expansions = []
+        for entry in candidates:
+            if entry["kind"] != "term":
+                continue
+            score, term_hit = _recall_match(entry, context, query_terms)
+            if not score or not term_hit:
+                continue
+            ok, effective, _ = validate_entry(entry)
+            if not ok:
+                continue
+            subject = (effective.get("subject") or "").strip()
+            targets = [effective["key"]]
+            if len(subject) >= 2 and folded(subject) != folded(effective["key"]):
+                targets.append(subject)
+            for alias in effective["aliases"]:
+                for target in targets:
+                    if folded(alias) == folded(target):
+                        continue
+                    pair = (alias, target)
+                    if pair not in seen_aliases:
+                        seen_aliases.add(pair)
+                        aliases.append(pair)
+                        canonical_expansions.append(target)
+                        if len(aliases) >= 12:
+                            break
+                if len(aliases) >= 12:
+                    break
+            if len(aliases) >= 12:
+                break
+
+        expanded_context = folded(" ".join((question, *canonical_expansions))) if canonical_expansions else context
+        expanded_terms = _recall_query_terms(expanded_context) if canonical_expansions else query_terms
+
+        entries_by_meeting = {}
+        for entry in candidates:
+            score, term_hit = _recall_match(entry, expanded_context, expanded_terms)
+            if not score:
+                continue
+            ok, effective, groups = validate_entry(entry)
+            if not ok:
+                continue
+            for group, quotes in groups:
+                mid = group["meeting_id"]
+                valid_quotes = [
+                    {"segment_id": quote["segment_id"], "revision": quote["revision"]}
+                    for quote in quotes if "segment_id" in quote and "revision" in quote
+                ]
+                if valid_quotes:
+                    entries_by_meeting.setdefault(mid, []).append(
+                        (score, entry["updated_at"], entry["id"], valid_quotes)
+                    )
+        anchors = {}
+        ordered_meetings = sorted(
+            entries_by_meeting.items(),
+            key=lambda item: (-max(hit[0] for hit in item[1]), -max(hit[1] for hit in item[1]), item[0]),
+        )
+        for mid, hits in ordered_meetings[:_MAX_RECALL_MEETINGS]:
+            ranked_hits = sorted(hits, key=lambda hit: (-hit[0], -hit[1], hit[2]))
+            bucket, seen_segments = [], set()
+            round_index = 0
+            while len(bucket) < _MAX_RECALL_ANCHORS:
+                added = False
+                for _, _, _, valid_quotes in ranked_hits:
+                    if len(bucket) >= _MAX_RECALL_ANCHORS:
+                        break
+                    for quote in valid_quotes[round_index:]:
+                        sid = quote["segment_id"]
+                        if sid not in seen_segments:
+                            seen_segments.add(sid)
+                            bucket.append(quote)
+                            added = True
+                            break
+                if not added:
+                    break
+                round_index += 1
+            if bucket:
+                anchors[mid] = bucket
+        return {"aliases": aliases[:12], "anchors": anchors}
+
+    def ask_meeting_overview_anchors(self, db, project, recipient_id, meeting_id, authorized, limit=6):
+        """Return authorized segment anchors for a single meeting overview across all memory kinds."""
+        config = self._config(db, project)
+        if not self._active(config, recipient_id) or not authorized(meeting_id):
+            return []
+        quality_view = self._quality_trial()
+        today = _today()
+        sql_quality = (
+            "" if quality_view else
+            "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
+        )
+        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
+            AND json_extract(data,'$.status')='active'
+            {sql_quality}
+            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
+                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+        by_kind = {"rule": [], "verification": [], "term": []}
+        seen = set()
+        for row in rows:
+            entry = json.loads(row[0])
+            if (entry["meeting_id"] and entry["meeting_id"] != meeting_id
+                    or entry["superseded_on"] and entry["superseded_on"] <= today):
+                continue
+            groups = [
+                (group, quotes)
+                for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view)
+                if group["meeting_id"] == meeting_id and group["effective_on"] <= today
+            ]
+            effective = self._with_supported_fields(entry, groups)
+            if effective["effective_on"] > today or not self._qualified(entry, groups):
+                continue
+            bucket = by_kind.setdefault(entry["kind"], [])
+            for _, quotes in groups:
+                for quote in quotes:
+                    sid = quote.get("segment_id")
+                    rev = quote.get("revision")
+                    if sid and rev is not None and sid not in seen:
+                        seen.add(sid)
+                        bucket.append({"segment_id": sid, "revision": rev})
+                        break
+        anchors = []
+        while len(anchors) < limit and any(by_kind.values()):
+            for kind in ("rule", "verification", "term"):
+                if by_kind[kind] and len(anchors) < limit:
+                    anchors.append(by_kind[kind].pop(0))
+        return anchors
+
+    def ask_corrected_terms(self, db, project, recipient_id, citations):
+        """Extract verified 2-char CJK name/term corrections grounded in the cited utterances."""
+        config = self._config(db, project)
+        if not citations or not self._active(config, recipient_id):
+            return []
+        cited_by_key = {
+            (c["meeting_id"], c["segment_id"]): (c["revision"], c["text"])
+            for c in citations if c.get("meeting_id") and c.get("segment_id") and c.get("text")
+        }
+        if not cited_by_key:
+            return []
+        quality_view = self._quality_trial()
+        today = _today()
+        sql_quality = (
+            "" if quality_view else
+            "AND (json_extract(data,'$.origin')!='learned' OR NOT coalesce(json_extract(data,'$.quality_only'),0))"
+        )
+        rows = db.execute(f"""SELECT data FROM records WHERE kind=? AND id>? AND id<?
+            AND json_extract(data,'$.status')='active'
+            AND json_extract(data,'$.origin')='corrected'
+            {sql_quality}
+            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
+                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+        terms, seen = [], set()
+        for row in rows:
+            entry = json.loads(row[0])
+            if entry["superseded_on"] and entry["superseded_on"] <= today:
+                continue
+            groups = [
+                (group, quotes)
+                for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view)
+                if group["effective_on"] <= today
+            ]
+            effective = self._with_supported_fields(entry, groups)
+            if effective["effective_on"] > today or not self._qualified(entry, groups):
+                continue
+            matched_texts = []
+            for _, quotes in groups:
+                for quote in quotes:
+                    key = (quote.get("meeting_id"), quote.get("segment_id"))
+                    cited = cited_by_key.get(key)
+                    if cited and cited[0] == quote.get("revision") and cited[1] not in matched_texts:
+                        matched_texts.append(cited[1])
+            if not matched_texts:
+                continue
+            raw_all = "\n".join(matched_texts)
+            corr_text = " ".join(filter(None, (effective.get("subject"), effective.get("key"), effective.get("text"))))
+            for match in re.finditer(r"([\u4e00-\u9fff])([\u4e00-\u9fff])([\u4e00-\u9fff]{2})", corr_text):
+                c1, c2, ctx = match.groups()
+                corr_w = c1 + c2
+                if c1 in _CORRECTED_TERM_STOP_CHARS or c2 in _CORRECTED_TERM_STOP_CHARS or corr_w in raw_all:
+                    continue
+                pattern = re.escape(c1) + r"([\u4e00-\u9fff])(?:的|那个|这个|这|那)*" + re.escape(ctx)
+                for raw_match in re.finditer(pattern, raw_all):
+                    r2 = raw_match.group(1)
+                    raw_w = c1 + r2
+                    if r2 == c2 or r2 in _CORRECTED_TERM_STOP_CHARS or raw_w in corr_text:
+                        continue
+                    pair = (raw_w, corr_w)
+                    if pair not in seen:
+                        seen.add(pair)
+                        terms.append({"kind": "term", "mentioned_as": raw_w, "preferred_as": corr_w})
+                        if len(terms) >= 12:
+                            return terms
+        return terms
+
+    def ask_aliases(self, db, project, recipient_id, scope, authorized, question):
+        """Use terms locally. The answer prompt only receives eligible source excerpts."""
+        return self.ask_recall(db, project, recipient_id, scope, authorized, question)["aliases"]
+
+    def ask_replay_recall(self, db, project, recipient_id, scope, question, *, as_of, grant, source_id,
+                          configured_terms=()):
+        """Return source-bound alias hints and segment anchors from published A cores for isolated replay."""
+        config = self._config(db, project)
+        if not self._active(config, recipient_id):
+            return {"aliases": {}, "anchors": {}, "anchor_bindings": {}}
+        context, day = folded(question), datetime.fromtimestamp(as_of).date().isoformat()
+        query_terms = _recall_query_terms(context)
+        choices, anchor_hits = {}, []
+        rows = db.execute("""SELECT data FROM records WHERE kind=? AND id>? AND id<?
+            AND json_extract(data,'$.status')='active'
+            AND json_extract(data,'$.origin')='learned'
+            ORDER BY json_extract(data,'$.updated_at') DESC, id LIMIT ?""",
+                          (_ENTRY, project + ":", project + ";", _MAX_RECALL_CANDIDATES))
+        candidates, validated_cache = [], {}
+        for row in rows:
+            entry = json.loads(row[0])
+            if (entry["meeting_id"] and entry["meeting_id"] != scope) or (
+                    entry["superseded_on"] and entry["superseded_on"] <= day):
+                continue
+            candidates.append(entry)
+
+        def validate_replay_entry(entry):
+            if entry["id"] in validated_cache:
+                return validated_cache[entry["id"]]
+            groups, bindings, group_bindings = [], {}, []
+            for group, quotes in self._valid_groups(db, project, entry, config, quality_view=True):
+                mid = group["meeting_id"]
+                published_at = group.get("published_at")
+                if (group.get("review_pipeline") != REVIEW_PIPELINE or published_at is None
+                        or int(published_at) > as_of or int(group["meeting_at"]) > as_of
+                        or group["effective_on"] > day or (scope and mid != scope)):
+                    continue
+                authorization = grant(mid)
+                if authorization is None:
+                    continue
+                manual_refs = [{"meeting_id": mid, "summary_anchor": ref["anchor"], "revision": ref["revision"]}
+                               for ref in group.get("review_manual_refs", ())]
+                source_ids = tuple(sorted({source_id(db, quote) for quote in quotes + manual_refs}, key=str))
+                if not source_ids or None in source_ids:
+                    continue
+                groups.append((group, quotes))
+                binding = (entry["id"], entry["version"], mid, authorization, group["grant_id"], published_at,
+                           _token(json.dumps(group["snapshot"], sort_keys=True)),
+                           group.get("archive_version", ""), source_ids)
+                for alias in group["aliases"]:
+                    bindings.setdefault(alias, []).append(binding)
+                group_bindings.append((mid, quotes, binding))
+            effective = self._with_supported_fields(entry, groups)
+            ok = self._qualified(entry, groups)
+            validated_cache[entry["id"]] = (ok, effective, bindings, group_bindings)
+            return ok, effective, bindings, group_bindings
+
+        canonical_expansions = []
+        for entry in candidates:
+            if entry["kind"] != "term":
+                continue
+            alias_match = any(mentions(context, word) for word in (
+                entry["key"], *entry["aliases"],
+                *(alias for group in entry["groups"] for alias in group.get("aliases", ())),
+            ))
+            if not alias_match:
+                continue
+            ok, effective, bindings, _ = validate_replay_entry(entry)
+            if not ok:
+                continue
+            for alias in effective["aliases"]:
+                key = effective["key"]
+                if folded(alias) != folded(key) and any(mentions(context, word) for word in (alias, key)):
+                    choices.setdefault(folded(alias), {}).setdefault((alias, key), []).extend(bindings[alias])
+                    canonical_expansions.append(key)
+
+        expanded_context = folded(" ".join((question, *canonical_expansions))) if canonical_expansions else context
+        expanded_terms = _recall_query_terms(expanded_context) if canonical_expansions else query_terms
+
+        for entry in candidates:
+            if (entry["kind"] == "term" and configured_terms and any(
+                    folded(word) in configured_terms for word in (entry["key"], *entry["aliases"]))):
+                continue
+            score, _ = _recall_match(entry, expanded_context, expanded_terms)
+            if not score:
+                continue
+            ok, _, _, group_bindings = validate_replay_entry(entry)
+            if not ok:
+                continue
+            for mid, quotes, binding in group_bindings:
+                for quote in quotes:
+                    if "segment_id" in quote and "revision" in quote:
+                        anchor_hits.append((
+                            score, entry["updated_at"], mid,
+                            {"segment_id": quote["segment_id"], "revision": quote["revision"]},
+                            binding,
+                        ))
+        # A name with competing meanings cannot expand the retrieval scope.
+        selected = [next(iter(values.items())) for values in choices.values() if len(values) == 1]
+        anchors, anchor_bindings, seen_anchors = {}, {}, set()
+        for _, _, mid, ref, binding in sorted(
+            anchor_hits, key=lambda item: (-item[0], -item[1], item[2], item[3]["segment_id"])
+        ):
+            if mid not in anchors and len(anchors) >= _MAX_RECALL_MEETINGS:
+                continue
+            bucket = anchors.setdefault(mid, [])
+            anchor_key = (mid, ref["segment_id"])
+            if anchor_key not in seen_anchors and len(bucket) < _MAX_RECALL_ANCHORS:
+                seen_anchors.add(anchor_key)
+                bucket.append(ref)
+                anchor_bindings.setdefault(("__anchor__", mid), set()).add(binding)
+        return {
+            "aliases": {pair: frozenset(values) for pair, values in selected[:12]},
+            "anchors": anchors,
+            "anchor_bindings": {key: frozenset(values) for key, values in anchor_bindings.items()},
+        }
+
+    def ask_replay_aliases(self, db, project, recipient_id, scope, question, *, as_of, grant, source_id):
+        """Return source-bound alias hints from published A cores for an isolated replay."""
+        return self.ask_replay_recall(
+            db, project, recipient_id, scope, question, as_of=as_of, grant=grant, source_id=source_id
+        )["aliases"]
+
+    def edit(self, principal, data, entry_id=None):
+        expected_version = data.get("expected_version") if isinstance(data, dict) else None
+        if expected_version is not None:
+            require(type(expected_version) is int and expected_version > 0, "记忆版本无效", 400)
+            data = {key: value for key, value in data.items() if key != "expected_version"}
+        try:
+            item = MemoryEdit.model_validate(data).model_dump()
+        except ValidationError:
+            raise LiveError("请核对记忆内容、范围和生效日期", 400) from None
+        item["effective_on"] = item["effective_on"] or _today()
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            if entry_id is None:
+                self._mark_correction(db, project)
+                return self._new_entry(db, project, item, origin="manual")
+            entry = self._read(db, _ENTRY, _entry_key(project, entry_id))
+            require(entry and entry["status"] not in {"forgotten", "unavailable"}, "这条记忆已不可用", 404)
+            require(expected_version is None or entry["version"] == expected_version, "记忆已有新版本，请刷新后再修改", 409)
+            if all(entry[key] == value for key, value in item.items()):
+                return entry
+            origin = "manual" if entry["origin"] == "manual" else "corrected"
+            changes = {}
+            if origin == "corrected":
+                config = self._config(db, project)
+                quality = self._quality_trial() and (entry.get("quality_only") or any(
+                    group.get("learning_revision") == QUALITY_REVISION for group in entry["groups"]))
+                applicable = [group for group in entry["groups"]
+                              if not quality or group.get("learning_revision") == QUALITY_REVISION]
+                groups = self._valid_groups(db, project, {**entry, "groups": applicable}, config, include_legacy=True)
+                require(groups and len(groups) == len(applicable), "记忆依据已变更，请重新读取", 409)
+                if quality:
+                    changes.update(quality_only=True, groups=applicable)
+                self._mark_correction(db, project)
+            self._revise(db, project, entry, **item, **changes, origin=origin, asserted_at=time.time())
+            return entry
+
+    def _mark_correction(self, db, project):
+        if self._quality_trial():
+            config = self._config(db, project)
+            config["corrections_version"] = uuid4().hex
+            self.store._put(db, _SETTINGS, project, config)
+
+    def action(self, principal, entry_id, action, meeting_id=None, *, expected_version=None, question_id=None):
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            key = _entry_key(project, entry_id)
+            entry = self._read(db, _ENTRY, key)
+            require(entry, "这条记忆已不可用", 404)
+            require(expected_version is None or entry["version"] == expected_version, "记忆已有新版本，请刷新后再修改", 409)
+            if action in {"remember", "forget", "only_meeting", "disable", "enable"}:
+                self._mark_correction(db, project)
+            if action == "remember":
+                require(entry["status"] == "forgotten", "这条记忆仍可用", 409)
+                self._delete(db, _FORGOTTEN, key)
+                self._delete(db, _ENTRY, key)
+                self._bump_memory(db, project)
+                return
+            require(entry["status"] != "forgotten", "请先允许重新学习", 409)
+            if action in {"pin", "unpin"}:
+                self._revise(db, project, entry, pinned=action == "pin")
+            elif action in {"disable", "enable"}:
+                require(action == "disable" or bool(entry["text"]), "这条记忆已失去依据", 409)
+                self._revise(db, project, entry, status="disabled" if action == "disable" else "active")
+            elif action == "forget":
+                require(entry["text"], "这条记忆已失去依据", 409)
+                db.execute("PRAGMA secure_delete=ON")
+                self.store._put(db, _FORGOTTEN, key, {**self._fingerprint(entry), "entry_id": entry_id,
+                                                     "allowed_meeting": None, "created_at": time.time()})
+                self._revise(db, project, entry, text="", aliases=[], groups=[], subject="", key="", scope="",
+                             pinned=False, status="forgotten")
+            elif action == "only_meeting":
+                meeting = self._meeting(db, project, meeting_id) if meeting_id else None
+                require(meeting and meeting["state"] in {"active", "ended"}, "请选择可用会议", 404)
+                require(entry["text"], "这条记忆已失去依据", 409)
+                self.store._put(db, _FORGOTTEN, key, {**self._fingerprint(entry), "entry_id": entry_id,
+                                                     "allowed_meeting": meeting_id, "created_at": time.time()})
+                self._revise(db, project, entry, meeting_id=meeting_id, only_meeting_selected=True)
+            elif action == "irrelevant":
+                question = self._read(db, "wb_question", question_id) if question_id else None
+                require(question and question["project_id"] == project and question["meeting_id"] == meeting_id
+                        and {"id": entry_id, "version": entry["version"]} in
+                        (question.get("memory_used") or {}).get("entries", []),
+                        "这条记忆已不在问题的查证依据中，请刷新", 409)
+                ignored = entry.get("ignored_meetings", [])
+                if meeting_id not in ignored:
+                    self._revise(db, project, entry, ignored_meetings=[*ignored[-99:], meeting_id])
+            else:
+                raise LiveError("请选择可用的记忆操作", 400)
+
+    @staticmethod
+    def _match_entry(entry, text, meeting_id):
+        direct = _has(entry["subject"], text)
+        alias = any(_has(word, text) for word in entry["aliases"])
+        topic = _has(entry["key"], text)
+        if not (direct or alias) or not (topic or direct and entry["kind"] == "term"):
+            return None
+        if entry["scope"] and entry["meeting_id"] != meeting_id and not _has(entry["scope"], text):
+            return None
+        return direct
+
+    @staticmethod
+    def _in_period(entry, meeting, as_of):
+        return (entry["status"] == "active" and entry["effective_on"] <= as_of
+                and meeting["id"] not in entry.get("ignored_meetings", [])
+                and (entry["meeting_id"] is None or entry["meeting_id"] == meeting["id"])
+                and not (entry["superseded_on"] and entry["superseded_on"] <= as_of))
+
+    def _selection_context(self, db, project, meeting, recipient_id):
+        config = self._config(db, project)
+        fresh = self._meeting(db, project, meeting["id"])
+        if (not self._active(config, recipient_id, realtime=True) or not fresh
+                or fresh["state"] not in {"active", "ended", "analyzing"}
+                or fresh.get("mode") == "demo" or not self._current_model_allowed(fresh)):
+            return None
+        return config, fresh, _today(fresh["created_at"])
+
+    def match(self, actor, meeting, texts, recipient_id, *, detection=False):
+        """Read only, with a small deadline. No match is safe on contention or ambiguity."""
+        text = texts if isinstance(texts, str) else " ".join(texts)
+        text = text[-6000:]
+        if len(text) < 2:
+            return {}
+        deadline = time.monotonic() + _MATCH_SECONDS
+        try:
+            with closing(sqlite3.connect(self.store.path.as_uri() + "?mode=ro", uri=True, timeout=0.008)) as db:
+                db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 100)
+                db.execute("BEGIN")
+                project = actor["project_id"]
+                self.store._acl(db, actor, project, {"agent"})
+                context = self._selection_context(db, project, meeting, recipient_id)
+                if not context:
+                    return {}
+                config, current, as_of = context
+                prefixes = sorted(_pairs(_canonical(text)))[:800]
+                rows = db.execute("""SELECT DISTINCT entry_id FROM wb_business_memory_terms
+                    WHERE project=? AND prefix IN (SELECT value FROM json_each(?))
+                    LIMIT ?""", (project, json.dumps(prefixes), _MAX_MATCH_CANDIDATES + 1)).fetchall()
+                if len(rows) > _MAX_MATCH_CANDIDATES:
+                    return {}
+                tombstones = self._project_rows(db, _FORGOTTEN, project)
+                matched = []
+                for (entry_id,) in rows:
+                    if time.monotonic() >= deadline:
+                        return {}
+                    entry = self._read(db, _ENTRY, _entry_key(project, entry_id))
+                    if not entry or not self._in_period(entry, current, as_of):
+                        continue
+                    groups = [(group, quotes) for group, quotes in self._valid_groups(
+                        db, project, entry, config, before=current["created_at"]) if group["grounded"]]
+                    entry = self._with_supported_fields(entry, groups)
+                    if not self._in_period(entry, current, as_of):
+                        continue
+                    direct = self._match_entry(entry, text, current["id"])
+                    if direct is None:
+                        continue
+                    if not self._may_use(entry, groups, current["id"], tombstones):
+                        continue
+                    matched.append((entry, groups, direct))
+                direct_subjects = {_canonical(item["subject"]) for item, _, direct in matched if direct}
+                subjects = direct_subjects or {_canonical(item["subject"]) for item, _, _ in matched}
+                if len(subjects) != 1:
+                    return {}
+                matched = [(entry, groups) for entry, groups, _ in matched if _canonical(entry["subject"]) in subjects]
+                families = {}
+                for entry, groups in matched:
+                    families.setdefault(self._family(entry), []).append((entry, groups))
+                allowed, conflicts = [], []
+                for alternatives in families.values():
+                    local = [row for row in alternatives if row[0]["meeting_id"] == current["id"]]
+                    alternatives = local or alternatives
+                    claims = {_claim_text(entry["text"]) for entry, _ in alternatives}
+                    if len(claims) > 1:
+                        conflicts.extend({"id": entry["id"], "version": entry["version"]}
+                                         for entry, _ in alternatives)
+                        continue
+                    allowed.append(max(alternatives, key=lambda row: (row[0]["pinned"], row[0]["effective_on"])))
+                entries, refs, history = [], {}, []
+                remaining = _MAX_CONTEXT_CHARS
+                for entry, groups in sorted(allowed, key=lambda row: (not row[0]["pinned"], row[0]["key"])):
+                    if time.monotonic() >= deadline:
+                        return {}
+                    if detection and (not self._qualified_for_detection(entry, groups) or not _has(entry["key"], text)):
+                        continue
+                    view = self._plain(entry)
+                    length = sum(len(view[key]) for key in ("subject", "key", "scope", "text"))
+                    if len(entries) == _MAX_MATCH_ENTRIES or length > remaining:
+                        continue
+                    entries.append(view)
+                    remaining -= length
+                    refs[entry["id"]] = [self._dependency(quote) for _, quotes in groups for quote in quotes]
+                    if not detection and config["history"]:
+                        for _, quotes in groups:
+                            for quote in quotes:
+                                if len(history) < 2 and len(quote["quote"]) <= remaining:
+                                    history.append(quote)
+                                    remaining -= len(quote["quote"])
+                if time.monotonic() >= deadline or not (entries or conflicts):
+                    return {}
+                return {"epoch": config["epoch"], "memory_revision": config.get("memory_revision", ""),
+                        "recipient_id": recipient_id, "meeting_id": current["id"], "detection": detection,
+                        "permission": self._permission(current), "entries": entries, "references": refs,
+                        "conflicts": conflicts, "history_references": history}
+        except (sqlite3.OperationalError, LiveError):
+            return {}
+
+    @staticmethod
+    def _dependency(quote):
+        return [quote["meeting_id"], quote["segment_id"], quote["revision"], quote["event_seq"], _token(quote["quote"])]
+
+    def check_match(self, db, actor, current_meeting, selection, recipient_id, *, detection=False):
+        if not selection:
+            return
+        project = actor["project_id"]
+        self.store._acl(db, actor, project, {"agent"})
+        context = self._selection_context(db, project, current_meeting, recipient_id)
+        message = "会中记忆许可或依据已变更"
+        require(context, message, 409)
+        config, meeting, as_of = context
+        require(selection["epoch"] == config["epoch"] and selection["recipient_id"] == recipient_id
+                and selection["memory_revision"] == config.get("memory_revision", "")
+                and selection["meeting_id"] == meeting["id"] and selection["permission"] == self._permission(meeting)
+                and selection["detection"] is detection
+                and (not selection["history_references"] or config["history"] and not detection), message, 409)
+        all_dependencies = []
+        tombstones = self._project_rows(db, _FORGOTTEN, project)
+        for selected in selection["entries"]:
+            entry = self._read(db, _ENTRY, _entry_key(project, selected["id"]))
+            require(entry, message, 409)
+            groups = [(group, quotes) for group, quotes in self._valid_groups(
+                db, project, entry, config, before=meeting["created_at"]) if group["grounded"]]
+            entry = self._with_supported_fields(entry, groups)
+            require(self._plain(entry) == selected and self._in_period(entry, meeting, as_of), message, 409)
+            dependencies = [self._dependency(quote) for _, quotes in groups for quote in quotes]
+            require(self._may_use(entry, groups, meeting["id"], tombstones)
+                    and dependencies == selection["references"][entry["id"]]
+                    and (not detection or self._qualified_for_detection(entry, groups)), message, 409)
+            all_dependencies.extend(dependencies)
+        for quote in selection["history_references"]:
+            require(self._dependency(quote) in all_dependencies, message, 409)
+
+    def public_entries(self, db, project, selection):
+        """Resolve model inputs to local details, including still-valid evidence links."""
+        config = self._config(db, project)
+        entries = []
+        for name in ("entries", "conflicts"):
+            for selected in selection.get(name, []):
+                entry = self._read(db, _ENTRY, _entry_key(project, selected["id"]))
+                if entry and entry["version"] == selected["version"]:
+                    groups = self._valid_groups(db, project, entry, config)
+                    view = self._present(entry, groups, as_of=_today())
+                    if view["text"]:
+                        if name == "conflicts":
+                            view["status"] = "conflict"
+                        entries.append(view)
+        return entries

@@ -18,6 +18,10 @@ def create_app(database=None, config=None):
                       LIVE_ENABLED=True)
     if config:
         app.config.update(config)
+    capabilities = dict(app.config.get("WORKBENCH_CAPABILITIES", {}))
+    if "memory_learning_quality_trial" not in capabilities:
+        capabilities["memory_learning_quality_trial"] = os.getenv("ZSJH_WB_MEMORY_QUALITY_TRIAL", "1") != "0"
+    app.config["WORKBENCH_CAPABILITIES"] = capabilities
     store = LiveStore(Path(app.config["LIVE_DB"]))
     app.extensions["live_store"] = store
 

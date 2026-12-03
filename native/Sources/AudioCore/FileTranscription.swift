@@ -68,16 +68,23 @@ public final class FileTranscription {
 
     public func run(url: URL, meetingID: String, epoch: String,
                     speech: SpeechSessionConfig? = nil, lease: SpeechLease? = nil,
-                    startMS: Int = 0, revision: Int = 1, initialSequence: Int = 0) async throws {
+                    startMS: Int = 0, revision: Int = 1, initialSequence: Int = 0,
+                    localWindowMS: Range<Int>? = nil) async throws {
         guard !running else { throw AudioCoreError.alreadyRunning }
         running = true
-        let activity = ProcessInfo.processInfo.beginActivity(options: .userInitiatedAllowingIdleSystemSleep,
+        let activity = ProcessInfo.processInfo.beginActivity(options: localWindowMS == nil ? .userInitiatedAllowingIdleSystemSleep : .background,
                                                             reason: "正在转写导入音频")
         defer {
             ProcessInfo.processInfo.endActivity(activity)
             running = false
         }
         let info = try await AudioFileInfo.inspect(url)
+        if let window = localWindowMS {
+            guard speech == nil, window.lowerBound >= 0, window.upperBound <= info.durationMS,
+                  !window.isEmpty, window.count <= 34_000 else {
+                throw AudioCoreError.invalidConfig("本机复听区间无效。")
+            }
+        }
         if let speech, speech.provider != "apple_local" {
             guard let lease else { throw CloudSpeechError.authorizationEnded }
             try await runCloud(url: url, info: info, meetingID: meetingID, epoch: epoch,
@@ -98,7 +105,11 @@ public final class FileTranscription {
                                         channels: compatible.channelCount, interleaved: true) else {
             throw AudioCoreError.invalidConfig("没有可用的本机文件识别音频格式。")
         }
-        let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url), format: format)
+        let range = localWindowMS.map { window in
+            CMTimeRange(start: CMTime(value: Int64(window.lowerBound), timescale: 1000),
+                        duration: CMTime(value: Int64(window.count), timescale: 1000))
+        }
+        let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url), format: format, range: range)
         defer { decoder.cancel() }
         let engine = SpeechAnalyzer(modules: [module])
         try await engine.prepareToAnalyze(in: format)
@@ -132,8 +143,9 @@ public final class FileTranscription {
                     var value = event("transcript.final")
                     value.segmentID = "f\(count)"; value.revision = 1; value.text = text
                     value.provider = "apple_local"
-                    value.audioStartMS = Int((start * 1000).rounded())
-                    value.audioEndMS = min(info.durationMS, Int((end * 1000).rounded()))
+                    let offset = localWindowMS?.lowerBound ?? 0
+                    value.audioStartMS = offset + Int((start * 1000).rounded())
+                    value.audioEndMS = min(localWindowMS?.upperBound ?? info.durationMS, offset + Int((end * 1000).rounded()))
                     if value.audioEndMS! < value.audioStartMS! { value.audioEndMS = value.audioStartMS }
                     try await sink?(value)
                 }

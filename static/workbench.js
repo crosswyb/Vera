@@ -68,7 +68,7 @@
   }
   window.addEventListener('storage', event => { if (event.key === 'wb_layout' && !nativeAvailable()) applyLayout(event.newValue); });
   const state = {
-    token: '', home: null, snapshot: null, meetingId: '', selectedQuestionId: '',
+    token: '', authGeneration: 0, home: null, snapshot: null, meetingId: '', selectedQuestionId: '',
     request: null, selection: 0, detailTab: 'answer', dialogQuestion: null, queryQuestion: null,
     artifactCache: new Map(), artifactRequests: new Map(), detailSignature: '',
     transcriptSignature: '', questionSignature: '', activitySignature: '', noticeTimer: null,
@@ -89,6 +89,10 @@
   window.addEventListener('storage', event => { if (event.key === 'wb_density' && !nativeAvailable()) applyDensity(event.newValue); });
   const feishu = window.createFeishuSettings({api, state, $, element, text, safeURL});
   const speech = window.createSpeechSettings({api, state, $, text, nativeAvailable, postNative, time, audioTime, renderRuntime:renderSpeechRuntime});
+  const memory = window.createWorkbenchMemory({api, state, $, element, text, date, transcriptStamp, notice,
+    locateCitation: locateAskCitation, openTranscriptSource, openSummarySource, openManualResearch: openManualQuestion, openPreference,
+    openPermissions: mid => { if (mid) void selectMeeting(mid, '', 'answer', true, openPermissions); },
+    refreshMeeting:refreshNow, setRoute});
   const questionStates = {
     candidate: '待确认', queued: '等待研究', running: '正在研究', completed: '任务完成',
     insufficient: '研究结束·证据不足', failed: '任务失败', cancelled: '已取消',
@@ -154,6 +158,9 @@
       return segment.occurred_at || segment.received_at;
     }
     return segment.received_at || segment.occurred_at;
+  }
+  function transcriptStamp(segment) {
+    return segment.source === 'file' ? audioTime(segment.audio_start_ms) : time(segmentTime(segment));
   }
   function time(value, full = false) {
     const result = date(value);
@@ -240,42 +247,58 @@
   const settingsSaveToolbar = $('settings-save-toolbar');
   const settingsSaveGroups = [...settingsSaveToolbar.querySelectorAll('[data-save-preference]')];
   let preference = 'start';
+  function settingsHash() { return preference === 'start' ? '#settings' : `#settings/${preference}`; }
   function selectPreference(key, focus = false) {
     const owner = state.home?.member?.role === 'owner';
-    const selected = preferenceTabs.find(tab => tab.id === 'prefs-tab-' + key && (key !== 'feishu' || owner)) || preferenceTabs[0];
+    const ownerTabs = ['feishu', 'output', 'memory'];
+    const selected = preferenceTabs.find(tab => tab.id === 'prefs-tab-' + key && (owner || !ownerTabs.includes(key))) || preferenceTabs[0];
     preference = selected.id.slice('prefs-tab-'.length);
     for (const group of settingsSaveGroups) group.hidden = group.dataset.savePreference !== preference;
     settingsSaveToolbar.hidden = settingsSaveGroups.every(group => group.hidden);
     for (const tab of preferenceTabs) {
       const on = tab === selected;
-      tab.hidden = tab.id === 'prefs-tab-feishu' && !owner;
+      tab.hidden = !owner && ownerTabs.some(key => tab.id === 'prefs-tab-' + key);
       tab.setAttribute('aria-selected', String(on)); tab.tabIndex = on ? 0 : -1;
       $(tab.getAttribute('aria-controls')).hidden = !on;
     }
     document.querySelector('[data-pref-step="sync"]').hidden = !owner;
     if (focus) selected.focus();
     if (preference === 'feishu' && state.route === 'settings') feishu.open();
+    if (preference === 'output' && state.route === 'settings') memory.openOutput();
+    if (preference === 'memory' && state.route === 'settings') memory.openSettings();
   }
   for (const tab of preferenceTabs) {
-    tab.addEventListener('click', () => selectPreference(tab.id.slice('prefs-tab-'.length)));
+    tab.addEventListener('click', () => openPreference(tab.id.slice('prefs-tab-'.length)));
     tab.addEventListener('keydown', event => {
       const visible = preferenceTabs.filter(item => !item.hidden), n = visible.length, i = visible.indexOf(tab);
       const index = {ArrowLeft:(i+n-1)%n, ArrowRight:(i+1)%n, Home:0, End:n-1}[event.key];
       if (index === undefined) return;
-      event.preventDefault(); selectPreference(visible[index].id.slice('prefs-tab-'.length), true);
+      event.preventDefault(); openPreference(visible[index].id.slice('prefs-tab-'.length));
     });
   }
   function openPreference(key) {
-    if (state.route !== 'settings') { preference = key; setRoute('settings'); }
+    if (state.route !== 'settings') {
+      preference = key;
+      setRoute('settings');
+      $('prefs-tab-' + preference).focus();
+      return;
+    }
     selectPreference(key, true);
+    const hash = settingsHash();
+    if (location.hash !== hash) {
+      history.pushState(null, '', hash);
+      $('main').scrollTop = 0;
+    }
   }
   document.querySelectorAll('[data-pref-go]').forEach(button => button.addEventListener('click', () => {
     openPreference(button.dataset.prefGo);
     if (button.dataset.prefStep === 'search') $('service-search-provider').focus();
   }));
-  function setRoute(route, updateHistory = true) {
+  function setRoute(route, updateHistory = true, askEntry = null) {
     closeMeetingSearch();
+    if (route === 'vera' && state.home?.member?.role !== 'owner') route = 'meetings';
     if (route !== state.route) {
+      memory.closeAsk();
       state.transcriptNavigationSequence += 1;
       if (state.route === 'materials') {
         closeMaterialReading();
@@ -283,29 +306,31 @@
         materialShelf.requestKey = '';
       }
     }
-    state.route = ['meetings', 'materials', 'meeting', 'guide', 'settings'].includes(route) ? route : 'meetings';
+    state.route = ['meetings', 'materials', 'meeting', 'vera', 'guide', 'settings'].includes(route) ? route : 'meetings';
     $('workspace').dataset.route = state.route;
     $('workspace').dataset.mobileNav = 'closed';
     $('toggle-navigation').setAttribute('aria-expanded', 'false');
-    for (const name of ['library', 'materials', 'meeting', 'guide', 'settings']) $(name + '-view').hidden = (name === 'library' ? 'meetings' : name) !== state.route;
+    for (const name of ['library', 'materials', 'meeting', 'vera', 'guide', 'settings']) $(name + '-view').hidden = (name === 'library' ? 'meetings' : name) !== state.route;
     for (const button of document.querySelectorAll('button[data-route]')) {
+      if (button.hasAttribute('data-owner-view')) button.hidden = state.home?.member?.role !== 'owner';
       if (button.dataset.route === state.route) button.setAttribute('aria-current', 'page');
       else button.removeAttribute('aria-current');
     }
-    $('back-library').hidden = state.route !== 'meeting';
-    text($('breadcrumb'), state.route === 'meeting' ? state.snapshot?.meeting?.title || '会议' : {meetings:'工作区', materials:'工作区', guide:'如何使用', settings:'设置'}[state.route]);
+    $('back-library').hidden = !['meeting','vera','settings'].includes(state.route);
+    text($('breadcrumb'), state.route === 'meeting' ? state.snapshot?.meeting?.title || '会议' : {meetings:'工作区', materials:'工作区', vera:'Vera', guide:'如何使用', settings:'设置'}[state.route]);
     const searchLabel = state.route === 'meeting' ? '搜索本场发言或问题' : state.route === 'materials' ? '搜索资料标题或会议名称' : '搜索会议';
     $('library-search').placeholder = searchLabel;
     $('library-search').value = state.route === 'meeting' ? '' : state.route === 'materials' ? materialShelf.search : state.search;
     text($('library-search-label'), searchLabel);
-    if (updateHistory) {
-      const hash = state.route === 'meeting' ? meetingHash() : `#${state.route}`;
-      if (location.hash !== hash) history.pushState(null, '', hash);
-    }
     renderLibrary();
     renderNativeRecovery();
     renderSettings();
     if (state.route === 'settings') { loadServiceSettings(); loadStorageSettings(); selectPreference(preference); }
+    if (updateHistory) {
+      const hash = state.route === 'settings' ? settingsHash() : state.route === 'meeting' ? meetingHash() : `#${state.route}`;
+      if (location.hash !== hash) history.pushState(null, '', hash);
+    }
+    if (state.route === 'vera') memory.enter(askEntry);
     $('main').scrollTop = 0;
   }
   async function readRoute() {
@@ -320,6 +345,18 @@
         return;
       }
       notice('这场会议已不可访问或已清理。', true);
+    }
+    if (path === 'vera' || path.startsWith('vera/')) {
+      const id = path.startsWith('vera/') ? path.slice(5) : '';
+      setRoute('vera', false, {sessionId:/^[a-f0-9]{32}$/.test(id) ? id : null});
+      return;
+    }
+    if (path === 'memory' || path === 'settings' || path.startsWith('settings/')) {
+      preference = path === 'memory' ? 'memory' : path.slice('settings/'.length) || 'start';
+      setRoute('settings', false);
+      const hash = settingsHash();
+      if (location.hash !== hash) history.replaceState(null, '', hash);
+      return;
     }
     setRoute(path, false);
   }
@@ -404,22 +441,23 @@
     if (end < value.length) node.append(document.createTextNode('…'));
     return node;
   }
-  async function locateSearchSegment(segment, mid) {
+  async function locateSearchSegment(segment, mid, exactRevision = false) {
     const sequence = ++state.transcriptNavigationSequence;
     const history = state.transcriptHistory;
-    const current = () => state.route === 'meeting' && mid === state.meetingId
+    const current = () => state.route === 'meeting' && mid === state.meetingId && state.snapshot
       && sequence === state.transcriptNavigationSequence && history === state.transcriptHistory;
     const find = () => [...$('transcript-list').children].find(row => row.dataset.segmentId === segment.segment_id);
     if (!current()) return;
     $('follow-transcript').checked = false;
     state.searchReturn = false;
     setMeetingTab('transcript');
-    if (!find()) {
+    if (exactRevision || !find()) {
       const page = await api(`/live/v2/meetings/${encodeURIComponent(mid)}/segments?before=${segment.event_seq + 1}`);
       if (!current()) return;
       const found = page.segments.find(row => row.segment_id === segment.segment_id);
-      if (!found || page.revision_epoch !== state.snapshot.transcript_page.revision_epoch) {
-        notice('这段发言已更新，请重新搜索。', true);
+      if (!found || page.revision_epoch !== state.snapshot.transcript_page.revision_epoch
+          || exactRevision && (found.revision !== segment.revision || retracted(found))) {
+        notice(exactRevision ? '这条引用的发言已更正、撤回或暂时无法定位。' : '这段发言已更新，请重新搜索。', true);
         return;
       }
       state.transcriptHistory = {epoch: page.revision_epoch, rows: new Map(page.segments.map(row => [row.segment_id, row])), page, focused: true, loading: false};
@@ -432,6 +470,191 @@
       row.scrollIntoView({block: 'center'});
     }
   }
+  async function locateAskCitation(citation, showDispute = true) {
+    if (showDispute && citation.transcript_disputed) return openTranscriptSource(citation);
+    const mid = citation.meeting_id;
+    const locate = () => {
+      memory.closeAsk();
+      return locateSearchSegment(citation, mid, true);
+    };
+    if (mid !== state.meetingId || state.route !== 'meeting') {
+      await selectMeeting(mid, '', 'answer', true, locate);
+    } else {
+      await locate();
+    }
+  }
+  async function openTranscriptSource(ref) {
+    if (!ref?.meeting_id || !ref?.segment_id) return;
+    const url = `/live/v2/meetings/${encodeURIComponent(ref.meeting_id)}/transcript/${encodeURIComponent(ref.segment_id)}`;
+    const source = await api(url);
+    const dialog = $('transcript-source-dialog');
+    const field = $('transcript-source-text');
+    const form = $('transcript-source-form');
+    const report = $('transcript-source-status');
+    const edit = $('transcript-source-edit');
+    const play = $('transcript-source-play');
+    text($('transcript-source-context'), [source.title, transcriptStamp(source)].filter(Boolean).join(' · '));
+    text(report, source.transcript_disputed ? '这段录音的转写有分歧，相关结论已暂停使用。' : '');
+    field.value = source.text;
+    field.readOnly = true;
+    $('transcript-source-save').hidden = true;
+    edit.hidden = !source.can_correct;
+    edit.onclick = () => {
+      field.readOnly = false;
+      edit.hidden = true;
+      $('transcript-source-save').hidden = false;
+      field.focus();
+    };
+    play.hidden = !source.recording_id || !nativeAvailable();
+    play.onclick = () => postNative({action:'playTranscriptSource', meetingId:ref.meeting_id,
+      segmentId:ref.segment_id, revision:source.revision});
+    $('transcript-source-locate').onclick = () => {
+      dialog.close();
+      void locateAskCitation({...ref, ...source}, false).catch(error => notice(error.message, true));
+    };
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (field.readOnly) return;
+      void perform($('transcript-source-save'), async () => {
+        try {
+          await api(url, {method:'PUT', body:{expected_revision:source.revision, text:field.value.trim()}});
+          dialog.close();
+          if (state.route === 'settings') await memory.openBusinessMemory();
+          if (state.meetingId === ref.meeting_id) await refreshNow();
+          notice('已更正原话，Vera 将重新核对相关内容。');
+        } catch (error) { text(report, error.message); }
+      });
+    };
+    dialog.showModal();
+  }
+  let summaryRevisionSession = null;
+  const summarySections = {topics:'讨论要点', decisions:'明确决定', actions:'后续行动', open_questions:'未决问题'};
+  function summaryRevisionURL(meetingId, anchor) {
+    const base = `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions`;
+    return anchor ? `${base}/${encodeURIComponent(anchor)}` : base;
+  }
+  function summarySessionCurrent(session) {
+    return summaryRevisionSession === session && $('summary-revision-dialog').open
+      && state.authGeneration === session.authGeneration;
+  }
+  function syncSummaryRevisionSelection() {
+    const session = summaryRevisionSession;
+    if (!session?.editing) return;
+    const select = $('summary-revision-select');
+    const row = session.options.get(select.value);
+    const field = $('summary-revision-text');
+    const existing = row && typeof row.current_basis === 'boolean';
+    select.disabled = session.busy || !session.options.size;
+    $('summary-revision-field').hidden = !row;
+    text($('summary-revision-context'), existing ? (row.current_basis ? '' : '原话已更正。这段旧修订已暂停使用，可在这里撤回。')
+      : row?.text || (session.busy ? '正在读取纪要…' : '当前没有可修订的纪要段落。'));
+    field.value = existing ? row.text : '';
+    field.readOnly = Boolean(session.busy || existing && !row.current_basis);
+    $('summary-revision-withdraw').hidden = !existing;
+    $('summary-revision-withdraw').disabled = session.busy;
+    $('summary-revision-save').disabled = !row || session.busy || field.readOnly;
+  }
+  function showSummaryRevision(session) {
+    summaryRevisionSession = session;
+    $('summary-revision-choice').hidden = !session.editing;
+    $('summary-revision-field').hidden = true;
+    $('summary-revision-save').hidden = !session.editing;
+    $('summary-revision-withdraw').hidden = true;
+    text($('summary-revision-title'), session.editing ? '修订纪要' : '纪要修订');
+    text($('summary-revision-context'), '');
+    text($('summary-revision-error'), '');
+    $('summary-revision-dialog').showModal();
+  }
+  async function loadSummaryRevisionOptions(session, selected) {
+    session.busy = true;
+    syncSummaryRevisionSelection();
+    try {
+      const data = await api(summaryRevisionURL(session.meetingId));
+      if (!summarySessionCurrent(session)) return;
+      session.version = data.summary_version;
+      session.options = new Map([...data.revisions, ...data.points].map(row => [row.anchor, row]));
+      const select = $('summary-revision-select');
+      select.replaceChildren(...[...session.options.values()].map(row => {
+        const label = typeof row.current_basis === 'boolean' ? '已修订' : summarySections[row.section];
+        const excerpt = row.text.length > 58 ? row.text.slice(0, 58) + '…' : row.text;
+        const option = element('option', '', `${label} · ${excerpt}`);
+        option.value = row.anchor;
+        return option;
+      }));
+      if (session.options.has(selected)) select.value = selected;
+    } catch (error) {
+      if (summarySessionCurrent(session)) text($('summary-revision-error'), error.message);
+    } finally {
+      session.busy = false;
+      if (summarySessionCurrent(session)) syncSummaryRevisionSelection();
+    }
+  }
+  async function openSummaryRevisionEditor() {
+    if ($('summary-revision-dialog').open || !state.meetingId) return;
+    const session = {meetingId:state.meetingId, authGeneration:state.authGeneration, editing:true, options:new Map()};
+    $('summary-revision-select').replaceChildren();
+    showSummaryRevision(session);
+    await loadSummaryRevisionOptions(session);
+  }
+  async function openSummarySource(ref) {
+    if ($('summary-revision-dialog').open) return;
+    const session = {meetingId:ref.meeting_id, authGeneration:state.authGeneration, editing:false};
+    const source = await api(`${summaryRevisionURL(ref.meeting_id, ref.summary_anchor)}?revision=${encodeURIComponent(ref.revision)}`);
+    if (state.authGeneration !== session.authGeneration || $('summary-revision-dialog').open) return;
+    showSummaryRevision(session);
+    text($('summary-revision-context'), source.text);
+  }
+  async function saveSummaryRevision(withdraw) {
+    const session = summaryRevisionSession;
+    if (!session?.editing || session.busy || !summarySessionCurrent(session)) return;
+    const row = session.options.get($('summary-revision-select').value);
+    if (!row || withdraw && typeof row.current_basis !== 'boolean') return;
+    const field = $('summary-revision-text');
+    const revised = field.value.trim();
+    const errorMessage = $('summary-revision-error');
+    if (!withdraw && (!revised || field.readOnly)) {
+      text(errorMessage, '请填写修订内容。');
+      return;
+    }
+    session.busy = true;
+    text(errorMessage, '');
+    for (const id of ['summary-revision-save','summary-revision-withdraw','summary-revision-select']) $(id).disabled = true;
+    field.readOnly = true;
+    try {
+      await api(summaryRevisionURL(session.meetingId, row.anchor), {
+        method:withdraw ? 'DELETE' : 'PUT',
+        body:withdraw ? {expected_revision:row.revision}
+          : {expected_revision:row.revision, summary_version:session.version, text:revised},
+      });
+      if (!summarySessionCurrent(session)) return;
+      $('summary-revision-dialog').close();
+      notice(withdraw ? '已撤回纪要修订。' : '已保存纪要修订。');
+    } catch (error) {
+      if (summarySessionCurrent(session)) {
+        session.busy = false;
+        syncSummaryRevisionSelection();
+        field.value = revised;
+        text(errorMessage, error.message);
+      }
+    }
+  }
+  $('summary-revision-open').addEventListener('click', openSummaryRevisionEditor);
+  $('summary-revision-select').addEventListener('change', () => {
+    text($('summary-revision-error'), '');
+    syncSummaryRevisionSelection();
+  });
+  $('summary-revision-form').addEventListener('submit', event => {
+    event.preventDefault();
+    void saveSummaryRevision(false);
+  });
+  $('summary-revision-withdraw').addEventListener('click', () => void saveSummaryRevision(true));
+  $('summary-revision-dialog').addEventListener('close', () => {
+    if ($('summary-revision-dialog').open) return;
+    summaryRevisionSession = null;
+    $('summary-revision-select').replaceChildren();
+    $('summary-revision-text').value = '';
+    text($('summary-revision-context'), '');
+  });
   function fullSearchFromResult(query, result) {
     return {query, segments: [...result.segments], questions: [...result.questions],
       segmentOffset: result.segments.length, questionOffset: result.questions.length,
@@ -1038,6 +1261,7 @@
     } catch (error) { text($('delete-meeting-error'), error.message); text($('delete-meeting-counts'), '未能确认删除范围，请取消后重试。'); }
   }
   function forgetMeeting(id) {
+    memory.forgetMeeting(id);
     if (state.home) {
       state.home.meetings = state.home.meetings.filter(m => m.id !== id);
       state.home.materials = state.home.materials.filter(d => d.meeting_id !== id);
@@ -1077,10 +1301,11 @@
     $('sync-status').dataset.state = error ? 'error' : 'connected';
   }
   async function api(path, options = {}) {
-    const {body, ...other} = options;
+    const {body, logoutOnUnauthorized = true, ...other} = options;
+    const {token, authGeneration} = state;
     const response = await fetch(path, {
       ...other,
-      headers: {'Authorization': `Bearer ${state.token}`, ...(body !== undefined ? {'Content-Type': 'application/json'} : {}), ...other.headers},
+      headers: {'Authorization': `Bearer ${token}`, ...(body !== undefined ? {'Content-Type': 'application/json'} : {}), ...other.headers},
       ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
       cache: 'no-store',
     });
@@ -1088,7 +1313,8 @@
     if (!response.ok) {
       const failure = new Error(readable(result.error || result.detail || result.message) || `请求失败（${response.status}）`);
       failure.status = response.status;
-      if (response.status === 401) logout(false);
+      failure.code = result.code;
+      if (response.status === 401 && logoutOnUnauthorized && state.authGeneration === authGeneration) logout(false);
       throw failure;
     }
     return result;
@@ -1122,11 +1348,13 @@
     try { value ? sessionStorage.setItem('wb_access', value) : sessionStorage.removeItem('wb_access'); } catch { /* Access can be disabled by browser settings. */ }
   }
   function logout(showMessage = true) {
+    state.authGeneration = (state.authGeneration || 0) + 1;
+    state.token = '';
     closeMeetingSearch();
+    if (typeof memory !== 'undefined') memory.reset();
     state.transcriptNavigationSequence += 1;
     state.request?.controller.abort();
     state.request = null;
-    state.token = '';
     state.home = null;
     materialShelf.request?.abort();
     Object.assign(materialShelf, {search:'', scope:null, beforeSearch:null, id:'', limit:40, reading:false, listScroll:0,
@@ -1168,29 +1396,37 @@
     if (showMessage) notice('已退出真实交互');
   }
   async function login(token) {
+    const authGeneration = (state.authGeneration = (state.authGeneration || 0) + 1);
     state.token = token;
     setSync('正在读取工作区');
-    const home = await api('/live/v2/home');
-    if (state.token !== token) return;
-    state.home = home;
-    rememberToken(token);
-    $('login').hidden = true;
-    $('workspace').hidden = false;
-    $('access-code').value = '';
-    renderMeetingOptions();
-    renderCapabilities();
-    setSync('已连接');
-    renderSnapshot();
-    if (nativeAvailable()) nativePost('workbenchConnected');
-    await readRoute();
-    if (state.token !== token) return;
-    workbenchReady = true;
-    if (pendingRecordingMeetingId) {
-      const meetingId = pendingRecordingMeetingId;
-      pendingRecordingMeetingId = '';
-      await selectMeeting(meetingId);
+    try {
+      const home = await api('/live/v2/home', {logoutOnUnauthorized:false});
+      if (state.authGeneration !== authGeneration) return;
+      state.home = home;
+      rememberToken(token);
+      $('login').hidden = true;
+      $('workspace').hidden = false;
+      $('access-code').value = '';
+      renderMeetingOptions();
+      renderCapabilities();
+      setSync('已连接');
+      renderSnapshot();
+      if (nativeAvailable()) nativePost('workbenchConnected');
+      await readRoute();
+      if (state.authGeneration !== authGeneration) return;
+      workbenchReady = true;
+      if (pendingRecordingMeetingId) {
+        const meetingId = pendingRecordingMeetingId;
+        pendingRecordingMeetingId = '';
+        await selectMeeting(meetingId);
+      }
+      if (state.authGeneration === authGeneration && nativeAvailable()) nativePost('requestState');
+    } catch (error) {
+      if (state.authGeneration !== authGeneration) return;
+      logout(false);
+      if (!nativeAvailable()) text($('login-error'), error.message);
+      setSync('未能连接', true);
     }
-    if (nativeAvailable()) nativePost('requestState');
   }
   function renderMeetingOptions() {
     const select = $('meeting-select');
@@ -1640,7 +1876,9 @@
     text($('transcript-live-label'), synthetic ? '示例讨论' : listening ? '实时更新中' : ended ? '会议记录' : '等待收听');
     $('import-progress').hidden = !file;
     if (file) {
-      const job = meeting.audio_import;
+      const original = meeting.audio_import;
+      const replacement = meeting.audio_retranscription;
+      const job = replacement ? {...original, ...replacement} : original;
       const labels = {processing:'正在转写', completed:'转写完成', cancelled:'导入已停止', failed:'导入失败', interrupted:'导入已中断'};
       text($('capture-status'), bound && native.captureState === 'stopping' ? '正在保存转写…' : job ? labels[job.state] || job.state : bound ? '正在准备导入' : '等待导入音频');
       text($('capture-guidance'), job?.error || (ended ? '本场会议已结束，录音与文档可在“会议文件”查看。恢复自动查证可继续分析剩余转写和未完成问题。' : job?.state === 'completed' ? '录音已转写；问题分析与查证可能尚未完成。结束会议会暂停自动任务，会后可恢复。' : job?.state === 'processing' || bound ? `${speech.label(job?.provider || speech.activeProvider('file'))}正在转写选定文件，无需播放。` : '选择音频开始转写；停止后会保留已识别的内容。'));
@@ -1648,7 +1886,7 @@
       text($('import-file-name'), job?.file_name || '尚未绑定音频');
       const failurePosition = Number.isFinite(job?.failed_at_ms) ? ` · ${audioTime(job.failed_at_ms)} 起未完成` : '';
       const recording = (meeting.recordings || []).find(row => row.source === 'file' && ['saved', 'partial'].includes(row.state));
-      const resumable = desktop && job && ['failed', 'cancelled', 'interrupted'].includes(job.state)
+      const resumable = desktop && !replacement && job && ['failed', 'cancelled', 'interrupted'].includes(job.state)
         && ['dashscope', 'deepseek'].includes(job.provider) && Boolean(recording) && !bound && !ended;
       text($('import-progress-label'), job ? `${labels[job.state] || job.state} · ${audioTime(job.processed_ms)} / ${audioTime(job.duration_ms)}${failurePosition}` : bound ? native.status : native?.captureState === 'error' ? native.status : '选择音频后开始');
       $('import-progress-bar').value = job?.duration_ms ? Math.min(100, job.processed_ms / job.duration_ms * 100) : 0;
@@ -1656,7 +1894,10 @@
       $('continue-import').disabled = state.pendingButtons.has('continue-import');
       $('restart-import').hidden = !desktop || job?.state === 'processing' || Boolean(bound) || ended && !job;
       text($('continue-import'), resumable ? `继续导入（从 ${audioTime(job.failed_at_ms || job.processed_ms)}）` : '继续导入');
-      text($('restart-import'), job ? '重新导入为新会议' : '重新选择音频');
+      text($('restart-import'), original?.original_state === 'saved' ? '重新转写' : job ? '重新导入' : '重新选择音频');
+      if (replacement?.state === 'processing') text($('capture-guidance'), '正在本机重新转写。完成前仍可查看原版。');
+      else if (replacement?.error) text($('capture-guidance'), replacement.error);
+      else if (replacement?.disputed_count) text($('capture-guidance'), '部分原话存在转写分歧，Vera 暂停使用相关结论。');
       $('download-transcript').disabled = !(state.snapshot?.segments || []).some(s => s.type === 'transcript.final') || state.pendingButtons.has('download-transcript');
       text($('transcript-live-label'), state.snapshot?.segment_count > 120 ? '显示最近 120 段 · 完整内容可导出' : job?.state === 'processing' ? '转写逐段更新' : '完整内容可导出');
       $('capture-level').hidden = true;
@@ -1678,9 +1919,9 @@
     $('open-files-folder').disabled = folderDisabled;
     renderRecent();
   }
-  async function selectMeeting(id, questionId = '', tab = 'answer', updateHistory = true) {
+  async function selectMeeting(id, questionId = '', tab = 'answer', updateHistory = true, afterSwitch = null) {
     if (state.native?.meetingId && state.native.meetingId !== id) {
-      state.switchTarget = {id, questionId, tab};
+      state.switchTarget = {id, questionId, tab, afterSwitch};
       text($('switch-error'), '');
       $('switch-dialog').showModal();
       return false;
@@ -1690,8 +1931,10 @@
       setMeetingTab(questionId ? 'results' : 'transcript', false);
       setRoute('meeting', updateHistory);
       if (questionId) revealAnswer();
+      if (afterSwitch) await afterSwitch();
       return true;
     }
+    memory.closeAsk();
     state.request?.controller.abort();
     for (const id of ['meeting-info-dialog', 'activity-dialog']) { if ($(id).open) $(id).close(); }
     state.request = null;
@@ -1715,9 +1958,12 @@
     setMeetingTab(questionId ? 'results' : 'transcript', false);
     setRoute('meeting', updateHistory);
     state.recentIds = [id, ...state.recentIds.filter(item => item !== id)].slice(0, 4);
+    const selection = state.selection;
     if (id) await refresh();
+    if (selection !== state.selection || state.route !== 'meeting') return false;
     if (questionId) revealAnswer();
     if (nativeAvailable()) nativePost('requestState');
+    if (afterSwitch) await afterSwitch();
     return true;
   }
   async function refresh() {
@@ -1772,7 +2018,18 @@
     text($('scope-notice'), synthetic ? '示例会议' : '');
     $('demo-controls').hidden = !synthetic || Boolean(segments.length || snapshot?.questions?.length);
     $('run-demo').disabled = !live || Boolean(segments.length || snapshot?.questions?.length) || state.pendingButtons.has('run-demo');
-    for (const id of ['transcript-input', 'transcript-submit', 'compose-question', 'new-question', 'end-meeting']) $(id).disabled = !live || state.pendingButtons.has(id);
+    for (const id of ['transcript-input', 'transcript-submit', 'end-meeting']) $(id).disabled = !live || state.pendingButtons.has(id);
+    const askAllowed = state.home?.member?.role === 'owner';
+    $('transcript-input').placeholder = askAllowed ? '补充讨论…' : '补充讨论，或提出查证问题…';
+    for (const id of ['compose-question', 'new-question']) {
+      const button = $(id);
+      button.disabled = !(askAllowed ? research : live) || state.pendingButtons.has(id);
+      button.setAttribute('aria-controls', askAllowed ? 'vera-view' : 'question-dialog');
+      if (askAllowed) button.removeAttribute('aria-haspopup');
+      else button.setAttribute('aria-haspopup', 'dialog');
+      text(button, askAllowed ? '问 Vera' : id === 'compose-question' ? '作为查证问题' : '添加问题');
+    }
+    memory.syncAccess();
     $('research-control').disabled = !research || state.pendingButtons.has('research-control');
     if ((!research || !live && !state.dialogQuestion) && $('question-dialog').open) $('question-dialog').close();
     if (!research && $('search-query-dialog').open) $('search-query-dialog').close();
@@ -1935,6 +2192,10 @@
       text($('meeting-file-title'), kind === 'summary' ? '会议纪要' : '全量转录');
       renderMeetingMarkdown(value.content, kind);
       $('meeting-file-preview').dataset.fileKind = kind;
+      $('summary-revision-open').hidden = kind !== 'summary' || state.home?.member?.role !== 'owner'
+        || state.snapshot?.meeting?.state !== 'ended';
+      $('summary-memory-feedback').hidden = kind !== 'summary' || state.home?.member?.role !== 'owner'
+        || !state.snapshot?.meeting?.summary?.result;
       $('meeting-file-preview').hidden = false;
       if (scroll) $('meeting-file-preview').scrollIntoView({block:'nearest'});
     } catch (error) { if (current()) text($('archive-error'), error.message); }
@@ -2104,6 +2365,7 @@
     const history = state.transcriptHistory;
     if (!history) return latest;
     const {revision_epoch: epoch, changes = []} = state.snapshot.transcript_page;
+    const focusedIds = history.focused ? new Set(history.rows.keys()) : null;
     if (history.epoch !== epoch) {
       const missed = changes.filter(change => change.epoch > history.epoch);
       if (missed.length !== epoch - history.epoch) { state.transcriptHistory = null; return latest; }
@@ -2113,7 +2375,7 @@
       history.epoch = epoch;
     }
     for (const segment of latest) {
-      if (history.focused && !history.rows.has(segment.segment_id)) continue;
+      if (focusedIds && !focusedIds.has(segment.segment_id)) continue;
       const old = history.rows.get(segment.segment_id);
       if (!old || segment.revision >= old.revision) history.rows.set(segment.segment_id, segment);
     }
@@ -2241,17 +2503,26 @@
       if (!rows.has(id)) { item.dataset.segmentId = id; item.append(element('div','transcript-meta'), element('p','transcript-text'), element('div','transcript-notes')); }
       if (list.children[rowIndex++] !== item) list.insertBefore(item, list.children[rowIndex - 1] || null);
       const source = segmentSource(segment);
-      const metaKey = JSON.stringify([segmentTime(segment), segment.audio_start_ms, segment.type, source]);
+      const metaKey = JSON.stringify([segmentTime(segment), segment.audio_start_ms, segment.type, source,
+        segment.revision, segment.transcript_disputed]);
       if (item.dataset.metaKey !== metaKey) {
         item.dataset.metaKey = metaKey;
         const meta = item.firstElementChild;
-        const stamp = element('time','',segment.source === 'file' ? audioTime(segment.audio_start_ms) : time(segmentTime(segment)));
+        const stamp = element('time','',transcriptStamp(segment));
         const occurred = date(segmentTime(segment)); if (occurred) stamp.dateTime = occurred.toISOString();
         const identity = element('span','source-identity');
         const glyph = {'电脑声音':'sys','麦克风':'mic','音频文件':'audiofile','文字补充':'manual'}[source] || 'wave';
         identity.append(icon(glyph), document.createTextNode(source));
         meta.replaceChildren(identity, stamp);
         if (segment.type === 'transcript.interim') meta.append(element('span','revision','临时识别'));
+        else {
+          const button = element('button','text-button', segment.transcript_disputed ? '转写有分歧 · 查看依据' : '查看依据');
+          button.type = 'button';
+          const meetingId = state.meetingId;
+          button.onclick = () => void openTranscriptSource({meeting_id:meetingId, segment_id:id})
+            .catch(error => notice(error.message, true));
+          meta.append(button);
+        }
       }
       text(item.children[1], segment.text);
       const group = item.lastElementChild, desired = notes.get(id) || [];
@@ -2531,6 +2802,11 @@
     ] : [];
     text($('question-trigger'), [...trigger, origin, question.public_query ? `公开检索词：${question.public_query}` : ''].filter(Boolean).join('\n'));
     $('locate-question').hidden = question.basis_stale || question.state === 'superseded' || !(question.anchor_ref || question.source_refs?.[0])?.segment_id;
+    const anchor = question.anchor_ref || question.source_refs?.[0];
+    const detailSource = $('question-transcript-source');
+    detailSource.hidden = !anchor?.segment_id;
+    detailSource.onclick = () => void openTranscriptSource({...anchor, meeting_id:question.meeting_id})
+      .catch(error => notice(error.message, true));
     renderQuestionFailure(question);
     const research = researchAvailable();
     const questionMenu = document.querySelector('.question-menu');
@@ -2567,6 +2843,7 @@
     renderClaims(result.claims || [], sourceItems);
     renderUncertainties(result.uncertainty || [], Boolean(result.brief));
     renderSources(sourceItems);
+    memory.renderUsedMemory($('research-used-memory'), question.memory_used, state.meetingId, question.id);
     text($('source-count'), sourceItems.length);
     $('download-document').disabled = !aid;
     text($('document-path'), '');
@@ -3003,7 +3280,7 @@
     text($('audio-file-name'), file?.name || '尚未选择音频');
     text($('audio-file-meta'), file ? `${audioTime(file.durationMS)} · ${(file.bytes / 1024 / 1024).toFixed(1)} MB` : 'WAV、M4A、MP3、AIFF、CAF、FLAC');
     const target = state.importTarget && state.snapshot?.meeting?.id === state.importTarget ? state.snapshot.meeting : null;
-    const importProvider = state.importResume ? target?.audio_import?.provider : null;
+    const importProvider = state.importReplacement ? 'apple_local' : state.importResume ? target?.audio_import?.provider : null;
     const local = (importProvider || speech.activeProvider('file')) === 'apple_local';
     const scope = nativeAvailable() ? speech.scopeFor('file', ['file'], importProvider) : null;
     const authorized = speech.renderUpload('import', scope, target);
@@ -3025,22 +3302,25 @@
     if (retry?.recording && file && file.id !== retry.previousFileId && !retry.selectedFileId) retry.selectedFileId = file.id;
     const waitingForOriginal = retry && (!file || retry.selectedFileId !== file.id);
     if (waitingForOriginal) text($('audio-file-name'), retry.recording ? '正在读取原会议录音…' : '未找到原会议录音');
-    $('import-submit').disabled = !file || waitingForOriginal || !native?.canImport || !authorized || state.pendingButtons.has('import-submit');
+    $('import-submit').disabled = !file || waitingForOriginal || !native?.ready || Boolean(native.meetingId)
+      || (state.importReplacement ? native.fileModelState !== 'installed' : !native.canImport || !authorized)
+      || state.pendingButtons.has('import-submit');
     const fileError = native?.audioFileError || '';
     if (state.nativeFileError !== fileError) {
       state.nativeFileError = fileError;
       text($('import-error'), fileError);
     }
   }
-  function openImportDialog(target = '', retry = null, resume = false) {
+  function openImportDialog(target = '', retry = null, resume = false, replacing = false) {
     if (state.native?.meetingId) { notice('请先停止当前收听或导入，再导入另一份音频。'); return; }
     state.importTarget = target;
     state.importRetry = retry ? {previousFileId:state.native?.audioFile?.id, recording:retry.recording} : null;
     state.importResume = resume;
+    state.importReplacement = replacing;
     state.importFileID = '';
     speech.resetUpload('import');
-    text($('import-heading'), resume ? '继续导入会议音频' : retry ? '重新导入为新会议' : '导入会议音频');
-    text($('import-intro'), resume
+    text($('import-heading'), replacing ? '重新转写' : resume ? '继续导入会议音频' : '导入会议音频');
+    text($('import-intro'), replacing ? '使用本机模型重新转写同一份录音，完成后重新核对变动的内容。' : resume
       ? '将使用原会议已保存的音频，从失败位置继续转写，已有转写和查证结果会保留。'
       : retry
         ? '会创建一场新会议并从头转写。旧会议的原音、已有转写与失败位置会保留。使用云端服务可能重复计费。'
@@ -3048,6 +3328,8 @@
     $('import-title').value = target ? state.snapshot?.meeting?.title || '' : retry ? `${retry.title}（重新导入）`.slice(0,120) : '';
     $('import-model').checked = Boolean(state.home?.capabilities?.model_enabled);
     $('import-search').checked = Boolean(state.home?.capabilities?.model_enabled && state.home?.capabilities?.search_enabled);
+    for (const id of ['import-model', 'import-search']) $(id).closest('label').hidden = replacing;
+    $('import-title').readOnly = replacing;
     text($('import-error'), ''); updateImportForm();
     $('import-dialog').showModal();
     if (retry?.recording) nativePost('useMeetingAudio', retry.id, retry.recording.id);
@@ -3078,7 +3360,8 @@
     const meeting = state.snapshot?.meeting;
     if (!meeting?.audio_import) { openImportDialog(state.meetingId); return; }
     const recording = (meeting.recordings || []).find(row => row.source === 'file' && ['saved', 'partial'].includes(row.state));
-    openImportDialog('', {id:meeting.id, title:meeting.title, recording});
+    const canReplace = recording && meeting.audio_import.original_state === 'saved';
+    openImportDialog(canReplace ? meeting.id : '', {id:meeting.id, title:meeting.title, recording}, false, canReplace);
   });
   $('import-upload-agree').addEventListener('change', updateImportForm);
   $('meeting-upload-agree').addEventListener('change', updateMeetingForm);
@@ -3097,6 +3380,17 @@
     let id = state.importTarget;
     let registered = state.snapshot?.meeting?.id === id ? state.snapshot.meeting : null;
     try {
+      if (state.importReplacement || !id && file.digest) {
+        const original = state.importReplacement ? {meeting_id:id} : await api(`/live/v2/audio-source/${file.digest}`);
+        if (original.meeting_id) {
+          if (state.native.fileModelState !== 'installed') throw new Error('这份录音已有会议。请安装本机中文模型后重新转写。');
+          if (!state.importReplacement && !window.confirm(`这份录音已在「${original.title}」。要在原会议重新转写吗？`)) return;
+          if (!$('import-dialog').open || state.native?.audioFile?.id !== file.id || !await selectMeeting(original.meeting_id)) return;
+          $('import-dialog').close();
+          nativePost('retranscribeAudioFile', original.meeting_id, file.id);
+          return;
+        }
+      }
       const scope = await speech.checkScope('file', sources, approved);
       if (!$('import-dialog').open || state.native?.audioFile?.id !== file.id) return;
       if (!state.importResume) {
@@ -3124,7 +3418,7 @@
     downloadMarkdown(value.content, value.filename);
   }));
   $('close-file-preview').addEventListener('click', () => { filePreviewRequest++; $('meeting-file-preview').hidden = true; });
-  $('authorize-research').addEventListener('click', () => {
+  function openPermissions() {
     state.permissionTarget = state.meetingId;
     $('permissions-model').checked = Boolean(state.snapshot?.meeting?.permissions?.model);
     $('permissions-model').disabled = !state.home?.capabilities?.model_enabled;
@@ -3133,7 +3427,8 @@
     $('permissions-search').disabled = !state.home?.capabilities?.search_enabled || !$('permissions-model').checked;
     $('permissions-auto-search').disabled = $('permissions-search').disabled || !$('permissions-search').checked;
     text($('permissions-error'), ''); $('permissions-dialog').showModal();
-  });
+  }
+  $('authorize-research').addEventListener('click', openPermissions);
   $('permissions-model').addEventListener('change', () => {
     $('permissions-search').disabled = !state.home?.capabilities?.search_enabled || !$('permissions-model').checked;
     if ($('permissions-search').disabled) $('permissions-search').checked = false;
@@ -3178,7 +3473,6 @@
     $('login-submit').disabled = true;
     text($('login-error'), '');
     try { await login(token); }
-    catch (error) { text($('login-error'), error.message); state.token = ''; setSync('未能连接', true); }
     finally { $('login-submit').disabled = false; }
   });
   $('meeting-select').addEventListener('change', (event) => selectMeeting(event.target.value));
@@ -3229,7 +3523,10 @@
     updateRail();
   });
   document.querySelectorAll('button[data-route]').forEach(button => button.addEventListener('click', () => setRoute(button.dataset.route)));
-  $('back-library').addEventListener('click', () => setRoute('meetings'));
+  $('back-library').addEventListener('click', () => {
+    if (state.route === 'vera' && memory.returnToMeeting()) return;
+    setRoute('meetings');
+  });
   $('back-questions').addEventListener('click', () => {
     if (state.searchReturn) {
       state.searchReturn = false;
@@ -3687,7 +3984,8 @@
   }
   document.querySelectorAll('button[data-meeting-tab]').forEach((button) => button.addEventListener('click', () => setMeetingTab(button.dataset.meetingTab)));
   document.querySelectorAll('[data-detail]').forEach((button) => button.addEventListener('click', () => setDetailTab(button.dataset.detail, true)));
-  $('new-question').addEventListener('click', () => {
+  function openManualQuestion(draft = '') {
+    if (state.snapshot?.meeting?.state !== 'active') return;
     state.dialogQuestion = null;
     $('question-form').reset();
     text($('question-dialog-heading'), '添加查证问题');
@@ -3695,15 +3993,19 @@
     text($('question-dialog-context'), state.snapshot?.meeting?.data_scope === 'real' ? '问题会加入查证队列。未启用联网服务时，页面会保留待处理状态。' : '示例会议使用合成资料演示查证流程。');
     $('new-query-wrap').hidden = state.snapshot?.meeting?.data_scope !== 'real';
     text($('question-dialog-error'), '');
+    $('question-input').value = draft.slice(0, $('question-input').maxLength);
+    if (draft.length > $('question-input').maxLength) text($('question-dialog-error'), '已带入前 300 字，请确认或缩短问题。');
     $('question-dialog').showModal();
     $('question-input').focus();
+  }
+  $('new-question').addEventListener('click', () => {
+    if (state.home?.member?.role === 'owner') memory.openAsk($('new-question'));
+    else openManualQuestion();
   });
   $('compose-question').addEventListener('click', () => {
-    if ($('new-question').disabled) return;
     const draft = $('transcript-input').value.trim();
-    $('new-question').click();
-    $('question-input').value = draft.slice(0,$('question-input').maxLength);
-    if (draft.length > $('question-input').maxLength) text($('question-dialog-error'), '已带入前 300 字，请确认或缩短问题；完整原文仍保留在讨论输入框。');
+    if (state.home?.member?.role === 'owner') memory.openAsk($('compose-question'), draft);
+    else openManualQuestion(draft);
   });
   $('edit-question').addEventListener('click', () => {
     const question = selectedQuestion();
@@ -3808,7 +4110,7 @@
       await stopCaptureAndWait();
       state.switchTarget = null;
       $('switch-dialog').close();
-      await selectMeeting(target.id, target.questionId, target.tab);
+      await selectMeeting(target.id, target.questionId, target.tab, true, target.afterSwitch);
       notice('已暂停上一场会议的收听。');
     } catch (error) { text($('switch-error'), error.message); }
     finally { $('confirm-switch').disabled = false; }

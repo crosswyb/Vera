@@ -81,7 +81,7 @@ const $ = id => fields[id];
 let resolvePage;
 const api = () => new Promise(resolve => {resolvePage=resolve;});
 const setMeetingTab = () => {}, notice = () => {}, renderTranscripts = () => {};
-const code = src.slice(src.indexOf('  async function locateSearchSegment('), src.indexOf('  async function runMeetingSearch('));
+const code = src.slice(src.indexOf('  async function locateSearchSegment('), src.indexOf('  async function openTranscriptSource('));
 eval(code + ';globalThis.locate = locateSearchSegment;');
 (async () => {
   const pending = locate({segment_id:'old', event_seq:4}, 'm');
@@ -98,6 +98,20 @@ eval(code + ';globalThis.locate = locateSearchSegment;');
   await returning;
   assert.equal(state.transcriptHistory, null, 'Return to latest must cancel pending location');
 })().catch(error => {console.error(error); process.exitCode=1;});
+""")
+
+    def test_correction_updates_the_focused_transcript_page(self):
+        self.run_javascript(r"""
+const assert = require('node:assert/strict');
+const src = require('node:fs').readFileSync(process.argv[1], 'utf8');
+const old = {segment_id:'target', revision:1, event_seq:4};
+const updated = {...old, revision:2, event_seq:8};
+const other = {segment_id:'unrelated', revision:1, event_seq:9};
+const state = {transcriptHistory:{rows:new Map([['target', old]]), focused:true, epoch:1},
+  snapshot:{transcript_page:{revision_epoch:2, changes:[{epoch:2, segment_id:'target', revision:2}]}}};
+const code = src.slice(src.indexOf('  function visibleTranscripts('), src.indexOf('  async function earlierTranscripts('));
+eval(code + ';globalThis.visible = visibleTranscripts;');
+assert.deepEqual(visible([updated, other]), [updated]);
 """)
 
     def test_returning_to_latest_resumes_following(self):
@@ -135,7 +149,7 @@ let filePreviewRequest = 0, resolvePage;
 const api = () => new Promise(resolve => {resolvePage=resolve;});
 eval(src.slice(src.indexOf('  function setMeetingTab('), src.indexOf('  function setDetailTab('))
   + ';globalThis.switchPanel = setMeetingTab;');
-eval(src.slice(src.indexOf('  async function locateSearchSegment('), src.indexOf('  async function runMeetingSearch('))
+eval(src.slice(src.indexOf('  async function locateSearchSegment('), src.indexOf('  async function openTranscriptSource('))
   + ';globalThis.locate = locateSearchSegment;');
 (async () => {
   for (const panel of ['files', 'results']) {

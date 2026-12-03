@@ -467,6 +467,9 @@ class DetectionRecovery:
             m = self._detection_authority(db, principal, work)
             if not task and m['coordinator_cursor'] >= work['cursor']:
                 return
+            if verify_memory := work.get('verify_memory'):
+                verify_memory(db, m)
+                self._refs(db, m, [{'segment_id': s['id'], 'revision': s['revision']} for s in work['segments']])
             # The other lane can report a newer incident while this call is in flight.
             if m.get('detection_service_retry') == work['meeting'].get('detection_service_retry'):
                 self.clear_detection_service_error(m)

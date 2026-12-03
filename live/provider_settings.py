@@ -109,10 +109,19 @@ class ModelService(BaseModel):
             return "max_completion_tokens"
         return "max_tokens"
 
-    def payload(self, system, content, *, summary=False, detection=False, routing=False):
-        fast = (detection or routing) and self.detection_mode == "fast"
+    def payload(self, system, content, *, summary=False, detection=False, routing=False, memory_phase=None):
+        fast = memory_phase == "collect" or (detection or routing) and self.detection_mode == "fast"
         thinking = "disabled" if fast else self.thinking
         effort = self.reasoning_effort
+        model_name = self.name.rsplit("/", 1)[-1].lower()
+        deepseek_protocol = self.provider == "deepseek" or (memory_phase is not None
+            and model_name.startswith("deepseek-") and origin(self.base_url) == ("https", "opencode.ai", 443)
+            and urlsplit(self.base_url).path in {"/zen/go/v1", "/inference/go/openai/v1"})
+        if memory_phase == "collect":
+            effort = "none" if self.reasoning_model else "default"
+        elif memory_phase == "review" and (deepseek_protocol or self.reasoning_model):
+            thinking = "enabled"
+            effort = "high"
         if fast and detection and effort in {"high", "xhigh", "max"}:
             effort = "medium"
         elif fast and routing and effort in {"medium", "high", "xhigh", "max"}:
@@ -121,7 +130,7 @@ class ModelService(BaseModel):
         if tokens is None:
             tokens = 8192
             if not fast:
-                if self.provider == "deepseek" and thinking == "enabled":
+                if deepseek_protocol and thinking == "enabled":
                     tokens = 65536 if self.official_deepseek() else 32768
                 elif self.provider != "deepseek" and effort != "none":
                     name = self.name.rsplit("/", 1)[-1].lower()
@@ -138,9 +147,9 @@ class ModelService(BaseModel):
                    self.output_token_parameter: tokens}
         if self.json_mode:
             payload["response_format"] = {"type": "json_object"}
-        if self.provider == "deepseek":
+        if deepseek_protocol:
             payload["thinking"] = {"type": thinking}
-        if effort != "default" and (self.provider != "deepseek" or thinking == "enabled"):
+        if effort != "default" and (not deepseek_protocol or thinking == "enabled"):
             payload["reasoning_effort"] = effort
         return payload
 

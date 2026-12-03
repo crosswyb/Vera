@@ -10,6 +10,9 @@
   <link rel="stylesheet" href="/static/workbench-layout.css">
   <script src="/static/workbench-feishu.js" defer></script>
   <script src="/static/workbench-speech.js" defer></script>
+  <link rel="stylesheet" href="/static/workbench-ask-picker.css">
+  <script src="/static/workbench-ask-picker.js" defer></script>
+  <script src="/static/workbench-memory.js" defer></script>
   <script src="/static/workbench.js" defer></script>
 </head>
 <body>
@@ -20,6 +23,7 @@
     <symbol id="i-file" viewBox="0 0 24 24"><path d="m16 6 4 14"></path><path d="M12 6v14"></path><path d="M8 8v12"></path><path d="M4 4v16"></path></symbol>
     <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 10v4M7.5 6v12M12 3v18M16.5 7v10M21 10v4"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"></path></symbol>
+    <symbol id="i-vera" viewBox="0 0 24 24"><path d="M4 6.5l5.8 12a1 1 0 0 0 1.8 0L18 5"/><path d="M20.2 8.8c.8 1 .8 2.4 0 3.4"/></symbol>
     <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><path d="M12 17h.01"></path></symbol>
     <symbol id="i-settings" viewBox="0 0 24 24"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"></path><circle cx="12" cy="12" r="3"></circle></symbol>
     <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
@@ -77,6 +81,7 @@
       <div class="sidebar-actions" role="group" aria-label="会议操作">
         <button id="new-meeting" class="sidebar-new" type="button"><svg aria-hidden="true"><use href="#i-plus"/></svg><span>开始会议</span></button>
         <button id="import-audio" class="sidebar-import" type="button"><svg aria-hidden="true"><use href="#i-import"/></svg><span>导入音频</span></button>
+        <button class="sidebar-vera" type="button" data-route="vera" data-owner-view><img class="vera-nav-icon" src="/static/vera-icon.png" alt="" aria-hidden="true"><span>Vera</span></button>
       </div>
       <div class="sidebar-content">
         <div class="sidebar-section sidebar-workspace">
@@ -137,8 +142,38 @@
         </div>
       </section>
       <main id="main" tabindex="-1">
+        <section id="vera-view" class="vera-page" aria-labelledby="ask-heading" hidden>
+          <details id="ask-sessions" class="vera-sessions" open>
+            <summary>会话</summary>
+            <button id="ask-new" type="button"><svg aria-hidden="true"><use href="#i-plus"/></svg>新建会话</button>
+            <div id="ask-history" aria-label="历史会话"></div>
+            <p id="ask-history-result" class="provider-result" role="status"></p>
+          </details>
+          <div class="vera-conversation">
+            <header class="ask-header"><div><h1 id="ask-heading" tabindex="-1">Vera</h1><p id="ask-meeting-title" class="field-help"></p></div><button id="ask-clear" type="button" class="text-button">删除会话</button></header>
+            <div id="ask-access" class="ask-access" hidden><p id="ask-access-note" class="field-help"></p><button id="ask-open-permissions" type="button" class="text-button" hidden>管理本场授权</button><button id="ask-open-model-settings" type="button" class="text-button" hidden>设置文字模型</button></div>
+            <div id="ask-chat" class="ask-chat" role="region" aria-label="当前会话" tabindex="0"></div>
+            <p id="ask-result" class="provider-result" role="status"></p>
+            <form id="ask-form">
+              <label for="ask-input" class="visually-hidden">给 Vera 的问题</label>
+              <textarea id="ask-input" rows="2" maxlength="1000" required placeholder="输入问题…"></textarea>
+              <div class="ask-footer">
+                <div class="vera-scope-anchor">
+                  <button id="ask-scope-button" type="button" aria-expanded="false" aria-controls="ask-scope-panel">全部会议</button>
+                  <div id="ask-scope-panel" class="vera-scope-panel" hidden><label class="visually-hidden" for="ask-scope-search">搜索会议</label><input id="ask-scope-search" type="search" placeholder="搜索会议名称或日期"><div id="ask-scope" aria-label="查找范围"></div></div>
+                </div>
+                <button id="ask-manual-research" type="button" class="text-button" hidden>添加查证问题</button>
+                <div class="vera-model-anchor">
+                  <button id="ask-model-button" type="button" aria-controls="ask-model-picker" aria-expanded="false">选择模型</button>
+                  <div id="ask-model-picker" class="vera-model-picker" hidden></div>
+                </div>
+                <button id="ask-send" type="submit" class="primary" aria-label="发送"><svg aria-hidden="true"><use href="#i-arrow"/></svg></button>
+              </div>
+            </form>
+          </div>
+        </section>
         <section id="library-view" class="library-view" aria-labelledby="library-title">
-          <header class="page-heading"><div><h1 id="library-title">全部会议</h1><p id="library-description">从一次会议开始，把讨论中的问题变成有依据的资料。</p></div><div class="library-actions"><button id="library-import-audio"><svg aria-hidden="true"><use href="#i-import"/></svg><span>导入音频</span></button><button id="library-new-meeting" class="primary"><svg aria-hidden="true"><use href="#i-plus"/></svg><span>开始会议</span></button></div></header>
+          <header class="page-heading"><div><h1 id="library-title">全部会议</h1><p id="library-description">从一次会议开始，把讨论中的问题变成有依据的资料。</p></div><div class="library-heading-actions"><div class="library-actions"><button id="library-import-audio"><svg aria-hidden="true"><use href="#i-import"/></svg><span>导入音频</span></button><button id="library-new-meeting" class="primary"><svg aria-hidden="true"><use href="#i-plus"/></svg><span>开始会议</span></button></div></div></header>
           <div id="library-refresh-failure" class="inline-notice" hidden>
             <p role="status">会议列表未能更新。下方显示上次加载的内容。</p>
             <button id="library-refresh-retry" class="text-button" type="button">重试更新</button>
@@ -237,7 +272,7 @@
                 <h2 id="meeting-files-heading">会议文件</h2><span id="archive-status" class="muted" role="status"></span>
                 <button id="open-files-folder" type="button" class="text-button" disabled><svg aria-hidden="true"><use href="#i-folder"/></svg><span>打开文件夹</span></button>
               </div>
-              <p id="archive-guidance" class="section-caption muted"></p><div id="meeting-files-list" class="meeting-files-list"></div><p id="archive-error" class="error-text" role="alert"></p><div id="meeting-file-preview" hidden><div class="section-heading"><h3 id="meeting-file-title"></h3><button id="close-file-preview" class="text-button">收起预览</button></div><article id="meeting-file-content" class="meeting-file-article"></article></div>
+              <p id="archive-guidance" class="section-caption muted"></p><div id="meeting-files-list" class="meeting-files-list"></div><p id="archive-error" class="error-text" role="alert"></p><div id="meeting-file-preview" hidden><div class="section-heading"><h3 id="meeting-file-title"></h3><div class="memory-actions"><button id="summary-revision-open" class="text-button" type="button" hidden>修订纪要</button><button id="summary-memory-feedback" class="text-button" type="button" hidden>反馈写法</button><button id="close-file-preview" class="text-button" type="button">收起预览</button></div></div><article id="meeting-file-content" class="meeting-file-article"></article></div>
             </section>
             <section id="meeting-search-panel" class="meeting-search-panel" aria-labelledby="meeting-search-heading" hidden>
               <div class="section-heading meeting-search-heading">
@@ -259,13 +294,13 @@
               <div class="section-heading"><h2 id="transcript-heading">会议转写</h2><label class="follow-toggle"><input type="checkbox" id="follow-transcript" checked>跟随最新</label><span id="transcript-live-label" class="muted">等待收听</span></div>
               <div id="transcript-paging" class="transcript-paging" hidden><button type="button" id="older-transcript" class="text-button">查看更早发言</button><button type="button" id="latest-transcript" class="text-button" hidden>回到最新发言</button></div>
               <div id="transcript-list" class="transcript-list scroll-region" tabindex="0" aria-label="会议发言与查证便签"></div>
-              <form class="transcript-compose" id="transcript-form"><label for="transcript-input" class="visually-hidden">补充讨论或提出查证问题</label><textarea id="transcript-input" rows="1" maxlength="5000" placeholder="补充讨论，或提出查证问题…" required disabled></textarea><div class="form-footer"><button id="transcript-submit" disabled>加入讨论</button><button type="button" id="compose-question" class="primary" disabled>作为查证问题</button></div></form>
+              <form class="transcript-compose" id="transcript-form"><label for="transcript-input" class="visually-hidden">补充讨论</label><textarea id="transcript-input" rows="1" maxlength="5000" placeholder="补充讨论…" required disabled></textarea><div class="form-footer"><button id="transcript-submit" disabled>加入讨论</button><button type="button" id="compose-question" class="primary" disabled>问 Vera</button></div></form>
             </section>
-            <section id="questions-panel" class="questions-panel" aria-labelledby="questions-heading"><div class="section-heading"><h2 id="questions-heading">查证问题</h2><button id="new-question" class="text-button" disabled><svg><use href="#i-plus"/></svg>添加问题</button></div><p id="questions-guidance" class="muted section-caption">明确的查证请求会自动出现在这里，也可以手动添加。</p><div class="queue-filters" id="queue-filters" role="group" aria-label="按查证状态筛选"><button type="button" data-queue-filter="all" aria-pressed="true">全部 <span>0</span></button><button type="button" data-queue-filter="action" aria-pressed="false">需处理 <span>0</span></button><button type="button" data-queue-filter="working" aria-pressed="false">进行中 <span>0</span></button><button type="button" data-queue-filter="done" aria-pressed="false">已结束 <span>0</span></button></div><div id="question-list" class="question-list scroll-region" aria-label="会议研究问题"></div></section>
+            <section id="questions-panel" class="questions-panel" aria-labelledby="questions-heading"><div class="section-heading"><h2 id="questions-heading">查证问题</h2><button id="new-question" class="text-button" type="button" disabled>问 Vera</button></div><p id="questions-guidance" class="muted section-caption">明确的查证请求会自动出现在这里。</p><div class="queue-filters" id="queue-filters" role="group" aria-label="按查证状态筛选"><button type="button" data-queue-filter="all" aria-pressed="true">全部 <span>0</span></button><button type="button" data-queue-filter="action" aria-pressed="false">需处理 <span>0</span></button><button type="button" data-queue-filter="working" aria-pressed="false">进行中 <span>0</span></button><button type="button" data-queue-filter="done" aria-pressed="false">已结束 <span>0</span></button></div><div id="question-list" class="question-list scroll-region" aria-label="会议研究问题"></div></section>
             <section id="results-panel" class="results-panel" aria-labelledby="result-heading" hidden>
               <header class="result-bar"><button id="back-questions" class="text-button"><svg aria-hidden="true"><use href="#i-back"/></svg><span id="back-questions-label">全部问题</span></button><h2 id="result-heading" class="visually-hidden">参考资料</h2><nav class="detail-tabs" aria-label="问题资料"><button data-detail="answer" aria-controls="answer-panel" aria-pressed="true">参考回答</button><button data-detail="sources" aria-controls="sources-panel" aria-pressed="false">来源 <span id="source-count">0</span></button><button data-detail="document" aria-controls="document-panel" aria-pressed="false">Markdown</button></nav></header>
               <div id="result-empty" class="empty-state" hidden>选择一个问题查看资料。</div>
-              <div id="result-content"><div class="detail-body scroll-region"><article class="reading-page"><header class="question-detail-heading"><h2 id="question-title"></h2><div class="detail-badges"><span id="question-state" class="badge"></span><span id="evidence-state" class="badge"></span><button id="view-original" class="text-button" type="button" hidden>查看原文</button></div><section id="question-failure" class="failure-panel" role="status" aria-live="polite" hidden><h3 id="question-failure-heading"></h3><p id="question-error"></p><p id="question-error-suggestion"></p><p id="question-error-note" class="muted" hidden></p><div id="question-failure-actions" class="question-actions"></div><details id="question-error-details"><summary>错误详情</summary><dl id="question-error-facts"></dl></details></section></header><div class="article-tools"><details class="basis-details"><summary>问题从哪里来</summary><p id="question-trigger" class="muted"></p><button id="locate-question" type="button" class="text-button" hidden>在转写中定位</button></details><details class="question-menu"><summary>修改与操作</summary><div class="question-actions" id="question-menu-actions"><button id="approve-question" class="primary" hidden>确认查证</button><button id="edit-question">修改问题</button><button id="set-public-query" hidden>设置检索词</button><button id="prioritize-question" hidden>优先处理</button><button id="retry-question" hidden>重试</button><button id="cancel-question" class="danger" hidden>取消查证</button></div></details></div>
+              <div id="result-content"><div class="detail-body scroll-region"><article class="reading-page"><header class="question-detail-heading"><h2 id="question-title"></h2><div class="detail-badges"><span id="question-state" class="badge"></span><span id="evidence-state" class="badge"></span><button id="view-original" class="text-button" type="button" hidden>查看原文</button></div><section id="question-failure" class="failure-panel" role="status" aria-live="polite" hidden><h3 id="question-failure-heading"></h3><p id="question-error"></p><p id="question-error-suggestion"></p><p id="question-error-note" class="muted" hidden></p><div id="question-failure-actions" class="question-actions"></div><details id="question-error-details"><summary>错误详情</summary><dl id="question-error-facts"></dl></details></section></header><div class="article-tools"><details class="basis-details"><summary>问题从哪里来</summary><p id="question-trigger" class="muted"></p><button id="locate-question" type="button" class="text-button" hidden>在转写中定位</button><button id="question-transcript-source" class="text-button" type="button" hidden>查看原话</button></details><details class="question-menu"><summary>修改与操作</summary><div class="question-actions" id="question-menu-actions"><button id="approve-question" class="primary" hidden>确认查证</button><button id="edit-question">修改问题</button><button id="set-public-query" hidden>设置检索词</button><button id="prioritize-question" hidden>优先处理</button><button id="retry-question" hidden>重试</button><button id="cancel-question" class="danger" hidden>取消查证</button></div></details></div>
               <section id="research-progress" class="research-progress" aria-label="查证进度" hidden>
                 <div class="research-status"><span class="research-indicator" aria-hidden="true"></span><h3 id="research-status-title" role="status" aria-live="polite"></h3><span id="research-elapsed" class="research-elapsed"></span></div>
                 <p id="research-query" class="research-query" hidden></p><p id="research-wait" class="research-wait" role="status" hidden></p>
@@ -279,7 +314,7 @@
                   <details id="research-thinking" class="research-thinking" hidden><summary id="research-thinking-title">模型处理</summary><p id="research-model-detail"></p></details>
                 </details>
               </section>
-              <div id="answer-panel"><div id="answer-content"></div><div id="claim-content"></div><div id="uncertainty-content"></div></div><div id="sources-panel" hidden><div id="source-list"></div></div><div id="document-panel" hidden><div class="document-toolbar"><span id="document-state" class="muted"></span><button id="download-document" disabled>另存 .md</button></div><details class="document-location"><summary>查看保存位置</summary><p id="document-path" class="document-path muted"></p></details><pre id="document-preview" class="markdown-preview"></pre></div></article></div></div>
+              <div id="answer-panel"><div id="answer-content"></div><div id="claim-content"></div><div id="uncertainty-content"></div></div><div id="sources-panel" hidden><div id="source-list"></div><section id="research-used-memory" hidden></section></div><div id="document-panel" hidden><div class="document-toolbar"><span id="document-state" class="muted"></span><button id="download-document" disabled>另存 .md</button></div><details class="document-location"><summary>查看保存位置</summary><p id="document-path" class="document-path muted"></p></details><pre id="document-preview" class="markdown-preview"></pre></div></article></div></div>
             </section>
           </div>
           <footer class="workspace-footer"><span id="sync-status" role="status">正在连接</span></footer>
@@ -318,6 +353,8 @@
             <button type="button" role="tab" id="prefs-tab-start" aria-controls="prefs-pane-start" aria-selected="true" tabindex="0">首次使用</button>
             <button type="button" role="tab" id="prefs-tab-audio" aria-controls="prefs-pane-audio" aria-selected="false" tabindex="-1">语音转写</button>
             <button type="button" role="tab" id="prefs-tab-ai" aria-controls="prefs-pane-ai" aria-selected="false" tabindex="-1">模型与搜索</button>
+            <button type="button" role="tab" id="prefs-tab-memory" aria-controls="memory-view" aria-selected="false" tabindex="-1" hidden>记忆</button>
+            <button type="button" role="tab" id="prefs-tab-output" aria-controls="prefs-pane-output" aria-selected="false" tabindex="-1">输出样式</button>
             <button type="button" role="tab" id="prefs-tab-feishu" aria-controls="prefs-pane-feishu" aria-selected="false" tabindex="-1">飞书同步</button>
             <button type="button" role="tab" id="prefs-tab-general" aria-controls="prefs-pane-general" aria-selected="false" tabindex="-1">通用</button>
           </div>
@@ -426,6 +463,153 @@
             <p class="setting-note">连接测试发送固定测试内容，会产生一次对应服务调用。</p><p id="settings-authorization" class="setting-note"></p>
           </form>
           </div>
+          <div role="tabpanel" id="memory-view" data-pref-panel="memory" aria-labelledby="prefs-tab-memory" tabindex="0" hidden>
+            <section class="settings-section provider-section service-card memory-card" aria-labelledby="memory-title">
+              <header class="provider-heading">
+                <h2 id="memory-title">记忆</h2>
+                <label class="memory-master-toggle" for="business-memory-enabled">
+                  <input id="business-memory-enabled" class="visually-hidden" role="switch" type="checkbox" aria-describedby="business-memory-recipient" disabled>
+                  <span>使用记忆</span>
+                  <span class="memory-switch-track" aria-hidden="true"></span>
+                </label>
+              </header>
+              <p id="business-memory-result" class="provider-result" role="status"></p>
+              <div id="business-memory-home">
+              <article class="vera-memory-reading" aria-labelledby="business-memory-reading-title">
+                <header class="vera-memory-reading-heading">
+                  <h3 id="business-memory-reading-title">记忆索引</h3>
+                  <p id="business-memory-audit-note" class="setting-note">用于检索、核对与纠错；综合理解历史结论请直接使用 Vera。</p>
+                  <p id="business-memory-updated" class="setting-note"></p>
+                </header>
+                <div id="business-memory-summary"></div>
+              </article>
+              <button id="business-memory-view-all" class="vera-memory-navigation" type="button" aria-controls="business-memory-library">
+                查看全部记忆 <span id="business-memory-total"></span>
+              </button>
+              <details class="vera-memory-fold" id="memory-by-meeting">
+                <summary>按会议查看记忆 <span id="business-memory-count"></span></summary>
+                <div id="business-memory-source-meetings"></div>
+              </details>
+              <div id="business-memory-progress" hidden>
+                <div class="memory-progress-head">
+                  <p id="business-memory-progress-text" role="status" aria-atomic="true"></p>
+                  <div id="business-memory-progress-actions" class="memory-actions"></div>
+                </div>
+                <progress id="business-memory-progress-meter" aria-label="当前会议的学习进度" hidden></progress>
+              </div>
+              <details class="vera-memory-fold" id="memory-learning-records" hidden>
+                <summary>学习记录 <span id="business-memory-job-count"></span></summary>
+                <div id="business-memory-jobs"></div>
+              </details>
+              <details class="vera-memory-fold" id="memory-settings">
+                <summary>记忆设置</summary>
+                <div class="memory-settings-inner">
+                  <p id="business-memory-recipient" class="setting-note"></p>
+                  <button id="business-memory-enable-history" class="text-button" type="button" hidden>选择往期会议加入学习</button>
+                  <button id="business-memory-enable-archive" class="text-button" type="button" hidden>允许从纪要和查证结果学习</button>
+                  <details class="vera-memory-exceptions">
+                    <summary>排除学习的会议 <span id="business-memory-exclusion-count"></span></summary>
+                    <div class="memory-disclosure-content">
+                      <div class="memory-list-toolbar">
+                        <label class="visually-hidden" for="business-memory-status-filter">按学习状态筛选</label>
+                        <select id="business-memory-status-filter" aria-label="按学习状态筛选">
+                          <option value="">全部会议</option>
+                          <option value="included">参与学习</option>
+                          <option value="excluded">已排除</option>
+                        </select>
+                        <label class="visually-hidden" for="business-memory-filter">筛选会议</label>
+                        <input id="business-memory-filter" type="search" placeholder="筛选会议名称或日期">
+                      </div>
+                      <div id="business-memory-meetings" class="memory-scroll-list"></div>
+                    </div>
+                  </details>
+                  <details class="vera-memory-exceptions">
+                    <summary>不用于往期问答的会议 <span id="memory-history-count"></span></summary>
+                    <div class="memory-disclosure-content">
+                      <p class="setting-note">撤回后，Vera 的往期问答不再发送这场会议的摘录。</p>
+                      <p id="memory-recipient" class="setting-note"></p>
+                      <p id="memory-history-result" class="provider-result" role="status"></p>
+                      <button id="memory-history-retry" type="button" class="text-button" hidden>重新读取授权</button>
+                      <div class="memory-list-toolbar">
+                        <label class="visually-hidden" for="memory-history-status-filter">按授权状态筛选</label>
+                        <select id="memory-history-status-filter" aria-label="按授权状态筛选">
+                          <option value="">全部会议</option>
+                          <option value="allowed">已允许</option>
+                          <option value="excluded">已排除</option>
+                          <option value="ask">逐次确认</option>
+                        </select>
+                        <label for="memory-history-filter" class="visually-hidden">筛选会议</label>
+                        <input id="memory-history-filter" type="search" placeholder="筛选会议名称或日期">
+                      </div>
+                      <div id="memory-history" class="memory-scroll-list"></div>
+                    </div>
+                  </details>
+                  <details id="business-memory-edit" class="vera-memory-exceptions">
+                    <summary>手动添加记忆</summary>
+                    <div class="memory-disclosure-content">
+                      <form id="business-memory-entry-form">
+                        <fieldset id="business-memory-entry-fields" disabled>
+                          <legend id="business-memory-entry-heading" class="visually-hidden">手动添加</legend>
+                          <div class="provider-grid memory-entry-grid">
+                            <div><label for="business-memory-kind">类型</label><select id="business-memory-kind"><option value="term">术语</option><option value="rule">业务口径</option><option value="verification">查证依据</option></select></div>
+                            <div><label for="business-memory-subject">项目或对象</label><input id="business-memory-subject" minlength="2" maxlength="80" required></div>
+                            <div><label for="business-memory-key">记忆名称</label><input id="business-memory-key" minlength="2" maxlength="80" required></div>
+                            <div><label for="business-memory-scope">适用范围</label><input id="business-memory-scope" maxlength="120"></div>
+                            <div><label for="business-memory-aliases">别名（用逗号分隔）</label><input id="business-memory-aliases" maxlength="240"></div>
+                            <div><label for="business-memory-effective">生效日期</label><input id="business-memory-effective" type="date"></div>
+                            <div class="memory-entry-text"><label for="business-memory-text">内容</label><textarea id="business-memory-text" rows="3" minlength="4" maxlength="240" required></textarea></div>
+                          </div>
+                          <div class="memory-actions memory-form-actions"><button id="business-memory-entry-save" type="submit" class="primary">添加记忆</button><button id="business-memory-entry-cancel" type="button" class="text-button" hidden>取消更改</button></div>
+                          <p id="business-memory-entry-result" class="provider-result" role="status"></p>
+                        </fieldset>
+                      </form>
+                    </div>
+                  </details>
+                  <details id="business-memory-managed" class="vera-memory-exceptions" hidden>
+                    <summary>已停用和忘掉的记忆</summary>
+                    <div class="memory-disclosure-content" id="business-memory-managed-entries"></div>
+                  </details>
+                  <button id="business-memory-refresh" class="text-button" type="button">更新页面</button>
+                </div>
+              </details>
+              </div>
+              <section id="business-memory-library" aria-labelledby="business-memory-library-title" hidden>
+                <button id="business-memory-back" class="text-button vera-memory-back" type="button" aria-controls="business-memory-home">返回记忆首页</button>
+                <h3 id="business-memory-library-title">全部记忆</h3>
+                <div class="vera-memory-filters">
+                  <input id="business-memory-directory-query" type="search" aria-label="搜索记忆" placeholder="搜索记忆">
+                  <select id="business-memory-directory-meeting" aria-label="筛选来源会议"><option value="">全部来源会议</option></select>
+                </div>
+                <div class="vera-memory-library-grid">
+                  <div class="vera-memory-index">
+                    <p id="business-memory-result-count" class="setting-note" role="status"></p>
+                    <div id="business-memory-entries" aria-label="记忆结果"></div>
+                  </div>
+                  <section id="business-memory-detail" aria-label="记忆详情"></section>
+                </div>
+              </section>
+            </section>
+          </div>
+          <div role="tabpanel" id="prefs-pane-output" aria-labelledby="prefs-tab-output" tabindex="0" hidden>
+            <p id="memory-result" class="provider-result" role="status"></p>
+            <section class="settings-section provider-section service-card" aria-labelledby="memory-rules-heading">
+              <header class="provider-heading"><h2 id="memory-rules-heading">已保存的偏好</h2></header>
+              <div id="memory-rules"></div>
+              <form id="memory-rule-form">
+                <div class="provider-grid">
+                  <div><label for="memory-rule-kind">偏好类型</label><select id="memory-rule-kind"><option value="style">写法</option><option value="alias">项目别名</option><option value="term">固定用词</option></select></div>
+                  <div id="memory-rule-style-field"><label for="memory-rule-style">写法</label><select id="memory-rule-style"></select></div>
+                  <div id="memory-rule-key-field" hidden><label for="memory-rule-key">别名</label><input id="memory-rule-key" maxlength="80" autocomplete="off"></div>
+                  <div id="memory-rule-value-field" hidden><label for="memory-rule-value">项目名称</label><input id="memory-rule-value" maxlength="80" autocomplete="off"></div>
+                </div>
+                <div class="memory-actions memory-form-actions"><button id="memory-rule-save" type="submit" class="primary" disabled>添加偏好</button><button id="memory-rule-cancel" type="button" class="text-button" hidden>取消编辑</button></div>
+              </form>
+            </section>
+            <section class="settings-section provider-section service-card" aria-labelledby="memory-candidates-heading">
+              <header class="provider-heading"><div><h2 id="memory-candidates-heading">待确认的偏好</h2><p>同一种写法在多场会议收到反馈后会出现在这里，确认后才会应用。</p></div></header>
+              <div id="memory-candidates"></div>
+            </section>
+          </div>
           <div role="tabpanel" id="prefs-pane-feishu" aria-labelledby="prefs-tab-feishu" tabindex="0" hidden>
           <section id="feishu-section" class="settings-section provider-section service-card feishu-section" aria-labelledby="feishu-title" hidden>
             <header class="provider-heading"><div><h2 id="feishu-title">飞书同步</h2><p>将会议中保存的查证结果同步为飞书云文档。</p></div><span id="feishu-badge" class="badge">未开启</span></header>
@@ -447,7 +631,7 @@
           </div>
           <div role="tabpanel" id="prefs-pane-general" aria-labelledby="prefs-tab-general" tabindex="0" hidden>
           <section class="settings-section service-card update-settings" aria-labelledby="update-settings-title">
-            <h2 id="update-settings-title">软件更新</h2>
+            <header class="provider-heading"><h2 id="update-settings-title">软件更新</h2></header>
             <div class="setting-row"><div><h3 id="update-current-version">真实交互 · Vera</h3><p id="update-status" role="status" aria-live="polite">正在读取版本信息…</p></div><div class="update-actions"><button id="check-updates" type="button" disabled>检查更新</button><button id="install-update" type="button" aria-describedby="update-install-blocked" hidden disabled>安装并重新打开</button></div></div>
             <div id="update-download" class="update-download" hidden><progress id="update-download-progress" max="1" aria-label="更新下载进度"></progress><span id="update-download-detail"></span></div>
             <button id="open-update-release" type="button" hidden>打开官方下载页</button>
@@ -456,8 +640,20 @@
             <p class="setting-note">启动后自动检查，运行期间每 6 小时检查一次。发现新版会自动下载，完成后再由你确认安装并重新打开应用。会议和查证期间可稍后安装。</p>
             <details id="update-release-notes" hidden><summary>新版发布说明</summary><pre id="update-notes"></pre></details>
           </section>
-          <section class="settings-section service-card appearance-settings" aria-labelledby="appearance-title"><h2 id="appearance-title">外观</h2><div class="setting-row"><label for="theme-preference">主题</label><select id="theme-preference" aria-describedby="theme-help"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div><p id="theme-help" class="setting-note">立即生效，自动保存。</p><div class="setting-row"><label for="layout-preference">界面布局</label><select id="layout-preference" aria-describedby="layout-help"><option value="a">静阅</option><option value="b">全景</option></select></div><p id="layout-help" class="setting-note">静阅以舒展双栏呈现内容；全景在宽窗口同屏展示转写、问题与回答。也可从右上角随时切换，选择自动保存。</p><div class="setting-row"><label for="density-preference">内容密度</label><select id="density-preference" aria-describedby="density-help"><option value="comfortable">舒适</option><option value="compact">紧凑</option></select></div><p id="density-help" class="setting-note">舒适模式提高正文和元数据的可读性；紧凑模式适合同时查看更多内容。</p><span id="density-status" class="visually-hidden" role="status" aria-live="polite"></span></section>
-          <section class="settings-section service-card" aria-labelledby="storage-settings-title"><h2 id="storage-settings-title">保存与回看</h2><div class="setting-row storage-location"><div><h3>会议文件保存位置</h3><p id="settings-output-root" class="storage-path">正在读取保存位置…</p></div><div class="storage-actions"><button id="settings-open-folder" type="button" disabled>打开文件夹</button><button id="settings-choose-folder" type="button" aria-describedby="settings-output-help" disabled>选择文件夹</button></div></div><p id="settings-output-help" class="setting-note">修改后仅新建会议使用此位置，已有会议资料不移动。</p><p id="storage-settings-result" class="provider-result" role="status" aria-live="polite"></p><p id="settings-retention" class="setting-note"></p></section>
+          <section class="settings-section service-card appearance-settings" aria-labelledby="appearance-title">
+            <header class="provider-heading"><h2 id="appearance-title">外观</h2></header>
+            <div class="setting-row"><div><label for="theme-preference">主题</label><p id="theme-help">立即生效，自动保存。</p></div><select id="theme-preference" aria-describedby="theme-help"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></div>
+            <div class="setting-row"><div><label for="layout-preference">界面布局</label><p id="layout-help">静阅以双栏呈现内容。全景在宽窗口同时展示转写、问题与回答，也可从右上角切换。</p></div><select id="layout-preference" aria-describedby="layout-help"><option value="a">静阅</option><option value="b">全景</option></select></div>
+            <div class="setting-row"><div><label for="density-preference">内容密度</label><p id="density-help">舒适模式提高正文和元数据的可读性。紧凑模式适合同时查看更多内容。</p></div><select id="density-preference" aria-describedby="density-help"><option value="comfortable">舒适</option><option value="compact">紧凑</option></select></div>
+            <span id="density-status" class="visually-hidden" role="status" aria-live="polite"></span>
+          </section>
+          <section class="settings-section service-card" aria-labelledby="storage-settings-title">
+            <header class="provider-heading"><h2 id="storage-settings-title">保存与回看</h2></header>
+            <div class="setting-row storage-location"><div><h3>会议文件保存位置</h3><p id="settings-output-root" class="storage-path">正在读取保存位置…</p></div><div class="storage-actions"><button id="settings-open-folder" type="button" disabled>打开文件夹</button><button id="settings-choose-folder" type="button" aria-describedby="settings-output-help" disabled>选择文件夹</button></div></div>
+            <p id="settings-output-help" class="setting-note">修改后仅新建会议使用此位置，已有会议资料不移动。</p>
+            <p id="storage-settings-result" class="provider-result" role="status" aria-live="polite"></p>
+            <p id="settings-retention" class="setting-note"></p>
+          </section>
             <section class="settings-section provider-section service-card" aria-labelledby="archive-settings-title">
               <header class="provider-heading"><div><h2 id="archive-settings-title">录音归档</h2></div></header>
               <fieldset id="archive-settings-fields" disabled>
@@ -498,6 +694,64 @@
   </form></dialog>
   <dialog id="speech-consent-dialog" aria-labelledby="speech-consent-heading" aria-describedby="speech-consent-scope"><form id="speech-consent-form"><h2 id="speech-consent-heading">允许本场上传音频？</h2><p id="speech-consent-scope"></p><p id="speech-consent-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="speech-consent-dialog" autofocus>取消</button><button id="speech-consent-submit" class="primary">允许并开始收听</button></div></form></dialog>
   <dialog id="permissions-dialog" aria-labelledby="permissions-heading"><form id="permissions-form"><h2 id="permissions-heading">本场联网查证</h2><p>此处只授权转写文字的发送与查证。自动检索使用概括后的公开检索词，关闭自动检索时可逐条确认。</p><label class="permission-option"><input id="permissions-model" type="checkbox">允许转写发送到文字模型</label><label class="permission-option"><input id="permissions-search" type="checkbox">允许使用搜索服务</label><label class="permission-option"><input id="permissions-auto-search" type="checkbox">允许自动生成公开检索词并开始查证</label><p id="permissions-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="permissions-dialog">取消</button><button id="permissions-submit" class="primary">保存授权</button></div></form></dialog>
+  <dialog id="business-memory-confirm" aria-labelledby="business-memory-confirm-title" aria-describedby="business-memory-confirm-copy">
+    <form id="business-memory-confirm-form"><h2 id="business-memory-confirm-title"></h2><p id="business-memory-confirm-copy"></p>
+      <fieldset id="business-memory-consent-options" hidden>
+        <legend id="business-memory-consent-legend">默认范围</legend>
+        <div id="business-memory-consent-defaults">
+          <label class="provider-toggle"><input id="business-memory-consent-learn" type="checkbox" checked>自动学习今后新完成的正式会议</label>
+          <label id="business-memory-consent-archive-line" class="provider-toggle" hidden><input id="business-memory-consent-archive" type="checkbox">同时学习纪要（含人工修订）和查证结果</label>
+          <label class="provider-toggle"><input id="business-memory-consent-ask" type="checkbox" checked>往期问答默认可使用这些会议</label>
+        </div>
+        <div id="business-memory-consent-history" class="memory-consent-history" hidden>
+          <div class="memory-consent-history-head">
+            <strong>选择要立即学习的往期会议</strong>
+            <div class="memory-actions">
+              <button id="business-memory-consent-recent" type="button" class="text-button">选最近 5 场</button>
+              <button id="business-memory-consent-all" type="button" class="text-button">全选</button>
+              <button id="business-memory-consent-clear" type="button" class="text-button">清空</button>
+            </div>
+          </div>
+          <label class="visually-hidden" for="business-memory-consent-search">筛选往期会议</label>
+          <input id="business-memory-consent-search" type="search" placeholder="筛选往期会议名称或日期">
+          <div id="business-memory-consent-meetings" class="memory-scroll-list memory-picker-list"></div>
+          <p id="business-memory-consent-estimate" class="field-help memory-estimate-note" role="status"></p>
+        </div>
+      </fieldset>
+      <div class="dialog-actions"><button type="button" data-close-dialog="business-memory-confirm" autofocus>取消</button><button id="business-memory-confirm-submit" type="submit" class="primary">确认</button></div>
+    </form>
+  </dialog>
+  <dialog id="transcript-source-dialog" aria-labelledby="transcript-source-heading">
+    <form id="transcript-source-form">
+      <h2 id="transcript-source-heading">会议原话</h2>
+      <p id="transcript-source-context" class="muted"></p>
+      <textarea id="transcript-source-text" aria-label="原话" rows="5" maxlength="5000" required readonly></textarea>
+      <p id="transcript-source-status" role="status"></p>
+      <div class="dialog-actions">
+        <button type="button" id="transcript-source-play" hidden>听这一段</button>
+        <button type="button" id="transcript-source-locate">在转写中定位</button>
+        <button type="button" id="transcript-source-edit">更正原话</button>
+        <button type="submit" class="primary" id="transcript-source-save" hidden>保存更正</button>
+        <button type="button" data-close-dialog="transcript-source-dialog">关闭</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="memory-feedback-dialog" aria-labelledby="memory-feedback-heading">
+    <form id="memory-feedback-form"><h2 id="memory-feedback-heading">反馈写法</h2>
+      <p class="field-help">选择你希望调整的写法。这条反馈会留在本机，写法以后可在「设置 → 输出样式」确认。</p>
+      <label for="memory-feedback-choice">希望怎样写？</label><select id="memory-feedback-choice" required></select>
+      <p id="memory-feedback-result" class="provider-result" role="status"></p>
+      <div class="dialog-actions"><button type="button" data-close-dialog="memory-feedback-dialog">取消</button><button id="memory-feedback-submit" type="submit" class="primary" disabled>提交反馈</button></div>
+    </form>
+  </dialog>
+  <dialog id="summary-revision-dialog" aria-labelledby="summary-revision-title"><form id="summary-revision-form">
+    <h2 id="summary-revision-title">修订纪要</h2>
+    <div id="summary-revision-choice"><label for="summary-revision-select">段落</label><select id="summary-revision-select"></select></div>
+    <p id="summary-revision-context" class="query-context"></p>
+    <div id="summary-revision-field"><label for="summary-revision-text">修订内容</label><textarea id="summary-revision-text" rows="4" maxlength="1200"></textarea><p id="summary-revision-help" class="field-help">只写你确认的改动。Vera 会把这段修订作为会后学习的依据。</p></div>
+    <p id="summary-revision-error" class="error-text" role="alert"></p>
+    <div class="dialog-actions"><button type="button" data-close-dialog="summary-revision-dialog">关闭</button><button id="summary-revision-withdraw" type="button" hidden>撤回修订</button><button id="summary-revision-save" type="submit" class="primary">保存修订</button></div>
+  </form></dialog>
   <dialog id="question-dialog" aria-labelledby="question-dialog-heading"><form id="question-form"><h2 id="question-dialog-heading">添加查证问题</h2><label for="question-input">想查证什么？</label><textarea id="question-input" rows="4" maxlength="300" required placeholder="例如：当前对工作流有哪些解释？请给出可靠来源和适用范围。"></textarea><div id="new-query-wrap" hidden><label for="new-public-query">可公开的搜索词</label><input id="new-public-query" maxlength="128" placeholder="工作流 定义 智能体"><p class="field-help">仅填写允许外发的内容。</p><label><input id="new-force-web" type="checkbox"> 本次必须联网查证</label></div><p id="question-dialog-context" class="field-help"></p><p id="question-dialog-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="question-dialog">取消</button><button id="question-submit" class="primary">开始查证</button></div></form></dialog>
   <dialog id="search-query-dialog" aria-labelledby="search-query-heading"><form id="search-query-form"><h2 id="search-query-heading">公开检索词</h2><p id="search-query-context" class="query-context"></p><label for="public-query-input">允许发送到搜索服务的内容</label><textarea id="public-query-input" rows="3" maxlength="128" required placeholder="使用可公开的表述"></textarea><p id="search-query-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="search-query-dialog">取消</button><button id="search-query-submit" class="primary">用此词联网查证</button></div></form></dialog>
   <div id="meeting-actions-menu" class="row-actions-menu" popover="auto" aria-label="会议操作"><button id="rename-meeting-action" type="button">重命名</button><button id="delete-meeting-action" class="danger" type="button">删除会议…</button></div>

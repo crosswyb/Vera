@@ -7,6 +7,10 @@ import time
 from pathlib import Path
 
 
+class ModelBudgetExhausted(RuntimeError):
+    """The local request ceiling prevented dispatch."""
+
+
 class ModelBudget:
     @staticmethod
     def parse_limit(value):
@@ -29,9 +33,13 @@ class ModelBudget:
         with sqlite3.connect(self.path, timeout=10) as db:
             db.execute("BEGIN IMMEDIATE")
             if self.limit is not None and db.execute("SELECT COUNT(*) FROM requests").fetchone()[0] >= self.limit:
-                raise RuntimeError("model request limit reached")
+                raise ModelBudgetExhausted("model request limit reached")
             return db.execute("INSERT INTO requests(created) VALUES(?)", (time.time(),)).lastrowid
 
     def record(self, request_id, usage):
         with sqlite3.connect(self.path, timeout=10) as db:
             db.execute("UPDATE requests SET usage=? WHERE id=?", (json.dumps(usage), request_id))
+
+    def release_unused(self, request_id):
+        with sqlite3.connect(self.path, timeout=10) as db:
+            db.execute("DELETE FROM requests WHERE id=? AND usage IS NULL", (request_id,))
