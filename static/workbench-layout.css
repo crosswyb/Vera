@@ -167,7 +167,7 @@ button.icon-button { display:grid; }
 #settings-save-toolbar { margin-left:auto; max-width:74%; text-align:right; }
 #settings-save-toolbar .provider-save { justify-content:flex-end; gap:8px; }
 #settings-save-toolbar button { min-height:36px; font-size:12px; }
-#service-settings-result { text-align:left; max-width:520px; font-size:12px; }
+#settings-save-toolbar .provider-result { text-align:left; font-size:12px; }
 .settings-view .service-card { background:var(--panel); border-radius:10px; padding:22px 24px; }
 :root[data-theme=dark] .settings-view .service-card {
   --surface:inherit; --sidebar:inherit; --raised:inherit; --hover:inherit; --text:inherit;
@@ -227,7 +227,7 @@ button.icon-button { display:grid; }
   .settings-view .provider-page-heading { padding-top:18px; align-items:center; flex-wrap:nowrap; }
   #settings-save-toolbar { max-width:65%; }
   #settings-save-toolbar button { min-height:40px; padding-inline:9px; font-size:11px; }
-  #settings-save-toolbar .quiet-button { display:none; }
+  #reload-service-settings { display:none; }
   .settings-view .service-card { padding:18px 16px; }
   .settings-view .provider-page-heading h1 { font-size:22px; }
   .prefs-tabs [role=tab] { min-height:40px; padding-inline:9px; }

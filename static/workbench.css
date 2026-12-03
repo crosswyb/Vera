@@ -449,8 +449,6 @@ button.prefs-step { display:flex; align-items:center; justify-content:space-betw
 }
 @media(forced-colors:active) { .settings-view select { appearance:auto; background-image:none; } }
 
-#speech-settings-form .speech-save-actions { display:flex; flex-wrap:wrap; align-items:center; gap:12px; margin-top:20px; }
-#speech-settings-form .speech-save-actions .provider-result { flex-basis:100%; }
 #speech-settings-form .provider-result { white-space:pre-wrap; }
 #speech-settings-form .provider-test-row { align-items:flex-start; }
 #speech-cancel-test { margin-top:8px; }

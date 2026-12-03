@@ -237,12 +237,15 @@
     return `#meeting/${encodeURIComponent(state.meetingId)}${detail ? `?question=${encodeURIComponent(state.selectedQuestionId)}&tab=${state.detailTab}` : ['files','summary'].includes(left) ? `?view=${left}` : ''}`;
   }
   const preferenceTabs = [...document.querySelectorAll('.prefs-tabs [role="tab"]')];
+  const settingsSaveToolbar = $('settings-save-toolbar');
+  const settingsSaveGroups = [...settingsSaveToolbar.querySelectorAll('[data-save-preference]')];
   let preference = 'start';
   function selectPreference(key, focus = false) {
     const owner = state.home?.member?.role === 'owner';
     const selected = preferenceTabs.find(tab => tab.id === 'prefs-tab-' + key && (key !== 'feishu' || owner)) || preferenceTabs[0];
     preference = selected.id.slice('prefs-tab-'.length);
-    $('settings-save-toolbar').hidden = preference !== 'ai';
+    for (const group of settingsSaveGroups) group.hidden = group.dataset.savePreference !== preference;
+    settingsSaveToolbar.hidden = settingsSaveGroups.every(group => group.hidden);
     for (const tab of preferenceTabs) {
       const on = tab === selected;
       tab.hidden = tab.id === 'prefs-tab-feishu' && !owner;

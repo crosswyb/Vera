@@ -294,7 +294,26 @@
           <div class="guide-note"><h2>开始前，知道这两件事</h2><p>Apple 中文识别在本机处理音频。选择云端转写时，由主持人确认接收服务和音源。联网查证单独配置和授权。</p><p>“暂停收听”只暂停采音；“结束会议”会停止接收新内容，并暂停未完成的查证。请等需要的资料完成后再结束。回答用于佐证讨论，最终判断仍由参会者作出。</p></div>
         </section>
 
-        <section id="settings-view" class="settings-view prose-view" hidden aria-labelledby="settings-title"><header class="page-heading provider-page-heading"><div><h1 id="settings-title">设置</h1></div><div id="settings-save-toolbar" hidden><div class="provider-save"><button id="reload-service-settings" type="button" class="quiet-button">重新载入已保存的设置</button><button id="save-service-settings" type="submit" form="service-settings-form" class="primary" disabled>保存模型与搜索设置</button></div><p id="service-settings-result" class="provider-result" role="status" aria-live="polite"></p></div></header>
+        <section id="settings-view" class="settings-view prose-view" hidden aria-labelledby="settings-title">
+          <header class="page-heading provider-page-heading">
+            <div><h1 id="settings-title">设置</h1></div>
+            <div id="settings-save-toolbar" hidden>
+              <div data-save-preference="ai" hidden>
+                <div class="provider-save">
+                  <button id="reload-service-settings" type="button" class="quiet-button">重新载入已保存的设置</button>
+                  <button id="save-service-settings" type="submit" form="service-settings-form" class="primary" disabled>保存模型与搜索设置</button>
+                </div>
+                <p id="service-settings-result" class="provider-result" role="status" aria-live="polite"></p>
+              </div>
+              <div data-save-preference="audio" hidden>
+                <div class="provider-save">
+                  <button id="speech-reload" type="button" class="quiet-button">重新载入</button>
+                  <button id="speech-save" type="submit" form="speech-settings-form" class="primary" disabled>保存并使用</button>
+                </div>
+                <p id="speech-settings-result" class="provider-result" role="status" aria-live="polite"></p>
+              </div>
+            </div>
+          </header>
           <div class="prefs-tabs" role="tablist" aria-label="设置分类">
             <button type="button" role="tab" id="prefs-tab-start" aria-controls="prefs-pane-start" aria-selected="true" tabindex="0">首次使用</button>
             <button type="button" role="tab" id="prefs-tab-audio" aria-controls="prefs-pane-audio" aria-selected="false" tabindex="-1">语音转写</button>
@@ -340,7 +359,6 @@
                 <div class="provider-test-row"><button type="button" id="speech-test-file" disabled>测试文件转写</button><p id="speech-file-result" class="provider-result" role="status"></p></div>
                 <button type="button" id="speech-cancel-test" class="text-button" hidden>取消本次测试</button>
                 <p id="speech-unsaved-settings" class="setting-note" role="status"></p>
-                <div class="speech-save-actions"><button id="speech-save" class="primary" disabled>保存并使用</button><button id="speech-reload" type="button" class="text-button">重新载入</button><p id="speech-settings-result" class="provider-result" role="status"></p></div>
               </section>
             </form>
           </div>

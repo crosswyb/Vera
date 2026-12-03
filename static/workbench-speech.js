@@ -225,7 +225,7 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
         if (passed || result.status === 'failed') {
           draft.results[kind] = {...result, testId: job.id, tested_at: result.tested_at || Date.now() / 1000,
             model: draft.fields[`${kind}_model`] || ''};
-          if (passed) feedback('speech-settings-result', '测试通过。可在上方选择此服务，再保存并使用。', 'success');
+          if (passed) feedback('speech-settings-result', '测试通过。可在「默认转写方式」中选择此服务，再保存并使用。', 'success');
           return;
         }
         const nativeError = state.native?.speechTestError;
