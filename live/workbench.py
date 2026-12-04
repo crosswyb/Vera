@@ -6,6 +6,8 @@ whether a returned result is still relevant.
 """
 
 import json
+import os
+import re
 import shutil
 import time
 from collections import Counter
@@ -79,8 +81,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.business_memory = BusinessMemory(self)
         self._init_storage(root)
         self.capabilities = capabilities or {}
+        self.on_work_available = None
         with store.transaction() as db:
             store._put(db, "wb_schema", "version", {"version": 1})
+
+    def _notify_work(self):
+        callback = getattr(self, "on_work_available", None)
+        if callable(callback):
+            try:
+                callback()
+            except Exception:
+                pass
 
     def _meeting(self, db, principal, mid, write=False):
         m = self.store._get(db, "wb_meeting", mid)
@@ -871,6 +882,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.archive_meeting(mid)
         elif value.type == "audio.status" and value.state == "stopped":
             self.archive_meeting(mid)
+        if is_transcript and value.type != "transcript.interim":
+            self._notify_work()
         return event
 
     def _refs(self, db, m, refs):
@@ -977,7 +990,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q = self._new_question(db, m, value.title, [r.model_dump() for r in value.source_refs],
                                    public_query=value.public_query, web_search_requested=value.web_search_requested)
             self._save(db, m)
-            return q
+        self._notify_work()
+        return q
 
     def edit(self, principal, qid, value):
         with self.store.transaction() as db:
@@ -1014,6 +1028,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if m["state"] == "ended" and stored_meeting_evidence:
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
+        self._notify_work()
         return q
 
     def action(self, principal, qid, value):
@@ -1048,7 +1063,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if (m["state"] == "ended" and was_completed and q["state"] != "completed"
                     and (q.get("result") or {}).get("meeting_evidence")):
                 self.business_memory.refresh_learning_sources(db, m)
-            return q
+        self._notify_work()
+        return q
 
     def control(self, principal, mid, action):
         with self.store.transaction() as db:
@@ -1582,7 +1598,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if sum(len(s["text"]) for s in unread) < IMPORT_MIN_CHARACTERS and time.time() - unread[0]["received_at"] < 3:
                         continue
                 elif not importing and m["state"] == "active" and m["mode"] != "demo" and segments:
-                    debounce = self.capabilities.get("debounce_seconds", .8)
+                    debounce = self.capabilities.get("debounce_seconds", 0.35)
                     if time.time() - max(s["received_at"] for s in segments) < debounce and time.time() - m.get("pending_since", 0) < 3:
                         continue
                 # Reserve recent context before filling a catch-up batch. Only
@@ -1636,6 +1652,96 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"])}
         return None
 
+    def refiner_work(self, principal):
+        """Claim a small batch of newly finalized ASR segments for Pass-2 terminology refinement."""
+        if not self.capabilities.get("live_asr_refinement", False):
+            return None
+        from live.transcript_refiner import extract_glossary_terms
+        with self.store.transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"agent"})
+            meetings = sorted(
+                (m for m in self.store._all(db, "wb_meeting")
+                 if m["project_id"] == principal["project_id"]
+                 and m["state"] == "active"
+                 and m.get("data_scope") == "real"
+                 and m.get("mode") != "demo"
+                 and not m.get("research_paused")
+                 and not self.blocked_reason(m)),
+                key=lambda m: (m.get("last_refiner_at", 0), m["created_at"], m["id"]),
+            )
+            for m in meetings:
+                segments = self._final_utterances(db, m)
+                cursor = m.get("refiner_cursor", 0)
+                unread = [
+                    s for s in segments
+                    if s["event_seq"] > cursor
+                    and not s.get("manually_corrected")
+                    and not s.get("asr_refined")
+                    and len(s["text"].strip()) >= 4
+                ]
+                if not unread:
+                    if segments and segments[-1]["event_seq"] > cursor:
+                        m["refiner_cursor"] = segments[-1]["event_seq"]
+                        self._save(db, m)
+                    continue
+                batch = unread[:3]
+                first_id = batch[0]["id"]
+                idx = next((i for i, s in enumerate(segments) if s["id"] == first_id), 0)
+                context = segments[max(0, idx - 2):idx]
+                glossary = extract_glossary_terms(self, db, m)
+                max_seq = max(s["event_seq"] for s in batch)
+                m["last_refiner_at"] = time.time()
+                self._save(db, m)
+                return {
+                    "meeting": m,
+                    "cursor": max_seq,
+                    "context": context,
+                    "segments": batch,
+                    "glossary": glossary,
+                }
+        return None
+
+    def apply_transcript_refinements(self, principal, work, edits):
+        """Commit validated Pass-2 ASR repairs and advance refiner_cursor."""
+        from live.transcript_refiner import apply_deterministic_glossary_fixes, validate_refinement
+        changed_ids = []
+        glossary = work.get("glossary", ())
+        mid = work["meeting"]["id"]
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            if m["state"] != "active" or m["generation"] != work["meeting"]["generation"]:
+                return []
+            by_id = {s["id"]: s for s in work["segments"]}
+            edit_map = {e.segment_id: e for e in edits}
+            reconsider_needed = False
+            for sid, old in by_id.items():
+                row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid,)).fetchone()
+                if not row:
+                    continue
+                current = json.loads(row[0])
+                if current["revision"] != old["revision"] or current.get("manually_corrected") or current.get("asr_refined"):
+                    continue
+                proposed = edit_map[sid].corrected_text.strip() if sid in edit_map else current["text"]
+                proposed = apply_deterministic_glossary_fixes(proposed, glossary)
+                if not validate_refinement(current["text"], proposed, glossary):
+                    continue
+                raw_asr = current.get("raw_asr_text", current["text"])
+                already_scanned = current["event_seq"] <= m.get("coordinator_cursor", 0)
+                reconsider_needed = reconsider_needed or already_scanned
+                self._replace_utterance(
+                    db, m, current, "asr-refiner",
+                    text=proposed, raw_asr_text=raw_asr, asr_refined=True,
+                )
+                self._refresh_transcript_dependents(db, m, [current], reconsider=already_scanned)
+                changed_ids.append(sid)
+            m["refiner_cursor"] = max(m.get("refiner_cursor", 0), work["cursor"])
+            self._save(db, m)
+        if changed_ids:
+            self.publish_index(mid)
+            self._notify_work()
+        return changed_ids
+
     def validate_coordinator_request(self, principal, work):
         """Recheck authority after waiting for a model slot, including correction calls."""
         with self.store.transaction() as db:
@@ -1685,6 +1791,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         if refresh_index:
             self.publish_index(m["id"])
+        self._notify_work()
 
     def _commit_detection_actions(self, db, m, work, decisions):
         refresh_index = False
@@ -1743,6 +1850,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 "范围未变的补充不能替换问题或检索词", 400)
                         require(not target or target_key(target_for({**q, "original_target": target})) == target_key(target_for(q)),
                                 "范围未变的补充不能替换原文目标", 400)
+                        if (decision.answered_in_meeting
+                                and not q.get('web_search_requested')
+                                and q['state'] in {'candidate', 'queued', 'backlog', 'running', 'completed', 'insufficient'}
+                                and anchor not in q['source_refs']):
+                            q['history'].append({k: q[k] for k in ('title', 'version', 'result', 'source_refs', 'public_query')})
+                            origin = q.get('anchor_ref') or q['source_refs'][0]
+                            combined = q['source_refs'] + [ref for ref in refs if ref not in q['source_refs']]
+                            recent = [ref for ref in combined if ref != origin][-11:]
+                            q.update(version=q['version'] + 1, generation=q['generation'] + 1, source_refs=[origin, *recent],
+                                     last_mention_refs=refs, state='queued', stage='核对会中答复',
+                                     evidence_need='internal', public_query='',
+                                     result=None, error=None, error_details=None, updated_at=time.time())
+                            q.pop('progress', None)
+                            refresh_index = self._mark_document_stale(db, q) or refresh_index
+                            self.store._put(db, 'wb_question', q['id'], q)
+                            self._event(db, m, 'question.answered_in_meeting', {'question_id': q['id'], 'source_refs': refs})
+                            refresh_memory |= had_meeting_evidence
+                            progress += 1
+                            continue
                         if (decision.recheck_meeting and q.get('evidence_need') == decision.evidence_need == 'internal'
                                 and not q.get('web_search_requested') and q['state'] in {'running', 'completed', 'insufficient'}
                                 and anchor not in q['source_refs']):
@@ -1786,9 +1912,39 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.store._put(db, "wb_question", q["id"], q)
                 refresh_memory |= had_meeting_evidence
                 progress += 1
+        self._update_rolling_state(m, work, decisions.actions)
         if refresh_memory and m["state"] == "ended":
             self.business_memory.refresh_learning_sources(db, m)
         return progress, refresh_index
+
+    @staticmethod
+    def _update_rolling_state(meeting, work, actions):
+        """Maintain a compact rolling summary of active topic, acronyms, and recent decisions."""
+        state = dict(meeting.get("rolling_state") or {})
+        terms = dict(state.get("defined_terms") or {})
+        conclusions = list(state.get("recent_conclusions") or [])
+        cursor = work.get("meeting", {}).get("coordinator_cursor", 0)
+        new_segs = [s for s in work.get("segments", []) if s.get("is_new", s.get("event_seq", cursor + 1) > cursor)]
+        for seg in new_segs:
+            txt = (seg.get("text") or "").strip()
+            for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(?:是指|指的是|就是|代表)\s*([^\s，。；！？]{2,18})", txt):
+                terms[match.group(1)] = match.group(2)
+            for match in re.finditer(r"([^\s，。；！？]{2,14})(?:叫|简称|缩写为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})", txt):
+                terms[match.group(2)] = match.group(1)
+            if any(marker in txt for marker in ("决定", "确定在", "定在", "最终采用", "结论是", "确认使用")):
+                conclusions.append(txt[:90])
+        for action in actions:
+            if getattr(action, "kind", None) in {"create_question", "candidate"} and getattr(action, "title", ""):
+                state["active_topic"] = action.title[:60]
+        if not state.get("active_topic") and new_segs:
+            state["active_topic"] = new_segs[-1]["text"].strip()[:60]
+        if len(terms) > 12:
+            for k in list(terms.keys())[:-12]:
+                terms.pop(k, None)
+        state["defined_terms"] = terms
+        state["recent_conclusions"] = conclusions[-5:]
+        if state.get("active_topic") or state["defined_terms"] or state["recent_conclusions"]:
+            meeting["rolling_state"] = state
 
     def _mention_question(self, db, meeting, question, refs, evidence_need=None, grounding=None, public_query=''):
         """Link a same-scope mention without invalidating a paid in-flight run.

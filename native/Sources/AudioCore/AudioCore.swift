@@ -13,6 +13,7 @@ public final class AudioCore {
     private var epoch = UUID().uuidString
     private var controlSeq = 0
     private var streams: [CaptureStream] = []
+    private var echoTracker = EchoBleedTracker()
     private var stopTask: Task<Void, Never>?
     private var sleepObserver: NSObjectProtocol?
 
@@ -63,10 +64,12 @@ public final class AudioCore {
                 guard generation == token, !Task.isCancelled else { return }
                 guard permitted else { throw AudioCoreError.microphoneDenied }
             }
+            echoTracker = EchoBleedTracker()
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
                 let stream = try CaptureStream(config: requested, epoch: epoch, kind: kind,
                                            source: makeSource(kind, requested),
+                                           echoTracker: echoTracker,
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
                                            onFailure: { [weak self] code, detail in
                     self?.failCapture(code: code, detail: detail)
@@ -172,6 +175,8 @@ private final class CaptureStream {
     private let config: AudioConfig
     private let epoch: String
     private let kind: AudioSourceKind
+    private let echoTracker: EchoBleedTracker
+    private let vad: AdaptiveSpeechVAD
     private let onEvent: (AudioEvent) -> Void
     private let onFailure: (String, String) -> Void
     private let source: any CapturedAudioSource
@@ -191,8 +196,10 @@ private final class CaptureStream {
     private let recording: CaptureRecording?
 
     init(config: AudioConfig, epoch: String, kind: AudioSourceKind, source: any CapturedAudioSource,
+         echoTracker: EchoBleedTracker,
          onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
         self.config = config; self.epoch = epoch; self.kind = kind; self.source = source
+        self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
     }
@@ -227,8 +234,18 @@ private final class CaptureStream {
                     break
                 }
                 self.observe(buffer)
-                let silenceFloor: Float = self.kind == .system ? 0.004 : 0.01
-                self.recognition?.receive(buffer, voiced: self.lastRMS > silenceFloor)
+                let vadResult = self.vad.process(buffer)
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                if self.kind == .system {
+                    self.echoTracker.recordSystemPlayback(rms: vadResult.rms, timestampNs: nowNs)
+                    self.recognition?.receive(buffer, voiced: vadResult.isSpeech)
+                } else {
+                    let filtered = self.echoTracker.filterMicrophoneForASR(
+                        buffer, micRMS: vadResult.rms, noiseFloor: vadResult.noiseFloor,
+                        vadSpeech: vadResult.isSpeech, timestampNs: nowNs
+                    )
+                    self.recognition?.receive(filtered.buffer, voiced: filtered.voiced)
+                }
                 await Task.yield()
             }
         }

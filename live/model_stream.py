@@ -49,18 +49,21 @@ def read_completion(response, check, progress=None):
 
     content, reasoning_chars, finish_reason, usage = "", 0, None, {}
     decoded_bytes = 0
-    last_emit, last_phase = 0.0, ""
+    last_emit, last_phase, last_draft_len = 0.0, "", 0
     data = []
 
     def emit(force=False):
-        nonlocal last_emit, last_phase
+        nonlocal last_emit, last_phase, last_draft_len
         now = time.monotonic()
         phase = "answering" if content else "thinking" if reasoning_chars else "waiting"
-        if progress and (force or phase != last_phase or now - last_emit >= .4):
-            progress("model_delta", {"mode": "stream", "phase": phase, "answer_chars": len(content),
-                "reasoning_chars": reasoning_chars, "draft": short_answer_preview(content),
-                "last_response_at": time.time()})
-            last_emit, last_phase = now, phase
+        if progress:
+            draft = short_answer_preview(content) if content else ""
+            draft_grew = len(draft) - last_draft_len >= 8
+            if force or phase != last_phase or draft_grew or now - last_emit >= .15:
+                progress("model_delta", {"mode": "stream", "phase": phase, "answer_chars": len(content),
+                    "reasoning_chars": reasoning_chars, "draft": draft,
+                    "last_response_at": time.time()})
+                last_emit, last_phase, last_draft_len = now, phase, len(draft)
 
     def consume():
         nonlocal content, reasoning_chars, finish_reason, usage, decoded_bytes
@@ -100,11 +103,34 @@ def read_completion(response, check, progress=None):
 
     if progress:
         progress("model_response", {"mode": "stream", "last_response_at": time.time()})
+    def _raw_chunks():
+        raw = getattr(response, "raw", None)
+        if raw is not None and hasattr(raw, "read1") and not getattr(raw, "chunked", False):
+            import urllib3.exceptions
+            while True:
+                try:
+                    chunk = raw.read1(4096, decode_content=True)
+                except TypeError:
+                    chunk = raw.read1(4096)
+                except urllib3.exceptions.ReadTimeoutError as exc:
+                    raise requests.exceptions.ReadTimeout(exc) from None
+                except urllib3.exceptions.SSLError as exc:
+                    raise requests.exceptions.SSLError(exc) from None
+                except urllib3.exceptions.HTTPError as exc:
+                    raise requests.exceptions.ChunkedEncodingError(exc) from None
+                if not chunk:
+                    break
+                yield chunk
+            return
+        yield from response.iter_content(chunk_size=None)
+
     def lines():
         pending = bytearray()
-        # Small reads matter: buffering 512 bytes can hide an entire slow SSE
-        # event. Check bytes before line assembly, including newline-free data.
-        for chunk in response.iter_content(chunk_size=1):
+        # Unbuffered read1 / chunked streaming yields incoming SSE bytes immediately
+        # without 1-byte Python loop overhead or waiting to fill a large read buffer.
+        for chunk in _raw_chunks():
+            if not chunk:
+                continue
             check(len(chunk))
             pending.extend(chunk)
             while b"\n" in pending:

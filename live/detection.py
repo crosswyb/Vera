@@ -38,7 +38,7 @@ def utterance_spans(text, limit):
 
 
 def quote_options(segments, cursor):
-    """Stable IDs for literal new utterance spans, including very short questions."""
+    """Stable compact content-addressed IDs (q + 6 hex) for literal new utterance spans."""
     options = []
     for segment in segments:
         if not segment.get('is_new', segment.get('event_seq', cursor + 1) > cursor):
@@ -46,7 +46,10 @@ def quote_options(segments, cursor):
         text = segment['text']
         for start, end in utterance_spans(text, 400):
             identity = json.dumps([segment['id'], segment['revision'], start, end], ensure_ascii=False)
-            options.append({'id': 'u-' + hashlib.sha256(identity.encode()).hexdigest()[:16],
+            digest = hashlib.sha256(identity.encode()).hexdigest()
+            short_id = 'q' + digest[:6]
+            legacy_id = 'u-' + digest[:16]
+            options.append({'id': short_id, 'legacy_id': legacy_id,
                 'segment_id': segment['id'], 'revision': segment['revision'], 'start': start,
                 'end': end, 'quote': text[start:end]})
     return options
@@ -122,7 +125,14 @@ def parse_detection(raw, work, options):
     segments = {(s['id'], s['revision']): {**s,
         'is_new': s.get('is_new', s.get('event_seq', work['cursor']) > work['meeting']['coordinator_cursor'])}
         for s in work['segments']}
-    by_id = {q['id']: q for q in options}
+    by_id = {}
+    for idx, q in enumerate(options, 1):
+        by_id[q['id']] = q
+        if q.get('legacy_id'):
+            by_id[q['legacy_id']] = q
+        if q['id'].startswith('q') and len(q['id']) == 7:
+            by_id.setdefault(q['id'][1:], q)
+        by_id.setdefault(str(idx), q)
 
     def reject(issues, proposal=None):
         try:
@@ -171,6 +181,8 @@ def parse_detection(raw, work, options):
                     if not option or (option['segment_id'], option['revision']) not in {(r.segment_id, r.revision) for r in action.source_refs}:
                         raise OutputValidationError([{'field': 'grounding_quote', 'code': 'quote_id_not_found'}])
                     quote = option['quote']
+                    if action.grounding_quote_id != option['id']:
+                        action = action.model_copy(update={'grounding_quote_id': option['id']})
                 else:
                     original_literal = action.grounding_quote.strip()
                     quote = literal_quote(cited, original_literal)

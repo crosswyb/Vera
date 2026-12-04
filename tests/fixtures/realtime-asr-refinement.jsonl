@@ -1,0 +1,10 @@
+{"id": "asr-01", "raw_text": "我们今天重点聊一下大石scope的百炼实时转写延迟问题。", "gold_text": "我们今天重点聊一下DashScope的百炼实时转写延迟问题。", "glossary": ["DashScope", "百炼"], "expected_terms": ["DashScope"]}
+{"id": "asr-02", "raw_text": "目前用的模型是fan ASR realtime，在英文缩写上容易出错。", "gold_text": "目前用的模型是fun-asr-realtime，在英文缩写上容易出错。", "glossary": ["fun-asr-realtime"], "expected_terms": ["fun-asr-realtime"]}
+{"id": "asr-03", "raw_text": "如果用低扑sick的chat接口来做问题识别，首包大概多少毫秒？", "gold_text": "如果用DeepSeek的chat接口来做问题识别，首包大概多少毫秒？", "glossary": ["DeepSeek"], "expected_terms": ["DeepSeek"]}
+{"id": "asr-04", "raw_text": "我们之前约定的艾斯欧九零零幺标准条款需要重新核对一下。", "gold_text": "我们之前约定的ISO 9001标准条款需要重新核对一下。", "glossary": ["ISO 9001"], "expected_terms": ["ISO 9001"]}
+{"id": "asr-05", "raw_text": "这次压测的TTFT最好压到三百毫秒以内，否则会中体感太慢。", "gold_text": "这次压测的TTFT最好压到300毫秒以内，否则会中体感太慢。", "glossary": ["TTFT"], "expected_terms": ["TTFT"]}
+{"id": "asr-06", "raw_text": "艾艾希希平台下周要接入腾讯会议的双轨采音。", "gold_text": "AICC平台下周要接入腾讯会议的双轨采音。", "glossary": ["AICC"], "expected_terms": ["AICC"]}
+{"id": "asr-07", "raw_text": "请确认一下太维力搜索的raw content字段是不是默认打开了。", "gold_text": "请确认一下Tavily搜索的raw_content字段是不是默认打开了。", "glossary": ["Tavily", "raw_content"], "expected_terms": ["Tavily", "raw_content"]}
+{"id": "asr-08", "raw_text": "麦轨如果没做爱意西回声消除，外放时就会把远端声音再录一遍。", "gold_text": "麦轨如果没做AEC回声消除，外放时就会把远端声音再录一遍。", "glossary": ["AEC"], "expected_terms": ["AEC"]}
+{"id": "asr-09", "raw_text": "维拉的本地记忆库目前用的是SQLite加WAL模式。", "gold_text": "Vera的本地记忆库目前用的是SQLite加WAL模式。", "glossary": ["Vera", "SQLite", "WAL"], "expected_terms": ["Vera"]}
+{"id": "asr-10", "raw_text": "大家注意一下，刚才那段不要外发到群里，属于未公开的报价。", "gold_text": "大家注意一下，刚才那段不要外发到群里，属于未公开的报价。", "glossary": ["DashScope", "Vera"], "expected_terms": []}

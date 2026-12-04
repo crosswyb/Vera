@@ -4,7 +4,7 @@ import json
 import time
 
 from live.recording_archive import identity
-from live.speech_settings import PROVIDER_KINDS
+from live.speech_settings import PROVIDER_KINDS, DashScopeVocabularySync
 from live.store import require
 
 
@@ -130,9 +130,49 @@ class SpeechWorkbench:
                         '语音设置已更新，请重试', 409)
                 result = {**settings.speech.session(task['provider'], value.kind), 'revision': settings.revision,
                           'fallback_to_apple': settings.speech.fallback_to_apple}
+                if (task['provider'] == 'dashscope' and value.kind == 'live'
+                        and not result.get('vocabulary_id') and meeting.get('data_scope') == 'real'):
+                    terms = self._collect_hotwords(db, meeting)
+                    if terms:
+                        sync = getattr(self, '_vocab_sync', None)
+                        if sync is None:
+                            sync = DashScopeVocabularySync()
+                            self._vocab_sync = sync
+                        base_url = settings.speech.providers.dashscope.base_url
+                        vocab_id = sync.sync(base_url, result['api_key'], result['model'], terms)
+                        if vocab_id:
+                            result['vocabulary_id'] = vocab_id
             task['lease_until'] = time.time() + SPEECH_LEASE_SECONDS
             self._save(db, meeting)
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
+
+    def _collect_hotwords(self, db, meeting):
+        memory_entries = []
+        if hasattr(self, 'business_memory'):
+            try:
+                config = self.business_memory._config(db, meeting['project_id'])
+                if config.get('enabled'):
+                    memory_entries = [
+                        e for e in self.store._all(db, 'wb_business_memory')
+                        if e.get('project_id') == meeting['project_id']
+                        and e.get('state') == 'active'
+                        and e.get('kind') == 'term'
+                    ]
+            except Exception:
+                memory_entries = []
+        preferred = []
+        if hasattr(self, 'memory_preferences'):
+            try:
+                state = self.memory_preferences._read(db, meeting['project_id'])
+                preferred = [{'term': r.get('value')} for r in state.get('rules', ())
+                             if r.get('kind') in {'alias', 'term'} and r.get('value')]
+            except Exception:
+                preferred = []
+        if not memory_entries and not preferred:
+            return []
+        return DashScopeVocabularySync.extract_terms(
+            memory_entries, preferred, meeting.get('title', ''), limit=200
+        )
 
     def capture_finish(self, principal, mid, value):
         with self.store.transaction() as db:

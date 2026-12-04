@@ -3,11 +3,13 @@
 import hashlib
 import json
 import re
+import threading
 import time
 import unicodedata
 from typing import Literal
 from urllib.parse import urlsplit
 
+import requests
 from pydantic import ConfigDict, Field, field_validator
 
 from live.store import require, uid
@@ -69,6 +71,7 @@ class DashScopeConfig(PrivateSpeechConfig):
     base_url: str = Field(default='', max_length=1000)
     live_model: str = Field(default='fun-asr-realtime', max_length=160)
     file_model: str = Field(default='qwen-audio-3.1-asr-flash', max_length=160)
+    vocabulary_id: str = Field(default='', max_length=120)
 
     _normalize = field_validator('base_url')(dashscope_base_url)
 
@@ -80,12 +83,21 @@ class DashScopeConfig(PrivateSpeechConfig):
             raise ValueError('语音模型名称无效')
         return value
 
+    @field_validator('vocabulary_id')
+    @classmethod
+    def vocabulary_name(cls, value):
+        value = value.strip()
+        if value and not re.fullmatch(r'[a-zA-Z0-9._-]+', value):
+            raise ValueError('热词表标识无效')
+        return value
+
 
 class SpeechCloudConfig(PrivateSpeechConfig):
     """Draft patch. Provider-specific fields are validated after merging."""
     base_url: str | None = Field(default=None, max_length=1000)
     live_model: str | None = Field(default=None, max_length=160)
     file_model: str | None = Field(default=None, max_length=160)
+    vocabulary_id: str | None = Field(default=None, max_length=120)
     clear_api_key: bool = False
 
     @field_validator('api_key', mode='before')
@@ -128,7 +140,10 @@ class SpeechSettings(Contract):
             endpoint = ('wss://' + config.base_url.removeprefix('https://') + DASHSCOPE_LIVE_PATH
                         if kind == 'live' else config.base_url + DASHSCOPE_FILE_PATH) if config.base_url else ''
             model = config.live_model if kind == 'live' else config.file_model
-        return {'provider': provider, 'endpoint': endpoint, 'model': model, 'api_key': config.api_key}
+        session = {'provider': provider, 'endpoint': endpoint, 'model': model, 'api_key': config.api_key}
+        if provider == 'dashscope' and kind == 'live' and config.vocabulary_id:
+            session['vocabulary_id'] = config.vocabulary_id
+        return session
 
     def available(self, provider, kind):
         if kind not in PROVIDER_KINDS[provider]:
@@ -199,6 +214,90 @@ class SpeechSettingsUpdate(Contract):
     file_provider: SpeechProvider
     fallback_to_apple: bool
     test_ids: dict[SpeechKind, str] = Field(default_factory=dict)
+
+
+DASHSCOPE_VOCABULARY_PATH = '/api/v1/services/audio/asr/customization'
+
+
+class DashScopeVocabularySync:
+    """Compile and cache Bailian Fun-ASR hotword vocabularies from meeting memory."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._cache = {}
+
+    @staticmethod
+    def extract_terms(memory_entries=(), preferred_terms=(), meeting_title='', *, limit=500):
+        candidates = []
+        for entry in memory_entries:
+            for field in ('subject', 'key'):
+                val = str(entry.get(field) or '').strip()
+                if 2 <= len(val) <= 32:
+                    candidates.append(val)
+        for item in preferred_terms:
+            for field in ('preferred', 'term', 'target'):
+                val = str(item.get(field) or '').strip() if isinstance(item, dict) else ''
+                if 2 <= len(val) <= 32:
+                    candidates.append(val)
+        if meeting_title:
+            for token in re.findall(r'[A-Za-z][A-Za-z0-9._-]{1,24}|[\u4e00-\u9fff]{2,8}', str(meeting_title)):
+                candidates.append(token)
+        seen = set()
+        terms = []
+        for term in candidates:
+            key = term.lower()
+            if key in seen or len(term) < 2:
+                continue
+            seen.add(key)
+            terms.append(term)
+            if len(terms) >= limit:
+                break
+        return terms
+
+    def sync(self, base_url, api_key, target_model, terms):
+        if not base_url or not api_key or not target_model or not terms:
+            return ''
+        normalized = sorted({t.strip() for t in terms if 2 <= len(t.strip()) <= 32})[:500]
+        if not normalized:
+            return ''
+        fingerprint = hashlib.sha256(
+            json.dumps([base_url, target_model, normalized], ensure_ascii=False).encode()
+        ).hexdigest()
+        with self._lock:
+            cached = self._cache.get(fingerprint)
+            if cached and cached[1] > time.monotonic():
+                return cached[0]
+        url = base_url.rstrip('/') + DASHSCOPE_VOCABULARY_PATH
+        payload = {
+            'model': 'speech-biasing',
+            'input': {
+                'action': 'create_vocabulary',
+                'target_model': target_model,
+                'prefix': 'vera',
+                'vocabulary': [{'text': term, 'weight': 4} for term in normalized],
+            },
+        }
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                resp = session.post(
+                    url,
+                    headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
+                    json=payload,
+                    timeout=(2, 3),
+                    allow_redirects=False,
+                )
+            if resp.status_code != 200:
+                return ''
+            data = resp.json()
+            vocab_id = str((data.get('output') or {}).get('vocabulary_id') or '').strip()
+            if vocab_id and re.fullmatch(r'[a-zA-Z0-9._-]+', vocab_id):
+                with self._lock:
+                    self._cache[fingerprint] = (vocab_id, time.monotonic() + 3600)
+                return vocab_id
+        except Exception:
+            return ''
+        return ''
 
 
 class SpeechTests:

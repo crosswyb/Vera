@@ -588,9 +588,13 @@ class DetectionRecovery:
                 m.pop('coordinator_retry', None)
                 self._event(db, m, 'coordinator.processed', {'cursor': work['cursor'], 'action_count': len(result.actions),
                     'raw_action_count': result.raw_count, 'deferred': len(rejected), 'continuation_required': result.saturated})
+            if hasattr(self, '_update_rolling_state'):
+                self._update_rolling_state(m, work, result.actions)
             self._save(db, m)
         if refresh:
             self.publish_index(m['id'])
+        if hasattr(self, '_notify_work'):
+            self._notify_work()
 
     def detection_recovery_failed(self, principal, work, details):
         from live.workbench import COORDINATOR_RETRY_DELAYS, transient_detection_failure

@@ -136,6 +136,7 @@ final class DashScopeRecognition {
     static let packetBytes = 3200 // 100 ms of mono Int16 PCM
     private let taskID = UUID().uuidString.lowercased()
     private let model: String
+    private let vocabularyID: String?
     private let socket: any DashScopeSocket
     private let lease: SpeechLease?
     private var leaseHandler: UUID?
@@ -160,6 +161,8 @@ final class DashScopeRecognition {
          makeSocket: ((URLRequest) -> any DashScopeSocket)? = nil) throws {
         try lease?.check()
         model = config.model
+        let trimmedVocab = config.vocabularyID?.trimmingCharacters(in: .whitespacesAndNewlines)
+        vocabularyID = (trimmedVocab?.isEmpty == false) ? trimmedVocab : nil
         self.lease = lease
         let request = try config.request(kind: "live")
         socket = makeSocket?(request) ?? NativeDashScopeSocket(request: request)
@@ -230,7 +233,7 @@ final class DashScopeRecognition {
             payload["task"] = "asr"
             payload["function"] = "recognition"
             payload["model"] = model
-            payload["parameters"] = [
+            var params: [String: Any] = [
                 "format": "pcm",
                 "sample_rate": Self.sampleRate,
                 "heartbeat": true,
@@ -240,6 +243,10 @@ final class DashScopeRecognition {
                 "semantic_punctuation_enabled": true,
                 "max_sentence_silence": 800
             ]
+            if let vocabularyID {
+                params["vocabulary_id"] = vocabularyID
+            }
+            payload["parameters"] = params
         }
         let header = ["action": action, "task_id": taskID, "streaming": "duplex"]
         let data = try JSONSerialization.data(withJSONObject: ["header": header, "payload": payload])

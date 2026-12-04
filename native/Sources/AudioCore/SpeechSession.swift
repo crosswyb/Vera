@@ -9,6 +9,7 @@ public struct SpeechSessionConfig: Decodable, Sendable {
     public let fallbackToApple: Bool
     public let revision: Int
     public let leaseSeconds: Double?
+    public let vocabularyID: String?
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
@@ -19,11 +20,12 @@ public struct SpeechSessionConfig: Decodable, Sendable {
         fallbackToApple = try values.decode(Bool.self, forKey: .fallbackToApple)
         revision = try values.decode(Int.self, forKey: .revision)
         leaseSeconds = try values.decodeIfPresent(Double.self, forKey: .leaseSeconds)
+        vocabularyID = try values.decodeIfPresent(String.self, forKey: .vocabularyID)
     }
 
     enum CodingKeys: String, CodingKey {
         case provider, endpoint, model, revision
-        case apiKey = "api_key", fallbackToApple = "fallback_to_apple", leaseSeconds = "lease_seconds"
+        case apiKey = "api_key", fallbackToApple = "fallback_to_apple", leaseSeconds = "lease_seconds", vocabularyID = "vocabulary_id"
     }
 }
 

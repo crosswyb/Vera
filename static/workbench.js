@@ -2957,7 +2957,26 @@
       caveat.append(element('strong', '', '适用限制'), document.createTextNode(brief.caveat));
       evidence.append(caveat);
     }
-    if (brief.caveat || points.childElementCount) container.append(evidence);
+    if (Array.isArray(brief.follow_up_questions) && brief.follow_up_questions.length) {
+      const followups = element('div', 'brief-followups');
+      followups.append(element('strong', '', '建议会中追问'));
+      const list = element('div', 'brief-followup-list');
+      for (const promptText of brief.follow_up_questions) {
+        if (!promptText) continue;
+        const pill = element('button', 'brief-followup-pill', promptText);
+        pill.type = 'button';
+        pill.addEventListener('click', () => {
+          if (state.home?.member?.role === 'owner' && memory?.openAsk) memory.openAsk(pill, promptText);
+          else openManualQuestion(promptText);
+        });
+        list.append(pill);
+      }
+      if (list.childElementCount) {
+        followups.append(list);
+        evidence.append(followups);
+      }
+    }
+    if (brief.caveat || points.childElementCount || (Array.isArray(brief.follow_up_questions) && brief.follow_up_questions.length)) container.append(evidence);
     if (result.meeting_evidence?.length) {
       const section = element('section', 'answer-analysis');
       section.append(element('h3', '', '会中原话'));

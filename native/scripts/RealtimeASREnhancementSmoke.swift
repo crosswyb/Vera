@@ -1,0 +1,100 @@
+import AVFoundation
+import Foundation
+
+@MainActor
+private final class VocabCheckingSocket: DashScopeSocket {
+    var response: HTTPURLResponse?
+    private(set) var lastRunTaskParameters: [String: Any]?
+    private var inbox: [URLSessionWebSocketTask.Message] = []
+    private var waiter: CheckedContinuation<URLSessionWebSocketTask.Message, Error>?
+    private var closed = false
+
+    func send(_ message: URLSessionWebSocketTask.Message) async throws {
+        if case let .string(json) = message,
+           let obj = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+           let header = obj["header"] as? [String: Any],
+           (header["action"] as? String) == "run-task",
+           let payload = obj["payload"] as? [String: Any] {
+            lastRunTaskParameters = payload["parameters"] as? [String: Any]
+            let taskID = header["task_id"] as? String ?? ""
+            let started = try JSONSerialization.data(withJSONObject: ["header": ["task_id": taskID, "event": "task-started"]])
+            let msg = URLSessionWebSocketTask.Message.data(started)
+            if let waiter { self.waiter = nil; waiter.resume(returning: msg) } else { inbox.append(msg) }
+        }
+    }
+
+    func receive() async throws -> URLSessionWebSocketTask.Message {
+        if closed { throw URLError(.networkConnectionLost) }
+        if !inbox.isEmpty { return inbox.removeFirst() }
+        return try await withCheckedThrowingContinuation { waiter = $0 }
+    }
+
+    func close() {
+        closed = true
+        waiter?.resume(throwing: URLError(.networkConnectionLost))
+        waiter = nil
+    }
+}
+
+private func makeSineBuffer(amplitude: Float, frequency: Float = 800, sampleRate: Double = 16_000, frames: Int = 1600) -> AVAudioPCMBuffer {
+    let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
+    let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames))!
+    buffer.frameLength = AVAudioFrameCount(frames)
+    let samples = buffer.floatChannelData![0]
+    for i in 0..<frames {
+        samples[i] = amplitude * sinf(2 * .pi * frequency * Float(i) / Float(sampleRate))
+    }
+    return buffer
+}
+
+@main
+@MainActor
+enum RealtimeASREnhancementSmoke {
+    static func main() async throws {
+        // 1. AdaptiveSpeechVAD rejects low ambient hum and detects speech-band signal.
+        let vad = AdaptiveSpeechVAD(source: .microphone)
+        let quiet = makeSineBuffer(amplitude: 0.002, frequency: 60)
+        for _ in 0..<8 {
+            let res = vad.process(quiet)
+            assert(!res.isSpeech, "Expected quiet 60Hz hum not to trigger speech")
+        }
+        let speech = makeSineBuffer(amplitude: 0.08, frequency: 900)
+        let active = vad.process(speech)
+        assert(active.isSpeech, "Expected 900Hz speech-band signal to trigger VAD")
+
+        // 2. EchoBleedTracker suppresses speaker-bleed on mic while preserving double-talk.
+        let tracker = EchoBleedTracker()
+        let baseNs: UInt64 = 1_000_000_000
+        tracker.recordSystemPlayback(rms: 0.25, timestampNs: baseNs)
+        let bleedBuffer = makeSineBuffer(amplitude: 0.04, frequency: 900)
+        let bleedEval = vad.process(bleedBuffer)
+        let suppressed = tracker.filterMicrophoneForASR(
+            bleedBuffer, micRMS: bleedEval.rms, noiseFloor: bleedEval.noiseFloor,
+            vadSpeech: bleedEval.isSpeech, timestampNs: baseNs + 40_000_000
+        )
+        assert(suppressed.suppressed && !suppressed.voiced, "Expected echo bleed to be suppressed")
+
+        let doubleTalk = makeSineBuffer(amplitude: 0.22, frequency: 900)
+        let dtEval = vad.process(doubleTalk)
+        let passed = tracker.filterMicrophoneForASR(
+            doubleTalk, micRMS: dtEval.rms, noiseFloor: dtEval.noiseFloor,
+            vadSpeech: dtEval.isSpeech, timestampNs: baseNs + 40_000_000
+        )
+        assert(!passed.suppressed && passed.voiced, "Expected near-end double-talk to pass through")
+
+        // 3. DashScopeRecognition propagates vocabulary_id into run-task parameters.
+        let json = """
+        {"provider":"dashscope","endpoint":"wss://dashscope.aliyuncs.com/api-ws/v1/inference","model":"fun-asr-realtime","api_key":"k","fallback_to_apple":true,"revision":1,"vocabulary_id":"vocab-custom-123"}
+        """.data(using: .utf8)!
+        let config = try JSONDecoder().decode(SpeechSessionConfig.self, from: json)
+        assert(config.vocabularyID == "vocab-custom-123")
+        let socket = VocabCheckingSocket()
+        let recog = try DashScopeRecognition(config: config, lease: SpeechLease(seconds: 10), makeSocket: { _ in socket })
+        recog.start(until: ContinuousClock().now.advanced(by: .seconds(5)))
+        try await Task.sleep(for: .milliseconds(50))
+        assert((socket.lastRunTaskParameters?["vocabulary_id"] as? String) == "vocab-custom-123", "Expected vocabulary_id in run-task parameters")
+        recog.cancel()
+
+        print("RealtimeASREnhancementSmoke passed: VAD, echo-bleed suppression, double-talk preservation, and DashScope vocabulary_id verified.")
+    }
+}

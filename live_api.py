@@ -21,6 +21,12 @@ def create_app(database=None, config=None):
     capabilities = dict(app.config.get("WORKBENCH_CAPABILITIES", {}))
     if "memory_learning_quality_trial" not in capabilities:
         capabilities["memory_learning_quality_trial"] = os.getenv("ZSJH_WB_MEMORY_QUALITY_TRIAL", "1") != "0"
+    if "live_asr_refinement" not in capabilities:
+        capabilities["live_asr_refinement"] = not app.config.get("TESTING", False)
+    if "detection_triage" not in capabilities:
+        capabilities["detection_triage"] = not app.config.get("TESTING", False)
+    if "memory_live_enrichment" not in capabilities:
+        capabilities["memory_live_enrichment"] = not app.config.get("TESTING", False)
     app.config["WORKBENCH_CAPABILITIES"] = capabilities
     store = LiveStore(Path(app.config["LIVE_DB"]))
     app.extensions["live_store"] = store

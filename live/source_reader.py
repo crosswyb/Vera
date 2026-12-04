@@ -7,17 +7,21 @@ never fetched by this process, including URLs found inside hostile webpages.
 import hashlib
 import ipaddress
 import json
+import math
 import re
+import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 import requests
 
-from live.provider_settings import normalize_base_url
+from live.provider_settings import loopback_url, normalize_base_url
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
-from live.model_transport import model_http_error
+from live.model_transport import ModelSessions, model_http_error
 from live.original_evidence import official_source, target_for
 from live.workbench_contracts import ResearchAnswer
 
@@ -45,13 +49,39 @@ class SearchOutcomeUnknown(RequestOutcomeUnknown):
 
 
 class SearchHTTP:
+    _CACHE_TTL_SECONDS = 600
+    _CACHE_MAX_ENTRIES = 128
+
+    def _init_transport(self):
+        if not hasattr(self, "sessions"):
+            self.sessions = ModelSessions()
+        if not hasattr(self, "_cache"):
+            self._cache = OrderedDict()
+            self._cache_lock = threading.Lock()
+
+    def close(self):
+        if hasattr(self, "sessions"):
+            self.sessions.close()
+
     def request(self, query, payload):
         if not isinstance(query, str) or not query.strip() or len(query) > 128:
             raise ValueError("search query requires 1 to 128 Unicode characters")
+        self._init_transport()
+        cache_key = (self.endpoint, json.dumps(payload, sort_keys=True, ensure_ascii=False))
+        use_cache = not loopback_url(self.endpoint)
+        now = time.monotonic()
+        if use_cache:
+            with self._cache_lock:
+                cached = self._cache.get(cache_key)
+                if cached is not None:
+                    expires_at, data = cached
+                    if expires_at > now:
+                        self._cache.move_to_end(cache_key)
+                        return json.loads(data)
+                    self._cache.pop(cache_key, None)
         reservation = self.budget.reserve()
         started = time.monotonic()
-        with requests.Session() as session:
-            session.trust_env = False
+        with self.sessions.acquire() as session:
             try:
                 with session.post(self.endpoint, headers={"Authorization": "Bearer " + self.key},
                                   json=payload, timeout=(5, 25), stream=True, allow_redirects=False) as response:
@@ -75,8 +105,16 @@ class SearchHTTP:
                     elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
                 self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
                 raise SearchOutcomeUnknown(diagnostic=diagnostic) from None
+        raw_bytes = b"".join(chunks)
+        parsed = json.loads(raw_bytes)
         self.budget.record(reservation, {"state": "received"})
-        return json.loads(b"".join(chunks))
+        if use_cache:
+            with self._cache_lock:
+                self._cache[cache_key] = (time.monotonic() + self._CACHE_TTL_SECONDS, raw_bytes.decode("utf-8"))
+                self._cache.move_to_end(cache_key)
+                while len(self._cache) > self._CACHE_MAX_ENTRIES:
+                    self._cache.popitem(last=False)
+        return parsed
 
 
 class DeepSeekSearch(SearchHTTP):
@@ -84,14 +122,15 @@ class DeepSeekSearch(SearchHTTP):
         endpoint = normalize_base_url(endpoint)
         self.endpoint = endpoint if endpoint.endswith("/v1/tools/search") else endpoint + ("/tools/search" if endpoint.endswith("/v1") else "/v1/tools/search")
         self.key, self.budget = key, budget
+        self._init_transport()
 
     def search(self, query):
-        result = self.request(query, {"query": query, "need_content": True, "count": 4})
+        result = self.request(query, {"query": query, "need_content": True, "count": 6})
         # Actual API: {results}; published example: {code:0,data:{results}}.
         data = result if isinstance(result.get("results"), list) else result.get("data") if result.get("code") == 0 else None
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
             raise RuntimeError("search response contract rejected")
-        return data["results"][:4]
+        return data["results"][:6]
 
 
 class TavilySearch(SearchHTTP):
@@ -99,9 +138,11 @@ class TavilySearch(SearchHTTP):
         endpoint = normalize_base_url(endpoint)
         self.endpoint = endpoint if endpoint.endswith("/search") else endpoint + "/search"
         self.key, self.budget = key, budget
+        self._init_transport()
 
-    def search(self, query):
-        result = self.request(query, {"query": query, "search_depth": "advanced", "max_results": 4,
+    def search(self, query, *, fast=False):
+        depth = "basic" if fast else "advanced"
+        result = self.request(query, {"query": query, "search_depth": depth, "max_results": 4,
             "include_answer": False, "include_raw_content": "text", "auto_parameters": False})
         if not isinstance(result, dict) or not isinstance(result.get("results"), list):
             raise RuntimeError("search response contract rejected")
@@ -123,6 +164,8 @@ def read_sources(results, *, include_metadata=False):
         except (ValueError, TypeError):
             continue
         body = item.get("content")
+        if isinstance(body, str):
+            body = clean_source_text(body)
         has_body = isinstance(body, str) and len(body.strip()) >= 80
         if url in seen or not (has_body or include_metadata):
             continue
@@ -160,6 +203,158 @@ def quote_catalog(sources):
                 options.append({"id": f"{source['id']}-quote-{number}", "source_id": source["id"], "quote": quote})
             start = end
     return options
+
+
+_BOILERPLATE_LINE = re.compile(
+    r"^(?:首页|导航|登录|注册|隐私政策|版权所有|联系我们|关于我们|网站地图|ICP备|公安网备|"
+    r"Skip to content|Sign in|Log in|Cookie|Privacy Policy|Terms of Service|All rights reserved|"
+    r"Copyright\s*©).*$", re.I
+)
+
+
+def clean_source_text(text):
+    """Strip obvious boilerplate nav/footer lines while preserving exact verbatim spans."""
+    if not isinstance(text, str) or len(text) < 200:
+        return text or ""
+    lines = text.splitlines()
+    kept = []
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if len(stripped) <= 45 and _BOILERPLATE_LINE.match(stripped):
+            continue
+        kept.append(line)
+    cleaned = "\n".join(kept).strip()
+    return cleaned if len(cleaned) >= 80 else text.strip()
+
+
+def select_relevant_quotes(question, options, *, max_quotes=18, max_chars=6500):
+    """Select high-signal, source-diverse quote spans using pure-Python BM25 + numeric/entity signals."""
+    if len(options) <= max_quotes and sum(len(o["quote"]) for o in options) <= max_chars:
+        return options
+    query_text = " ".join(filter(None, [
+        question.get("title", ""),
+        question.get("public_query", ""),
+        question.get("external_fact", ""),
+        question.get("grounding_quote", ""),
+    ]))
+    q_terms = relevance_terms(query_text)
+    if not q_terms:
+        return options[:max_quotes]
+    docs_terms = [relevance_terms(o["quote"]) for o in options]
+    n_docs = len(options)
+    avgdl = sum(len(dt) for dt in docs_terms) / max(n_docs, 1)
+    df = {}
+    for dt in docs_terms:
+        for t in dt & q_terms:
+            df[t] = df.get(t, 0) + 1
+    num_tokens = set(re.findall(r"\d+(?:\.\d+)?|[A-Za-z][A-Za-z0-9._-]{1,20}", query_text.lower()))
+
+    scored = []
+    for idx, (opt, dt) in enumerate(zip(options, docs_terms)):
+        overlap = dt & q_terms
+        score = 0.0
+        dl = max(len(dt), 1)
+        for t in overlap:
+            idf = math.log((n_docs - df.get(t, 0) + 0.5) / (df.get(t, 0) + 0.5) + 1.0)
+            score += idf * (2.2 / (1.0 + 1.2 * (0.25 + 0.75 * dl / max(avgdl, 1))))
+        q_low = opt["quote"].lower()
+        for nt in num_tokens:
+            if nt in q_low:
+                score += 1.5
+        if re.search(r"\d+(?:\.\d+)?[%$￥¥万亿]?|第\s*[一二三四五六七八九十\d]+\s*条", opt["quote"]):
+            score += 0.3
+        scored.append((score, -idx, opt))
+
+    # Reserve at least top 2 spans per source first so no source is starved, then fill by global score.
+    chosen, seen_ids, total_chars = [], set(), 0
+    by_source = {}
+    for score, neg_idx, opt in sorted(scored, reverse=True):
+        by_source.setdefault(opt["source_id"], []).append((score, neg_idx, opt))
+    for sid in dict.fromkeys(o["source_id"] for o in options):
+        for _, _, opt in by_source.get(sid, [])[:2]:
+            if len(chosen) >= max_quotes or total_chars + len(opt["quote"]) > max_chars:
+                break
+            chosen.append(opt)
+            seen_ids.add(opt["id"])
+            total_chars += len(opt["quote"])
+    for _, _, opt in sorted(scored, reverse=True):
+        if opt["id"] in seen_ids:
+            continue
+        if len(chosen) >= max_quotes or total_chars + len(opt["quote"]) > max_chars:
+            continue
+        chosen.append(opt)
+        seen_ids.add(opt["id"])
+        total_chars += len(opt["quote"])
+    order = {o["id"]: idx for idx, o in enumerate(options)}
+    chosen.sort(key=lambda o: order[o["id"]])
+    return chosen
+
+
+_HIGH_AUTHORITY_DOMAINS = (
+    ".gov.cn", ".gov", ".edu.cn", ".edu", "samr.gov.cn", "iso.org", "rfc-editor.org",
+    "w3.org", "ietf.org", "python.org", "github.com", "help.aliyun.com", "api-docs.deepseek.com",
+    "platform.openai.com", "developer.apple.com", "docs.", "api-docs.",
+)
+_LOW_AUTHORITY_DOMAINS = (
+    "wenku.", "seo-blog.", "content-farm", "baike.", "sohu.com", "baijiahao.", "360doc.",
+)
+
+
+def authority_score(source, question=None, target=None):
+    """Score source authority x query relevance so official docs outrank SEO/aggregators."""
+    url = (source.get("url") or "").lower()
+    host = urlsplit(url).hostname or ""
+    score = 1.0
+    if any(token in host for token in _HIGH_AUTHORITY_DOMAINS):
+        score += 3.0
+    if any(token in host for token in _LOW_AUTHORITY_DOMAINS):
+        score -= 1.5
+    if source.get("read_status") == "read":
+        score += 1.0
+    text = (source.get("text") or "") + " " + (source.get("title") or "")
+    if target and target.get("identifier") and target["identifier"].lower() in text.lower():
+        score += 3.5
+    if question:
+        q_terms = relevance_terms((question.get("title") or "") + " " + (question.get("public_query") or ""))
+        s_terms = relevance_terms(text[:3000])
+        if q_terms:
+            score += 2.5 * (len(q_terms & s_terms) / len(q_terms))
+    return score
+
+
+def build_search_queries(question, target, primary_query):
+    """Build up to 3 complementary, privacy-screened search queries for better recall."""
+    queries = []
+
+    def add(candidate):
+        q = " ".join((candidate or "").split()).strip()
+        if 1 <= len(q) <= 128 and q not in queries and not restrict_public_query(q):
+            queries.append(q)
+
+    add(primary_query)
+    if target and target.get("identifier"):
+        ident = target["identifier"]
+        issuer = target.get("issuer", "")
+        add(f"{ident} {issuer} 原文".strip())
+    title = (question.get("title") or "").strip()
+    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", f"{primary_query} {title}")
+    if ascii_terms and any("\u4e00" <= ch <= "\u9fff" for ch in primary_query):
+        # Add an English/technical official-doc complementary query when primary is mixed Chinese.
+        uniq = list(dict.fromkeys(ascii_terms))[:5]
+        add(" ".join(uniq) + " official docs")
+    return queries[:3]
+
+
+def _broadened_fallback_query(primary_query):
+    tokens = re.findall(r"[A-Za-z0-9._-]+|[\u4e00-\u9fff]{2,}", primary_query or "")
+    if len(tokens) <= 2:
+        return ""
+    candidate = " ".join(tokens[:3])
+    if candidate != primary_query and not restrict_public_query(candidate):
+        return candidate
+    return ""
 
 
 def relevance_terms(text):
@@ -221,6 +416,9 @@ def validate_result(result):
             raise OutputValidationError([{"field": "sources", "code": "sources_required"}])
     if answer["evidence_status"] == "meeting_context" and (sources or not answer.get("meeting_evidence")):
         raise OutputValidationError([{"field": "meeting_evidence", "code": "invalid_inventory"}])
+    for s in answer.get("brief") and [answer["brief"]] or []:
+        if s.get("follow_up_questions") == []:
+            s.pop("follow_up_questions", None)
     return {**answer, "sources": sources}
 
 
@@ -356,7 +554,10 @@ class Researcher:
         model_progress = {'progress': progress} if progress and getattr(self.model, 'supports_research_progress', False) is True else {}
         if is_grounded_explanation(question):
             return _explanation_result(model_step(self.model.explain, meeting, question, **model_progress))
-        must_search = requires_web_evidence(question)
+        must_search = requires_web_evidence(question) or (
+            self.search is not None and question.get('public_query_origin') == 'owner'
+            and bool((question.get('public_query') or '').strip()) and need != 'explanation'
+        )
         if self.choose_search and not must_search:
             route_progress = model_progress if getattr(self.choose_search, '__self__', None) is self.model else {}
             decision = model_step(self.choose_search, meeting, question, **route_progress)
@@ -370,9 +571,39 @@ class Researcher:
             raise ValueError('缺少获准外发的公开检索词')
         if progress:
             progress("search_query", {"query": query})
-        results = self.search.search(query)
+        fast_search = (meeting.get("state") == "active" and meeting.get("input_kind", "live") != "audio_file" and not target)
+        multi_search = (meeting.get("data_scope") == "real"
+                        and (isinstance(self.search, SearchHTTP) or getattr(self.search, "supports_multi_query", False) is True))
+
+        def call_search(q_str):
+            if isinstance(self.search, TavilySearch):
+                return self.search.search(q_str, fast=fast_search)
+            return self.search.search(q_str)
+
+        if multi_search:
+            queries = build_search_queries(question, target, query)
+            if len(queries) > 1:
+                with ThreadPoolExecutor(max_workers=min(3, len(queries))) as pool:
+                    batches = list(pool.map(call_search, queries))
+                results = [item for batch in batches for item in (batch or [])]
+            else:
+                results = call_search(query)
+        else:
+            results = call_search(query)
         stage("reading")
         sources = read_sources(results, include_metadata=bool(target))
+        if multi_search and not any(s.get("read_status") == "read" for s in sources):
+            fallback_q = _broadened_fallback_query(query)
+            if fallback_q:
+                try:
+                    extra = call_search(fallback_q)
+                    if extra:
+                        sources = read_sources([*results, *extra], include_metadata=bool(target))
+                except Exception:
+                    pass
+        if len(sources) > 1:
+            sources.sort(key=lambda s: authority_score(s, question, target), reverse=True)
+        sources = sources[:6]
         if progress:
             progress("sources_ready", {"result_count": len(results), "sources": sources})
         reading = [s for s in sources if official_source(target, s)[1] == "body"] if target and target["identifier"] else ([] if target else sources)
@@ -390,7 +621,9 @@ class Researcher:
         quick = None
         if (progress and not internal and meeting.get('data_scope') == 'real' and meeting.get('state') == 'active'
                 and meeting.get('input_kind') != 'audio_file'
-                and not target and callable(getattr(type(self.model), 'quick_answer', None))):
+                and not target
+                and not getattr(type(self.model), 'supports_single_pass_brief', False)
+                and callable(getattr(type(self.model), 'quick_answer', None))):
             synthesis['hide_unverified_draft'] = True
             try:
                 candidate = validate_result({**model_step(self.model.quick_answer, meeting, synthesis, reading, **model_progress),

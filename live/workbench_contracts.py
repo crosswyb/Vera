@@ -203,6 +203,7 @@ class QuestionDecision(Contract):
     public_query: str = Field(default="", max_length=128)
     scope_changed: bool = True
     recheck_meeting: bool = False
+    answered_in_meeting: bool = False
     defer_research: bool = False
     evidence_need: Literal['public', 'internal', 'mixed', 'explanation'] | None = None
     grounding_quote: str = Field(default="", max_length=500)
@@ -213,6 +214,12 @@ class QuestionDecision(Contract):
 
 class Decisions(Contract):
     actions: list[QuestionDecision] = Field(max_length=12)
+
+
+class TriageDecision(Contract):
+    has_signal: bool = True
+    has_in_meeting_answer: bool = False
+    candidate_quote_ids: list[str] = Field(default_factory=list, max_length=12)
 
 
 class SummarySourceRef(SourceRef):
@@ -291,6 +298,7 @@ class AnswerBrief(Contract):
     short_answer: str = Field(min_length=1)
     key_points: list[AnswerPoint] = Field(min_length=1, max_length=3)
     caveat: str = Field(min_length=1, max_length=180)
+    follow_up_questions: list[str] | None = Field(default=None, max_length=3)
 
 
 class SearchDecision(Contract):
