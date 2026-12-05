@@ -99,6 +99,28 @@ class M2TranscriptionTest(unittest.TestCase):
             # Already refined segments are not re-claimed
             self.assertIsNone(wb.refiner_work(agent))
 
+    def test_validate_refinement_accepts_phonetic_tech_terms_and_extract_reads_memory_entries(self):
+        from live.transcript_refiner import extract_glossary_terms
+        raw = "我们这期接入了低普西克的推理接口，延迟要压到 350 毫秒以内，另外达什斯科普的方ASR实时转写支持热词表吗？"
+        refined = "我们这期接入了 DeepSeek 的推理接口，延迟要压到 350 毫秒以内，另外 DashScope 的 Fun-ASR 实时转写支持热词表吗？"
+        self.assertTrue(validate_refinement(raw, refined, glossary=()))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root / "state.sqlite3", {"TESTING": True, "WORKBENCH_ROOT": root / "meetings"})
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner = wb.store.authenticate(members[0]["token"])
+            mid = wb.create(owner, NewMeeting(title="Fun-ASR 讨论", data_scope="synthetic"))["id"]
+            with wb.store.transaction() as db:
+                wb.store._put(db, "wb_business_memory_settings", owner["project_id"], {"enabled": True})
+                wb.store._put(db, "wb_business_memory_entry", "mem-1", {
+                    "id": "mem-1", "project_id": owner["project_id"], "state": "active", "kind": "term",
+                    "subject": "DashScope", "key": "DeepSeek",
+                })
+                terms = extract_glossary_terms(wb, db, wb._meeting(db, owner, mid))
+            self.assertIn("DashScope", terms)
+            self.assertIn("DeepSeek", terms)
+
 
 if __name__ == "__main__":
     unittest.main()

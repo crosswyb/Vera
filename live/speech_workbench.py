@@ -153,7 +153,7 @@ class SpeechWorkbench:
                 config = self.business_memory._config(db, meeting['project_id'])
                 if config.get('enabled'):
                     memory_entries = [
-                        e for e in self.store._all(db, 'wb_business_memory')
+                        e for e in self.store._all(db, 'wb_business_memory_entry')
                         if e.get('project_id') == meeting['project_id']
                         and e.get('state') == 'active'
                         and e.get('kind') == 'term'

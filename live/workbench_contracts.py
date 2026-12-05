@@ -375,6 +375,10 @@ class CitationChoice(Contract):
     quote: str = Field(default="", max_length=500)
 
 
-class ResearchDraft(ResearchAnswer):
+class ResearchDraft(Contract):
+    answer: str = Field(min_length=1, max_length=6000)
     claims: list[CitationChoice] = Field(default_factory=list, max_length=12)
+    uncertainty: list[str] = Field(default_factory=list, max_length=12)
+    evidence_status: Literal["supported", "mixed", "insufficient", "model_explanation"]
     brief: AnswerBrief
+    analysis: list[AnalysisSection] | None = Field(default=None, min_length=1, max_length=4)

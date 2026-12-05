@@ -733,7 +733,9 @@ class TextModel:
             answer, issues = value.model_dump(exclude_none=True), []
             if quick and (len(value.brief.short_answer) > 160 or len(value.claims) > 2 or value.analysis):
                 raise OutputValidationError([{'field': 'brief', 'code': 'invalid_short_answer'}])
-            if value.evidence_status == 'meeting_context' or value.meeting_evidence is not None or value.meeting_resolution:
+            if (getattr(value, "evidence_status", None) == "meeting_context"
+                    or getattr(value, "meeting_evidence", None) is not None
+                    or getattr(value, "meeting_resolution", None)):
                 raise OutputValidationError([{'field': 'evidence_status', 'code': 'unexpected_meeting_evidence'}])
             for index, claim in enumerate(answer["claims"]):
                 quote_id = claim.pop("quote_id")

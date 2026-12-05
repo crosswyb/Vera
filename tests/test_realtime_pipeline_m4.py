@@ -93,6 +93,13 @@ class M4AnswerQualityTest(unittest.TestCase):
         })
         self.assertIsNone(legacy.follow_up_questions)
 
+    def test_research_draft_schema_excludes_meeting_context_fields(self):
+        schema = ResearchDraft.model_json_schema()
+        props = schema["properties"]
+        self.assertNotIn("meeting_evidence", props)
+        self.assertNotIn("meeting_resolution", props)
+        self.assertNotIn("meeting_context", props["evidence_status"]["enum"])
+
 
 if __name__ == "__main__":
     unittest.main()
