@@ -4,7 +4,17 @@ task_native_dir="${0:A:h:h}"
 swift build --package-path "$task_native_dir"
 task_bin_dir="$(swift build --package-path "$task_native_dir" --show-bin-path)"
 mkdir -p "$task_native_dir/build"
-swiftc -parse-as-library -swift-version 5 -I "$task_bin_dir" -L "$task_bin_dir" -lAudioCore \
+if [[ -f "$task_bin_dir/libAudioCore.a" || -f "$task_bin_dir/libAudioCore.dylib" ]]; then
+  task_link_inputs=(-L "$task_bin_dir" -lAudioCore)
+else
+  # The native SwiftPM build system leaves automatic libraries as object files.
+  task_link_inputs=("$task_bin_dir"/AudioCore.build/*.swift.o(N))
+  if (( ${#task_link_inputs} == 0 )); then
+    print -u2 "AudioCore build products are missing from $task_bin_dir"
+    exit 1
+  fi
+fi
+swiftc -parse-as-library -swift-version 5 -I "$task_bin_dir" -I "$task_bin_dir/Modules" "${task_link_inputs[@]}" \
   "$task_native_dir/scripts/CoreSmoke.swift" -o "$task_native_dir/build/AudioCoreSmoke"
 "$task_native_dir/build/AudioCoreSmoke"
 swiftc -parse-as-library -swift-version 5 "$task_native_dir/Sources/AudioCore/AudioEvent.swift" \
