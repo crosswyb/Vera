@@ -114,8 +114,8 @@ class ModelService(BaseModel):
         thinking = "disabled" if fast else self.thinking
         effort = self.reasoning_effort
         model_name = self.name.rsplit("/", 1)[-1].lower()
-        deepseek_protocol = self.provider == "deepseek" or (memory_phase is not None
-            and model_name.startswith("deepseek-") and origin(self.base_url) == ("https", "opencode.ai", 443)
+        deepseek_protocol = self.provider == "deepseek" or (
+            model_name.startswith("deepseek-") and origin(self.base_url) == ("https", "opencode.ai", 443)
             and urlsplit(self.base_url).path in {"/zen/go/v1", "/inference/go/openai/v1"})
         if memory_phase == "collect":
             effort = "none" if self.reasoning_model else "default"

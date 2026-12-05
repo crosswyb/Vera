@@ -136,6 +136,30 @@ class M1PipelineSpeedTest(unittest.TestCase):
             finally:
                 runtime.close()
 
+    def test_opencode_deepseek_emits_thinking_disabled_for_live_calls(self):
+        disabled = ModelService(
+            provider="openai_compatible",
+            base_url="https://opencode.ai/zen/go/v1",
+            name="deepseek-v4.1-flash",
+            thinking="disabled",
+            reasoning_effort="max",
+        )
+        for kwargs in ({}, {"detection": True}, {"routing": True}):
+            payload = disabled.payload("system", {}, **kwargs)
+            self.assertEqual(payload["thinking"], {"type": "disabled"})
+            self.assertNotIn("reasoning_effort", payload)
+        enabled = disabled.model_copy(update={"thinking": "enabled"})
+        answer_payload = enabled.payload("system", {})
+        self.assertEqual(answer_payload["thinking"], {"type": "enabled"})
+        self.assertEqual(answer_payload["reasoning_effort"], "max")
+        other = ModelService(
+            provider="openai_compatible",
+            base_url="https://opencode.ai/zen/go/v1",
+            name="hy4-flash-free",
+            thinking="disabled",
+        )
+        self.assertNotIn("thinking", other.payload("system", {}))
+
 
 if __name__ == "__main__":
     unittest.main()

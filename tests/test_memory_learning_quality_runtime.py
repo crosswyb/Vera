@@ -298,7 +298,9 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         review = config.payload("system", {}, memory_phase="review")
         self.assertEqual(collect["thinking"], {"type": "disabled"})
         self.assertEqual((review["thinking"], review["reasoning_effort"]), ({"type": "enabled"}, "high"))
-        self.assertNotIn("thinking", config.payload("system", {}, detection=True))
+        detection_payload = config.payload("system", {}, detection=True)
+        self.assertEqual(detection_payload["thinking"], {"type": "disabled"})
+        self.assertNotIn("reasoning_effort", detection_payload)
         self.assertEqual(config.thinking, "disabled")
 
     def test_malformed_or_rate_limited_direct_extract_is_not_an_empty_success(self):
