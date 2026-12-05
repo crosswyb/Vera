@@ -7,6 +7,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from pydantic import ValidationError
+
 from live.provider_settings import ModelService
 from live.source_reader import Researcher, read_sources
 from live.workbench_contracts import NewMeeting, NewQuestion, ResearchAnswer
@@ -38,6 +40,28 @@ class OutputValidationTest(unittest.TestCase):
         self.assertEqual(correction["sources"], call.call_args_list[0].args[1]["sources"])
         self.assertEqual(correction["quote_options"], call.call_args_list[0].args[1]["quote_options"])
         self.assertIn("claims", json.dumps(correction["validation_feedback"]))
+
+    def test_remote_research_schema_and_output_exclude_local_meeting_evidence(self):
+        local_fields = {"meeting_evidence": [], "meeting_resolution": "missing"}
+        local_result = {**ANSWER, **local_fields, "evidence_status": "meeting_context"}
+        saved = ResearchAnswer.model_validate(local_result)
+        self.assertEqual(saved.meeting_evidence, [])
+        self.assertEqual(saved.meeting_resolution, "missing")
+        with self.assertRaises(ValidationError):
+            ResearchAnswer.model_validate({**local_result, "meeting_evidence": [{}]})
+
+        for extra in (*({key: value} for key, value in local_fields.items()),
+                      {"evidence_status": "meeting_context"}):
+            model = self.model()
+            with self.subTest(extra=extra), patch.object(
+                model, "call", side_effect=[{**ANSWER, **extra}, ANSWER]
+            ) as call:
+                self.assertEqual(model.answer({}, {"title": "合成问题"}, SOURCES), ANSWER)
+                self.assertEqual(call.call_count, 2)
+                prompt = call.call_args_list[0].args[0]
+                schema = json.loads(prompt.split("包含字段类型、长度和数量限制：\n", 1)[1])
+                self.assertTrue(local_fields.keys().isdisjoint(schema["properties"]))
+                self.assertNotIn("meeting_context", schema["properties"]["evidence_status"]["enum"])
 
     def test_paraphrased_quote_is_corrected_without_repeating_search(self):
         invalid = copy.deepcopy(ANSWER)

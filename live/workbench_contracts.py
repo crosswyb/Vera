@@ -355,14 +355,20 @@ class MemoryVerification(Contract):
         return self
 
 
-class ResearchAnswer(Contract):
+ResearchEvidenceStatus = Literal["supported", "mixed", "insufficient", "model_explanation"]
+
+
+class ResearchContent(Contract):
     answer: str = Field(min_length=1, max_length=6000)
-    claims: list[Claim] = Field(default_factory=list, max_length=12)
     uncertainty: list[str] = Field(default_factory=list, max_length=12)
-    evidence_status: Literal["supported", "mixed", "insufficient", "model_explanation", "meeting_context"]
+    analysis: list[AnalysisSection] | None = Field(default=None, min_length=1, max_length=4)
+
+
+class ResearchAnswer(ResearchContent):
+    claims: list[Claim] = Field(default_factory=list, max_length=12)
+    evidence_status: Literal[ResearchEvidenceStatus, "meeting_context"]
     # Older saved answers remain readable without a generated brief.
     brief: AnswerBrief | None = None
-    analysis: list[AnalysisSection] | None = Field(default=None, min_length=1, max_length=4)
     meeting_evidence: list[MeetingEvidence] | None = Field(default=None, max_length=4)
     meeting_resolution: Literal["answered", "partial", "follow_up", "missing"] | None = None
 
@@ -375,10 +381,7 @@ class CitationChoice(Contract):
     quote: str = Field(default="", max_length=500)
 
 
-class ResearchDraft(Contract):
-    answer: str = Field(min_length=1, max_length=6000)
+class ResearchDraft(ResearchContent):
     claims: list[CitationChoice] = Field(default_factory=list, max_length=12)
-    uncertainty: list[str] = Field(default_factory=list, max_length=12)
-    evidence_status: Literal["supported", "mixed", "insufficient", "model_explanation"]
+    evidence_status: ResearchEvidenceStatus
     brief: AnswerBrief
-    analysis: list[AnalysisSection] | None = Field(default=None, min_length=1, max_length=4)

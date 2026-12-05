@@ -1,6 +1,6 @@
 # Vera 个人记忆与会议问答试用验证
 
-验证范围为 `codex/vera-personal-memory` 工作树，基线 `34f73a84070731b028579eee0e44ba51610b0b6b`。需求和场景见[实施规划](../plans/2026-11-27-001-feat-vera-personal-memory-plan.md)。
+验证范围为 `codex/vera-personal-memory` 工作树，基线 `34f73a84070731b028579eee0e44ba51610b0b6b`。需求和场景见[当时的实施规划](https://github.com/crosswyb/Vera/blob/6bc6959cd41d1a7f77645ab9e0325fd400b71f1c/docs/plans/2026-11-27-001-feat-vera-personal-memory-plan.md)。
 
 ## 功能与兼容性
 

@@ -1,0 +1,31 @@
+name: Workbench checks
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline-workbench:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install workbench dependencies
+        run: python -m pip install -r requirements-workbench.txt
+      - name: Verify workbench contracts and lifecycle offline
+        run: python tools/verify_meeting_workbench.py --native
+      - name: Check proposed changes for whitespace errors
+        if: github.event_name == 'pull_request'
+        run: git diff --check HEAD^1 HEAD

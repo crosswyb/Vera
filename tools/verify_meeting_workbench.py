@@ -32,14 +32,16 @@ def main():
     started = time.monotonic()
     result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
     (output / "workbench-unittest.log").write_text(stream.getvalue(), encoding="utf-8")
-    checks.append({"name": "workbench_contracts_and_lifecycle", "status": "passed" if result.wasSuccessful() else "failed",
+    suite_passed = result.wasSuccessful() and result.testsRun > len(result.skipped)
+    checks.append({"name": "workbench_contracts_and_lifecycle", "status": "passed" if suite_passed else "failed",
                    "tests": result.testsRun, "failures": len(result.failures), "errors": len(result.errors),
                    "skipped": len(result.skipped),
                    "seconds": round(time.monotonic() - started, 3), "evidence": "workbench-unittest.log"})
-    commands = [("javascript_syntax", ["node", "--check", "static/workbench.js"]),
-                ("memory_javascript_syntax", ["node", "--check", "static/workbench-memory.js"]),
-                ("speech_javascript_syntax", ["node", "--check", "static/workbench-speech.js"]),
-                ("tracked_diff_whitespace", ["git", "diff", "--check"])]
+    commands = [
+        (f"javascript_syntax_{script.stem}", ["node", "--check", str(script.relative_to(ROOT))])
+        for script in sorted((ROOT / "static").glob("*.js"))
+    ]
+    commands.append(("tracked_diff_whitespace", ["git", "diff", "--check"]))
     if args.native:
         commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
                          ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
