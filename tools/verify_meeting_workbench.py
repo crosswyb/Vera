@@ -50,7 +50,9 @@ def main():
                          ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])
     for name, command in commands:
         try:
-            value = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=60)
+            # The first native smoke compiles the Swift package on a cold runner.
+            timeout = 240 if name == "native_framework_free_smoke" else 60
+            value = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
             (output / (name + ".log")).write_text(value.stdout + value.stderr, encoding="utf-8")
             checks.append({"name": name, "status": "passed" if value.returncode == 0 else "failed", "evidence": name + ".log"})
         except (OSError, subprocess.TimeoutExpired) as exc:

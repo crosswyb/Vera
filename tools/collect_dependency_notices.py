@@ -8,8 +8,6 @@ import sys
 import tempfile
 from pathlib import Path
 
-from packaging.requirements import Requirement
-
 ROOT = Path(__file__).resolve().parents[1]
 NOTICE_NAME = re.compile(r"(?:^|[-_])(license|licence|copying|notice)(?:$|[._-])", re.IGNORECASE)
 NOTICE_SUFFIXES = {"", ".txt", ".md", ".rst", ".apache", ".bsd", ".mit"}
@@ -59,6 +57,8 @@ def collect_notices(distributions, output: Path):
 
 
 def main():
+    from packaging.requirements import Requirement
+
     # PyInstaller's setuptools hooks also bundle these distribution helpers.
     pending = ["Flask", "pydantic", "filelock", "requests", "python-dotenv", "pyinstaller",
                "attrs", "importlib_metadata", "zipp"]
