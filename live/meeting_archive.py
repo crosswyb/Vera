@@ -152,7 +152,7 @@ def render_summary(meeting, segments, result=None, status="local_only", *, overv
 
 def overview_needs_review(overview, segments):
     length = len(re.sub(r"\s+", "", overview))
-    return length == 0 or (requires_expanded_overview(segments) and not 180 <= length <= 240)
+    return length == 0 or (requires_expanded_overview(segments) and not 120 <= length <= 360)
 
 
 def validate_overview(overview, segments):

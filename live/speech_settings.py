@@ -227,7 +227,7 @@ class DashScopeVocabularySync:
         self._cache = {}
 
     @staticmethod
-    def extract_terms(memory_entries=(), preferred_terms=(), meeting_title='', *, limit=500):
+    def extract_terms(memory_entries=(), preferred_terms=(), meeting_title='', *, limit=500, fallback_terms=()):
         candidates = []
         for entry in memory_entries:
             for field in ('subject', 'key'):
@@ -240,8 +240,12 @@ class DashScopeVocabularySync:
                 if 2 <= len(val) <= 32:
                     candidates.append(val)
         if meeting_title:
-            for token in re.findall(r'[A-Za-z][A-Za-z0-9._-]{1,24}|[\u4e00-\u9fff]{2,8}', str(meeting_title)):
+            for token in re.findall(r'[A-Za-z][A-Za-z0-9._-]{1,24}|[\u4e00-\u9fff]{2,16}', str(meeting_title)):
                 candidates.append(token)
+        for val in fallback_terms:
+            val = str(val or '').strip()
+            if 2 <= len(val) <= 32:
+                candidates.append(val)
         seen = set()
         terms = []
         for term in candidates:

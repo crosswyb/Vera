@@ -271,13 +271,16 @@ def select_relevant_quotes(question, options, *, max_quotes=18, max_chars=6500):
             score += 0.3
         scored.append((score, -idx, opt))
 
-    # Reserve at least top 2 spans per source first so no source is starved, then fill by global score.
+    # Reserve at least top 2 positive-relevance spans per source first so no relevant source is starved,
+    # while skipping zero-relevance pollution spans from guaranteed slots.
     chosen, seen_ids, total_chars = [], set(), 0
     by_source = {}
     for score, neg_idx, opt in sorted(scored, reverse=True):
         by_source.setdefault(opt["source_id"], []).append((score, neg_idx, opt))
     for sid in dict.fromkeys(o["source_id"] for o in options):
-        for _, _, opt in by_source.get(sid, [])[:2]:
+        for score, _, opt in by_source.get(sid, [])[:2]:
+            if score <= 0:
+                continue
             if len(chosen) >= max_quotes or total_chars + len(opt["quote"]) > max_chars:
                 break
             chosen.append(opt)
@@ -300,14 +303,19 @@ _HIGH_AUTHORITY_DOMAINS = (
     ".gov.cn", ".gov", ".edu.cn", ".edu", "samr.gov.cn", "iso.org", "rfc-editor.org",
     "w3.org", "ietf.org", "python.org", "github.com", "help.aliyun.com", "api-docs.deepseek.com",
     "platform.openai.com", "developer.apple.com", "docs.", "api-docs.",
+    "huggingface.co", "arxiv.org", "vllm.ai", "open.bigmodel.cn", "bigmodel.cn",
+    "qwenlm.github.io", "qwen.ai", "anthropic.com", "openai.com", "deepmind.google",
+    "ai.google.dev", "deepseek.com", "modelscope.cn", "openreview.net", "pytorch.org",
 )
 _LOW_AUTHORITY_DOMAINS = (
     "wenku.", "seo-blog.", "content-farm", "baike.", "sohu.com", "baijiahao.", "360doc.",
+    "csdn.net", "zhihu.com", "jianshu.com", "cnblogs.com", "jb51.net", "oschina.net",
+    "51cto.com", "iteye.com", "segmentfault.com", "chinadongda.com", "investor.",
 )
 
 
 def authority_score(source, question=None, target=None):
-    """Score source authority x query relevance so official docs outrank SEO/aggregators."""
+    """Score source authority x query relevance so official docs outrank SEO/aggregators and off-topic hits."""
     url = (source.get("url") or "").lower()
     host = urlsplit(url).hostname or ""
     score = 1.0
@@ -318,13 +326,20 @@ def authority_score(source, question=None, target=None):
     if source.get("read_status") == "read":
         score += 1.0
     text = (source.get("text") or "") + " " + (source.get("title") or "")
-    if target and target.get("identifier") and target["identifier"].lower() in text.lower():
+    target_hit = bool(target and target.get("identifier") and target["identifier"].lower() in text.lower())
+    if target_hit:
         score += 3.5
     if question:
-        q_terms = relevance_terms((question.get("title") or "") + " " + (question.get("public_query") or ""))
+        q_text = (question.get("title") or "") + " " + (question.get("public_query") or "")
+        q_terms = relevance_terms(q_text)
         s_terms = relevance_terms(text[:3000])
         if q_terms:
-            score += 2.5 * (len(q_terms & s_terms) / len(q_terms))
+            overlap_ratio = len(q_terms & s_terms) / len(q_terms)
+            score += 2.5 * overlap_ratio
+            if overlap_ratio == 0 and not target_hit:
+                score -= 4.0
+            if "investor." in host and not re.search(r"财报|营收|股|利润|财务|financial|sec|earnings", q_text, re.I):
+                score -= 3.0
     return score
 
 
@@ -343,11 +358,16 @@ def build_search_queries(question, target, primary_query):
         issuer = target.get("issuer", "")
         add(f"{ident} {issuer} 原文".strip())
     title = (question.get("title") or "").strip()
-    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", f"{primary_query} {title}")
+    combined = f"{primary_query} {title}"
+    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", combined)
     if ascii_terms and any("\u4e00" <= ch <= "\u9fff" for ch in primary_query):
-        # Add an English/technical official-doc complementary query when primary is mixed Chinese.
         uniq = list(dict.fromkeys(ascii_terms))[:5]
-        add(" ".join(uniq) + " official docs")
+        # Guard against bare short acronyms (e.g., "GM official docs" pulling General Motors SEC filings).
+        has_specific_entity = any(len(re.sub(r"[^A-Za-z]", "", t)) >= 4 for t in uniq)
+        if has_specific_entity:
+            add(" ".join(uniq) + " official docs")
+        elif re.search(r"大模型|模型|AI|LLM|开源|参数|推理|权重|基准|微调|agent", combined, re.I):
+            add(" ".join(uniq) + " LLM 大模型")
     return queries[:3]
 
 
@@ -449,18 +469,31 @@ _LOCAL_ASSET = (r'(?:内部(?:系统|项目|平台|流程|台账|预算|工单)|
                 r'我们(?:自己|公司)?的?(?:系统|项目|平台|审批|台账|预算|进度|工单))')
 _LOCAL_STATUS = re.compile(_LOCAL_ASSET + r'的?(?:(?:最新|目前|当前|现在)的?)?(?:是否|已经|能否)?'
                            r'(?:支持|具备|进展|进度|状态|上线|部署|开通|完成|实际(?:成本|售价)|预算余额)')
+_TECH_METHODOLOGY_COMPARE = re.compile(
+    r'(?:(?:本体|知识?图谱|实体|PDF|RAG|微调|模型|算法|架构|解析|建库|抽取).{0,24}(?:区别|差异|对比|优缺点|怎么选|最佳实践|效果|自建|自动构建))'
+    r'|(?:(?:自动构建|工具构建|自己建|自建|手工).{0,24}(?:本体|知识?图谱|图谱|区别|差异|对比|效果))'
+)
 _QUERY_YEAR = re.compile(r'(?P<edition>[0-9][:：]\s*(?:19|20)\d{2}(?!\d))|'
                          r'(?<![A-Za-z0-9/:：.\-])(?:19|20)\d{2}(?![A-Za-z0-9/:：.\-])年?')
+
+
+def is_open_methodology_comparison(question):
+    """Identify semi-open technical/architecture comparison questions that still merit external methodology lookup."""
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
+    return bool(_TECH_METHODOLOGY_COMPARE.search(scope) and not _LOCAL_STATUS.search(scope))
 
 
 def needs_internal_records(question):
     """Local operational status cannot be established by a public search."""
     intent = question.get('evidence_need')
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
     if intent == 'internal':
+        if ((question.get('public_query') or question.get('auto_query_pending'))
+                and is_open_methodology_comparison(question)):
+            return False
         return True
     if intent in {'public', 'mixed'} or target_for(question):
         return False
-    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
     return bool(_LOCAL_STATUS.search(scope) and not (_SOURCE_REQUEST.search(scope) or _INDUSTRY_EVIDENCE.search(scope)))
 
 
@@ -622,7 +655,13 @@ class Researcher:
                 except Exception:
                     pass
         if len(sources) > 1:
-            sources.sort(key=lambda s: authority_score(s, question, target), reverse=True)
+            scored_sources = [(authority_score(s, question, target), idx, s) for idx, s in enumerate(sources)]
+            scored_sources.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+            positive_count = sum(1 for sc, _, _ in scored_sources if sc >= 1.0)
+            if positive_count >= 2:
+                sources = [s for sc, _, s in scored_sources if sc >= 0]
+            else:
+                sources = [s for _, _, s in scored_sources]
         sources = sources[:6]
         if progress:
             progress("sources_ready", {"result_count": len(results), "sources": sources})

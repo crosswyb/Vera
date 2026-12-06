@@ -235,7 +235,7 @@ class SummaryPoint(Contract):
 
 class SummaryDraftPoint(Contract):
     text: str = Field(min_length=1, max_length=1200)
-    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=4)
+    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=8)
 
 
 SummaryItem = TypeVar("SummaryItem", SummaryPoint, SummaryDraftPoint)

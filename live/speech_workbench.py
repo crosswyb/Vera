@@ -147,17 +147,22 @@ class SpeechWorkbench:
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
 
     def _collect_hotwords(self, db, meeting):
+        from live.transcript_refiner import COMMON_TECH_HOTWORDS
         memory_entries = []
         if hasattr(self, 'business_memory'):
             try:
                 config = self.business_memory._config(db, meeting['project_id'])
                 if config.get('enabled'):
-                    memory_entries = [
-                        e for e in self.store._all(db, 'wb_business_memory_entry')
-                        if e.get('project_id') == meeting['project_id']
-                        and e.get('state') == 'active'
-                        and e.get('kind') == 'term'
-                    ]
+                    for e in self.store._all(db, 'wb_business_memory_entry'):
+                        if e.get('project_id') == meeting['project_id'] and e.get('state') == 'active':
+                            item = {}
+                            subj = str(e.get('subject') or '').strip()
+                            if 2 <= len(subj) <= 24 and not any(ch in subj for ch in '，。！？；：,.!?;:'):
+                                item['subject'] = subj
+                            if e.get('kind') == 'term' and e.get('key'):
+                                item['key'] = str(e.get('key')).strip()
+                            if item:
+                                memory_entries.append(item)
             except Exception:
                 memory_entries = []
         preferred = []
@@ -168,10 +173,8 @@ class SpeechWorkbench:
                              if r.get('kind') in {'alias', 'term'} and r.get('value')]
             except Exception:
                 preferred = []
-        if not memory_entries and not preferred:
-            return []
         return DashScopeVocabularySync.extract_terms(
-            memory_entries, preferred, meeting.get('title', ''), limit=200
+            memory_entries, preferred, meeting.get('title', ''), limit=200, fallback_terms=COMMON_TECH_HOTWORDS
         )
 
     def capture_finish(self, principal, mid, value):
