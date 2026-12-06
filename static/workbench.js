@@ -4033,8 +4033,12 @@
     $('question-input').value = question.title;
     text($('question-dialog-heading'), '修改问题范围');
     text($('question-submit'), '保存新版本');
-    $('new-query-wrap').hidden = true;
-    text($('question-dialog-context'), `基于版本 ${question.version} 修改，保存后按新范围重新研究。${state.snapshot?.meeting?.data_scope === 'real' ? '新范围需重新确认公开检索词。' : ''}`);
+    const isReal = state.snapshot?.meeting?.data_scope === 'real';
+    const autoSearch = Boolean(state.snapshot?.meeting?.permissions?.auto_search);
+    $('new-query-wrap').hidden = !isReal;
+    $('new-public-query').value = isReal ? (question.public_query || '') : '';
+    $('new-force-web').checked = isReal && Boolean(question.web_search_requested);
+    text($('question-dialog-context'), `基于版本 ${question.version} 修改，保存后按新范围重新研究。${isReal ? (autoSearch ? '可同时修改公开检索词；留空时将尝试自动生成，无法安全生成时再由你补充。' : '请同时确认公开检索词，留空将转为待补检索词。') : ''}`);
     text($('question-dialog-error'), '');
     $('question-dialog').showModal();
     $('question-input').focus();
@@ -4052,7 +4056,7 @@
       const forceWeb = !$('new-query-wrap').hidden && $('new-force-web').checked;
       if (forceWeb && !query) throw new Error('请填写允许发往搜索服务的公开检索词。');
       const question = editing
-        ? await api(`/live/v2/questions/${encodeURIComponent(editing.id)}`, {method: 'PATCH', body: {expected_version: editing.version, title}})
+        ? await api(`/live/v2/questions/${encodeURIComponent(editing.id)}`, {method: 'PATCH', body: {expected_version: editing.version, title, public_query: query, web_search_requested: forceWeb}})
         : await api(`/live/v2/meetings/${encodeURIComponent(meetingId)}/questions`, {method: 'POST', body: {title, public_query: query, web_search_requested: forceWeb}});
       $('question-dialog').close();
       if (meetingId === state.meetingId) {

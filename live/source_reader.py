@@ -48,6 +48,10 @@ class SearchOutcomeUnknown(RequestOutcomeUnknown):
     pass
 
 
+class PublicQueryRequired(ValueError):
+    """Raised when a safe public query cannot be produced automatically."""
+
+
 class SearchHTTP:
     _CACHE_TTL_SECONDS = 600
     _CACHE_MAX_ENTRIES = 128
@@ -567,6 +571,22 @@ class Researcher:
             stage("searching")
         if self.search is None:
             raise ValueError('搜索服务尚未配置')
+        if (not query.strip() and question.get("auto_query_pending")
+                and meeting.get("data_scope") == "real"
+                and meeting.get("permissions", {}).get("auto_search")):
+            if question.get("restricted_context"):
+                raise PublicQueryRequired("请核对并填写允许公开发送的检索词")
+            if callable(getattr(self.model, "generate_public_query", None)):
+                draft = model_step(self.model.generate_public_query, meeting, question, **model_progress)
+                candidate = (getattr(draft, "public_query", "") or "").strip()
+                if candidate and not restrict_public_query(candidate):
+                    query = candidate
+                    if progress:
+                        progress("generated_public_query", {"query": query})
+                else:
+                    raise PublicQueryRequired("未能自动生成允许外发的公开检索词，请手动补充后查证")
+            else:
+                raise PublicQueryRequired("未生成公开检索词，请补充后查证")
         if not query.strip():
             raise ValueError('缺少获准外发的公开检索词')
         if progress:

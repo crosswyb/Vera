@@ -1000,10 +1000,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
             require(bool(value.title.strip()), "问题不能为空", 400)
+            query = value.public_query.strip()
+            require(not value.web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400)
             stored_meeting_evidence = (q.get("result") or {}).get("meeting_evidence")
             q["history"].append({"version": q["version"], "title": q["title"], "state": q["state"], "result": q["result"]})
             q.update(title=value.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
-                     state="queued", stage="范围已更新，等待研究", public_query="", result=None, error=None, error_details=None,
+                     state="queued", stage="范围已更新，等待研究", result=None, error=None, error_details=None,
                      manual_requested=True,
                      updated_at=time.time())
             q.pop("progress", None)
@@ -1012,6 +1014,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q.pop("evidence_need", None)
             q.pop("grounding_quote", None)
             q.pop("external_fact", None)
+            q.pop("auto_query_pending", None)
+            if query:
+                q["public_query"] = query
+                q["public_query_origin"] = "owner"
+                if value.web_search_requested:
+                    q["web_search_requested"] = True
+            else:
+                q["public_query"] = ""
+                q["public_query_origin"] = ""
             # Update basis to the latest surviving final; retracted evidence needs manual confirmation.
             refs = []
             for ref in q["source_refs"]:
@@ -1021,6 +1032,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q.update(source_refs=refs, basis_stale=False)
             if q.get("anchor_ref"):
                 q["anchor_ref"] = next((ref for ref in refs if ref["segment_id"] == q["anchor_ref"]["segment_id"]), refs[0] if refs else None)
+            if not query and m["data_scope"] == "real" and not needs_internal_records(q):
+                if m.get("permissions", {}).get("auto_search"):
+                    q["auto_query_pending"] = True
+                else:
+                    q.update(state="needs_query", stage="请补充允许公开发送的检索词，再开始查证")
             self._mark_document_stale(db, q)
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question.revised", {"question_id": qid, "version": q["version"]})
@@ -1044,6 +1060,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 q["priority"] = 1
             elif value.action == "cancel":
                 q.update(state="cancelled", stage="已取消", generation=q["generation"] + 1)
+                q.pop("auto_query_pending", None)
             else:
                 require(not q["basis_stale"], "先修改问题并确认更正后的依据", 409)
                 require(q["state"] != "running", "问题正在执行", 409)
@@ -1052,10 +1069,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 q.pop("resume_queued", None)
                 q.pop("progress", None)
                 q.pop("started_at", None)
-                if value.public_query:
+                if value.public_query.strip():
                     q["public_query"] = value.public_query.strip()
                     q["public_query_origin"] = "owner"
                     q["web_search_requested"] = value.web_search_requested
+                    q.pop("auto_query_pending", None)
             q["updated_at"] = time.time()
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question." + value.action, {"question_id": qid})
@@ -1206,17 +1224,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     continue
                 reason = self.blocked_reason(m, q)
                 if reason:
+                    if (m["data_scope"] == "real" and not q.get("public_query")
+                            and reason in {"未生成公开检索词，请补充后查证", "请先确认可公开发送的检索词"}):
+                        q.update(state="needs_query", stage="请补充允许公开发送的检索词，再开始查证")
+                        q.pop("progress", None)
+                        q.pop("auto_query_pending", None)
+                        self.store._put(db, "wb_question", q["id"], q)
+                        continue
                     q["stage"] = reason
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
                 self._refs(db, m, q["source_refs"])
                 segments = self._final_utterances(db, m)
                 restricted = m['data_scope'] == 'real' and restricted_meeting_context(segments, q['source_refs'])
-                if (q.get('public_query_origin') == 'model' and not q.get('web_search_requested')
+                if ((q.get('public_query_origin') == 'model' or q.get('auto_query_pending'))
+                        and not q.get('web_search_requested')
                         and not needs_internal_records(q) and (restricted or (
-                            m['data_scope'] == 'real' and restrict_public_query(q['public_query'])))):
+                            m['data_scope'] == 'real' and q.get('public_query') and restrict_public_query(q['public_query'])))):
                     q.update(state='needs_query', stage='请核对并填写允许公开发送的检索词')
                     q.pop('progress', None)
+                    q.pop('auto_query_pending', None)
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
                 schedule["priority_streak"] = min(3, schedule["priority_streak"] + 1) if research_priority(q) < 2 else 0
@@ -1259,6 +1286,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if not search_allowed:
                 return "本会议尚未批准外部搜索"
             if not question.get("public_query"):
+                if question.get("auto_query_pending") and permissions and permissions.get("auto_search"):
+                    return ""
                 return "未生成公开检索词，请补充后查证" if permissions and permissions.get("auto_search") else "请先确认可公开发送的检索词"
         return ""
 
@@ -1299,6 +1328,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                  'quote': c['quote']} for c in result['claims'][:2]]}
                 self._event(db, m, 'research.brief_ready', {'question_id': q['id'], 'version': q['version']})
                 self._save(db, m)
+            elif kind == "generated_public_query":
+                query = str(details.get("query", "")).strip()[:128]
+                require(bool(query) and not restrict_public_query(query), "未能生成允许外发的公开检索词", 400)
+                q["public_query"] = query
+                q["public_query_origin"] = "model"
+                q.pop("auto_query_pending", None)
             elif kind == "search_query":
                 p["query"] = str(details.get("query", ""))[:128]
             elif kind == "sources_ready":
@@ -1378,6 +1413,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 segment = self.store._get(db, 'wb_segment', m['id'] + ':' + ref['segment_id'])
                 require(ref['quote'] in segment['text'], '会中引文未在转写中找到', 409)
             result = with_original_evidence(q, result)
+            q.pop("auto_query_pending", None)
             q.update(state="insufficient" if result["evidence_status"] == "insufficient" else "completed",
                      stage="publishing", result=result, error=None, error_details=None, updated_at=time.time())
             if q.get("progress"):
@@ -1416,6 +1452,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_question", q["id"], q)
             self._event(db, m, "research.failed", {"question_id": q["id"], "code": code, **({"error_details": details} if details else {})})
             self._save(db, m)
+
+    def require_public_query(self, principal, work, stage="请补充允许公开发送的检索词，再开始查证"):
+        with self.store.transaction() as db:
+            q, m = self._valid_work(db, principal, work)
+            q.update(state="needs_query", stage=stage, updated_at=time.time())
+            q.pop("auto_query_pending", None)
+            q.pop("progress", None)
+            q.pop("lease_id", None)
+            q.pop("started_at", None)
+            self.store._put(db, "wb_question", q["id"], q)
+            self._event(db, m, "question.needs_query", {"question_id": q["id"], "stage": stage})
+            self._save(db, m)
+            return q
 
     def _carry_completed_publications(self, db, meeting):
         """Carry valid completed output across stop/restart, never across revocation."""
