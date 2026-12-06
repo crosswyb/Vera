@@ -22,7 +22,7 @@ from live.provider_settings import loopback_url, normalize_base_url
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.model_transport import ModelSessions, model_http_error
-from live.original_evidence import official_source, target_for
+from live.original_evidence import infer_candidate_standard, official_source, target_for
 from live.workbench_contracts import ResearchAnswer
 
 
@@ -313,6 +313,25 @@ _LOW_AUTHORITY_DOMAINS = (
     "51cto.com", "iteye.com", "segmentfault.com", "chinadongda.com", "investor.",
 )
 
+_ARXIV_ID_RE = re.compile(
+    r"(?:arxiv\.org/(?:abs|pdf|html)/|ar5iv\.labs\.arxiv\.org/(?:abs|html)/|"
+    r"bytez\.com/docs/arxiv/|huggingface\.co/papers/)(\d{4}\.\d{4,5})(?:v\d+)?",
+    re.I,
+)
+
+
+def _is_low_authority_url(url):
+    host = urlsplit((url or "").lower()).hostname or ""
+    return any(token in host for token in _LOW_AUTHORITY_DOMAINS)
+
+
+def _canonical_paper_key(source):
+    url = (source.get("url") or "").strip()
+    match = _ARXIV_ID_RE.search(url)
+    if match:
+        return "arxiv:" + match.group(1)
+    return ""
+
 
 def authority_score(source, question=None, target=None):
     """Score source authority x query relevance so official docs outrank SEO/aggregators and off-topic hits."""
@@ -322,7 +341,7 @@ def authority_score(source, question=None, target=None):
     if any(token in host for token in _HIGH_AUTHORITY_DOMAINS):
         score += 3.0
     if any(token in host for token in _LOW_AUTHORITY_DOMAINS):
-        score -= 1.5
+        score -= 2.5
     if source.get("read_status") == "read":
         score += 1.0
     text = (source.get("text") or "") + " " + (source.get("title") or "")
@@ -659,13 +678,32 @@ class Researcher:
             scored_sources.sort(key=lambda item: (item[0], -item[1]), reverse=True)
             positive_count = sum(1 for sc, _, _ in scored_sources if sc >= 1.0)
             if positive_count >= 2:
-                sources = [s for sc, _, s in scored_sources if sc >= 0]
-            else:
-                sources = [s for _, _, s in scored_sources]
+                scored_sources = [item for item in scored_sources if item[0] >= 0]
+            non_low_high = sum(
+                1 for sc, _, s in scored_sources
+                if sc >= 1.0 and not _is_low_authority_url(s.get("url"))
+            )
+            if non_low_high >= 3:
+                scored_sources = [item for item in scored_sources if not _is_low_authority_url(item[2].get("url"))]
+            deduped_sources, seen_papers = [], set()
+            for _, _, s in scored_sources:
+                paper_key = _canonical_paper_key(s)
+                if paper_key:
+                    if paper_key in seen_papers:
+                        continue
+                    seen_papers.add(paper_key)
+                deduped_sources.append(s)
+            sources = deduped_sources
         sources = sources[:6]
         if progress:
             progress("sources_ready", {"result_count": len(results), "sources": sources})
-        reading = [s for s in sources if official_source(target, s)[1] == "body"] if target and target["identifier"] else ([] if target else sources)
+        inferred_standard_id, candidate_standard_sources = infer_candidate_standard(target, sources)
+        if target and target["identifier"]:
+            reading = [s for s in sources if official_source(target, s)[1] == "body"]
+        elif target:
+            reading = candidate_standard_sources
+        else:
+            reading = sources
         if not reading:
             return {"answer": "本次搜索未返回可核验的网页正文，暂不提供事实性回答。", "claims": [],
                     "brief": {"short_answer": "本次未获得可核验的网页正文，暂时无法回答这个问题。",
@@ -675,6 +713,11 @@ class Researcher:
                     "evidence_status": "insufficient", "sources": sources}
         stage("synthesizing")
         synthesis = {**question, 'public_query': query}
+        if inferred_standard_id:
+            synthesis["candidate_standard_hint"] = (
+                f"会议未提及具体标准编号，本次检索命中候选国标 {inferred_standard_id}。"
+                "请据此整理所问框架/方向要点，并在 caveat 与 uncertainty 注明需参会者确认是否指该编号。"
+            )
         if internal:
             synthesis['evidence_need'] = 'mixed'  # Web evidence concerns only the public part of the question.
         quick = None
@@ -708,6 +751,14 @@ class Researcher:
             note = '完整分析未能生成，已保留会中短答及其出处。'
             return {**quick, 'uncertainty': [*quick['uncertainty'][:11], note],
                     'brief': {**quick['brief'], 'caveat': (quick['brief']['caveat'][:140] + ' ' + note).strip()}}
+        if inferred_standard_id and checked.get("claims"):
+            notice = f"会议未提及标准编号，以下基于检索命中的唯一候选国标 {inferred_standard_id} 整理，请核对是否与群内所发文件一致。"
+            if checked.get("evidence_status") == "supported":
+                checked["evidence_status"] = "mixed"
+            if checked.get("brief") and notice not in (checked["brief"].get("caveat") or ""):
+                checked["brief"]["caveat"] = notice[:180]
+            if notice not in checked.get("uncertainty", []):
+                checked["uncertainty"] = [notice, *checked.get("uncertainty", [])[:11]]
         if (must_search or self.choose_search) and checked['evidence_status'] not in {'supported', 'mixed'}:
             if target:
                 return checked  # Formal originals get their separate lookup status at publication.

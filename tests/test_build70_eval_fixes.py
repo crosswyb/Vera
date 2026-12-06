@@ -9,6 +9,7 @@ from live.meeting_archive import overview_needs_review
 from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
 from live.source_reader import (
+    Researcher,
     authority_score,
     build_search_queries,
     needs_internal_records,
@@ -392,6 +393,235 @@ class Build70EvalFixesTest(unittest.TestCase):
             self.assertIn("Claude", hotwords)
             self.assertIn("CPT", hotwords)
             self.assertIn("DeepSeek", glossary)
+
+    def test_v07_quote_id_conflict_and_missing_claim_recovery(self):
+        src_text_1 = "阿里云百炼文档说明：CPT预训练语料需先经过严格去重、质量过滤与格式清洗。"
+        src_text_2 = "DeepSeek官方API文档说明：当前仅开放标准对话接口，私有部署版本需独立配置参数。"
+        sources = [
+            {"id": "source-1", "title": "Alibaba Cloud CPT", "url": "https://help.aliyun.com/zh/cpt", "text": src_text_1, "read_status": "read"},
+            {"id": "source-2", "title": "DeepSeek Docs", "url": "https://api-docs.deepseek.com/zh", "text": src_text_2, "read_status": "read"},
+        ]
+
+        # 1) quote_id_conflict: valid quote_id + matching source_id + truncated/noisy copied quote resolves in 1 pass
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m1.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            calls = []
+
+            def fake_call_conflict(_sys, content, **_kw):
+                calls.append(len(calls))
+                return {
+                    "brief": {
+                        "short_answer": "CPT语料需经过去重与过滤。",
+                        "key_points": [{"text": "严格筛选提升质量。", "kind": "fact", "claim_indices": [1]}],
+                        "caveat": "需关注领域配比。",
+                    },
+                    "answer": "完整分析：CPT语料清洗策略。",
+                    "claims": [{
+                        "text": "需经过去重与过滤。",
+                        "source_id": "source-1",
+                        "quote_id": content["quote_options"][0]["id"],
+                        "quote": src_text_1[:20],
+                    }],
+                    "uncertainty": [],
+                    "evidence_status": "supported",
+                }
+
+            model.call = fake_call_conflict
+            res = model.answer({"id": "m1", "title": "测试", "state": "active", "input_kind": "live"}, {"title": "CPT标准"}, sources)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res["claims"][0]["quote"], src_text_1)
+
+        # 2) retry extra_forbidden + unrecoverable claim pruned with key_points/analysis reindexing
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m2.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            attempts = []
+
+            def fake_call_prune(_sys, content, **_kw):
+                attempts.append(len(attempts))
+                qid_good = content["quote_options"][1]["id"]
+                return {
+                    "brief": {
+                        "short_answer": "私有部署参数差异可能导致输出不同。",
+                        "key_points": [
+                            {"text": "坏引文支撑点。", "kind": "fact", "claim_indices": [1]},
+                            {"text": "官方参数差异。", "kind": "source_claim", "claim_indices": [2]},
+                        ],
+                        "caveat": "注意采样温度。",
+                    },
+                    "answer": "完整分析。",
+                    "analysis": [{"layout": "points", "items": [{"text": "核对参数配置", "claim_indices": [1, 2]}]}],
+                    "claims": [
+                        {"text": "坏主张", "source_id": "source-1", "quote_id": "bad-quote-99"},
+                        {"text": "好主张", "source_id": "source-2", "quote_id": qid_good},
+                    ],
+                    **({"unknown_field": {"bogus": 1}} if len(attempts) == 1 else {}),
+                    "uncertainty": [],
+                    "evidence_status": "supported",
+                }
+
+            model.call = fake_call_prune
+            res = model.answer({"id": "m1", "title": "测试", "state": "active", "input_kind": "live"}, {"title": "自部署差异"}, sources)
+            self.assertEqual(len(attempts), 2)
+            self.assertEqual(len(res["claims"]), 1)
+            self.assertEqual(res["claims"][0]["quote"], src_text_2)
+            self.assertEqual(res["brief"]["key_points"][0]["kind"], "explanation")
+            self.assertEqual(res["brief"]["key_points"][0]["claim_indices"], [])
+            self.assertEqual(res["brief"]["key_points"][1]["claim_indices"], [1])
+            self.assertEqual(res["analysis"][0]["items"][0]["claim_indices"], [1])
+
+        # 2b) retry still has extra_forbidden in attempt 2 -> _strip_extra_fields cleans it and preserves claim
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m2b.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            model.call = lambda _sys, content, **_kw: {
+                "brief": {"short_answer": "保留参数差异说明。", "key_points": [{"text": "官方参数差异。", "kind": "source_claim", "claim_indices": [1]}], "caveat": "注意采样温度。"},
+                "answer": "完整分析。",
+                "claims": [{"text": "好主张", "source_id": "source-2", "quote_id": content["quote_options"][1]["id"]}],
+                "unknown_field": {"bogus": 1},
+                "uncertainty": [],
+                "evidence_status": "supported",
+            }
+            res = model.answer({"id": "m1", "title": "测试", "state": "active", "input_kind": "live"}, {"title": "extra字段剥离"}, sources)
+            self.assertEqual(len(res["claims"]), 1)
+            self.assertEqual(res["claims"][0]["quote"], src_text_2)
+
+        # 3) zero valid claims on retry must still fail strictly rather than silently passing
+        from live.output_validation import OutputValidationError
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m3.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            model.call = lambda _sys, _content, **_kw: {
+                "brief": {"short_answer": "无有效依据。", "key_points": [{"text": "无效点", "kind": "fact", "claim_indices": [1]}], "caveat": "边界"},
+                "answer": "分析。",
+                "claims": [{"text": "坏主张", "source_id": "source-1", "quote_id": "bad-quote-id"}],
+                "uncertainty": [],
+                "evidence_status": "supported",
+            }
+            with self.assertRaises(OutputValidationError):
+                model.answer({"id": "m1", "title": "测试", "state": "active", "input_kind": "live"}, {"title": "严格底线"}, sources)
+
+    def test_v08_unnamed_standard_converges_to_candidate_standard(self):
+        from live.original_evidence import infer_candidate_standard, target_for, with_original_evidence
+
+        q_unnamed = {
+            "title": "群里所发国标对评测框架的具体要求及方向",
+            "public_query": "工业大模型 评测框架 国标",
+            "evidence_need": "public",
+            "original_target": {"kind": "standard", "identifier": "", "section": "", "issuer": ""},
+        }
+        target = target_for(q_unnamed)
+        self.assertEqual((target["kind"], target["identifier"], target["section"]), ("standard", "", ""))
+
+        gb_content = "GB/T 45288.2-2025 人工智能 大模型 第2部分：评测框架与指标体系规定了安全、准确度、鲁棒性与任务适配等多维度工业场景评测方向及分级分类评估要求。"
+        gb_url = "https://openstd.samr.gov.cn/bzgk/gb/newGbInfo?hcno=test"
+        other_url = "https://www.std.sacinfo.org.cn/info/45288"
+        sources = read_sources([
+            {"url": gb_url, "title": "GB/T 45288.2-2025 国家标准信息", "content": gb_content},
+            {"url": other_url, "title": "GB/T 45288.2-2025 标准概要", "content": gb_content},
+        ])
+        inferred_id, matched = infer_candidate_standard(target, sources)
+        self.assertEqual(inferred_id, "GB/T 45288.2-2025")
+        self.assertEqual(len(matched), 2)
+
+        # Ambiguous multiple official standards still block recovery conservatively
+        ambiguous_sources = read_sources([
+            {"url": gb_url, "title": "GB/T 45288.2-2025 标准A", "content": gb_content},
+            {"url": "https://std.samr.gov.cn/gb/other", "title": "GB/T 41867-2022 标准B", "content": "GB/T 41867-2022 人工智能 术语与定义标准规范工业应用场景相关基础概念与评测方法要求说明文本。" * 2},
+        ])
+        self.assertEqual(infer_candidate_standard(target, ambiguous_sources), (None, []))
+
+        # Specific clause request without identifier stays strict
+        q_clause = {"title": "群里所发国标第3.2条具体要求原文是什么", "public_query": "国标 3.2 原文"}
+        self.assertEqual(infer_candidate_standard(target_for(q_clause), sources), (None, []))
+
+        # End-to-end Researcher + with_original_evidence preserves content with candidate_standard notice
+        search = Mock()
+        search.search.return_value = [
+            {"url": gb_url, "title": "GB/T 45288.2-2025 国家标准信息", "content": gb_content},
+        ]
+        model = Mock(answer=Mock(return_value={
+            "answer": "GB/T 45288.2-2025 规定了评测框架与指标体系方向。",
+            "evidence_status": "supported",
+            "claims": [{"source_id": "source-1", "text": "标准规定了评测框架与指标方向。", "quote": gb_content}],
+            "brief": {
+                "short_answer": "检索命中 GB/T 45288.2-2025，要求围绕评测框架与指标体系开展评测（待核对编号）。",
+                "key_points": [{"text": "规定评测框架与指标体系。", "kind": "fact", "claim_indices": [1]}],
+                "caveat": "公开来源。",
+            },
+            "uncertainty": [],
+        }))
+        raw_res = Researcher(search, model).run({"data_scope": "real"}, q_unnamed, lambda _: None)
+        model.answer.assert_called_once()
+        pub_res = with_original_evidence(q_unnamed, raw_res)
+        self.assertEqual(pub_res["evidence_status"], "mixed")
+        self.assertEqual(pub_res["original_evidence"]["state"], "candidate_standard")
+        self.assertEqual(pub_res["original_evidence"]["identifier"], "GB/T 45288.2-2025")
+        self.assertIn("GB/T 45288.2-2025", pub_res["brief"]["short_answer"])
+        self.assertTrue(pub_res["claims"])
+
+        # Full wb.finish() pipeline must validate_result without extra_forbidden and publish Markdown
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            }).extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(title="候选国标落盘验证", data_scope="real", permissions=MeetingPermissions(model=True, search=True, auto_search=True)))["id"]
+            wb.utterance(owner, mid, Utterance(segment_id="gb1", text="群里所发国标对评测框架有什么要求？"))
+            coord = wb.coordinator_work(agent)
+            wb.commit_decisions(agent, coord, Decisions.model_validate({"actions": [{
+                "kind": "create_question",
+                "title": q_unnamed["title"],
+                "public_query": q_unnamed["public_query"],
+                "evidence_need": "public",
+                "source_refs": [{"segment_id": s["id"], "revision": s["revision"]} for s in coord["segments"]],
+                "grounding_quote": coord["segments"][0]["text"],
+                "original_target": {"kind": "standard", "identifier": "", "section": "", "issuer": ""},
+            }]}))
+            work = wb.claim(agent)
+            saved = wb.finish(agent, work, raw_res)
+            self.assertEqual(saved["state"], "completed")
+            self.assertEqual(saved["result"]["original_evidence"]["state"], "candidate_standard")
+            doc = wb.artifact(owner, saved["artifact_id"])["content"]
+            self.assertIn("已定位候选标准（待核对编号）", doc)
+            self.assertIn("GB/T 45288.2-2025", doc)
+
+    def test_v09_arxiv_mirror_dedup_and_low_authority_filter(self):
+        q = {"title": "PDF 结构化解析学术前沿方案", "public_query": "PDF parsing layout benchmark"}
+        paper_text = "PDF parsing layout recognition structured tables benchmark paper method." * 4
+        search = Mock()
+        search.search.return_value = [
+            {"url": "https://arxiv.org/abs/2401.12345v2", "title": "PDF-WuKong arXiv", "content": paper_text},
+            {"url": "https://ar5iv.labs.arxiv.org/html/2401.12345", "title": "PDF-WuKong ar5iv", "content": paper_text + " html mirror"},
+            {"url": "https://bytez.com/docs/arxiv/2401.12345/paper", "title": "PDF-WuKong bytez", "content": paper_text + " bytez mirror"},
+            {"url": "https://huggingface.co/papers/layout-model", "title": "Layout Model HF", "content": "PDF parsing layout benchmark model weights on Hugging Face." * 3},
+            {"url": "https://github.com/opendatalab/MinerU", "title": "MinerU GitHub", "content": "PDF parsing structured markdown extraction tool benchmark." * 3},
+            {"url": "https://blog.csdn.net/user/article/123", "title": "CSDN PDF", "content": "PDF parsing CSDN blog summary." * 3},
+        ]
+        model = Mock(answer=Mock(return_value={
+            "answer": "PDF 解析方案对比。",
+            "evidence_status": "supported",
+            "claims": [{"source_id": "source-1", "text": "论文方案。", "quote": paper_text}],
+            "brief": {
+                "short_answer": "业界主要采用 PDF-WuKong 与 MinerU 等结构化方案。",
+                "key_points": [{"text": "学术与开源方案。", "kind": "fact", "claim_indices": [1]}],
+                "caveat": "视文档复杂度选择。",
+            },
+            "uncertainty": [],
+        }))
+        res = Researcher(search, model).run({"data_scope": "real"}, q, lambda _: None)
+        urls = [s["url"] for s in res["sources"]]
+        arxiv_mirrors = [u for u in urls if "2401.12345" in u]
+        self.assertEqual(arxiv_mirrors, ["https://arxiv.org/abs/2401.12345v2"])
+        self.assertFalse(any("csdn.net" in u for u in urls))
+
+    def test_v02_summary_prompts_preserve_comparisons_and_ordering(self):
+        for prompt in (SUMMARY_SYSTEM, SUMMARY_REVIEW_SYSTEM):
+            self.assertIn("自部署与官网", prompt)
+            self.assertIn("CPT/SFT", prompt)
+            self.assertIn("前置顺序", prompt)
+        self.assertIn("禁止同篇混写", SUMMARY_REVIEW_SYSTEM)
 
 
 if __name__ == "__main__":
