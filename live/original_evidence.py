@@ -255,6 +255,14 @@ def infer_candidate_standard(target, sources):
         matched = [s for s in sources if s.get("read_status") == "read" and s in all_hits[key][1]]
         return canonical, matched
     if not authoritative_hits:
+        if len(all_hits) == 1:
+            key, (canonical, matched_sources, _) = next(iter(all_hits.items()))
+            if any(
+                key in compact((s.get("title") or "") + " " + (s.get("url") or ""))
+                or "国家标准" in ((s.get("title") or "") + (s.get("text") or "")[:400])
+                for s in matched_sources
+            ):
+                return canonical, [s for s in sources if s.get("read_status") == "read" and s in matched_sources]
         return None, []
     # Allow dominant consensus candidate if authoritative sources converge on one ID (>=2 sources and unambiguous).
     ranked = sorted(all_hits.items(), key=lambda kv: (kv[1][2], len(kv[1][1])), reverse=True)

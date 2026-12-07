@@ -65,7 +65,7 @@ COORDINATOR_SYSTEM = """你是会议查证协调器。输入的转写、meeting_
 - 明确要找国标条文、政策依据、发布机构的正式定义或产品官方规范时，额外输出original_target，对应kind为standard、policy或definition。其identifier是所问标准编号（有版本则保留年份）、政策文号或完整文件名、或被定义的术语；section和issuer只在明确时填写。逐字保留在title或允许外发的public_query，公开检索词保留编号、条款、发布者和原文要求。同一文件的不同条款分别保留。不臆造文件或机构；普通解释省略该字段。
 
 【3. 去重、修订与会中自答】
-- 已有问题不重复创建；新建前先逐一对照existing_questions，同一对象、同一所问事实只是换了措辞或说法时视为已有问题，不再新建。补充/更正用revise_question带原question_id和expected_version；指代含糊不猜测。涉及内部语境的明确问题可以标为internal，由本场发言作答或指出缺口。
+- 已有问题不重复创建；新建前先逐一对照existing_questions，同一对象、同一所问事实只是换了措辞或说法时视为已有问题，不再新建。若existing_questions中已有同一大主题的综述或方法论问题（如“如何评测智能体/评测维度”），后续连续讨论未提出全新具体产品、标准或明确对照对象时，优先用revise_question补充或跳过，不得连续拆出多张高度重叠的宽泛综述卡。补充/更正用revise_question带原question_id和expected_version；指代含糊不猜测。涉及内部语境的明确问题可以标为internal，由本场发言作答或指出缺口。
 - 当新发言明确给出了已有未决问题的答案、排期或内部口径时，用revise_question、scope_changed=false、answered_in_meeting=true并引用该答复，让系统直接用本场转写收敛，不要再做无意义联网搜索。
 - 内部题出现直接回答或实质证据补充时，用revise_question、scope_changed=false、recheck_meeting=true，并引用新答复。重复提及不重查。按对象和环境跟踪早先问题，转写中的型号疑误不要另建事实题。
 - 同一问题只是重复提及或补充相同范围的依据，用revise_question且scope_changed=false，逐字保留原title和public_query；应用保留在途或已完成的研究。新增比较对象、适用条件、版本、时间范围或纠正原问题时scope_changed=true，准确重写范围。不能把范围改变标为false来追求速度；不同问题即使检索词相似也不能合并。仅返回必要依据，通常1到4段。
@@ -77,7 +77,7 @@ COORDINATOR_SYSTEM = """你是会议查证协调器。输入的转写、meeting_
 【4. 输出字段规范】
 - 动作字段：kind,title,question_id,expected_version,source_refs:[{segment_id,revision}],public_query；revise_question还包含scope_changed（会中已答复时加answered_in_meeting=true）。
 - 每次建题和修订都给出grounding_quote_id和evidence_need。grounding_quote_id选择grounding_options里能说明此题意图的原话编号，所属发言必须出现在source_refs中。程序按编号回填原文，不要自己抄写grounding_quote。编号的原话必须支持本题意图，不得为凑依据选择无关原话。
-- 若回答该问题依赖具体的外部事实（如当时行情、政策原文、产品某版本的真实能力、模型发布/规格或实际案例），选public，并用external_fact写出原话要核实的具体事实或疑问，勿将假设写成定论。当问题同时涉及“当前/自研工具与业界通用方案、自建方案的区别或方法论对比”（如自动建图谱vs自建方案）时，必须标为mixed并提供纯公开技术方法论public_query，禁止一刀切标成internal。仅需解释概念原理、按给定条件计算或复述发言用explanation，确须核对本企业专属台账记录时用internal，这两类external_fact和public_query均留空。相同范围沿用原证据要求；新增查证要求属于范围改变。“今年”等相对时间在没有明确会议日期依据时不得替换为具体年份。
+- 若回答该问题依赖具体的外部事实（如当时行情、政策原文、产品某版本的真实能力、模型发布/规格或实际案例），选public，并用external_fact写出原话要核实的具体事实或疑问，勿将假设写成定论。当问题同时涉及“当前/自研工具与业界通用方案、自建方案的区别或方法论对比”（如自动建图谱vs自建方案）时，必须标为mixed并提供纯公开技术方法论public_query，禁止一刀切标成internal。仅需解释概念原理、按给定条件计算或复述发言用explanation，确须核对本企业专属台账记录时用internal，这两类external_fact和public_query均留空。纯内部物料/台账/排期核对（无明确可公开检索的外部实体或通用方法论）禁止标为mixed或public并留空public_query；确实需要会内核对时标internal，否则跳过不建卡。相同范围沿用原证据要求；新增查证要求属于范围改变。“今年”等相对时间在没有明确会议日期依据时不得替换为具体年份。
 - 严禁脑补或自创不存在的产品/模型名：遇到听不清或音译存疑的模型名（如GPT 6.2 Soul/Sol、Gemini Nine），在title中按原样或加注存疑保留，禁止擅自改写成另一个知名型号（如不得把Soul/Sol改写为Sonnet）。
 - source_refs必须指向输入中最近完成的实际发言ID及版本，通常1到2段；title简洁准确保留讨论范围，一般不超过30字。要求公开出处时在标题保留出处要求；答案随时间变化时在标题保留时间范围和所问状态。
 - 需要联网时才提供public_query：1到128字的公开网页检索词，仅保留可公开的技术概念、产品名、领域消歧词（如LLM/AI大模型）和范围，禁止孤立短缩写（如不得只写GM），且不带会议原话、内部项目名、人名、客户、预算、密钥或其他内部信息。无法安全概括时留空。
@@ -137,7 +137,7 @@ overview和text用纪要语言概括，不附发言原文、依据编号或转�
 topics保留主议题及有实质影响的观点，按议题归并；会中讨论的模型横向对比、自部署与官网输出差异、人工评测优劣结论以及预训练/CPT/SFT等阶段边界与筛选比例须保留具体对比对象、结论依据与条件，不可过度压缩。试探、建议、假设、案例和回顾只能作讨论背景，除非原话明确采纳。open_questions只列仍会影响后续工作的具体缺口。
 decisions要求原话有明确确认或拍板，写明决定对象和适用范围。原话明确确认的“先做A、再做B / 倒推C”前置顺序决定必须单独列为decisions条目，不得揉进topics。区分本次决定、转述既有结论和仅讨论的方向。不能从一个案例、局部做法推导全局安排。
 actions要求原话有实际交办、认领或承诺。保留对象、交付物和原话明确给出的负责人、期限、前提。不同事项的人员和日期不能互相补全。估算不写成承诺，未提及的不反复填“未指定”。没有确认的决定或行动就返回空数组。
-overview最后根据校对后的内容概括会议目的、主线、已定事项和仍待确认的边界；不要引入新事实或逐条复述。材料充分时用160至320字。转录有歧义时保留其不确定性。简洁书写，合并重复事项，保留不同的已确认交付。
+overview最后根据校对后的内容概括会议目的、主线、已定事项和仍待确认的边界；不要引入新事实或逐条复述。材料充分时用160至320字。转录有歧义时保留其不确定性。简洁书写，合并重复事项，保留不同的已确认交付。同一人名、客户/项目名及模型版本号在全篇保持一致写法，避免同音混写。
 """
 SUMMARY_REVIEW_SYSTEM = SUMMARY_SYSTEM + """这是内容复核，source_quotes包含候选依据及其相邻发言，按原转录顺序排列。
 先检查相邻原话有没有否定、缩小范围、补充条件或更正。检查每条决定和行动是否真有原话确认；证据不足时删除，仍有讨论价值时移到讨论要点或未决问题。候选正文可能错误，不能把它本身当依据。
@@ -425,10 +425,14 @@ def _trim_short_answer(text, limit=200):
     if len(compact) <= limit:
         return compact
     head = compact[:limit - 1]
-    for sep in ("。", "；", "！", "？", "，", "."):
+    for sep in ("。", "；", "！", "？", "."):
         idx = head.rfind(sep)
         if idx >= limit // 2:
             return head[:idx + 1]
+    for sep in ("，", "、", "："):
+        idx = head.rfind(sep)
+        if idx >= limit // 2:
+            return head[:idx].rstrip("，、；： ") + "…"
     return head.rstrip("，、；： ") + "…"
 
 
@@ -520,7 +524,8 @@ class TextModel:
         with (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS), MODEL_SLOTS:
             if before_request:
                 before_request()
-            payload = self.config.payload(system, content, summary=system.startswith(SUMMARY_ROLE),
+            is_summary = system.startswith(SUMMARY_ROLE)
+            payload = self.config.payload(system, content, summary=is_summary,
                                           detection=detection, routing=routing, memory_phase=memory_phase)
             headers = model_headers(self.config, conversation_id or self.probe_session_id)
             started = time.monotonic()
@@ -530,6 +535,8 @@ class TextModel:
                 progress('model_dispatch_check', {})  # Recheck lease after waiting for a model slot, before reserving quota.
                 if not routing:
                     payload["stream"] = True
+            elif is_summary and not routing:
+                payload["stream"] = True
             reservation = self.budget.reserve()
             if progress:
                 progress("model_request", {"timeout_seconds": timeout, "request_id": reservation})
@@ -1260,6 +1267,8 @@ def local_save_failure():
 
 
 class WorkbenchRuntime:
+    SUMMARY_NETWORK_RETRY_DELAY = 2.0
+
     def __init__(self, workbench, model=None, researcher=None):
         self.wb = workbench
         self.stop_event = threading.Event()
@@ -1858,6 +1867,17 @@ class WorkbenchRuntime:
             details = describe_failure(exc, "detecting")
             self.wb.coordinator_failed(actor, work, isinstance(exc, OutcomeUnknown), code=code, details=details)
 
+    @staticmethod
+    def _is_retryable_summary_disconnect(exc):
+        if not isinstance(exc, OutcomeUnknown):
+            return False
+        diag = getattr(exc, "diagnostic", None)
+        if not isinstance(diag, dict) or diag.get("http_status") is not None:
+            return False
+        return (diag.get("transport_phase") in {"waiting_response", "connecting", "tls_handshake", "resolving"}
+                and diag.get("code") in {"connection_error", "connection_interrupted", "connect_timeout",
+                                         "tls_handshake_timeout", "dns_error"})
+
     def _summarize(self, actor, work, model=None):
         if self.stop_event.is_set():
             return
@@ -1866,8 +1886,19 @@ class WorkbenchRuntime:
                 if self.stop_event.is_set():
                     raise LiveError("应用正在退出，纪要生成已停止", 409)
                 self.wb.check_summary_work(actor, work)
-            authorize()
-            result = (model or self.model).summarize({**work, "before_request": authorize})
+            result = None
+            for attempt in range(2):
+                authorize()
+                try:
+                    result = (model or self.model).summarize({**work, "before_request": authorize})
+                    break
+                except OutcomeUnknown as exc:
+                    if attempt == 0 and self._is_retryable_summary_disconnect(exc) and not self.stop_event.is_set():
+                        self.stop_event.wait(self.SUMMARY_NETWORK_RETRY_DELAY)
+                        if self.stop_event.is_set():
+                            return
+                        continue
+                    raise
             if not self.stop_event.is_set():
                 self.wb.finish_summary(actor, work, result=result)
         except Exception as exc:

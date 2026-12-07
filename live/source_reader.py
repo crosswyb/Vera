@@ -335,10 +335,20 @@ def _canonical_paper_key(source):
 
 _MULTILANG_PATH_RE = re.compile(r"^/(?:zh(?:-[a-z]{2,4})?|en(?:-[a-z]{2,4})?|ja|ko)(?=/|$)")
 _DOC_SUFFIX_RE = re.compile(r"(?:/index\.html?|\.(?:md|html?))/?$")
+_CHANNEL_SUBDOMAINS = frozenset({"server", "news", "tech", "cloud", "ai", "article", "blog", "wap", "3g"})
+_HYPHEN_DIGIT_SLUG_RE = re.compile(r"([a-z])-(\d)")
+
+
+def _strip_locale_segments(path):
+    while True:
+        updated = _MULTILANG_PATH_RE.sub("", path)
+        if updated == path:
+            return path
+        path = updated
 
 
 def _canonical_source_key(source):
-    """Build a canonical deduplication key across paper mirrors, locales, mobile prefixes, and doc suffixes."""
+    """Build a canonical deduplication key across paper mirrors, locales, mobile/channel prefixes, and doc suffixes."""
     paper_key = _canonical_paper_key(source)
     if paper_key:
         return paper_key
@@ -354,12 +364,20 @@ def _canonical_source_key(source):
             host = host[len(prefix):]
             break
     path = (parsed.path or "").lower()
-    while True:
-        updated = _MULTILANG_PATH_RE.sub("", path)
-        if updated == path:
-            break
-        path = updated
+    if host in {"help.aliyun.com", "alibabacloud.com"} and (
+        host == "help.aliyun.com" or path == "/help" or path.startswith("/help/")
+    ):
+        host = "help.aliyun.com"
+        if path == "/help" or path.startswith("/help/"):
+            path = path[5:] or "/"
+        path = _strip_locale_segments(path)
+    else:
+        path = _strip_locale_segments(path)
+        parts = host.split(".")
+        if len(parts) >= 3 and parts[0] in _CHANNEL_SUBDOMAINS and re.search(r"/\d{4,}", path):
+            host = ".".join(parts[1:])
     path = _DOC_SUFFIX_RE.sub("", path).rstrip("/")
+    path = _HYPHEN_DIGIT_SLUG_RE.sub(r"\1\2", path)
     return f"url:{host}{path}"
 
 

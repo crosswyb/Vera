@@ -910,6 +910,182 @@ class Build70EvalFixesTest(unittest.TestCase):
         self.assertEqual(len([u for u in urls if "bedrock" in u]), 1)
         self.assertTrue(any("github.com" in u for u in urls))
 
+    def test_v13_summary_enables_stream_and_retries_once_on_waiting_response_disconnect(self):
+        from live.workbench_runtime import OutcomeUnknown, WorkbenchRuntime
+
+        class _FakeResponse:
+            status_code = 200
+            headers = {"Content-Type": "text/event-stream"}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def iter_content(self, chunk_size=None):
+                return iter([b'data: {"choices":[{"index":0,"delta":{"content":"{\\"ok\\":true}"},"finish_reason":"stop"}]}\n\n', b"data: [DONE]\n\n"])
+
+        captured_payloads = []
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            model = TextModel(
+                ModelBudget(root / "budget.sqlite3", limit=20),
+                ModelService(provider="openai_compatible", base_url="https://api.example.com/v1", api_key="sk-fixture-1234", name="deepseek-chat"),
+            )
+            fake_session = Mock()
+            fake_session.post.side_effect = lambda url, headers=None, json=None, **kw: (captured_payloads.append(json), _FakeResponse())[1]
+            with patch.object(model.sessions, "acquire") as acquire:
+                acquire.return_value.__enter__.return_value = fake_session
+                result = model.call(SUMMARY_SYSTEM, {"meeting_title": "周会"})
+            self.assertEqual(result, {"ok": True})
+            self.assertTrue(captured_payloads[0]["stream"])
+            model.close()
+
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": False, "debounce_seconds": 0},
+            })
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(
+                title="V13 测试", data_scope="real", permissions=MeetingPermissions(model=True)
+            ))["id"]
+            wb.utterance(owner, mid, Utterance(text="我们决定先完成本机验证，下周发布。"))
+            wb.control(owner, mid, "end")
+            work = wb.summary_work(agent)
+            seg_ref = {"segment_id": work["segments"][0]["id"], "revision": work["segments"][0]["revision"]}
+            summary_ok = {
+                "overview": "会议明确先完成本机验证再发布。",
+                "topics": [{"text": "验证与发布节奏。", "source_refs": [seg_ref]}],
+                "decisions": [{"text": "先完成本机验证。", "source_refs": [seg_ref]}],
+                "actions": [],
+                "open_questions": [],
+            }
+            disconnect = OutcomeUnknown(diagnostic={"code": "connection_error", "transport_phase": "waiting_response", "http_status": None})
+            stub_model = Mock()
+            stub_model.summarize.side_effect = [disconnect, summary_ok]
+            runtime = WorkbenchRuntime(wb, model=stub_model)
+            runtime.SUMMARY_NETWORK_RETRY_DELAY = 0.0
+            try:
+                runtime._summarize(agent, work, model=stub_model)
+            finally:
+                runtime.close()
+            self.assertEqual(stub_model.summarize.call_count, 2)
+            self.assertEqual(wb.snapshot(owner, mid)["meeting"]["summary"]["state"], "completed")
+
+            # Do not auto-retry when HTTP response already started (receiving phase or http_status present)
+            wb2_mid = wb.create(owner, NewMeeting(
+                title="V13 不重试", data_scope="real", permissions=MeetingPermissions(model=True)
+            ))["id"]
+            wb.utterance(owner, wb2_mid, Utterance(text="先核对方案再定时间。"))
+            wb.control(owner, wb2_mid, "end")
+            work2 = wb.summary_work(agent)
+            receiving_err = OutcomeUnknown(diagnostic={"code": "connection_interrupted", "transport_phase": "receiving", "http_status": 200})
+            stub_model2 = Mock()
+            stub_model2.summarize.side_effect = receiving_err
+            runtime2 = WorkbenchRuntime(wb, model=stub_model2)
+            runtime2.SUMMARY_NETWORK_RETRY_DELAY = 0.0
+            try:
+                runtime2._summarize(agent, work2, model=stub_model2)
+            finally:
+                runtime2.close()
+            self.assertEqual(stub_model2.summarize.call_count, 1)
+            self.assertEqual(wb.snapshot(owner, wb2_mid)["meeting"]["summary"]["state"], "outcome_unknown")
+
+    def test_v06_rolling_defined_terms_blocks_colloquial_chinese_phrases(self):
+        from live.workbench import Workbench
+
+        meeting = {"rolling_state": {}}
+        work = {
+            "meeting": {"coordinator_cursor": 0},
+            "segments": [
+                {"id": "s1", "event_seq": 1, "text": "不是不是我我的意思是说这些东西限制的只是平台能力。"},
+                {"id": "s2", "event_seq": 2, "text": "块怎么改这个模块怎么不可能这个事意思是你自己研究出来。"},
+                {"id": "s3", "event_seq": 3, "text": "AICC是指人工智能能力中心。"},
+                {"id": "s4", "event_seq": 4, "text": "高价值问题定义为需要跨文档核对的问题。"},
+                {"id": "s5", "event_seq": 5, "text": "RAGFlow简称RF。"},
+            ],
+        }
+        Workbench._update_rolling_state(meeting, work, [])
+        terms = meeting["rolling_state"].get("defined_terms", {})
+        self.assertNotIn("不是不是我我的", terms)
+        self.assertNotIn("块怎么改这个模块怎么不可能这个事", terms)
+        self.assertEqual(terms.get("AICC"), "人工智能能力中心")
+        self.assertEqual(terms.get("高价值问题"), "需要跨文档核对的问题")
+        self.assertEqual(terms.get("RF"), "RAGFlow")
+
+    def test_v14_short_answer_sentence_trim_internal_mixed_downgrade_and_gb_candidate_fallback(self):
+        from live.original_evidence import infer_candidate_standard
+        from live.workbench_runtime import _trim_short_answer
+
+        # _trim_short_answer cuts cleanly at sentence boundaries without dangling clauses
+        long_text = "百炼 Evolution 提供观测与评测闭环，覆盖轨迹分析、多模态打分与 Prompt 优化。" * 3 + "需要先确认你们指的是该产品，还是通用业界体系。"
+        trimmed = _trim_short_answer(long_text, limit=180)
+        self.assertLessEqual(len(trimmed), 180)
+        self.assertTrue(trimmed.endswith("。") or trimmed.endswith("…"))
+        self.assertFalse(trimmed.endswith("需要先"))
+
+        # Internal material check marked mixed with empty public_query downgrades to internal (no needs_query deadlock)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            })
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(
+                title="V14 内部核对", data_scope="real",
+                permissions=MeetingPermissions(model=True, search=True, auto_search=True),
+            ))["id"]
+            wb.utterance(owner, mid, Utterance(text="请核对本公司内部平台目前的部署进度与内部台账核对情况。"))
+            work = wb.coordinator_work(agent)
+            seg = work["segments"][-1]
+            wb.commit_decisions(agent, work, Decisions(actions=[{
+                "kind": "create_question",
+                "title": "本公司内部平台目前部署进度核对",
+                "evidence_need": "mixed",
+                "public_query": "",
+                "source_refs": [{"segment_id": seg["id"], "revision": seg["revision"]}],
+                "grounding_quote": seg["text"],
+            }]))
+            q = wb.snapshot(owner, mid)["questions"][0]
+            self.assertEqual(q["evidence_need"], "internal")
+            self.assertNotEqual(q["state"], "needs_query")
+
+        # infer_candidate_standard recovers unique dated GB standard from third-party standard info sites
+        target = {"kind": "standard", "identifier": "", "section": "", "issuer": ""}
+        sources = [{
+            "url": "https://www.gb-gbt.com/PDF/Chinese.aspx/GBT45288.2-2025",
+            "title": "GB/T 45288.2-2025 人工智能 大模型 评测指标与要求",
+            "text": "国家标准 GB/T 45288.2-2025 规定了大模型输出格式与评测指标。",
+            "read_status": "read",
+        }]
+        candidate_id, matched = infer_candidate_standard(target, sources)
+        self.assertEqual(candidate_id, "GB/T 45288.2-2025")
+        self.assertEqual(len(matched), 1)
+
+    def test_v09_canonical_source_key_dedups_aliyun_pc_mobile_and_hyphen_slug_variants(self):
+        from live.source_reader import _canonical_source_key
+
+        self.assertEqual(
+            _canonical_source_key({"url": "https://help.aliyun.com/zh/model-studio/agentcore-overview"}),
+            _canonical_source_key({"url": "https://www.alibabacloud.com/help/en/model-studio/agentcore-overview"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://server.it168.com/a2026/0510/123456.shtml"}),
+            _canonical_source_key({"url": "https://m.it168.com/a2026/0510/123456.shtml"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://orcarouter.ai/blog/qwen4-35b-a3b-vs-qwen-4-27b"}),
+            _canonical_source_key({"url": "https://orcarouter.ai/blog/qwen-4-35b-a3b-vs-qwen4-27b"}),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -55,7 +55,28 @@ _ROLLING_TERM_STOPWORDS = frozenset({
     "因为", "但是", "不过", "如果", "比如", "现在", "目前", "今天", "刚才", "后面",
     "前面", "时候", "地方", "意思", "做法", "方式", "步骤", "状态", "条件", "前提",
 })
-_ROLLING_CJK_STOP_PREFIXES = tuple("这那一二三四第就也还都只把被给对跟在从向用")
+_ROLLING_CJK_STOP_PREFIXES = tuple("这那一二三四第就也还都只把被给对跟在从向用要能会可不没说看做让想块")
+_ROLLING_COLLOQUIAL_SUBSTRINGS = (
+    "怎么", "不可能", "这个", "那个", "不是", "就是", "我的", "你的", "他的",
+    "什么", "为啥", "啥", "吗", "呢", "吧", "啊", "呀", "嘛", "了",
+    "其实", "然后", "所以", "如果", "因为", "但是", "不过", "你说的", "我说的",
+)
+
+
+def _is_valid_rolling_term(term, marker=""):
+    if not term or term.lower() in _ROLLING_TERM_STOPWORDS:
+        return False
+    if any(sub in term for sub in _ROLLING_COLLOQUIAL_SUBSTRINGS):
+        return False
+    if re.search(r"(.)\1{2,}", term) or re.search(r"([\u4e00-\u9fff]{2})\1", term):
+        return False
+    has_ascii = any("a" <= c.lower() <= "z" for c in term)
+    if not has_ascii:
+        if len(term) > 8 or term.startswith(_ROLLING_CJK_STOP_PREFIXES):
+            return False
+        if marker == "意思是" and (len(term) > 6 or "的" in term):
+            return False
+    return True
 
 
 def coordinator_lane(meeting):
@@ -1978,13 +1999,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if decision.kind in {"create_question", "candidate"}:
                 query = decision.public_query if m["data_scope"] == "synthetic" or m.get("permissions", {}).get("auto_search") else ""
                 evidence_need = decision.evidence_need
+                probe = {"title": decision.title, "grounding_quote": getattr(decision, "grounding_quote", "")}
                 promote_mixed = (
                     evidence_need == "internal"
-                    and is_open_methodology_comparison({"title": decision.title, "grounding_quote": getattr(decision, "grounding_quote", "")})
+                    and is_open_methodology_comparison(probe)
                     and (bool(query) or (m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search")) or m["data_scope"] == "synthetic")
                 )
                 if promote_mixed:
                     evidence_need = "mixed"
+                elif evidence_need == "mixed" and not query and needs_internal_records(probe) and not is_open_methodology_comparison(probe):
+                    evidence_need = "internal"
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
                     evidence_need=evidence_need, grounding=grounding, defer_research=decision.defer_research)
@@ -2101,14 +2125,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         new_segs = [s for s in work.get("segments", []) if s.get("is_new", s.get("event_seq", cursor + 1) > cursor)]
         for seg in new_segs:
             txt = (seg.get("text") or "").strip()
-            for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(?:是指|指的是|定义为|全称是|意思是)\s*([^\s，。；！？]{2,24})", txt):
-                term = match.group(1).strip()
-                if term.lower() in _ROLLING_TERM_STOPWORDS or (not any("a" <= c.lower() <= "z" for c in term) and term.startswith(_ROLLING_CJK_STOP_PREFIXES)):
+            for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(是指|指的是|定义为|全称是|意思是)\s*([^\s，。；！？]{2,24})", txt):
+                term, marker = match.group(1).strip(), match.group(2)
+                if not _is_valid_rolling_term(term, marker):
                     continue
-                terms[term] = match.group(2)
+                terms[term] = match.group(3)
             for match in re.finditer(r"([^\s，。；！？]{2,14})(?:简称|缩写为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})", txt):
                 term = match.group(2).strip()
-                if term.lower() in _ROLLING_TERM_STOPWORDS or (not any("a" <= c.lower() <= "z" for c in term) and term.startswith(_ROLLING_CJK_STOP_PREFIXES)):
+                if not _is_valid_rolling_term(term):
                     continue
                 terms[term] = match.group(1)
             if any(marker in txt for marker in ("决定", "确定在", "定在", "最终采用", "结论是", "确认使用")):
