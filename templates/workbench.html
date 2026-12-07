@@ -748,9 +748,17 @@
     <h2 id="summary-revision-title">修订纪要</h2>
     <div id="summary-revision-choice"><label for="summary-revision-select">段落</label><select id="summary-revision-select"></select></div>
     <p id="summary-revision-context" class="query-context"></p>
-    <div id="summary-revision-field"><label for="summary-revision-text">修订内容</label><textarea id="summary-revision-text" rows="4" maxlength="1200"></textarea><p id="summary-revision-help" class="field-help">只写你确认的改动。Vera 会把这段修订作为会后学习的依据。</p></div>
+    <div id="summary-revision-field">
+      <label for="summary-revision-text">修订内容</label>
+      <textarea id="summary-revision-text" rows="5" maxlength="1200"></textarea>
+      <p id="summary-revision-help" class="field-help">已预填当前段落内容，可直接修改需要调整的字词。Vera 会把这段修订作为会后学习的依据。</p>
+      <div id="summary-revision-diff-wrap" class="summary-revision-diff-wrap" hidden>
+        <div class="summary-revision-diff-head"><span>改动对比</span><span id="summary-revision-diff-status" class="muted"></span></div>
+        <div id="summary-revision-diff" class="summary-revision-diff" aria-live="polite"></div>
+      </div>
+    </div>
     <p id="summary-revision-error" class="error-text" role="alert"></p>
-    <div class="dialog-actions"><button type="button" data-close-dialog="summary-revision-dialog">关闭</button><button id="summary-revision-withdraw" type="button" hidden>撤回修订</button><button id="summary-revision-save" type="submit" class="primary">保存修订</button></div>
+    <div class="dialog-actions"><button id="summary-revision-restore" type="button" class="quiet-button summary-revision-restore" hidden>恢复原文</button><button type="button" data-close-dialog="summary-revision-dialog">关闭</button><button id="summary-revision-withdraw" type="button" hidden>撤回修订</button><button id="summary-revision-save" type="submit" class="primary">保存修订</button></div>
   </form></dialog>
   <dialog id="question-dialog" aria-labelledby="question-dialog-heading"><form id="question-form"><h2 id="question-dialog-heading">添加查证问题</h2><label for="question-input">想查证什么？</label><textarea id="question-input" rows="4" maxlength="300" required placeholder="例如：当前对工作流有哪些解释？请给出可靠来源和适用范围。"></textarea><div id="new-query-wrap" hidden><label for="new-public-query">可公开的搜索词</label><input id="new-public-query" maxlength="128" placeholder="工作流 定义 智能体"><p class="field-help">仅填写允许外发的内容。</p><label><input id="new-force-web" type="checkbox"> 本次必须联网查证</label></div><p id="question-dialog-context" class="field-help"></p><p id="question-dialog-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="question-dialog">取消</button><button id="question-submit" class="primary">开始查证</button></div></form></dialog>
   <dialog id="search-query-dialog" aria-labelledby="search-query-heading"><form id="search-query-form"><h2 id="search-query-heading">公开检索词</h2><p id="search-query-context" class="query-context"></p><label for="public-query-input">允许发送到搜索服务的内容</label><textarea id="public-query-input" rows="3" maxlength="128" required placeholder="使用可公开的表述"></textarea><p id="search-query-error" class="error-text" role="alert"></p><div class="dialog-actions"><button type="button" data-close-dialog="search-query-dialog">取消</button><button id="search-query-submit" class="primary">用此词联网查证</button></div></form></dialog>

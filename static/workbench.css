@@ -4,7 +4,7 @@
   --text:#1b242d;--body-ink:#34414d;--muted:#5e6b77;--source-ink:#647380;
   --line:#e0e5eb;--border:#cbd3da;--accent:#275b9e;--accent-ink:#21568f;
   --on-accent:#fff;--selection:#e8f0fb;--danger:#a23838;--on-danger:#fff;--danger-bg:#fdf0ee;
-  --warning:#855c18;--warning-bg:#fbf4e5;--success:#266947;--record:#cd5242;--radius:6px;
+  --warning:#855c18;--warning-bg:#fbf4e5;--success:#266947;--success-bg:#edf7f2;--record:#cd5242;--radius:6px;
 }
 :root[data-theme=dark]{
     color-scheme:dark;
@@ -12,7 +12,7 @@
     --text:#f0f2f0;--body-ink:#dce1df;--muted:#a2aeac;--source-ink:#a4b1b4;
     --line:#353d41;--border:#505a60;--accent:#8cb5e8;--accent-ink:#a4c7f3;
     --on-accent:#101924;--selection:#25354b;--danger:#ffaaa3;--on-danger:#181e26;--danger-bg:#382322;
-    --warning:#eac17d;--warning-bg:#332d20;--success:#94d2ac;--record:#ff9b8e;
+    --warning:#eac17d;--warning-bg:#332d20;--success:#94d2ac;--success-bg:#1b2d25;--record:#ff9b8e;
 }
 *{box-sizing:border-box}
 body{margin:0;background:var(--surface);color:var(--text);font:15px/1.6 -apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Segoe UI",sans-serif;-webkit-font-smoothing:antialiased}
@@ -761,3 +761,21 @@ button.prefs-step { display:flex; align-items:center; justify-content:space-betw
 .update-download progress { flex:1 1 180px; min-width:0; max-width:320px; height:8px; accent-color:var(--accent); }
 #update-release-notes { margin-top:16px; }
 #update-notes { font:inherit; white-space:pre-wrap; overflow-wrap:anywhere; margin:12px 0 0; }
+#summary-revision-dialog { width:min(560px, calc(100vw - 32px)); }
+#summary-revision-context:empty { display:none; }
+.summary-revision-diff-wrap { margin-top:14px; }
+.summary-revision-diff-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:6px; font-size:12px; color:var(--muted); }
+.summary-revision-diff {
+  padding:10px 12px; border:1px solid var(--line); border-radius:var(--radius);
+  background:var(--panel); color:var(--body-ink); font-size:13.5px; line-height:1.75;
+  max-height:140px; overflow-y:auto; overflow-wrap:anywhere;
+}
+.summary-revision-diff del {
+  background:var(--danger-bg); color:var(--danger); text-decoration:line-through;
+  padding:1px 3px; border-radius:3px; margin:0 1px;
+}
+.summary-revision-diff ins {
+  background:var(--success-bg); color:var(--success); text-decoration:none; font-weight:550;
+  padding:1px 3px; border-radius:3px; border-bottom:1.5px solid var(--success); margin:0 1px;
+}
+.summary-revision-restore { margin-right:auto; padding-inline:6px; }

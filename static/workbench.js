@@ -537,6 +537,88 @@
     return summaryRevisionSession === session && $('summary-revision-dialog').open
       && state.authGeneration === session.authGeneration;
   }
+  function tokenizeSummaryDiff(value) {
+    return String(value || '').match(/[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*|\s+|[\u4e00-\u9fff]|./g) || [];
+  }
+  function computeSummaryDiff(oldText, newText) {
+    if (oldText === newText) return [{op:'eq', text:oldText}];
+    const a = tokenizeSummaryDiff(oldText);
+    const b = tokenizeSummaryDiff(newText);
+    let start = 0;
+    while (start < a.length && start < b.length && a[start] === b[start]) start += 1;
+    let endA = a.length - 1;
+    let endB = b.length - 1;
+    while (endA >= start && endB >= start && a[endA] === b[endB]) { endA -= 1; endB -= 1; }
+    const prefix = a.slice(0, start).map(token => ({op:'eq', text:token}));
+    const suffix = a.slice(endA + 1).map(token => ({op:'eq', text:token}));
+    const midA = a.slice(start, endA + 1);
+    const midB = b.slice(start, endB + 1);
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({length: m + 1}, () => new Uint16Array(n + 1));
+    for (let i = m - 1; i >= 0; i -= 1) {
+      for (let j = n - 1; j >= 0; j -= 1) {
+        dp[i][j] = midA[i] === midB[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    const midOps = [];
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) { midOps.push({op:'eq', text:midA[i]}); i += 1; j += 1; }
+      else if (dp[i + 1][j] >= dp[i][j + 1]) { midOps.push({op:'del', text:midA[i]}); i += 1; }
+      else { midOps.push({op:'ins', text:midB[j]}); j += 1; }
+    }
+    while (i < m) { midOps.push({op:'del', text:midA[i]}); i += 1; }
+    while (j < n) { midOps.push({op:'ins', text:midB[j]}); j += 1; }
+    const merged = [];
+    for (const part of [...prefix, ...midOps, ...suffix]) {
+      const prev = merged[merged.length - 1];
+      if (prev && prev.op === part.op) prev.text += part.text;
+      else merged.push({...part});
+    }
+    return merged;
+  }
+  function renderSummaryDiff(container, oldText, newText) {
+    container.replaceChildren();
+    if (oldText.trim() === newText.trim()) {
+      container.append(element('span', 'muted', '尚未改动。直接在上方输入框修改需要调整的字词即可。'));
+      return;
+    }
+    for (const part of computeSummaryDiff(oldText, newText)) {
+      if (part.op === 'del') container.append(element('del', '', part.text));
+      else if (part.op === 'ins') container.append(element('ins', '', part.text));
+      else container.append(document.createTextNode(part.text));
+    }
+  }
+  function syncSummaryRevisionDiff() {
+    const session = summaryRevisionSession;
+    if (!session?.editing) return;
+    const row = session.options.get($('summary-revision-select').value);
+    const field = $('summary-revision-text');
+    const existing = row && typeof row.current_basis === 'boolean';
+    const staleExisting = existing && !row.current_basis;
+    const diffWrap = $('summary-revision-diff-wrap');
+    const restore = $('summary-revision-restore');
+    if (!row || staleExisting) {
+      diffWrap.hidden = true;
+      $('summary-revision-diff').replaceChildren();
+      text($('summary-revision-diff-status'), '');
+      restore.hidden = true;
+      restore.disabled = true;
+      $('summary-revision-save').disabled = true;
+      return;
+    }
+    const baseline = row.text || '';
+    const current = field.value;
+    const changed = current.trim() !== baseline.trim();
+    diffWrap.hidden = false;
+    renderSummaryDiff($('summary-revision-diff'), baseline, current);
+    text($('summary-revision-diff-status'), changed ? '已改动' : '未改动');
+    restore.hidden = false;
+    restore.disabled = session.busy || current === baseline;
+    $('summary-revision-save').disabled = session.busy || field.readOnly || !current.trim() || !changed;
+  }
   function syncSummaryRevisionSelection() {
     const session = summaryRevisionSession;
     if (!session?.editing) return;
@@ -544,20 +626,26 @@
     const row = session.options.get(select.value);
     const field = $('summary-revision-text');
     const existing = row && typeof row.current_basis === 'boolean';
+    const staleExisting = Boolean(existing && !row.current_basis);
     select.disabled = session.busy || !session.options.size;
     $('summary-revision-field').hidden = !row;
-    text($('summary-revision-context'), existing ? (row.current_basis ? '' : '原话已更正。这段旧修订已暂停使用，可在这里撤回。')
-      : row?.text || (session.busy ? '正在读取纪要…' : '当前没有可修订的纪要段落。'));
-    field.value = existing ? row.text : '';
-    field.readOnly = Boolean(session.busy || existing && !row.current_basis);
+    text($('summary-revision-context'), !row
+      ? (session.busy ? '正在读取纪要…' : '当前没有可修订的纪要段落。')
+      : (staleExisting ? '原话已更正。这段旧修订已暂停使用，可在这里撤回。' : ''));
+    field.value = row ? row.text : '';
+    field.readOnly = Boolean(session.busy || staleExisting);
     $('summary-revision-withdraw').hidden = !existing;
     $('summary-revision-withdraw').disabled = session.busy;
-    $('summary-revision-save').disabled = !row || session.busy || field.readOnly;
+    syncSummaryRevisionDiff();
   }
   function showSummaryRevision(session) {
     summaryRevisionSession = session;
     $('summary-revision-choice').hidden = !session.editing;
     $('summary-revision-field').hidden = true;
+    $('summary-revision-diff-wrap').hidden = true;
+    $('summary-revision-diff').replaceChildren();
+    text($('summary-revision-diff-status'), '');
+    $('summary-revision-restore').hidden = true;
     $('summary-revision-save').hidden = !session.editing;
     $('summary-revision-withdraw').hidden = true;
     text($('summary-revision-title'), session.editing ? '修订纪要' : '纪要修订');
@@ -616,9 +704,13 @@
       text(errorMessage, '请填写修订内容。');
       return;
     }
+    if (!withdraw && revised === (row.text || '').trim()) {
+      text(errorMessage, '尚未改动，请修改后再保存。');
+      return;
+    }
     session.busy = true;
     text(errorMessage, '');
-    for (const id of ['summary-revision-save','summary-revision-withdraw','summary-revision-select']) $(id).disabled = true;
+    for (const id of ['summary-revision-save','summary-revision-withdraw','summary-revision-restore','summary-revision-select']) $(id).disabled = true;
     field.readOnly = true;
     try {
       await api(summaryRevisionURL(session.meetingId, row.anchor), {
@@ -634,6 +726,7 @@
         session.busy = false;
         syncSummaryRevisionSelection();
         field.value = revised;
+        syncSummaryRevisionDiff();
         text(errorMessage, error.message);
       }
     }
@@ -642,6 +735,21 @@
   $('summary-revision-select').addEventListener('change', () => {
     text($('summary-revision-error'), '');
     syncSummaryRevisionSelection();
+  });
+  $('summary-revision-text').addEventListener('input', () => {
+    text($('summary-revision-error'), '');
+    syncSummaryRevisionDiff();
+  });
+  $('summary-revision-restore').addEventListener('click', () => {
+    const session = summaryRevisionSession;
+    if (!session?.editing || session.busy || !summarySessionCurrent(session)) return;
+    const row = session.options.get($('summary-revision-select').value);
+    if (!row) return;
+    const field = $('summary-revision-text');
+    field.value = row.text || '';
+    text($('summary-revision-error'), '');
+    syncSummaryRevisionDiff();
+    field.focus();
   });
   $('summary-revision-form').addEventListener('submit', event => {
     event.preventDefault();
@@ -653,6 +761,10 @@
     summaryRevisionSession = null;
     $('summary-revision-select').replaceChildren();
     $('summary-revision-text').value = '';
+    $('summary-revision-diff-wrap').hidden = true;
+    $('summary-revision-diff').replaceChildren();
+    text($('summary-revision-diff-status'), '');
+    $('summary-revision-restore').hidden = true;
     text($('summary-revision-context'), '');
   });
   function fullSearchFromResult(query, result) {
