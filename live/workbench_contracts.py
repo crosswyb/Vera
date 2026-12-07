@@ -122,6 +122,8 @@ class NewQuestion(Contract):
 class EditQuestion(Contract):
     expected_version: int = Field(ge=1)
     title: str = Field(min_length=1, max_length=300)
+    public_query: str = Field(default="", max_length=128)
+    web_search_requested: bool = False
 
 
 class QuestionAction(Contract):
@@ -233,7 +235,7 @@ class SummaryPoint(Contract):
 
 class SummaryDraftPoint(Contract):
     text: str = Field(min_length=1, max_length=1200)
-    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=4)
+    evidence_ids: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=12)
 
 
 SummaryItem = TypeVar("SummaryItem", SummaryPoint, SummaryDraftPoint)
@@ -311,6 +313,10 @@ class SearchDecision(Contract):
         if self.route == "direct" and not (self.short_answer.strip() and self.answer.strip()):
             raise ValueError("direct requires short_answer and answer")
         return self
+
+
+class PublicQueryDraft(Contract):
+    public_query: str = Field(default="", max_length=128)
 
 
 class AnalysisItem(Contract):

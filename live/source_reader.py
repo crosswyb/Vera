@@ -22,7 +22,7 @@ from live.provider_settings import loopback_url, normalize_base_url
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.model_transport import ModelSessions, model_http_error
-from live.original_evidence import official_source, target_for
+from live.original_evidence import infer_candidate_standard, official_source, related_standard_sources, target_for
 from live.workbench_contracts import ResearchAnswer
 
 
@@ -46,6 +46,10 @@ def source_url(url):
 
 class SearchOutcomeUnknown(RequestOutcomeUnknown):
     pass
+
+
+class PublicQueryRequired(ValueError):
+    """Raised when a safe public query cannot be produced automatically."""
 
 
 class SearchHTTP:
@@ -267,13 +271,16 @@ def select_relevant_quotes(question, options, *, max_quotes=18, max_chars=6500):
             score += 0.3
         scored.append((score, -idx, opt))
 
-    # Reserve at least top 2 spans per source first so no source is starved, then fill by global score.
+    # Reserve at least top 2 positive-relevance spans per source first so no relevant source is starved,
+    # while skipping zero-relevance pollution spans from guaranteed slots.
     chosen, seen_ids, total_chars = [], set(), 0
     by_source = {}
     for score, neg_idx, opt in sorted(scored, reverse=True):
         by_source.setdefault(opt["source_id"], []).append((score, neg_idx, opt))
     for sid in dict.fromkeys(o["source_id"] for o in options):
-        for _, _, opt in by_source.get(sid, [])[:2]:
+        for score, _, opt in by_source.get(sid, [])[:2]:
+            if score <= 0:
+                continue
             if len(chosen) >= max_quotes or total_chars + len(opt["quote"]) > max_chars:
                 break
             chosen.append(opt)
@@ -296,31 +303,110 @@ _HIGH_AUTHORITY_DOMAINS = (
     ".gov.cn", ".gov", ".edu.cn", ".edu", "samr.gov.cn", "iso.org", "rfc-editor.org",
     "w3.org", "ietf.org", "python.org", "github.com", "help.aliyun.com", "api-docs.deepseek.com",
     "platform.openai.com", "developer.apple.com", "docs.", "api-docs.",
+    "huggingface.co", "arxiv.org", "vllm.ai", "open.bigmodel.cn", "bigmodel.cn",
+    "qwenlm.github.io", "qwen.ai", "anthropic.com", "openai.com", "deepmind.google",
+    "ai.google.dev", "deepseek.com", "modelscope.cn", "openreview.net", "pytorch.org",
 )
 _LOW_AUTHORITY_DOMAINS = (
     "wenku.", "seo-blog.", "content-farm", "baike.", "sohu.com", "baijiahao.", "360doc.",
+    "csdn.net", "zhihu.com", "jianshu.com", "cnblogs.com", "jb51.net", "oschina.net",
+    "51cto.com", "iteye.com", "segmentfault.com", "chinadongda.com", "investor.",
+)
+
+_ARXIV_ID_RE = re.compile(
+    r"(?:arxiv\.org/(?:abs|pdf|html)/|ar5iv\.labs\.arxiv\.org/(?:abs|html)/|"
+    r"bytez\.com/docs/arxiv/|huggingface\.co/papers/)(\d{4}\.\d{4,5})(?:v\d+)?",
+    re.I,
 )
 
 
+def _is_low_authority_url(url):
+    host = urlsplit((url or "").lower()).hostname or ""
+    return any(token in host for token in _LOW_AUTHORITY_DOMAINS)
+
+
+def _canonical_paper_key(source):
+    url = (source.get("url") or "").strip()
+    match = _ARXIV_ID_RE.search(url)
+    if match:
+        return "arxiv:" + match.group(1)
+    return ""
+
+
+_MULTILANG_PATH_RE = re.compile(r"^/(?:(?:zh|en|ja|ko|de|fr|es|pt|ru|it)(?:[-_][a-z]{2,4})?)(?=/|$)")
+_DOC_SUFFIX_RE = re.compile(r"(?:/index\.html?|\.(?:md|html?))/?$")
+_CHANNEL_SUBDOMAINS = frozenset({"server", "news", "tech", "cloud", "ai", "article", "blog", "wap", "3g"})
+_HYPHEN_DIGIT_SLUG_RE = re.compile(r"([a-z])-(\d)")
+
+
+def _strip_locale_segments(path):
+    while True:
+        updated = _MULTILANG_PATH_RE.sub("", path)
+        if updated == path:
+            return path
+        path = updated
+
+
+def _canonical_source_key(source):
+    """Build a canonical deduplication key across paper mirrors, locales, mobile/channel prefixes, and doc suffixes."""
+    paper_key = _canonical_paper_key(source)
+    if paper_key:
+        return paper_key
+    url = (source.get("url") or "").strip()
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    if host == "docs.aws.eu":
+        host = "docs.aws.amazon.com"
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix) and "." in host[len(prefix):]:
+            host = host[len(prefix):]
+            break
+    path = re.sub(r"/+", "/", (parsed.path or "").lower())
+    if host in {"help.aliyun.com", "alibabacloud.com"} and (
+        host == "help.aliyun.com" or path == "/help" or path.startswith("/help/")
+    ):
+        host = "help.aliyun.com"
+        if path == "/help" or path.startswith("/help/"):
+            path = path[5:] or "/"
+        path = _strip_locale_segments(path)
+    else:
+        path = _strip_locale_segments(path)
+        parts = host.split(".")
+        if len(parts) >= 3 and parts[0] in _CHANNEL_SUBDOMAINS and re.search(r"/\d{4,}", path):
+            host = ".".join(parts[1:])
+    path = _DOC_SUFFIX_RE.sub("", path).rstrip("/")
+    path = _HYPHEN_DIGIT_SLUG_RE.sub(r"\1\2", path)
+    return f"url:{host}{path}"
+
+
 def authority_score(source, question=None, target=None):
-    """Score source authority x query relevance so official docs outrank SEO/aggregators."""
+    """Score source authority x query relevance so official docs outrank SEO/aggregators and off-topic hits."""
     url = (source.get("url") or "").lower()
     host = urlsplit(url).hostname or ""
     score = 1.0
     if any(token in host for token in _HIGH_AUTHORITY_DOMAINS):
         score += 3.0
     if any(token in host for token in _LOW_AUTHORITY_DOMAINS):
-        score -= 1.5
+        score -= 2.5
     if source.get("read_status") == "read":
         score += 1.0
     text = (source.get("text") or "") + " " + (source.get("title") or "")
-    if target and target.get("identifier") and target["identifier"].lower() in text.lower():
+    target_hit = bool(target and target.get("identifier") and target["identifier"].lower() in text.lower())
+    if target_hit:
         score += 3.5
     if question:
-        q_terms = relevance_terms((question.get("title") or "") + " " + (question.get("public_query") or ""))
+        q_text = (question.get("title") or "") + " " + (question.get("public_query") or "")
+        q_terms = relevance_terms(q_text)
         s_terms = relevance_terms(text[:3000])
         if q_terms:
-            score += 2.5 * (len(q_terms & s_terms) / len(q_terms))
+            overlap_ratio = len(q_terms & s_terms) / len(q_terms)
+            score += 2.5 * overlap_ratio
+            if overlap_ratio == 0 and not target_hit:
+                score -= 4.0
+            if "investor." in host and not re.search(r"财报|营收|股|利润|财务|financial|sec|earnings", q_text, re.I):
+                score -= 3.0
     return score
 
 
@@ -338,12 +424,22 @@ def build_search_queries(question, target, primary_query):
         ident = target["identifier"]
         issuer = target.get("issuer", "")
         add(f"{ident} {issuer} 原文".strip())
+    elif target and target.get("kind") == "standard" and not target.get("section"):
+        if not re.search(r"\bgb(?:/t)?\b", primary_query, re.I):
+            suffix = "GB/T" if ("国家标准" in primary_query or "国标" in primary_query) else "GB/T 国家标准"
+            add(f"{primary_query} {suffix}")
     title = (question.get("title") or "").strip()
-    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", f"{primary_query} {title}")
+    safe_title = "" if restrict_public_query(title) else title
+    combined = f"{primary_query} {safe_title}".strip()
+    ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", combined)
     if ascii_terms and any("\u4e00" <= ch <= "\u9fff" for ch in primary_query):
-        # Add an English/technical official-doc complementary query when primary is mixed Chinese.
         uniq = list(dict.fromkeys(ascii_terms))[:5]
-        add(" ".join(uniq) + " official docs")
+        # Guard against bare short acronyms (e.g., "GM official docs" pulling General Motors SEC filings).
+        has_specific_entity = any(len(re.sub(r"[^A-Za-z]", "", t)) >= 4 for t in uniq)
+        if has_specific_entity:
+            add(" ".join(uniq) + " official docs")
+        elif re.search(r"大模型|模型|AI|LLM|开源|参数|推理|权重|基准|微调|agent", combined, re.I):
+            add(" ".join(uniq) + " LLM 大模型")
     return queries[:3]
 
 
@@ -365,7 +461,10 @@ def relevance_terms(text):
 
 _RESTRICTED_SPEECH = re.compile(r'(?:不要|别|不能|禁止|不宜|不得).{0,10}(?:外传|外发|对外|往外说|发群|发到群|公开)')
 _PRIVATE_QUERY = re.compile(
-    r'(?:内部|保密|未公开|密钥|令牌|api[_ -]?key|password)|'
+    r'(?:内部|保密|未公开|密钥|令牌)|'
+    r'\bapi_key\b|'
+    r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*[:=]\s*\S+|'
+    r'(?:bearer\s+[A-Za-z0-9._-]{8,}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8,}|gh[posr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{16,})|'
     r'(?:人民币|[￥¥$])\s*\d|\d[\d,.]*\s*(?:万|亿)?\s*(?:元|美元)|'
     r'\d[\d,.]*\s*(?:万|亿)(?=\s|$|中标|预算|项目|合同)|'
     r'[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)', re.I)
@@ -445,18 +544,50 @@ _LOCAL_ASSET = (r'(?:内部(?:系统|项目|平台|流程|台账|预算|工单)|
                 r'我们(?:自己|公司)?的?(?:系统|项目|平台|审批|台账|预算|进度|工单))')
 _LOCAL_STATUS = re.compile(_LOCAL_ASSET + r'的?(?:(?:最新|目前|当前|现在)的?)?(?:是否|已经|能否)?'
                            r'(?:支持|具备|进展|进度|状态|上线|部署|开通|完成|实际(?:成本|售价)|预算余额)')
+_TECH_METHODOLOGY_COMPARE = re.compile(
+    r'(?:(?:本体|知识?图谱|实体|PDF|RAG|微调|模型|算法|架构|解析|建库|抽取).{0,24}(?:区别|差异|对比|优缺点|怎么选|最佳实践|效果|自建|自动构建))'
+    r'|(?:(?:自动构建|工具构建|自己建|自建|手工).{0,24}(?:本体|知识?图谱|图谱|区别|差异|对比|效果))'
+)
+_INTERNAL_EVAL_RE = re.compile(
+    r'(?:除本团队外|本团队|我们团队|团队内部|内部(?:评测|测试集|题集|榜单|打分)|同事.{0,8}(?:测|评测|题集)).{0,24}(?:排名|第一|来源|结果|对比|得分|答案)'
+    r'|(?:排名|评测来源|测试集|题集).{0,16}(?:本团队|我们团队|内部)'
+)
+_PUBLIC_BENCHMARK_RE = re.compile(
+    r'\b(?:mmlu|gpqa|swe-?bench|livebench|arena|lmsys|chatbot\s*arena|humaneval|mbpp|gsm8k|ceval|cmmlu|superclue)\b'
+    r'|公开榜单|权威榜单|国标|GB/T',
+    re.I,
+)
 _QUERY_YEAR = re.compile(r'(?P<edition>[0-9][:：]\s*(?:19|20)\d{2}(?!\d))|'
                          r'(?<![A-Za-z0-9/:：.\-])(?:19|20)\d{2}(?![A-Za-z0-9/:：.\-])年?')
+
+
+def is_open_methodology_comparison(question):
+    """Identify semi-open technical/architecture comparison questions that still merit external methodology lookup."""
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
+    return bool(_TECH_METHODOLOGY_COMPARE.search(scope) and not _LOCAL_STATUS.search(scope))
+
+
+def is_internal_team_evaluation(question):
+    """Detect team-local evaluation rankings or private test-set queries that lack public sources."""
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
+    return bool(
+        _INTERNAL_EVAL_RE.search(scope)
+        and not _PUBLIC_BENCHMARK_RE.search(scope)
+        and not is_open_methodology_comparison(question)
+    )
 
 
 def needs_internal_records(question):
     """Local operational status cannot be established by a public search."""
     intent = question.get('evidence_need')
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
     if intent == 'internal':
+        if ((question.get('public_query') or question.get('auto_query_pending'))
+                and is_open_methodology_comparison(question)):
+            return False
         return True
     if intent in {'public', 'mixed'} or target_for(question):
         return False
-    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
     return bool(_LOCAL_STATUS.search(scope) and not (_SOURCE_REQUEST.search(scope) or _INDUSTRY_EVIDENCE.search(scope)))
 
 
@@ -567,6 +698,22 @@ class Researcher:
             stage("searching")
         if self.search is None:
             raise ValueError('搜索服务尚未配置')
+        if (not query.strip() and question.get("auto_query_pending")
+                and meeting.get("data_scope") == "real"
+                and meeting.get("permissions", {}).get("auto_search")):
+            if question.get("restricted_context"):
+                raise PublicQueryRequired("请核对并填写允许公开发送的检索词")
+            if callable(getattr(self.model, "generate_public_query", None)):
+                draft = model_step(self.model.generate_public_query, meeting, question, **model_progress)
+                candidate = (getattr(draft, "public_query", "") or "").strip()
+                if candidate and not restrict_public_query(candidate):
+                    query = candidate
+                    if progress:
+                        progress("generated_public_query", {"query": query})
+                else:
+                    raise PublicQueryRequired("未能自动生成允许外发的公开检索词，请手动补充后查证")
+            else:
+                raise PublicQueryRequired("未生成公开检索词，请补充后查证")
         if not query.strip():
             raise ValueError('缺少获准外发的公开检索词')
         if progress:
@@ -602,11 +749,40 @@ class Researcher:
                 except Exception:
                     pass
         if len(sources) > 1:
-            sources.sort(key=lambda s: authority_score(s, question, target), reverse=True)
+            scored_sources = [(authority_score(s, question, target), idx, s) for idx, s in enumerate(sources)]
+            scored_sources.sort(key=lambda item: (item[0], -item[1]), reverse=True)
+            positive_count = sum(1 for sc, _, _ in scored_sources if sc >= 1.0)
+            if positive_count >= 2:
+                scored_sources = [item for item in scored_sources if item[0] >= 0]
+            non_low_high = sum(
+                1 for sc, _, s in scored_sources
+                if sc >= 1.0 and not _is_low_authority_url(s.get("url"))
+            )
+            if non_low_high >= 3:
+                scored_sources = [item for item in scored_sources if not _is_low_authority_url(item[2].get("url"))]
+            deduped_sources, seen_keys = [], set()
+            for _, _, s in scored_sources:
+                dedup_key = _canonical_source_key(s)
+                if dedup_key:
+                    if dedup_key in seen_keys:
+                        continue
+                    seen_keys.add(dedup_key)
+                deduped_sources.append(s)
+            sources = deduped_sources
         sources = sources[:6]
         if progress:
             progress("sources_ready", {"result_count": len(results), "sources": sources})
-        reading = [s for s in sources if official_source(target, s)[1] == "body"] if target and target["identifier"] else ([] if target else sources)
+        inferred_standard_id, candidate_standard_sources = infer_candidate_standard(target, sources)
+        fallback_standard_sources = []
+        if target and target["identifier"]:
+            reading = [s for s in sources if official_source(target, s)[1] == "body"]
+        elif target:
+            reading = candidate_standard_sources
+            if not reading:
+                fallback_standard_sources = related_standard_sources(target, sources)
+                reading = fallback_standard_sources
+        else:
+            reading = sources
         if not reading:
             return {"answer": "本次搜索未返回可核验的网页正文，暂不提供事实性回答。", "claims": [],
                     "brief": {"short_answer": "本次未获得可核验的网页正文，暂时无法回答这个问题。",
@@ -616,6 +792,17 @@ class Researcher:
                     "evidence_status": "insufficient", "sources": sources}
         stage("synthesizing")
         synthesis = {**question, 'public_query': query}
+        if inferred_standard_id:
+            synthesis["candidate_standard_hint"] = (
+                f"会议未提及具体标准编号，本次检索命中候选国标 {inferred_standard_id}。"
+                "请据此整理所问框架/方向要点，并在 caveat 与 uncertainty 注明需参会者确认是否指该编号。"
+            )
+        elif fallback_standard_sources:
+            synthesis["candidate_standard_hint"] = (
+                "会议未提及具体标准编号，本次检索也未锁定唯一 GB/T 编号，但已读取公开标准立项或行业标准化资料。"
+                "请仅基于已读公开资料概括所问评测框架与核心方向，严禁臆造具体标准编号或条款号，"
+                "并在 caveat 与 uncertainty 明确注明编号未确认、需核对群内原文件。"
+            )
         if internal:
             synthesis['evidence_need'] = 'mixed'  # Web evidence concerns only the public part of the question.
         quick = None
@@ -649,6 +836,22 @@ class Researcher:
             note = '完整分析未能生成，已保留会中短答及其出处。'
             return {**quick, 'uncertainty': [*quick['uncertainty'][:11], note],
                     'brief': {**quick['brief'], 'caveat': (quick['brief']['caveat'][:140] + ' ' + note).strip()}}
+        if inferred_standard_id and checked.get("claims"):
+            notice = f"会议未提及标准编号，以下基于检索命中的唯一候选国标 {inferred_standard_id} 整理，请核对是否与群内所发文件一致。"
+            if checked.get("evidence_status") == "supported":
+                checked["evidence_status"] = "mixed"
+            if checked.get("brief") and notice not in (checked["brief"].get("caveat") or ""):
+                checked["brief"]["caveat"] = notice[:180]
+            if notice not in checked.get("uncertainty", []):
+                checked["uncertainty"] = [notice, *checked.get("uncertainty", [])[:11]]
+        elif fallback_standard_sources and checked.get("claims"):
+            notice = "会议未提及具体标准编号，本次检索未锁定唯一国标号，以下仅依据公开标准动态整理供参考，请核对原文件编号。"
+            if checked.get("evidence_status") == "supported":
+                checked["evidence_status"] = "mixed"
+            if checked.get("brief") and notice not in (checked["brief"].get("caveat") or ""):
+                checked["brief"]["caveat"] = notice[:180]
+            if notice not in checked.get("uncertainty", []):
+                checked["uncertainty"] = [notice, *checked.get("uncertainty", [])[:11]]
         if (must_search or self.choose_search) and checked['evidence_status'] not in {'supported', 'mixed'}:
             if target:
                 return checked  # Formal originals get their separate lookup status at publication.

@@ -22,7 +22,7 @@ from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
-from live.source_reader import is_grounded_explanation, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
+from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
 from live.detection_recovery import DetectionRecovery
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.store import LiveError, require, uid
@@ -44,6 +44,41 @@ IMPORT_MAX_SEGMENTS = 256
 TRANSCRIPT_PAGE_SIZE = 120
 
 
+_DENSE_DISCUSSION_RE = re.compile(
+    r"[？?]|对比|区别|差异|优缺点|还是|哪个|哪些|是否|有没有|发布|开源|标准|国标|版本|模型"
+)
+_ROLLING_TERM_STOPWORDS = frozenset({
+    "一是", "二是", "三是", "四是", "就是", "不是", "还是", "也是", "都是", "只是",
+    "这个", "那个", "这些", "那些", "这里", "那里", "这样", "那样", "这么", "那么",
+    "问题", "验证", "确认", "情况", "事情", "东西", "方面", "部分", "内容", "结果",
+    "我们", "咱们", "他们", "她们", "大家", "自己", "别人", "其实", "然后", "所以",
+    "因为", "但是", "不过", "如果", "比如", "现在", "目前", "今天", "刚才", "后面",
+    "前面", "时候", "地方", "意思", "做法", "方式", "步骤", "状态", "条件", "前提",
+})
+_ROLLING_CJK_STOP_PREFIXES = tuple("这那一二三四第就也还都只把被给对跟在从向用要能会可不没说看做让想块")
+_ROLLING_COLLOQUIAL_SUBSTRINGS = (
+    "怎么", "不可能", "这个", "那个", "不是", "就是", "我的", "你的", "他的",
+    "什么", "为啥", "啥", "吗", "呢", "吧", "啊", "呀", "嘛", "了",
+    "其实", "然后", "所以", "如果", "因为", "但是", "不过", "你说的", "我说的",
+)
+
+
+def _is_valid_rolling_term(term, marker=""):
+    if not term or term.lower() in _ROLLING_TERM_STOPWORDS:
+        return False
+    if any(sub in term for sub in _ROLLING_COLLOQUIAL_SUBSTRINGS):
+        return False
+    if re.search(r"(.)\1{2,}", term) or re.search(r"([\u4e00-\u9fff]{2})\1", term):
+        return False
+    has_ascii = any("a" <= c.lower() <= "z" for c in term)
+    if not has_ascii:
+        if len(term) > 8 or term.startswith(_ROLLING_CJK_STOP_PREFIXES):
+            return False
+        if marker == "意思是" and (len(term) > 6 or "的" in term):
+            return False
+    return True
+
+
 def coordinator_lane(meeting):
     return "realtime" if meeting.get("input_kind", "live") != "audio_file" and meeting["state"] == "active" else "background"
 
@@ -58,6 +93,7 @@ def wait_for_public_query(meeting, question):
     """Do not queue an external lookup without a permissible search term."""
     if (meeting['data_scope'] == 'real' and question['state'] in UNSTARTED
             and question.get('evidence_need') in {'public', 'mixed'}
+            and not question.get('auto_query_pending')
             and (not question['public_query'] or (question.get('public_query_origin') == 'model'
                  and restrict_public_query(question['public_query'])))):
         question.update(state='needs_query', stage='请补充允许公开发送的检索词，再开始查证')
@@ -72,6 +108,77 @@ def transient_detection_failure(details):
     return details.get("code") in {"connect_timeout", "tls_handshake_timeout", "read_timeout",
         "dns_error", "connection_refused", "network_unreachable", "connection_interrupted",
         "connection_error", "request_timeout"}
+
+
+_ASR_ENTITY_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*|[A-Za-z]{2,}(?:[-_.][A-Za-z0-9]+)*")
+_VERSION_ENTITY_RE = re.compile(r"([A-Za-z]{1,16})[\s\-_]*([0-9]+(?:\.[0-9]+)*)")
+_DUP_STOPWORDS_RE = re.compile(
+    r"(?:的|了|与|和|及|在|对|中|是否|有何|什么|如何|怎么|吗|呢|到底|以及|还是|及其)"
+)
+
+
+def _one_edit_away(left, right):
+    """Return True when two ASCII tokens are identical or within Levenshtein distance 1."""
+    if left == right:
+        return True
+    if abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+    shorter, longer = (left, right) if len(left) < len(right) else (right, left)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] != longer[j]:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def _version_entity_pairs(*texts):
+    """Extract normalized (model_prefix, version_string) tuples from question and brief texts."""
+    pairs = set()
+    for text in texts:
+        for prefix, ver in _VERSION_ENTITY_RE.findall(text or ""):
+            pairs.add((prefix.lower(), ver))
+    return pairs
+
+
+def _scoped_title_entities(title_text, query_text):
+    """Extract normalized ASCII and versioned model/product tokens for near-duplicate scope matching."""
+    tokens = {t.lower().replace("-", "").replace("_", "") for t in _ASR_ENTITY_RE.findall(title_text or "")}
+    tokens |= {
+        t.lower().replace("-", "").replace("_", "")
+        for t in _ASR_ENTITY_RE.findall(query_text or "")
+        if any(c.isdigit() for c in t) or (t and t[0].isupper())
+    }
+    tokens |= {p + v for p, v in _version_entity_pairs(title_text, query_text)}
+    return tokens
+
+
+def _title_bigrams(title_text):
+    """Build character bigrams after stripping grammatical Chinese stopwords for overlap scoring."""
+    cleaned = _DUP_STOPWORDS_RE.sub("", title_text or "")
+    chars = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned.lower())
+    if len(chars) < 2:
+        return set()
+    return {chars[i] + chars[i + 1] for i in range(len(chars) - 1)}
+
+
+def _asr_entity_changed(old_text, new_text, question):
+    """Detect whether automatic ASR refinement altered key ASCII/version entities tied to an insufficient question."""
+    old_ents = {m.lower() for m in _ASR_ENTITY_RE.findall(old_text or "")}
+    new_ents = {m.lower() for m in _ASR_ENTITY_RE.findall(new_text or "")}
+    if old_ents == new_ents:
+        return False
+    q_text = ((question.get("title") or "") + " " + (question.get("public_query") or "")).lower()
+    added = new_ents - old_ents
+    removed = old_ents - new_ents
+    return any(ent in q_text for ent in removed) or any(ent not in q_text for ent in added)
 
 
 class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkbench):
@@ -700,7 +807,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                            self._public_utterance(segment), semantic)
         return segment
 
-    def _refresh_transcript_dependents(self, db, meeting, previous, *, reconsider=False):
+    def _refresh_transcript_dependents(self, db, meeting, previous, *, reconsider=False, automatic=False):
         from live.transcript_relisten import invalidate_relisten_support
         previous = invalidate_relisten_support(self, db, meeting, previous)
         mid = meeting["id"]
@@ -708,7 +815,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
         meeting["transcript_archive_pending"] = True
         old_summary = meeting.get("summary", {})
-        meeting["summary"] = {"state": "local_only", "generation": old_summary.get("generation", 0) + 1}
+        if not (automatic and meeting["state"] == "active" and old_summary.get("state") in {None, "local_only"}):
+            meeting["summary"] = {"state": "local_only", "generation": old_summary.get("generation", 0) + 1}
         for record in meeting.get("base_files", {}).values():
             record["state"] = "stale"
         if meeting.get("audio_import", {}).get("transcript_path"):
@@ -717,7 +825,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             replacement["disputed_count"] = db.execute("""SELECT COUNT(*) FROM records
                 WHERE kind='wb_segment' AND id>? AND id<?
                 AND json_extract(data,'$.transcript_disputed')=1""", (mid + ":", mid + ";")).fetchone()[0]
-        if reconsider:
+        if reconsider and not automatic:
             self._carry_completed_publications(db, meeting)
             meeting["generation"] += 1
         epoch = meeting["transcript_revision_epoch"]
@@ -729,14 +837,61 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if ask := getattr(self, "meeting_ask", None):
                 ask.purge_segment(db, mid, meeting["project_id"], sid, revision)
         self.business_memory.invalidate_segments(db, meeting, revisions)
+        affected_questions = []
         for question in self._items(db, "wb_question", mid):
             refs = question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", [])
             refs += question.get("transcript_dependencies", [])
-            if not any(ref["segment_id"] in revisions for ref in refs):
+            if any(ref["segment_id"] in revisions for ref in refs):
+                affected_questions.append(question)
+        previous_by_id = {segment["id"]: segment for segment in previous}
+        for question in affected_questions:
+            if automatic:
+                question["source_refs"] = [
+                    {**ref, "revision": revisions[ref["segment_id"]] + 1} if ref["segment_id"] in revisions else ref
+                    for ref in question["source_refs"]
+                ]
+                anchor = question.get("anchor_ref")
+                if anchor and anchor.get("segment_id") in revisions:
+                    question["anchor_ref"] = {**anchor, "revision": revisions[anchor["segment_id"]] + 1}
+                should_reconsider = (
+                    reconsider
+                    and question.get("origin") != "manual"
+                    and question.get("state") in {"insufficient", "completed"}
+                    and (question.get("result") or {}).get("evidence_status") == "insufficient"
+                    and not question.get("auto_reconsidered_after_asr")
+                )
+                if should_reconsider:
+                    matched_sids = {
+                        ref["segment_id"]
+                        for ref in question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", []) + question.get("transcript_dependencies", [])
+                        if ref.get("segment_id") in revisions
+                    }
+                    entity_shifted = False
+                    for sid in matched_sids:
+                        row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid,)).fetchone()
+                        if not row:
+                            continue
+                        new_text = json.loads(row[0]).get("text", "")
+                        old_text = previous_by_id.get(sid, {}).get("text", "")
+                        if _asr_entity_changed(old_text, new_text, question):
+                            entity_shifted = True
+                            break
+                    if entity_shifted:
+                        question.update(
+                            state="superseded",
+                            generation=question["generation"] + 1,
+                            basis_stale=True,
+                            auto_reconsidered_after_asr=True,
+                            stage="原话专名已自动更正，重新识别查证",
+                            updated_at=time.time(),
+                        )
+                        question.pop("progress", None)
+                        self._mark_document_stale(db, question)
+                self.store._put(db, "wb_question", question["id"], question)
                 continue
             question.update(state="needs_review", generation=question["generation"] + 1, basis_stale=True,
                             stage="原话已更正，正在重新判断", updated_at=time.time())
-            if reconsider and question["origin"] != "manual":
+            if reconsider and question["origin"] != "manual" and not automatic:
                 question.update(state="superseded", stage="原话已更正，重新识别问题")
             question.pop("progress", None)
             self._mark_document_stale(db, question)
@@ -1000,10 +1155,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
             require(bool(value.title.strip()), "问题不能为空", 400)
+            query = value.public_query.strip()
+            require(not value.web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400)
             stored_meeting_evidence = (q.get("result") or {}).get("meeting_evidence")
             q["history"].append({"version": q["version"], "title": q["title"], "state": q["state"], "result": q["result"]})
             q.update(title=value.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
-                     state="queued", stage="范围已更新，等待研究", public_query="", result=None, error=None, error_details=None,
+                     state="queued", stage="范围已更新，等待研究", result=None, error=None, error_details=None,
                      manual_requested=True,
                      updated_at=time.time())
             q.pop("progress", None)
@@ -1012,6 +1169,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q.pop("evidence_need", None)
             q.pop("grounding_quote", None)
             q.pop("external_fact", None)
+            q.pop("auto_query_pending", None)
+            if query:
+                q["public_query"] = query
+                q["public_query_origin"] = "owner"
+                if value.web_search_requested:
+                    q["web_search_requested"] = True
+            else:
+                q["public_query"] = ""
+                q["public_query_origin"] = ""
             # Update basis to the latest surviving final; retracted evidence needs manual confirmation.
             refs = []
             for ref in q["source_refs"]:
@@ -1021,6 +1187,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q.update(source_refs=refs, basis_stale=False)
             if q.get("anchor_ref"):
                 q["anchor_ref"] = next((ref for ref in refs if ref["segment_id"] == q["anchor_ref"]["segment_id"]), refs[0] if refs else None)
+            if not query and m["data_scope"] == "real" and not needs_internal_records(q):
+                if m.get("permissions", {}).get("auto_search"):
+                    q["auto_query_pending"] = True
+                else:
+                    q.update(state="needs_query", stage="请补充允许公开发送的检索词，再开始查证")
             self._mark_document_stale(db, q)
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question.revised", {"question_id": qid, "version": q["version"]})
@@ -1044,6 +1215,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 q["priority"] = 1
             elif value.action == "cancel":
                 q.update(state="cancelled", stage="已取消", generation=q["generation"] + 1)
+                q.pop("auto_query_pending", None)
             else:
                 require(not q["basis_stale"], "先修改问题并确认更正后的依据", 409)
                 require(q["state"] != "running", "问题正在执行", 409)
@@ -1052,10 +1224,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 q.pop("resume_queued", None)
                 q.pop("progress", None)
                 q.pop("started_at", None)
-                if value.public_query:
+                if value.public_query.strip():
                     q["public_query"] = value.public_query.strip()
                     q["public_query_origin"] = "owner"
                     q["web_search_requested"] = value.web_search_requested
+                    q.pop("auto_query_pending", None)
             q["updated_at"] = time.time()
             self.store._put(db, "wb_question", qid, q)
             self._event(db, m, "question." + value.action, {"question_id": qid})
@@ -1206,17 +1379,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     continue
                 reason = self.blocked_reason(m, q)
                 if reason:
+                    if (m["data_scope"] == "real" and not q.get("public_query")
+                            and reason in {"未生成公开检索词，请补充后查证", "请先确认可公开发送的检索词"}):
+                        q.update(state="needs_query", stage="请补充允许公开发送的检索词，再开始查证")
+                        q.pop("progress", None)
+                        q.pop("auto_query_pending", None)
+                        self.store._put(db, "wb_question", q["id"], q)
+                        continue
                     q["stage"] = reason
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
                 self._refs(db, m, q["source_refs"])
                 segments = self._final_utterances(db, m)
                 restricted = m['data_scope'] == 'real' and restricted_meeting_context(segments, q['source_refs'])
-                if (q.get('public_query_origin') == 'model' and not q.get('web_search_requested')
+                if ((q.get('public_query_origin') == 'model' or q.get('auto_query_pending'))
+                        and not q.get('web_search_requested')
                         and not needs_internal_records(q) and (restricted or (
-                            m['data_scope'] == 'real' and restrict_public_query(q['public_query'])))):
+                            m['data_scope'] == 'real' and q.get('public_query') and restrict_public_query(q['public_query'])))):
                     q.update(state='needs_query', stage='请核对并填写允许公开发送的检索词')
                     q.pop('progress', None)
+                    q.pop('auto_query_pending', None)
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
                 schedule["priority_streak"] = min(3, schedule["priority_streak"] + 1) if research_priority(q) < 2 else 0
@@ -1259,6 +1441,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if not search_allowed:
                 return "本会议尚未批准外部搜索"
             if not question.get("public_query"):
+                if question.get("auto_query_pending") and permissions and permissions.get("auto_search"):
+                    return ""
                 return "未生成公开检索词，请补充后查证" if permissions and permissions.get("auto_search") else "请先确认可公开发送的检索词"
         return ""
 
@@ -1299,6 +1483,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                  'quote': c['quote']} for c in result['claims'][:2]]}
                 self._event(db, m, 'research.brief_ready', {'question_id': q['id'], 'version': q['version']})
                 self._save(db, m)
+            elif kind == "generated_public_query":
+                query = str(details.get("query", "")).strip()[:128]
+                require(bool(query) and not restrict_public_query(query), "未能生成允许外发的公开检索词", 400)
+                q["public_query"] = query
+                q["public_query_origin"] = "model"
+                q.pop("auto_query_pending", None)
             elif kind == "search_query":
                 p["query"] = str(details.get("query", ""))[:128]
             elif kind == "sources_ready":
@@ -1378,6 +1568,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 segment = self.store._get(db, 'wb_segment', m['id'] + ':' + ref['segment_id'])
                 require(ref['quote'] in segment['text'], '会中引文未在转写中找到', 409)
             result = with_original_evidence(q, result)
+            q.pop("auto_query_pending", None)
             q.update(state="insufficient" if result["evidence_status"] == "insufficient" else "completed",
                      stage="publishing", result=result, error=None, error_details=None, updated_at=time.time())
             if q.get("progress"):
@@ -1416,6 +1607,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_question", q["id"], q)
             self._event(db, m, "research.failed", {"question_id": q["id"], "code": code, **({"error_details": details} if details else {})})
             self._save(db, m)
+
+    def require_public_query(self, principal, work, stage="请补充允许公开发送的检索词，再开始查证"):
+        with self.store.transaction() as db:
+            q, m = self._valid_work(db, principal, work)
+            q.update(state="needs_query", stage=stage, updated_at=time.time())
+            q.pop("auto_query_pending", None)
+            q.pop("progress", None)
+            q.pop("lease_id", None)
+            q.pop("started_at", None)
+            self.store._put(db, "wb_question", q["id"], q)
+            self._event(db, m, "question.needs_query", {"question_id": q["id"], "stage": stage})
+            self._save(db, m)
+            return q
 
     def _carry_completed_publications(self, db, meeting):
         """Carry valid completed output across stop/restart, never across revocation."""
@@ -1598,7 +1802,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if sum(len(s["text"]) for s in unread) < IMPORT_MIN_CHARACTERS and time.time() - unread[0]["received_at"] < 3:
                         continue
                 elif not importing and m["state"] == "active" and m["mode"] != "demo" and segments:
-                    debounce = self.capabilities.get("debounce_seconds", 0.35)
+                    debounce = self.capabilities.get("debounce_seconds", 0.65)
                     if time.time() - max(s["received_at"] for s in segments) < debounce and time.time() - m.get("pending_since", 0) < 3:
                         continue
                 # Reserve recent context before filling a catch-up batch. Only
@@ -1646,9 +1850,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["coordinator_state"] = "running"
                 m["last_coordinator_claim_at"] = time.time()
                 self._save(db, m)
+                batch_text = " ".join(s["text"] for s in batch)
+                dense_discussion = (
+                    len(batch_text) >= 260
+                    or (len(_DENSE_DISCUSSION_RE.findall(batch_text)) >= 2 and len(batch_text) >= 80)
+                )
+                action_limit = 12 if (importing or len(batch) > COORDINATOR_BATCH_SEGMENTS) else (8 if dense_discussion else 4)
                 return {"meeting": m, "cursor": cursor, "segments": context[::-1] + batch,
                         "lane": coordinator_lane(m),
-                        "action_limit": 12 if importing or len(batch) > COORDINATOR_BATCH_SEGMENTS else 4,
+                        "action_limit": action_limit,
                         "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"])}
         return None
 
@@ -1666,6 +1876,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  and m.get("data_scope") == "real"
                  and m.get("mode") != "demo"
                  and not m.get("research_paused")
+                 and m.get("coordinator_state") != "running"
                  and not self.blocked_reason(m)),
                 key=lambda m: (m.get("last_refiner_at", 0), m["created_at"], m["id"]),
             )
@@ -1685,6 +1896,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         self._save(db, m)
                     continue
                 batch = unread[:3]
+                running_seg_ids = {
+                    ref["segment_id"]
+                    for q in self._items(db, "wb_question", m["id"])
+                    if q.get("state") == "running"
+                    for ref in (q.get("source_refs") or []) + (q.get("transcript_dependencies") or [])
+                }
+                if any(s["id"] in running_seg_ids for s in batch):
+                    continue
                 first_id = batch[0]["id"]
                 idx = next((i for i, s in enumerate(segments) if s["id"] == first_id), 0)
                 context = segments[max(0, idx - 2):idx]
@@ -1703,7 +1922,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def apply_transcript_refinements(self, principal, work, edits):
         """Commit validated Pass-2 ASR repairs and advance refiner_cursor."""
-        from live.transcript_refiner import apply_deterministic_glossary_fixes, validate_refinement
+        from live.transcript_refiner import (
+            apply_deterministic_glossary_fixes,
+            is_substantive_refinement,
+            validate_refinement,
+        )
         changed_ids = []
         glossary = work.get("glossary", ())
         mid = work["meeting"]["id"]
@@ -1712,9 +1935,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._acl(db, principal, m["project_id"], {"agent"})
             if m["state"] != "active" or m["generation"] != work["meeting"]["generation"]:
                 return []
+            if m.get("coordinator_state") == "running":
+                # Coordinator holds an in-flight detection batch; defer without advancing refiner_cursor
+                # so no segment revision/generation shifts cause HTTP 409 context_invalid.
+                return []
+            running_seg_ids = {
+                ref["segment_id"]
+                for q in self._items(db, "wb_question", mid)
+                if q.get("state") == "running"
+                for ref in (q.get("source_refs") or []) + (q.get("transcript_dependencies") or [])
+            }
             by_id = {s["id"]: s for s in work["segments"]}
+            if any(sid in running_seg_ids for sid in by_id):
+                return []
             edit_map = {e.segment_id: e for e in edits}
-            reconsider_needed = False
             for sid, old in by_id.items():
                 row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid,)).fetchone()
                 if not row:
@@ -1728,12 +1962,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     continue
                 raw_asr = current.get("raw_asr_text", current["text"])
                 already_scanned = current["event_seq"] <= m.get("coordinator_cursor", 0)
-                reconsider_needed = reconsider_needed or already_scanned
+                substantive = is_substantive_refinement(current["text"], proposed)
                 self._replace_utterance(
                     db, m, current, "asr-refiner",
                     text=proposed, raw_asr_text=raw_asr, asr_refined=True,
                 )
-                self._refresh_transcript_dependents(db, m, [current], reconsider=already_scanned)
+                self._refresh_transcript_dependents(
+                    db, m, [current],
+                    reconsider=(already_scanned and substantive),
+                    automatic=True,
+                )
                 changed_ids.append(sid)
             m["refiner_cursor"] = max(m.get("refiner_cursor", 0), work["cursor"])
             self._save(db, m)
@@ -1816,9 +2054,34 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             grounding = {k: v for k in ('grounding_quote', 'external_fact') if (v := getattr(decision, k, ''))}
             if decision.kind in {"create_question", "candidate"}:
                 query = decision.public_query if m["data_scope"] == "synthetic" or m.get("permissions", {}).get("auto_search") else ""
+                evidence_need = decision.evidence_need
+                probe = {"title": decision.title, "grounding_quote": getattr(decision, "grounding_quote", "")}
+                promote_mixed = (
+                    evidence_need == "internal"
+                    and is_open_methodology_comparison(probe)
+                    and (bool(query) or (m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search")) or m["data_scope"] == "synthetic")
+                )
+                if promote_mixed:
+                    evidence_need = "mixed"
+                elif evidence_need in {"mixed", "public"} and is_internal_team_evaluation(probe):
+                    evidence_need = "internal"
+                    query = ""
+                elif evidence_need == "mixed" and not query and needs_internal_records(probe) and not is_open_methodology_comparison(probe):
+                    evidence_need = "internal"
+                recent_dup = self._find_recent_duplicate_question(db, m, decision.title, query, target, evidence_need)
+                if recent_dup is not None:
+                    if decision.kind == "create_question" and recent_dup.get("request_kind") != "explicit":
+                        recent_dup["request_kind"] = "explicit"
+                    progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
+                    continue
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
-                    evidence_need=decision.evidence_need, grounding=grounding, defer_research=decision.defer_research)
+                    evidence_need=evidence_need, grounding=grounding, defer_research=decision.defer_research)
+                if promote_mixed and not query and m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search"):
+                    created["auto_query_pending"] = True
+                    if created["state"] == "needs_query":
+                        created.update(state="queued", stage="等待研究")
+                    self.store._put(db, "wb_question", created["id"], created)
                 if created["id"] not in known_questions:
                     progress += 1
                     known_questions.add(created["id"])
@@ -1892,6 +2155,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if (q["title"] == decision.title.strip() and q["source_refs"] == refs and q["public_query"] == query
                             and q.get("original_target") == target and q.get('evidence_need') == decision.evidence_need):
                         continue
+                    if (q["state"] == "running" and q.get("stage") == "synthesizing"
+                            and not q.get("manual_requested")
+                            and q.get("evidence_need") == decision.evidence_need
+                            and target_key(target_for({**q, "original_target": target})) == target_key(target_for(q))):
+                        def _scope_entities(title_text, query_text):
+                            tokens = {t.lower() for t in _ASR_ENTITY_RE.findall(title_text or "")}
+                            tokens |= {
+                                t.lower() for t in _ASR_ENTITY_RE.findall(query_text or "")
+                                if any(c.isdigit() for c in t) or (t and t[0].isupper())
+                            }
+                            return tokens
+                        old_entities = _scope_entities(q.get("title"), q.get("public_query"))
+                        new_entities = _scope_entities(decision.title, query)
+                        if new_entities <= old_entities:
+                            progress += self._mention_question(db, m, q, refs, decision.evidence_need, grounding, query)
+                            continue
                     q["history"].append({"title": q["title"], "version": q["version"], "result": q["result"],
                                          "source_refs": q["source_refs"], "public_query": q["public_query"]})
                     q.update(title=decision.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
@@ -1927,10 +2206,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         new_segs = [s for s in work.get("segments", []) if s.get("is_new", s.get("event_seq", cursor + 1) > cursor)]
         for seg in new_segs:
             txt = (seg.get("text") or "").strip()
-            for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(?:是指|指的是|就是|代表)\s*([^\s，。；！？]{2,18})", txt):
-                terms[match.group(1)] = match.group(2)
-            for match in re.finditer(r"([^\s，。；！？]{2,14})(?:叫|简称|缩写为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})", txt):
-                terms[match.group(2)] = match.group(1)
+            for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(是指|指的是|定义为|全称是|意思是)\s*([^\s，。；！？]{2,24})", txt):
+                term, marker = match.group(1).strip(), match.group(2)
+                if not _is_valid_rolling_term(term, marker):
+                    continue
+                terms[term] = match.group(3)
+            for match in re.finditer(r"([^\s，。；！？]{2,14})(?:简称|缩写为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})", txt):
+                term = match.group(2).strip()
+                if not _is_valid_rolling_term(term):
+                    continue
+                terms[term] = match.group(1)
             if any(marker in txt for marker in ("决定", "确定在", "定在", "最终采用", "结论是", "确认使用")):
                 conclusions.append(txt[:90])
         for action in actions:
@@ -1945,6 +2230,67 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         state["recent_conclusions"] = conclusions[-5:]
         if state.get("active_topic") or state["defined_terms"] or state["recent_conclusions"]:
             meeting["rolling_state"] = state
+
+    def _find_recent_duplicate_question(self, db, meeting, title, query, target, evidence_need, now=None):
+        """Merge coordinator near-duplicate cards created within 60s.
+
+        Preserves identical-title contracts for `_new_question`, requires exact numeric
+        sequence parity across titles, and enforces minimum bigram length guards so short
+        numbered test fixtures or multi-angle questions about the same topic never collide.
+        """
+        now_ts = time.time() if now is None else now
+        normalized_title = (title or "").strip().rstrip("?？")
+        scope = target_key(target_for({"title": title, "public_query": query, "original_target": target}))
+        new_ver_pairs = _version_entity_pairs(title, query)
+        new_nums = re.findall(r"\d+(?:\.\d+)*", title or "")
+        title_entities = _scoped_title_entities(title, "")
+        new_grams = _title_bigrams(title)
+        candidates = sorted(
+            self._items(db, "wb_question", meeting["id"]),
+            key=lambda item: item.get("created_at") or 0,
+            reverse=True,
+        )
+        for q in candidates:
+            if q.get("origin") != "coordinator" or q.get("basis_stale"):
+                continue
+            if q.get("state") in {"cancelled", "superseded", "paused", "outcome_unknown"}:
+                continue
+            age = now_ts - (q.get("created_at") or 0)
+            if age < 0 or age > 60:
+                continue
+            q_title = q.get("title") or ""
+            if q_title.strip().rstrip("?？") == normalized_title:
+                continue
+            if target_key(target_for(q)) != scope:
+                continue
+            if re.findall(r"\d+(?:\.\d+)*", q_title) != new_nums:
+                continue
+            q_need = q.get("evidence_need")
+            if q_need != evidence_need and not ({q_need, evidence_need} <= {"public", "mixed"}):
+                continue
+            if new_ver_pairs:
+                q_short = ((q.get("result") or {}).get("brief") or {}).get("short_answer") or ""
+                q_title_pairs = _version_entity_pairs(q_title, q.get("public_query"))
+                q_short_pairs = _version_entity_pairs(q_short) - q_title_pairs
+                q_ver_pairs = q_title_pairs | q_short_pairs
+                has_spelling_fix = any(
+                    nv == ev and _one_edit_away(np, ep) and (np != ep or (ep, ev) in q_short_pairs)
+                    for np, nv in new_ver_pairs
+                    for ep, ev in q_ver_pairs
+                )
+                if has_spelling_fix and all(
+                    any(nv == ev and _one_edit_away(np, ep) for ep, ev in q_ver_pairs)
+                    for np, nv in new_ver_pairs
+                ):
+                    return q
+            q_entities = _scoped_title_entities(q_title, "")
+            if title_entities == q_entities and len(new_grams) >= 8:
+                q_grams = _title_bigrams(q_title)
+                if len(q_grams) >= 8:
+                    shared = len(new_grams & q_grams)
+                    if shared / min(len(new_grams), len(q_grams)) >= 0.45 or shared / len(new_grams | q_grams) >= 0.35:
+                        return q
+        return None
 
     def _mention_question(self, db, meeting, question, refs, evidence_need=None, grounding=None, public_query=''):
         """Link a same-scope mention without invalidating a paid in-flight run.

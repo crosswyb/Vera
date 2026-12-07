@@ -13,6 +13,10 @@ HEADINGS = re.compile(r"(?m)^[^\S\r\n]*(?:#{1,6}[ \t]+|\*{2})?(第\s*[一二三�
 POLICY_BODY = re.compile(r"(?m)^[^\S\r\n]*(?:#{1,6}[ \t]+|\*{2})?(第[一二三四五六七八九十百千万零〇\d]+条|[一二三四五六七八九十]+、|[（(][一二三四五六七八九十]+[）)])")
 INTERPRETATION = re.compile(r"政策解读|图解|一图读懂|答记者问|新闻发布会|征求意见稿|修订说明|(?:^|[】])解读[\s：:｜|]|的解读$")
 STANDARDS = {"openstd.samr.gov.cn", "std.samr.gov.cn"}
+CANDIDATE_STANDARD_HOSTS = STANDARDS | {"spc.org.cn", "std.sacinfo.org.cn", "sac.gov.cn", "cesi.cn"}
+_STANDARD_OVERVIEW_HOSTS = CANDIDATE_STANDARD_HOSTS | {"caict.ac.cn", "catarc.org.cn"}
+_STANDARD_OVERVIEW_RE = re.compile(r"国家标准|国标|GB\s*/?\s*T|标委会|标准化")
+_DATED_GB = re.compile(r"(?<![A-Za-z0-9_])GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)*\s*[-–—−]\s*\d{4}(?![\d.])", re.I)
 POLICY_PUBLISHERS = {"ndrc.gov.cn": "国家发展和改革委员会", "miit.gov.cn": "工业和信息化部", "samr.gov.cn": "国家市场监督管理总局",
                      "mof.gov.cn": "财政部", "mohrss.gov.cn": "人力资源和社会保障部", "mee.gov.cn": "生态环境部"}
 # Publisher, official domain, document path, aliases. Unknown hosts can be
@@ -210,11 +214,121 @@ def citation_location(target, source, quote):
     return None
 
 
+def infer_candidate_standard(target, sources):
+    """When user omitted standard ID/section, recover a unique high-confidence dated GB ID from search results."""
+    if not target or target.get("kind") != "standard" or target.get("identifier") or target.get("section"):
+        return None, []
+    authoritative_hits = {}
+    all_hits = {}
+    sources_by_id = {}
+    for source in sources or []:
+        if source.get("read_status") != "read":
+            continue
+        parsed = urlsplit(source.get("url") or "")
+        host = (parsed.hostname or "").lower()
+        text = f"{source.get('title') or ''}\n{(source.get('text') or '')[:1400]}"
+        matches = {}
+        for match in _DATED_GB.finditer(normal(text)):
+            raw = re.sub(r"\s+", "", match.group()).upper().replace("–", "-").replace("—", "-").replace("−", "-")
+            if raw.startswith("GB/T"):
+                canonical = "GB/T " + raw[4:]
+            elif raw.startswith("GBT"):
+                canonical = "GB/T " + raw[3:]
+            else:
+                canonical = "GB " + raw[2:]
+            matches[compact(canonical)] = canonical
+        if not matches:
+            continue
+        is_auth = (
+            host in CANDIDATE_STANDARD_HOSTS
+            or any(host.endswith("." + d) for d in CANDIDATE_STANDARD_HOSTS)
+            or host.endswith(".gov.cn")
+        )
+        for key, canonical in matches.items():
+            all_hits.setdefault(key, [canonical, [], False])
+            all_hits[key][1].append(source)
+            if is_auth:
+                all_hits[key][2] = True
+                authoritative_hits.setdefault(key, [canonical, []])
+                authoritative_hits[key][1].append(source)
+            sources_by_id.setdefault(key, []).append(source)
+    if len(authoritative_hits) == 1:
+        key, (canonical, _) = next(iter(authoritative_hits.items()))
+        matched = [s for s in sources if s.get("read_status") == "read" and s in all_hits[key][1]]
+        return canonical, matched
+    if not authoritative_hits:
+        if len(all_hits) == 1:
+            key, (canonical, matched_sources, _) = next(iter(all_hits.items()))
+            if any(
+                key in compact((s.get("title") or "") + " " + (s.get("url") or ""))
+                or "国家标准" in ((s.get("title") or "") + (s.get("text") or "")[:400])
+                for s in matched_sources
+            ):
+                return canonical, [s for s in sources if s.get("read_status") == "read" and s in matched_sources]
+        return None, []
+    # Allow dominant consensus candidate if authoritative sources converge on one ID (>=2 sources and unambiguous).
+    ranked = sorted(all_hits.items(), key=lambda kv: (kv[1][2], len(kv[1][1])), reverse=True)
+    top_key, (top_canonical, top_sources, top_auth) = ranked[0]
+    second_count = len(ranked[1][1][1]) if len(ranked) > 1 else 0
+    if top_auth and len(top_sources) >= 2 and len(top_sources) >= second_count * 2:
+        return top_canonical, [s for s in sources if s.get("read_status") == "read" and s in top_sources]
+    return None, []
+
+
+def related_standard_sources(target, sources):
+    """When an unnamed standard query yields no explicit GB ID, retain readable standard-related pages as fallback."""
+    if not target or target.get("kind") != "standard" or target.get("identifier") or target.get("section"):
+        return []
+    matched = []
+    for source in sources or []:
+        if source.get("read_status") != "read":
+            continue
+        text = (source.get("text") or "").strip()
+        if len(text) < 40:
+            continue
+        parsed = urlsplit(source.get("url") or "")
+        host = (parsed.hostname or "").lower()
+        sample = f"{source.get('title') or ''}\n{text[:1400]}"
+        is_std_host = (
+            host in _STANDARD_OVERVIEW_HOSTS
+            or any(host.endswith("." + d) for d in _STANDARD_OVERVIEW_HOSTS)
+            or host.endswith(".gov.cn")
+        )
+        if is_std_host or _STANDARD_OVERVIEW_RE.search(sample):
+            matched.append(source)
+    return matched
+
+
 def original_result(target, sources, claims):
     if not target:
         return None
     result = {"kind": target["kind"], "identifier": target["identifier"], "section": target["section"]}
     if not target["identifier"]:
+        if target["kind"] == "standard" and not target.get("section") and claims:
+            inferred_id, _ = infer_candidate_standard(target, sources)
+            if inferred_id:
+                return {
+                    **result,
+                    "identifier": inferred_id,
+                    "state": "candidate_standard",
+                    "label": "已定位候选标准（待核对编号）",
+                    "message": (
+                        f"会议未提及标准编号，检索结果收敛至候选国标 {inferred_id}；"
+                        "以下内容基于公开资料整理，请参会者确认是否为群内所发文件。"
+                    ),
+                }
+            rel_sources = related_standard_sources(target, sources)
+            rel_ids = {s.get("id") for s in rel_sources if s.get("id")}
+            if rel_ids and any(claim.get("source_id") in rel_ids for claim in claims):
+                return {
+                    **result,
+                    "state": "related_standard",
+                    "label": "参考公开标准动态（编号未确认）",
+                    "message": (
+                        "会议未提及具体标准编号，本次检索未锁定唯一国标号；"
+                        "以下基于公开标准相关资料整理评测方向供参考，请参会者核对群内原文件编号。"
+                    ),
+                }
         return {**result, "state": "unverified", "label": LABELS["unverified"],
                 "message": "未能唯一确定所问的文件、版本、条款或正式定义。请补充编号、完整标题或制定机构。"}
     best, rank = {}, -1
@@ -250,7 +364,7 @@ def with_original_evidence(question, result):
     lookup = original_result(target_for(question), result["sources"], result["claims"])
     if not lookup:
         return result
-    if lookup["state"] != "verified":
+    if lookup["state"] not in {"verified", "candidate_standard", "related_standard"}:
         # Never surface an unverified clause from the model in a conclusion,
         # analysis, or claim. The links remain available for human follow-up.
         result = {**result, "evidence_status": "insufficient", "claims": [], "answer": lookup["message"], "uncertainty": [], "brief": {

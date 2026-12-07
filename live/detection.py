@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pydantic import ValidationError
 
 from live.output_validation import OutputValidationError, issues_for
-from live.workbench_contracts import QuestionDecision
+from live.workbench_contracts import QuestionDecision, SourceRef
 
 
 @dataclass
@@ -173,6 +173,31 @@ def parse_detection(raw, work, options):
                 if question['version'] != action.expected_version:
                     raise OutputValidationError([{'field': 'expected_version', 'code': 'question_version_stale'}])
             cited = [segments.get((r.segment_id, r.revision)) for r in action.source_refs]
+            if (not correction
+                    and work.get('meeting', {}).get('data_scope') == 'real'
+                    and action.kind in {'candidate', 'create_question'}
+                    and cited and all(cited)
+                    and not any(s['is_new'] for s in cited)):
+                anchor_key = None
+                if action.grounding_quote_id:
+                    opt = by_id.get(action.grounding_quote_id)
+                    if opt:
+                        cand = segments.get((opt['segment_id'], opt['revision']))
+                        if cand and cand['is_new']:
+                            anchor_key = (opt['segment_id'], opt['revision'])
+                elif action.grounding_quote and action.grounding_quote.strip():
+                    lit = action.grounding_quote.strip()
+                    for key, seg in segments.items():
+                        if seg['is_new'] and literal_quote([seg], lit):
+                            anchor_key = key
+                            break
+                if anchor_key is not None:
+                    existing_keys = {(r.segment_id, r.revision) for r in action.source_refs}
+                    if anchor_key not in existing_keys:
+                        anchor_ref = SourceRef(segment_id=anchor_key[0], revision=anchor_key[1])
+                        updated_refs = [*action.source_refs[:11], anchor_ref]
+                        action = action.model_copy(update={'source_refs': updated_refs})
+                        cited = [segments.get((r.segment_id, r.revision)) for r in action.source_refs]
             if not cited or not all(cited) or not any(s['is_new'] for s in cited):
                 raise OutputValidationError([{'field': 'source_refs', 'code': 'source_not_in_new_segment'}])
             if action.kind in {'candidate', 'create_question', 'revise_question'}:
