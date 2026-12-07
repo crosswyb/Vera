@@ -14,6 +14,8 @@ POLICY_BODY = re.compile(r"(?m)^[^\S\r\n]*(?:#{1,6}[ \t]+|\*{2})?(第[一二三�
 INTERPRETATION = re.compile(r"政策解读|图解|一图读懂|答记者问|新闻发布会|征求意见稿|修订说明|(?:^|[】])解读[\s：:｜|]|的解读$")
 STANDARDS = {"openstd.samr.gov.cn", "std.samr.gov.cn"}
 CANDIDATE_STANDARD_HOSTS = STANDARDS | {"spc.org.cn", "std.sacinfo.org.cn", "sac.gov.cn", "cesi.cn"}
+_STANDARD_OVERVIEW_HOSTS = CANDIDATE_STANDARD_HOSTS | {"caict.ac.cn", "catarc.org.cn"}
+_STANDARD_OVERVIEW_RE = re.compile(r"国家标准|国标|GB\s*/?\s*T|标委会|标准化")
 _DATED_GB = re.compile(r"(?<![A-Za-z0-9_])GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)*\s*[-–—−]\s*\d{4}(?![\d.])", re.I)
 POLICY_PUBLISHERS = {"ndrc.gov.cn": "国家发展和改革委员会", "miit.gov.cn": "工业和信息化部", "samr.gov.cn": "国家市场监督管理总局",
                      "mof.gov.cn": "财政部", "mohrss.gov.cn": "人力资源和社会保障部", "mee.gov.cn": "生态环境部"}
@@ -273,6 +275,30 @@ def infer_candidate_standard(target, sources):
     return None, []
 
 
+def related_standard_sources(target, sources):
+    """When an unnamed standard query yields no explicit GB ID, retain readable standard-related pages as fallback."""
+    if not target or target.get("kind") != "standard" or target.get("identifier") or target.get("section"):
+        return []
+    matched = []
+    for source in sources or []:
+        if source.get("read_status") != "read":
+            continue
+        text = (source.get("text") or "").strip()
+        if len(text) < 40:
+            continue
+        parsed = urlsplit(source.get("url") or "")
+        host = (parsed.hostname or "").lower()
+        sample = f"{source.get('title') or ''}\n{text[:1400]}"
+        is_std_host = (
+            host in _STANDARD_OVERVIEW_HOSTS
+            or any(host.endswith("." + d) for d in _STANDARD_OVERVIEW_HOSTS)
+            or host.endswith(".gov.cn")
+        )
+        if is_std_host or _STANDARD_OVERVIEW_RE.search(sample):
+            matched.append(source)
+    return matched
+
+
 def original_result(target, sources, claims):
     if not target:
         return None
@@ -289,6 +315,18 @@ def original_result(target, sources, claims):
                     "message": (
                         f"会议未提及标准编号，检索结果收敛至候选国标 {inferred_id}；"
                         "以下内容基于公开资料整理，请参会者确认是否为群内所发文件。"
+                    ),
+                }
+            rel_sources = related_standard_sources(target, sources)
+            rel_ids = {s.get("id") for s in rel_sources if s.get("id")}
+            if rel_ids and any(claim.get("source_id") in rel_ids for claim in claims):
+                return {
+                    **result,
+                    "state": "related_standard",
+                    "label": "参考公开标准动态（编号未确认）",
+                    "message": (
+                        "会议未提及具体标准编号，本次检索未锁定唯一国标号；"
+                        "以下基于公开标准相关资料整理评测方向供参考，请参会者核对群内原文件编号。"
                     ),
                 }
         return {**result, "state": "unverified", "label": LABELS["unverified"],
@@ -326,7 +364,7 @@ def with_original_evidence(question, result):
     lookup = original_result(target_for(question), result["sources"], result["claims"])
     if not lookup:
         return result
-    if lookup["state"] not in {"verified", "candidate_standard"}:
+    if lookup["state"] not in {"verified", "candidate_standard", "related_standard"}:
         # Never surface an unverified clause from the model in a conclusion,
         # analysis, or claim. The links remain available for human follow-up.
         result = {**result, "evidence_status": "insufficient", "claims": [], "answer": lookup["message"], "uncertainty": [], "brief": {

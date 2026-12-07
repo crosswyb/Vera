@@ -22,7 +22,7 @@ from live.provider_settings import loopback_url, normalize_base_url
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.model_transport import ModelSessions, model_http_error
-from live.original_evidence import infer_candidate_standard, official_source, target_for
+from live.original_evidence import infer_candidate_standard, official_source, related_standard_sources, target_for
 from live.workbench_contracts import ResearchAnswer
 
 
@@ -424,6 +424,10 @@ def build_search_queries(question, target, primary_query):
         ident = target["identifier"]
         issuer = target.get("issuer", "")
         add(f"{ident} {issuer} 原文".strip())
+    elif target and target.get("kind") == "standard" and not target.get("section"):
+        if not re.search(r"\bgb(?:/t)?\b", primary_query, re.I):
+            suffix = "GB/T" if ("国家标准" in primary_query or "国标" in primary_query) else "GB/T 国家标准"
+            add(f"{primary_query} {suffix}")
     title = (question.get("title") or "").strip()
     safe_title = "" if restrict_public_query(title) else title
     combined = f"{primary_query} {safe_title}".strip()
@@ -769,10 +773,14 @@ class Researcher:
         if progress:
             progress("sources_ready", {"result_count": len(results), "sources": sources})
         inferred_standard_id, candidate_standard_sources = infer_candidate_standard(target, sources)
+        fallback_standard_sources = []
         if target and target["identifier"]:
             reading = [s for s in sources if official_source(target, s)[1] == "body"]
         elif target:
             reading = candidate_standard_sources
+            if not reading:
+                fallback_standard_sources = related_standard_sources(target, sources)
+                reading = fallback_standard_sources
         else:
             reading = sources
         if not reading:
@@ -788,6 +796,12 @@ class Researcher:
             synthesis["candidate_standard_hint"] = (
                 f"会议未提及具体标准编号，本次检索命中候选国标 {inferred_standard_id}。"
                 "请据此整理所问框架/方向要点，并在 caveat 与 uncertainty 注明需参会者确认是否指该编号。"
+            )
+        elif fallback_standard_sources:
+            synthesis["candidate_standard_hint"] = (
+                "会议未提及具体标准编号，本次检索也未锁定唯一 GB/T 编号，但已读取公开标准立项或行业标准化资料。"
+                "请仅基于已读公开资料概括所问评测框架与核心方向，严禁臆造具体标准编号或条款号，"
+                "并在 caveat 与 uncertainty 明确注明编号未确认、需核对群内原文件。"
             )
         if internal:
             synthesis['evidence_need'] = 'mixed'  # Web evidence concerns only the public part of the question.
@@ -824,6 +838,14 @@ class Researcher:
                     'brief': {**quick['brief'], 'caveat': (quick['brief']['caveat'][:140] + ' ' + note).strip()}}
         if inferred_standard_id and checked.get("claims"):
             notice = f"会议未提及标准编号，以下基于检索命中的唯一候选国标 {inferred_standard_id} 整理，请核对是否与群内所发文件一致。"
+            if checked.get("evidence_status") == "supported":
+                checked["evidence_status"] = "mixed"
+            if checked.get("brief") and notice not in (checked["brief"].get("caveat") or ""):
+                checked["brief"]["caveat"] = notice[:180]
+            if notice not in checked.get("uncertainty", []):
+                checked["uncertainty"] = [notice, *checked.get("uncertainty", [])[:11]]
+        elif fallback_standard_sources and checked.get("claims"):
+            notice = "会议未提及具体标准编号，本次检索未锁定唯一国标号，以下仅依据公开标准动态整理供参考，请核对原文件编号。"
             if checked.get("evidence_status") == "supported":
                 checked["evidence_status"] = "mixed"
             if checked.get("brief") and notice not in (checked["brief"].get("caveat") or ""):

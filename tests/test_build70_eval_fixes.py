@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from live.detection import parse_detection, quote_options
 from live.meeting_archive import overview_needs_review
 from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
@@ -24,7 +25,7 @@ from live.transcript_refiner import (
     is_substantive_refinement,
 )
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, ResearchAnswer, Utterance
-from live.workbench_runtime import SUMMARY_REVIEW_SYSTEM, SUMMARY_SYSTEM, TextModel
+from live.workbench_runtime import COORDINATOR_SYSTEM, SUMMARY_REVIEW_SYSTEM, SUMMARY_SYSTEM, TextModel
 from live_api import create_app
 
 
@@ -1373,6 +1374,165 @@ class Build70EvalFixesTest(unittest.TestCase):
         for prompt in (SUMMARY_SYSTEM, SUMMARY_REVIEW_SYSTEM):
             self.assertIn("统一为单一写法", prompt)
             self.assertIn("同音变体", prompt)
+
+    def test_v17_coordinator_prompt_preserves_external_model_recall_and_cross_turn_anchor_guidance(self):
+        self.assertIn("只要发言人点名了外部模型、产品或选型候选", COORDINATOR_SYSTEM)
+        self.assertIn("只要existing_questions尚未覆盖该具体模型，仍应分别建题", COORDINATOR_SYSTEM)
+        self.assertIn("source_refs必须至少包含一个本批is_new=true的新发言ID及版本", COORDINATOR_SYSTEM)
+        self.assertNotIn("禁止短时间内另起重复新卡", COORDINATOR_SYSTEM)
+        self.assertNotIn("某同事测的题集里除本团队外谁排第一", COORDINATOR_SYSTEM)
+
+    def test_v17_parse_detection_anchors_real_cross_turn_proposal_while_keeping_correction_strict(self):
+        old_seg_a = {"id": "s-117", "revision": 19, "event_seq": 10, "is_new": False,
+                     "text": "有几个选择吧，GPT6.2 的 Soar 和 Gemini 的 Nai。"}
+        old_seg_b = {"id": "s-118", "revision": 15, "event_seq": 11, "is_new": False,
+                     "text": "如果必须再加，可以考虑 Grok 的 4.7。"}
+        new_seg_c = {"id": "s-119", "revision": 23, "event_seq": 12, "is_new": True,
+                     "text": "如果咱争的话，可能就这几个选择，以国外模型为主。"}
+        segments = [old_seg_a, old_seg_b, new_seg_c]
+        options = quote_options(segments, 11)
+        self.assertEqual(len(options), 1)
+        new_qid = options[0]["id"]
+
+        proposal = {
+            "kind": "candidate",
+            "title": "GPT6.2 Soar、Gemini Nai、Grok 4.7 能力对比",
+            "evidence_need": "public",
+            "external_fact": "GPT6.2 Soar、Gemini Nai、Grok 4.7 实际能力与可用性",
+            "public_query": "GPT6.2 Soar Gemini Nai Grok 4.7 大模型 能力对比",
+            "source_refs": [
+                {"segment_id": "s-117", "revision": 19},
+                {"segment_id": "s-118", "revision": 15},
+            ],
+            "grounding_quote_id": new_qid,
+        }
+
+        real_work = {
+            "cursor": 12,
+            "meeting": {"coordinator_cursor": 11, "data_scope": "real"},
+            "segments": segments,
+            "questions": [],
+        }
+        parsed_real = parse_detection({"actions": [proposal]}, real_work, options)
+        self.assertFalse(parsed_real.failures)
+        self.assertEqual(len(parsed_real.actions), 1)
+        self.assertEqual(
+            [(r.segment_id, r.revision) for r in parsed_real.actions[0].source_refs],
+            [("s-117", 19), ("s-118", 15), ("s-119", 23)],
+        )
+
+        # Strict guards: synthetic mode, correction tasks, and invalid quote_id still reject with source_not_in_new_segment
+        synth_work = {
+            **real_work,
+            "meeting": {"coordinator_cursor": 11, "data_scope": "synthetic"},
+        }
+        parsed_synth = parse_detection({"actions": [proposal]}, synth_work, options)
+        self.assertEqual(parsed_synth.failures[0]["issues"][0]["code"], "source_not_in_new_segment")
+
+        corr_work = {
+            **real_work,
+            "detection_task": {"kind": "correction", "proposal": proposal},
+        }
+        parsed_corr = parse_detection({"actions": [proposal]}, corr_work, options)
+        self.assertEqual(parsed_corr.failures[0]["issues"][0]["code"], "source_not_in_new_segment")
+
+        bad_qid_proposal = {**proposal, "grounding_quote_id": "qdeadbe"}
+        parsed_bad = parse_detection({"actions": [bad_qid_proposal]}, real_work, options)
+        self.assertEqual(parsed_bad.failures[0]["issues"][0]["code"], "source_not_in_new_segment")
+
+    def test_v17_unnamed_standard_adds_gbt_query_and_falls_back_to_related_standard_without_short_circuit(self):
+        from live.original_evidence import related_standard_sources, target_for, with_original_evidence
+
+        q_unnamed = {
+            "title": "群里所发国标中关于大模型评测框架的核心要求与方向是什么",
+            "public_query": "大模型 评测框架 国家标准 要求 方向",
+            "evidence_need": "public",
+            "original_target": {"kind": "standard", "identifier": "", "section": "", "issuer": ""},
+        }
+        target = target_for(q_unnamed)
+        queries = build_search_queries(q_unnamed, target, q_unnamed["public_query"])
+        self.assertEqual(queries[0], "大模型 评测框架 国家标准 要求 方向")
+        self.assertIn("大模型 评测框架 国家标准 要求 方向 GB/T", queries)
+
+        # Already contains GB/T or targets a named clause -> no duplicate GB/T suffix
+        q_has_gb = {**q_unnamed, "public_query": "大模型 评测框架 GB/T 国家标准"}
+        has_gb_queries = build_search_queries(q_has_gb, target_for(q_has_gb), q_has_gb["public_query"])
+        self.assertEqual(has_gb_queries[0], "大模型 评测框架 GB/T 国家标准")
+        self.assertFalse(any(q.endswith("GB/T") for q in has_gb_queries))
+        q_clause = {"title": "群里所发国标第3.2条具体要求原文是什么", "public_query": "国标 3.2 原文"}
+        clause_queries = build_search_queries(q_clause, target_for(q_clause), q_clause["public_query"])
+        self.assertEqual(clause_queries, ["国标 3.2 原文"])
+
+        # Sources talk about AI large-model evaluation national standard work without an explicit GB/T ID
+        std_quote_1 = "中国信通院人工智能标委会围绕大模型评测框架提出准确性、安全性与工程可用性评估方向。"
+        std_quote_2 = "国家标准研制计划明确大模型评测体系覆盖通用能力测试、行业适配验证与风险合规审查。"
+        raw_items = [
+            {"url": "https://miittc1.caict.ac.cn/news/std-framework", "title": "大模型评测框架标准化动态", "content": std_quote_1 + " 更多标准化推进细节说明与具体评测指标规范介绍文本。".ljust(50, "。")},
+            {"url": "https://www.spc.org.cn/info/ai-standard", "title": "人工智能国家标准评测体系建设方向", "content": std_quote_2 + " 标准编写组相关要求与产业落地验证方案说明文本。".ljust(50, "。")},
+            {"url": "https://example.org/blog/eval", "title": "大模型国标评测方向梳理", "content": "国家标准草案聚焦评测指标体系与可信安全核验，具体编号待正式发布确认。" + "行业评测生态建设补充说明。".ljust(50, "。")},
+        ]
+        self.assertEqual(len(related_standard_sources(target, read_sources(raw_items))), 3)
+        self.assertEqual(related_standard_sources(target_for(q_clause), read_sources(raw_items)), [])
+
+        search = Mock()
+        search.search.return_value = raw_items
+        model = Mock(answer=Mock(return_value={
+            "answer": "公开标准动态显示大模型评测框架主要关注准确性、安全性与行业适配（编号未确认）。",
+            "evidence_status": "supported",
+            "claims": [{"source_id": "source-1", "text": "标委会提出准确性、安全性等评测方向。", "quote": std_quote_1}],
+            "brief": {
+                "short_answer": "公开标准资料聚焦准确性、安全性与工程可用性方向，具体国标编号待核对原文件。",
+                "key_points": [{"text": "关注准确性、安全性与可用性。", "kind": "fact", "claim_indices": [1]}],
+                "caveat": "公开资料。",
+            },
+            "uncertainty": [],
+        }))
+        raw_res = Researcher(search, model).run({"data_scope": "real"}, q_unnamed, lambda _: None)
+        model.answer.assert_called_once()
+        self.assertEqual(raw_res["evidence_status"], "mixed")
+        self.assertIn("编号未确认", model.answer.call_args.args[1]["candidate_standard_hint"])
+        pub_res = with_original_evidence(q_unnamed, raw_res)
+        self.assertEqual(pub_res["original_evidence"]["state"], "related_standard")
+        self.assertEqual(pub_res["original_evidence"]["label"], "参考公开标准动态（编号未确认）")
+        self.assertTrue(pub_res["claims"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            }).extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(
+                title="未编号国标兜底验证", data_scope="real",
+                permissions=MeetingPermissions(model=True, search=True, auto_search=True),
+            ))["id"]
+            wb.utterance(owner, mid, Utterance(segment_id="gb-unnamed", text="群里所发国标中关于大模型评测框架的核心方向有哪些？"))
+            coord = wb.coordinator_work(agent)
+            wb.commit_decisions(agent, coord, Decisions.model_validate({"actions": [{
+                "kind": "create_question",
+                "title": q_unnamed["title"],
+                "public_query": q_unnamed["public_query"],
+                "evidence_need": "public",
+                "source_refs": [{"segment_id": s["id"], "revision": s["revision"]} for s in coord["segments"]],
+                "grounding_quote": coord["segments"][0]["text"],
+                "original_target": {"kind": "standard", "identifier": "", "section": "", "issuer": ""},
+            }]}))
+            work = wb.claim(agent)
+            saved = wb.finish(agent, work, raw_res)
+            self.assertEqual(saved["state"], "completed")
+            self.assertEqual(saved["result"]["original_evidence"]["state"], "related_standard")
+            doc = wb.artifact(owner, saved["artifact_id"])["content"]
+            self.assertIn("参考公开标准动态（编号未确认）", doc)
+            self.assertNotIn("本次搜索未返回可核验的网页正文", doc)
+
+        # Clause-level request without standard identifier still stays strictly unverified
+        clause_res = with_original_evidence(q_clause, raw_res)
+        self.assertEqual(clause_res["original_evidence"]["state"], "unverified")
+        self.assertEqual(clause_res["evidence_status"], "insufficient")
+        self.assertEqual(clause_res["claims"], [])
 
 
 if __name__ == "__main__":
