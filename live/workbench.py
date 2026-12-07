@@ -89,6 +89,21 @@ def transient_detection_failure(details):
         "connection_error", "request_timeout"}
 
 
+_ASR_ENTITY_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*|[A-Za-z]{2,}(?:[-_.][A-Za-z0-9]+)*")
+
+
+def _asr_entity_changed(old_text, new_text, question):
+    """Detect whether automatic ASR refinement altered key ASCII/version entities tied to an insufficient question."""
+    old_ents = {m.lower() for m in _ASR_ENTITY_RE.findall(old_text or "")}
+    new_ents = {m.lower() for m in _ASR_ENTITY_RE.findall(new_text or "")}
+    if old_ents == new_ents:
+        return False
+    q_text = ((question.get("title") or "") + " " + (question.get("public_query") or "")).lower()
+    added = new_ents - old_ents
+    removed = old_ents - new_ents
+    return any(ent in q_text for ent in removed) or any(ent not in q_text for ent in added)
+
+
 class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkbench):
     def __init__(self, store, root, capabilities=None):
         self.store = store
@@ -751,6 +766,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             refs += question.get("transcript_dependencies", [])
             if any(ref["segment_id"] in revisions for ref in refs):
                 affected_questions.append(question)
+        previous_by_id = {segment["id"]: segment for segment in previous}
         for question in affected_questions:
             if automatic:
                 question["source_refs"] = [
@@ -760,6 +776,40 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 anchor = question.get("anchor_ref")
                 if anchor and anchor.get("segment_id") in revisions:
                     question["anchor_ref"] = {**anchor, "revision": revisions[anchor["segment_id"]] + 1}
+                should_reconsider = (
+                    reconsider
+                    and question.get("origin") != "manual"
+                    and question.get("state") in {"insufficient", "completed"}
+                    and (question.get("result") or {}).get("evidence_status") == "insufficient"
+                    and not question.get("auto_reconsidered_after_asr")
+                )
+                if should_reconsider:
+                    matched_sids = {
+                        ref["segment_id"]
+                        for ref in question["source_refs"] + (question.get("result") or {}).get("meeting_evidence", []) + question.get("transcript_dependencies", [])
+                        if ref.get("segment_id") in revisions
+                    }
+                    entity_shifted = False
+                    for sid in matched_sids:
+                        row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid,)).fetchone()
+                        if not row:
+                            continue
+                        new_text = json.loads(row[0]).get("text", "")
+                        old_text = previous_by_id.get(sid, {}).get("text", "")
+                        if _asr_entity_changed(old_text, new_text, question):
+                            entity_shifted = True
+                            break
+                    if entity_shifted:
+                        question.update(
+                            state="superseded",
+                            generation=question["generation"] + 1,
+                            basis_stale=True,
+                            auto_reconsidered_after_asr=True,
+                            stage="原话专名已自动更正，重新识别查证",
+                            updated_at=time.time(),
+                        )
+                        question.pop("progress", None)
+                        self._mark_document_stale(db, question)
                 self.store._put(db, "wb_question", question["id"], question)
                 continue
             question.update(state="needs_review", generation=question["generation"] + 1, basis_stale=True,

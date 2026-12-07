@@ -623,6 +623,293 @@ class Build70EvalFixesTest(unittest.TestCase):
             self.assertIn("前置顺序", prompt)
         self.assertIn("禁止同篇混写", SUMMARY_REVIEW_SYSTEM)
 
+    def test_v10_summary_draft_evidence_ids_limit_and_normalization(self):
+        from live.workbench_contracts import MeetingSummaryDraft, SummaryDraftPoint
+        from live.workbench_runtime import TextModel, _normalize_summary_draft
+        from live.output_validation import OutputValidationError
+        from live.model_budget import ModelBudget
+        from live.provider_settings import ModelService
+
+        # 1) SummaryDraftPoint allows up to 12 evidence_ids; _normalize_summary_draft dedups & caps to 12
+        point = SummaryDraftPoint(text="合并议题", evidence_ids=list(range(1, 13)))
+        self.assertEqual(len(point.evidence_ids), 12)
+
+        raw = {
+            "overview": "会议概述",
+            "topics": [
+                {"text": f"议题{i}", "evidence_ids": [1, 2, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]}
+                for i in range(18)
+            ],
+            "decisions": [{"text": f"决定{i}", "evidence_ids": [1, 1]} for i in range(17)],
+            "actions": [{"text": f"行动{i}", "evidence_ids": [2]} for i in range(22)],
+            "open_questions": [{"text": f"待定{i}", "evidence_ids": [3]} for i in range(17)],
+        }
+        normalized = _normalize_summary_draft(raw)
+        draft = MeetingSummaryDraft.model_validate(normalized)
+        self.assertEqual(len(draft.topics), 16)
+        self.assertEqual(len(draft.decisions), 16)
+        self.assertEqual(len(draft.actions), 20)
+        self.assertEqual(len(draft.open_questions), 16)
+        self.assertEqual(draft.topics[0].evidence_ids, list(range(1, 13)))
+        self.assertEqual(draft.decisions[0].evidence_ids, [1])
+
+        # Invalid evidence_id or empty evidence_ids must still fail strict validation
+        invalid_out_of_range = {
+            "overview": "概述",
+            "topics": [{"text": "非法引用", "evidence_ids": [0, 999]}],
+        }
+        with self.assertRaises(Exception):
+            MeetingSummaryDraft.model_validate(_normalize_summary_draft(invalid_out_of_range))
+
+        # 2) TextModel._structured succeeds on first call when MeetingSummaryDraft has 10-14 evidence_ids
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m_sum.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            calls = []
+
+            def fake_call(system, content, **_kw):
+                calls.append(system)
+                return {
+                    "overview": "讨论了大模型选型、评测框架与 MCP 对外服务方案。",
+                    "topics": [{"text": "综合议题15", "evidence_ids": list(range(1, 15))}],
+                    "decisions": [],
+                    "actions": [],
+                    "open_questions": [],
+                }
+
+            model.call = fake_call
+            res = model._structured("总结", {"meeting_title": "测试"}, MeetingSummaryDraft)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(res.topics[0].evidence_ids, list(range(1, 13)))
+
+        # Real out-of-range id still triggers 1 correction then raises OutputValidationError
+        with tempfile.TemporaryDirectory() as tmp:
+            model = TextModel(ModelBudget(Path(tmp) / "m_sum_bad.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            corrections = []
+            model.call = lambda _s, _c, **_kw: {
+                "overview": "概述",
+                "topics": [{"text": "越界引用", "evidence_ids": [999]}],
+                "decisions": [],
+                "actions": [],
+                "open_questions": [],
+            }
+
+            def validate_ids(d):
+                if any(ref not in {1, 2} for t in d.topics for ref in t.evidence_ids):
+                    raise OutputValidationError([{"field": "topics.0.evidence_ids", "code": "source_ref_not_in_transcript"}])
+                return d
+
+            with self.assertRaises(OutputValidationError):
+                model._structured("总结", {"meeting_title": "测试"}, MeetingSummaryDraft, validate_ids,
+                                  on_correction=lambda: corrections.append(1))
+            self.assertEqual(len(corrections), 1)
+
+    def test_v11_private_query_allows_generic_api_key_term_blocks_real_credentials(self):
+        from live.source_reader import restrict_public_query
+        from live.workbench import wait_for_public_query
+
+        # Generic technical discussion must be allowed
+        for safe_q in (
+            "MCP 协议 大模型 调用 外部服务 服务端 实现 配置 URL API Key",
+            "OpenAI compatible server authentication API Key bearer header best practices",
+            "FastAPI password hashing argon2",
+        ):
+            self.assertFalse(restrict_public_query(safe_q), f"should allow: {safe_q}")
+
+        # Actual credentials / assignments / sensitive internal terms must remain blocked
+        for unsafe_q in (
+            "api_key=sk-fixture-1234567890abcdef",
+            "API Key: fixture-prod-token-998877",
+            "password=fixtureSecretPass123",
+            "Bearer fixtureHeader.abcdef1234",
+            "sk-fixture-proj-abcdef1234567890",
+            "AIzaSy-fixture-1234567890abcdef",
+            "公司内部密钥 管理规范",
+            "user@example.com 13800138000",
+        ):
+            self.assertTrue(restrict_public_query(unsafe_q), f"should block: {unsafe_q}")
+
+        # End-to-end wait_for_public_query check for Q15
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = create_app(root / "wb.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "docs",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            }).extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner = wb.store.authenticate(members[0]["token"])
+            m = wb.create(owner, NewMeeting(title="MCP 评审", data_scope="real"))
+            q = {"title": "平台通过MCP向外提供能力供大模型调用的通用方式与要求",
+                 "public_query": "MCP 协议 大模型 调用 外部服务 服务端 实现 配置 URL API Key",
+                 "public_query_origin": "model",
+                 "evidence_need": "public",
+                 "state": "queued"}
+            wait_for_public_query(m, q)
+            self.assertEqual(q["state"], "queued")
+
+    def test_v12_automatic_asr_refinement_supersedes_insufficient_entity_mismatch_once(self):
+        from live.workbench import _asr_entity_changed
+
+        self.assertTrue(_asr_entity_changed("GM5.4模型规格", "GLM5.4模型规格", {"title": "GM5.4模型规格", "public_query": "GM5.4 Gemini 5.4"}))
+        self.assertFalse(_asr_entity_changed("就是说那个问题", "就是说这个问题", {"title": "测试", "public_query": "test"}))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wb = create_app(root / "wb.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "docs",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0, "live_asr_refinement": True},
+            }).extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            m = wb.create(owner, NewMeeting(
+                title="实体纠偏复查", data_scope="real",
+                permissions=MeetingPermissions(model=True, search=True, auto_search=True),
+            ))
+            mid = m["id"]
+            ev_text = "我们看一下 GM5.4 模型的参数和发布时间。"
+            wb.utterance(owner, mid, Utterance(segment_id="seg-gm", text=ev_text))
+            coord = wb.coordinator_work(agent, lane="realtime")
+            seg = coord["segments"][-1]
+            wb.commit_decisions(agent, coord, Decisions.model_validate({"actions": [{
+                "kind": "create_question",
+                "title": "GM5.4 模型规格与发布时间",
+                "public_query": "GM5.4 模型规格 发布时间",
+                "evidence_need": "public",
+                "external_fact": "GM5.4 模型参数与发布时间",
+                "source_refs": [{"segment_id": seg["id"], "revision": seg["revision"]}],
+                "grounding_quote": ev_text,
+            }]}))
+            work = wb.claim(agent)
+            q_saved = wb.finish(agent, work, {
+                "answer": "未查到名为 GM5.4 的模型。",
+                "claims": [],
+                "brief": {
+                    "short_answer": "未检索到 GM5.4 模型信息。",
+                    "key_points": [{"text": "缺少实名证据。", "kind": "explanation", "claim_indices": []}],
+                    "caveat": "需核对模型名称。",
+                },
+                "uncertainty": ["未命中官网实名信息"],
+                "evidence_status": "insufficient",
+                "sources": [],
+            })
+            self.assertEqual(q_saved["state"], "insufficient")
+            gen_before = wb.snapshot(owner, mid)["meeting"]["generation"]
+
+            # Automatic refiner fixes GM5.4 -> GLM5.4
+            ref_work = wb.refiner_work(agent)
+            self.assertIsNotNone(ref_work)
+            seg_ref = next(s for s in ref_work["segments"] if s["id"] == seg["id"])
+            changed = wb.apply_transcript_refinements(
+                agent, ref_work,
+                [TranscriptRefinementEdit(
+                    segment_id=seg_ref["id"], revision=seg_ref["revision"],
+                    corrected_text="我们看一下 GLM5.4 模型的参数和发布时间。", reason="entity",
+                )],
+            )
+            self.assertEqual(changed, [seg["id"]])
+            snap = wb.snapshot(owner, mid)
+            # Meeting generation must NOT bump on automatic refinement
+            self.assertEqual(snap["meeting"]["generation"], gen_before)
+            q_after = next(q for q in snap["questions"] if q["id"] == q_saved["id"])
+            self.assertEqual(q_after["state"], "superseded")
+            self.assertTrue(q_after["basis_stale"])
+            self.assertTrue(q_after["auto_reconsidered_after_asr"])
+            # Coordinator should immediately see pending work to re-detect the corrected question
+            re_coord = wb.coordinator_work(agent, lane="realtime")
+            self.assertIsNotNone(re_coord)
+            wb.commit_decisions(agent, re_coord, Decisions(actions=[]))
+
+            # Completed supported question must NOT be superseded even if ASR refines text
+            ev2_text = "Qwen3 模型开源协议是什么？"
+            wb.utterance(owner, mid, Utterance(segment_id="seg-qwen", text=ev2_text))
+            coord2 = wb.coordinator_work(agent, lane="realtime")
+            self.assertIsNotNone(coord2)
+            seg2 = coord2["segments"][-1]
+            wb.commit_decisions(agent, coord2, Decisions.model_validate({"actions": [{
+                "kind": "create_question",
+                "title": "Qwen3 开源协议",
+                "public_query": "Qwen3 license Apache 2.0",
+                "evidence_need": "public",
+                "external_fact": "Qwen3 开源协议",
+                "source_refs": [{"segment_id": seg2["id"], "revision": seg2["revision"]}],
+                "grounding_quote": ev2_text,
+            }]}))
+            work2 = wb.claim(agent)
+            q2_saved = wb.finish(agent, work2, {
+                "answer": "采用 Apache 2.0 协议。",
+                "claims": [{"source_id": "source-1", "text": "Apache 2.0", "quote": "Qwen3 models are licensed under Apache 2.0 license terms."}],
+                "brief": {
+                    "short_answer": "Qwen3 采用 Apache 2.0 开源协议。",
+                    "key_points": [{"text": "官方开源协议说明。", "kind": "fact", "claim_indices": [1]}],
+                    "caveat": "注意特定版本差异。",
+                },
+                "uncertainty": [],
+                "evidence_status": "supported",
+                "sources": [{
+                    "id": "source-1", "url": "https://qwen.ai/blog", "title": "Qwen3",
+                    "text": "Qwen3 models are licensed under Apache 2.0 license terms.",
+                    "read_status": "read", "read_method": "tavily",
+                }],
+            })
+            # Direct call to _refresh_transcript_dependents should NOT supersede supported question
+            with wb.store.transaction() as db:
+                m_row = wb._meeting(db, owner, mid)
+                seg_row = wb.store._get(db, "wb_segment", mid + ":" + seg2["id"])
+                wb._replace_utterance(db, m_row, seg_row, "asr-refiner", text="Qwen3-235B 模型开源协议是什么？")
+                wb._refresh_transcript_dependents(db, m_row, [seg_row], reconsider=True, automatic=True)
+                wb._save(db, m_row)
+            q2_after = next(q for q in wb.snapshot(owner, mid)["questions"] if q["id"] == q2_saved["id"])
+            self.assertEqual(q2_after["state"], "completed")
+
+    def test_v09_canonical_source_key_dedups_multilang_region_mobile_mirrors(self):
+        from live.source_reader import _canonical_source_key
+
+        self.assertEqual(
+            _canonical_source_key({"url": "https://api-docs.deepseek.com/zh-cn/news/news260424.md"}),
+            _canonical_source_key({"url": "https://api-docs.deepseek.com/news/news260424/"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://orcarouter.ai/zh-CN/models/qwen4"}),
+            _canonical_source_key({"url": "https://orcarouter.ai/zh-TW/models/qwen4"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://docs.aws.eu/bedrock/latest/userguide/models.html"}),
+            _canonical_source_key({"url": "https://docs.aws.amazon.com/bedrock/latest/userguide/models/"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://www.jscxyp.cn/article/100"}),
+            _canonical_source_key({"url": "https://m.jscxyp.cn/article/100/"}),
+        )
+
+        # End-to-end Researcher.run keeps 1 slot per mirror group and admits remaining unique sources
+        q = {"title": "DeepSeek 官网接口差异", "public_query": "DeepSeek API create-response"}
+        ds_text = "DeepSeek API create-response parameters and streaming docs details." * 3
+        search = Mock()
+        search.search.return_value = [
+            {"url": "https://api-docs.deepseek.com/zh-cn/api/create-response/", "title": "DS 中文", "content": ds_text},
+            {"url": "https://api-docs.deepseek.com/api/create-response/", "title": "DS EN", "content": ds_text + " english"},
+            {"url": "https://docs.aws.eu/bedrock/models.html", "title": "AWS EU", "content": "DeepSeek API Bedrock EU model card " + ds_text},
+            {"url": "https://docs.aws.amazon.com/bedrock/models/", "title": "AWS US", "content": "DeepSeek API Bedrock US model card " + ds_text},
+            {"url": "https://github.com/deepseek-ai/DeepSeek-V3", "title": "DeepSeek GitHub", "content": "DeepSeek repository official docs " + ds_text},
+        ]
+        model = Mock(answer=Mock(return_value={
+            "answer": "DeepSeek API 差异分析。",
+            "evidence_status": "supported",
+            "claims": [{"source_id": "source-1", "text": "官网文档说明。", "quote": ds_text}],
+            "brief": {
+                "short_answer": "官网支持 create-response 与标准对话接口差异。",
+                "key_points": [{"text": "官方接口。", "kind": "fact", "claim_indices": [1]}],
+                "caveat": "注意版本兼容。",
+            },
+            "uncertainty": [],
+        }))
+        res = Researcher(search, model).run({"data_scope": "real"}, q, lambda _: None)
+        urls = [s["url"] for s in res["sources"]]
+        self.assertEqual(len([u for u in urls if "create-response" in u]), 1)
+        self.assertEqual(len([u for u in urls if "bedrock" in u]), 1)
+        self.assertTrue(any("github.com" in u for u in urls))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -333,6 +333,36 @@ def _canonical_paper_key(source):
     return ""
 
 
+_MULTILANG_PATH_RE = re.compile(r"^/(?:zh(?:-[a-z]{2,4})?|en(?:-[a-z]{2,4})?|ja|ko)(?=/|$)")
+_DOC_SUFFIX_RE = re.compile(r"(?:/index\.html?|\.(?:md|html?))/?$")
+
+
+def _canonical_source_key(source):
+    """Build a canonical deduplication key across paper mirrors, locales, mobile prefixes, and doc suffixes."""
+    paper_key = _canonical_paper_key(source)
+    if paper_key:
+        return paper_key
+    url = (source.get("url") or "").strip()
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    if host == "docs.aws.eu":
+        host = "docs.aws.amazon.com"
+    for prefix in ("www.", "m.", "mobile."):
+        if host.startswith(prefix) and "." in host[len(prefix):]:
+            host = host[len(prefix):]
+            break
+    path = (parsed.path or "").lower()
+    while True:
+        updated = _MULTILANG_PATH_RE.sub("", path)
+        if updated == path:
+            break
+        path = updated
+    path = _DOC_SUFFIX_RE.sub("", path).rstrip("/")
+    return f"url:{host}{path}"
+
+
 def authority_score(source, question=None, target=None):
     """Score source authority x query relevance so official docs outrank SEO/aggregators and off-topic hits."""
     url = (source.get("url") or "").lower()
@@ -377,7 +407,8 @@ def build_search_queries(question, target, primary_query):
         issuer = target.get("issuer", "")
         add(f"{ident} {issuer} 原文".strip())
     title = (question.get("title") or "").strip()
-    combined = f"{primary_query} {title}"
+    safe_title = "" if restrict_public_query(title) else title
+    combined = f"{primary_query} {safe_title}".strip()
     ascii_terms = re.findall(r"[A-Za-z][A-Za-z0-9._-]{1,24}", combined)
     if ascii_terms and any("\u4e00" <= ch <= "\u9fff" for ch in primary_query):
         uniq = list(dict.fromkeys(ascii_terms))[:5]
@@ -408,7 +439,10 @@ def relevance_terms(text):
 
 _RESTRICTED_SPEECH = re.compile(r'(?:不要|别|不能|禁止|不宜|不得).{0,10}(?:外传|外发|对外|往外说|发群|发到群|公开)')
 _PRIVATE_QUERY = re.compile(
-    r'(?:内部|保密|未公开|密钥|令牌|api[_ -]?key|password)|'
+    r'(?:内部|保密|未公开|密钥|令牌)|'
+    r'\bapi_key\b|'
+    r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*[:=]\s*\S+|'
+    r'(?:bearer\s+[A-Za-z0-9._-]{8,}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8,}|gh[posr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{16,})|'
     r'(?:人民币|[￥¥$])\s*\d|\d[\d,.]*\s*(?:万|亿)?\s*(?:元|美元)|'
     r'\d[\d,.]*\s*(?:万|亿)(?=\s|$|中标|预算|项目|合同)|'
     r'[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)', re.I)
@@ -685,13 +719,13 @@ class Researcher:
             )
             if non_low_high >= 3:
                 scored_sources = [item for item in scored_sources if not _is_low_authority_url(item[2].get("url"))]
-            deduped_sources, seen_papers = [], set()
+            deduped_sources, seen_keys = [], set()
             for _, _, s in scored_sources:
-                paper_key = _canonical_paper_key(s)
-                if paper_key:
-                    if paper_key in seen_papers:
+                dedup_key = _canonical_source_key(s)
+                if dedup_key:
+                    if dedup_key in seen_keys:
                         continue
-                    seen_papers.add(paper_key)
+                    seen_keys.add(dedup_key)
                 deduped_sources.append(s)
             sources = deduped_sources
         sources = sources[:6]

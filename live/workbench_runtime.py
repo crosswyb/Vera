@@ -471,6 +471,34 @@ def _strip_extra_fields(raw, contract):
     return cleaned
 
 
+def _normalize_summary_draft(raw):
+    """Deduplicate and bound summary draft item and evidence lists before Pydantic validation."""
+    if not isinstance(raw, dict):
+        return raw
+    cleaned = dict(raw)
+    limits = {"topics": 16, "decisions": 16, "actions": 20, "open_questions": 16}
+    for section, limit in limits.items():
+        if not isinstance(cleaned.get(section), list):
+            continue
+        normalized_items = []
+        for item in cleaned[section][:limit]:
+            if isinstance(item, dict) and isinstance(item.get("evidence_ids"), list):
+                deduped = []
+                seen_ints = set()
+                for ref in item["evidence_ids"]:
+                    if isinstance(ref, int) and not isinstance(ref, bool):
+                        if ref not in seen_ints:
+                            seen_ints.add(ref)
+                            deduped.append(ref)
+                    else:
+                        deduped.append(ref)
+                normalized_items.append({**item, "evidence_ids": deduped[:12]})
+            else:
+                normalized_items.append(item)
+        cleaned[section] = normalized_items
+    return cleaned
+
+
 class TextModel:
     supports_research_progress = True
     supports_single_pass_brief = True
@@ -612,7 +640,12 @@ class TextModel:
                                 **({"before_request": before_request} if before_request else {}))
                 if progress:
                     progress("model_validating", {})
-                candidate_raw = _strip_extra_fields(raw, contract) if attempt and contract is ResearchDraft else raw
+                if contract is MeetingSummaryDraft:
+                    candidate_raw = _normalize_summary_draft(raw)
+                elif attempt and contract is ResearchDraft:
+                    candidate_raw = _strip_extra_fields(raw, contract)
+                else:
+                    candidate_raw = raw
                 value = parse(candidate_raw) if parse else contract.model_validate(candidate_raw)
                 return validate(value) if validate else value
             except (ValueError, ValidationError) as exc:
@@ -638,6 +671,7 @@ class TextModel:
                                    "无法在 quote_options 中找到直接原文支撑的 claim 直接删去，并同步更新 brief.key_points 与 analysis 中的 claim_indices。")
                 elif contract is MeetingSummaryDraft:
                     correction += ("按标记的条目核对依据编号。分批时从 segments 选择，复核时从 source_quotes 选择。"
+                                   "每条的 evidence_ids 去重后不得超过 12 个；topics/decisions/open_questions 最多 16 条，actions 最多 20 条。"
                                    "保留已有依据的条目；某条确实找不到依据时，删去该条。")
                 elif contract is LearningResult:
                     correction += ("重新核对 segments，evidence_ids 只填写能共同支持 text 中做法及条件的现有编号。"
