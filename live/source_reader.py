@@ -333,7 +333,7 @@ def _canonical_paper_key(source):
     return ""
 
 
-_MULTILANG_PATH_RE = re.compile(r"^/(?:zh(?:-[a-z]{2,4})?|en(?:-[a-z]{2,4})?|ja|ko)(?=/|$)")
+_MULTILANG_PATH_RE = re.compile(r"^/(?:(?:zh|en|ja|ko|de|fr|es|pt|ru|it)(?:[-_][a-z]{2,4})?)(?=/|$)")
 _DOC_SUFFIX_RE = re.compile(r"(?:/index\.html?|\.(?:md|html?))/?$")
 _CHANNEL_SUBDOMAINS = frozenset({"server", "news", "tech", "cloud", "ai", "article", "blog", "wap", "3g"})
 _HYPHEN_DIGIT_SLUG_RE = re.compile(r"([a-z])-(\d)")
@@ -363,7 +363,7 @@ def _canonical_source_key(source):
         if host.startswith(prefix) and "." in host[len(prefix):]:
             host = host[len(prefix):]
             break
-    path = (parsed.path or "").lower()
+    path = re.sub(r"/+", "/", (parsed.path or "").lower())
     if host in {"help.aliyun.com", "alibabacloud.com"} and (
         host == "help.aliyun.com" or path == "/help" or path.startswith("/help/")
     ):
@@ -544,6 +544,15 @@ _TECH_METHODOLOGY_COMPARE = re.compile(
     r'(?:(?:本体|知识?图谱|实体|PDF|RAG|微调|模型|算法|架构|解析|建库|抽取).{0,24}(?:区别|差异|对比|优缺点|怎么选|最佳实践|效果|自建|自动构建))'
     r'|(?:(?:自动构建|工具构建|自己建|自建|手工).{0,24}(?:本体|知识?图谱|图谱|区别|差异|对比|效果))'
 )
+_INTERNAL_EVAL_RE = re.compile(
+    r'(?:除本团队外|本团队|我们团队|团队内部|内部(?:评测|测试集|题集|榜单|打分)|同事.{0,8}(?:测|评测|题集)).{0,24}(?:排名|第一|来源|结果|对比|得分|答案)'
+    r'|(?:排名|评测来源|测试集|题集).{0,16}(?:本团队|我们团队|内部)'
+)
+_PUBLIC_BENCHMARK_RE = re.compile(
+    r'\b(?:mmlu|gpqa|swe-?bench|livebench|arena|lmsys|chatbot\s*arena|humaneval|mbpp|gsm8k|ceval|cmmlu|superclue)\b'
+    r'|公开榜单|权威榜单|国标|GB/T',
+    re.I,
+)
 _QUERY_YEAR = re.compile(r'(?P<edition>[0-9][:：]\s*(?:19|20)\d{2}(?!\d))|'
                          r'(?<![A-Za-z0-9/:：.\-])(?:19|20)\d{2}(?![A-Za-z0-9/:：.\-])年?')
 
@@ -552,6 +561,16 @@ def is_open_methodology_comparison(question):
     """Identify semi-open technical/architecture comparison questions that still merit external methodology lookup."""
     scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
     return bool(_TECH_METHODOLOGY_COMPARE.search(scope) and not _LOCAL_STATUS.search(scope))
+
+
+def is_internal_team_evaluation(question):
+    """Detect team-local evaluation rankings or private test-set queries that lack public sources."""
+    scope = '\n'.join((question.get('title', ''), question.get('grounding_quote') or ''))
+    return bool(
+        _INTERNAL_EVAL_RE.search(scope)
+        and not _PUBLIC_BENCHMARK_RE.search(scope)
+        and not is_open_methodology_comparison(question)
+    )
 
 
 def needs_internal_records(question):

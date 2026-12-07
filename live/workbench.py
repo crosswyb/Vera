@@ -22,7 +22,7 @@ from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
-from live.source_reader import is_grounded_explanation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
+from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
 from live.detection_recovery import DetectionRecovery
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.store import LiveError, require, uid
@@ -111,6 +111,62 @@ def transient_detection_failure(details):
 
 
 _ASR_ENTITY_RE = re.compile(r"[A-Za-z][A-Za-z0-9._-]*\d[A-Za-z0-9._-]*|[A-Za-z]{2,}(?:[-_.][A-Za-z0-9]+)*")
+_VERSION_ENTITY_RE = re.compile(r"([A-Za-z]{1,16})[\s\-_]*([0-9]+(?:\.[0-9]+)*)")
+_DUP_STOPWORDS_RE = re.compile(
+    r"(?:的|了|与|和|及|在|对|中|是否|有何|什么|如何|怎么|吗|呢|到底|以及|还是|及其)"
+)
+
+
+def _one_edit_away(left, right):
+    """Return True when two ASCII tokens are identical or within Levenshtein distance 1."""
+    if left == right:
+        return True
+    if abs(len(left) - len(right)) > 1:
+        return False
+    if len(left) == len(right):
+        return sum(a != b for a, b in zip(left, right)) <= 1
+    shorter, longer = (left, right) if len(left) < len(right) else (right, left)
+    i = j = diffs = 0
+    while i < len(shorter) and j < len(longer):
+        if shorter[i] != longer[j]:
+            diffs += 1
+            if diffs > 1:
+                return False
+            j += 1
+        else:
+            i += 1
+            j += 1
+    return True
+
+
+def _version_entity_pairs(*texts):
+    """Extract normalized (model_prefix, version_string) tuples from question and brief texts."""
+    pairs = set()
+    for text in texts:
+        for prefix, ver in _VERSION_ENTITY_RE.findall(text or ""):
+            pairs.add((prefix.lower(), ver))
+    return pairs
+
+
+def _scoped_title_entities(title_text, query_text):
+    """Extract normalized ASCII and versioned model/product tokens for near-duplicate scope matching."""
+    tokens = {t.lower().replace("-", "").replace("_", "") for t in _ASR_ENTITY_RE.findall(title_text or "")}
+    tokens |= {
+        t.lower().replace("-", "").replace("_", "")
+        for t in _ASR_ENTITY_RE.findall(query_text or "")
+        if any(c.isdigit() for c in t) or (t and t[0].isupper())
+    }
+    tokens |= {p + v for p, v in _version_entity_pairs(title_text, query_text)}
+    return tokens
+
+
+def _title_bigrams(title_text):
+    """Build character bigrams after stripping grammatical Chinese stopwords for overlap scoring."""
+    cleaned = _DUP_STOPWORDS_RE.sub("", title_text or "")
+    chars = re.findall(r"[\u4e00-\u9fffA-Za-z0-9]", cleaned.lower())
+    if len(chars) < 2:
+        return set()
+    return {chars[i] + chars[i + 1] for i in range(len(chars) - 1)}
 
 
 def _asr_entity_changed(old_text, new_text, question):
@@ -2007,8 +2063,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 )
                 if promote_mixed:
                     evidence_need = "mixed"
+                elif evidence_need in {"mixed", "public"} and is_internal_team_evaluation(probe):
+                    evidence_need = "internal"
+                    query = ""
                 elif evidence_need == "mixed" and not query and needs_internal_records(probe) and not is_open_methodology_comparison(probe):
                     evidence_need = "internal"
+                recent_dup = self._find_recent_duplicate_question(db, m, decision.title, query, target, evidence_need)
+                if recent_dup is not None:
+                    if decision.kind == "create_question" and recent_dup.get("request_kind") != "explicit":
+                        recent_dup["request_kind"] = "explicit"
+                    progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
+                    continue
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
                     evidence_need=evidence_need, grounding=grounding, defer_research=decision.defer_research)
@@ -2165,6 +2230,67 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         state["recent_conclusions"] = conclusions[-5:]
         if state.get("active_topic") or state["defined_terms"] or state["recent_conclusions"]:
             meeting["rolling_state"] = state
+
+    def _find_recent_duplicate_question(self, db, meeting, title, query, target, evidence_need, now=None):
+        """Merge coordinator near-duplicate cards created within 60s.
+
+        Preserves identical-title contracts for `_new_question`, requires exact numeric
+        sequence parity across titles, and enforces minimum bigram length guards so short
+        numbered test fixtures or multi-angle questions about the same topic never collide.
+        """
+        now_ts = time.time() if now is None else now
+        normalized_title = (title or "").strip().rstrip("?？")
+        scope = target_key(target_for({"title": title, "public_query": query, "original_target": target}))
+        new_ver_pairs = _version_entity_pairs(title, query)
+        new_nums = re.findall(r"\d+(?:\.\d+)*", title or "")
+        title_entities = _scoped_title_entities(title, "")
+        new_grams = _title_bigrams(title)
+        candidates = sorted(
+            self._items(db, "wb_question", meeting["id"]),
+            key=lambda item: item.get("created_at") or 0,
+            reverse=True,
+        )
+        for q in candidates:
+            if q.get("origin") != "coordinator" or q.get("basis_stale"):
+                continue
+            if q.get("state") in {"cancelled", "superseded", "paused", "outcome_unknown"}:
+                continue
+            age = now_ts - (q.get("created_at") or 0)
+            if age < 0 or age > 60:
+                continue
+            q_title = q.get("title") or ""
+            if q_title.strip().rstrip("?？") == normalized_title:
+                continue
+            if target_key(target_for(q)) != scope:
+                continue
+            if re.findall(r"\d+(?:\.\d+)*", q_title) != new_nums:
+                continue
+            q_need = q.get("evidence_need")
+            if q_need != evidence_need and not ({q_need, evidence_need} <= {"public", "mixed"}):
+                continue
+            if new_ver_pairs:
+                q_short = ((q.get("result") or {}).get("brief") or {}).get("short_answer") or ""
+                q_title_pairs = _version_entity_pairs(q_title, q.get("public_query"))
+                q_short_pairs = _version_entity_pairs(q_short) - q_title_pairs
+                q_ver_pairs = q_title_pairs | q_short_pairs
+                has_spelling_fix = any(
+                    nv == ev and _one_edit_away(np, ep) and (np != ep or (ep, ev) in q_short_pairs)
+                    for np, nv in new_ver_pairs
+                    for ep, ev in q_ver_pairs
+                )
+                if has_spelling_fix and all(
+                    any(nv == ev and _one_edit_away(np, ep) for ep, ev in q_ver_pairs)
+                    for np, nv in new_ver_pairs
+                ):
+                    return q
+            q_entities = _scoped_title_entities(q_title, "")
+            if title_entities == q_entities and len(new_grams) >= 8:
+                q_grams = _title_bigrams(q_title)
+                if len(q_grams) >= 8:
+                    shared = len(new_grams & q_grams)
+                    if shared / min(len(new_grams), len(q_grams)) >= 0.45 or shared / len(new_grams | q_grams) >= 0.35:
+                        return q
+        return None
 
     def _mention_question(self, db, meeting, question, refs, evidence_need=None, grounding=None, public_query=''):
         """Link a same-scope mention without invalidating a paid in-flight run.

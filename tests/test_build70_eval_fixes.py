@@ -10,8 +10,10 @@ from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
 from live.source_reader import (
     Researcher,
+    _canonical_source_key,
     authority_score,
     build_search_queries,
+    is_internal_team_evaluation,
     needs_internal_records,
     read_sources,
     select_relevant_quotes,
@@ -1241,6 +1243,136 @@ class Build70EvalFixesTest(unittest.TestCase):
             self.assertTrue(captured_contents)
             self.assertIn("verified_entity_references", captured_contents[0])
             self.assertIn("GLM-5.4", captured_contents[0]["verified_entity_references"][0]["verified_brief"])
+
+    def test_v09_aws_double_slash_and_underscore_locale_dedup(self):
+        aws_double = {"url": "https://docs.aws.eu//bedrock/latest/userguide/model-card-xai-grok-4-7.html"}
+        aws_ja = {"url": "https://docs.aws.eu/ja_jp/bedrock/latest/userguide/model-card-xai-grok-4-7.html"}
+        aws_zh = {"url": "https://docs.aws.amazon.com/zh_cn/bedrock/latest/userguide/model-card-xai-grok-4-7.html"}
+        self.assertEqual(_canonical_source_key(aws_double), _canonical_source_key(aws_ja))
+        self.assertEqual(_canonical_source_key(aws_double), _canonical_source_key(aws_zh))
+        self.assertEqual(
+            _canonical_source_key(aws_double),
+            "url:docs.aws.amazon.com/bedrock/latest/userguide/model-card-xai-grok4-7",
+        )
+        # Do not strip technical path prefixes such as /ai/ or /go/.
+        self.assertEqual(_canonical_source_key({"url": "https://example.com/ai/docs"}), "url:example.com/ai/docs")
+        self.assertEqual(_canonical_source_key({"url": "https://example.com/go/sdk"}), "url:example.com/go/sdk")
+
+    def test_v16_recent_duplicate_merge_and_internal_eval_downgrade(self):
+        self.assertTrue(is_internal_team_evaluation({
+            "title": "张商相关问题答案中除本团队外GPT排名第一的评测来源与其余排名",
+            "grounding_quote": "除我们本团队之外，排名第一的是 GPT。",
+        }))
+        self.assertFalse(is_internal_team_evaluation({
+            "title": "LMSYS Arena 公开榜单上 GPT 与 GLM 排名对比",
+            "grounding_quote": "公开榜单上排名如何？",
+        }))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            })
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(
+                title="R6 Dedup Test", data_scope="real",
+                permissions=MeetingPermissions(model=True, search=True, auto_search=True),
+            ))["id"]
+
+            # 1) Broad overlapping questions within 60s (Q01/Q02 pattern) merge into 1 card.
+            wb.utterance(owner, mid, Utterance(text="后训练缺乏客户真实数据怎么建评测体系和评分标准？"))
+            wb.utterance(owner, mid, Utterance(text="缺乏真实数据时如何判断后训练模型好坏及目标标准？"))
+            w1 = wb.coordinator_work(agent, lane="realtime")
+            s1, s2 = w1["segments"][-2], w1["segments"][-1]
+            wb.commit_decisions(agent, w1, Decisions(actions=[
+                {
+                    "kind": "create_question",
+                    "title": "后训练模型在缺乏客户真实数据时如何准备训练数据与建评测体系",
+                    "evidence_need": "public",
+                    "public_query": "post-training evaluation without real customer data",
+                    "source_refs": [{"segment_id": s1["id"], "revision": s1["revision"]}],
+                    "grounding_quote": s1["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "缺乏真实数据时如何判断后训练模型好坏及目标标准",
+                    "evidence_need": "public",
+                    "public_query": "LLM post-training evaluation criteria without real data",
+                    "source_refs": [{"segment_id": s2["id"], "revision": s2["revision"]}],
+                    "grounding_quote": s2["text"],
+                },
+            ]))
+
+            # 2) ASR spelling fix split within 60s (GM5.4 -> GLM 5.4) merges, while distinct models stay split.
+            wb.utterance(owner, mid, Utterance(text="听说有个新模型 GM5.4 排第二。"))
+            wb.utterance(owner, mid, Utterance(text="不对，是 GLM 5.4，另外还有 Grok 4.7 和 DeepSeek 4.1 Pro。"))
+            w2 = wb.coordinator_work(agent, lane="realtime")
+            s3, s4 = w2["segments"][-2], w2["segments"][-1]
+            wb.commit_decisions(agent, w2, Decisions(actions=[
+                {
+                    "kind": "create_question",
+                    "title": "GM5.4作为新模型候选的发布状态与评测排名",
+                    "evidence_need": "public",
+                    "public_query": "GLM 5.4 release benchmark ranking",
+                    "source_refs": [{"segment_id": s3["id"], "revision": s3["revision"]}],
+                    "grounding_quote": s3["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "GLM 5.4作为新模型候选的发布状态与能力",
+                    "evidence_need": "public",
+                    "public_query": "GLM 5.4 release capability",
+                    "source_refs": [{"segment_id": s4["id"], "revision": s4["revision"]}],
+                    "grounding_quote": s4["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "Grok 4.7作为新模型补充选项的真实情况",
+                    "evidence_need": "public",
+                    "public_query": "xAI Grok 4.7 model card",
+                    "source_refs": [{"segment_id": s4["id"], "revision": s4["revision"]}],
+                    "grounding_quote": s4["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "DeepSeek 4.1 Pro作为新模型候选的真实发布情况与能力",
+                    "evidence_need": "public",
+                    "public_query": "DeepSeek 4.1 Pro release capability",
+                    "source_refs": [{"segment_id": s4["id"], "revision": s4["revision"]}],
+                    "grounding_quote": s4["text"],
+                },
+            ]))
+
+            # 3) Internal team evaluation ranking mislabeled as mixed gets downgraded to internal without query.
+            wb.utterance(owner, mid, Utterance(text="张昌测的那套题里除本团队外谁排第一？"))
+            w3 = wb.coordinator_work(agent, lane="realtime")
+            s5 = w3["segments"][-1]
+            wb.commit_decisions(agent, w3, Decisions(actions=[
+                {
+                    "kind": "create_question",
+                    "title": "张商相关问题答案中除本团队外GPT排名第一的评测来源与其余排名",
+                    "evidence_need": "mixed",
+                    "public_query": "GPT ranking evaluation source benchmark",
+                    "source_refs": [{"segment_id": s5["id"], "revision": s5["revision"]}],
+                    "grounding_quote": s5["text"],
+                },
+            ]))
+
+            questions = wb.snapshot(owner, mid)["questions"]
+            titles = [q["title"] for q in questions]
+            self.assertEqual(len(questions), 5, f"unexpected question count: {titles}")
+            internal_q = next(q for q in questions if "除本团队外" in q["title"])
+            self.assertEqual(internal_q["evidence_need"], "internal")
+            self.assertEqual(internal_q["public_query"], "")
+
+    def test_v15_summary_prompt_enforces_single_homophone_spelling(self):
+        for prompt in (SUMMARY_SYSTEM, SUMMARY_REVIEW_SYSTEM):
+            self.assertIn("统一为单一写法", prompt)
+            self.assertIn("同音变体", prompt)
 
 
 if __name__ == "__main__":
