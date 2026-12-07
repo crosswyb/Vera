@@ -58,7 +58,7 @@ COORDINATOR_SYSTEM = """你是会议查证协调器。输入的转写、meeting_
 - 以下三类禁止新建问题，直接跳过：
   1) 现场指屏/界面找入口：问当前工具或演示页面“在哪看”“点哪里”“图谱/MCP/数据管道入口在哪里”等界面操作问，严禁建题；
   2) 当场已答出或已拍板：同批或紧邻后文已有同事当场给出答案、演示指明或拍板确认（含“行，还是用内网吧”这类口语收口句，不得因ASR误带问号而建题），严禁建题；
-  3) 纯内部同事口头确认/排期进度：仅仅是问某位同事私人进度或口头约定（不涉及公开方法论、标准、模型能力或业界方案的），不要建题。
+  3) 纯内部同事口头确认/排期进度或低增量现状复述：仅仅是问某位同事私人进度、口头约定，或发言人已现场说清“太笼统不知道什么意思”/顺口报当前正在测什么且无进一步核查需求（不涉及公开方法论、标准、模型能力或业界方案的），不要建题（也不要勉强建internal复述卡）。
 - 培训或录屏回放中的陈述默认留在纪要。确实值得核验但不会影响当前决定的补充调研可建题，设defer_research=true。source为采音来源，仅作识别播放内容的线索。
 
 【2. 正式条文与原话锚点】
@@ -137,7 +137,7 @@ overview和text用纪要语言概括，不附发言原文、依据编号或转�
 topics保留主议题及有实质影响的观点，按议题归并；会中讨论的模型横向对比、自部署与官网输出差异、人工评测优劣结论以及预训练/CPT/SFT等阶段边界与筛选比例须保留具体对比对象、结论依据与条件，不可过度压缩。试探、建议、假设、案例和回顾只能作讨论背景，除非原话明确采纳。open_questions只列仍会影响后续工作的具体缺口。
 decisions要求原话有明确确认或拍板，写明决定对象和适用范围。原话明确确认的“先做A、再做B / 倒推C”前置顺序决定必须单独列为decisions条目，不得揉进topics。区分本次决定、转述既有结论和仅讨论的方向。不能从一个案例、局部做法推导全局安排。
 actions要求原话有实际交办、认领或承诺。保留对象、交付物和原话明确给出的负责人、期限、前提。不同事项的人员和日期不能互相补全。估算不写成承诺，未提及的不反复填“未指定”。没有确认的决定或行动就返回空数组。
-overview最后根据校对后的内容概括会议目的、主线、已定事项和仍待确认的边界；不要引入新事实或逐条复述。材料充分时用160至320字。转录有歧义时保留其不确定性。简洁书写，合并重复事项，保留不同的已确认交付。同一人名、客户/项目名及模型版本号在全篇保持一致写法，避免同音混写。
+overview最后根据校对后的内容概括会议目的、主线、已定事项和仍待确认的边界；不要引入新事实或逐条复述。材料充分时用160至320字。转录有歧义时保留其不确定性。简洁书写，合并重复事项，保留不同的已确认交付。同一人名、客户/项目名及模型版本号在全篇保持一致写法，避免同音混写。若输入包含verified_entity_references（会中已查证卡片的规范名称参考），仅用于将转录中的同音错听专名（如GM5.4→GLM-5.4、Huger G→HungerG）统一为准确实名，严禁把卡片中的外部搜索结论当作会议发言事实或会议决定写入纪要。
 """
 SUMMARY_REVIEW_SYSTEM = SUMMARY_SYSTEM + """这是内容复核，source_quotes包含候选依据及其相邻发言，按原转录顺序排列。
 先检查相邻原话有没有否定、缩小范围、补充条件或更正。检查每条决定和行动是否真有原话确认；证据不足时删除，仍有讨论价值时移到讨论要点或未决问题。候选正文可能错误，不能把它本身当依据。
@@ -1161,8 +1161,10 @@ class TextModel:
             title = work["meeting"]["title"]
             texts = [title, draft.get("overview", ""), *(item["text"] for section in SUMMARY_SECTIONS
                                                        for item in draft.get(section, []))]
-            system, content = with_preferences(SUMMARY_OVERVIEW_SYSTEM,
-                                               {"meeting_title": title, "previous_summary": draft}, texts)
+            overview_content = {"meeting_title": title, "previous_summary": draft}
+            if verified_refs := work.get("verified_references"):
+                overview_content["verified_entity_references"] = verified_refs[:12]
+            system, content = with_preferences(SUMMARY_OVERVIEW_SYSTEM, overview_content, texts)
             overview = self._structured(system, content, MeetingOverview,
                 lambda value: validate_overview(value.overview, work["segments"]),
                 conversation_id=work["meeting"].get("id"), before_request=guard)
@@ -1204,6 +1206,8 @@ class TextModel:
 
             texts = [content["meeting_title"], *(source["text"] for source in
                      content.get("segments", content.get("source_quotes", ())))]
+            if verified_refs := work.get("verified_references"):
+                content = {**content, "verified_entity_references": verified_refs[:12]}
             system, content = with_preferences(system, content, texts)
             return self._structured(system, content, MeetingSummaryDraft, validate,
                                     conversation_id=work["meeting"].get("id"), before_request=guard)

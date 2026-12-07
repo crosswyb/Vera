@@ -2090,6 +2090,22 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if (q["title"] == decision.title.strip() and q["source_refs"] == refs and q["public_query"] == query
                             and q.get("original_target") == target and q.get('evidence_need') == decision.evidence_need):
                         continue
+                    if (q["state"] == "running" and q.get("stage") == "synthesizing"
+                            and not q.get("manual_requested")
+                            and q.get("evidence_need") == decision.evidence_need
+                            and target_key(target_for({**q, "original_target": target})) == target_key(target_for(q))):
+                        def _scope_entities(title_text, query_text):
+                            tokens = {t.lower() for t in _ASR_ENTITY_RE.findall(title_text or "")}
+                            tokens |= {
+                                t.lower() for t in _ASR_ENTITY_RE.findall(query_text or "")
+                                if any(c.isdigit() for c in t) or (t and t[0].isupper())
+                            }
+                            return tokens
+                        old_entities = _scope_entities(q.get("title"), q.get("public_query"))
+                        new_entities = _scope_entities(decision.title, query)
+                        if new_entities <= old_entities:
+                            progress += self._mention_question(db, m, q, refs, decision.evidence_need, grounding, query)
+                            continue
                     q["history"].append({"title": q["title"], "version": q["version"], "result": q["result"],
                                          "source_refs": q["source_refs"], "public_query": q["public_query"]})
                     q.update(title=decision.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,

@@ -474,8 +474,17 @@ class MeetingArchive(RecordingArchive):
                 else:
                     current = {(s['id'], s['revision']) for s in segments}
                     follow_ups = []
+                    verified_references = []
                     for question in self._items(db, 'wb_question', m['id']):
                         result = question.get('result') or {}
+                        brief = result.get('brief') if isinstance(result.get('brief'), dict) else None
+                        short_ans = (brief.get('short_answer') or '').strip() if brief else ''
+                        if (question.get('state') == 'completed' and not question.get('basis_stale')
+                                and result.get('evidence_status') in {'supported', 'mixed'} and short_ans):
+                            verified_references.append({
+                                'question': (question.get('title') or '')[:80],
+                                'verified_brief': short_ans[:160],
+                            })
                         if question.get('basis_stale') or question.get('memory_used') or result.get('meeting_resolution') != 'follow_up':
                             continue
                         refs = result.get('meeting_evidence', [])
@@ -483,6 +492,7 @@ class MeetingArchive(RecordingArchive):
                             follow_ups.append({'text': result['answer'], 'source_refs': [
                                 {key: ref[key] for key in ('segment_id', 'revision')} for ref in refs]})
                     work["follow_ups"] = follow_ups
+                    work["verified_references"] = verified_references[:12]
                 self._save(db, m)
                 return work
         return None

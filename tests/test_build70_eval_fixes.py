@@ -1086,6 +1086,162 @@ class Build70EvalFixesTest(unittest.TestCase):
             _canonical_source_key({"url": "https://orcarouter.ai/blog/qwen-4-35b-a3b-vs-qwen4-27b"}),
         )
 
+    def test_v15_summary_verified_entity_references_and_synthesizing_debounce(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True, "debounce_seconds": 0},
+            })
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(
+                title="V15 实名联动与合成防抖", data_scope="real",
+                permissions=MeetingPermissions(model=True, search=True, auto_search=True),
+            ))["id"]
+            wb.utterance(owner, mid, Utterance(text="看看 GM5.4 在榜单中排名第二的情况。"))
+            wb.utterance(owner, mid, Utterance(text="另外那个未知型号先不用管。"))
+            wb.utterance(owner, mid, Utterance(text="候选新模型再看下 GPT6.2 Sol。"))
+            c_work = wb.coordinator_work(agent, lane="realtime")
+            s0, s1, s2 = c_work["segments"][-3], c_work["segments"][-2], c_work["segments"][-1]
+            wb.commit_decisions(agent, c_work, Decisions(actions=[
+                {
+                    "kind": "create_question",
+                    "title": "GM5.4（听感存疑）能力核实",
+                    "evidence_need": "public",
+                    "public_query": "GLM 5.4 model docs",
+                    "source_refs": [{"segment_id": s0["id"], "revision": s0["revision"]}],
+                    "grounding_quote": s0["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "未知型号确认",
+                    "evidence_need": "public",
+                    "public_query": "unknown model check",
+                    "source_refs": [{"segment_id": s1["id"], "revision": s1["revision"]}],
+                    "grounding_quote": s1["text"],
+                },
+                {
+                    "kind": "create_question",
+                    "title": "GPT6.2 Sol 能力对比",
+                    "evidence_need": "public",
+                    "public_query": "GPT-6.2 Sol benchmark",
+                    "source_refs": [{"segment_id": s2["id"], "revision": s2["revision"]}],
+                    "grounding_quote": s2["text"],
+                },
+            ]))
+
+            # Finish Q1 as supported (corrected to GLM-5.4) and Q2 as insufficient; claim Q3 into synthesizing
+            w1 = wb.claim(agent)
+            wb.finish(agent, w1, {
+                "answer": "对应模型实名为 GLM-5.4。",
+                "claims": [{"source_id": "source-1", "text": "智谱 GLM-5.4 文档。", "quote": "GLM-5.4 technical release notes and benchmarks."}],
+                "brief": {
+                    "short_answer": "语音中的 GM5.4 对应智谱 GLM-5.4。",
+                    "key_points": [{"text": "官网确认 GLM-5.4。", "kind": "fact", "claim_indices": [1]}],
+                    "caveat": "注意版本号。",
+                },
+                "uncertainty": [],
+                "evidence_status": "supported",
+                "sources": [{
+                    "id": "source-1", "url": "https://docs.example.com/glm54", "title": "GLM-5.4",
+                    "text": "GLM-5.4 technical release notes and benchmarks.",
+                    "read_status": "read", "read_method": "tavily",
+                }],
+            })
+            w2 = wb.claim(agent)
+            wb.finish(agent, w2, {
+                "answer": "暂无足够资料。",
+                "claims": [],
+                "brief": {
+                    "short_answer": "暂未找到该未知型号资料。",
+                    "key_points": [{"text": "缺少来源。", "kind": "explanation", "claim_indices": []}],
+                    "caveat": "暂无依据。",
+                },
+                "uncertainty": ["无可用来源"],
+                "evidence_status": "insufficient",
+                "sources": [],
+            })
+
+            w3 = wb.claim(agent)
+            wb.stage(agent, w3, "synthesizing")
+            q3_before = next(q for q in wb.snapshot(owner, mid)["questions"] if q["id"] == w3["question"]["id"])
+            gen_before = q3_before["generation"]
+
+            # Same entity while synthesizing -> do NOT interrupt or bump generation
+            wb.utterance(owner, mid, Utterance(text="GPT6.2 Sol 还要看可用性。"))
+            c_work2 = wb.coordinator_work(agent, lane="realtime")
+            s3 = c_work2["segments"][-1]
+            wb.commit_decisions(agent, c_work2, Decisions(actions=[{
+                "kind": "revise_question",
+                "question_id": q3_before["id"],
+                "expected_version": q3_before["version"],
+                "scope_changed": True,
+                "title": "GPT6.2 Sol 能力与可用性对比",
+                "evidence_need": "public",
+                "public_query": "GPT-6.2 Sol benchmark availability",
+                "source_refs": [{"segment_id": s3["id"], "revision": s3["revision"]}],
+                "grounding_quote": s3["text"],
+            }]))
+            q3_same = next(q for q in wb.snapshot(owner, mid)["questions"] if q["id"] == q3_before["id"])
+            self.assertEqual(q3_same["state"], "running")
+            self.assertEqual(q3_same["generation"], gen_before)
+
+            # Introducing a new entity (Grok 4.7) while synthesizing -> SHOULD requeue and bump generation
+            wb.utterance(owner, mid, Utterance(text="再加入 Grok 4.7 一起对比。"))
+            c_work3 = wb.coordinator_work(agent, lane="realtime")
+            s4 = c_work3["segments"][-1]
+            wb.commit_decisions(agent, c_work3, Decisions(actions=[{
+                "kind": "revise_question",
+                "question_id": q3_same["id"],
+                "expected_version": q3_same["version"],
+                "scope_changed": True,
+                "title": "GPT6.2 Sol 与 Grok 4.7 能力对比",
+                "evidence_need": "public",
+                "public_query": "GPT-6.2 Sol Grok 4.7 benchmark",
+                "source_refs": [{"segment_id": s4["id"], "revision": s4["revision"]}],
+                "grounding_quote": s4["text"],
+            }]))
+            q3_new = next(q for q in wb.snapshot(owner, mid)["questions"] if q["id"] == q3_before["id"])
+            self.assertEqual(q3_new["state"], "queued")
+            self.assertEqual(q3_new["generation"], gen_before + 1)
+
+            # End meeting and verify summary_work + TextModel.summarize include supported entity reference only
+            wb.control(owner, mid, "end")
+            sum_work = wb.summary_work(agent)
+            self.assertEqual(len(sum_work["verified_references"]), 1)
+            self.assertIn("GLM-5.4", sum_work["verified_references"][0]["verified_brief"])
+
+            model = TextModel(ModelBudget(root / "budget.sqlite3", limit=20), ModelService(
+                provider="openai_compatible", base_url="https://api.example.com/v1", api_key="sk-fixture-1234", name="deepseek-chat"
+            ))
+            captured_contents = []
+
+            def fake_structured(system, content, contract, validate=None, **kw):
+                captured_contents.append(content)
+                if contract.__name__ == "MeetingSummaryDraft":
+                    draft = {
+                        "overview": "讨论了 GLM-5.4 与模型能力对比安排，其余事项待后续确认。",
+                        "topics": [{"text": "确认语音中的 GM5.4 实名为 GLM-5.4。", "evidence_ids": [1]}],
+                        "decisions": [],
+                        "actions": [],
+                        "open_questions": [],
+                    }
+                    class _Dummy:
+                        def model_dump(self_inner):
+                            return draft
+                    return validate(_Dummy()) if validate else draft
+                return {"overview": "讨论了 GLM-5.4。"}
+
+            with patch.object(model, "_structured", side_effect=fake_structured):
+                model.summarize(sum_work)
+            model.close()
+            self.assertTrue(captured_contents)
+            self.assertIn("verified_entity_references", captured_contents[0])
+            self.assertIn("GLM-5.4", captured_contents[0]["verified_entity_references"][0]["verified_brief"])
+
 
 if __name__ == "__main__":
     unittest.main()
