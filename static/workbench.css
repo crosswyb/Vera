@@ -276,6 +276,12 @@ button:focus-visible,summary:focus-visible{outline-offset:1px}
 .meeting-heading>div:first-child{display:flex;align-items:baseline;gap:3px 10px;flex-wrap:wrap}
 .meeting-heading h1{order:-1;font-size:17px;line-height:1.45;margin:0;font-weight:650}.meeting-state[data-state=active]{color:var(--success)}
 .meeting-meta{align-items:center;gap:7px;font-variant-numeric:tabular-nums}.meeting-meta .fixture-label{background:var(--well);padding:0 5px;border-radius:3px;color:var(--muted);font-size:11px}
+.meeting-duration{display:inline-flex;align-items:center;font-variant-numeric:tabular-nums;color:var(--muted)}
+.meeting-duration::before{content:"·";margin-right:7px;color:var(--border)}
+.meeting-duration[data-live="true"]{color:var(--success);font-weight:500}
+.row-subtitle{font-variant-numeric:tabular-nums}
+.row-duration[data-live="true"]{color:var(--success);font-weight:500}
+#meeting-time-info{font-variant-numeric:tabular-nums}
 .meeting-primary-actions{align-items:center;gap:6px;max-width:none}.meeting-primary-actions button,.meeting-more>summary{min-height:32px;font-size:13px;padding:4px 9px}.meeting-primary-actions button svg{width:15px;height:15px}
 .meeting-more{position:relative}.meeting-more[open]{z-index:16}.meeting-more>summary{display:grid;place-items:center;list-style:none;min-width:32px;border:1px solid var(--border);border-radius:var(--radius);color:var(--body-ink);background:var(--raised)}
 .meeting-more>summary::-webkit-details-marker{display:none}.meeting-more>summary svg{width:17px;height:17px}.meeting-more[open]>summary,.meeting-more>summary:hover{background:var(--hover)}
