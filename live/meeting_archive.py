@@ -386,6 +386,8 @@ class MeetingArchive(RecordingArchive):
             recording.pop("error", None)
         if tracked_capture:
             recording.update(closed_identity=file_identity if saved else None, closed_without_audio=closed_without_audio)
+        if m.get("state") == "ended":
+            self._schedule_merged_audio_if_needed(m)
 
     def _archive_file(self, db, m, kind, content, name):
         m.setdefault("base_files", {})
@@ -590,8 +592,32 @@ class MeetingArchive(RecordingArchive):
                 if r.get("archive_state") in {"failed", "cleanup_failed"}:
                     r['archive_state'] = 'pending' if r['archive_state'] == 'failed' else 'cleanup'
                     r.pop('archive_error', None)
+            if (m.get("merged_audio") or {}).get("state") == "failed":
+                m["merged_audio"]["state"] = "pending"
+                m["merged_audio"].pop("error", None)
             self._save(db, m)
-        return self.archive_meeting(mid)
+        archived = self.archive_meeting(mid)
+        self._notify_work()
+        return archived
+
+    def request_merged_audio(self, principal, mid):
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] == "ended", "请先结束会议", 409)
+            require(m.get("input_kind", "live") == "live", "导入音频会议无需合成完整音频", 409)
+            require(not any(r["state"] in {"recording", "copying"} for r in m.get("recordings", [])), "请先等待录音保存完成", 409)
+            playable = self._playable_live_recordings(m)
+            require(len(playable) >= 2, "需要至少两条可用分轨或分段录音才能合成完整音频", 409)
+            merged = dict(m.get("merged_audio") or {})
+            if merged.get("state") in {"pending", "merging"}:
+                return merged
+            merged.pop("error", None)
+            merged["state"] = "pending"
+            m["merged_audio"] = merged
+            self._save(db, m)
+        self._notify_work()
+        return merged
 
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)

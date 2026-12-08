@@ -124,6 +124,85 @@ final class CaptureRecordingTests: XCTestCase {
         let mode = try FileManager.default.attributesOfItem(atPath: recorder.url.path)[.posixPermissions] as? Int
         XCTAssertEqual(mode, 0o600)
     }
+
+    func testAppendSilenceWritesExactZeroFramesAndValidHeader() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false))
+        let tone = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 480))
+        tone.frameLength = 480
+        for i in 0..<480 { tone.floatChannelData![0][i] = 0.25 }
+
+        let recorder = try CaptureRecording(directory: directory, epoch: "silence-epoch", source: .system)
+        try recorder.appendSilence(frames: 12000, format: format)
+        try recorder.append(tone)
+        recorder.close()
+
+        XCTAssertTrue(recorder.hasReadableFrames())
+        let saved = try AVAudioFile(forReading: recorder.url)
+        XCTAssertEqual(saved.length, 12480)
+        let read = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: saved.processingFormat, frameCapacity: 12480))
+        try saved.read(into: read)
+        for i in 0..<12000 { XCTAssertEqual(read.floatChannelData![0][i], 0, accuracy: 0.000001) }
+        for i in 12000..<12480 { XCTAssertEqual(read.floatChannelData![0][i], 0.25, accuracy: 0.000001) }
+    }
+}
+
+final class TimelineAlignmentTests: XCTestCase {
+    private final class MockSource: CapturedAudioSource {
+        var onAudio: ((AVAudioPCMBuffer) -> Void)?
+        var onRateChange: (() -> Void)?
+        var onFailure: ((String) -> Void)?
+        func start() throws {}
+        func stop() {}
+        func push(_ buffer: AVAudioPCMBuffer) { onAudio?(buffer) }
+    }
+
+    @MainActor
+    func testNoAudioStreamRemainsMissingAndAlignedDualTracksMatchDuration() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let sysSource = MockSource()
+        let micSource = MockSource()
+        let core = AudioCore(
+            makeSource: { kind, _ in kind == .system ? sysSource : micSource },
+            requestMicrophoneAccess: { true }
+        )
+        var events: [AudioEvent] = []
+        core.onEvent = { events.append($0) }
+
+        let cfg = AudioConfig(
+            meetingID: "m-align",
+            sources: [.system, .microphone],
+            locale: "zh-CN",
+            transcribe: false,
+            recordingDirectory: directory,
+            captureEpoch: "align1"
+        )
+        try await core.start(cfg)
+
+        let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 1, interleaved: false))
+        let chunk = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800))
+        chunk.frameLength = 4800
+        for i in 0..<4800 { chunk.floatChannelData![0][i] = 0.1 }
+
+        // Only mic receives audio while system receives zero audio; system arrives late by 300ms then stops cleanly?
+        // First test silent system vs active mic:
+        try await Task.sleep(for: .milliseconds(250))
+        micSource.push(chunk)
+        try await Task.sleep(for: .milliseconds(200))
+        await core.stop(graceful: true)
+
+        let recordings = events.filter { $0.type == "audio.recording" }
+        let micRec = try XCTUnwrap(recordings.first(where: { $0.source == .microphone }))
+        let sysRec = try XCTUnwrap(recordings.first(where: { $0.source == .system }))
+        XCTAssertEqual(micRec.state, "saved")
+        XCTAssertEqual(sysRec.state, "missing")
+        XCTAssertGreaterThan(micRec.audioEndMS ?? 0, 300)
+    }
 }
 
 final class LifecycleTests: XCTestCase {

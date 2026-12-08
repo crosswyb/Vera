@@ -89,6 +89,26 @@ final class LiveCaptureRecognition {
         schedulePump()
     }
 
+    /// Align ASR timeline when a track receives its first real hardware audio after epoch start.
+    func advanceLeadingSilence(frames: Int, sampleRate: Double) {
+        guard capturedFrames == 0, frames > 0, sampleRate > 0 else { return }
+        captureRate = sampleRate
+        capturedFrames = frames
+        nextFrame = frames
+        let origin = milliseconds(frames)
+        generationOriginMS = origin
+        accountedThroughMS = max(accountedThroughMS, origin)
+    }
+
+    /// Advance timeline accounting after flushing silence during an extreme OS scheduler stall.
+    func advanceTimelineWithoutSending(frames: Int) {
+        guard frames > 0 else { return }
+        capturedFrames += frames
+        nextFrame = max(nextFrame, capturedFrames)
+        let origin = milliseconds(capturedFrames)
+        accountedThroughMS = max(accountedThroughMS, origin)
+    }
+
     private func startCloud(_ speech: SpeechSessionConfig, deadline: ContinuousClock.Instant) {
         do {
             guard config.recordingDirectory != nil, let lease else { throw CloudSpeechError.invalidConfiguration }

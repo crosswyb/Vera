@@ -1,10 +1,12 @@
-"""Encode a closed capture CAF locally; leave source removal to its owner."""
+"""Encode and merge captured meeting audio locally via macOS Core Audio + vDSP."""
 
+from contextlib import ExitStack
 import ctypes as C
 import math
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import tempfile
 import xml.etree.ElementTree as ET
@@ -56,59 +58,89 @@ def _track(path, container, codec):
         raise AudioCodecError(f'Invalid {container} audio: {exc}') from exc
 
 
-def _check_decoded(path, track):
-    """Read every frame via AudioToolbox in bounded memory; no second PCM file."""
+class _StreamFormat(C.Structure):  # AudioStreamBasicDescription
+    _fields_ = [('rate', C.c_double)] + [(name, C.c_uint32) for name in
+                ('format', 'flags', 'packet_bytes', 'packet_frames', 'frame_bytes', 'channels', 'bits', 'reserved')]
+
+
+class _AudioBuffer(C.Structure):
+    _fields_ = [('channels', C.c_uint32), ('size', C.c_uint32), ('data', C.c_void_p)]
+
+
+class _BufferList(C.Structure):
+    _fields_ = [('count', C.c_uint32), ('buffer', _AudioBuffer)]
+
+
+def _bind(lib, name, result, *args):
+    fn = getattr(lib, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+
+def _core_audio_api():
     u32, ptr = C.c_uint32, C.c_void_p
-
-    class StreamFormat(C.Structure):  # AudioStreamBasicDescription
-        _fields_ = [('rate', C.c_double)] + [(name, u32) for name in
-                    ('format', 'flags', 'packet_bytes', 'packet_frames', 'frame_bytes', 'channels', 'bits', 'reserved')]
-
-    class AudioBuffer(C.Structure):
-        _fields_ = [('channels', u32), ('size', u32), ('data', ptr)]
-
-    class BufferList(C.Structure):
-        _fields_ = [('count', u32), ('buffer', AudioBuffer)]
-
-    def bind(lib, name, result, *args):
-        f = getattr(lib, name)
-        f.restype, f.argtypes = result, args
-        return f
-
-    def check(status):
-        if status:
-            raise AudioCodecError(f'Core Audio could not decode AAC (OSStatus {status})')
-
     cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
     audio = C.CDLL('/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox')
-    new_url = bind(cf, 'CFURLCreateFromFileSystemRepresentation', ptr, ptr, C.c_char_p, C.c_long, C.c_ubyte)
-    release = bind(cf, 'CFRelease', None, ptr)
-    open_file = bind(audio, 'ExtAudioFileOpenURL', C.c_int32, ptr, C.POINTER(ptr))
-    set_format = bind(audio, 'ExtAudioFileSetProperty', C.c_int32, ptr, u32, u32, ptr)
-    read = bind(audio, 'ExtAudioFileRead', C.c_int32, ptr, C.POINTER(u32), C.POINTER(BufferList))
-    close = bind(audio, 'ExtAudioFileDispose', C.c_int32, ptr)
+    return {
+        'new_url': _bind(cf, 'CFURLCreateFromFileSystemRepresentation', ptr, ptr, C.c_char_p, C.c_long, C.c_ubyte),
+        'release': _bind(cf, 'CFRelease', None, ptr),
+        'open': _bind(audio, 'ExtAudioFileOpenURL', C.c_int32, ptr, C.POINTER(ptr)),
+        'set_prop': _bind(audio, 'ExtAudioFileSetProperty', C.c_int32, ptr, u32, u32, ptr),
+        'read': _bind(audio, 'ExtAudioFileRead', C.c_int32, ptr, C.POINTER(u32), C.POINTER(_BufferList)),
+        'dispose': _bind(audio, 'ExtAudioFileDispose', C.c_int32, ptr),
+    }
+
+
+def _vdsp_api():
+    flt_p, c_long, c_ulong = C.POINTER(C.c_float), C.c_long, C.c_ulong
+    accel = C.CDLL('/System/Library/Frameworks/Accelerate.framework/Accelerate')
+    return {
+        'rmsqv': _bind(accel, 'vDSP_rmsqv', None, flt_p, c_long, flt_p, c_ulong),
+        'vsmul': _bind(accel, 'vDSP_vsmul', None, flt_p, c_long, flt_p, flt_p, c_long, c_ulong),
+        'vadd': _bind(accel, 'vDSP_vadd', None, flt_p, c_long, flt_p, c_long, flt_p, c_long, c_ulong),
+        'maxmgv': _bind(accel, 'vDSP_maxmgv', None, flt_p, c_long, flt_p, c_ulong),
+        'vclip': _bind(accel, 'vDSP_vclip', None, flt_p, c_long, flt_p, flt_p, flt_p, c_long, c_ulong),
+        'vfix16': _bind(accel, 'vDSP_vfix16', None, flt_p, c_long, C.POINTER(C.c_int16), c_long, c_ulong),
+    }
+
+
+def _open_audio_reader(api, stack: ExitStack, path: Path, client_format: _StreamFormat, action: str):
     raw_path = os.fsencode(path)
-    url = new_url(None, raw_path, len(raw_path), 0)
+    url = api['new_url'](None, raw_path, len(raw_path), 0)
     if not url:
-        raise AudioCodecError('Core Audio could not open AAC path')
-    handle = ptr()
+        raise AudioCodecError(f'Core Audio could not open {action} path')
+    handle = C.c_void_p()
     try:
-        check(open_file(url, C.byref(handle)))
+        status = api['open'](url, C.byref(handle))
     finally:
-        release(url)
-    try:
-        frame_bytes = track.channels * 2
-        # Native endian, signed and packed interleaved Int16 (flags 4 | 8).
-        pcm = StreamFormat(track.rate, int.from_bytes(b'lpcm', 'big'), 12, frame_bytes, 1,
-                           frame_bytes, track.channels, 16, 0)
-        check(set_format(handle, int.from_bytes(b'cfmt', 'big'), C.sizeof(pcm), C.byref(pcm)))
+        api['release'](url)
+    if status:
+        raise AudioCodecError(f'Core Audio could not open {action} (OSStatus {status})')
+    stack.callback(api['dispose'], handle)
+    status = api['set_prop'](handle, int.from_bytes(b'cfmt', 'big'), C.sizeof(client_format), C.byref(client_format))
+    if status:
+        raise AudioCodecError(f'Core Audio could not configure {action} format (OSStatus {status})')
+    return handle
+
+
+def _check_decoded(path, track):
+    """Read every frame via AudioToolbox in bounded memory; no second PCM file."""
+    api = _core_audio_api()
+    frame_bytes = track.channels * 2
+    # Native endian, signed and packed interleaved Int16 (flags 4 | 8).
+    pcm = _StreamFormat(track.rate, int.from_bytes(b'lpcm', 'big'), 12, frame_bytes, 1,
+                        frame_bytes, track.channels, 16, 0)
+    with ExitStack() as stack:
+        handle = _open_audio_reader(api, stack, path, pcm, 'AAC')
         block = C.create_string_buffer(16384 * frame_bytes)
-        buffers = BufferList(1, AudioBuffer(track.channels, len(block), C.addressof(block)))
+        buffers = _BufferList(1, _AudioBuffer(track.channels, len(block), C.addressof(block)))
         total = 0
         while True:
-            count = u32(16384)
+            count = C.c_uint32(16384)
             buffers.buffer.size = len(block)
-            check(read(handle, C.byref(count), C.byref(buffers)))
+            status = api['read'](handle, C.byref(count), C.byref(buffers))
+            if status:
+                raise AudioCodecError(f'Core Audio could not decode AAC (OSStatus {status})')
             total += count.value
             if total > track.frames or (count.value and buffers.buffer.size != count.value * frame_bytes):
                 raise AudioCodecError('AAC decoder returned inconsistent PCM data')
@@ -116,8 +148,6 @@ def _check_decoded(path, track):
                 break
         if total != track.frames:
             raise AudioCodecError(f'AAC decoded {total} of {track.frames} source frames')
-    finally:
-        close(handle)
 
 
 def _identity(path):
@@ -157,3 +187,169 @@ def encode_caf(src: Path, dest: Path) -> None:
         if _identity(src) != identity:
             raise AudioCodecError('Source changed during encoding')
         os.link(encoded, dest)  # Atomic no-replace, even if a rival publisher just won.
+
+
+def _float_ptr(buf, offset=0):
+    return C.cast(C.addressof(buf) + offset * 4, C.POINTER(C.c_float))
+
+
+def _soft_limit_slice(vdsp, buf, offset, count, peak_out):
+    vdsp['maxmgv'](_float_ptr(buf, offset), 1, C.byref(peak_out), count)
+    if peak_out.value > 0.85:
+        for idx in range(offset, offset + count):
+            val = buf[idx]
+            aval = abs(val)
+            if aval > 0.85:
+                buf[idx] = math.copysign(0.85 + 0.14 * math.tanh((aval - 0.85) / 0.14), val)
+
+
+def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_seconds: float) -> int:
+    api = _core_audio_api()
+    vdsp = _vdsp_api()
+    chunk_frames = 16384
+    subframe_frames = 960  # 20ms @ 48kHz
+    gap_frames = max(0, int(round(epoch_gap_seconds * sample_rate)))
+
+    # Native endian, packed Float32 mono (flags 1 | 8 = 9).
+    float_mono = _StreamFormat(float(sample_rate), int.from_bytes(b'lpcm', 'big'), 9, 4, 1, 4, 1, 32, 0)
+    sys_buf = (C.c_float * chunk_frames)()
+    mic_buf = (C.c_float * chunk_frames)()
+    mix_buf = (C.c_float * chunk_frames)()
+    out_i16 = (C.c_int16 * chunk_frames)()
+    rms_out = C.c_float()
+    peak_out = C.c_float()
+    gain_scalar = C.c_float()
+    clip_low = C.c_float(-1.0)
+    clip_high = C.c_float(1.0)
+    scale_i16 = C.c_float(32767.0)
+
+    def read_chunk(handle, buf):
+        count = C.c_uint32(chunk_frames)
+        blist = _BufferList(1, _AudioBuffer(1, chunk_frames * 4, C.addressof(buf)))
+        status = api['read'](handle, C.byref(count), C.byref(blist))
+        if status:
+            raise AudioCodecError(f'Core Audio could not decode track (OSStatus {status})')
+        return count.value
+
+    def emit_int16(caf_fp, float_ptr, count):
+        vdsp['vclip'](float_ptr, 1, C.byref(clip_low), C.byref(clip_high), float_ptr, 1, count)
+        vdsp['vsmul'](float_ptr, 1, C.byref(scale_i16), float_ptr, 1, count)
+        vdsp['vfix16'](float_ptr, 1, out_i16, 1, count)
+        caf_fp.write(memoryview(out_i16)[:count])
+
+    total_frames = 0
+    with temp_caf.open('wb') as caf_fp:
+        # CAF header + LEI16 mono desc + data chunk placeholder
+        caf_fp.write(b'caff' + struct.pack('>HH', 1, 0))
+        caf_fp.write(b'desc' + struct.pack('>q', 32))
+        caf_fp.write(struct.pack('>d4sIIIII', float(sample_rate), b'lpcm', 2, 2, 1, 1, 16))
+        data_size_pos = caf_fp.tell() + 4
+        caf_fp.write(b'data' + struct.pack('>qI', 0, 0))
+
+        for index, tracks in enumerate(epoch_groups):
+            if index > 0 and gap_frames > 0:
+                zero_chunk = b'\x00\x00' * min(gap_frames, chunk_frames)
+                rem_gap = gap_frames
+                while rem_gap > 0:
+                    step = min(rem_gap, chunk_frames)
+                    caf_fp.write(zero_chunk if step == len(zero_chunk) // 2 else b'\x00\x00' * step)
+                    rem_gap -= step
+                total_frames += gap_frames
+
+            with ExitStack() as stack:
+                sys_h = _open_audio_reader(api, stack, tracks['system'], float_mono, 'system audio') if 'system' in tracks else None
+                mic_h = _open_audio_reader(api, stack, tracks['microphone'], float_mono, 'microphone audio') if 'microphone' in tracks else None
+                if sys_h is None and mic_h is None:
+                    raise AudioCodecError('No playable audio track in epoch')
+
+                if sys_h is not None and mic_h is not None:
+                    mic_gain = 1.0
+                    while True:
+                        n_sys = read_chunk(sys_h, sys_buf)
+                        n_mic = read_chunk(mic_h, mic_buf)
+                        n = max(n_sys, n_mic)
+                        if n == 0:
+                            break
+                        if n_sys < n:
+                            C.memset(_float_ptr(sys_buf, n_sys), 0, (n - n_sys) * 4)
+                        if n_mic < n:
+                            C.memset(_float_ptr(mic_buf, n_mic), 0, (n - n_mic) * 4)
+
+                        offset = 0
+                        while offset < n:
+                            sub_n = min(subframe_frames, n - offset)
+                            sp = _float_ptr(sys_buf, offset)
+                            mp = _float_ptr(mic_buf, offset)
+                            xp = _float_ptr(mix_buf, offset)
+
+                            vdsp['rmsqv'](sp, 1, C.byref(rms_out), sub_n)
+                            sys_rms = rms_out.value
+                            vdsp['rmsqv'](mp, 1, C.byref(rms_out), sub_n)
+                            mic_rms = rms_out.value
+
+                            # Gentle speaker-bleed attenuation when loudspeaker audio leaks into mic,
+                            # while preserving full double-talk whenever mic energy is active.
+                            target_gain = 0.15 if (sys_rms > 0.02 and mic_rms < sys_rms * 0.30) else 1.0
+                            alpha = 0.35 if target_gain < mic_gain else 0.15
+                            mic_gain += (target_gain - mic_gain) * alpha
+                            if abs(mic_gain - 1.0) > 0.005:
+                                gain_scalar.value = mic_gain
+                                vdsp['vsmul'](mp, 1, C.byref(gain_scalar), mp, 1, sub_n)
+
+                            vdsp['vadd'](sp, 1, mp, 1, xp, 1, sub_n)
+                            _soft_limit_slice(vdsp, mix_buf, offset, sub_n, peak_out)
+                            offset += sub_n
+
+                        emit_int16(caf_fp, _float_ptr(mix_buf, 0), n)
+                        total_frames += n
+                else:
+                    sole_h = sys_h if sys_h is not None else mic_h
+                    while True:
+                        n = read_chunk(sole_h, mix_buf)
+                        if n == 0:
+                            break
+                        _soft_limit_slice(vdsp, mix_buf, 0, n, peak_out)
+                        emit_int16(caf_fp, _float_ptr(mix_buf, 0), n)
+                        total_frames += n
+
+        if total_frames < 1:
+            raise AudioCodecError('Merged audio produced zero frames')
+        caf_fp.seek(data_size_pos)
+        caf_fp.write(struct.pack('>q', 4 + total_frames * 2))
+        caf_fp.flush()
+    return total_frames
+
+
+def merge_audio_tracks(epoch_groups, dest: Path, *, sample_rate: int = 48000, epoch_gap_seconds: float = 0.5) -> dict:
+    """Stream-align, mix, and encode multi-track/multi-epoch audio into a verified M4A."""
+    if not epoch_groups:
+        raise AudioCodecError('No audio epochs supplied for merge')
+    normalized_epochs = []
+    for group in epoch_groups:
+        tracks = group.get('tracks', group) if isinstance(group, dict) else group
+        normalized = {}
+        for source in ('system', 'microphone'):
+            if source in tracks and tracks[source] is not None:
+                normalized[source] = Path(tracks[source]).absolute()
+        if not normalized:
+            continue
+        normalized_epochs.append(normalized)
+    if not normalized_epochs:
+        raise AudioCodecError('No playable tracks supplied for merge')
+
+    dest = Path(dest).absolute()
+    if os.path.lexists(dest):
+        raise FileExistsError(dest)
+    with tempfile.TemporaryDirectory(prefix='.merge-', dir=dest.parent) as temporary:
+        temp_dir = Path(temporary)
+        temp_caf = temp_dir / 'merged.caf'
+        temp_m4a = temp_dir / 'merged.m4a'
+        total_frames = _mix_to_int16_caf(normalized_epochs, temp_caf, sample_rate, epoch_gap_seconds)
+        encode_caf(temp_caf, temp_m4a)
+        os.link(temp_m4a, dest)
+    return {
+        'duration_ms': int(round(total_frames / sample_rate * 1000)),
+        'bytes': dest.stat().st_size,
+        'sample_rate': sample_rate,
+        'frames': total_frames,
+    }

@@ -593,6 +593,11 @@ def register_workbench(app, store):
         require(request.get_json(silent=True) == {}, "请求不接收额外参数", 400)
         return jsonify(wb.retry_archive(g.member, mid))
 
+    @app.post("/live/v2/meetings/<mid>/files/merge-audio")
+    def workbench_merge_audio(mid):
+        require(request.get_json(silent=True) == {}, "请求不接收额外参数", 400)
+        return jsonify(wb.request_merged_audio(g.member, mid))
+
     @app.post("/live/v2/meetings/<mid>/summary")
     def workbench_summary(mid):
         return jsonify(wb.retry_summary(g.member, mid, regenerate=body(SummaryRetry).regenerate))

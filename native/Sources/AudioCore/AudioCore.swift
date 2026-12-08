@@ -65,9 +65,10 @@ public final class AudioCore {
                 guard permitted else { throw AudioCoreError.microphoneDenied }
             }
             echoTracker = EchoBleedTracker()
+            let epochStartNs = DispatchTime.now().uptimeNanoseconds
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
-                let stream = try CaptureStream(config: requested, epoch: epoch, kind: kind,
+                let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
                                            source: makeSource(kind, requested),
                                            echoTracker: echoTracker,
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
@@ -106,6 +107,7 @@ public final class AudioCore {
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         sleepObserver = nil
         if let stopTask { await stopTask.value; return }
+        let epochStopNs = DispatchTime.now().uptimeNanoseconds
         let finishing = streams
         streams = []
         for stream in finishing { stream.halt() }
@@ -116,7 +118,7 @@ public final class AudioCore {
             // Start both tasks before awaiting either so neither source consumes
             // the other's finalization time.
             let sourceTasks = finishing.map { stream in
-                Task { @MainActor in await stream.finish(graceful: graceful, deadline: deadline) }
+                Task { @MainActor in await stream.finish(graceful: graceful, deadline: deadline, epochStopNs: epochStopNs) }
             }
             for sourceTask in sourceTasks { await sourceTask.value }
             stopTask = nil
@@ -174,6 +176,7 @@ public final class AudioCore {
 private final class CaptureStream {
     private let config: AudioConfig
     private let epoch: String
+    private let epochStartNs: UInt64
     private let kind: AudioSourceKind
     private let echoTracker: EchoBleedTracker
     private let vad: AdaptiveSpeechVAD
@@ -183,10 +186,15 @@ private final class CaptureStream {
     private var recognition: LiveCaptureRecognition?
     private var seq = 0
     private var inputTask: Task<Void, Never>?
+    private var silenceWatchdog: Task<Void, Never>?
     private var input: AsyncStream<AVAudioPCMBuffer>.Continuation?
     private var stopped = false
     private var failed = false
     private var recordingWriteFailed = false
+    private var hasReceivedRealAudio = false
+    private var gapFillActive = false
+    private var lastRealAudioNs: UInt64 = 0
+    private var recordingFormat: AVAudioFormat?
     private var frames: UInt64 = 0
     private var nonSilentFrames: UInt64 = 0
     private var sampleRate: Double = 0
@@ -195,10 +203,10 @@ private final class CaptureStream {
     private var lastLevelSeconds = 0.0
     private let recording: CaptureRecording?
 
-    init(config: AudioConfig, epoch: String, kind: AudioSourceKind, source: any CapturedAudioSource,
+    init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
          echoTracker: EchoBleedTracker,
          onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
-        self.config = config; self.epoch = epoch; self.kind = kind; self.source = source
+        self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind; self.source = source
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
@@ -228,14 +236,49 @@ private final class CaptureStream {
                     self.fail(code: "device_changed", detail: "Audio device changed; restart capture to create a new epoch.")
                     break
                 }
-                do { try self.recording?.append(buffer) }
+                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let rate = buffer.format.sampleRate
+                let bufDurNs = UInt64((Double(buffer.frameLength) / rate * 1_000_000_000.0).rounded())
+                let bufStartNs = nowNs > bufDurNs ? nowNs - bufDurNs : nowNs
+                do {
+                    if !self.hasReceivedRealAudio {
+                        self.hasReceivedRealAudio = true
+                        self.recordingFormat = buffer.format
+                        self.sampleRate = rate
+                        self.lastRealAudioNs = nowNs
+                        if bufStartNs > self.epochStartNs {
+                            let leadingNs = bufStartNs - self.epochStartNs
+                            if leadingNs >= 120_000_000 {
+                                let leadingFrames = UInt64((Double(leadingNs) / 1_000_000_000.0 * rate).rounded())
+                                try self.appendAlignedSilence(frames: leadingFrames, format: buffer.format, feedRecognition: false, advanceLeadingRecognition: true)
+                            }
+                        }
+                        self.startSilenceWatchdog()
+                    } else {
+                        if self.gapFillActive || (nowNs > self.lastRealAudioNs && nowNs - self.lastRealAudioNs >= 150_000_000) {
+                            let expectedStartFrames = bufStartNs > self.epochStartNs
+                                ? UInt64((Double(bufStartNs - self.epochStartNs) / 1_000_000_000.0 * rate).rounded())
+                                : 0
+                            if expectedStartFrames > self.frames {
+                                let gapFrames = expectedStartFrames - self.frames
+                                let minGapFrames = self.gapFillActive ? UInt64(0.04 * rate) : UInt64(0.12 * rate)
+                                if gapFrames >= minGapFrames {
+                                    try self.appendAlignedSilence(frames: gapFrames, format: buffer.format, feedRecognition: true)
+                                }
+                            }
+                        }
+                        self.gapFillActive = false
+                        self.lastRealAudioNs = nowNs
+                    }
+                    try self.recording?.append(buffer)
+                }
                 catch {
+                    self.recordingWriteFailed = true
                     self.fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
                     break
                 }
                 self.observe(buffer)
                 let vadResult = self.vad.process(buffer)
-                let nowNs = DispatchTime.now().uptimeNanoseconds
                 if self.kind == .system {
                     self.echoTracker.recordSystemPlayback(rms: vadResult.rms, timestampNs: nowNs)
                     self.recognition?.receive(buffer, voiced: vadResult.isSpeech)
@@ -280,6 +323,8 @@ private final class CaptureStream {
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
     func halt(discardBuffered: Bool = false) {
+        silenceWatchdog?.cancel()
+        silenceWatchdog = nil
         if discardBuffered { inputTask?.cancel() }
         guard !stopped else { return }
         stopped = true
@@ -288,9 +333,20 @@ private final class CaptureStream {
         input?.finish()
     }
 
-    func finish(graceful: Bool, deadline: ContinuousClock.Instant) async {
+    func finish(graceful: Bool, deadline: ContinuousClock.Instant, epochStopNs: UInt64 = DispatchTime.now().uptimeNanoseconds) async {
         halt(discardBuffered: !graceful)
         await inputTask?.value
+        if graceful, hasReceivedRealAudio, !failed, !recordingWriteFailed,
+           let format = recordingFormat, epochStopNs > epochStartNs {
+            let targetEndFrames = UInt64((Double(epochStopNs - epochStartNs) / 1_000_000_000.0 * format.sampleRate).rounded())
+            if targetEndFrames > frames {
+                let tailFrames = targetEndFrames - frames
+                if tailFrames >= UInt64(0.05 * format.sampleRate) && tailFrames <= UInt64(3600 * format.sampleRate) {
+                    do { try appendAlignedSilence(frames: tailFrames, format: format, feedRecognition: false) }
+                    catch { recordingWriteFailed = true }
+                }
+            }
+        }
         // Close the file even if the recognition service never returns its tail.
         recording?.close()
         await recognition?.finish(graceful: graceful, deadline: deadline)
@@ -333,6 +389,87 @@ private final class CaptureStream {
         }
         halt(discardBuffered: true)
         onFailure(code, "\(kind.rawValue): \(detail)")
+    }
+
+    private func makeZeroBuffer(frames count: AVAudioFrameCount, format: AVAudioFormat) -> AVAudioPCMBuffer? {
+        guard count > 0, let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: count) else { return nil }
+        buffer.frameLength = count
+        let list = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        for item in list {
+            if let data = item.mData, item.mDataByteSize > 0 {
+                memset(data, 0, Int(item.mDataByteSize))
+            }
+        }
+        return buffer
+    }
+
+    private func startSilenceWatchdog() {
+        guard silenceWatchdog == nil else { return }
+        silenceWatchdog = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+                guard let self, !Task.isCancelled, !self.stopped, !self.failed else { return }
+                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat else { continue }
+                let tickNs = DispatchTime.now().uptimeNanoseconds
+                guard tickNs > self.lastRealAudioNs, tickNs - self.lastRealAudioNs >= 250_000_000 else { continue }
+                self.gapFillActive = true
+                let marginNs: UInt64 = 100_000_000
+                let targetNs = tickNs > self.epochStartNs + marginNs ? tickNs - self.epochStartNs - marginNs : 0
+                let targetFrames = UInt64((Double(targetNs) / 1_000_000_000.0 * fmt.sampleRate).rounded())
+                if targetFrames > self.frames {
+                    do {
+                        try self.appendAlignedSilence(frames: targetFrames - self.frames, format: fmt, feedRecognition: true)
+                    } catch {
+                        self.recordingWriteFailed = true
+                        self.fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    private func appendAlignedSilence(frames count: UInt64, format: AVAudioFormat, feedRecognition: Bool, advanceLeadingRecognition: Bool = false) throws {
+        guard count > 0 else { return }
+        if !feedRecognition {
+            try recording?.appendSilence(frames: count, format: format)
+            frames += count
+            seconds += Double(count) / format.sampleRate
+            if advanceLeadingRecognition {
+                recognition?.advanceLeadingSilence(frames: Int(count), sampleRate: format.sampleRate)
+            }
+            return
+        }
+        let maxRecognizedFrames = UInt64(2.0 * format.sampleRate)
+        let recognizedFrames: UInt64
+        let skippedFrames: UInt64
+        if count > maxRecognizedFrames {
+            recognizedFrames = UInt64(1.0 * format.sampleRate)
+            skippedFrames = count - recognizedFrames
+        } else {
+            recognizedFrames = count
+            skippedFrames = 0
+        }
+        var remaining = recognizedFrames
+        while remaining > 0 {
+            let batch = AVAudioFrameCount(min(remaining, 4096))
+            guard let chunk = makeZeroBuffer(frames: batch, format: format) else {
+                throw AudioCoreError.conversionFailed
+            }
+            try recording?.append(chunk)
+            observe(chunk)
+            if kind == .system {
+                echoTracker.recordSystemPlayback(rms: 0, timestampNs: DispatchTime.now().uptimeNanoseconds)
+            }
+            recognition?.receive(chunk, voiced: false)
+            remaining -= UInt64(batch)
+        }
+        if skippedFrames > 0 {
+            try recording?.appendSilence(frames: skippedFrames, format: format)
+            frames += skippedFrames
+            seconds += Double(skippedFrames) / format.sampleRate
+            recognition?.advanceTimelineWithoutSending(frames: Int(skippedFrames))
+        }
     }
 
     private func observe(_ buffer: AVAudioPCMBuffer) {

@@ -2200,6 +2200,7 @@
     if (['pending', 'running'].includes(meeting.summary?.state)) return true;
     if (meeting.audio_import?.state === 'processing' || meeting.audio_retranscription?.state === 'processing') return true;
     if ((meeting.recordings || []).some(r => ['pending', 'converting', 'cleanup'].includes(r.archive_state))) return true;
+    if (['pending', 'merging'].includes(meeting.merged_audio?.state)) return true;
     if ((state.snapshot.questions || []).some(q => ['running', 'queued', 'backlog', 'waiting_dependency'].includes(q.state))) return true;
     if ((state.snapshot.documents || []).some(d => d.state === 'pending')) return true;
     if ((state.snapshot.detection_tasks || []).some(t => ['pending', 'running'].includes(t.state))) return true;
@@ -2489,21 +2490,23 @@
     const meeting = state.snapshot?.meeting;
     if (!meeting) return;
     const list = $('meeting-files-list');
-    const signature = JSON.stringify([meeting.id, meeting.state, meeting.recordings, meeting.base_files, meeting.summary]);
+    const signature = JSON.stringify([meeting.id, meeting.state, meeting.recordings, meeting.merged_audio, meeting.base_files, meeting.summary]);
     if (list.dataset.signature === signature) return;
     list.dataset.signature = signature;
     const ended = meeting.state === 'ended';
     const files = meeting.base_files || {};
     const recordings = meeting.recordings || [];
+    const merged = meeting.merged_audio || null;
+    const playableLiveCount = recordings.filter(r => ['system', 'microphone'].includes(r.source) && ['saved', 'partial'].includes(r.state)).length;
     const saved = recordings.filter(r => ['saved', 'partial'].includes(r.state));
     const recording = recordings.some(r => ['recording', 'copying'].includes(r.state));
     const unavailable = recordings.some(r => r.state === 'unavailable');
     const missing = recordings.some(r => ['missing', 'failed', 'partial', 'copy_failed'].includes(r.state));
-    const archiving = recordings.some(r => ['pending', 'converting', 'cleanup'].includes(r.archive_state));
-    const archiveFailed = recordings.some(r => ['failed', 'cleanup_failed'].includes(r.archive_state));
+    const archiving = recordings.some(r => ['pending', 'converting', 'cleanup'].includes(r.archive_state)) || ['pending', 'merging'].includes(merged?.state);
+    const archiveFailed = recordings.some(r => ['failed', 'cleanup_failed'].includes(r.archive_state)) || merged?.state === 'failed';
     const summaryRunning = ['pending', 'running'].includes(meeting.summary?.state);
     const overviewNeedsReview = meeting.summary?.overview_needs_review;
-    const complete = saved.length > 0 && recordings.every(r => r.state === 'saved' && (!r.archive_state || r.archive_state === 'saved')) && files.transcript?.state === 'saved' && files.summary?.state === 'saved' && meeting.summary?.state === 'completed' && !overviewNeedsReview;
+    const complete = saved.length > 0 && recordings.every(r => r.state === 'saved' && (!r.archive_state || r.archive_state === 'saved')) && (!merged || merged.state === 'saved') && files.transcript?.state === 'saved' && files.summary?.state === 'saved' && meeting.summary?.state === 'completed' && !overviewNeedsReview;
     text($('archive-status'), unavailable ? '保存位置不可用' : ended ? complete ? '已归档' : missing ? '录音不完整' : archiveFailed ? '录音归档失败' : !saved.length ? '录音未保存' : archiving || summaryRunning ? '正在归档' : '资料已保存 · 请核对下方状态' : '会后自动归档');
     text($('archive-guidance'), unavailable ? '原保存目录不可用，录音是否完整尚未核实；请连接原磁盘后重开应用。' : ended ? !saved.length ? '本场没有录音文件；此前未录下的音频无法从文字恢复。已保存文件可在下方查看。' : '录音和已保存的文档位于本场会议文件夹，状态见下方。' : '收听时同步保存原始音频；结束会议后自动保存完整转录并整理纪要。');
     const names = {pending:'等待生成 AI 总结', running:'正在整理 AI 总结', completed:'AI 总结已保存，请核对', failed:'AI 总结失败 · 可重试', outcome_unknown:'AI 请求被中断 · 可重试', permission_revoked:'本场模型授权已关闭 · 重新授权后可重试', local_only:'本场未启用 AI 总结'};
@@ -2513,7 +2516,33 @@
       const copy = element('div'); copy.append(element('h3', '', title), element('p', '', status));
       const actions = element('div', 'meeting-file-actions'); node.append(copy, actions); return {node, copy, actions};
     };
-    const audio = row('会议录音', unavailable ? '保存位置不可用 · 录音完整性待核实' : recording ? '正在保存到本机' : saved.length ? `${saved.length} 份录音${saved.some(r => r.state === 'partial') ? ' · 部分录音被中断' : ' · 已保存'}` : ended ? '本场没有已保存的录音' : '开始收听或导入音频后保存');
+    const audioSummary = unavailable ? '保存位置不可用 · 录音完整性待核实'
+      : recording ? '正在保存到本机'
+      : merged?.state === 'saved' ? `已合成完整音频 · 含 ${saved.length} 条分轨`
+      : saved.length ? `${saved.length} 份录音${saved.some(r => r.state === 'partial') ? ' · 部分录音被中断' : ' · 已保存'}`
+      : ended ? '本场没有已保存的录音'
+      : '开始收听或导入音频后保存';
+    const audio = row('会议录音', audioSummary);
+    if (merged) {
+      const mergedBox = element('div', 'meeting-merged-audio');
+      if (merged.state === 'saved') {
+        mergedBox.dataset.state = 'saved';
+        const mergedButton = element('button', 'primary', `完整会议音频 · M4A${Number.isFinite(merged.duration_ms) && merged.duration_ms > 0 ? ` · ${audioTime(merged.duration_ms)}` : ''} · 打开播放`);
+        mergedButton.disabled = !nativeAvailable();
+        mergedButton.addEventListener('click', () => nativePost('openMeetingAudio', meeting.id, 'merged'));
+        mergedBox.append(mergedButton);
+        if (merged.alignment_warning) {
+          mergedBox.append(element('span', 'meeting-merged-note', '历史分轨时长存在差异，合并音频局部可能不同步'));
+        }
+      } else if (['pending', 'merging'].includes(merged.state)) {
+        mergedBox.dataset.state = 'merging';
+        mergedBox.append(element('span', 'meeting-merged-status', '完整会议音频 · 正在合成…'));
+      } else if (merged.state === 'failed') {
+        mergedBox.dataset.state = 'failed';
+        mergedBox.append(element('span', 'meeting-merged-status', `完整会议音频 · 合成失败${merged.error ? `（${readable(merged.error)}）` : ''}`));
+      }
+      audio.copy.append(mergedBox);
+    }
     if (recordings.length) {
       const clips = element('ul', 'meeting-recordings');
       recordings.forEach((r, index) => {
@@ -2537,7 +2566,7 @@
         clips.append(item);
       });
       audio.copy.append(clips);
-      if (ended && saved.some(r => ['failed','cleanup_failed'].includes(r.archive_state)) && state.home?.member?.role === 'owner') {
+      if (ended && archiveFailed && state.home?.member?.role === 'owner') {
         const retry = element('button', '', '重试录音归档');
         retry.addEventListener('click', async () => {
           retry.disabled = true;
@@ -2545,6 +2574,14 @@
           catch (error) { text($('archive-error'), error.message); retry.disabled = false; }
         });
         audio.actions.append(retry);
+      } else if (ended && !merged && playableLiveCount >= 2 && meeting.input_kind !== 'audio_file' && state.home?.member?.role === 'owner') {
+        const mergeBtn = element('button', '', '合成完整音频');
+        mergeBtn.addEventListener('click', async () => {
+          mergeBtn.disabled = true;
+          try { await api(`/live/v2/meetings/${encodeURIComponent(meeting.id)}/files/merge-audio`, {method:'POST',body:{}}); await refreshNow(); }
+          catch (error) { text($('archive-error'), error.message); mergeBtn.disabled = false; }
+        });
+        audio.actions.append(mergeBtn);
       }
     }
     const transcript = row('全量转录 · Markdown', files.transcript?.state === 'saved' ? '完整保存，包含全部最终转写片段' : files.transcript?.state === 'save_failed' ? '保存失败 · 可先导出转写，检查目录写入权限' : ended ? '旧版会议尚未归档，可导出转写' : '结束会议后自动保存');

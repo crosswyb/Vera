@@ -1681,7 +1681,16 @@ class WorkbenchRuntime:
             track = self.wb.next_audio_archive()
             if track:
                 self.audio_job = self.audio_pool.submit(self.wb.archive_recording, *track)
+                self.audio_job.add_done_callback(lambda _f: self.notify())
+                self.next_audio_check = 0
                 submitted = True
+            else:
+                merge_mid = self.wb.next_audio_merge()
+                if merge_mid:
+                    self.audio_job = self.audio_pool.submit(self.wb.merge_meeting_audio, merge_mid)
+                    self.audio_job.add_done_callback(lambda _f: self.notify())
+                    self.next_audio_check = 0
+                    submitted = True
         self.research_jobs = {job for job in self.research_jobs if not job.done()}
         for actor in self.principals():
             if self.model is not None and (self.summary_job is None or self.summary_job.done()):

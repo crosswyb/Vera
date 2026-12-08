@@ -1142,11 +1142,22 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             Task {
                 do {
                     let snapshot = try await meetingSnapshot(id)
-                    guard let meeting = snapshot["meeting"] as? [String: Any],
-                          let recordings = meeting["recordings"] as? [[String: Any]],
-                          let record = recordings.first(where: { $0["id"] as? String == fileID }),
-                          ["saved", "partial"].contains(record["state"] as? String ?? ""),
-                          let relative = record["path"] as? String else { throw DesktopError(message: "录音尚未保存。") }
+                    guard let meeting = snapshot["meeting"] as? [String: Any] else { throw DesktopError(message: "录音尚未保存。") }
+                    let relative: String
+                    if fileID == "merged" {
+                        guard let merged = meeting["merged_audio"] as? [String: Any],
+                              merged["state"] as? String == "saved",
+                              let mergedPath = merged["path"] as? String else {
+                            throw DesktopError(message: "完整会议音频尚未保存。")
+                        }
+                        relative = mergedPath
+                    } else {
+                        guard let recordings = meeting["recordings"] as? [[String: Any]],
+                              let record = recordings.first(where: { $0["id"] as? String == fileID }),
+                              ["saved", "partial"].contains(record["state"] as? String ?? ""),
+                              let trackPath = record["path"] as? String else { throw DesktopError(message: "录音尚未保存。") }
+                        relative = trackPath
+                    }
                     let url = try meetingFileURL(relative, meeting: meeting)
                     guard FileManager.default.fileExists(atPath: url.path) else {
                         throw DesktopError(message: "找不到本场录音。")

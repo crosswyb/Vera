@@ -34,6 +34,30 @@ final class CaptureRecording {
         frames += UInt64(buffer.frameLength)
     }
 
+    func appendSilence(frames count: UInt64, format: AVAudioFormat) throws {
+        guard !closed else { throw AudioCoreError.invalidConfig("Recording is already closed.") }
+        guard count > 0 else { return }
+        let chunkLimit: UInt64 = 4096
+        let capacity = AVAudioFrameCount(min(count, chunkLimit))
+        guard let chunk = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else {
+            throw AudioCoreError.conversionFailed
+        }
+        chunk.frameLength = capacity
+        let bufferList = UnsafeMutableAudioBufferListPointer(chunk.mutableAudioBufferList)
+        for item in bufferList {
+            if let data = item.mData, item.mDataByteSize > 0 {
+                memset(data, 0, Int(item.mDataByteSize))
+            }
+        }
+        var remaining = count
+        while remaining > 0 {
+            let batch = AVAudioFrameCount(min(remaining, chunkLimit))
+            chunk.frameLength = batch
+            try append(chunk)
+            remaining -= UInt64(batch)
+        }
+    }
+
     func close() {
         closed = true
         file?.close()

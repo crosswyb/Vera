@@ -24,6 +24,7 @@ from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
 from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
 from live.detection_recovery import DetectionRecovery
+from live.recording_archive import clean_audio_stage
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.store import LiveError, encode, require, uid
 from live.transcript_revision import compare_transcripts
@@ -1140,7 +1141,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.archive_meeting(mid)
         if is_transcript and value.type != "transcript.interim":
             self._notify_work()
-        elif value.type == "audio.status" and value.state == "stopped":
+        elif (value.type == "audio.status" and value.state == "stopped") or (value.type == "audio.recording" and m["state"] == "ended"):
             self._notify_work()
         return event
 
@@ -1372,6 +1373,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["coordinator_state"] = "idle"
                 m.pop("coordinator_retry", None)
                 m.update(state="ended", ended_at=time.time(), capture={"status": "stopped"})
+                self._schedule_merged_audio_if_needed(m)
             else:
                 paused = action == "pause_research"
                 if m["research_paused"] == paused:
@@ -1800,6 +1802,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             docs = sorted(self._items(db, "wb_document", mid), key=lambda d: d["created_at"])
             lines = [f"# {m['title']}", "", f"会议 ID：{mid}", "", "本目录中的材料用于会议参考，最终判断由人确认。", ""]
             from urllib.parse import quote
+            merged = m.get("merged_audio") or {}
+            if merged.get("state") == "saved" and merged.get("path"):
+                lines += [f"- [完整会议音频 M4A]({quote(Path(merged['path']).name)}) · saved"]
             for recording in m.get("recordings", []):
                 label = '会议录音 M4A' if recording.get('archive_state') in {'cleanup', 'cleanup_failed', 'saved'} else '原始音频'
                 lines += [f"- [{label} · {recording['source']}]({quote(recording['path'].split('/')[-1])}) · {recording['state']}"]
@@ -1916,6 +1921,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if m.get("audio_retranscription", {}).get("state") == "processing":
                     m["audio_retranscription"].update(state="interrupted", error="重新转写已中断，原话仍可使用。")
                     self._clear_retranscription(db, m["id"])
+                if (m.get("merged_audio") or {}).get("state") == "merging":
+                    merged = m["merged_audio"]
+                    try:
+                        clean_audio_stage(self.writer_for(m), merged, key="stage")
+                    except (OSError, LiveError):
+                        pass
+                    merged.pop("stage", None)
+                    merged["state"] = "pending"
                 recovery_pending = self.recover_detection_tasks(db, m, tasks=active_tasks_by_mid.get(m["id"], ()))
                 unfinished = recovery_pending or m["coordinator_state"] in {"running", "pending", "retry_wait"} or m["id"] in unfinished_question_mids
                 meeting_pending_docs = pending_docs_by_mid.get(m["id"], ())
