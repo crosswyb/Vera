@@ -569,7 +569,10 @@ class BusinessMemory:
                 require(self._source_allowed(self._read(db, _SOURCE, key), config, meeting),
                         "这场会议原有的学习授权已失效", 409)
                 self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config), explicit=True)
-            return self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id)
+        if hasattr(self.wb, "_notify_work"):
+            self.wb._notify_work()
+        return view
 
     @staticmethod
     def _clear_drafts(job):
@@ -736,7 +739,10 @@ class BusinessMemory:
                         job["paused_by_user"] = True
                     job.update(epoch=config["epoch"], status="queued" if resume else "paused", lease="", dispatched=False)
                     self.store._put(db, _JOB, key, job)
-            return self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id)
+        if hasattr(self.wb, "_notify_work"):
+            self.wb._notify_work()
+        return view
 
     def exclude(self, principal, meeting_id, excluded):
         with self.store.transaction() as db:
@@ -782,7 +788,10 @@ class BusinessMemory:
             for key, meeting, refs in selected:
                 self._authorize_source(db, key, meeting, config, allow_archive_sources=allow_archive_sources)
                 self._schedule(db, key, meeting, config, refs, explicit=True)
-            return self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id)
+        if hasattr(self.wb, "_notify_work"):
+            self.wb._notify_work()
+        return view
 
     def control_learning(self, principal, recipient_id, action):
         """Pause, resume, or immediately stop background learning without disabling memory usage."""
@@ -848,7 +857,10 @@ class BusinessMemory:
                             self.store._put(db, _JOB, key, job)
                         else:
                             self._schedule(db, key, meeting, config, snapshot, explicit=True)
-            return self._view(db, project, recipient_id)
+            view = self._view(db, project, recipient_id)
+        if not paused and hasattr(self.wb, "_notify_work"):
+            self.wb._notify_work()
+        return view
 
     def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False):
         source = self._read(db, _SOURCE, key)
@@ -1027,6 +1039,19 @@ class BusinessMemory:
         ).fetchone() is not None
 
     def claim(self, actor, recipient_id):
+        with self.store.read_transaction() as db:
+            project = actor["project_id"]
+            self.store._acl(db, actor, project, {"agent"})
+            config = self._config(db, project)
+            if not self._active(config, recipient_id) or config.get("learning_paused") or self._learning_blocked(db):
+                return None
+            needs_scan = bool(config.get("learn_completed") and config.get("scan_after") is not None)
+            if not needs_scan:
+                has_job = db.execute(
+                    "SELECT 1 FROM records WHERE kind='wb_business_memory_job' AND json_extract(data,'$.status') IN ('queued','running') LIMIT 1"
+                ).fetchone()
+                if not has_job:
+                    return None
         with self.store.transaction() as db:
             project = actor["project_id"]
             self.store._acl(db, actor, project, {"agent"})

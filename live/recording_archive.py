@@ -1,6 +1,7 @@
 """Archive closed live tracks locally. The capture path stays playable until commit."""
 
 import errno
+import json
 import os
 import shutil
 import tempfile
@@ -25,8 +26,12 @@ def clean_audio_stage(writer, recording):
 
 class RecordingArchive:
     def next_audio_archive(self):
-        with self.store.transaction() as db:
-            for meeting in self.store._all(db, 'wb_meeting'):
+        with self.store.read_transaction() as db:
+            rows = db.execute(
+                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' AND data LIKE '%\"archive_state\"%'"
+            )
+            for (raw,) in rows:
+                meeting = json.loads(raw)
                 if meeting['state'] != 'ended':
                     continue
                 for r in meeting.get('recordings', []):

@@ -435,9 +435,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func refreshUpdateReadiness() async {
         do {
-            let data = try await request("/live/v2/home")
-            guard let home = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let readiness = home["update_readiness"] as? [String: Any],
+            let data = try await request("/live/v2/update-readiness")
+            guard let readiness = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let allowed = readiness["can_install"] as? Bool, let reason = readiness["reason"] as? String,
                   allowed == reason.isEmpty else { throw DesktopError(message: "无法确认会议与任务状态。") }
             updateBackendBlockReason = reason

@@ -1,0 +1,327 @@
+"""Regression and query-plan tests for Vera performance and storage optimizations."""
+
+import json
+import sqlite3
+import stat
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from filelock import FileLock
+
+from live.store import LiveError
+from live.workbench_cli import compact_database
+from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, QuestionAction, Utterance
+from live.workbench_runtime import WorkbenchRuntime
+from live_api import create_app
+
+
+class PerformanceOptimizationTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.db_path = self.root / "test.sqlite3"
+        self.app = create_app(
+            self.db_path,
+            {
+                "TESTING": True,
+                "WORKBENCH_ROOT": self.root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True},
+            },
+        )
+        self.store = self.app.extensions["live_store"]
+        self.seed = self.store.seed(fixture=True)
+        self.owner, self.member, _, self.agent = [self.store.authenticate(m["token"]) for m in self.seed["members"]]
+        self.wb = self.app.extensions["workbench"]
+        self.client = self.app.test_client()
+        self.owner_headers = {"Authorization": f"Bearer {self.seed['members'][0]['token']}"}
+        self.agent_headers = {"Authorization": f"Bearer {self.seed['members'][3]['token']}"}
+
+    def _explain(self, sql, params=()):
+        with self.store.read_transaction() as db:
+            rows = db.execute("EXPLAIN QUERY PLAN " + sql, params).fetchall()
+            return " | ".join(str(r[3]) for r in rows)
+
+    def test_query_plans_hit_primary_key_and_partial_indexes(self):
+        m1 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 1"))
+        m2 = self.wb.create(self.owner, NewMeeting(title="索引计划测试 2"))
+        mid = m1["id"]
+        for i in range(15):
+            target_mid = mid if i < 3 else m2["id"]
+            self.wb.question(self.owner, target_mid, NewQuestion(title=f"问题 {i}"))
+            self.wb.utterance(self.owner, target_mid, Utterance(text=f"发言 {i}", segment_id=f"s{i}"))
+        with self.store.transaction() as db:
+            for i in range(250):
+                db.execute(
+                    "INSERT INTO events VALUES (?,?,?,?)",
+                    (mid, 100 + i, f"interim:{i}", json.dumps({"type": "transcript.interim", "text": "x"})),
+                )
+            for i in range(45):
+                db.execute(
+                    "INSERT INTO events VALUES (?,?,?,?)",
+                    (mid, 500 + i, f"gap:{i}", json.dumps({"type": "asr.gap", "text": "g"})),
+                )
+            db.execute("ANALYZE")
+
+        seg_plan = self._explain(
+            "SELECT data FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
+            (mid + ":", mid + ";"),
+        )
+        self.assertTrue("sqlite_autoindex_records_1" in seg_plan or "PRIMARY KEY" in seg_plan, seg_plan)
+
+        q_plan = self._explain(
+            "SELECT data FROM records WHERE kind=? AND json_extract(data, '$.meeting_id')=?",
+            ("wb_question", mid),
+        )
+        self.assertIn("idx_records_meeting_id", q_plan)
+
+        d_plan = self._explain(
+            "SELECT data FROM records WHERE kind=? AND json_extract(data, '$.meeting_id')=?",
+            ("wb_document", mid),
+        )
+        self.assertIn("idx_records_meeting_id", d_plan)
+
+        claim_plan = self._explain(
+            "SELECT data FROM records WHERE kind='wb_question' AND json_extract(data,'$.state') IN ('running','queued','backlog','candidate')"
+        )
+        self.assertIn("idx_records_state", claim_plan)
+
+        pending_doc_plan = self._explain(
+            "SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.state')='pending'"
+        )
+        self.assertIn("idx_records_state", pending_doc_plan)
+
+        bm_plan = self._explain(
+            "SELECT 1 FROM records WHERE kind='wb_business_memory_job' AND json_extract(data,'$.status') IN ('queued','running') LIMIT 1"
+        )
+        self.assertIn("idx_records_bm_job_status", bm_plan)
+
+        activity_plan = self._explain(
+            "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40",
+            (mid,),
+        )
+        self.assertIn("idx_events_non_interim", activity_plan)
+
+        gaps_plan = self._explain(
+            "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('asr.error','asr.status','asr.gap') ORDER BY seq",
+            (mid,),
+        )
+        self.assertIn("idx_events_non_interim", gaps_plan)
+
+        diag_plan = self._explain(
+            "SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('research.failed','research.started','research.searching','research.synthesizing') ORDER BY seq",
+            (mid,),
+        )
+        self.assertIn("idx_events_non_interim", diag_plan)
+
+    def test_wal_durability_permissions_and_readonly_transactions(self):
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "wal")
+            self.assertEqual(db.execute("PRAGMA query_only").fetchone()[0], 1)
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO records VALUES ('k','id','{}')")
+        with self.store.transaction() as db:
+            self.assertEqual(db.execute("PRAGMA synchronous").fetchone()[0], 2)  # FULL
+
+        self.assertEqual(stat.S_IMODE(self.db_path.stat().st_mode), 0o600)
+        for suffix in ("-wal", "-shm"):
+            sidecar = Path(str(self.db_path) + suffix)
+            if sidecar.exists():
+                self.assertEqual(stat.S_IMODE(sidecar.stat().st_mode), 0o600)
+
+        v0 = self.store.write_version
+        with self.store.transaction() as db:
+            db.execute("SELECT 1").fetchone()
+        self.assertEqual(self.store.write_version, v0)
+        self.wb.create(self.owner, NewMeeting(title="版本递增测试"))
+        self.assertGreater(self.store.write_version, v0)
+
+    def test_recover_is_idempotent_on_settled_ended_meetings(self):
+        m = self.wb.create(self.owner, NewMeeting(title="恢复幂等测试"))
+        q = self.wb.question(self.owner, m["id"], NewQuestion(title="待暂停问题"))
+        self.wb.action(self.owner, q["id"], QuestionAction(action="approve", expected_version=1))
+        self.wb.control(self.owner, m["id"], "end")
+
+        # First recover sees paused question on ended+research_paused meeting -> settled, no redundant writes on 2nd recover
+        self.wb.recover(publish=False)
+        ver_after_first = self.store.write_version
+        self.wb.recover(publish=False)
+        self.assertEqual(self.store.write_version, ver_after_first)
+
+    def test_etag_304_update_readiness_and_home_summary_trim(self):
+        m = self.wb.create(self.owner, NewMeeting(title="ETag 测试会议"))
+        mid = m["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="先记录一条讨论内容"))
+        self.wb.control(self.owner, mid, "end")
+        with self.store.transaction() as db:
+            stored = self.store._get(db, "wb_meeting", mid)
+            stored["summary"] = {"state": "completed", "result": {"overview": "大段纪要正文"}}
+            self.store._put(db, "wb_meeting", mid, stored)
+
+        # home() keeps summary.state but strips summary.result
+        r1 = self.client.get("/live/v2/home", headers=self.owner_headers)
+        self.assertEqual(r1.status_code, 200)
+        etag1 = r1.headers.get("ETag")
+        self.assertTrue(etag1)
+        meeting_in_home = next(row for row in r1.json["meetings"] if row["id"] == mid)
+        self.assertEqual(meeting_in_home["summary"]["state"], "completed")
+        self.assertNotIn("result", meeting_in_home["summary"])
+
+        # Matching If-None-Match returns 304
+        r2 = self.client.get("/live/v2/home", headers={**self.owner_headers, "If-None-Match": etag1})
+        self.assertEqual(r2.status_code, 304)
+
+        # update-readiness endpoint matches home()["update_readiness"]
+        ur = self.client.get("/live/v2/update-readiness", headers=self.owner_headers)
+        self.assertEqual(ur.status_code, 200)
+        self.assertEqual(ur.json, r1.json["update_readiness"])
+
+        # Snapshot ETag + 304 + invalidation on write + 404 preservation
+        s1 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_headers)
+        self.assertEqual(s1.status_code, 200)
+        setag1 = s1.headers.get("ETag")
+        self.assertTrue(setag1)
+        s2 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self.owner_headers, "If-None-Match": setag1})
+        self.assertEqual(s2.status_code, 304)
+
+        # Writing to DB invalidates both ETags
+        self.wb.rename_meeting(self.owner, mid, "ETag 已失效")
+        s3 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self.owner_headers, "If-None-Match": setag1})
+        self.assertEqual(s3.status_code, 200)
+        self.assertNotEqual(s3.headers.get("ETag"), setag1)
+        r3 = self.client.get("/live/v2/home", headers={**self.owner_headers, "If-None-Match": etag1})
+        self.assertEqual(r3.status_code, 200)
+
+        # Missing meeting still returns 404 even with stale/bogus If-None-Match
+        missing = self.client.get("/live/v2/meetings/wb-missing/snapshot", headers={**self.owner_headers, "If-None-Match": setag1})
+        self.assertEqual(missing.status_code, 404)
+
+    def test_transcript_interim_skips_events_table_while_preserving_idempotency_and_final(self):
+        m = self.wb.create(self.owner, NewMeeting(title="Interim 不写 events"))
+        mid = m["id"]
+        interim1 = AudioEvent(
+            meeting_id=mid, capture_epoch="ep1", stream_id="system", seq=1,
+            type="transcript.interim", source="system", occurred_at="2026-12-08T08:00:00Z",
+            segment_id="seg1", revision=1, audio_start_ms=0, audio_end_ms=500, text="初步转写",
+        )
+        ev1 = self.wb.audio(self.agent, mid, interim1)
+        ev1_dup = self.wb.audio(self.agent, mid, interim1)
+        self.assertEqual(ev1, ev1_dup)
+
+        # Conflicting payload with same source event id raises 409
+        interim1_conflict = interim1.model_copy(update={"text": "冲突文本"})
+        with self.assertRaises(LiveError) as ctx:
+            self.wb.audio(self.agent, mid, interim1_conflict)
+        self.assertEqual(ctx.exception.status, 409)
+
+        # Stale revision raises 409
+        interim_stale = AudioEvent(
+            meeting_id=mid, capture_epoch="ep1", stream_id="system", seq=2,
+            type="transcript.interim", source="system", occurred_at="2026-12-08T08:00:01Z",
+            segment_id="seg1", revision=1, audio_start_ms=0, audio_end_ms=600, text="旧修订",
+        )
+        with self.assertRaises(LiveError):
+            self.wb.audio(self.agent, mid, interim_stale)
+
+        # Verify events table contains NO transcript.interim row, while snapshot still shows the live interim segment
+        with self.store.read_transaction() as db:
+            interim_rows = db.execute(
+                "SELECT COUNT(*) FROM events WHERE meeting=? AND json_extract(data,'$.type')='transcript.interim'",
+                (mid,),
+            ).fetchone()[0]
+        self.assertEqual(interim_rows, 0)
+        snap = self.wb.snapshot(self.owner, mid)
+        self.assertEqual([s["text"] for s in snap["segments"]], ["初步转写"])
+        self.assertNotIn("interim_payload", snap["segments"][0])
+
+        # Subsequent transcript.final appends to events and marks coordinator pending
+        final_ev = AudioEvent(
+            meeting_id=mid, capture_epoch="ep1", stream_id="system", seq=3,
+            type="transcript.final", source="system", occurred_at="2026-12-08T08:00:02Z",
+            segment_id="seg1", revision=2, audio_start_ms=0, audio_end_ms=1000, text="最终定稿",
+        )
+        self.wb.audio(self.agent, mid, final_ev)
+        with self.store.read_transaction() as db:
+            final_rows = db.execute(
+                "SELECT COUNT(*) FROM events WHERE meeting=? AND json_extract(data,'$.type')='transcript.final'",
+                (mid,),
+            ).fetchone()[0]
+        self.assertEqual(final_rows, 1)
+        self.assertEqual(self.wb.snapshot(self.owner, mid)["meeting"]["coordinator_state"], "pending")
+
+    def test_compact_database_reclaims_legacy_interim_events_and_respects_lock(self):
+        m = self.wb.create(self.owner, NewMeeting(title="Compact 测试"))
+        mid = m["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="保留的正式发言"))
+        # Inject synthetic legacy transcript.interim rows directly into events
+        with self.store.transaction() as db:
+            for i in range(1, 201):
+                payload = json.dumps({"type": "transcript.interim", "seq": i, "text": "x" * 500})
+                db.execute(
+                    "INSERT INTO events VALUES (?,?,?,?)",
+                    (mid, 1000 + i, f"legacy:{i}", payload),
+                )
+
+        # Refuses to run when runtime lock is held
+        lock = FileLock(str(self.db_path) + ".workbench-runtime.lock")
+        with lock:
+            with self.assertRaises(SystemExit):
+                compact_database(self.db_path, dry_run=False)
+
+        dry = compact_database(self.db_path, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertEqual(dry["interim_rows"], 200)
+
+        res = compact_database(self.db_path, dry_run=False)
+        self.assertFalse(res["dry_run"])
+        self.assertEqual(res["deleted_rows"], 200)
+        self.assertLess(res["after_bytes"], res["before_bytes"])
+        self.assertEqual(stat.S_IMODE(self.db_path.stat().st_mode), 0o600)
+
+        with self.store.read_transaction() as db:
+            rem_interim = db.execute(
+                "SELECT COUNT(*) FROM events WHERE json_extract(data,'$.type')='transcript.interim'"
+            ).fetchone()[0]
+            rem_final = db.execute(
+                "SELECT COUNT(*) FROM events WHERE meeting=? AND json_extract(data,'$.type')='transcript.final'",
+                (mid,),
+            ).fetchone()[0]
+        self.assertEqual(rem_interim, 0)
+        self.assertEqual(rem_final, 1)
+
+    def test_runtime_tick_allows_idle_backoff_while_background_worker_runs(self):
+        runtime = WorkbenchRuntime(self.wb)
+        self.addCleanup(runtime.close)
+        gate = threading.Event()
+        released = threading.Event()
+
+        def slow_worker(_actor, _work, _service):
+            gate.wait(timeout=5)
+            released.set()
+
+        runtime.wake_event.clear()
+        future = runtime._submit_worker(
+            runtime.learning_pool,
+            "learning",
+            slow_worker,
+            self.agent,
+            {"meeting_id": "wb-none", "recipient_id": "rec-1"},
+            None,
+        )
+        runtime.learning_job = future
+        try:
+            # With no active meeting and a long-running background worker in flight,
+            # tick() should return False so _run() can back off instead of polling at 4 Hz.
+            self.assertFalse(runtime.tick())
+            self.assertFalse(runtime.wake_event.is_set())
+        finally:
+            gate.set()
+
+        self.assertTrue(released.wait(timeout=5))
+        future.result(timeout=5)
+        self.assertTrue(runtime.wake_event.wait(timeout=5))
+        # Reaping the completed worker marks submitted=True and clears worker_tasks.
+        self.assertTrue(runtime.tick())
+        self.assertEqual(runtime.worker_tasks, {})

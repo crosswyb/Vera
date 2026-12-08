@@ -79,7 +79,7 @@
     storageSettings: null, storageRequest: null, storageRefreshPending: false, storageError: '',
     clearModelKey: false, clearSearchKey: false, manageTarget: null, deletionReady: false,
     snapshotReceivedAt: 0, serverOffset: 0, transcriptHistory: null, transcriptNavigationSequence: 0, returnNote: null,
-    searchReturn: false,
+    searchReturn: false, snapshotEtag: '', homeEtag: '', lastSnapshotPollAt: 0,
   };
   const meetingSearch = {timer: null, controller: null, sequence: 0, previousFocus: null, full: null, preview: null};
   let workbenchReady = false;
@@ -1390,11 +1390,15 @@
   async function refreshHome() {
     if (!state.token || state.homeRequest) return;
     const token = state.token;
-    const pending = api('/live/v2/home'); state.homeRequest = pending;
+    const pending = api('/live/v2/home', {etag: state.homeEtag, onEtag: value => { state.homeEtag = value; }}); state.homeRequest = pending;
     $('library-refresh-retry').disabled = true;
     try {
       const home = await pending;
       if (state.token !== token) return;
+      if (home?.__notModified) {
+        $('library-refresh-failure').hidden = true;
+        return;
+      }
       state.home = home;
       renderMeetingOptions(); renderCapabilities(); renderLibrary();
       $('library-refresh-failure').hidden = true;
@@ -1413,14 +1417,24 @@
     $('sync-status').dataset.state = error ? 'error' : 'connected';
   }
   async function api(path, options = {}) {
-    const {body, logoutOnUnauthorized = true, ...other} = options;
+    const {body, logoutOnUnauthorized = true, etag = '', onEtag = null, ...other} = options;
     const {token, authGeneration} = state;
     const response = await fetch(path, {
       ...other,
-      headers: {'Authorization': `Bearer ${token}`, ...(body !== undefined ? {'Content-Type': 'application/json'} : {}), ...other.headers},
+      headers: {
+        'Authorization': `Bearer ${token}`,
+        ...(body !== undefined ? {'Content-Type': 'application/json'} : {}),
+        ...(etag ? {'If-None-Match': etag} : {}),
+        ...other.headers,
+      },
       ...(body !== undefined ? {body: JSON.stringify(body)} : {}),
       cache: 'no-store',
     });
+    if (response.status === 304) {
+      const nextEtag = response.headers?.get?.('ETag');
+      if (onEtag && nextEtag) onEtag(nextEtag);
+      return {__notModified: true};
+    }
     const result = await response.json().catch(() => ({}));
     if (!response.ok) {
       const failure = new Error(readable(result.error || result.detail || result.message) || `请求失败（${response.status}）`);
@@ -1429,6 +1443,8 @@
       if (response.status === 401 && logoutOnUnauthorized && state.authGeneration === authGeneration) logout(false);
       throw failure;
     }
+    const nextEtag = response.headers?.get?.('ETag');
+    if (onEtag && nextEtag) onEtag(nextEtag);
     return result;
   }
   function resetSignatures() {
@@ -1475,6 +1491,8 @@
     $('materials-sort').value = 'new';
     feishu.reset(); preference = 'start';
     state.snapshot = null;
+    state.snapshotEtag = '';
+    state.lastSnapshotPollAt = 0;
     state.meetingId = '';
     state.transcriptHistory = state.returnNote = null;
     state.searchReturn = false;
@@ -1495,6 +1513,9 @@
     state.transcriptNavigationSequence += 1;
     state.artifactCache.clear();
     state.artifactRequests.clear();
+    state.snapshotEtag = '';
+    state.homeEtag = '';
+    state.lastSnapshotPollAt = 0;
     rememberToken('');
     resetSignatures();
     workbenchReady = false;
@@ -2059,6 +2080,8 @@
     $('work-grid').dataset.leftPane = 'transcript';
     state.transcriptHistory = state.returnNote = null;
     state.snapshot = null;
+    state.snapshotEtag = '';
+    state.lastSnapshotPollAt = 0;
     state.selectedQuestionId = questionId;
     state.detailTab = tab;
     $('meeting-file-preview').hidden = true;
@@ -2078,13 +2101,38 @@
     if (afterSwitch) await afterSwitch();
     return true;
   }
+  function isMeetingBusy() {
+    const meeting = state.snapshot?.meeting;
+    if (!meeting) return true;
+    if (meeting.state !== 'ended') return true;
+    if (['pending', 'running', 'retry_wait'].includes(meeting.coordinator_state)) return true;
+    if (['pending', 'running'].includes(meeting.summary?.state)) return true;
+    if (meeting.audio_import?.state === 'processing' || meeting.audio_retranscription?.state === 'processing') return true;
+    if ((meeting.recordings || []).some(r => ['pending', 'converting', 'cleanup'].includes(r.archive_state))) return true;
+    if ((state.snapshot.questions || []).some(q => ['running', 'queued', 'backlog', 'waiting_dependency'].includes(q.state))) return true;
+    if ((state.snapshot.documents || []).some(d => d.state === 'pending')) return true;
+    if ((state.snapshot.detection_tasks || []).some(t => ['pending', 'running'].includes(t.state))) return true;
+    if (state.native?.meetingId && state.native.meetingId === state.meetingId) return true;
+    if (typeof meeting.ended_at === 'number' && Date.now() / 1000 - meeting.ended_at < 20) return true;
+    return false;
+  }
   async function refresh() {
     if (!state.token || !state.meetingId || state.request) return;
     const request = {meetingId: state.meetingId, selection: state.selection, controller: new AbortController()};
     state.request = request;
+    state.lastSnapshotPollAt = Date.now();
     try {
-      const snapshot = await api(`/live/v2/meetings/${encodeURIComponent(request.meetingId)}/snapshot`, {signal: request.controller.signal});
+      const snapshot = await api(`/live/v2/meetings/${encodeURIComponent(request.meetingId)}/snapshot`, {
+        signal: request.controller.signal,
+        etag: state.snapshotEtag,
+        onEtag: value => { state.snapshotEtag = value; },
+      });
       if (state.request !== request || request.selection !== state.selection || request.meetingId !== state.meetingId) return;
+      if (snapshot?.__notModified) {
+        setSync('已连接');
+        text($('last-sync'), `同步于 ${time(Date.now())}`);
+        return;
+      }
       state.snapshot = snapshot;
       state.snapshotReceivedAt = Date.now();
       state.serverOffset = typeof snapshot.server_time === 'number' ? Date.now() - snapshot.server_time * 1000 : 0;
@@ -3272,13 +3320,24 @@
     if (!aid) return null;
     const doc = questionDocument(question);
     const key = `${aid}:${question.version || 1}:${doc?.state || ''}:${doc?.hash || ''}:${Boolean(doc?.basis_stale)}`;
-    if (!fresh && state.artifactCache.has(key)) return state.artifactCache.get(key);
+    if (!fresh && state.artifactCache.has(key)) {
+      const cached = state.artifactCache.get(key);
+      state.artifactCache.delete(key);
+      state.artifactCache.set(key, cached);
+      return cached;
+    }
     if (!state.artifactRequests.has(key)) {
       const token = state.token;
       const pending = api(`/live/v2/artifacts/${encodeURIComponent(aid)}`)
         .then((result) => {
           const artifact = result.document ? {...result.document, content: result.content} : result;
-          if (state.token === token) state.artifactCache.set(key, artifact);
+          if (state.token === token) {
+            state.artifactCache.delete(key);
+            state.artifactCache.set(key, artifact);
+            while (state.artifactCache.size > 40) {
+              state.artifactCache.delete(state.artifactCache.keys().next().value);
+            }
+          }
           return artifact;
         })
         .finally(() => state.artifactRequests.delete(key));
@@ -4308,7 +4367,12 @@
   new ResizeObserver(() => {
     $('meeting-view').style.setProperty('--meeting-toolbar-height', `${document.querySelector('.meeting-toolbar').offsetHeight + 12}px`);
   }).observe(document.querySelector('.meeting-toolbar'));
-  setInterval(() => { if (!document.hidden) { renderResearchClock(); refresh(); } }, 1000);
+  setInterval(() => {
+    if (!document.hidden) {
+      renderResearchClock();
+      if (isMeetingBusy() || Date.now() - state.lastSnapshotPollAt >= 5000) refresh();
+    }
+  }, 1000);
   setInterval(() => { if (!document.hidden) refreshHome(); }, 5000);
   if (nativeAvailable()) {
     const access = window.__ZSJH_WORKBENCH_ACCESS__;

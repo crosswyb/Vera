@@ -1375,13 +1375,14 @@ class WorkbenchRuntime:
             self.lock.release()
 
     def principals(self):
-        with self.wb.store.transaction() as db:
+        with self.wb.store.read_transaction() as db:
             return [m for m in self.wb.store._all(db, "member") if m["role"] == "agent" and m["enabled"]]
 
     def tick(self):
         with self.services_lock:
-            self._tick()
-        self._tick_learning()
+            busy = self._tick()
+        learned = self._tick_learning()
+        return bool(busy or learned)
 
     def _recipient_for(self, service, *, readonly=False):
         # Callers hold the provider lock. Match both the actual client and the
@@ -1410,7 +1411,8 @@ class WorkbenchRuntime:
                 if work:
                     self.learning_job = self._submit_worker(self.learning_pool, "learning", self._learn,
                                                             actor, work, service)
-                    break
+                    return True
+        return False
 
     def _learn(self, actor, work, service):
         memory = self.wb.business_memory
@@ -1672,40 +1674,56 @@ class WorkbenchRuntime:
 
     def _tick(self):
         if self.stop_event.is_set():
-            return
-        self._reap_workers()
+            return False
+        submitted = self._reap_workers()
         if time.monotonic() >= self.next_audio_check and (self.audio_job is None or self.audio_job.done()):
             self.next_audio_check = time.monotonic() + 3
             track = self.wb.next_audio_archive()
             if track:
                 self.audio_job = self.audio_pool.submit(self.wb.archive_recording, *track)
+                submitted = True
         self.research_jobs = {job for job in self.research_jobs if not job.done()}
         for actor in self.principals():
             if self.model is not None and (self.summary_job is None or self.summary_job.done()):
                 work = self.wb.summary_work(actor)
                 if work:
                     self.summary_job = self._submit_worker(self.summary_pool, "summary", self._summarize, actor, work, self.model)
+                    submitted = True
             while len(self.research_jobs) < 2:
                 work = self.wb.claim(actor)
                 if not work:
                     break
                 self.research_jobs.add(self._submit_worker(self.research_pool, "research", self._research, actor, work, self.researcher))
+                submitted = True
             if self.coordinator_job is None or self.coordinator_job.done():
                 work = self.wb.coordinator_work(actor, lane="realtime")
                 if work:
                     self.coordinator_job = self._submit_worker(self.coordinator_pool, "coordinator", self._coordinate, actor, work, self.model)
+                    submitted = True
             if self.background_coordinator_job is None or self.background_coordinator_job.done():
                 work = self.wb.coordinator_work(actor, lane="background")
                 if work:
                     self.background_coordinator_job = self._submit_worker(self.background_coordinator_pool, "coordinator", self._coordinate, actor, work, self.model)
+                    submitted = True
             if self.model is not None and (self.detection_recovery_job is None or self.detection_recovery_job.done()):
                 work = self.wb.detection_recovery_work(actor)
                 if work:
                     self.detection_recovery_job = self._submit_worker(self.detection_recovery_pool, "coordinator", self._coordinate, actor, work, self.model)
+                    submitted = True
             if self.model is not None and (self.refiner_job is None or self.refiner_job.done()):
                 work = self.wb.refiner_work(actor)
                 if work:
                     self.refiner_job = self._submit_worker(self.refiner_pool, "refiner", self._refine_transcript, actor, work, self.model)
+                    submitted = True
+        if submitted or (self.audio_job is not None and not self.audio_job.done()):
+            return True
+        with self.wb.store.read_transaction() as db:
+            return db.execute(
+                """SELECT 1 FROM records WHERE kind='wb_meeting'
+                   AND (json_extract(data,'$.state')='active'
+                        OR json_extract(data,'$.coordinator_state') IN ('pending','retry_wait'))
+                   LIMIT 1"""
+            ).fetchone() is not None
 
     def _submit_worker(self, pool, kind, function, actor, work, service):
         future = pool.submit(function, actor, work, service)
@@ -1714,9 +1732,11 @@ class WorkbenchRuntime:
         return future
 
     def _reap_workers(self):
+        reaped = False
         for future, (kind, actor, work) in list(self.worker_tasks.items()):
             if not future.done():
                 continue
+            reaped = True
             if future.cancelled() or future.exception() is not None:
                 # Never replay a paid operation whose final persistence failed.
                 # The existing version/lease fences preserve newer/successful work.
@@ -1740,14 +1760,18 @@ class WorkbenchRuntime:
                 # SQLite failures deliberately escape before removal. The next
                 # tick retries only this local state write after the lock clears.
             self.worker_tasks.pop(future, None)
+        return reaped
 
     def _run(self):
+        idle_wait = 0.25
         while not self.stop_event.is_set():
             self.wake_event.clear()
             try:
-                self.tick()
-                with self.wb.store.transaction() as db:
-                    pending = [d["id"] for d in self.wb.store._all(db, "wb_document") if d["state"] == "pending"]
+                busy = self.tick()
+                with self.wb.store.read_transaction() as db:
+                    pending = [r[0] for r in db.execute(
+                        "SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.state')='pending'"
+                    )]
                 for did in pending:
                     self.wb.publish(did)
                 self.last_success_at = time.monotonic()
@@ -1756,9 +1780,15 @@ class WorkbenchRuntime:
                 # No content/credentials in ordinary logs; surfaced state remains
                 # persisted and no paid operation is automatically retried.
                 self.last_error = type(exc).__name__
+                idle_wait = 0.25
                 self.stop_event.wait(1)
                 continue
-            self.wake_event.wait(0.25)
+            if busy or pending:
+                idle_wait = 0.25
+                woke = self.wake_event.wait(idle_wait)
+            else:
+                woke = self.wake_event.wait(idle_wait)
+                idle_wait = 0.25 if woke else min(idle_wait * 2, 2.5)
 
     def health(self):
         alive = bool(self.thread and self.thread.is_alive())

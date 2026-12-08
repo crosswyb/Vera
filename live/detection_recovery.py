@@ -402,9 +402,20 @@ class DetectionRecovery:
         return outstanding + task['known_failures']
 
     def detection_recovery_work(self, principal):
+        with self.store.read_transaction() as db:
+            self.store._acl(db, principal, principal['project_id'], {'agent'})
+            has_pending = db.execute(
+                "SELECT 1 FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending' AND coalesce(json_extract(data,'$.next_at'),0)<=? LIMIT 1",
+                (time.time(),),
+            ).fetchone()
+            if not has_pending:
+                return None
         with self.store.transaction() as db:
             self.store._acl(db, principal, principal['project_id'], {'agent'})
-            tasks = sorted(self.store._all(db, 'wb_detection_task'), key=lambda t: (t.get('last_claim_at', 0), t['created_at']))
+            tasks = sorted(
+                (json.loads(r[0]) for r in db.execute("SELECT data FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending'")),
+                key=lambda t: (t.get('last_claim_at', 0), t['created_at']),
+            )
             for task in tasks:
                 if task['state'] != 'pending' or task.get('next_at', 0) > time.time():
                     continue
@@ -671,9 +682,9 @@ class DetectionRecovery:
             self._save(db, m)
             return {'id': tid, 'state': task['state']}
 
-    def recover_detection_tasks(self, db, m):
+    def recover_detection_tasks(self, db, m, tasks=None):
         unfinished = False
-        for task in self._detection_tasks(db, m['id']):
+        for task in (self._detection_tasks(db, m['id']) if tasks is None else tasks):
             if task['state'] in {'pending', 'running'}:
                 unfinished = True
                 if task['state'] == 'running':

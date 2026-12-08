@@ -4,10 +4,13 @@ import argparse
 import json
 import os
 import secrets
+import shutil
 import signal
+import sqlite3
 from pathlib import Path
 
 from dotenv import load_dotenv
+from filelock import FileLock, Timeout
 from werkzeug.serving import make_server
 
 from live.local_files import private_write
@@ -44,9 +47,79 @@ def check_provider(config=None):
         return {"state": "transport_error", "error_kind": type(exc).__name__, "detail": str(exc).replace(key, "[redacted]")[:500], "causes": causes}
 
 
+def compact_database(database, *, dry_run=False):
+    """Safely prune historical transcript.interim events and reclaim SQLite space offline."""
+    database = Path(database)
+    if not database.exists():
+        raise SystemExit("找不到工作区数据库。")
+    lock = FileLock(str(database) + ".workbench-runtime.lock", timeout=0)
+    try:
+        lock.acquire()
+    except Timeout as exc:
+        raise SystemExit("Vera 正在运行，请先退出应用后再执行数据库清理。") from exc
+    try:
+        def total_size():
+            return sum(
+                p.stat().st_size
+                for suffix in ("", "-wal", "-shm")
+                if (p := Path(str(database) + suffix)).exists()
+            )
+
+        before_bytes = total_size()
+        db = sqlite3.connect(database, timeout=10)
+        try:
+            db.execute("PRAGMA busy_timeout=10000")
+            interim_rows, interim_bytes = db.execute(
+                "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM events WHERE json_extract(data,'$.type')='transcript.interim'"
+            ).fetchone()
+            if dry_run:
+                return {
+                    "dry_run": True,
+                    "database": str(database),
+                    "interim_rows": int(interim_rows),
+                    "interim_bytes": int(interim_bytes),
+                    "before_bytes": before_bytes,
+                }
+            free_bytes = shutil.disk_usage(database.parent).free
+            if free_bytes < before_bytes * 1.5:
+                raise SystemExit("磁盘可用空间不足（需要至少 1.5 倍数据库大小），已取消清理。")
+            deleted_rows = 0
+            while True:
+                db.execute("BEGIN IMMEDIATE")
+                cur = db.execute(
+                    """DELETE FROM events WHERE rowid IN (
+                           SELECT rowid FROM events WHERE json_extract(data,'$.type')='transcript.interim' LIMIT 10000
+                       )"""
+                )
+                db.commit()
+                if cur.rowcount <= 0:
+                    break
+                deleted_rows += cur.rowcount
+            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            db.execute("VACUUM")
+        finally:
+            db.close()
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(database) + suffix)
+            if p.exists():
+                p.chmod(0o600)
+        after_bytes = total_size()
+        return {
+            "dry_run": False,
+            "database": str(database),
+            "deleted_rows": deleted_rows,
+            "before_bytes": before_bytes,
+            "after_bytes": after_bytes,
+            "reclaimed_bytes": max(0, before_bytes - after_bytes),
+        }
+    finally:
+        if lock.is_locked:
+            lock.release()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["init", "serve", "doctor"])
+    parser.add_argument("command", choices=["init", "serve", "doctor", "compact"])
     parser.add_argument("--state-dir", type=Path, default=ROOT / ".zsjh/workbench-pilot")
     parser.add_argument("--output-root", type=Path, default=Path.home() / "Documents/ZSJH/Meetings")
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env.live")
@@ -55,9 +128,12 @@ def main():
     parser.add_argument("--audio", action="store_true", help="Allow authenticated local AudioCore events; does not itself start capture")
     parser.add_argument("--desktop", action="store_true", help="Private parent-process handshake on stdout; never use as an ordinary log")
     parser.add_argument("--check-provider", action="store_true", help="With doctor only: read-only configured /models connectivity check; no model/search calls")
+    parser.add_argument("--dry-run", action="store_true", help="With compact only: report reclaimable transcript.interim rows without modifying the database")
     args = parser.parse_args()
     if args.check_provider and args.command != "doctor":
         parser.error("--check-provider requires doctor")
+    if args.dry_run and args.command != "compact":
+        parser.error("--dry-run requires compact")
     load_dotenv(args.env_file, override=False)
     args.state_dir = args.state_dir.expanduser().resolve()
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -83,6 +159,9 @@ def main():
         return
     if not credentials_path.exists():
         raise SystemExit("先运行 init 创建独立工作区。")
+    if args.command == "compact":
+        print(json.dumps(compact_database(database, dry_run=args.dry_run), ensure_ascii=False))
+        return
     from live_api import create_app
     speech_token = secrets.token_urlsafe(32) if args.desktop else None
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,

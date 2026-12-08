@@ -450,12 +450,21 @@ class MeetingArchive(RecordingArchive):
             if m["state"] == "ended":
                 self.business_memory.schedule(db, m)
         self.publish_index(mid)
+        self._notify_work()
         return m
 
     def summary_work(self, principal):
+        with self.store.read_transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"agent"})
+            has_pending = db.execute(
+                "SELECT 1 FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.summary.state')='pending' LIMIT 1"
+            ).fetchone()
+            if not has_pending:
+                return None
         with self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"agent"})
-            for m in self.store._all(db, "wb_meeting"):
+            for r in db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended'"):
+                m = json.loads(r[0])
                 summary = m.get("summary", {})
                 if m["project_id"] != principal["project_id"] or m["state"] != "ended" or summary.get("state") != "pending":
                     continue
@@ -569,6 +578,7 @@ class MeetingArchive(RecordingArchive):
             self._event(db, m, "summary.requested", {})
             self._save(db, m)
         self.publish_index(mid)
+        self._notify_work()
         return m
 
     def retry_archive(self, principal, mid):

@@ -168,7 +168,8 @@ final class LiveCaptureRecognition {
                 }
                 self.connecting = nil
                 self.apple = recognition
-                self.becomeReady(replaySeconds: 10, state: fallback ? "degraded" : "running")
+                // Leave 2s headroom inside the 10s tail ring buffer so replay starts cleanly without inputOverflow.
+                self.becomeReady(replaySeconds: 8.0, state: fallback ? "degraded" : "running")
                 self.results = Task { [weak self] in
                     do {
                         for try await piece in recognition.results {

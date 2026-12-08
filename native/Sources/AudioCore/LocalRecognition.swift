@@ -47,7 +47,7 @@ final class LocalRecognition: @unchecked Sendable {
         }
         let analyzer = SpeechAnalyzer(modules: [module])
         try await analyzer.prepareToAnalyze(in: format)
-        let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .bufferingOldest(128))
+        let (stream, continuation) = AsyncStream.makeStream(of: AnalyzerInput.self, bufferingPolicy: .bufferingOldest(1024))
         let recognizer = LocalRecognition(module: module, analyzer: analyzer, format: format, input: continuation)
         do { try await analyzer.start(inputSequence: stream) }
         catch { await recognizer.cancel(); throw error }

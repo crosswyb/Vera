@@ -8,6 +8,7 @@ import hashlib
 import json
 import secrets
 import sqlite3
+import threading
 import time
 import uuid
 from contextlib import contextmanager
@@ -44,12 +45,39 @@ class LiveStore:
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.write_version = 0
+        self._version_lock = threading.Lock()
         with FileLock(str(self.path) + ".schema.lock", timeout=10):
+            setup_db = sqlite3.connect(self.path, timeout=10)
+            try:
+                setup_db.execute("PRAGMA busy_timeout=10000")
+                setup_db.execute("PRAGMA journal_mode=WAL")
+                setup_db.execute("PRAGMA synchronous=FULL")
+            finally:
+                setup_db.close()
             with self.transaction() as db:
                 db.execute("CREATE TABLE IF NOT EXISTS records(kind TEXT,id TEXT,data TEXT NOT NULL,PRIMARY KEY(kind,id))")
                 db.execute("CREATE TABLE IF NOT EXISTS events(meeting TEXT,seq INTEGER,source TEXT,data TEXT NOT NULL,PRIMARY KEY(meeting,seq),UNIQUE(meeting,source))")
                 db.execute("CREATE TABLE IF NOT EXISTS ops(artifact TEXT,seq INTEGER,op_id TEXT,digest TEXT,data TEXT NOT NULL,PRIMARY KEY(artifact,seq),UNIQUE(artifact,op_id))")
-        self.path.chmod(0o600)
+                existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+                expected_indexes = {"idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status", "idx_events_non_interim"}
+                db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                if not expected_indexes <= existing_indexes:
+                    db.execute("ANALYZE")
+        self._chmod_files()
+
+    def _chmod_files(self):
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.path) + suffix)
+            if p.exists():
+                p.chmod(0o600)
+
+    def bump_write_version(self):
+        with self._version_lock:
+            self.write_version += 1
 
     @contextmanager
     def transaction(self):
@@ -57,12 +85,26 @@ class LiveStore:
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA foreign_keys=ON")
+            db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
             yield db
+            changes = db.total_changes
             db.commit()
+            if changes > 0:
+                self.bump_write_version()
         except BaseException:
             db.rollback()
             raise
+        finally:
+            db.close()
+
+    @contextmanager
+    def read_transaction(self):
+        db = sqlite3.connect(self.path, timeout=10)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            yield db
         finally:
             db.close()
 
@@ -80,9 +122,23 @@ class LiveStore:
     def _all(db, kind):
         return [json.loads(r[0]) for r in db.execute("SELECT data FROM records WHERE kind=?", (kind,))]
 
+    @staticmethod
+    def _all_by_meeting(db, kind, mid):
+        if kind == "wb_segment":
+            return [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
+                (mid + ":", mid + ";"),
+            )]
+        if kind in {"wb_question", "wb_document", "wb_detection_task", "wb_detection_action"}:
+            return [json.loads(r[0]) for r in db.execute(
+                "SELECT data FROM records WHERE kind=? AND json_extract(data, '$.meeting_id')=?",
+                (kind, mid),
+            )]
+        return [v for v in LiveStore._all(db, kind) if v.get("meeting_id") == mid]
+
     def authenticate(self, token):
         require(isinstance(token, str) and 8 <= len(token) <= 512, "请先使用成员访问码登录", 401)
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             key = hashlib.sha256(token.encode()).hexdigest()
             row = db.execute("SELECT data FROM records WHERE kind='credential' AND id=?", (key,)).fetchone()
             require(row, "访问码无效或已撤销", 401)
@@ -117,7 +173,7 @@ class LiveStore:
             return {"project_id": project_id, "artifact_id": artifact_id, "members": credentials}
 
     def home(self, principal):
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             self._acl(db, principal, principal["project_id"])
             project = self._get(db, "project", principal["project_id"])
             meetings = [m for m in self._all(db, "meeting") if m["project_id"] == project["id"]]
@@ -139,7 +195,7 @@ class LiveStore:
             return meeting
 
     def meeting(self, principal, mid):
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             m = self._get(db, "meeting", mid)
             self._acl(db, principal, m["project_id"])
             return m
@@ -172,13 +228,13 @@ class LiveStore:
         return event
 
     def events(self, principal, mid, after=0):
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             m = self._get(db, "meeting", mid)
             self._acl(db, principal, m["project_id"])
             return [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND seq>? ORDER BY seq LIMIT 200", (mid, after))]
 
     def event(self, principal, mid, seq):
-        with self.transaction() as db:
+        with self.read_transaction() as db:
             m = self._get(db, "meeting", mid)
             self._acl(db, principal, m["project_id"])
             row = db.execute("SELECT data FROM events WHERE meeting=? AND seq=?", (mid, seq)).fetchone()

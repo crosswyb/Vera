@@ -445,7 +445,16 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/home")
     def workbench_home():
-        return jsonify(wb.home(g.member))
+        etag = wb.state_etag(g.member, "home")
+        if request.headers.get("If-None-Match") == etag:
+            return "", 304, {"ETag": etag}
+        response = jsonify(wb.home(g.member))
+        response.headers["ETag"] = etag
+        return response
+
+    @app.get("/live/v2/update-readiness")
+    def workbench_update_readiness():
+        return jsonify(wb.update_readiness(g.member))
 
     @app.post("/live/v2/meetings")
     def workbench_create():
@@ -467,7 +476,12 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
-        return jsonify(wb.snapshot(g.member, mid))
+        etag = wb.state_etag(g.member, "snapshot", mid)
+        if request.headers.get("If-None-Match") == etag:
+            return "", 304, {"ETag": etag}
+        response = jsonify(wb.snapshot(g.member, mid))
+        response.headers["ETag"] = etag
+        return response
 
     @app.get("/live/v2/meetings/<mid>/segments")
     def workbench_earlier_segments(mid):
