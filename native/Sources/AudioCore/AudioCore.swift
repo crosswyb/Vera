@@ -246,16 +246,19 @@ private final class CaptureStream {
                         self.recordingFormat = buffer.format
                         self.sampleRate = rate
                         self.lastRealAudioNs = nowNs
-                        if bufStartNs > self.epochStartNs {
-                            let leadingNs = bufStartNs - self.epochStartNs
-                            if leadingNs >= 120_000_000 {
-                                let leadingFrames = UInt64((Double(leadingNs) / 1_000_000_000.0 * rate).rounded())
-                                try self.appendAlignedSilence(frames: leadingFrames, format: buffer.format, feedRecognition: false, advanceLeadingRecognition: true)
+                        if self.source.alignsToWallClock {
+                            if bufStartNs > self.epochStartNs {
+                                let leadingNs = bufStartNs - self.epochStartNs
+                                if leadingNs >= 120_000_000 {
+                                    let leadingFrames = UInt64((Double(leadingNs) / 1_000_000_000.0 * rate).rounded())
+                                    try self.appendAlignedSilence(frames: leadingFrames, format: buffer.format, feedRecognition: false, advanceLeadingRecognition: true)
+                                }
                             }
+                            self.startSilenceWatchdog()
                         }
-                        self.startSilenceWatchdog()
                     } else {
-                        if self.gapFillActive || (nowNs > self.lastRealAudioNs && nowNs - self.lastRealAudioNs >= 150_000_000) {
+                        if self.source.alignsToWallClock,
+                           self.gapFillActive || (nowNs > self.lastRealAudioNs && nowNs - self.lastRealAudioNs >= 150_000_000) {
                             let expectedStartFrames = bufStartNs > self.epochStartNs
                                 ? UInt64((Double(bufStartNs - self.epochStartNs) / 1_000_000_000.0 * rate).rounded())
                                 : 0
@@ -336,7 +339,7 @@ private final class CaptureStream {
     func finish(graceful: Bool, deadline: ContinuousClock.Instant, epochStopNs: UInt64 = DispatchTime.now().uptimeNanoseconds) async {
         halt(discardBuffered: !graceful)
         await inputTask?.value
-        if graceful, hasReceivedRealAudio, !failed, !recordingWriteFailed,
+        if source.alignsToWallClock, graceful, hasReceivedRealAudio, !failed, !recordingWriteFailed,
            let format = recordingFormat, epochStopNs > epochStartNs {
             let targetEndFrames = UInt64((Double(epochStopNs - epochStartNs) / 1_000_000_000.0 * format.sampleRate).rounded())
             if targetEndFrames > frames {

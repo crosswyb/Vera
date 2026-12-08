@@ -154,6 +154,7 @@ final class TimelineAlignmentTests: XCTestCase {
         var onAudio: ((AVAudioPCMBuffer) -> Void)?
         var onRateChange: (() -> Void)?
         var onFailure: ((String) -> Void)?
+        var alignsToWallClock: Bool { true }
         func start() throws {}
         func stop() {}
         func push(_ buffer: AVAudioPCMBuffer) { onAudio?(buffer) }

@@ -22,6 +22,7 @@ final class SystemAudioTap: CapturedAudioSource {
     var onRateChange: (() -> Void)?
     var onFailure: ((String) -> Void)?
     var onDiagnostic: ((String) -> Void)?
+    var alignsToWallClock: Bool { true }
     private var rateListener: (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)?
     private var outputListener: AudioObjectPropertyListenerBlock?
     private static let outputAddress = AudioObjectPropertyAddress(

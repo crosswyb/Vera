@@ -4,8 +4,16 @@ protocol CapturedAudioSource: AnyObject {
     var onAudio: ((AVAudioPCMBuffer) -> Void)? { get set }
     var onRateChange: (() -> Void)? { get set }
     var onFailure: ((String) -> Void)? { get set }
+    /// Real hardware capture sources run against the host monotonic clock and
+    /// may pause callbacks during silence; synthetic test fixtures drive frame
+    /// delivery explicitly without wall-clock padding.
+    var alignsToWallClock: Bool { get }
     func start() throws
     func stop()
+}
+
+extension CapturedAudioSource {
+    var alignsToWallClock: Bool { false }
 }
 
 /// Minimal default-input source. No device selection, voiceprints, or echo suppression.
@@ -13,6 +21,7 @@ final class MicrophoneSource: CapturedAudioSource {
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
     var onRateChange: (() -> Void)?
     var onFailure: ((String) -> Void)?
+    var alignsToWallClock: Bool { true }
     private let engine = AVAudioEngine()
     private var installed = false
     private var observer: NSObjectProtocol?
