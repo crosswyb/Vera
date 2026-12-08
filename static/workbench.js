@@ -238,6 +238,86 @@
   function calendarDate(value) {
     return date(value)?.toLocaleString('zh-CN', {month:'2-digit', day:'2-digit', hour:'2-digit', minute:'2-digit', hour12:false}) || '—';
   }
+  function meetingClock(seconds) {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor(total / 60) % 60;
+    const s = total % 60;
+    return `${h ? `${h}:` : ''}${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+  function meetingDurationText(seconds, exact = false) {
+    const total = Math.max(0, Math.floor(seconds || 0));
+    const h = Math.floor(total / 3600);
+    const m = Math.floor(total / 60) % 60;
+    const s = total % 60;
+    if (h > 0) {
+      if (exact) return s > 0 ? `${h} 小时 ${m} 分 ${s} 秒` : m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+      return m > 0 ? `${h} 小时 ${m} 分` : `${h} 小时`;
+    }
+    if (m > 0) return s ? `${m} 分 ${s} 秒` : `${m} 分钟`;
+    return `${s} 秒`;
+  }
+  function meetingRecordingDurationSeconds(meeting) {
+    const byEpoch = new Map();
+    for (const r of meeting?.recordings || []) {
+      if (!Number.isFinite(r?.duration_ms) || r.duration_ms <= 0) continue;
+      const key = r.epoch || r.id || byEpoch.size;
+      byEpoch.set(key, Math.max(byEpoch.get(key) || 0, r.duration_ms));
+    }
+    let totalMs = 0;
+    for (const ms of byEpoch.values()) totalMs += ms;
+    return totalMs > 0 ? totalMs / 1000 : null;
+  }
+  function meetingDurationInfo(meeting, nowSeconds = (Date.now() - state.serverOffset) / 1000) {
+    if (!meeting) return null;
+    if (meeting.input_kind === 'audio_file') {
+      const ms = meeting.audio_import?.duration_ms
+        || meeting.audio_retranscription?.duration_ms
+        || (meeting.recordings || []).find(r => r.source === 'file' && r.duration_ms > 0)?.duration_ms
+        || 0;
+      if (!Number.isFinite(ms) || ms <= 0) return null;
+      const seconds = ms / 1000;
+      return {
+        kind: 'audio', live: false, seconds,
+        label: `音频时长 ${meetingDurationText(seconds)}`,
+        exactLabel: `音频时长 ${meetingDurationText(seconds, true)}`,
+      };
+    }
+    if (meeting.state === 'active') {
+      if (typeof meeting.created_at !== 'number' || !Number.isFinite(meeting.created_at)) return null;
+      const seconds = Math.max(0, nowSeconds - meeting.created_at);
+      const clock = meetingClock(seconds);
+      return {kind: 'live', live: true, seconds, label: `已进行 ${clock}`, exactLabel: `已进行 ${clock}`};
+    }
+    if (typeof meeting.created_at === 'number' && typeof meeting.ended_at === 'number'
+        && Number.isFinite(meeting.created_at) && Number.isFinite(meeting.ended_at)
+        && meeting.ended_at >= meeting.created_at) {
+      const seconds = meeting.ended_at - meeting.created_at;
+      return {
+        kind: 'ended', live: false, seconds,
+        label: `时长 ${meetingDurationText(seconds)}`,
+        exactLabel: `总时长 ${meetingDurationText(seconds, true)}`,
+      };
+    }
+    const recorded = meetingRecordingDurationSeconds(meeting);
+    if (recorded !== null) {
+      return {
+        kind: 'recorded', live: false, seconds: recorded,
+        label: `录音时长 ${meetingDurationText(recorded)}`,
+        exactLabel: `录音时长 ${meetingDurationText(recorded, true)}`,
+      };
+    }
+    return null;
+  }
+  function libraryCurrentMetaText(active) {
+    const info = meetingDurationInfo(active);
+    return [
+      active.input_kind === 'audio_file' ? '音频导入' : active.mode === 'demo' ? '示例会议' : '会议进行中',
+      info?.label || '',
+      `${active.question_count ?? 0} 个查证问题`,
+      `${active.document_count ?? 0} 份文件`,
+    ].filter(Boolean).join(' · ');
+  }
   function meetingHash() {
     const detail = $('work-grid').dataset.mobilePanel === 'results' && state.selectedQuestionId;
     const left = $('work-grid').dataset.leftPane;
@@ -1266,7 +1346,7 @@
     $('library-current').hidden = !active;
     if (active) {
       text($('library-current-title'), active.title || '未命名会议');
-      text($('library-current-meta'), [active.input_kind === 'audio_file' ? '音频导入' : active.mode === 'demo' ? '示例会议' : '会议进行中', `${active.question_count ?? 0} 个查证问题`, `${active.document_count ?? 0} 份文件`].join(' · '));
+      text($('library-current-meta'), libraryCurrentMetaText(active));
       $('library-resume').dataset.meetingId = active.id;
     }
     const signature = JSON.stringify([state.route, state.filter, state.search, state.descending, canManage, rows]);
@@ -1284,7 +1364,18 @@
         const paper = element('span', 'paper-icon'); paper.append(icon('meetings'));
         const copy = element('span', 'library-name-copy');
         copy.append(element('span', 'row-title', row.title || '未命名'));
-        copy.append(element('span', 'row-subtitle', `${row.input_kind === 'audio_file' ? '音频导入' : row.data_scope === 'synthetic' ? '示例会议' : '正式会议'} · ${row.question_count || 0} 个查证问题`));
+        const subtitle = element('span', 'row-subtitle');
+        subtitle.append(document.createTextNode(row.input_kind === 'audio_file' ? '音频导入' : row.data_scope === 'synthetic' ? '示例会议' : '正式会议'));
+        const durationInfo = meetingDurationInfo(row);
+        if (durationInfo) {
+          subtitle.append(document.createTextNode(' · '));
+          const durationNode = element('span', 'row-duration', durationInfo.label);
+          durationNode.dataset.live = String(durationInfo.live);
+          if (durationInfo.live) durationNode.dataset.liveDurationId = row.id;
+          subtitle.append(durationNode);
+        }
+        subtitle.append(document.createTextNode(` · ${row.question_count || 0} 个查证问题`));
+        copy.append(subtitle);
         name.append(paper, copy);
         const status = element('span', 'row-state');
         status.dataset.state = row.state;
@@ -2102,6 +2193,39 @@
       }
     } finally { if (state.request === request) state.request = null; }
   }
+  function renderMeetingClock() {
+    const meeting = state.snapshot?.meeting;
+    const info = meetingDurationInfo(meeting);
+    const durationNode = $('meeting-duration');
+    durationNode.hidden = !info;
+    durationNode.dataset.live = String(Boolean(info?.live));
+    text(durationNode, info ? info.label : '');
+    if (!meeting || !info) {
+      durationNode.title = '';
+    } else if (meeting.input_kind === 'audio_file') {
+      durationNode.title = [meeting.created_at ? `创建于 ${time(meeting.created_at, true)}` : '', info.exactLabel].filter(Boolean).join(' · ');
+    } else {
+      durationNode.title = [meeting.created_at ? `开始于 ${time(meeting.created_at, true)}` : '', meeting.ended_at ? `结束于 ${time(meeting.ended_at, true)}` : ''].filter(Boolean).join(' · ');
+    }
+    text($('meeting-time-info'), !meeting ? '' : [
+      meeting.created_at ? `${meeting.input_kind === 'audio_file' ? '创建于' : '开始于'} ${time(meeting.created_at, true)}` : '',
+      meeting.ended_at ? `结束于 ${time(meeting.ended_at, true)}` : '',
+      info?.exactLabel || '',
+    ].filter(Boolean).join(' · '));
+    if (state.route === 'meetings' && state.home?.meetings) {
+      if (!$('library-current').hidden) {
+        const active = state.home.meetings.find(m => m.id === $('library-resume').dataset.meetingId);
+        if (active) text($('library-current-meta'), libraryCurrentMetaText(active));
+      }
+      for (const node of $('library-list').querySelectorAll('[data-live-duration-id]')) {
+        const m = state.home.meetings.find(item => item.id === node.dataset.liveDurationId);
+        if (m) {
+          const mInfo = meetingDurationInfo(m);
+          text(node, mInfo ? mInfo.label : '');
+        }
+      }
+    }
+  }
   function renderSnapshot() {
     const snapshot = state.snapshot;
     const meeting = snapshot?.meeting;
@@ -2185,6 +2309,7 @@
     renderDetail();
     renderActivity(snapshot?.activity || []);
     renderMeetingFiles();
+    renderMeetingClock();
   }
   let filePreviewRequest = 0;
   function renderDetectionRecovery(tasks, paused) {
@@ -2354,7 +2479,7 @@
           if (r.error) item.append(element('span', '', ` · ${readable(r.error)}`));
           clips.append(item); return;
         }
-        const button = element('button', '', `${label} · ${format} · 打开播放`);
+        const button = element('button', '', `${label} · ${format}${Number.isFinite(r.duration_ms) && r.duration_ms > 0 ? ` · ${audioTime(r.duration_ms)}` : ''} · 打开播放`);
         button.disabled = !nativeAvailable(); button.addEventListener('click', () => nativePost('openMeetingAudio', meeting.id, r.id));
         item.append(button);
         if (r.state === 'partial') item.append(element('span', '', ' · 录音中断，已保留可用部分'));
@@ -4308,7 +4433,7 @@
   new ResizeObserver(() => {
     $('meeting-view').style.setProperty('--meeting-toolbar-height', `${document.querySelector('.meeting-toolbar').offsetHeight + 12}px`);
   }).observe(document.querySelector('.meeting-toolbar'));
-  setInterval(() => { if (!document.hidden) { renderResearchClock(); refresh(); } }, 1000);
+  setInterval(() => { if (!document.hidden) { renderMeetingClock(); renderResearchClock(); refresh(); } }, 1000);
   setInterval(() => { if (!document.hidden) refreshHome(); }, 5000);
   if (nativeAvailable()) {
     const access = window.__ZSJH_WORKBENCH_ACCESS__;

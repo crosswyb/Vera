@@ -505,7 +505,7 @@ const meetingStates = {ended:'会议已结束'};
 const activeStates = new Set(['queued','running','paused']);
 const coordinatorIssue = meeting => meeting.coordinator_error_message || '';
 const calendarDate = () => '', time = () => '', retracted = () => false;
-const renderCapabilities=()=>{}, renderCapture=()=>{}, renderTranscripts=()=>{}, renderQuestions=()=>{}, renderDetail=()=>{}, renderActivity=()=>{}, renderMeetingFiles=()=>{}, renderDetectionRecovery=()=>{};
+const renderCapabilities=()=>{}, renderCapture=()=>{}, renderTranscripts=()=>{}, renderQuestions=()=>{}, renderDetail=()=>{}, renderActivity=()=>{}, renderMeetingFiles=()=>{}, renderMeetingClock=()=>{}, renderDetectionRecovery=()=>{};
 eval(render + '\nrenderSnapshot();');
 assert.equal($('research-control').disabled, false);
 assert.match($('automation-hint').textContent, /3 段转写待分析/);
