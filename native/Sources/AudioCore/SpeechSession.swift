@@ -10,21 +10,66 @@ public struct SpeechSessionConfig: Decodable, Sendable {
     public let revision: Int
     public let leaseSeconds: Double?
     public let vocabularyID: String?
+    public let hotwords: [String]
+
+    public init(provider: String, endpoint: String = "", model: String = "", apiKey: String = "",
+                fallbackToApple: Bool = true, revision: Int = 0, leaseSeconds: Double? = nil,
+                vocabularyID: String? = nil, hotwords: [String] = []) {
+        self.provider = provider
+        self.endpoint = endpoint
+        self.model = model
+        self.apiKey = apiKey
+        self.fallbackToApple = fallbackToApple
+        self.revision = revision
+        self.leaseSeconds = leaseSeconds
+        self.vocabularyID = vocabularyID
+        self.hotwords = hotwords
+    }
+
+    public static func localQwen(hotwords: [String] = [], fallbackToApple: Bool = true, revision: Int = 0) -> SpeechSessionConfig {
+        SpeechSessionConfig(provider: "qwen_local", fallbackToApple: fallbackToApple, revision: revision, hotwords: hotwords)
+    }
+
+    public func dictionaryRepresentation() -> [String: Any] {
+        var dict: [String: Any] = [
+            "provider": provider,
+            "endpoint": endpoint,
+            "model": model,
+            "api_key": apiKey,
+            "fallback_to_apple": fallbackToApple,
+            "revision": revision,
+            "hotwords": hotwords,
+        ]
+        if let leaseSeconds { dict["lease_seconds"] = leaseSeconds }
+        if let vocabularyID { dict["vocabulary_id"] = vocabularyID }
+        return dict
+    }
 
     public init(from decoder: Decoder) throws {
         let values = try decoder.container(keyedBy: CodingKeys.self)
-        provider = try values.decode(String.self, forKey: .provider)
-        endpoint = try values.decode(String.self, forKey: .endpoint)
-        model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
-        apiKey = try values.decode(String.self, forKey: .apiKey)
-        fallbackToApple = try values.decode(Bool.self, forKey: .fallbackToApple)
-        revision = try values.decode(Int.self, forKey: .revision)
+        let decodedProvider = try values.decode(String.self, forKey: .provider)
+        provider = decodedProvider
+        let isLocal = decodedProvider == "qwen_local" || decodedProvider == "apple_local"
+        if isLocal {
+            endpoint = try values.decodeIfPresent(String.self, forKey: .endpoint) ?? ""
+            model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
+            apiKey = try values.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+            fallbackToApple = try values.decodeIfPresent(Bool.self, forKey: .fallbackToApple) ?? true
+            revision = try values.decodeIfPresent(Int.self, forKey: .revision) ?? 0
+        } else {
+            endpoint = try values.decode(String.self, forKey: .endpoint)
+            model = try values.decodeIfPresent(String.self, forKey: .model) ?? ""
+            apiKey = try values.decode(String.self, forKey: .apiKey)
+            fallbackToApple = try values.decode(Bool.self, forKey: .fallbackToApple)
+            revision = try values.decode(Int.self, forKey: .revision)
+        }
         leaseSeconds = try values.decodeIfPresent(Double.self, forKey: .leaseSeconds)
         vocabularyID = try values.decodeIfPresent(String.self, forKey: .vocabularyID)
+        hotwords = try values.decodeIfPresent([String].self, forKey: .hotwords) ?? []
     }
 
     enum CodingKeys: String, CodingKey {
-        case provider, endpoint, model, revision
+        case provider, endpoint, model, revision, hotwords
         case apiKey = "api_key", fallbackToApple = "fallback_to_apple", leaseSeconds = "lease_seconds", vocabularyID = "vocabulary_id"
     }
 }

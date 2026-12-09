@@ -7,16 +7,21 @@ if [[ ! -x "$task_backend_dir/zsjh-workbench-backend" ]]; then
   exit 64
 fi
 /bin/zsh "$task_native_dir/scripts/build-app.sh"
+/bin/zsh "$task_native_dir/scripts/build-qwen-asr.sh"
 /bin/zsh "$task_native_dir/scripts/build-icon.sh"
 task_bin_dir="$(swift build --package-path "$task_native_dir" -c release --show-bin-path)"
 task_app_dir="$task_native_dir/build/真实交互.app"
-mkdir -p "$task_app_dir/Contents/MacOS" "$task_app_dir/Contents/Resources"
+mkdir -p "$task_app_dir/Contents/MacOS" "$task_app_dir/Contents/Helpers" "$task_app_dir/Contents/Resources"
 cp "$task_native_dir/DesktopInfo.plist" "$task_app_dir/Contents/Info.plist"
 task_source_revision="$(git -C "$task_native_dir/.." rev-parse HEAD 2>/dev/null || print unknown)"
 /usr/libexec/PlistBuddy -c "Add :ZSJHSourceRevision string $task_source_revision" "$task_app_dir/Contents/Info.plist"
 cp "$task_native_dir/build/AppIcon.icns" "$task_app_dir/Contents/Resources/AppIcon.icns"
 cp "$task_bin_dir/DesktopHost" "$task_app_dir/Contents/MacOS/DesktopHost"
 xcrun strip -S "$task_app_dir/Contents/MacOS/DesktopHost"
+cp "$task_native_dir/build/ZSJHQwenASR" "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
+chmod 0755 "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
+codesign --force --sign - --identifier com.zsjh.qwenasr "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
+cp "$task_native_dir/build/mlx-default-shaders.json" "$task_app_dir/Contents/Resources/mlx-default-shaders.json"
 # ditto replaces the selected build resources; it does not touch user state.
 rm -rf "$task_app_dir/Contents/Resources/backend" "$task_app_dir/Contents/Resources/ZSJHAudioHelper.app" "$task_app_dir/Contents/Resources/ThirdParty"
 ditto "$task_backend_dir" "$task_app_dir/Contents/Resources/backend"

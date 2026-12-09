@@ -94,13 +94,43 @@ def transport_details(exc, service, *, timeout, elapsed_ms, request_id, connect_
 
 
 def describe_failure(exc, stage, service="model"):
-    from live.output_validation import failure_details
+    from live.output_validation import MEETING_EVIDENCE_CODES, failure_details
+    from live.store import LiveError
     diagnostic = getattr(exc, "diagnostic", None)
     if isinstance(diagnostic, dict):
         return {**diagnostic, "stage": stage}
     contract_details = getattr(exc, "details", None)
     if isinstance(exc, ValueError) and isinstance(contract_details, dict) and contract_details.get("code"):
         return failure_details(exc, stage)
+    if isinstance(exc, LiveError):
+        err_code = contract_details.get("code") if isinstance(contract_details, dict) else None
+        if err_code in {"overview_length", "overview_coverage", "source_ref_not_in_transcript",
+                        "summary_quote_not_in_transcript"} | MEETING_EVIDENCE_CODES:
+            return failure_details(exc, stage)
+        if err_code == "source_revision_stale":
+            return {
+                "category": "request",
+                "code": "context_invalid",
+                "service": "local",
+                "stage": stage,
+                "label": "发言依据已更正",
+                "message": "查证期间相关原话连续更新，已停止自动重查。",
+                "suggestion": "确认最新转写稳定后，可手动重试此问题。",
+            }
+        local_code, label, message, suggestion = {
+            403: ("permission_revoked", "本场授权已变更", "本机查证或模型授权在执行期间已变更。", "确认会议查证权限后，可手动重试此问题。"),
+            404: ("local_record_missing", "本机依据记录缺失", "查证引用的本机发言或会议记录已不存在。", "刷新当前会议状态后核对原话并重试。"),
+            409: ("context_invalid", "本机任务状态已变化", "任务在执行期间已被取消、暂停或更新。", "刷新当前问题状态后按需手动重试。"),
+        }.get(exc.status, ("local_contract_rejected", "本机校验未通过", "返回内容未通过本机一致性校验。", "核对问题范围与原话后，可手动重试此问题。"))
+        return {
+            "category": "request",
+            "code": local_code,
+            "service": "local",
+            "stage": stage,
+            "label": label,
+            "message": message,
+            "suggestion": suggestion,
+        }
     status = getattr(exc, "status", None)
     if type(status) is int and 100 <= status <= 599:
         labels = {401: "鉴权失败", 403: "访问被拒绝", 404: "接口或模型不存在", 429: "限流或额度不足"}

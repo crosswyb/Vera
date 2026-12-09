@@ -584,6 +584,143 @@ assert.equal($('research-elapsed').textContent, '');
                                 text=True, capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_qwen_local_speech_settings_and_no_upload_consent_contract(self):
+        script = r"""
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+globalThis.window = {};
+require(process.argv[1]);
+const src = fs.readFileSync(process.argv[2], 'utf8');
+const render = src.match(/  function renderSettings\(\) \{[\s\S]*?\n  \}/)[0];
+const nodes = new Map();
+const $ = id => {
+  if (!nodes.has(id)) nodes.set(id, {
+    dataset:{}, hidden:false, disabled:false, value:'', textContent:'',
+    options:[
+      {value:'apple_local', disabled:false},
+      {value:'qwen_local', disabled:true},
+      {value:'dashscope', disabled:true},
+    ],
+    get selectedOptions() { return [this.options.find(o => o.value === this.value) || this.options[0]]; },
+    addEventListener(_event, cb) { this.onClick = cb; },
+    click() { if (!this.disabled && this.onClick) this.onClick(); },
+  });
+  return nodes.get(id);
+};
+const text = (node, value) => { node.textContent = value; };
+const state = {
+  token:'owner',
+  home:{member:{role:'owner'}, capabilities:{}},
+  serviceSettings:{
+    revision:1, editable:true,
+    speech:{
+      live_provider:'apple_local', file_provider:'apple_local', fallback_to_apple:true,
+      providers:{dashscope:{}, deepseek:{}}, verification:{dashscope:{}, deepseek:{}},
+    },
+  },
+  native:{
+    ready:true, modelState:'installed', fileModelState:'installed',
+    qwenModel:{
+      status:'not_installed', supportedArchitecture:true,
+      downloadedBytes:0, totalBytes:2467856503, speedBytesPerSec:0,
+      hasLocalCache:true, lowMemoryWarning:false, verifyingProbe:false, probe:null,
+    },
+  },
+};
+const speech = window.createSpeechSettings({
+  api:async()=>{}, state, $, text, nativeAvailable:()=>true, postNative:()=>{},
+  renderRuntime:()=>{}, time:()=>'', audioTime:v=>String(v),
+});
+speech.fill(state.serviceSettings);
+const nativeAvailable = () => true;
+const requestLimitsText = () => '';
+const noop = () => {};
+const renderUpdates = noop, renderProviderSettings = noop, renderStorageSettings = noop;
+eval(render + `
+renderSettings();
+assert.equal($('import-qwen-model').hidden, false);
+assert.equal($('install-qwen-model').hidden, false);
+assert.equal($('verify-qwen-model').hidden, true);
+assert.equal($('speech-live-provider').options[1].disabled, true);
+
+state.native.qwenModel.status = 'downloading';
+state.native.qwenModel.downloadedBytes = 1233928251;
+state.native.qwenModel.speedBytesPerSec = 41943040;
+state.native.qwenModel.activeSourceLabel = '国内加速镜像';
+renderSettings();
+assert.equal($('qwen-model-download').hidden, false);
+assert.equal($('cancel-qwen-download').hidden, false);
+assert.match($('qwen-model-progress-detail').textContent, /1\\.23 GB \\/ 2\\.47 GB \\(50%\\).*40\\.0 MB\\/s.*国内加速镜像/);
+
+state.native.qwenModel.status = 'installed';
+state.native.qwenModel.downloadedBytes = 2467856503;
+state.native.qwenModel.probe = {status:'passed', elapsedMS:474, peakMemoryMB:3490, text:'真实交互语音转写完整识别'};
+renderSettings();
+assert.equal($('qwen-model-badge').textContent, '已就绪');
+assert.equal($('qwen-model-badge').dataset.state, 'ready');
+assert.equal($('verify-qwen-model').hidden, false);
+assert.equal($('remove-qwen-model').hidden, false);
+assert.equal($('speech-live-provider').options[1].disabled, false);
+assert.match($('qwen-model-probe-result').textContent, /自检通过 · 474 ms · 峰值 3490 MB/);
+
+state.native.qwenModel.supportedArchitecture = false;
+state.native.qwenModel.status = 'unsupported';
+renderSettings();
+assert.equal($('install-qwen-model').hidden, true);
+state.native.qwenModel.supportedArchitecture = true;
+state.native.qwenModel.status = 'installed';
+renderSettings();
+
+$('speech-cloud-provider').value = 'deepseek';
+speech.render();
+assert.equal($('speech-base-url').disabled, true);
+$('speech-cloud-provider').value = 'dashscope';
+speech.render();
+assert.equal($('speech-base-url').disabled, false);
+
+let savedPayloads = [];
+let validityCalled = false;
+$('speech-settings-form').reportValidity = () => { validityCalled = true; return false; };
+const speechWithSave = window.createSpeechSettings({
+  api: async (path, opts) => {
+    if (opts?.method === 'PUT') {
+      savedPayloads.push(opts.body);
+      return {...state.serviceSettings, revision:2, speech:{...state.serviceSettings.speech, live_provider:opts.body.live_provider, file_provider:opts.body.file_provider}};
+    }
+    return {...state.serviceSettings, speech:{...state.serviceSettings.speech, file_provider:'qwen_local', providers:{dashscope:{destinations:{file:'https://dashscope.aliyuncs.com/api/v1'}}}}};
+  },
+  state, $, text, nativeAvailable:()=>true, postNative:()=>{},
+  renderRuntime:()=>{}, time:()=>'', audioTime:v=>String(v),
+});
+speechWithSave.fill(state.serviceSettings);
+$('speech-live-provider').value = 'qwen_local';
+$('speech-live-provider').onClick({target:$('speech-live-provider')});
+(async () => {
+  await $('speech-settings-form').onClick({preventDefault(){}});
+  assert.equal(validityCalled, false, 'pure local provider switch must not trigger cloud form reportValidity');
+  assert.equal(savedPayloads.length, 1);
+  assert.equal(savedPayloads[0].live_provider, 'qwen_local');
+  assert.equal('provider' in savedPayloads[0], false);
+
+  state.serviceSettings.speech.live_provider = 'qwen_local';
+  state.serviceSettings.speech.file_provider = 'qwen_local';
+  assert.equal(speechWithSave.scope('live', ['system', 'microphone']), null);
+  assert.equal(speechWithSave.scope('file', ['file']), null);
+
+  state.serviceSettings.speech.providers.dashscope = {destinations:{file:'https://dashscope.aliyuncs.com/api/v1'}};
+  const approvedCloudResume = speechWithSave.scopeFor('file', ['file'], 'dashscope');
+  assert.equal(approvedCloudResume.provider, 'dashscope');
+  const verifiedResume = await speechWithSave.checkScope('file', ['file'], approvedCloudResume, 'dashscope');
+  assert.equal(verifiedResume.provider, 'dashscope');
+})().catch(err => { console.error(err); process.exitCode = 1; });
+`);
+"""
+        result = subprocess.run(
+            ['node', '-e', script, str(ROOT / 'static/workbench-speech.js'), str(ROOT / 'static/workbench.js')],
+            text=True, capture_output=True, timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

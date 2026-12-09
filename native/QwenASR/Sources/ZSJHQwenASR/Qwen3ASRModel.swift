@@ -1,0 +1,1012 @@
+// Adapted from mlx-audio-swift Sources/MLXAudioSTT/Models/Qwen3ASR/{Qwen3ASRConfig,Qwen3ASR}.swift
+// at ea001a1087a813abd1d73d7267fb9f807bddb319. MIT License; see third_party/mlx-audio-swift.
+import Foundation
+import MLX
+import MLXFast
+import MLXNN
+
+// MARK: - Configuration
+
+struct Qwen3QuantizationSpec: Codable {
+    var groupSize: Int
+    var bits: Int
+    var mode: String?
+
+    enum CodingKeys: String, CodingKey {
+        case groupSize = "group_size"
+        case bits
+        case mode
+    }
+
+    var mlxMode: QuantizationMode {
+        switch (mode ?? "affine").lowercased() {
+        case "mxfp4": return .mxfp4
+        default: return .affine
+        }
+    }
+}
+
+struct Qwen3AudioEncoderConfig: Codable {
+    var numMelBins: Int = 128
+    var encoderLayers: Int = 24
+    var encoderAttentionHeads: Int = 16
+    var encoderFfnDim: Int = 4096
+    var dModel: Int = 1024
+    var scaleEmbedding: Bool = false
+    var maxSourcePositions: Int = 1500
+    var nWindow: Int = 50
+    var outputDim: Int = 2048
+    var nWindowInfer: Int = 800
+    var convChunksize: Int = 500
+    var downsampleHiddenSize: Int = 480
+
+    enum CodingKeys: String, CodingKey {
+        case numMelBins = "num_mel_bins"
+        case encoderLayers = "encoder_layers"
+        case encoderAttentionHeads = "encoder_attention_heads"
+        case encoderFfnDim = "encoder_ffn_dim"
+        case dModel = "d_model"
+        case scaleEmbedding = "scale_embedding"
+        case maxSourcePositions = "max_source_positions"
+        case nWindow = "n_window"
+        case outputDim = "output_dim"
+        case nWindowInfer = "n_window_infer"
+        case convChunksize = "conv_chunksize"
+        case downsampleHiddenSize = "downsample_hidden_size"
+    }
+
+    init() {}
+
+    init(from decoder: Swift.Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        numMelBins = try c.decodeIfPresent(Int.self, forKey: .numMelBins) ?? 128
+        encoderLayers = try c.decodeIfPresent(Int.self, forKey: .encoderLayers) ?? 24
+        encoderAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .encoderAttentionHeads) ?? 16
+        encoderFfnDim = try c.decodeIfPresent(Int.self, forKey: .encoderFfnDim) ?? 4096
+        dModel = try c.decodeIfPresent(Int.self, forKey: .dModel) ?? 1024
+        scaleEmbedding = try c.decodeIfPresent(Bool.self, forKey: .scaleEmbedding) ?? false
+        maxSourcePositions = try c.decodeIfPresent(Int.self, forKey: .maxSourcePositions) ?? 1500
+        nWindow = try c.decodeIfPresent(Int.self, forKey: .nWindow) ?? 50
+        outputDim = try c.decodeIfPresent(Int.self, forKey: .outputDim) ?? 2048
+        nWindowInfer = try c.decodeIfPresent(Int.self, forKey: .nWindowInfer) ?? 800
+        convChunksize = try c.decodeIfPresent(Int.self, forKey: .convChunksize) ?? 500
+        downsampleHiddenSize = try c.decodeIfPresent(Int.self, forKey: .downsampleHiddenSize) ?? 480
+    }
+}
+
+struct Qwen3TextConfig: Codable {
+    var vocabSize: Int = 151936
+    var hiddenSize: Int = 2048
+    var intermediateSize: Int = 6144
+    var numHiddenLayers: Int = 28
+    var numAttentionHeads: Int = 16
+    var numKeyValueHeads: Int = 8
+    var headDim: Int = 128
+    var rmsNormEps: Float = 1e-6
+    var tieWordEmbeddings: Bool = true
+    var ropeTheta: Float = 1_000_000.0
+
+    enum CodingKeys: String, CodingKey {
+        case vocabSize = "vocab_size"
+        case hiddenSize = "hidden_size"
+        case intermediateSize = "intermediate_size"
+        case numHiddenLayers = "num_hidden_layers"
+        case numAttentionHeads = "num_attention_heads"
+        case numKeyValueHeads = "num_key_value_heads"
+        case headDim = "head_dim"
+        case rmsNormEps = "rms_norm_eps"
+        case tieWordEmbeddings = "tie_word_embeddings"
+        case ropeTheta = "rope_theta"
+    }
+
+    init() {}
+
+    init(from decoder: Swift.Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        vocabSize = try c.decodeIfPresent(Int.self, forKey: .vocabSize) ?? 151936
+        hiddenSize = try c.decodeIfPresent(Int.self, forKey: .hiddenSize) ?? 2048
+        intermediateSize = try c.decodeIfPresent(Int.self, forKey: .intermediateSize) ?? 6144
+        numHiddenLayers = try c.decodeIfPresent(Int.self, forKey: .numHiddenLayers) ?? 28
+        numAttentionHeads = try c.decodeIfPresent(Int.self, forKey: .numAttentionHeads) ?? 16
+        numKeyValueHeads = try c.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? 8
+        headDim = try c.decodeIfPresent(Int.self, forKey: .headDim) ?? 128
+        rmsNormEps = try c.decodeIfPresent(Float.self, forKey: .rmsNormEps) ?? 1e-6
+        tieWordEmbeddings = try c.decodeIfPresent(Bool.self, forKey: .tieWordEmbeddings) ?? true
+        ropeTheta = try c.decodeIfPresent(Float.self, forKey: .ropeTheta) ?? 1_000_000.0
+    }
+}
+
+struct Qwen3ASRConfig: Decodable {
+    var audioConfig: Qwen3AudioEncoderConfig
+    var textConfig: Qwen3TextConfig
+    var modelType: String
+    var audioTokenId: Int
+    var audioStartTokenId: Int
+    var audioEndTokenId: Int
+    var supportLanguages: [String]
+    var quantization: Qwen3QuantizationSpec?
+
+    enum CodingKeys: String, CodingKey {
+        case audioConfig = "audio_config"
+        case textConfig = "text_config"
+        case modelType = "model_type"
+        case audioTokenId = "audio_token_id"
+        case audioStartTokenId = "audio_start_token_id"
+        case audioEndTokenId = "audio_end_token_id"
+        case supportLanguages = "support_languages"
+        case thinkerConfig = "thinker_config"
+        case quantization
+        case quantizationConfig = "quantization_config"
+    }
+
+    init(from decoder: Swift.Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        modelType = try c.decodeIfPresent(String.self, forKey: .modelType) ?? "qwen3_asr"
+        supportLanguages = try c.decodeIfPresent([String].self, forKey: .supportLanguages) ?? []
+        quantization = try c.decodeIfPresent(Qwen3QuantizationSpec.self, forKey: .quantization)
+            ?? (try c.decodeIfPresent(Qwen3QuantizationSpec.self, forKey: .quantizationConfig))
+
+        if let thinker = try? c.nestedContainer(keyedBy: CodingKeys.self, forKey: .thinkerConfig) {
+            audioConfig = try thinker.decodeIfPresent(Qwen3AudioEncoderConfig.self, forKey: .audioConfig) ?? Qwen3AudioEncoderConfig()
+            textConfig = try thinker.decodeIfPresent(Qwen3TextConfig.self, forKey: .textConfig) ?? Qwen3TextConfig()
+            audioTokenId = try thinker.decodeIfPresent(Int.self, forKey: .audioTokenId) ?? 151676
+            audioStartTokenId = try thinker.decodeIfPresent(Int.self, forKey: .audioStartTokenId) ?? 151669
+            audioEndTokenId = try thinker.decodeIfPresent(Int.self, forKey: .audioEndTokenId) ?? 151670
+        } else {
+            audioConfig = try c.decodeIfPresent(Qwen3AudioEncoderConfig.self, forKey: .audioConfig) ?? Qwen3AudioEncoderConfig()
+            textConfig = try c.decodeIfPresent(Qwen3TextConfig.self, forKey: .textConfig) ?? Qwen3TextConfig()
+            audioTokenId = try c.decodeIfPresent(Int.self, forKey: .audioTokenId) ?? 151676
+            audioStartTokenId = try c.decodeIfPresent(Int.self, forKey: .audioStartTokenId) ?? 151669
+            audioEndTokenId = try c.decodeIfPresent(Int.self, forKey: .audioEndTokenId) ?? 151670
+        }
+    }
+}
+
+// MARK: - KV Cache
+
+final class SimpleKVCache {
+    private var keys: MLXArray?
+    private var values: MLXArray?
+    private(set) var offset: Int = 0
+    private let step: Int = 256
+
+    func updateAndFetch(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
+        let prev = offset
+        let count = newKeys.dim(2)
+        if keys == nil || (prev + count) > keys!.dim(2) {
+            let B = newKeys.dim(0)
+            let kvHeads = newKeys.dim(1)
+            let kDim = newKeys.dim(3)
+            let vDim = newValues.dim(3)
+            let nSteps = (step + count - 1) / step
+            let allocLen = nSteps * step
+            let newK = MLXArray.zeros([B, kvHeads, allocLen, kDim], dtype: newKeys.dtype)
+            let newV = MLXArray.zeros([B, kvHeads, allocLen, vDim], dtype: newValues.dtype)
+            if var existingK = keys, var existingV = values {
+                if prev % step != 0 {
+                    existingK = existingK[0..., 0..., 0..<prev, 0...]
+                    existingV = existingV[0..., 0..., 0..<prev, 0...]
+                }
+                keys = MLX.concatenated([existingK, newK], axis: 2)
+                values = MLX.concatenated([existingV, newV], axis: 2)
+            } else {
+                keys = newK
+                values = newV
+            }
+        }
+        offset += count
+        keys![0..., 0..., prev..<offset, 0...] = newKeys
+        values![0..., 0..., prev..<offset, 0...] = newValues
+        return (
+            keys![0..., 0..., 0..<offset, 0...],
+            values![0..., 0..., 0..<offset, 0...]
+        )
+    }
+}
+
+// MARK: - Helpers
+
+private func floorDiv(_ a: MLXArray, _ b: Int) -> MLXArray {
+    floor(a.asType(.float32) / Float(b)).asType(.int32)
+}
+
+private func featureLengthAfterConvStem(_ inputLength: Int) -> Int {
+    (0..<3).reduce(inputLength) { length, _ in (length + 1) / 2 }
+}
+
+private func getFeatExtractOutputLengths(_ inputLengths: MLXArray) -> MLXArray {
+    let leave = inputLengths % 100
+    let featLengths = floorDiv(leave - 1, 2) + 1
+    return floorDiv(floorDiv(featLengths - 1, 2) + 1 - 1, 2) + 1 + floorDiv(inputLengths, 100) * 13
+}
+
+private func computeChunkedEncoderWindowLengths(
+    chunkFeatureLengthsAfterCnn: [Int],
+    chunkCountsPerInput: [Int],
+    chunksPerWindow: Int
+) -> [Int] {
+    let clamped = max(1, chunksPerWindow)
+    var windowLengths: [Int] = []
+    var chunkOffset = 0
+    for chunkCount in chunkCountsPerInput {
+        var remaining = chunkCount
+        while remaining > 0 {
+            let take = min(clamped, remaining)
+            let end = min(chunkOffset + take, chunkFeatureLengthsAfterCnn.count)
+            guard chunkOffset < end else { break }
+            let winLen = chunkFeatureLengthsAfterCnn[chunkOffset..<end].reduce(0, +)
+            if winLen > 0 { windowLengths.append(winLen) }
+            chunkOffset = end
+            remaining -= take
+        }
+    }
+    if chunkOffset < chunkFeatureLengthsAfterCnn.count {
+        windowLengths.append(chunkFeatureLengthsAfterCnn[chunkOffset...].reduce(0, +))
+    }
+    return windowLengths
+}
+
+private let languageAliases: [String: String] = [
+    "zh": "Chinese", "zh-cn": "Chinese", "zh-hans": "Chinese", "zh-hant": "Chinese",
+    "chinese": "Chinese", "mandarin": "Chinese",
+    "yue": "Cantonese", "zh-yue": "Cantonese", "cantonese": "Cantonese",
+    "en": "English", "english": "English",
+    "ja": "Japanese", "japanese": "Japanese",
+    "ko": "Korean", "korean": "Korean",
+    "de": "German", "fr": "French", "es": "Spanish", "ru": "Russian",
+]
+
+private let noSpaceLanguages: Set<String> = ["Chinese", "Cantonese", "Japanese"]
+
+private func isLatinLetter(_ char: Character) -> Bool {
+    guard let scalar = char.unicodeScalars.first, char.unicodeScalars.count == 1 else { return false }
+    return (scalar.value >= 0x41 && scalar.value <= 0x5A) || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+}
+
+private func joinChunkTexts(_ texts: [String], languages: [String?]) -> String {
+    var out = ""
+    var prevLanguage: String?
+    for (rawText, lang) in zip(texts, languages) {
+        let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { continue }
+        if !out.isEmpty {
+            let cjkBoundary = (prevLanguage.map { noSpaceLanguages.contains($0) } ?? false)
+                || (lang.map { noSpaceLanguages.contains($0) } ?? false)
+            if !cjkBoundary || (out.last.map(isLatinLetter) == true && text.first.map(isLatinLetter) == true) {
+                out.append(" ")
+            }
+        }
+        out.append(text)
+        prevLanguage = lang
+    }
+    return out
+}
+
+func splitAudioIntoChunks(
+    _ samples: [Float],
+    sampleRate: Int = 16_000,
+    chunkDuration: Float = 30.0,
+    minChunkDuration: Float = 1.0,
+    searchExpandSec: Float = 4.0,
+    minWindowMs: Float = 100.0
+) -> [([Float], Float)] {
+    let totalSamples = samples.count
+    let totalSec = Float(totalSamples) / Float(sampleRate)
+    let minSamples = Int(minChunkDuration * Float(sampleRate))
+
+    if totalSec <= chunkDuration {
+        if totalSamples < minSamples {
+            var padded = samples
+            padded.append(contentsOf: repeatElement(Float(0), count: minSamples - totalSamples))
+            return [(padded, 0.0)]
+        }
+        return [(samples, 0.0)]
+    }
+
+    var chunks: [([Float], Float)] = []
+    var startSample = 0
+    let maxChunkSamples = Int(chunkDuration * Float(sampleRate))
+    let searchSamples = Int(searchExpandSec * Float(sampleRate))
+    let minWindowSamples = max(1, Int(minWindowMs * Float(sampleRate) / 1000.0))
+
+    while startSample < totalSamples {
+        let endSample = min(startSample + maxChunkSamples, totalSamples)
+        if endSample >= totalSamples {
+            var chunk = Array(samples[startSample..<totalSamples])
+            if chunk.count < minSamples {
+                chunk.append(contentsOf: repeatElement(Float(0), count: minSamples - chunk.count))
+            }
+            chunks.append((chunk, Float(startSample) / Float(sampleRate)))
+            break
+        }
+
+        let searchStart = max(startSample + sampleRate, endSample - searchSamples)
+        let searchEnd = min(totalSamples, endSample + searchSamples)
+        var cutSample = endSample
+        let searchLen = searchEnd - searchStart
+        if searchLen > minWindowSamples {
+            let invWindow = 1.0 / Float(minWindowSamples)
+            var windowSum: Float = 0
+            for i in 0..<minWindowSamples {
+                let v = samples[searchStart + i]
+                windowSum += v * v
+            }
+            var minIdx = 0
+            var minEnergy = windowSum * invWindow
+            let energyLen = searchLen - minWindowSamples + 1
+            for i in 1..<energyLen {
+                let oldVal = samples[searchStart + i - 1]
+                let newVal = samples[searchStart + i + minWindowSamples - 1]
+                windowSum += newVal * newVal - oldVal * oldVal
+                let e = windowSum * invWindow
+                if e < minEnergy {
+                    minEnergy = e
+                    minIdx = i
+                }
+            }
+            cutSample = searchStart + minIdx + minWindowSamples / 2
+        }
+        cutSample = max(cutSample, startSample + sampleRate)
+        let actualEnd = min(cutSample, totalSamples)
+        var chunk = Array(samples[startSample..<actualEnd])
+        if chunk.count < minSamples {
+            chunk.append(contentsOf: repeatElement(Float(0), count: minSamples - chunk.count))
+        }
+        chunks.append((chunk, Float(startSample) / Float(sampleRate)))
+        startSample = actualEnd
+    }
+    return chunks
+}
+
+// MARK: - Audio Encoder Modules
+
+struct Qwen3ASRSinusoidalPE {
+    let positionalEmbedding: MLXArray
+
+    init(length: Int, channels: Int, maxTimescale: Float = 10_000.0) {
+        let logIncrement = log(maxTimescale) / Float(channels / 2 - 1)
+        let invTimescales = MLX.exp(-logIncrement * MLXArray(0..<(channels / 2)).asType(.float32))
+        let positions = MLXArray(0..<length).asType(.float32).reshaped(-1, 1)
+        let scaled = positions * invTimescales.reshaped(1, -1)
+        self.positionalEmbedding = MLX.concatenated([MLX.sin(scaled), MLX.cos(scaled)], axis: 1)
+        eval(self.positionalEmbedding)
+    }
+
+    func callAsFunction(_ seqLen: Int) -> MLXArray {
+        positionalEmbedding[0..<seqLen]
+    }
+}
+
+final class Qwen3ASRAttention: Module {
+    let embedDim: Int
+    let numHeads: Int
+    let headDim: Int
+    let scaling: Float
+
+    @ModuleInfo(key: "q_proj") var qProj: Linear
+    @ModuleInfo(key: "k_proj") var kProj: Linear
+    @ModuleInfo(key: "v_proj") var vProj: Linear
+    @ModuleInfo(key: "out_proj") var outProj: Linear
+
+    init(_ config: Qwen3AudioEncoderConfig) {
+        self.embedDim = config.dModel
+        self.numHeads = config.encoderAttentionHeads
+        self.headDim = embedDim / numHeads
+        self.scaling = pow(Float(headDim), -0.5)
+        self._qProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+        self._kProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+        self._vProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+        self._outProj.wrappedValue = Linear(embedDim, embedDim, bias: true)
+    }
+
+    func callAsFunction(_ hiddenStates: MLXArray, mask: MLXArray? = nil) -> MLXArray {
+        let B = hiddenStates.dim(0)
+        let L = hiddenStates.dim(1)
+        let q = qProj(hiddenStates).reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let k = kProj(hiddenStates).reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let v = vProj(hiddenStates).reshaped(B, L, numHeads, headDim).transposed(0, 2, 1, 3)
+        let maskMode: MLXFast.ScaledDotProductAttentionMaskMode = mask.map { .array($0) } ?? .none
+        let attn = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scaling, mask: maskMode)
+        return outProj(attn.transposed(0, 2, 1, 3).reshaped(B, L, embedDim))
+    }
+}
+
+final class Qwen3ASRAudioEncoderLayer: Module {
+    @ModuleInfo(key: "self_attn") var selfAttn: Qwen3ASRAttention
+    @ModuleInfo(key: "self_attn_layer_norm") var selfAttnLayerNorm: LayerNorm
+    @ModuleInfo(key: "fc1") var fc1: Linear
+    @ModuleInfo(key: "fc2") var fc2: Linear
+    @ModuleInfo(key: "final_layer_norm") var finalLayerNorm: LayerNorm
+
+    init(_ config: Qwen3AudioEncoderConfig) {
+        let d = config.dModel
+        self._selfAttn.wrappedValue = Qwen3ASRAttention(config)
+        self._selfAttnLayerNorm.wrappedValue = LayerNorm(dimensions: d)
+        self._fc1.wrappedValue = Linear(d, config.encoderFfnDim)
+        self._fc2.wrappedValue = Linear(config.encoderFfnDim, d)
+        self._finalLayerNorm.wrappedValue = LayerNorm(dimensions: d)
+    }
+
+    func callAsFunction(_ hiddenStates: MLXArray, mask: MLXArray? = nil) -> MLXArray {
+        var h = hiddenStates + selfAttn(selfAttnLayerNorm(hiddenStates), mask: mask)
+        h = h + fc2(gelu(fc1(finalLayerNorm(h))))
+        return h
+    }
+}
+
+final class Qwen3ASRAudioEncoder: Module {
+    let nWindow: Int
+    let nWindowInfer: Int
+
+    @ModuleInfo(key: "conv2d1") var conv2d1: Conv2d
+    @ModuleInfo(key: "conv2d2") var conv2d2: Conv2d
+    @ModuleInfo(key: "conv2d3") var conv2d3: Conv2d
+    @ModuleInfo(key: "conv_out") var convOut: Linear
+    @ModuleInfo(key: "layers") var layers: [Qwen3ASRAudioEncoderLayer]
+    @ModuleInfo(key: "ln_post") var lnPost: LayerNorm
+    @ModuleInfo(key: "proj1") var proj1: Linear
+    @ModuleInfo(key: "proj2") var proj2: Linear
+
+    let positionalEmbedding: Qwen3ASRSinusoidalPE
+
+    init(_ config: Qwen3AudioEncoderConfig) {
+        let embedDim = config.dModel
+        self.nWindow = config.nWindow
+        self.nWindowInfer = config.nWindowInfer
+        self._conv2d1.wrappedValue = Conv2d(inputChannels: 1, outputChannels: config.downsampleHiddenSize, kernelSize: 3, stride: 2, padding: 1)
+        self._conv2d2.wrappedValue = Conv2d(inputChannels: config.downsampleHiddenSize, outputChannels: config.downsampleHiddenSize, kernelSize: 3, stride: 2, padding: 1)
+        self._conv2d3.wrappedValue = Conv2d(inputChannels: config.downsampleHiddenSize, outputChannels: config.downsampleHiddenSize, kernelSize: 3, stride: 2, padding: 1)
+        let freqAfterConv = ((((config.numMelBins + 1) / 2) + 1) / 2 + 1) / 2
+        self._convOut.wrappedValue = Linear(config.downsampleHiddenSize * freqAfterConv, embedDim, bias: false)
+        self.positionalEmbedding = Qwen3ASRSinusoidalPE(length: config.maxSourcePositions, channels: embedDim)
+        self._layers.wrappedValue = (0..<config.encoderLayers).map { _ in Qwen3ASRAudioEncoderLayer(config) }
+        self._lnPost.wrappedValue = LayerNorm(dimensions: embedDim)
+        self._proj1.wrappedValue = Linear(embedDim, embedDim)
+        self._proj2.wrappedValue = Linear(embedDim, config.outputDim)
+    }
+
+    func callAsFunction(_ inputFeatures: MLXArray, featureAttentionMask: MLXArray? = nil) -> MLXArray {
+        let batchSize = inputFeatures.dim(0)
+        let nFrames = inputFeatures.dim(2)
+        let featureLens: [Int]
+        if let mask = featureAttentionMask {
+            let lens = mask.sum(axis: -1).asType(.int32)
+            featureLens = (0..<batchSize).map { Int(lens[$0].item(Int32.self)) }
+        } else {
+            featureLens = [Int](repeating: nFrames, count: batchSize)
+        }
+
+        let chunkSize = nWindow * 2
+        var chunkLengths: [Int] = []
+        var chunks: [MLXArray] = []
+        var chunkCountsPerInput: [Int] = []
+
+        for i in 0..<batchSize {
+            let featLen = featureLens[i]
+            let numChunks = Int(ceil(Double(featLen) / Double(chunkSize)))
+            let feat = inputFeatures[i]
+            chunkCountsPerInput.append(numChunks)
+            var pos = 0
+            for j in 0..<numChunks {
+                let clen: Int
+                if j == numChunks - 1 {
+                    let rem = featLen % chunkSize
+                    clen = rem == 0 ? chunkSize : rem
+                } else {
+                    clen = chunkSize
+                }
+                chunks.append(feat[0..., pos..<(pos + clen)])
+                chunkLengths.append(clen)
+                pos += clen
+            }
+        }
+
+        var paddedChunks: [MLXArray] = []
+        paddedChunks.reserveCapacity(chunks.count)
+        for (idx, chunk) in chunks.enumerated() {
+            let clen = chunkLengths[idx]
+            if clen < chunkSize {
+                paddedChunks.append(MLX.padded(chunk, widths: [IntOrPair((0, 0)), IntOrPair((0, chunkSize - clen))]))
+            } else {
+                paddedChunks.append(chunk)
+            }
+        }
+
+        let featureLensAfterCnn = chunkLengths.map(featureLengthAfterConvStem)
+        let convBatchSize = 128
+        var hiddenList: [MLXArray] = []
+        var chunkIdx = 0
+
+        for batchStart in stride(from: 0, to: paddedChunks.count, by: convBatchSize) {
+            let batchEnd = min(batchStart + convBatchSize, paddedChunks.count)
+            let slice = Array(paddedChunks[batchStart..<batchEnd])
+            let batchLen = slice.count
+            var x = MLX.stacked(slice, axis: 0).expandedDimensions(axis: -1)
+            x = gelu(conv2d1(x))
+            x = gelu(conv2d2(x))
+            x = gelu(conv2d3(x))
+            let f = x.dim(1), t = x.dim(2), c = x.dim(3)
+            x = convOut(x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f))
+            x = x + positionalEmbedding(x.dim(1)).expandedDimensions(axis: 0)
+            eval(x)
+            for i in 0..<batchLen {
+                hiddenList.append(x[i, 0..<featureLensAfterCnn[chunkIdx]])
+                chunkIdx += 1
+            }
+        }
+
+        var hiddenStates = MLX.concatenated(hiddenList, axis: 0)
+        let chunksPerWindow = max(1, nWindowInfer / chunkSize)
+        let windowLengths = computeChunkedEncoderWindowLengths(
+            chunkFeatureLengthsAfterCnn: featureLensAfterCnn,
+            chunkCountsPerInput: chunkCountsPerInput,
+            chunksPerWindow: chunksPerWindow
+        )
+
+        let seqLen = hiddenStates.dim(0)
+        var windowsByLen: [Int: [(index: Int, data: MLXArray)]] = [:]
+        var windowOffset = 0
+        var windowIndex = 0
+        for winLen in windowLengths {
+            let end = min(windowOffset + winLen, seqLen)
+            guard windowOffset < end else { continue }
+            windowsByLen[end - windowOffset, default: []].append((index: windowIndex, data: hiddenStates[windowOffset..<end]))
+            windowOffset = end
+            windowIndex += 1
+        }
+        if windowOffset < seqLen {
+            windowsByLen[seqLen - windowOffset, default: []].append((index: windowIndex, data: hiddenStates[windowOffset..<seqLen]))
+        }
+
+        var processedWindows: [(index: Int, data: MLXArray)] = []
+        for (_, group) in windowsByLen {
+            var batch = MLX.stacked(group.map(\.data), axis: 0)
+            for layer in layers {
+                batch = layer(batch, mask: nil)
+            }
+            eval(batch)
+            for (j, item) in group.enumerated() {
+                processedWindows.append((index: item.index, data: batch[j]))
+            }
+        }
+        processedWindows.sort { $0.index < $1.index }
+        hiddenStates = MLX.concatenated(processedWindows.map(\.data), axis: 0)
+        return proj2(gelu(proj1(lnPost(hiddenStates))))
+    }
+}
+
+// MARK: - Text Decoder Modules
+
+final class Qwen3ASRTextAttention: Module {
+    let numHeads: Int
+    let numKvHeads: Int
+    let headDim: Int
+    let scale: Float
+
+    @ModuleInfo(key: "q_proj") var qProj: Linear
+    @ModuleInfo(key: "k_proj") var kProj: Linear
+    @ModuleInfo(key: "v_proj") var vProj: Linear
+    @ModuleInfo(key: "o_proj") var oProj: Linear
+    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
+    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+
+    let rope: RoPE
+
+    init(_ config: Qwen3TextConfig) {
+        self.numHeads = config.numAttentionHeads
+        self.numKvHeads = config.numKeyValueHeads
+        self.headDim = config.headDim
+        self.scale = pow(Float(config.headDim), -0.5)
+        self._qProj.wrappedValue = Linear(config.hiddenSize, numHeads * headDim, bias: false)
+        self._kProj.wrappedValue = Linear(config.hiddenSize, numKvHeads * headDim, bias: false)
+        self._vProj.wrappedValue = Linear(config.hiddenSize, numKvHeads * headDim, bias: false)
+        self._oProj.wrappedValue = Linear(numHeads * headDim, config.hiddenSize, bias: false)
+        self._qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
+        self._kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: config.rmsNormEps)
+        self.rope = RoPE(dimensions: headDim, traditional: false, base: config.ropeTheta)
+    }
+
+    func callAsFunction(
+        _ hiddenStates: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: SimpleKVCache?
+    ) -> MLXArray {
+        let B = hiddenStates.dim(0)
+        let L = hiddenStates.dim(1)
+        var q = qNorm(qProj(hiddenStates).reshaped(B, L, numHeads, headDim)).transposed(0, 2, 1, 3)
+        var k = kNorm(kProj(hiddenStates).reshaped(B, L, numKvHeads, headDim)).transposed(0, 2, 1, 3)
+        var v = vProj(hiddenStates).reshaped(B, L, numKvHeads, headDim).transposed(0, 2, 1, 3)
+
+        if let cache {
+            q = rope(q, offset: cache.offset)
+            k = rope(k, offset: cache.offset)
+            (k, v) = cache.updateAndFetch(keys: k, values: v)
+        } else {
+            q = rope(q)
+            k = rope(k)
+        }
+
+        let out = MLXFast.scaledDotProductAttention(queries: q, keys: k, values: v, scale: scale, mask: mask)
+            .transposed(0, 2, 1, 3)
+            .reshaped(B, L, -1)
+        return oProj(out)
+    }
+}
+
+final class Qwen3ASRTextMLP: Module {
+    @ModuleInfo(key: "gate_proj") var gateProj: Linear
+    @ModuleInfo(key: "up_proj") var upProj: Linear
+    @ModuleInfo(key: "down_proj") var downProj: Linear
+
+    init(_ config: Qwen3TextConfig) {
+        self._gateProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
+        self._upProj.wrappedValue = Linear(config.hiddenSize, config.intermediateSize, bias: false)
+        self._downProj.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: false)
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        downProj(silu(gateProj(x)) * upProj(x))
+    }
+}
+
+final class Qwen3ASRTextDecoderLayer: Module {
+    @ModuleInfo(key: "self_attn") var selfAttn: Qwen3ASRTextAttention
+    @ModuleInfo(key: "mlp") var mlp: Qwen3ASRTextMLP
+    @ModuleInfo(key: "input_layernorm") var inputLayernorm: RMSNorm
+    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayernorm: RMSNorm
+
+    init(_ config: Qwen3TextConfig) {
+        self._selfAttn.wrappedValue = Qwen3ASRTextAttention(config)
+        self._mlp.wrappedValue = Qwen3ASRTextMLP(config)
+        self._inputLayernorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+        self._postAttentionLayernorm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+    }
+
+    func callAsFunction(
+        _ hiddenStates: MLXArray,
+        mask: MLXFast.ScaledDotProductAttentionMaskMode,
+        cache: SimpleKVCache?
+    ) -> MLXArray {
+        var h = hiddenStates + selfAttn(inputLayernorm(hiddenStates), mask: mask, cache: cache)
+        h = h + mlp(postAttentionLayernorm(h))
+        return h
+    }
+}
+
+final class Qwen3ASRTextModel: Module {
+    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+    @ModuleInfo(key: "layers") var layers: [Qwen3ASRTextDecoderLayer]
+    @ModuleInfo(key: "norm") var norm: RMSNorm
+
+    init(_ config: Qwen3TextConfig) {
+        self._embedTokens.wrappedValue = Embedding(embeddingCount: config.vocabSize, dimensions: config.hiddenSize)
+        self._layers.wrappedValue = (0..<config.numHiddenLayers).map { _ in Qwen3ASRTextDecoderLayer(config) }
+        self._norm.wrappedValue = RMSNorm(dimensions: config.hiddenSize, eps: config.rmsNormEps)
+    }
+
+    func callAsFunction(
+        inputIds: MLXArray? = nil,
+        inputsEmbeds: MLXArray? = nil,
+        cache: [SimpleKVCache]? = nil
+    ) -> MLXArray {
+        var h: MLXArray
+        if let embeds = inputsEmbeds {
+            h = embeds
+        } else if let ids = inputIds {
+            h = embedTokens(ids)
+        } else {
+            fatalError("Either inputIds or inputsEmbeds is required.")
+        }
+
+        let L = h.dim(1)
+        let offset = cache?.first?.offset ?? 0
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode
+        if L <= 1 {
+            mask = .none
+        } else {
+            let rinds = MLXArray(Int32(0)..<Int32(offset + L)).reshaped(1, offset + L)
+            let linds = MLXArray(Int32(offset)..<Int32(offset + L)).reshaped(L, 1)
+            let invalid = linds .< rinds
+            let additive = MLX.where(invalid, MLXArray(Float(-1e9)), MLXArray(Float(0))).asType(h.dtype)
+                .reshaped(1, 1, L, offset + L)
+            mask = .array(additive)
+        }
+
+        for (i, layer) in layers.enumerated() {
+            h = layer(h, mask: mask, cache: cache?[i])
+        }
+        return norm(h)
+    }
+}
+
+// MARK: - Top-Level Qwen3-ASR Model
+
+final class Qwen3ASRModel: Module {
+    let config: Qwen3ASRConfig
+    let sampleRate: Int = 16_000
+
+    @ModuleInfo(key: "audio_tower") var audioTower: Qwen3ASRAudioEncoder
+    @ModuleInfo(key: "model") var model: Qwen3ASRTextModel
+    @ModuleInfo(key: "lm_head") var lmHead: Linear?
+
+    private let melFrontend: WhisperMelFrontend
+    private let tokenizer: QwenBPETokenizer
+
+    init(config: Qwen3ASRConfig, tokenizer: QwenBPETokenizer) {
+        self.config = config
+        self.tokenizer = tokenizer
+        self.melFrontend = WhisperMelFrontend(sampleRate: 16_000, nFft: 400, hopLength: 160, nMels: config.audioConfig.numMelBins)
+        self._audioTower.wrappedValue = Qwen3ASRAudioEncoder(config.audioConfig)
+        self._model.wrappedValue = Qwen3ASRTextModel(config.textConfig)
+        if config.textConfig.tieWordEmbeddings {
+            self._lmHead.wrappedValue = nil
+        } else {
+            self._lmHead.wrappedValue = Linear(config.textConfig.hiddenSize, config.textConfig.vocabSize, bias: false)
+        }
+    }
+
+    static func load(from modelDir: URL) throws -> Qwen3ASRModel {
+        let configData = try Data(contentsOf: modelDir.appendingPathComponent("config.json"))
+        let config = try JSONDecoder().decode(Qwen3ASRConfig.self, from: configData)
+        let tokenizer = try QwenBPETokenizer(modelDirectory: modelDir)
+        let model = Qwen3ASRModel(config: config, tokenizer: tokenizer)
+
+        let files = try FileManager.default.contentsOfDirectory(at: modelDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "safetensors" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        guard !files.isEmpty else {
+            throw NSError(domain: "ZSJHQwenASR", code: 10, userInfo: [NSLocalizedDescriptionKey: "No .safetensors weight files found."])
+        }
+
+        var rawWeights: [String: MLXArray] = [:]
+        for file in files {
+            let part = try MLX.loadArrays(url: file)
+            rawWeights.merge(part) { _, new in new }
+        }
+        let sanitized = Self.sanitize(weights: rawWeights, skipLmHead: config.textConfig.tieWordEmbeddings)
+        rawWeights.removeAll()
+
+        if let q = config.quantization {
+            let tuple = (groupSize: q.groupSize, bits: q.bits, mode: q.mlxMode)
+            quantize(model: model) { path, _ in
+                if path.hasPrefix("audio_tower") { return nil }
+                return sanitized["\(path).scales"] != nil ? tuple : nil
+            }
+        }
+
+        try model.update(parameters: ModuleParameters.unflattened(sanitized), verify: .all)
+        eval(model)
+        Memory.clearCache()
+        return model
+    }
+
+    static func sanitize(weights: [String: MLXArray], skipLmHead: Bool) -> [String: MLXArray] {
+        var sanitized: [String: MLXArray] = [:]
+        sanitized.reserveCapacity(weights.count)
+        let isFormatted = !weights.keys.contains { $0.hasPrefix("thinker.") }
+        for (key, var value) in weights {
+            var newKey = key
+            if newKey.hasPrefix("thinker.") {
+                newKey = String(newKey.dropFirst("thinker.".count))
+            }
+            if skipLmHead && newKey == "lm_head.weight" { continue }
+            if !isFormatted && newKey.contains("conv2d") && newKey.contains("weight") && value.ndim == 4 {
+                value = value.transposed(0, 2, 3, 1)
+            }
+            sanitized[newKey] = value
+        }
+        return sanitized
+    }
+
+    func transcribe(
+        samples: [Float],
+        hotwords: [String] = [],
+        language: String? = nil,
+        chunkDuration: Float = 30.0,
+        maxTokensPerChunk: Int = 1024,
+        repetitionPenalty: Float = 1.0
+    ) -> (text: String, language: String?) {
+        guard !samples.isEmpty else { return ("", nil) }
+        let cleanedHotwords = hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let systemContext = cleanedHotwords.joined(separator: ", ")
+        let forcedLanguage = normalizeLanguageName(language)
+
+        let chunks = splitAudioIntoChunks(
+            samples,
+            sampleRate: sampleRate,
+            chunkDuration: chunkDuration,
+            minChunkDuration: 1.0
+        )
+        var chunkTexts: [String] = []
+        var chunkLanguages: [String?] = []
+
+        for (chunkSamples, _) in chunks {
+            let result = generateSingleChunk(
+                audio: MLXArray(chunkSamples),
+                maxTokens: maxTokensPerChunk,
+                systemContext: systemContext,
+                forcedLanguage: forcedLanguage,
+                repetitionPenalty: repetitionPenalty
+            )
+            chunkTexts.append(result.text)
+            chunkLanguages.append(result.language)
+            if chunks.count > 1 {
+                Memory.clearCache()
+            }
+        }
+
+        let joined = joinChunkTexts(chunkTexts, languages: chunkLanguages)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalLanguage = chunkLanguages.compactMap { $0 }.first ?? forcedLanguage
+        return (joined, finalLanguage)
+    }
+
+    private func generateSingleChunk(
+        audio: MLXArray,
+        maxTokens: Int,
+        systemContext: String,
+        forcedLanguage: String?,
+        repetitionPenalty: Float
+    ) -> (text: String, language: String?) {
+        let melSpec = melFrontend.compute(audio)
+        let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
+        let numFrames = melSpec.dim(0)
+        let featureAttentionMask = MLX.ones([1, numFrames]).asType(.int32)
+        let afterCnnLens = getFeatExtractOutputLengths(featureAttentionMask.sum(axis: -1).asType(.int32))
+        let numAudioTokens = Int(afterCnnLens[0].item(Int32.self))
+
+        let assistantPrefix = forcedLanguage.map { "language \($0)<asr_text>" } ?? ""
+        let promptTokens = tokenizer.encodePrompt(
+            systemContext: systemContext,
+            numAudioTokens: numAudioTokens,
+            audioTokenID: config.audioTokenId,
+            assistantPrefix: assistantPrefix
+        )
+        let inputIds = MLXArray(promptTokens).expandedDimensions(axis: 0)
+
+        let audioFeatures = audioTower(inputFeatures, featureAttentionMask: featureAttentionMask)
+        eval(audioFeatures)
+
+        let embeds = model.embedTokens(inputIds)
+        let inputsEmbeds = mergeAudioFeatures(
+            inputsEmbeds: embeds,
+            audioFeatures: audioFeatures.asType(embeds.dtype),
+            inputIds: inputIds
+        )
+        eval(inputsEmbeds)
+
+        let cache = (0..<config.textConfig.numHiddenLayers).map { _ in SimpleKVCache() }
+        let prefillStepSize = 2048
+        let totalTokens = inputIds.dim(1)
+        var processed = 0
+        while totalTokens - processed > 1 {
+            let n = min(prefillStepSize, (totalTokens - processed) - 1)
+            let chunkIds = inputIds[0..., processed..<(processed + n)]
+            let chunkEmbeds = inputsEmbeds[0..., processed..<(processed + n), 0...]
+            let chunkOut = forward(inputIds: chunkIds, inputEmbeddings: chunkEmbeds, cache: cache)
+            eval(chunkOut)
+            if totalTokens > prefillStepSize {
+                Memory.clearCache()
+            }
+            processed += n
+        }
+
+        let lastIds = inputIds[0..., processed..<totalTokens]
+        let lastEmbeds = inputsEmbeds[0..., processed..<totalTokens, 0...]
+        let firstLogits = forward(inputIds: lastIds, inputEmbeddings: lastEmbeds, cache: cache)
+        var prevTokenArr = firstLogits[0..., -1, 0...].argMax(axis: -1)
+        asyncEval(prevTokenArr)
+
+        var generatedTokens: [Int] = []
+        let eosSet = tokenizer.eosTokenIDs
+
+        for step in 0..<maxTokens {
+            let tokenID = prevTokenArr.item(Int.self)
+            if eosSet.contains(tokenID) { break }
+            generatedTokens.append(tokenID)
+
+            if repetitionPenalty == 1.0 && generatedTokens.count >= 24 {
+                if Set(generatedTokens.suffix(24)).count <= 3 { break }
+            }
+            if step == maxTokens - 1 { break }
+
+            let nextInput = MLXArray([Int32(tokenID)]).expandedDimensions(axis: 0)
+            let nextLast = forward(inputIds: nextInput, cache: cache)[0..., -1, 0...]
+            if repetitionPenalty != 1.0 && !generatedTokens.isEmpty {
+                let recent = Array(generatedTokens.suffix(32)).map { Int32($0) }
+                let recentArr = MLXArray(recent)
+                let logitsForRecent = nextLast[0..., recentArr]
+                let penalty = MLXArray(repetitionPenalty)
+                nextLast[0..., recentArr] = MLX.where(
+                    logitsForRecent .> 0,
+                    logitsForRecent / penalty,
+                    logitsForRecent * penalty
+                )
+            }
+            let nextTokenArr = nextLast.argMax(axis: -1)
+            asyncEval(nextTokenArr)
+            prevTokenArr = nextTokenArr
+
+            if step > 0 && step % 256 == 0 {
+                Memory.clearCache()
+            }
+        }
+
+        let decoded = tokenizer.decode(generatedTokens, skipSpecialTokens: true)
+        return parseGeneratedChunk(decoded, forcedLanguage: forcedLanguage)
+    }
+
+    private func forward(
+        inputIds: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        cache: [SimpleKVCache]? = nil
+    ) -> MLXArray {
+        let hidden = model(inputIds: inputIds, inputsEmbeds: inputEmbeddings, cache: cache)
+        if let lmHead {
+            return lmHead(hidden)
+        }
+        return model.embedTokens.asLinear(hidden)
+    }
+
+    private func mergeAudioFeatures(
+        inputsEmbeds: MLXArray,
+        audioFeatures: MLXArray,
+        inputIds: MLXArray
+    ) -> MLXArray {
+        let flatMask = (inputIds .== MLXArray(Int32(config.audioTokenId))).reshaped(-1)
+        let batchSize = inputsEmbeds.dim(0)
+        let seqLen = inputsEmbeds.dim(1)
+        let hiddenDim = inputsEmbeds.dim(2)
+        let numAudioTokens = Int(flatMask.asType(.int32).sum().item(Int32.self))
+        guard numAudioTokens > 0 && audioFeatures.dim(0) > 0 else { return inputsEmbeds }
+
+        let numToReplace = min(numAudioTokens, audioFeatures.dim(0))
+        let flatEmbeds = inputsEmbeds.reshaped(-1, hiddenDim)
+        let totalLen = flatEmbeds.dim(0)
+        let maskValues = flatMask.asType(.int32).asArray(Int32.self)
+        guard let firstAudioPos = maskValues.firstIndex(where: { $0 != 0 }) else { return inputsEmbeds }
+
+        let endAudioPos = firstAudioPos + numToReplace
+        var parts: [MLXArray] = []
+        if firstAudioPos > 0 { parts.append(flatEmbeds[0..<firstAudioPos]) }
+        parts.append(audioFeatures[0..<numToReplace])
+        if endAudioPos < totalLen { parts.append(flatEmbeds[endAudioPos..<totalLen]) }
+        return MLX.concatenated(parts, axis: 0).reshaped(batchSize, seqLen, hiddenDim)
+    }
+
+    private func normalizeLanguageName(_ language: String?) -> String? {
+        guard let raw = language?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        let supported = Dictionary(uniqueKeysWithValues: config.supportLanguages.map { ($0.lowercased(), $0) })
+        let lower = raw.lowercased().replacingOccurrences(of: "_", with: "-")
+        if let match = supported[lower] { return match }
+        if let alias = languageAliases[lower] {
+            return supported[alias.lowercased()] ?? alias
+        }
+        let primary = String(lower.split(separator: "-").first ?? Substring(lower))
+        if let alias = languageAliases[primary] {
+            return supported[alias.lowercased()] ?? alias
+        }
+        return raw
+    }
+
+    private func parseGeneratedChunk(_ decodedText: String, forcedLanguage: String?) -> (text: String, language: String?) {
+        let trimmed = decodedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let forcedLanguage {
+            return (trimmed, forcedLanguage)
+        }
+        let prefix = "language "
+        let marker = "<asr_text>"
+        if trimmed.hasPrefix(prefix), let markerRange = trimmed.range(of: marker) {
+            let langStart = trimmed.index(trimmed.startIndex, offsetBy: prefix.count)
+            let rawLang = String(trimmed[langStart..<markerRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let body = String(trimmed[markerRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let lang = rawLang.lowercased() == "none" || rawLang.isEmpty ? nil : normalizeLanguageName(rawLang)
+            return (body, lang)
+        }
+        return (trimmed, trimmed.isEmpty ? nil : "Chinese")
+    }
+}

@@ -8,6 +8,7 @@ from difflib import SequenceMatcher
 
 from live.artifact_writer import digest
 from live.recording_archive import RecordingArchive, identity
+from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.store import LiveError, encode, require, uid
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
 
@@ -99,7 +100,7 @@ def render_transcript(meeting, segments):
         lines += ["本场没有已确认的转录文字。请检查录音与识别状态；此文件不代表识别成功。", ""]
     for index, s in enumerate(segments, 1):
         source = "文字补充" if s["capture_epoch"] == "manual" else SOURCE_LABELS[s["source"]]
-        service = {"apple_local": "Apple 中文识别", "dashscope": "阿里云百炼", "deepseek": "DeepSeek 官方 ASR"}
+        service = {"apple_local": "Apple 中文识别", "qwen_local": "Qwen3-ASR 本机精转", "dashscope": "阿里云百炼", "deepseek": "DeepSeek 官方 ASR"}
         label = service.get(s.get("provider"), "Apple 中文识别") if s["capture_epoch"] != "manual" else "手动"
         lines += [f"<a id=\"{transcript_anchor(s['id'], s['revision'])}\"></a>",
                   f"## S{index:04d} · {clock(s.get('audio_start_ms'))} · {source}", "",
@@ -348,18 +349,23 @@ class MeetingArchive(RecordingArchive):
             recordings = m.setdefault("recordings", [])
             require(not any(r["state"] == "recording" for r in recordings), "请先停止当前录音", 409)
             require(not any(r["epoch"] == value.recording_id for r in recordings), "录音标识已使用", 409)
-            if value.settings_revision is not None or value.provider != "apple_local":
+            if value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS:
                 self._register_speech_capture(m, value)
             for source in value.sources:
                 path = f"{m['directory']}/01-原始音频-{source}-{value.recording_id}.caf"
                 require(not self.writer_for(m).path(path).exists(), "录音文件已存在", 409)
                 recordings.append({"id": value.recording_id + ":" + source, "epoch": value.recording_id,
+                    "provider": value.provider,
                     "keep_original_caf": self.provider_settings.current.keep_original_caf,
                     "archive_state": "pending",
                     "source": source, "path": path, "state": "recording", "started_at": time.time()})
             self._event(db, m, "recording.started", {"recording_id": value.recording_id, "sources": value.sources})
             self._save(db, m)
-            return {"recording_directory": str(self.writer_for(m).path(m["directory"])), "capture_epoch": value.recording_id}
+            response = {"recording_directory": str(self.writer_for(m).path(m["directory"])), "capture_epoch": value.recording_id}
+            if value.provider == "qwen_local":
+                from live.transcript_refiner import collect_speech_hotwords
+                response["hotwords"] = collect_speech_hotwords(self, db, m, limit=40, max_bytes=400)
+            return response
 
     def _recording_event(self, m, value):
         recording = next((r for r in m.get("recordings", []) if r["epoch"] == value.capture_epoch and r["source"] == value.source), None)

@@ -19,6 +19,19 @@ public struct TranscriptChange: Equatable, Sendable {
     public let text: String
     public let startMS: Int
     public let endMS: Int
+    public var code: String?
+
+    public init(type: String, segmentID: String, revision: Int, supersedesRevision: Int?,
+                text: String, startMS: Int, endMS: Int, code: String? = nil) {
+        self.type = type
+        self.segmentID = segmentID
+        self.revision = revision
+        self.supersedesRevision = supersedesRevision
+        self.text = text
+        self.startMS = startMS
+        self.endMS = endMS
+        self.code = code
+    }
 }
 
 public enum TranscriptReducerError: Error, LocalizedError {

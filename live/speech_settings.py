@@ -16,10 +16,11 @@ from live.store import require, uid
 from live.workbench_contracts import Contract
 
 
-SpeechProvider = Literal['apple_local', 'dashscope', 'deepseek']
+LOCAL_SPEECH_PROVIDERS = frozenset({'apple_local', 'qwen_local'})
+SpeechProvider = Literal['apple_local', 'qwen_local', 'dashscope', 'deepseek']
 CloudProvider = Literal['dashscope', 'deepseek']
 SpeechKind = Literal['live', 'file']
-PROVIDER_KINDS = {'apple_local': ('live', 'file'), 'dashscope': ('live', 'file'), 'deepseek': ('file',)}
+PROVIDER_KINDS = {'apple_local': ('live', 'file'), 'qwen_local': ('live', 'file'), 'dashscope': ('live', 'file'), 'deepseek': ('file',)}
 DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/v1/tools/asr'
 DASHSCOPE_LIVE_PATH = '/api-ws/v1/inference'
 DASHSCOPE_FILE_PATH = '/api/v1/services/aigc/multimodal-generation/generation'
@@ -131,7 +132,7 @@ class SpeechSettings(Contract):
 
     def session(self, provider, kind):
         require(kind in PROVIDER_KINDS[provider], '这个服务不支持所选转写用途', 400)
-        if provider == 'apple_local':
+        if provider in LOCAL_SPEECH_PROVIDERS:
             return {'provider': provider, 'endpoint': '', 'model': '', 'api_key': ''}
         config = getattr(self.providers, provider)
         if provider == 'deepseek':
@@ -148,7 +149,7 @@ class SpeechSettings(Contract):
     def available(self, provider, kind):
         if kind not in PROVIDER_KINDS[provider]:
             return False
-        if provider == 'apple_local':
+        if provider in LOCAL_SPEECH_PROVIDERS:
             return True
         session = self.session(provider, kind)
         receipt = self.verification.get(provider, {}).get(kind)

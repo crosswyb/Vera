@@ -460,6 +460,25 @@ button.prefs-step { display:flex; align-items:center; justify-content:space-betw
 }
 @media(forced-colors:active) { .settings-view select { appearance:auto; background-image:none; } }
 
+#prefs-pane-audio .local-models-card .local-model-row { align-items:flex-start; gap:20px; border-bottom-color:var(--line); }
+#prefs-pane-audio .local-models-card .local-model-row:last-of-type { border-bottom:0; padding-bottom:2px; }
+.local-model-copy { flex:1 1 280px; min-width:0; }
+.local-model-title-row { display:flex; align-items:baseline; flex-wrap:wrap; gap:8px 10px; }
+.local-model-title-row h3 { margin:0; font-size:14.5px; font-weight:600; }
+.local-model-title-row .badge[data-state="ready"] { color:var(--success); }
+.local-model-spec { margin:3px 0 0; font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums; }
+.local-model-meta { font-size:12.5px; color:var(--muted); }
+.local-model-actions { display:flex; flex-wrap:wrap; align-items:center; justify-content:flex-end; gap:8px; flex:0 0 auto; padding-top:2px; }
+.local-model-actions button { max-width:none; }
+.qwen-download-bar { margin-top:10px; }
+.qwen-download-bar progress { max-width:260px; }
+.local-probe-result { margin-top:8px; white-space:pre-wrap; font-size:12.5px; }
+.refining-tag { font-size:11.5px; color:var(--muted); padding:1px 6px; border-radius:999px; border:1px solid var(--line); font-variant-numeric:tabular-nums; }
+@container (max-width:560px) {
+  #prefs-pane-audio .local-models-card .local-model-row { flex-direction:column; gap:10px; }
+  .local-model-actions { justify-content:flex-start; }
+}
+
 #speech-settings-form .provider-result { white-space:pre-wrap; }
 #speech-settings-form .provider-test-row { align-items:flex-start; }
 #speech-cancel-test { margin-top:8px; }

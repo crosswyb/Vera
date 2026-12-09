@@ -1,7 +1,107 @@
 import AVFoundation
 import CoreMedia
+import Darwin
 import Foundation
 import Speech
+
+enum QwenTempWAV {
+    static func withTempWAV<T>(_ samples: [Int16], body: (URL) async throws -> T) async throws -> T {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(
+            "zsjh-qwen-slices-\(ProcessInfo.processInfo.processIdentifier)",
+            isDirectory: true
+        )
+        if !fm.fileExists(atPath: dir.path) {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        _ = Darwin.chmod(dir.path, 0o700)
+        let fileURL = dir.appendingPathComponent("slice-\(UUID().uuidString).wav", isDirectory: false)
+        defer { try? fm.removeItem(at: fileURL) }
+        let wavData = SpeechPCM.wav(samples)
+        try wavData.write(to: fileURL, options: .atomic)
+        _ = Darwin.chmod(fileURL.path, 0o600)
+        return try await body(fileURL)
+    }
+}
+
+struct LocalQuietValleyChunker {
+    let minFrames: Int
+    let maxFrames: Int
+    let windowFrames: Int
+    let tailMergeFrames: Int
+    private var buffer: [Int16] = []
+    private(set) var sentFrames = 0
+
+    init(rate: Int = SpeechPCM.rate, minSeconds: Int = 22, maxSeconds: Int = 30) {
+        self.minFrames = max(rate * 4, minSeconds * rate)
+        self.maxFrames = max(self.minFrames + rate * 2, maxSeconds * rate)
+        self.windowFrames = max(160, rate / 10)
+        self.tailMergeFrames = rate * 2
+    }
+
+    mutating func append(_ samples: [Int16]) {
+        guard !samples.isEmpty else { return }
+        buffer.append(contentsOf: samples)
+    }
+
+    mutating func popChunkIfReady(expectedTotalFrames: Int? = nil) -> [Int16]? {
+        guard buffer.count > maxFrames + tailMergeFrames else { return nil }
+        if let expectedTotalFrames {
+            let remainingIfMerged = expectedTotalFrames - sentFrames
+            if remainingIfMerged <= maxFrames + tailMergeFrames {
+                return nil
+            }
+        }
+        let searchStart = minFrames
+        let searchLimit = max(searchStart, min(buffer.count, maxFrames) - windowFrames)
+        let cut: Int
+        if searchLimit <= searchStart {
+            cut = min(buffer.count, maxFrames)
+        } else {
+            var rollingEnergy: Int64 = 0
+            for i in searchStart..<(searchStart + windowFrames) {
+                let s = Int64(buffer[i])
+                rollingEnergy += s * s
+            }
+            var bestEnergy = rollingEnergy
+            var bestStart = searchStart
+            if searchLimit > searchStart {
+                for start in (searchStart + 1)...searchLimit {
+                    let outgoing = Int64(buffer[start - 1])
+                    let incoming = Int64(buffer[start + windowFrames - 1])
+                    rollingEnergy += incoming * incoming - outgoing * outgoing
+                    if rollingEnergy < bestEnergy {
+                        bestEnergy = rollingEnergy
+                        bestStart = start
+                    }
+                }
+            }
+            cut = min(buffer.count, bestStart + windowFrames / 2)
+        }
+        let chunk = Array(buffer[0..<cut])
+        buffer.removeFirst(cut)
+        sentFrames += chunk.count
+        return chunk
+    }
+
+    mutating func finish() -> [[Int16]] {
+        var chunks: [[Int16]] = []
+        while buffer.count > maxFrames + tailMergeFrames {
+            if let chunk = popChunkIfReady(expectedTotalFrames: nil) {
+                chunks.append(chunk)
+            } else {
+                break
+            }
+        }
+        if !buffer.isEmpty {
+            let tail = buffer
+            buffer.removeAll(keepingCapacity: false)
+            sentFrames += tail.count
+            chunks.append(tail)
+        }
+        return chunks
+    }
+}
 
 /// Validate file input without opening a capture device or sending audio.
 public struct AudioFileInfo: Sendable {
@@ -51,19 +151,51 @@ public final class FileTranscription {
     public var onEvent: ((AudioEvent) async throws -> Void)?
     private var analyzer: SpeechAnalyzer?
     private var cloud: CloudFileRecognition?
+    private var qwenTask: Task<QwenTranscribeResponse, Error>?
+    private let qwenClient: QwenASRClient
+    private let qwenInstalledOverride: Bool?
     private var running = false
     private var cancelled = false
     private var cloudTransport: CloudFileRecognition.Transport?
-    public init() {}
+    public init() {
+        self.qwenClient = .shared
+        self.qwenInstalledOverride = nil
+    }
 
     init(cloudTransport: @escaping CloudFileRecognition.Transport) {
+        self.qwenClient = .shared
+        self.qwenInstalledOverride = nil
         self.cloudTransport = cloudTransport
+    }
+
+    init(qwenClient: QwenASRClient, qwenInstalledOverride: Bool? = nil) {
+        self.qwenClient = qwenClient
+        self.qwenInstalledOverride = qwenInstalledOverride
     }
 
     public func cancel() async {
         cancelled = true
+        qwenTask?.cancel()
         cloud?.cancel()
         await analyzer?.cancelAndFinishNow()
+    }
+
+    private func transcribeWithQwen(_ req: QwenTranscribeRequest) async throws -> QwenTranscribeResponse {
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        let client = qwenClient
+        let task = Task {
+            try await client.transcribe(req)
+        }
+        qwenTask = task
+        defer {
+            if qwenTask == task { qwenTask = nil }
+        }
+        return try await withTaskCancellationHandler {
+            try await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     public func run(url: URL, meetingID: String, epoch: String,
@@ -80,10 +212,17 @@ public final class FileTranscription {
         }
         let info = try await AudioFileInfo.inspect(url)
         if let window = localWindowMS {
-            guard speech == nil, window.lowerBound >= 0, window.upperBound <= info.durationMS,
+            let isLocalProvider = speech == nil || speech?.provider == "apple_local" || speech?.provider == "qwen_local"
+            guard isLocalProvider, window.lowerBound >= 0, window.upperBound <= info.durationMS,
                   !window.isEmpty, window.count <= 34_000 else {
                 throw AudioCoreError.invalidConfig("本机复听区间无效。")
             }
+        }
+        if let speech, speech.provider == "qwen_local" {
+            try await runQwenLocal(url: url, info: info, meetingID: meetingID, epoch: epoch,
+                                   config: speech, startMS: startMS, revision: revision,
+                                   initialSequence: initialSequence, localWindowMS: localWindowMS)
+            return
         }
         if let speech, speech.provider != "apple_local" {
             guard let lease else { throw CloudSpeechError.authorizationEnded }
@@ -299,6 +438,173 @@ public final class FileTranscription {
             if publishedMS < info.durationMS { try await publishProgress(info.durationMS) }
         } onCancel: {
             Task { @MainActor in worker.cancel() }
+        }
+    }
+
+    private func runQwenLocal(url: URL, info: AudioFileInfo, meetingID: String, epoch: String,
+                              config: SpeechSessionConfig, startMS: Int, revision: Int,
+                              initialSequence: Int, localWindowMS: Range<Int>?) async throws {
+        let installed: Bool
+        if let override = qwenInstalledOverride {
+            installed = override
+        } else {
+            installed = await QwenModelManager.shared.isInstalled()
+        }
+        guard installed else {
+            throw AudioCoreError.invalidConfig("请先在语音转写设置中下载或导入 Qwen3-ASR 本机高精度模型，再重新导入。")
+        }
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+
+        var sequence = max(0, initialSequence)
+        func event(_ type: String) -> AudioEvent {
+            sequence += 1
+            var value = AudioEvent(meetingID: meetingID, captureEpoch: epoch, streamID: "file-\(epoch)",
+                                   seq: sequence, type: type, source: .file)
+            value.provider = "qwen_local"
+            return value
+        }
+
+        let client = qwenClient
+        defer {
+            Task { await client.shutdownIfIdle() }
+        }
+
+        if let window = localWindowMS {
+            let req = QwenTranscribeRequest(
+                audioURL: url,
+                startMS: window.lowerBound,
+                endMS: window.upperBound,
+                hotwords: config.hotwords,
+                priority: .relisten,
+                timeoutSeconds: 45.0
+            )
+            let resp = try await transcribeWithQwen(req)
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            var remaining = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            var count = 0
+            while !remaining.isEmpty {
+                let part = String(remaining.prefix(4500))
+                remaining.removeFirst(part.count)
+                count += 1
+                var result = event("transcript.final")
+                result.segmentID = "f\(count)"
+                result.revision = max(1, revision)
+                result.text = part
+                result.audioStartMS = window.lowerBound
+                result.audioEndMS = window.upperBound
+                try await onEvent?(result)
+            }
+            var progress = event("import.progress")
+            progress.audioEndMS = window.upperBound
+            try await onEvent?(progress)
+            return
+        }
+
+        let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url))
+        defer { decoder.cancel() }
+        let pcm = SpeechPCM()
+        let requestedStartMS = max(0, min(startMS, info.durationMS))
+        let startFrame = Int((Double(requestedStartMS) * Double(SpeechPCM.rate) / 1000).rounded())
+        let durationFrames = Int((Double(info.durationMS) * Double(SpeechPCM.rate) / 1000).rounded())
+        let expectedFrames = max(0, durationFrames - startFrame)
+        var chunker = LocalQuietValleyChunker(minSeconds: 22, maxSeconds: 30)
+        var remainingPrefixFrames = startFrame
+        var publishedMS = requestedStartMS
+
+        func publishProgress(_ offset: Int) async throws {
+            var progress = event("import.progress")
+            progress.audioEndMS = offset
+            try await onEvent?(progress)
+            publishedMS = offset
+        }
+
+        func processChunk(_ samples: [Int16], endFrame: Int, isLast: Bool) async throws {
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            let absoluteEndFrame = startFrame + endFrame
+            guard Self.milliseconds(absoluteEndFrame) <= info.durationMS + 250 else {
+                throw CloudSpeechError.invalidAudio
+            }
+            let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
+            let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
+            let isSilent = samples.allSatisfy { abs(Int($0)) < 24 }
+            let rawText: String
+            if isSilent {
+                rawText = ""
+            } else {
+                rawText = try await QwenTempWAV.withTempWAV(samples) { wavURL in
+                    let req = QwenTranscribeRequest(
+                        audioURL: wavURL,
+                        hotwords: config.hotwords,
+                        priority: .fileChunk,
+                        timeoutSeconds: 90.0
+                    )
+                    return try await self.transcribeWithQwen(req).text
+                }
+            }
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                for index in stride(from: 0, to: trimmed.unicodeScalars.count, by: 4500) {
+                    try Task.checkCancellation()
+                    guard !cancelled else { throw CancellationError() }
+                    let part = trimmed.unicodeScalars.dropFirst(index).prefix(4500)
+                    var result = event("transcript.final")
+                    result.segmentID = "chunk-\(start)-\(index / 4500)"
+                    result.revision = max(1, revision)
+                    result.text = String(String.UnicodeScalarView(part))
+                    result.audioStartMS = start
+                    result.audioEndMS = max(start, end)
+                    try await onEvent?(result)
+                }
+            }
+            if end < info.durationMS {
+                try await publishProgress(end)
+            }
+        }
+
+        func feed(_ incoming: [Int16]) async throws {
+            var input = incoming
+            if remainingPrefixFrames > 0 {
+                if input.count <= remainingPrefixFrames {
+                    remainingPrefixFrames -= input.count
+                    return
+                }
+                input = Array(input.dropFirst(remainingPrefixFrames))
+                remainingPrefixFrames = 0
+            }
+            chunker.append(input)
+            while let chunk = chunker.popChunkIfReady(expectedTotalFrames: expectedFrames) {
+                try await processChunk(chunk, endFrame: chunker.sentFrames, isLast: false)
+            }
+        }
+
+        while let buffer = try decoder.nextBuffer() {
+            try Task.checkCancellation()
+            guard !cancelled else { throw CancellationError() }
+            try await feed(pcm.samples(buffer))
+            await Task.yield()
+        }
+        try await feed(pcm.drain())
+        guard remainingPrefixFrames == 0 else { throw CloudSpeechError.invalidAudio }
+        let tailChunks = chunker.finish()
+        let decodedMS = Self.milliseconds(startFrame + chunker.sentFrames)
+        guard decodedMS > 0, abs(info.durationMS - decodedMS) <= 250 else {
+            throw CloudSpeechError.invalidAudio
+        }
+        for (idx, chunk) in tailChunks.enumerated() {
+            let isLast = idx == tailChunks.count - 1
+            let remainingAfter = tailChunks.dropFirst(idx + 1).reduce(0) { $0 + $1.count }
+            let chunkEndFrame = chunker.sentFrames - remainingAfter
+            try await processChunk(chunk, endFrame: chunkEndFrame, isLast: isLast)
+        }
+        try Task.checkCancellation()
+        guard !cancelled else { throw CancellationError() }
+        if publishedMS < info.durationMS {
+            try await publishProgress(info.durationMS)
         }
     }
 

@@ -9,9 +9,17 @@ FIELDS = {"actions", "title", "question_id", "expected_version", "source_refs", 
           "answer", "claims", "text", "source_id", "quote", "uncertainty", "evidence_status", "overview", "topics",
           "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points", "caveat", "kind", "claim_indices",
           "evidence_ids", "entries", "subject", "key", "aliases", "effective_on", "scope", "confidence", "change",
-          "verdict", "entry", "details"}
+          "verdict", "entry", "details", "meeting_evidence"}
 LABELS = {"actions": "问题识别动作", "title": "问题标题", "source_refs": "发言依据", "public_query": "公开检索词",
-          "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答"}
+          "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答",
+          "meeting_evidence": "会中引文"}
+MEETING_EVIDENCE_CODES = {
+    "quote_not_in_transcript",
+    "invalid_segment_revision",
+    "segment_not_found",
+    "segment_not_in_context",
+    "invalid_segment_state",
+}
 
 
 class OutputValidationError(ValueError):
@@ -42,6 +50,8 @@ def issues_for(exc):
                       "source_ref_not_in_transcript": "source_refs", "summary_quote_not_in_transcript": "source_refs"}
     if isinstance(details, dict) and details.get("code") in summary_fields:
         return [{"field": summary_fields[details["code"]], "code": details["code"]}]
+    if isinstance(details, dict) and details.get("code") in MEETING_EVIDENCE_CODES:
+        return [{"field": "meeting_evidence", "code": details["code"]}]
     code = "output_incomplete" if str(exc) == "model output incomplete" else "invalid_output"
     return [{"field": "response", "code": code}]
 
@@ -90,6 +100,11 @@ def failure_message(details):
                 "output_incomplete": "模型输出未完成或被输出上限截断", "invalid_json": "模型未返回完整 JSON",
                 "quote_not_in_new_segment": "问题依据未匹配所引用的新发言原话",
                 "source_not_in_new_segment": "问题引用的发言编号或版本不在本批新发言中",
+                "quote_not_in_transcript": "会中引文与转写原话不一致",
+                "invalid_segment_revision": "会中引文引用了无效的发言版本号",
+                "segment_not_found": "会中引文引用了不存在的发言编号",
+                "segment_not_in_context": "会中引文引用了本次上下文以外的发言",
+                "invalid_segment_state": "会中引文引用了已撤回或存在分歧的发言",
                 "overview_length": "会议概述长度不符合要求",
                 "overview_coverage": "会议概述没有覆盖会议目的、讨论、决定、后续行动和未决边界",
                 "source_ref_not_in_transcript": "纪要依据的片段编号或版本不在本次输入中",

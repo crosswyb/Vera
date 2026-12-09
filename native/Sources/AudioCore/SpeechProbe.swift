@@ -8,6 +8,13 @@ public enum SpeechProbe {
         guard sampleURL.isFileURL, FileManager.default.isReadableFile(atPath: sampleURL.path) else {
             throw CloudSpeechError.missingSample
         }
+        if config.provider == "qwen_local" {
+            let resp = try await QwenASRClient.shared.probe(sampleURL: sampleURL)
+            await QwenASRClient.shared.shutdownIfIdle()
+            let text = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { throw CloudSpeechError.invalidResponse }
+            return text
+        }
         _ = try config.request(kind: kind)
         let decoder: FileAudioDecoder
         do { decoder = try await FileAudioDecoder.open(AVURLAsset(url: sampleURL)) }

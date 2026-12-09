@@ -5,11 +5,14 @@ import CoreMedia
 import Speech
 
 public enum LocalSpeechModels {
-    static func transcriber(_ locale: String) -> SpeechTranscriber {
-        SpeechTranscriber(locale: Locale(identifier: locale), transcriptionOptions: [],
-                          // Keep live previews without the smaller context window
-                          // and accuracy tradeoff imposed by fastResults.
-                          reportingOptions: [.volatileResults], attributeOptions: [])
+    static func transcriber(_ locale: String, fastResults: Bool = false) -> SpeechTranscriber {
+        // Pure apple_local keeps full lookahead accuracy; qwen_local dual-pass enables
+        // fastResults so Pass-1 acts as a low-latency preview & agile sentence segmenter.
+        let reporting: Set<SpeechTranscriber.ReportingOption> = fastResults
+            ? [.volatileResults, .fastResults]
+            : [.volatileResults]
+        return SpeechTranscriber(locale: Locale(identifier: locale), transcriptionOptions: [],
+                                 reportingOptions: reporting, attributeOptions: [])
     }
     public static func status(locale: String) async -> String {
         guard SpeechTranscriber.isAvailable else { return "unsupported" }
@@ -40,8 +43,8 @@ final class LocalRecognition: @unchecked Sendable {
     private let input: AsyncStream<AnalyzerInput>.Continuation
     private var reader: Task<Void, Never>?
 
-    static func start(locale: String) async throws -> LocalRecognition {
-        let module = LocalSpeechModels.transcriber(locale)
+    static func start(locale: String, fastResults: Bool = false) async throws -> LocalRecognition {
+        let module = LocalSpeechModels.transcriber(locale, fastResults: fastResults)
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw AudioCoreError.invalidConfig("No compatible speech analyzer format.")
         }

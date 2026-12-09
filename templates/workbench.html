@@ -361,22 +361,24 @@
           <div role="tabpanel" id="prefs-pane-start" aria-labelledby="prefs-tab-start" tabindex="0">
 <h2>你想怎样使用真实交互？</h2>
             <p>只做转写，先检查本机中文模型即可。按需开启下面的功能。</p>
-            <button class="prefs-step" type="button" data-pref-go="audio" data-pref-step="audio"><span><strong>收听会议或导入录音</strong><span>选择实时会议和音频文件的转写方式。Apple 模型可在本机检查和安装。</span></span><span class="prefs-step-end"><span id="setup-audio">待检查</span> ›</span></button>
+            <button class="prefs-step" type="button" data-pref-go="audio" data-pref-step="audio"><span><strong>收听会议或导入录音</strong><span>选择实时会议和音频文件的转写方式。支持 Apple 与 Qwen3-ASR 本机离线模型。</span></span><span class="prefs-step-end"><span id="setup-audio">待检查</span> ›</span></button>
 <button class="prefs-step" type="button" data-pref-go="ai" data-pref-step="model"><span><strong>识别问题、生成 AI 纪要</strong><span>选择文字模型并测试连接，已有配置可直接切换。</span></span><span class="prefs-step-end"><span id="setup-model">待检查</span> ›</span></button>
 <button class="prefs-step" type="button" data-pref-go="ai" data-pref-step="search"><span><strong>为查证结果查找网页来源</strong><span>配置搜索服务并测试。Tavily 用独立密钥，使用同一地址的 DeepSeek 可复用模型密钥。</span></span><span class="prefs-step-end"><span id="setup-search">待检查</span> ›</span></button>
 <button class="prefs-step" type="button" data-pref-go="feishu" data-pref-step="sync"><span><strong>把查证结果发到飞书</strong><span>仅使用同步时需在本机安装并初始化飞书 CLI。连接账号、选文件夹；群提醒还需选择群聊。</span></span><span class="prefs-step-end"><span id="setup-sync">按需开启</span> ›</span></button>
 
           </div>
           <div role="tabpanel" id="prefs-pane-audio" aria-labelledby="prefs-tab-audio" tabindex="0" hidden>
-            <section class="settings-section"><h2>Apple 中文识别</h2>
-              <div class="setting-row"><div><h3>本机模型</h3><p id="settings-model-state">音频在本机处理，无需 API Key。</p><p id="settings-audio-state"></p></div><button id="check-model" type="button">检查模型</button><button id="install-model" type="button">安装模型</button></div>
+            <section class="settings-section service-card local-models-card" aria-labelledby="local-models-heading">
+              <header class="provider-heading"><div><h2 id="local-models-heading">本机语音模型</h2><p>音频全程在本机离线处理，不上传云端，无需 API Key。</p></div></header>
+              <div class="setting-row local-model-row"><div class="local-model-copy"><div class="local-model-title-row"><h3>Apple 中文识别</h3><span class="local-model-spec">系统轻量流式 · 低延迟实时预览</span></div><p id="settings-model-state">音频在本机处理，无需 API Key。</p><p id="settings-audio-state" class="local-model-meta"></p></div><div class="local-model-actions"><button id="check-model" type="button">检查模型</button><button id="install-model" type="button">安装模型</button></div></div>
+              <div class="setting-row local-model-row" id="qwen-model-row"><div class="local-model-copy"><div class="local-model-title-row"><h3>Qwen3-ASR 本机高精度</h3><span id="qwen-model-badge" class="badge">待检查</span></div><p class="local-model-spec">1.7B 8-bit MLX · 2.47 GB · 中英混说与术语增强 · 闲置 0 MB 内存</p><p id="qwen-model-state" role="status" aria-live="polite">按需下载至本机，实时收听支持流式预览与句末高精度修正。</p><div id="qwen-model-download" class="update-download qwen-download-bar" hidden><progress id="qwen-model-progress" max="100" value="0" aria-label="Qwen3-ASR 模型安装进度"></progress><span id="qwen-model-progress-detail"></span></div><p id="qwen-model-memory-note" class="setting-note" hidden></p><p id="qwen-model-probe-result" class="provider-result local-probe-result" role="status" hidden></p></div><div class="local-model-actions"><button id="install-qwen-model" type="button">下载模型 (2.47 GB)</button><button id="import-qwen-model" type="button" hidden>从本机缓存导入</button><button id="cancel-qwen-download" type="button" hidden>取消</button><button id="verify-qwen-model" type="button" hidden>试跑自检</button><button id="remove-qwen-model" type="button" class="text-button" hidden>移除释放空间</button></div></div>
             </section>
             <form id="speech-settings-form" autocomplete="off">
               <section class="provider-section service-card" aria-labelledby="speech-default-heading">
                 <header class="provider-heading"><div><h2 id="speech-default-heading">默认转写方式</h2><p id="speech-active-settings" role="status"></p></div></header>
                 <fieldset id="speech-default-fields" disabled><div class="provider-grid">
-                  <div><label for="speech-live-provider">实时会议</label><select id="speech-live-provider"><option value="apple_local">Apple 中文识别</option><option value="dashscope" disabled>阿里云百炼</option></select></div>
-                  <div><label for="speech-file-provider">音频文件</label><select id="speech-file-provider"><option value="apple_local">Apple 中文识别</option><option value="dashscope" disabled>阿里云百炼</option><option value="deepseek" disabled>DeepSeek 官方 ASR</option></select></div>
+                  <div><label for="speech-live-provider">实时会议</label><select id="speech-live-provider"><option value="apple_local">Apple 中文识别</option><option value="qwen_local" disabled>Qwen3-ASR 本机高精度</option><option value="dashscope" disabled>阿里云百炼</option></select></div>
+                  <div><label for="speech-file-provider">音频文件</label><select id="speech-file-provider"><option value="apple_local">Apple 中文识别</option><option value="qwen_local" disabled>Qwen3-ASR 本机高精度</option><option value="dashscope" disabled>阿里云百炼</option><option value="deepseek" disabled>DeepSeek 官方 ASR</option></select></div>
                 </div><label class="provider-toggle"><input id="speech-fallback" type="checkbox" checked>云端实时转写中断时，尝试使用已安装的 Apple 中文模型</label></fieldset>
               </section>
               <section class="provider-section service-card" aria-labelledby="speech-cloud-heading">

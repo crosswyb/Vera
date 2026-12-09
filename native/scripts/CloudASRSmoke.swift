@@ -191,6 +191,7 @@ struct CloudASRSmoke {
         try await fileStreaming()
         try await fileTransferRetry()
         try await filePipeline()
+        try await qwenLocalPipelineUnits()
         print("Cloud ASR fixtures passed: protocol and revisions, missing tail, durable seal retry, bounded reconnects and cancellation, two recordings, bounded streaming file responses and chunk continuity.")
     }
 
@@ -854,5 +855,74 @@ struct CloudASRSmoke {
         }
         stream.append(Data("data: [DONE]\n\n".utf8))
         return stream
+    }
+
+    private static func qwenLocalPipelineUnits() async throws {
+        // 1. QwenRingBuffer16k wraparound & exact sample slicing
+        var ring = QwenRingBuffer16k(seconds: 10, rate: 100) // capacity = 1000 samples
+        ring.append((0..<700).map { Int16($0) })
+        ring.append((700..<1450).map { Int16($0) })
+        try require(ring.totalSamples == 1450, "QwenRingBuffer16k totalSamples mismatch")
+        let sliced = ring.slice(startSample: 600, endSample: 1350)
+        try require(sliced == (600..<1350).map { Int16($0) }, "QwenRingBuffer16k wraparound slice mismatch")
+
+        // 2. LocalQuietValleyChunker cuts at minimum-RMS quiet valley and preserves 100% sample count
+        let rate = 1000
+        var chunker = LocalQuietValleyChunker(rate: rate, minSeconds: 24, maxSeconds: 34)
+        var synth = Array(repeating: Int16(1800), count: 70 * rate)
+        // Carve a silent 200ms valley around 29.0s (29_000..<29_200)
+        for i in 29_000..<29_200 { synth[i] = 0 }
+        chunker.append(synth)
+        let firstChunk = chunker.popChunkIfReady(expectedTotalFrames: synth.count)
+        try require(firstChunk != nil, "LocalQuietValleyChunker did not pop first chunk")
+        try require((28_950...29_250).contains(firstChunk!.count),
+                    "LocalQuietValleyChunker missed quiet valley: cut at \(firstChunk!.count)")
+        let remainingChunks = chunker.finish()
+        let totalEmitted = firstChunk!.count + remainingChunks.reduce(0) { $0 + $1.count }
+        try require(totalEmitted == synth.count && chunker.sentFrames == synth.count,
+                    "LocalQuietValleyChunker lost or duplicated frames")
+
+        // 3. Hallucination guardrails
+        try require(
+            LiveCaptureRecognition.isValidQwenRefinement(
+                rawAppleText: "评估一下相当数据库和黑amo部署",
+                refinedText: "评估一下向量数据库和 Helm 部署",
+                durationMS: 3200
+            ),
+            "Legitimate Qwen refinement rejected"
+        )
+        try require(
+            !LiveCaptureRecognition.isValidQwenRefinement(
+                rawAppleText: "好的",
+                refinedText: "谢谢观看谢谢观看谢谢观看谢谢观看谢谢观看谢谢观看",
+                durationMS: 1200
+            ),
+            "Repetitive Qwen hallucination was not rejected"
+        )
+        try require(
+            !LiveCaptureRecognition.isValidQwenRefinement(
+                rawAppleText: "嗯",
+                refinedText: String(repeating: "这是一段异常膨胀的幻觉文本", count: 8),
+                durationMS: 1000
+            ),
+            "Length-explosion Qwen hallucination was not rejected"
+        )
+
+        // 4. QwenTempWAV 0600 permissions + deterministic cleanup
+        var capturedTempPath = ""
+        let mode = try await QwenTempWAV.withTempWAV([Int16(100), Int16(-100), Int16(250)]) { wavURL -> Int in
+            capturedTempPath = wavURL.path
+            let attrs = try FileManager.default.attributesOfItem(atPath: wavURL.path)
+            return (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        }
+        try require((mode & 0o777) == 0o600, "QwenTempWAV permissions were not 0600: \(String(mode, radix: 8))")
+        try require(!FileManager.default.fileExists(atPath: capturedTempPath), "QwenTempWAV leaked temporary WAV file")
+
+        // 5. SpeechSessionConfig.localQwen round-trip decoding
+        let qwenCfg = SpeechSessionConfig.localQwen(hotwords: ["Helm", "BGE-M3"], fallbackToApple: true, revision: 7)
+        let encoded = try JSONSerialization.data(withJSONObject: qwenCfg.dictionaryRepresentation())
+        let decoded = try JSONDecoder().decode(SpeechSessionConfig.self, from: encoded)
+        try require(decoded.provider == "qwen_local" && decoded.hotwords == ["Helm", "BGE-M3"] && decoded.revision == 7,
+                    "SpeechSessionConfig.localQwen JSON round-trip mismatch")
     }
 }

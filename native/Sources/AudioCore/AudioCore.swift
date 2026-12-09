@@ -9,6 +9,7 @@ public final class AudioCore {
     public var onEvent: ((AudioEvent) -> Void)?
     public private(set) var state = "idle"
     private var config: AudioConfig?
+    private var activeSpeechProvider: String?
     private var generation: UUID?
     private var epoch = UUID().uuidString
     private var controlSeq = 0
@@ -56,7 +57,7 @@ public final class AudioCore {
         guard state == "idle" || state == "stopped" else { throw AudioCoreError.alreadyRunning }
         let token = UUID()
         generation = token; epoch = requested.captureEpoch ?? UUID().uuidString; controlSeq = 0
-        config = requested; state = "preparing"
+        config = requested; activeSpeechProvider = speech?.provider; state = "preparing"
         reportStatus()
         do {
             if requested.sources.contains(.microphone) {
@@ -111,7 +112,9 @@ public final class AudioCore {
         let finishing = streams
         streams = []
         for stream in finishing { stream.halt() }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(4))
+        let stopBudgetSeconds = activeSpeechProvider == "qwen_local" ? 6 : 4
+        activeSpeechProvider = nil
+        let deadline = ContinuousClock.now.advanced(by: .seconds(stopBudgetSeconds))
         state = "stopping"
         reportStatus()
         let task = Task { @MainActor [self] in
@@ -503,6 +506,7 @@ private final class CaptureStream {
         event.supersedesRevision = change.supersedesRevision
         event.audioStartMS = change.startMS; event.audioEndMS = change.endMS
         event.text = change.text; event.provider = provider
+        event.code = change.code
         onEvent(event)
     }
 

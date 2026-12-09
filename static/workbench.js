@@ -80,6 +80,7 @@
     clearModelKey: false, clearSearchKey: false, manageTarget: null, deletionReady: false,
     snapshotReceivedAt: 0, serverOffset: 0, transcriptHistory: null, transcriptNavigationSequence: 0, returnNote: null,
     searchReturn: false, snapshotEtag: '', homeEtag: '', lastSnapshotPollAt: 0,
+    fastRefreshTimer: null, refreshQueued: false,
   };
   const meetingSearch = {timer: null, controller: null, sequence: 0, previousFocus: null, full: null, preview: null};
   let workbenchReady = false;
@@ -102,7 +103,7 @@
   };
   const evidenceStates = {supported: '有来源支持', mixed: '有条件结论', insufficient: '证据不足', model_explanation: '模型解释·未核验', meeting_context: '来自本场发言'};
   const meetingResolutionLabels = {answered: '会上已答复', partial: '会上有部分答复', follow_up: '会上安排了跟进', missing: '仍需核对'};
-  const stages = {searching: '搜索资料', reading: '读取原文', synthesizing: '整理回答', publishing: '保存文档', queued: '等待执行', detecting: '问题识别', research_unavailable: '研究服务暂不可用', budget_exhausted: '本次请求额度已用完', invalid_evidence_or_contract: '返回资料未通过校验', outcome_unknown: '请求结果未知，请确认后重试'};
+  const stages = {searching: '搜索资料', reading: '读取原文', synthesizing: '整理回答', publishing: '保存文档', queued: '等待执行', detecting: '问题识别', research_unavailable: '研究服务暂不可用', budget_exhausted: '本次请求额度已用完', invalid_evidence_or_contract: '返回资料未通过校验', context_invalid: '原话精修后引文已变化，请重试', outcome_unknown: '请求结果未知，请确认后重试'};
   const captureStates = {idle: '未连接', disconnected: '未连接', ready: '音频已就绪', listening: '正在收听', running: '正在采音', capturing: '正在采音', paused: '收听已暂停', stopped: '采音已停止', error: '音频异常', gap: '采音存在缺口', level: '收到音频电平', status: '组件状态更新', unavailable: '音频不可用', bridge: '知了桥接', not_connected: '未连接'};
   const meetingStates = {active: '会议进行中', running: '会议进行中', open: '会议进行中', paused: '会议已暂停', ended: '会议已结束', stopped: '已全部停止', expired: '数据已到期清理', created: '会议已创建', deleting: '正在删除', delete_failed: '删除未完成'};
   const sources = {system: '电脑声音', microphone: '麦克风', mic: '麦克风', file: '音频文件', manual: '文字补充', synthetic: '合成讨论', cicada: '知了转写'};
@@ -343,6 +344,7 @@
     }
     document.querySelector('[data-pref-step="sync"]').hidden = !owner;
     if (focus) selected.focus();
+    if (preference === 'audio' && state.route === 'settings' && nativeAvailable()) nativePost('checkQwenModel');
     if (preference === 'feishu' && state.route === 'settings') feishu.open();
     if (preference === 'output' && state.route === 'settings') memory.openOutput();
     if (preference === 'memory' && state.route === 'settings') memory.openSettings();
@@ -1792,16 +1794,75 @@
     else if (desktop && models.includes('unknown')) modelMessage = '请检查本机中文模型状态。';
     const readiness = {installed:'已就绪', downloadable:'待安装', downloading:'安装中', unsupported:'不支持', unknown:'待检查'};
     const liveState = readiness[liveModel] || '待检查', importState = readiness[fileModel] || '待检查';
+    const qwen = native?.qwenModel || null;
+    const qwenStatus = qwen?.status || 'unknown';
+    const qwenReadiness = {installed:'已就绪', downloading:'下载中', verifying:'校验中', not_installed:'待下载', error:'需重试', unsupported:'不支持', unknown:'待检查'};
+    const qwenStateLabel = qwenReadiness[qwenStatus] || '待检查';
     const liveProvider = speech.activeProvider('live'), fileProvider = speech.activeProvider('file');
-    const selectedLive = liveProvider === 'apple_local' ? liveState : speech.label(liveProvider);
-    const selectedFile = fileProvider === 'apple_local' ? importState : speech.label(fileProvider);
+    const selectedLive = liveProvider === 'apple_local' ? liveState : liveProvider === 'qwen_local' ? `Qwen3-ASR ${qwenStateLabel}` : speech.label(liveProvider);
+    const selectedFile = fileProvider === 'apple_local' ? importState : fileProvider === 'qwen_local' ? `Qwen3-ASR ${qwenStateLabel}` : speech.label(fileProvider);
     text($('setup-audio'), desktop ? `实时 ${selectedLive} · 文件 ${selectedFile}` : '需在 Mac 检查');
     for (const kind of ['model','search']) text($('setup-' + kind), cap[kind + '_enabled'] ? '已启用' : cap[kind + '_configured'] ? '待启用' : '未配置');
     text($('settings-audio-state'), desktop ? `实时 ${liveState} · 文件 ${importState}` : '请在桌面 App 中检查与安装。');
     text($('settings-model-state'), modelMessage);
-    $('check-model').disabled = !desktop || !native?.ready || Boolean(native?.meetingId);
-    $('install-model').disabled = !desktop || !native?.ready || !installableModel || downloadingModel || Boolean(native?.meetingId);
+    const meetingBusy = Boolean(native?.meetingId);
+    $('check-model').disabled = !desktop || !native?.ready || meetingBusy;
+    $('install-model').disabled = !desktop || !native?.ready || !installableModel || downloadingModel || meetingBusy;
     text($('install-model'), liveModel === 'installed' && fileModel === 'installed' ? '已安装' : downloadingModel ? '安装中…' : '安装模型');
+    const qwenBusy = qwenStatus === 'downloading' || qwenStatus === 'verifying';
+    const qwenVerifyBusy = Boolean(qwen?.verifyingProbe);
+    const qwenInstalled = qwenStatus === 'installed';
+    const qwenUnsupported = qwenStatus === 'unsupported' || qwen?.supportedArchitecture === false;
+    const totalBytes = Number(qwen?.totalBytes) || 2467856503;
+    const doneBytes = Math.max(0, Number(qwen?.downloadedBytes) || 0);
+    const fmtGB = b => `${(b / 1e9).toFixed(2)} GB`;
+    const qwenBadge = $('qwen-model-badge');
+    text(qwenBadge, !desktop ? '需桌面端' : qwenVerifyBusy ? '自检中' : qwenStateLabel);
+    if (qwenBadge.dataset) qwenBadge.dataset.state = qwenInstalled ? 'ready' : (qwenBusy || qwenVerifyBusy) ? 'running' : qwenStatus === 'error' ? 'failed' : '';
+    let qwenMessage = '按需下载至本机，实时收听支持流式预览与句末高精度修正。';
+    if (!desktop) qwenMessage = '请在 Mac 桌面 App 中管理与使用 Qwen3-ASR 本机高精度模型。';
+    else if (qwenUnsupported) qwenMessage = '当前设备非 Apple Silicon (arm64)，暂不支持 MLX 本机高精度推理。';
+    else if (qwenStatus === 'downloading') qwenMessage = '正在下载模型权重，支持断点续传；可随时取消。';
+    else if (qwenStatus === 'verifying') qwenMessage = '正在进行 SHA-256 完整性校验，确保模型权重准确无误…';
+    else if (qwenStatus === 'error') qwenMessage = qwen?.errorMessage || '模型下载或校验未完成，可继续重试。';
+    else if (qwenInstalled) qwenMessage = '模型已就绪。可在下方「默认转写方式」中选择用于实时会议或音频文件。';
+    else if (doneBytes > 0) qwenMessage = `已缓存 ${fmtGB(doneBytes)} / ${fmtGB(totalBytes)}，点击继续下载即可断点续传。`;
+    else if (qwen?.hasLocalCache) qwenMessage = '检测到本机已有缓存快照，可直接一键导入或重新下载。';
+    text($('qwen-model-state'), qwenMessage);
+    $('qwen-model-download').hidden = !desktop || !qwenBusy;
+    const pct = totalBytes > 0 ? Math.min(100, Math.round(doneBytes / totalBytes * 100)) : 0;
+    $('qwen-model-progress').max = 100;
+    $('qwen-model-progress').value = pct;
+    const speedMB = Number(qwen?.speedBytesPerSec) > 0 ? `${(Number(qwen.speedBytesPerSec) / 1048576).toFixed(1)} MB/s` : '';
+    text($('qwen-model-progress-detail'), [`${fmtGB(doneBytes)} / ${fmtGB(totalBytes)} (${pct}%)`, speedMB, qwen?.activeSourceLabel || ''].filter(Boolean).join(' · '));
+    const lowMem = Boolean(desktop && qwen?.lowMemoryWarning);
+    $('qwen-model-memory-note').hidden = !lowMem;
+    text($('qwen-model-memory-note'), lowMem ? '当前设备物理内存低于 16 GB；运行期间峰值约占 3.5 GB 统一内存，内存紧张时会自动回退轻量识别。' : '');
+    const probe = qwen?.probe || null;
+    const probeNode = $('qwen-model-probe-result');
+    probeNode.hidden = !desktop || (!qwenVerifyBusy && !probe);
+    if (qwenVerifyBusy) {
+      text(probeNode, '正在启动推理引擎并试跑内置中文样本…');
+      if (probeNode.dataset) probeNode.dataset.state = '';
+    } else if (probe) {
+      const ok = probe.status === 'passed';
+      const meta = [Number.isFinite(probe.elapsedMS) ? `${probe.elapsedMS} ms` : '', Number.isFinite(probe.peakMemoryMB) && probe.peakMemoryMB > 0 ? `峰值 ${probe.peakMemoryMB} MB · 已释放` : '已释放常驻内存'].filter(Boolean).join(' · ');
+      text(probeNode, ok ? [`自检通过 · ${meta}`, probe.text || ''].filter(Boolean).join('\n') : `自检失败 · ${probe.error || '未能完成样本识别'}`);
+      if (probeNode.dataset) probeNode.dataset.state = ok ? 'success' : 'error';
+    }
+    $('install-qwen-model').hidden = !desktop || qwenUnsupported || qwenInstalled || qwenBusy;
+    $('install-qwen-model').disabled = !desktop || !native?.ready || qwenUnsupported || qwenBusy || meetingBusy;
+    text($('install-qwen-model'), doneBytes > 0 && !qwenInstalled ? '继续下载' : '下载模型 (2.47 GB)');
+    $('import-qwen-model').hidden = !desktop || qwenInstalled || qwenBusy || !qwen?.hasLocalCache;
+    $('import-qwen-model').disabled = !desktop || !native?.ready || qwenUnsupported || qwenBusy || meetingBusy;
+    $('cancel-qwen-download').hidden = !desktop || !qwenBusy;
+    $('cancel-qwen-download').disabled = !desktop || !native?.ready;
+    $('verify-qwen-model').hidden = !desktop || !qwenInstalled;
+    $('verify-qwen-model').disabled = !desktop || !native?.ready || qwenVerifyBusy || meetingBusy;
+    text($('verify-qwen-model'), qwenVerifyBusy ? '自检中…' : '试跑自检');
+    $('remove-qwen-model').hidden = !desktop || (!qwenInstalled && doneBytes === 0) || qwenBusy;
+    $('remove-qwen-model').disabled = !desktop || !native?.ready || qwenVerifyBusy || meetingBusy;
+    text($('remove-qwen-model'), qwenInstalled ? '移除释放空间' : '清理未完成缓存');
     text($('settings-reasoning-badge'), cap.model_enabled ? '已启用' : cap.model_configured ? '待启用' : '未配置');
     text($('settings-search-badge'), cap.search_enabled ? '已启用' : cap.search_configured ? '待启用' : '未配置');
     text($('settings-authorization'), `新会议默认开启联网查证，可在创建或导入时关闭。自动搜索使用公开检索词。${requestLimitsText()}`);
@@ -1977,7 +2038,9 @@
     renderProviderSettings();
   }
   async function loadServiceSettings(force = false) {
-    if (state.home?.member?.role !== 'owner' || state.settingsRequest || state.settingsBusy || (!force && state.serviceSettings)) return;
+    if (state.home?.member?.role !== 'owner' || state.settingsBusy) return;
+    if (state.settingsRequest) { if (force) state.settingsRefreshPending = true; return; }
+    if (!force && state.serviceSettings) return;
     const token = state.token;
     const request = {};
     state.settingsRequest = request;
@@ -1992,8 +2055,14 @@
     } catch (error) {
       if (state.token === token) providerMessage('service-settings-result', error.message, 'error');
     } finally {
-      if (state.settingsRequest === request) state.settingsRequest = null;
+      let reload = false;
+      if (state.settingsRequest === request) {
+        state.settingsRequest = null;
+        reload = Boolean(state.settingsRefreshPending);
+        state.settingsRefreshPending = false;
+      }
       renderProviderSettings(); speech.render(); renderSpeechRuntime();
+      if (reload) void loadServiceSettings(true);
     }
   }
   function serviceSettingsBody() {
@@ -2071,11 +2140,14 @@
     $('start-listening').hidden = synthetic || file || ended || busy;
     $('stop-listening').hidden = synthetic || ended || !busy;
     const liveProvider = speech.activeProvider('live');
+    const qwenStatus = native?.qwenModel?.status || 'unknown';
+    const qwenUnsupported = qwenStatus === 'unsupported' || native?.qwenModel?.supportedArchitecture === false;
     const needsApple = liveProvider === 'apple_local' && native?.modelState === 'downloadable';
-    const canStart = desktop && (native?.canStart || needsApple && native?.ready && !native?.meetingId);
+    const needsQwen = liveProvider === 'qwen_local' && !qwenUnsupported && (qwenStatus === 'not_installed' || qwenStatus === 'error');
+    const canStart = desktop && (native?.canStart || (needsApple || needsQwen) && native?.ready && !native?.meetingId);
     $('start-listening').disabled = !canStart || state.pendingButtons.has('start-listening');
     $('stop-listening').disabled = moving || !native?.canStop || state.pendingButtons.has('stop-listening');
-    text($('start-listening').querySelector('span'), needsApple ? '安装中文模型' : '开始收听');
+    text($('start-listening').querySelector('span'), needsApple ? '安装中文模型' : needsQwen ? '配置高精度模型' : '开始收听');
     text($('stop-listening'), file ? '停止导入' : native?.captureState === 'error' && native?.canStop ? '重试保存' : '暂停收听');
     let guidance = input.help + ' 选择后点击“开始收听”。';
     if (synthetic) guidance = '这是一场示例会议，展示转写、查证与资料保存的完整流程。';
@@ -2086,14 +2158,20 @@
     else if (moving || bound && native.captureState === 'stopped') guidance = native.status || '音频组件正在收尾，请稍候。';
     else if (listening) guidance = input.help;
     else if (needsApple) guidance = '实时转写需要中文识别模型。点击“安装中文模型”前往设置。';
+    else if (needsQwen) guidance = '实时转写已选 Qwen3-ASR 本机高精度。点击“配置高精度模型”前往设置下载或导入。';
+    else if (liveProvider === 'qwen_local' && qwenUnsupported) guidance = '当前设备非 Apple Silicon，暂不支持 Qwen3-ASR 本机推理，请在设置中改选其他服务。';
+    else if (liveProvider === 'qwen_local' && (qwenStatus === 'downloading' || qwenStatus === 'verifying')) guidance = 'Qwen3-ASR 本机高精度模型正在下载或校验，完成后即可开始收听。';
+    else if (liveProvider === 'qwen_local' && qwenStatus === 'unknown') guidance = '正在检查本机高精度模型状态，请稍候…';
     else if (liveProvider === 'apple_local' && native?.modelState === 'downloading') guidance = '中文模型安装完成后，请在语音转写设置中检查，再开始收听。';
-    else if (liveProvider === 'apple_local' && native?.modelState === 'unsupported') guidance = '当前系统不支持本机中文识别，可在设置中选择云端服务，或使用文字补充。';
+    else if (liveProvider === 'apple_local' && native?.modelState === 'unsupported') guidance = '当前系统不支持本机中文识别，可在设置中选择其他服务，或使用文字补充。';
     else if (liveProvider === 'apple_local' && native?.modelState === 'unknown') guidance = '请在语音转写设置中检查中文模型，再开始收听。';
-    else if (!canStart && liveProvider !== 'apple_local') guidance = `${speech.label(liveProvider)}实时转写尚未就绪，可在设置中查看。`;
+    else if (!canStart && liveProvider !== 'apple_local' && liveProvider !== 'qwen_local') guidance = `${speech.label(liveProvider)}实时转写尚未就绪，可在设置中查看。`;
     else if (serverCapture.status === 'paused' || serverCapture.status === 'stopped') guidance = '收听已暂停，可切换音源后继续。';
     if (desktop && bound && !moving && listening) guidance += ' 切换音源请先暂停。';
-    if (!bound && !ended && canStart && !synthetic && !file && !inputError) {
-      guidance += liveProvider === 'apple_local' ? ' 音频由 Apple 在本机处理。' : ` 将使用${speech.label(liveProvider)}转写，上传前需获得本场授权。`;
+    if (!bound && !ended && canStart && !synthetic && !file && !inputError && !needsApple && !needsQwen) {
+      guidance += liveProvider === 'apple_local' ? ' 音频由 Apple 在本机处理。'
+        : liveProvider === 'qwen_local' ? ' 音频由 Qwen3-ASR 在本机离线处理。'
+        : ` 将使用${speech.label(liveProvider)}转写，上传前需获得本场授权。`;
     }
     text($('capture-guidance'), guidance);
     speech.renderMeeting(meeting, bound);
@@ -2161,6 +2239,8 @@
     memory.closeAsk();
     state.request?.controller.abort();
     for (const id of ['meeting-info-dialog', 'activity-dialog']) { if ($(id).open) $(id).close(); }
+    if (state.fastRefreshTimer) { clearTimeout(state.fastRefreshTimer); state.fastRefreshTimer = null; }
+    state.refreshQueued = false;
     state.request = null;
     state.meetingId = id;
     state.selection += 1;
@@ -2208,6 +2288,24 @@
     if (typeof meeting.ended_at === 'number' && Date.now() / 1000 - meeting.ended_at < 20) return true;
     return false;
   }
+  function isRealtimeHotPipeline() {
+    const meeting = state.snapshot?.meeting;
+    if (!meeting || meeting.state === 'ended') return false;
+    if (['pending', 'running'].includes(meeting.coordinator_state)) return true;
+    if ((state.snapshot?.segments || []).some(s => s.asr_state === 'pending_refinement')) return true;
+    if ((state.snapshot?.questions || []).some(q => ['queued', 'running'].includes(q.state))) return true;
+    if ((state.snapshot?.documents || []).some(d => d.state === 'pending')) return true;
+    return false;
+  }
+  function scheduleFastRefresh(delayMs = 55) {
+    if (document.hidden || !state.token || !state.meetingId) return;
+    if (state.request) { state.refreshQueued = true; return; }
+    if (state.fastRefreshTimer) return;
+    state.fastRefreshTimer = setTimeout(() => {
+      state.fastRefreshTimer = null;
+      void refresh();
+    }, delayMs);
+  }
   async function refresh() {
     if (!state.token || !state.meetingId || state.request) return;
     const request = {meetingId: state.meetingId, selection: state.selection, controller: new AbortController()};
@@ -2240,7 +2338,15 @@
         setSync('同步中断，正在重试', true);
         text($('last-sync'), `未能更新：${error.message}`);
       }
-    } finally { if (state.request === request) state.request = null; }
+    } finally {
+      if (state.request === request) {
+        state.request = null;
+        if (state.refreshQueued) {
+          state.refreshQueued = false;
+          scheduleFastRefresh(35);
+        }
+      }
+    }
   }
   function renderMeetingClock() {
     const meeting = state.snapshot?.meeting;
@@ -2825,11 +2931,13 @@
       if (!rows.has(id)) { item.dataset.segmentId = id; item.append(element('div','transcript-meta'), element('p','transcript-text'), element('div','transcript-notes')); }
       if (list.children[rowIndex++] !== item) list.insertBefore(item, list.children[rowIndex - 1] || null);
       const source = segmentSource(segment);
+      const asrState = segment.asr_state || (segment.code === 'pending_refinement' ? 'pending_refinement' : '');
       const metaKey = JSON.stringify([segmentTime(segment), segment.audio_start_ms, segment.type, source,
-        segment.revision, segment.transcript_disputed]);
+        segment.revision, segment.transcript_disputed, asrState]);
       if (item.dataset.metaKey !== metaKey) {
         item.dataset.metaKey = metaKey;
         const meta = item.firstElementChild;
+        const restoreFocus = meta.contains(document.activeElement);
         const stamp = element('time','',transcriptStamp(segment));
         const occurred = date(segmentTime(segment)); if (occurred) stamp.dateTime = occurred.toISOString();
         const identity = element('span','source-identity');
@@ -2838,12 +2946,14 @@
         meta.replaceChildren(identity, stamp);
         if (segment.type === 'transcript.interim') meta.append(element('span','revision','临时识别'));
         else {
+          if (asrState === 'pending_refinement') meta.append(element('span','refining-tag','精修中'));
           const button = element('button','text-button', segment.transcript_disputed ? '转写有分歧 · 查看依据' : '查看依据');
           button.type = 'button';
           const meetingId = state.meetingId;
           button.onclick = () => void openTranscriptSource({meeting_id:meetingId, segment_id:id})
             .catch(error => notice(error.message, true));
           meta.append(button);
+          if (restoreFocus) button.focus({preventScroll: true});
         }
       }
       text(item.children[1], segment.text);
@@ -3608,9 +3718,17 @@
     const scope = autoStart ? speech.scope('live', input.sources) : null;
     const authorized = speech.renderUpload('meeting', scope);
     $('meeting-submit').disabled = state.pendingButtons.has('meeting-submit') || !authorized;
+    const qwenStatus = state.native?.qwenModel?.status || 'unknown';
+    const qwenUnsupported = qwenStatus === 'unsupported' || state.native?.qwenModel?.supportedArchitecture === false;
     text($('meeting-audio-help'), desktop && provider === 'apple_local' && state.native?.modelState === 'downloadable'
       ? '实时转写需要安装中文模型。创建后可前往设置安装。'
-      : `${input.help}${desktop && provider === 'apple_local' ? ' 音频由 Apple 在本机处理。' : ''}`);
+      : desktop && provider === 'qwen_local' && qwenUnsupported
+      ? '当前设备不支持 Qwen3-ASR 本机模型，创建后可在设置中改选其他方式。'
+      : desktop && provider === 'qwen_local' && (qwenStatus === 'downloading' || qwenStatus === 'verifying')
+      ? 'Qwen3-ASR 本机高精度模型正在安装中，完成后即可开始收听。'
+      : desktop && provider === 'qwen_local' && (qwenStatus === 'not_installed' || qwenStatus === 'error')
+      ? '实时转写需要下载或导入 Qwen3-ASR 本机高精度模型。创建后可前往设置配置。'
+      : `${input.help}${desktop && provider === 'apple_local' ? ' 音频由 Apple 在本机处理。' : desktop && provider === 'qwen_local' ? ' 音频由 Qwen3-ASR 在本机离线处理。' : ''}`);
     $('meeting-setup-warning').hidden = synthetic || Boolean(state.home?.capabilities?.model_enabled && state.home?.capabilities?.search_enabled);
     $('meeting-permissions-field').hidden = synthetic;
     $('meeting-research').disabled = !state.home?.capabilities?.model_enabled || !state.home?.capabilities?.search_enabled;
@@ -3632,16 +3750,33 @@
     text($('audio-file-name'), file?.name || '尚未选择音频');
     text($('audio-file-meta'), file ? `${audioTime(file.durationMS)} · ${(file.bytes / 1024 / 1024).toFixed(1)} MB` : 'WAV、M4A、MP3、AIFF、CAF、FLAC');
     const target = state.importTarget && state.snapshot?.meeting?.id === state.importTarget ? state.snapshot.meeting : null;
-    const importProvider = state.importReplacement ? 'apple_local' : state.importResume ? target?.audio_import?.provider : null;
-    const local = (importProvider || speech.activeProvider('file')) === 'apple_local';
+    const qwenStatus = native?.qwenModel?.status || 'unknown';
+    const qwenInstalled = qwenStatus === 'installed';
+    const qwenUnsupported = qwenStatus === 'unsupported' || native?.qwenModel?.supportedArchitecture === false;
+    const qwenMutating = qwenStatus === 'downloading' || qwenStatus === 'verifying' || Boolean(native?.qwenModel?.verifyingProbe);
+    const activeFileProvider = speech.activeProvider('file');
+    const appleFileInstalled = native?.fileModelState === 'installed';
+    const replacementProvider = (activeFileProvider === 'apple_local' && appleFileInstalled)
+      ? 'apple_local'
+      : (activeFileProvider === 'qwen_local' && qwenInstalled)
+        ? 'qwen_local'
+        : (qwenInstalled ? 'qwen_local' : 'apple_local');
+    const importProvider = state.importReplacement ? replacementProvider : state.importResume ? target?.audio_import?.provider : null;
+    const chosenProvider = importProvider || speech.activeProvider('file');
+    const isAppleLocal = chosenProvider === 'apple_local';
+    const isQwenLocal = chosenProvider === 'qwen_local';
     const scope = nativeAvailable() ? speech.scopeFor('file', ['file'], importProvider) : null;
     const authorized = speech.renderUpload('import', scope, target);
-    const providerInfo = local ? 'Apple 在本机处理音频。' : `将使用${speech.label(scope?.provider)}转写。`;
-    text($('import-desktop-help'), !nativeAvailable() ? '请在桌面 App 中导入音频。' : local && native?.fileModelState === 'downloading'
-      ? '中文模型正在安装，完成后即可导入。' : local && native?.fileModelState === 'downloadable'
-      ? '首次使用 Apple 文件转写需安装中文模型。' : local && native?.fileModelState === 'unsupported'
-      ? '当前系统不支持 Apple 文件转写。可在设置中选择云端服务。' : `${providerInfo} 支持不超过 2 GB、六小时的录音。`);
-    $('import-install-model').hidden = !nativeAvailable() || !local || native?.fileModelState !== 'downloadable';
+    const providerInfo = isAppleLocal ? 'Apple 在本机处理音频。' : isQwenLocal ? 'Qwen3-ASR 在本机离线处理音频。' : `将使用${speech.label(scope?.provider)}转写。`;
+    text($('import-desktop-help'), !nativeAvailable() ? '请在桌面 App 中导入音频。' : isAppleLocal && native?.fileModelState === 'downloading'
+      ? '中文模型正在安装，完成后即可导入。' : isAppleLocal && native?.fileModelState === 'downloadable'
+      ? '首次使用 Apple 文件转写需安装中文模型。' : isAppleLocal && native?.fileModelState === 'unsupported'
+      ? '当前系统不支持 Apple 文件转写。可在设置中选择其他服务。' : isQwenLocal && qwenUnsupported
+      ? '当前设备非 Apple Silicon，暂不支持 Qwen3-ASR 本机推理。可在设置中选择其他服务。' : isQwenLocal && (qwenStatus === 'downloading' || qwenStatus === 'verifying')
+      ? 'Qwen3-ASR 本机高精度模型正在下载或校验，完成后即可导入。' : isQwenLocal && qwenStatus === 'unknown'
+      ? '正在检查 Qwen3-ASR 本机模型状态…' : isQwenLocal && !qwenInstalled
+      ? '请先在语音转写设置中下载或导入 Qwen3-ASR 本机高精度模型。' : `${providerInfo} 支持不超过 2 GB、六小时的录音。`);
+    $('import-install-model').hidden = !nativeAvailable() || !isAppleLocal || native?.fileModelState !== 'downloadable';
     $('import-install-model').disabled = !native?.ready || Boolean(native?.meetingId);
     $('choose-audio').hidden = Boolean(state.importRetry);
     $('choose-audio').disabled = !nativeAvailable() || !native?.ready || Boolean(native.meetingId) || Boolean(state.importRetry);
@@ -3654,8 +3789,13 @@
     if (retry?.recording && file && file.id !== retry.previousFileId && !retry.selectedFileId) retry.selectedFileId = file.id;
     const waitingForOriginal = retry && (!file || retry.selectedFileId !== file.id);
     if (waitingForOriginal) text($('audio-file-name'), retry.recording ? '正在读取原会议录音…' : '未找到原会议录音');
+    const chosenReady = !qwenMutating && (isAppleLocal
+      ? native?.fileModelState === 'installed'
+      : isQwenLocal
+        ? qwenInstalled
+        : (state.importResume ? Boolean(scope?.destination) : Boolean(native?.canImport)));
     $('import-submit').disabled = !file || waitingForOriginal || !native?.ready || Boolean(native.meetingId)
-      || (state.importReplacement ? native.fileModelState !== 'installed' : !native.canImport || !authorized)
+      || (state.importReplacement ? ((native.fileModelState !== 'installed' && !qwenInstalled) || qwenMutating) : (!chosenReady || !authorized))
       || state.pendingButtons.has('import-submit');
     const fileError = native?.audioFileError || '';
     if (state.nativeFileError !== fileError) {
@@ -3685,7 +3825,9 @@
     text($('import-error'), ''); updateImportForm();
     $('import-dialog').showModal();
     if (retry?.recording) nativePost('useMeetingAudio', retry.id, retry.recording.id);
-    void speech.refreshScope('file', ['file']).catch(error => {
+    const resumeTarget = resume && target && state.snapshot?.meeting?.id === target ? state.snapshot.meeting : null;
+    const resumeProvider = resume ? resumeTarget?.audio_import?.provider || null : null;
+    void speech.refreshScope('file', ['file'], resumeProvider).catch(error => {
       if ($('import-dialog').open) text($('import-error'), error.message);
     });
   }
@@ -3735,7 +3877,8 @@
       if (state.importReplacement || !id && file.digest) {
         const original = state.importReplacement ? {meeting_id:id} : await api(`/live/v2/audio-source/${file.digest}`);
         if (original.meeting_id) {
-          if (state.native.fileModelState !== 'installed') throw new Error('这份录音已有会议。请安装本机中文模型后重新转写。');
+          const hasLocalFileModel = state.native?.fileModelState === 'installed' || state.native?.qwenModel?.status === 'installed';
+          if (!hasLocalFileModel) throw new Error('这份录音已有会议。请安装本机中文模型或下载 Qwen3-ASR 本机高精度模型后重新转写。');
           if (!state.importReplacement && !window.confirm(`这份录音已在「${original.title}」。要在原会议重新转写吗？`)) return;
           if (!$('import-dialog').open || state.native?.audioFile?.id !== file.id || !await selectMeeting(original.meeting_id)) return;
           $('import-dialog').close();
@@ -3743,7 +3886,7 @@
           return;
         }
       }
-      const scope = await speech.checkScope('file', sources, approved);
+      const scope = await speech.checkScope('file', sources, approved, importProvider);
       if (!$('import-dialog').open || state.native?.audioFile?.id !== file.id) return;
       if (!state.importResume) {
         if (!id) {
@@ -4084,6 +4227,16 @@
     if (liveProvider === 'apple_local' && state.native?.modelState === 'downloadable') {
       openPreference('audio'); notice('请先安装中文识别模型，完成后返回当前会议。'); return;
     }
+    const qwenStatus = state.native?.qwenModel?.status || 'unknown';
+    const qwenUnsupported = qwenStatus === 'unsupported' || state.native?.qwenModel?.supportedArchitecture === false;
+    if (liveProvider === 'qwen_local' && qwenStatus !== 'installed') {
+      if (qwenStatus === 'unknown') { nativePost('checkQwenModel'); notice('正在检查本机高精度模型状态，请稍候再试。'); return; }
+      openPreference('audio');
+      notice(qwenUnsupported ? '当前设备不支持 Qwen3-ASR 本机模型，请在语音转写设置中改选其他方式。'
+        : (qwenStatus === 'downloading' || qwenStatus === 'verifying') ? 'Qwen3-ASR 本机高精度模型正在安装中，可在语音转写设置查看进度。'
+        : '请先在语音转写设置中下载或导入 Qwen3-ASR 本机高精度模型。');
+      return;
+    }
     if (!state.native?.canStart) return;
     const meeting = state.snapshot?.meeting;
     if (!meeting || meeting.state !== 'active') return;
@@ -4095,6 +4248,12 @@
   $('stop-listening').addEventListener('click', () => nativePost('stopCapture', state.meetingId));
   $('check-model').addEventListener('click', () => nativePost('checkModel'));
   $('install-model').addEventListener('click', () => nativePost('installModel'));
+  $('install-qwen-model').addEventListener('click', () => nativePost('installQwenModel'));
+  $('import-qwen-model').addEventListener('click', () => nativePost('importCachedQwenModel'));
+  $('cancel-qwen-download').addEventListener('click', () => nativePost('cancelQwenDownload'));
+  $('verify-qwen-model').addEventListener('click', () => nativePost('verifyQwenModel'));
+  $('remove-qwen-model').addEventListener('click', () => nativePost('removeQwenModel'));
+  window.addEventListener('zsjh-speech-settings-changed', () => { void loadServiceSettings(true); void refreshHome(); });
   $('reload-service-settings').addEventListener('click', () => { loadServiceSettings(true); loadStorageSettings(true); });
   $('service-settings-form').addEventListener('input', editedServiceSettings);
   $('service-settings-form').addEventListener('change', editedServiceSettings);
@@ -4529,6 +4688,17 @@
   new ResizeObserver(() => {
     $('meeting-view').style.setProperty('--meeting-toolbar-height', `${document.querySelector('.meeting-toolbar').offsetHeight + 12}px`);
   }).observe(document.querySelector('.meeting-toolbar'));
+  window.addEventListener('zsjh-meeting-dirty', event => {
+    const targetId = event?.detail?.meetingId;
+    if (!document.hidden && state.meetingId && (!targetId || targetId === state.meetingId)) {
+      scheduleFastRefresh(55);
+    }
+  });
+  setInterval(() => {
+    if (!document.hidden && isRealtimeHotPipeline() && Date.now() - state.lastSnapshotPollAt >= 280) {
+      void refresh();
+    }
+  }, 320);
   setInterval(() => {
     if (!document.hidden) {
       renderMeetingClock();

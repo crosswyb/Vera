@@ -1,5 +1,77 @@
 import AVFoundation
+import Dispatch
 import Foundation
+
+struct QwenRingBuffer16k: Sendable {
+    let capacity: Int
+    private var storage: [Int16] = []
+    private var writeCursor = 0
+    private(set) var totalSamples = 0
+
+    init(seconds: Int = 45, rate: Int = SpeechPCM.rate) {
+        self.capacity = max(rate * 10, seconds * rate)
+    }
+
+    mutating func reset() {
+        writeCursor = 0
+        totalSamples = 0
+    }
+
+    mutating func append(_ samples: [Int16]) {
+        guard !samples.isEmpty else { return }
+        if storage.count != capacity {
+            storage = Array(repeating: 0, count: capacity)
+            writeCursor = 0
+            totalSamples = 0
+        }
+        if samples.count >= capacity {
+            let suffix = samples.suffix(capacity)
+            for (idx, s) in suffix.enumerated() {
+                storage[idx] = s
+            }
+            writeCursor = 0
+            totalSamples += samples.count
+            return
+        }
+        let firstCount = min(samples.count, capacity - writeCursor)
+        for i in 0..<firstCount {
+            storage[writeCursor + i] = samples[i]
+        }
+        let secondCount = samples.count - firstCount
+        if secondCount > 0 {
+            for i in 0..<secondCount {
+                storage[i] = samples[firstCount + i]
+            }
+        }
+        writeCursor = (writeCursor + samples.count) % capacity
+        totalSamples += samples.count
+    }
+
+    func slice(startSample: Int, endSample: Int) -> [Int16]? {
+        guard !storage.isEmpty, totalSamples > 0 else { return nil }
+        let earliest = max(0, totalSamples - capacity)
+        let clampedStart = max(earliest, startSample)
+        let clampedEnd = min(totalSamples, endSample)
+        let count = clampedEnd - clampedStart
+        guard count > 0 else { return nil }
+
+        let validStored = min(totalSamples, capacity)
+        let oldestIndex = totalSamples <= capacity ? 0 : writeCursor
+        let offsetFromEarliest = clampedStart - earliest
+        guard offsetFromEarliest >= 0, offsetFromEarliest + count <= validStored else { return nil }
+
+        let ringStart = (oldestIndex + offsetFromEarliest) % capacity
+        let firstPart = min(count, capacity - ringStart)
+        var out: [Int16] = []
+        out.reserveCapacity(count)
+        out.append(contentsOf: storage[ringStart..<(ringStart + firstPart)])
+        let remaining = count - firstPart
+        if remaining > 0 {
+            out.append(contentsOf: storage[0..<remaining])
+        }
+        return out
+    }
+}
 
 /// One recognizer per source. It receives only audio the capture stream has
 /// already processed for recording, and cannot fail or stop that stream.
@@ -55,6 +127,27 @@ final class LiveCaptureRecognition {
     private var silenceSeconds = 0.0
     private var latestAppleText = ""
 
+    // Qwen3-ASR on-device dual-pass & standalone VAD state
+    private let isQwenRequested: Bool
+    private var qwenDegraded = false
+    private var qwenDualPassActive = false
+    private var qwenStandaloneVAD = false
+    private var qwenPCM: SpeechPCM?
+    private var qwenRing = QwenRingBuffer16k(seconds: 45)
+    private var qwenLiveLease: UUID?
+    private var memoryPressureSource: (any DispatchSourceMemoryPressure)?
+    private var emittedRevisions: [String: Int] = [:]
+    private var emittedRevisionOrder: [String] = []
+    private var refinedQwenSegments: Set<String> = []
+    private var refinedQwenOrder: [String] = []
+    private var pendingQwenSegments: [String: TranscriptChange] = [:]
+    private var activeQwenTasks: [UUID: Task<Void, Never>] = [:]
+    private var activeQwenTaskIDBySegment: [String: UUID] = [:]
+    private var vadSpeechStartSample: Int?
+    private var vadVoicedSamples = 0
+    private var vadSilenceSamples = 0
+    private var vadSegmentCounter = 0
+
     init(config: AudioConfig, speech: SpeechSessionConfig?, lease: SpeechLease?,
          makeSocket: ((URLRequest) -> any DashScopeSocket)?,
          onModelStatus: @escaping (String) -> Void = { _ in },
@@ -67,11 +160,24 @@ final class LiveCaptureRecognition {
         self.onModelStatus = onModelStatus
         self.onEvent = onEvent
         self.onChange = onChange
-        provider = speech == nil ? "apple_local" : "dashscope"
+        self.isQwenRequested = speech?.provider == "qwen_local"
+        if let sp = speech {
+            if sp.provider == "qwen_local" {
+                provider = "qwen_local"
+            } else if sp.provider == "apple_local" {
+                provider = "apple_local"
+            } else {
+                provider = "dashscope"
+            }
+        } else {
+            provider = "apple_local"
+        }
     }
 
     func start() {
-        if let speech {
+        if isQwenRequested {
+            startQwenLocal()
+        } else if let speech, speech.provider != "apple_local" {
             startCloud(speech, deadline: clock.now.advanced(by: .seconds(5)))
         } else {
             startApple(fallback: false)
@@ -211,15 +317,138 @@ final class LiveCaptureRecognition {
         }
     }
 
-    private func becomeReady(replaySeconds: Double, state: String) {
+    private func startQwenLocal() {
+        provider = "qwen_local"
+        onEvent("asr.status", provider, "connecting", nil, nil, nil)
+        let token = generation
+        let locale = config.locale
+        let fallbackAllowed = speech?.fallbackToApple ?? true
+        connecting = Task { [weak self] in
+            let installed = await QwenModelManager.shared.isInstalled()
+            guard !Task.isCancelled, let self, self.generation == token, !self.stopping else { return }
+            if !installed {
+                self.connecting = nil
+                if fallbackAllowed {
+                    self.qwenDegraded = true
+                    self.onEvent("asr.error", "qwen_local", nil, "qwen_model_missing", "Qwen3-ASR 本机高精度模型尚未安装，已自动回退至 Apple 中文识别。", nil)
+                    self.startApple(fallback: true)
+                } else {
+                    self.onEvent("asr.error", "qwen_local", nil, "qwen_model_missing", "请先在语音转写设置中下载或导入 Qwen3-ASR 本机高精度模型。", nil)
+                    self.pause(code: "qwen_model_missing", detail: "请先在语音转写设置中安装 Qwen3-ASR 本机高精度模型。")
+                }
+                return
+            }
+
+            let leaseID = await QwenASRClient.shared.acquireLiveSessionLease()
+            guard !Task.isCancelled, self.generation == token, !self.stopping else {
+                await QwenASRClient.shared.releaseLiveSessionLease(leaseID)
+                return
+            }
+            self.qwenLiveLease = leaseID
+            self.installMemoryPressureMonitor()
+            Task.detached { try? await QwenASRClient.shared.warmup() }
+
+            let appleStatus = await LocalSpeechModels.status(locale: locale)
+            guard !Task.isCancelled, self.generation == token, !self.stopping else { return }
+            if appleStatus == "installed" {
+                do {
+                    let recognition = try await LocalRecognition.start(locale: locale, fastResults: true)
+                    guard !Task.isCancelled, self.generation == token, !self.stopping else {
+                        await recognition.cancel()
+                        return
+                    }
+                    self.connecting = nil
+                    self.apple = recognition
+                    self.qwenDualPassActive = true
+                    self.qwenStandaloneVAD = false
+                    self.qwenPCM = SpeechPCM()
+                    self.becomeReady(replaySeconds: 8.0, state: "running")
+                    self.results = Task { [weak self] in
+                        do {
+                            for try await piece in recognition.results {
+                                guard let self, !Task.isCancelled, self.generation == token else { return }
+                                for change in try self.reducer.apply(piece) { self.emit(change) }
+                            }
+                            if let self, self.generation == token, !self.stopping {
+                                self.appleFailed(code: "speech_inactive", detail: "Apple 流式预览已停止。")
+                            }
+                        } catch {
+                            guard let self, self.generation == token else { return }
+                            self.appleFailed(code: "speech_recognition_failed", detail: "Apple 流式预览返回错误。")
+                        }
+                    }
+                    return
+                } catch {
+                    guard self.generation == token, !Task.isCancelled, !self.stopping else { return }
+                    // Fall through cleanly to standalone VAD Qwen mode if Apple SpeechTranscriber cannot start.
+                }
+            }
+
+            self.connecting = nil
+            self.qwenDualPassActive = false
+            self.qwenStandaloneVAD = true
+            self.qwenPCM = SpeechPCM()
+            self.becomeReady(replaySeconds: 8.0, state: "running",
+                             detail: "未启用 Apple 流式预览，已使用 Qwen3-ASR 本机句末直出模式。")
+        }
+    }
+
+    private func installMemoryPressureMonitor() {
+        memoryPressureSource?.cancel()
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleCriticalMemoryPressure()
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    private func handleCriticalMemoryPressure() {
+        guard isQwenRequested, !qwenDegraded else { return }
+        qwenDegraded = true
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        for task in activeQwenTasks.values { task.cancel() }
+        activeQwenTasks.removeAll()
+        activeQwenTaskIDBySegment.removeAll()
+        flushUnrefinedPendingSegments()
+        let oldLease = qwenLiveLease
+        qwenLiveLease = nil
+        Task {
+            await QwenASRClient.shared.terminateImmediatelyForMemoryPressure()
+            if let oldLease { await QwenASRClient.shared.releaseLiveSessionLease(oldLease) }
+        }
+        if qwenDualPassActive, apple != nil {
+            qwenDualPassActive = false
+            qwenPCM = nil
+            qwenRing.reset()
+            provider = "apple_local"
+            onEvent("asr.status", "apple_local", "degraded", "memory_pressure",
+                    "系统内存紧张，已自动切回 Apple 中文识别，录音不受影响。", nil)
+        } else {
+            qwenStandaloneVAD = false
+            qwenPCM = nil
+            qwenRing.reset()
+            invalidate()
+            pause(code: "memory_pressure", detail: "系统内存严重不足，已释放本机高精度模型，录音继续保存。")
+        }
+    }
+
+    private func becomeReady(replaySeconds: Double, state: String, detail: String? = nil) {
         let replayFloor = max(confirmedThroughMS, accountedThroughMS)
         let retainedStart = max(0, capturedFrames - Int(replaySeconds * captureRate))
         let floorFrame = Int((Double(replayFloor) * captureRate / 1000).rounded(.up))
         nextFrame = min(capturedFrames, max(floorFrame, retainedStart, tail.first?.start ?? 0))
         generationOriginMS = milliseconds(nextFrame)
+        qwenRing.reset()
+        vadSpeechStartSample = nil
+        vadVoicedSamples = 0
+        vadSilenceSamples = 0
         gap(from: replayFloor, to: generationOriginMS, code: "speech_replay_window")
         ready = true
-        onEvent("asr.status", provider, state, nil, nil, nil)
+        onEvent("asr.status", provider, state, nil, detail, nil)
         schedulePump()
     }
 
@@ -258,9 +487,19 @@ final class LiveCaptureRecognition {
             let samples = try cloudPCM.samples(buffer)
             if !samples.isEmpty { try cloud.append(SpeechPCM.bytes(samples)) }
         } else if let apple {
+            if qwenDualPassActive, !qwenDegraded, let qwenPCM {
+                let samples16k = try qwenPCM.samples(buffer)
+                if !samples16k.isEmpty { qwenRing.append(samples16k) }
+            }
             guard let audio = applePCM.convert(buffer, to: apple.format) else { throw AudioCoreError.conversionFailed }
             try apple.append(audio)
             scheduleAppleFinalize(apple, length: Double(audio.frameLength) / audio.format.sampleRate, voiced: input.voiced)
+        } else if qwenStandaloneVAD, !qwenDegraded, let qwenPCM {
+            let samples16k = try qwenPCM.samples(buffer)
+            if !samples16k.isEmpty {
+                qwenRing.append(samples16k)
+                observeStandaloneVAD(samples16k, hardwareVoiced: input.voiced)
+            }
         }
         nextFrame = input.end
     }
@@ -292,11 +531,19 @@ final class LiveCaptureRecognition {
         guard !stopping, finalize == nil, voiceSeconds >= 0.25, let speechStartedAt else { return }
         // Leading silence never consumes the timeout for the next utterance.
         let elapsed = appendedSeconds - speechStartedAt
-        let hasSentencePunctuation = latestAppleText.last.map { "。！？；.!?;".contains($0) } ?? false
-        let pauseThreshold = hasSentencePunctuation ? Self.punctuationPauseSeconds : Self.speechPauseSeconds
-        let reachedPause = silenceSeconds >= pauseThreshold && elapsed >= 1.5
-        let reachedLimit = elapsed >= Self.maximumUnfinalizedSeconds
-        guard reachedPause || reachedLimit else { return }
+        if qwenDualPassActive && !qwenDegraded {
+            guard QwenASRClient.shouldFinalizeDualPassUtterance(
+                latestText: latestAppleText,
+                elapsed: elapsed,
+                silenceSeconds: silenceSeconds
+            ) else { return }
+        } else {
+            let hasSentencePunctuation = latestAppleText.last.map { "。！？；.!?;".contains($0) } ?? false
+            let pauseThreshold = hasSentencePunctuation ? Self.punctuationPauseSeconds : Self.speechPauseSeconds
+            let reachedPause = silenceSeconds >= pauseThreshold && elapsed >= 1.5
+            let reachedLimit = elapsed >= Self.maximumUnfinalizedSeconds
+            guard reachedPause || reachedLimit else { return }
+        }
         self.speechStartedAt = nil
         voiceSeconds = 0
         silenceSeconds = 0
@@ -314,26 +561,391 @@ final class LiveCaptureRecognition {
     }
 
     private func emit(_ change: TranscriptChange) {
-        let value = TranscriptChange(type: change.type, segmentID: "asr\(generation)-\(change.segmentID)",
+        let fullID = "asr\(generation)-\(change.segmentID)"
+        if refinedQwenSegments.contains(fullID), change.type != "transcript.retracted" {
+            return
+        }
+        let isDualPassFinal = qwenDualPassActive && !qwenDegraded && change.type == "transcript.final"
+        let pass1Code: String? = isDualPassFinal ? "pending_refinement" : change.code
+        let value = TranscriptChange(type: change.type, segmentID: fullID,
                                      revision: change.revision, supersedesRevision: change.supersedesRevision,
                                      text: String(String.UnicodeScalarView(change.text.unicodeScalars.prefix(4500))),
                                      startMS: generationOriginMS + change.startMS,
-                                     endMS: min(milliseconds(capturedFrames), generationOriginMS + change.endMS))
+                                     endMS: min(milliseconds(capturedFrames), generationOriginMS + change.endMS),
+                                     code: pass1Code)
         guard value.startMS <= value.endMS else { return }
-        if provider == "apple_local" {
-            if value.type == "transcript.interim" { latestAppleText = value.text }
-            if value.type == "transcript.final" || value.type == "transcript.retracted" { latestAppleText = "" }
+        if provider == "apple_local" || qwenDualPassActive {
+            if value.type == "transcript.interim" {
+                latestAppleText = value.text
+            }
+            if value.type == "transcript.final" || value.type == "transcript.retracted" {
+                latestAppleText = ""
+            }
         }
         if value.type == "transcript.interim" {
             open[value.segmentID] = value
         } else {
             open.removeValue(forKey: value.segmentID)
+            if value.type == "transcript.retracted" {
+                pendingQwenSegments.removeValue(forKey: value.segmentID)
+                if let oldTaskID = activeQwenTaskIDBySegment.removeValue(forKey: value.segmentID) {
+                    activeQwenTasks.removeValue(forKey: oldTaskID)?.cancel()
+                }
+            }
             if value.type == "transcript.final", value.endMS > confirmedThroughMS {
                 confirmedThroughMS = value.endMS
                 retryAttempts = 0
             }
         }
-        onChange(value, provider)
+        let emitProvider = qwenDualPassActive ? "apple_local" : provider
+        let delivered = deliverChange(value, provider: emitProvider)
+
+        if isDualPassFinal {
+            scheduleQwenPass2Refinement(pass1: delivered, relativeStartMS: change.startMS, relativeEndMS: change.endMS)
+        }
+    }
+
+    @discardableResult
+    private func deliverChange(_ raw: TranscriptChange, provider outProvider: String) -> TranscriptChange {
+        let existing = emittedRevisions[raw.segmentID]
+        let prior = existing ?? 0
+        let nextRevision = max(raw.revision, prior + 1)
+        let supersedes = prior > 0 ? prior : raw.supersedesRevision
+        if existing == nil {
+            emittedRevisionOrder.append(raw.segmentID)
+        }
+        emittedRevisions[raw.segmentID] = nextRevision
+        if emittedRevisionOrder.count > 1024 {
+            let dropCount = 512
+            for key in emittedRevisionOrder.prefix(dropCount) where key != raw.segmentID {
+                emittedRevisions.removeValue(forKey: key)
+            }
+            emittedRevisionOrder.removeFirst(min(dropCount, emittedRevisionOrder.count))
+            if emittedRevisions[raw.segmentID] == nil {
+                emittedRevisions[raw.segmentID] = nextRevision
+                emittedRevisionOrder.append(raw.segmentID)
+            }
+        }
+        let adjusted = TranscriptChange(
+            type: raw.type,
+            segmentID: raw.segmentID,
+            revision: nextRevision,
+            supersedesRevision: supersedes,
+            text: raw.text,
+            startMS: raw.startMS,
+            endMS: raw.endMS,
+            code: raw.code
+        )
+        onChange(adjusted, outProvider)
+        return adjusted
+    }
+
+    private func markQwenSegmentRefined(_ segmentID: String) {
+        let (inserted, _) = refinedQwenSegments.insert(segmentID)
+        if inserted {
+            refinedQwenOrder.append(segmentID)
+        }
+        if refinedQwenOrder.count > 1024 {
+            let dropCount = 512
+            for key in refinedQwenOrder.prefix(dropCount) where key != segmentID {
+                refinedQwenSegments.remove(key)
+            }
+            refinedQwenOrder.removeFirst(min(dropCount, refinedQwenOrder.count))
+            if !refinedQwenSegments.contains(segmentID) {
+                refinedQwenSegments.insert(segmentID)
+                refinedQwenOrder.append(segmentID)
+            }
+        }
+    }
+
+    private func scheduleQwenPass2Refinement(pass1: TranscriptChange, relativeStartMS: Int, relativeEndMS: Int) {
+        if let oldTaskID = activeQwenTaskIDBySegment.removeValue(forKey: pass1.segmentID) {
+            activeQwenTasks.removeValue(forKey: oldTaskID)?.cancel()
+        }
+        let rawSpanMS = relativeEndMS - relativeStartMS
+        let coreChars = pass1.text.trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if rawSpanMS < 240 || (rawSpanMS < 420 && coreChars.count <= 1) {
+            deliverChange(TranscriptChange(
+                type: "transcript.final", segmentID: pass1.segmentID, revision: pass1.revision + 1,
+                supersedesRevision: pass1.revision, text: pass1.text, startMS: pass1.startMS,
+                endMS: pass1.endMS, code: "fallback_unrefined"
+            ), provider: "apple_local")
+            return
+        }
+        let relStart = max(0, relativeStartMS - 150)
+        let relEnd = max(relStart + 120, relativeEndMS + 150)
+        let earliestRingSample = max(0, qwenRing.totalSamples - qwenRing.capacity)
+        guard relStart * 16 >= earliestRingSample,
+              let samples = qwenRing.slice(startSample: relStart * 16, endSample: relEnd * 16),
+              samples.count >= 1_600 else {
+            deliverChange(TranscriptChange(
+                type: "transcript.final", segmentID: pass1.segmentID, revision: pass1.revision + 1,
+                supersedesRevision: pass1.revision, text: pass1.text, startMS: pass1.startMS,
+                endMS: pass1.endMS, code: "fallback_unrefined"
+            ), provider: "apple_local")
+            return
+        }
+        let expectedRevision = pass1.revision
+        pendingQwenSegments[pass1.segmentID] = pass1
+        let hotwords = QwenASRClient.mergedSegmentHotwords(
+            base: speech?.hotwords ?? [],
+            applePass1Text: pass1.text,
+            limit: 40,
+            maxUTF8Bytes: 400
+        )
+        let sliceDurationMS = relEnd - relStart
+        let liveMaxTokens = max(48, min(384, Int((Double(sliceDurationMS) / 1000.0 * 14.0).rounded(.up)) + 32))
+        let token = generation
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer {
+                self?.activeQwenTasks.removeValue(forKey: taskID)
+                if self?.activeQwenTaskIDBySegment[pass1.segmentID] == taskID {
+                    self?.activeQwenTaskIDBySegment.removeValue(forKey: pass1.segmentID)
+                }
+            }
+            do {
+                let responseText = try await QwenTempWAV.withTempWAV(samples) { wavURL in
+                    let req = QwenTranscribeRequest(
+                        audioURL: wavURL,
+                        hotwords: hotwords,
+                        referenceText: pass1.text,
+                        maxTokens: liveMaxTokens,
+                        priority: .liveRefinement,
+                        timeoutSeconds: 12.0
+                    )
+                    return try await QwenASRClient.shared.transcribe(req).text
+                }
+                guard let self, !Task.isCancelled, self.generation == token else { return }
+                guard let currentPass1 = self.pendingQwenSegments[pass1.segmentID],
+                      currentPass1.revision == expectedRevision else { return }
+                self.pendingQwenSegments.removeValue(forKey: pass1.segmentID)
+                let trimmed = String(String.UnicodeScalarView(
+                    responseText.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.prefix(4500)
+                ))
+                if Self.isValidQwenRefinement(rawAppleText: currentPass1.text, refinedText: trimmed, durationMS: sliceDurationMS) {
+                    self.markQwenSegmentRefined(currentPass1.segmentID)
+                    self.deliverChange(TranscriptChange(
+                        type: "transcript.final", segmentID: currentPass1.segmentID,
+                        revision: currentPass1.revision + 1, supersedesRevision: currentPass1.revision,
+                        text: trimmed, startMS: currentPass1.startMS, endMS: currentPass1.endMS,
+                        code: "refined"
+                    ), provider: "qwen_local")
+                } else {
+                    self.deliverChange(TranscriptChange(
+                        type: "transcript.final", segmentID: currentPass1.segmentID,
+                        revision: currentPass1.revision + 1, supersedesRevision: currentPass1.revision,
+                        text: currentPass1.text, startMS: currentPass1.startMS, endMS: currentPass1.endMS,
+                        code: "fallback_unrefined"
+                    ), provider: "apple_local")
+                }
+            } catch {
+                guard let self, self.generation == token else { return }
+                if let currentPass1 = self.pendingQwenSegments[pass1.segmentID],
+                   currentPass1.revision == expectedRevision {
+                    self.pendingQwenSegments.removeValue(forKey: pass1.segmentID)
+                    self.deliverChange(TranscriptChange(
+                        type: "transcript.final", segmentID: currentPass1.segmentID,
+                        revision: currentPass1.revision + 1, supersedesRevision: currentPass1.revision,
+                        text: currentPass1.text, startMS: currentPass1.startMS, endMS: currentPass1.endMS,
+                        code: "fallback_unrefined"
+                    ), provider: "apple_local")
+                }
+            }
+        }
+        activeQwenTasks[taskID] = task
+        activeQwenTaskIDBySegment[pass1.segmentID] = taskID
+    }
+
+    private func observeStandaloneVAD(_ samples: [Int16], hardwareVoiced: Bool) {
+        var sumSquares: Double = 0
+        for s in samples {
+            let norm = Double(s) / 32768.0
+            sumSquares += norm * norm
+        }
+        let rms = sqrt(sumSquares / Double(max(1, samples.count)))
+        let voiced = hardwareVoiced || rms >= 0.008
+        let endSample = qwenRing.totalSamples
+        if voiced {
+            if vadSpeechStartSample == nil {
+                vadSpeechStartSample = max(0, endSample - samples.count)
+            }
+            vadVoicedSamples += samples.count
+            vadSilenceSamples = 0
+        } else if vadSpeechStartSample != nil {
+            vadSilenceSamples += samples.count
+        }
+        if vadVoicedSamples < 4_000 {
+            if vadSilenceSamples >= 12_000 {
+                vadSpeechStartSample = nil
+                vadVoicedSamples = 0
+                vadSilenceSamples = 0
+            }
+            return
+        }
+        guard !stopping, let startSample = vadSpeechStartSample else { return }
+        let totalSpan = endSample - startSample
+        let reachedPause = vadSilenceSamples >= 10_400 && totalSpan >= 16_000
+        let reachedMax = totalSpan >= 176_000
+        guard reachedPause || reachedMax else { return }
+        dispatchStandaloneVADUtterance(startSample: startSample, endSample: endSample)
+    }
+
+    private func flushStandaloneVADIfNeeded() {
+        guard qwenStandaloneVAD, !qwenDegraded, let startSample = vadSpeechStartSample, vadVoicedSamples >= 2_400 else {
+            vadSpeechStartSample = nil
+            vadVoicedSamples = 0
+            vadSilenceSamples = 0
+            return
+        }
+        dispatchStandaloneVADUtterance(startSample: startSample, endSample: qwenRing.totalSamples)
+    }
+
+    private func dispatchStandaloneVADUtterance(startSample: Int, endSample: Int) {
+        vadSpeechStartSample = nil
+        vadVoicedSamples = 0
+        vadSilenceSamples = 0
+        let paddedStart = max(0, startSample - 2_400)
+        let earliestSample = max(0, qwenRing.totalSamples - qwenRing.capacity)
+        if paddedStart < earliestSample {
+            let droppedStartMS = generationOriginMS + Int((Double(paddedStart) * 1000.0 / Double(SpeechPCM.rate)).rounded())
+            let retainedStartMS = generationOriginMS + Int((Double(earliestSample) * 1000.0 / Double(SpeechPCM.rate)).rounded())
+            gap(from: droppedStartMS, to: retainedStartMS, code: "qwen_vad_ring_evicted")
+        }
+        let effectiveStart = max(earliestSample, paddedStart)
+        guard let samples = qwenRing.slice(startSample: effectiveStart, endSample: endSample),
+              samples.count >= 2_400 else { return }
+        vadSegmentCounter += 1
+        let segID = "asr\(generation)-qvad\(vadSegmentCounter)"
+        let absStartMS = generationOriginMS + Int((Double(effectiveStart) * 1000.0 / Double(SpeechPCM.rate)).rounded())
+        let absEndMS = min(milliseconds(capturedFrames),
+                           generationOriginMS + Int((Double(endSample) * 1000.0 / Double(SpeechPCM.rate)).rounded()))
+        guard absStartMS <= absEndMS else { return }
+        let hotwords = speech?.hotwords ?? []
+        let token = generation
+        let taskID = UUID()
+        let task = Task { @MainActor [weak self] in
+            defer { self?.activeQwenTasks.removeValue(forKey: taskID) }
+            do {
+                let responseText = try await QwenTempWAV.withTempWAV(samples) { wavURL in
+                    let req = QwenTranscribeRequest(
+                        audioURL: wavURL,
+                        hotwords: hotwords,
+                        priority: .liveRefinement,
+                        timeoutSeconds: 15.0
+                    )
+                    return try await QwenASRClient.shared.transcribe(req).text
+                }
+                guard let self, !Task.isCancelled, self.generation == token else { return }
+                let trimmed = String(String.UnicodeScalarView(
+                    responseText.trimmingCharacters(in: .whitespacesAndNewlines).unicodeScalars.prefix(4500)
+                ))
+                guard !trimmed.isEmpty, !Self.hasDegenerateRepetition(trimmed) else {
+                    if absEndMS > self.accountedThroughMS {
+                        self.accountedThroughMS = absEndMS
+                    }
+                    return
+                }
+                if absEndMS > self.confirmedThroughMS {
+                    self.confirmedThroughMS = absEndMS
+                }
+                self.deliverChange(TranscriptChange(
+                    type: "transcript.final", segmentID: segID, revision: 1, supersedesRevision: nil,
+                    text: trimmed, startMS: absStartMS, endMS: absEndMS, code: "refined"
+                ), provider: "qwen_local")
+            } catch {
+                guard let self, self.generation == token else { return }
+                self.gap(from: absStartMS, to: absEndMS, code: "qwen_vad_dropped")
+                return
+            }
+        }
+        activeQwenTasks[taskID] = task
+    }
+
+    private func flushUnrefinedPendingSegments() {
+        guard !pendingQwenSegments.isEmpty else { return }
+        let remaining = pendingQwenSegments.values.sorted { $0.startMS < $1.startMS }
+        pendingQwenSegments.removeAll()
+        for seg in remaining {
+            deliverChange(TranscriptChange(
+                type: "transcript.final", segmentID: seg.segmentID,
+                revision: seg.revision + 1, supersedesRevision: seg.revision,
+                text: seg.text, startMS: seg.startMS, endMS: seg.endMS,
+                code: "fallback_unrefined"
+            ), provider: "apple_local")
+        }
+    }
+
+    private func drainQwenTasks(until deadline: ContinuousClock.Instant) async {
+        guard !activeQwenTasks.isEmpty else { return }
+        let now = clock.now
+        guard now < deadline else {
+            for task in activeQwenTasks.values { task.cancel() }
+            activeQwenTasks.removeAll()
+            activeQwenTaskIDBySegment.removeAll()
+            flushUnrefinedPendingSegments()
+            return
+        }
+        let comps = now.duration(to: deadline).components
+        let remainingSec = max(0.2, Double(comps.seconds) + Double(comps.attoseconds) / 1e18)
+        let tailKeep = qwenStandaloneVAD ? 6 : 2
+        await QwenASRClient.shared.drainLiveRefinements(maxTailItems: tailKeep, timeoutSeconds: min(6.0, remainingSec))
+        let tasksSnapshot = Array(activeQwenTasks.values)
+        let waiter = Task { @MainActor in
+            for t in tasksSnapshot { await t.value }
+        }
+        let timer = Task { [clock] in
+            try? await clock.sleep(until: deadline)
+            waiter.cancel()
+        }
+        await waiter.value
+        timer.cancel()
+        for task in activeQwenTasks.values { task.cancel() }
+        activeQwenTasks.removeAll()
+        activeQwenTaskIDBySegment.removeAll()
+        flushUnrefinedPendingSegments()
+    }
+
+    static func isValidQwenRefinement(rawAppleText: String, refinedText: String, durationMS: Int) -> Bool {
+        let trimmed = refinedText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let seconds = max(0.5, Double(max(1, durationMS)) / 1000.0)
+        let maxAllowedChars = max(rawAppleText.count * 3 + 16, Int((seconds * 15.0).rounded(.up)) + 24)
+        if trimmed.count > maxAllowedChars { return false }
+        if hasDegenerateRepetition(trimmed) && !hasDegenerateRepetition(rawAppleText) {
+            return false
+        }
+        return true
+    }
+
+    static func hasDegenerateRepetition(_ text: String) -> Bool {
+        let chars = Array(text)
+        guard chars.count >= 14 else { return false }
+        var singleRun = 1
+        for i in 1..<chars.count {
+            if chars[i] == chars[i - 1] {
+                singleRun += 1
+                if singleRun >= 8 { return true }
+            } else {
+                singleRun = 1
+            }
+        }
+        for unitLen in 2...6 {
+            guard chars.count >= unitLen * 5 else { continue }
+            var consecutiveMatches = 1
+            var idx = unitLen
+            while idx + unitLen <= chars.count {
+                if chars[idx..<(idx + unitLen)] == chars[(idx - unitLen)..<idx] {
+                    consecutiveMatches += 1
+                    if consecutiveMatches >= 5 { return true }
+                    idx += unitLen
+                } else {
+                    consecutiveMatches = 1
+                    idx += 1
+                }
+            }
+        }
+        return false
     }
 
     private func report(_ error: CloudSpeechError) {
@@ -355,10 +967,20 @@ final class LiveCaptureRecognition {
         pump?.cancel(); pump = nil
         results?.cancel(); results = nil
         finalize?.cancel(); finalize = nil
+        memoryPressureSource?.cancel(); memoryPressureSource = nil
+        for task in activeQwenTasks.values { task.cancel() }
+        activeQwenTasks.removeAll()
+        activeQwenTaskIDBySegment.removeAll()
+        flushUnrefinedPendingSegments()
+        if let leaseID = qwenLiveLease {
+            qwenLiveLease = nil
+            Task { await QwenASRClient.shared.releaseLiveSessionLease(leaseID) }
+        }
+        let retractProvider = qwenDualPassActive ? "apple_local" : provider
         for change in open.values.sorted(by: { $0.startMS < $1.startMS }) {
-            onChange(TranscriptChange(type: "transcript.retracted", segmentID: change.segmentID,
-                                      revision: change.revision + 1, supersedesRevision: change.revision,
-                                      text: "", startMS: change.startMS, endMS: change.endMS), provider)
+            deliverChange(TranscriptChange(type: "transcript.retracted", segmentID: change.segmentID,
+                                           revision: change.revision + 1, supersedesRevision: change.revision,
+                                           text: "", startMS: change.startMS, endMS: change.endMS), provider: retractProvider)
         }
         open.removeAll()
         if cancelSession {
@@ -368,6 +990,10 @@ final class LiveCaptureRecognition {
         cloud = nil
         cloudPCM = nil
         apple = nil
+        qwenPCM = nil
+        qwenDualPassActive = false
+        qwenStandaloneVAD = false
+        qwenRing.reset()
     }
 
     private func pause(code: String, detail: String? = nil) {
@@ -393,7 +1019,7 @@ final class LiveCaptureRecognition {
             // Allow a connection already in progress to finish opening within
             // this stop. No new connection is started during shutdown.
             while !ready, pausedCode == nil, clock.now < deadline,
-                  cloud != nil || (provider == "apple_local" && connecting != nil) {
+                  cloud != nil || ((provider == "apple_local" || isQwenRequested) && connecting != nil) {
                 do { try await clock.sleep(until: min(deadline, clock.now.advanced(by: .milliseconds(20)))) }
                 catch { break }
             }
@@ -412,15 +1038,35 @@ final class LiveCaptureRecognition {
                     completed = true
                 } catch { failureCode = CloudSpeechError.openNetwork(error).code }
             } else if let apple {
+                if qwenDualPassActive, !qwenDegraded, let qwenPCM, let tail16k = try? qwenPCM.drain(), !tail16k.isEmpty {
+                    qwenRing.append(tail16k)
+                }
                 completed = await finishApple(apple, deadline: deadline) && open.isEmpty && pausedCode == nil
                 if !completed { failureCode = pausedCode ?? "speech_finalization_incomplete" }
+                if isQwenRequested && !qwenDegraded {
+                    await drainQwenTasks(until: deadline)
+                }
+            } else if qwenStandaloneVAD {
+                if let qwenPCM, let tail16k = try? qwenPCM.drain(), !tail16k.isEmpty {
+                    qwenRing.append(tail16k)
+                }
+                flushStandaloneVADIfNeeded()
+                if !qwenDegraded {
+                    await drainQwenTasks(until: deadline)
+                }
+                completed = (pausedCode == nil)
             }
         }
         if !completed {
             gap(from: max(confirmedThroughMS, accountedThroughMS), to: milliseconds(capturedFrames),
                 code: failureCode ?? "speech_finalization_interrupted")
         }
+        let leaseToRelease = qwenLiveLease
+        qwenLiveLease = nil
         invalidate(cancelSession: !completed)
+        if let leaseToRelease {
+            await QwenASRClient.shared.releaseLiveSessionLease(leaseToRelease)
+        }
         tail.removeAll()
     }
 

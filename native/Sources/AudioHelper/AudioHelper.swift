@@ -201,7 +201,11 @@ private final class Host {
                     }
                 } else { outbox = nil }
                 lease?.revoke()
-                lease = command.speech.map { _ in SpeechLease(seconds: remainingLease(command)) }
+                if let speech = command.speech, speech.provider != "qwen_local" && speech.provider != "apple_local" {
+                    lease = SpeechLease(seconds: remainingLease(command))
+                } else {
+                    lease = nil
+                }
                 startTask = Task { [self] in
                     guard !closing, !Task.isCancelled else { return }
                     do {
