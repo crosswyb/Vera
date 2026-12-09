@@ -1,0 +1,250 @@
+import { useEffect, useState } from 'react'
+import { ChevronRight } from 'lucide-react'
+import { GlassTabs } from '../liquid-glass'
+import { AudioSettingsTab } from './AudioSettingsTab'
+import { AiSettingsTab } from './AiSettingsTab'
+import { MemorySettingsTab } from './MemorySettingsTab'
+import { OutputSettingsTab } from './OutputSettingsTab'
+import { FeishuSettingsTab } from './FeishuSettingsTab'
+import { GeneralSettingsTab } from './GeneralSettingsTab'
+import type {
+  DensityPreference,
+  LayoutPreference,
+  NativeState,
+  ServiceSettingsResponse,
+  SettingsTabKey,
+  ThemePreference,
+} from '../../lib/types'
+
+export interface SettingsViewProps {
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  activeTab: SettingsTabKey
+  isOwner: boolean
+  nativeAvailable: boolean
+  nativeState: NativeState | null
+  effectiveTheme: 'light' | 'dark'
+  themePreference: ThemePreference
+  layoutPreference: LayoutPreference
+  densityPreference: DensityPreference
+  storageRefreshSeq: number
+  settings: ServiceSettingsResponse | null
+  onTabChange: (tab: SettingsTabKey) => void
+  onSettingsUpdated: (s: ServiceSettingsResponse) => void
+  onReloadSettings: () => Promise<void>
+  onThemePreferenceChange: (pref: ThemePreference) => void
+  onLayoutPreferenceChange: (pref: LayoutPreference) => void
+  onDensityPreferenceChange: (pref: DensityPreference) => void
+  onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
+  onOpenSummaryRevision: (meetingId: string, anchor?: string) => void
+}
+
+export function SettingsView(props: SettingsViewProps) {
+  const {
+    api,
+    activeTab,
+    isOwner,
+    nativeAvailable,
+    nativeState,
+    effectiveTheme,
+    settings,
+    onTabChange,
+    onSettingsUpdated,
+    onReloadSettings,
+  } = props
+
+  const [reloadError, setReloadError] = useState('')
+
+  useEffect(() => {
+    if (isOwner && !settings) {
+      void onReloadSettings().catch((e) =>
+        setReloadError(e instanceof Error ? e.message : '读取设置失败'),
+      )
+    }
+  }, [isOwner])
+
+  const liveProv = settings?.speech?.live_provider || 'apple_local'
+  const qwenReady = nativeState?.qwenModel?.status === 'installed'
+  const appleReady = nativeState?.modelState === 'installed'
+  const audioReady =
+    liveProv === 'qwen_local'
+      ? qwenReady
+      : liveProv === 'apple_local'
+        ? appleReady
+        : settings?.speech?.verification?.[liveProv]?.live?.status === 'passed'
+  const audioStateText = audioReady
+    ? liveProv === 'qwen_local'
+      ? 'Qwen3-ASR 已就绪'
+      : '已就绪'
+    : '待检查'
+  const modelConfigured = Boolean(settings?.capabilities?.model_enabled ?? (settings?.model?.enabled && settings?.model?.api_key_configured))
+  const searchConfigured = Boolean(
+    settings?.capabilities?.search_enabled ??
+      (settings?.search?.enabled && (settings?.search?.effective_key_configured || settings?.search?.api_key_configured)),
+  )
+  const modelStateText = modelConfigured ? '已启用' : '待配置'
+  const searchStateText = searchConfigured ? '已启用' : '待配置'
+
+  return (
+    <section
+      id="settings-view"
+      aria-labelledby="settings-title"
+      className="h-full min-h-0 overflow-y-auto vera-scroll px-7 py-6 bg-[var(--settings-canvas)]"
+    >
+      <div className="max-w-[820px] mx-auto space-y-5">
+        <header className="space-y-3">
+          <h1 id="settings-title" className="text-[22px] font-semibold text-[var(--text)]">
+            设置
+          </h1>
+          <GlassTabs
+            key={`settings-tabs-${effectiveTheme}-${isOwner}`}
+            aria-label="设置分类"
+            size="sm"
+            value={activeTab}
+            onValueChange={(v) => onTabChange(v)}
+            className="vera-glass-tabs w-full [&_[role=radio]]:flex-1"
+            highlightClassName="bg-white dark:bg-[#364156] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+            options={[
+                { value: 'start' as SettingsTabKey, label: '首次使用' },
+                { value: 'audio' as SettingsTabKey, label: '语音转写' },
+                { value: 'ai' as SettingsTabKey, label: '模型与搜索' },
+                ...(isOwner
+                  ? [
+                      { value: 'memory' as SettingsTabKey, label: '记忆' },
+                      { value: 'output' as SettingsTabKey, label: '输出样式' },
+                      { value: 'feishu' as SettingsTabKey, label: '飞书同步' },
+                    ]
+                  : []),
+              { value: 'general' as SettingsTabKey, label: '通用' },
+            ]}
+          />
+          {reloadError && <p className="text-[12.5px] text-[var(--danger)]">{reloadError}</p>}
+        </header>
+
+        {activeTab === 'start' && (
+          <div className="space-y-3">
+            <div>
+              <h2 className="text-[15.5px] font-semibold text-[var(--text)]">你想怎样使用真实交互？</h2>
+              <p className="text-[13px] text-[var(--muted)] mt-0.5">
+                只做转写，先检查本机中文模型即可；按需开启 AI 查证与飞书同步。
+              </p>
+            </div>
+            <div className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] overflow-hidden mac-settings-list">
+              {[
+                {
+                  tab: 'audio' as SettingsTabKey,
+                  title: '收听会议或导入录音',
+                  desc: '选择实时会议和音频文件的转写方式。支持 Apple 中文识别与 Qwen3-ASR 本机离线模型。',
+                  status: audioStateText,
+                  ready: audioReady,
+                },
+                {
+                  tab: 'ai' as SettingsTabKey,
+                  title: '识别问题、生成 AI 纪要',
+                  desc: '选择文字模型并测试连接，已有兼容配置可直接切换。',
+                  status: modelStateText,
+                  ready: modelConfigured,
+                },
+                {
+                  tab: 'ai' as SettingsTabKey,
+                  title: '为查证结果查找网页来源',
+                  desc: '配置 DeepSeek Search 或 Tavily，提供可核验原文的外部引用。',
+                  status: searchStateText,
+                  ready: searchConfigured,
+                },
+                ...(isOwner
+                  ? [
+                      {
+                        tab: 'feishu' as SettingsTabKey,
+                        title: '把查证结果发到飞书',
+                        desc: '连接本机飞书账号并选择云空间文件夹，可按需开启群聊提醒。',
+                        status: '按需开启',
+                        ready: false,
+                      },
+                    ]
+                  : []),
+              ].map((item) => (
+                <button
+                  key={item.title}
+                  type="button"
+                  onClick={() => onTabChange(item.tab)}
+                  className="w-full text-left px-4 py-3.5 hover:bg-[var(--nav-hover)] flex items-center justify-between gap-4 transition cursor-pointer"
+                >
+                  <div className="min-w-0">
+                    <div className="text-[14px] font-semibold text-[var(--text)]">{item.title}</div>
+                    <p className="text-[12.5px] text-[var(--muted)] mt-0.5">{item.desc}</p>
+                  </div>
+                  <span className="inline-flex items-center gap-1.5 shrink-0">
+                    <span
+                      className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
+                        item.ready
+                          ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                          : 'bg-[var(--panel)] text-[var(--muted)]'
+                      }`}
+                    >
+                      {item.status}
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-[var(--muted)]" />
+                  </span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'audio' && (
+          <AudioSettingsTab
+            api={api}
+            settings={settings}
+            isOwner={isOwner}
+            nativeAvailable={nativeAvailable}
+            nativeState={nativeState}
+            onSettingsUpdated={onSettingsUpdated}
+            onReload={onReloadSettings}
+          />
+        )}
+
+        {activeTab === 'ai' && (
+          <AiSettingsTab
+            api={api}
+            settings={settings}
+            isOwner={isOwner}
+            onSettingsUpdated={onSettingsUpdated}
+            onReload={onReloadSettings}
+          />
+        )}
+
+        {activeTab === 'memory' && isOwner && (
+          <MemorySettingsTab
+            api={api}
+            effectiveTheme={effectiveTheme}
+            onOpenTranscriptSource={props.onOpenTranscriptSource}
+            onOpenSummaryRevision={props.onOpenSummaryRevision}
+          />
+        )}
+
+        {activeTab === 'output' && isOwner && <OutputSettingsTab api={api} isOwner={isOwner} />}
+
+        {activeTab === 'feishu' && isOwner && <FeishuSettingsTab api={api} />}
+
+        {activeTab === 'general' && (
+          <GeneralSettingsTab
+            api={api}
+            isOwner={isOwner}
+            nativeAvailable={nativeAvailable}
+            nativeState={nativeState}
+            effectiveTheme={effectiveTheme}
+            settings={settings}
+            themePreference={props.themePreference}
+            layoutPreference={props.layoutPreference}
+            densityPreference={props.densityPreference}
+            storageRefreshSeq={props.storageRefreshSeq}
+            onThemePreferenceChange={props.onThemePreferenceChange}
+            onLayoutPreferenceChange={props.onLayoutPreferenceChange}
+            onDensityPreferenceChange={props.onDensityPreferenceChange}
+            onSettingsUpdated={onSettingsUpdated}
+          />
+        )}
+      </div>
+    </section>
+  )
+}

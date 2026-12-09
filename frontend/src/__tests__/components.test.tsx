@@ -1,0 +1,446 @@
+import { describe, expect, it, vi } from 'vitest'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
+import { DossierPane } from '../components/meeting/DossierPane'
+import { TranscriptPane } from '../components/meeting/TranscriptPane'
+import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
+import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
+import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
+import type {
+  MeetingRecord,
+  NativeState,
+  QuestionRecord,
+  ServiceSettingsResponse,
+  SummaryRevisionsResponse,
+} from '../lib/types'
+
+// Mock liquid-glass primitives so jsdom tests exercise real React business logic cleanly
+vi.mock('../components/liquid-glass', () => ({
+  GlassButton: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
+    <button {...props}>{children}</button>
+  ),
+  GlassTabs: ({
+    options,
+    value,
+    onValueChange,
+    'aria-label': ariaLabel,
+  }: {
+    options: Array<{ value: string; label: string }>
+    value: string
+    onValueChange: (v: string) => void
+    'aria-label'?: string
+  }) => (
+    <div role="tablist" aria-label={ariaLabel}>
+      {options.map((o) => (
+        <button
+          key={o.value}
+          role="tab"
+          aria-selected={o.value === value}
+          onClick={() => onValueChange(o.value)}
+        >
+          {o.label}
+        </button>
+      ))}
+    </div>
+  ),
+}))
+
+vi.mock('../components/liquid-glass/glass-dialog', () => ({
+  GlassDialog: ({ open, children }: { open: boolean; children: React.ReactNode }) =>
+    open ? <div role="dialog">{children}</div> : null,
+  GlassDialogContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  GlassDialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
+  GlassDialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
+  GlassDialogFooter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}))
+
+describe('MeetingFilesPane business invariants', () => {
+  it('shows manual 合成完整音频 button for legacy dual-track meeting and triggers POST callback', async () => {
+    const onMergeAudio = vi.fn().mockResolvedValue(undefined)
+    const onOpenFolder = vi.fn()
+    const meeting: MeetingRecord = {
+      id: 'm-legacy',
+      title: '双轨历史会议',
+      state: 'ended',
+      recordings: [
+        { id: 'r1', source: 'system', state: 'saved', duration_ms: 120000 },
+        { id: 'r2', source: 'microphone', state: 'saved', duration_ms: 118000 },
+      ],
+    }
+
+    render(
+      <MeetingFilesPane
+        meeting={meeting}
+        isOwner={true}
+        nativeAvailable={true}
+        previewKind={null}
+        previewTitle=""
+        previewContent={null}
+        previewLoading={false}
+        onOpenFolder={onOpenFolder}
+        onOpenPreview={vi.fn().mockResolvedValue(undefined)}
+        onClosePreview={vi.fn()}
+        onDownloadTranscript={vi.fn().mockResolvedValue(undefined)}
+        onRetryArchive={vi.fn().mockResolvedValue(undefined)}
+        onRegenerateSummary={vi.fn().mockResolvedValue(undefined)}
+        onMergeAudio={onMergeAudio}
+        onOpenRecording={vi.fn()}
+        onRetranscribeRecording={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenSummaryFeedback={vi.fn()}
+      />,
+    )
+
+    const mergeBtn = screen.getByRole('button', { name: '合成完整音频' })
+    fireEvent.click(mergeBtn)
+    await waitFor(() => expect(onMergeAudio).toHaveBeenCalledTimes(1))
+
+    // Open folder works even before files exist
+    fireEvent.click(screen.getByRole('button', { name: /打开文件夹/ }))
+    expect(onOpenFolder).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw', () => {
+  it('prefills original text, renders live diff, restores original, and saves PUT revision', async () => {
+    const originalText = '要求补充千问4 Max、GPT-5.4测试。'
+    const listing: SummaryRevisionsResponse = {
+      summary_version: 'a'.repeat(64),
+      points: [{ anchor: 'minutes-1', section: 'topics', text: originalText, revision: 0 }],
+      revisions: [],
+    }
+    const calls: Array<{ path: string; opts?: unknown }> = []
+    const api = vi.fn(async (path: string, opts?: unknown) => {
+      calls.push({ path, opts })
+      if (!opts) return listing
+      return { anchor: 'minutes-1', revision: 1 }
+    })
+    const onSaved = vi.fn()
+    const onOpenChange = vi.fn()
+
+    render(
+      <SummaryRevisionDialog
+        open={true}
+        onOpenChange={onOpenChange}
+        meetingId="m-1207"
+        api={api as never}
+        onSaved={onSaved}
+      />,
+    )
+
+    const textarea = await screen.findByLabelText('修订内容')
+    expect(textarea).toHaveValue(originalText)
+    expect(screen.getByText('未改动')).toBeInTheDocument()
+    const saveBtn = screen.getByRole('button', { name: '保存修订' })
+    expect(saveBtn).toBeDisabled()
+
+    // Edit text -> live diff updates & save enables
+    const edited = '要求补充千问4 Max、Claude 4.5测试。'
+    fireEvent.change(textarea, { target: { value: edited } })
+    expect(screen.getByText('已修改')).toBeInTheDocument()
+    expect(saveBtn).toBeEnabled()
+
+    // Restore original works
+    const restoreBtn = screen.getByRole('button', { name: /恢复原文/ })
+    fireEvent.click(restoreBtn)
+    expect(textarea).toHaveValue(originalText)
+    expect(saveBtn).toBeDisabled()
+
+    // Edit again and save
+    fireEvent.change(textarea, { target: { value: edited } })
+    fireEvent.click(saveBtn)
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+    expect(calls.some((c) => c.path.includes('/summary-revisions/minutes-1'))).toBe(true)
+  })
+})
+
+
+describe('P0 backend contract regressions (nested result, delete confirmation, revised summary withdraw)', () => {
+  it('renders nested question.result brief, answer, claims, sources, and error_details in DossierPane', () => {
+    const q: QuestionRecord = {
+      id: 'q-nested',
+      version: 2,
+      title: '验收口径按工单还是请求数？',
+      state: 'completed',
+      artifact_id: 'doc-1',
+      result: {
+        evidence_status: 'supported',
+        brief: {
+          short_answer: '按唯一工单编号统计，同一工单多次重试计为一单。',
+          key_points: [{ text: '见《试点验收方案》§3.2' }],
+        },
+        answer: '正式口径以唯一工单编号作为分母。',
+        claims: [{ text: '唯一工单口径', source_id: 's1', quote: '以唯一工单编号作为统计单位' }],
+        sources: [{ id: 's1', title: '试点验收方案 v2.4', url: 'https://example.com/spec' }],
+      },
+      memory_used: [{ id: 'mem-1', subject: '试点验收', key: '分母口径', text: '按唯一工单计' }],
+    }
+
+    render(
+      <DossierPane
+        question={q}
+        document={null}
+        documentContent={null}
+        documentLoading={false}
+        detailTab="answer"
+        showBackButton={false}
+        effectiveTheme="light"
+        serverOffsetMs={0}
+        nowMs={Date.now()}
+        onBack={vi.fn()}
+        onDetailTabChange={vi.fn()}
+        onLocateSegment={vi.fn()}
+        onInspectTranscriptSource={vi.fn()}
+        onQuestionAction={vi.fn().mockResolvedValue(undefined)}
+        onEditQuestion={vi.fn()}
+        onSetPublicQuery={vi.fn()}
+        onMemoryEntryAction={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText(/按唯一工单编号统计/)).toBeInTheDocument()
+    expect(screen.getByText(/正式口径以唯一工单编号作为分母/)).toBeInTheDocument()
+    expect(screen.getByText(/以唯一工单编号作为统计单位/)).toBeInTheDocument()
+    expect(screen.getByText('有来源支持')).toBeInTheDocument()
+  })
+
+  it('DeleteMeetingDialog sends meeting id as confirmation and displays real deletion counts', async () => {
+    const meeting: MeetingRecord = { id: 'wb-del-123', title: '待删除会议', state: 'ended' }
+    const fetchDeletionPreview = vi.fn().mockResolvedValue({
+      id: 'wb-del-123',
+      file_count: 5,
+      question_count: 2,
+      segment_count: 14,
+      audio_busy: false,
+    })
+    const onDelete = vi.fn().mockResolvedValue(undefined)
+
+    render(
+      <DeleteMeetingDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        meeting={meeting}
+        fetchDeletionPreview={fetchDeletionPreview}
+        onDelete={onDelete}
+      />,
+    )
+
+    expect(await screen.findByText(/14 条转写.*2 个查证问题.*5 份/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '删除会议及全部文件' }))
+    await waitFor(() => expect(onDelete).toHaveBeenCalledWith('wb-del-123', 'wb-del-123'))
+  })
+
+  it('SummaryRevisionDialog lists already-revised anchors so user can edit or withdraw them', async () => {
+    const listing: SummaryRevisionsResponse = {
+      summary_version: 'b'.repeat(64),
+      points: [],
+      revisions: [
+        {
+          anchor: 'minutes-abcdef1234567890abcdef12',
+          revision: 1,
+          section: 'topics',
+          text: '已修订后的讨论要点',
+          current_basis: true,
+        },
+      ],
+    }
+    const api = vi.fn(async (_path: string, opts?: { method?: string }) => {
+      if (!opts) return listing
+      return { withdrawn: true }
+    })
+    const onSaved = vi.fn()
+
+    render(
+      <SummaryRevisionDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        meetingId="m-rev"
+        api={api as never}
+        onSaved={onSaved}
+      />,
+    )
+
+    const textarea = await screen.findByLabelText('修订内容')
+    expect(textarea).toHaveValue('已修订后的讨论要点')
+    fireEvent.click(screen.getByRole('button', { name: '撤回修订' }))
+    await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
+  })
+
+  it('renders Qwen3-ASR lifecycle states without 本机高精度 suffix and saves pure-local provider switches cleanly', async () => {
+    const baseSettings: ServiceSettingsResponse = {
+      revision: 1,
+      editable: true,
+      speech: {
+        live_provider: 'apple_local',
+        file_provider: 'apple_local',
+        fallback_to_apple: true,
+        providers: { dashscope: {}, deepseek: {} },
+        verification: { dashscope: {}, deepseek: {} },
+      },
+    }
+    const downloadingNative: NativeState = {
+      ready: true,
+      modelState: 'installed',
+      fileModelState: 'installed',
+      qwenModel: {
+        status: 'downloading',
+        supportedArchitecture: true,
+        downloadedBytes: 1233928251,
+        totalBytes: 2467856503,
+        speedBytesPerSec: 41943040,
+        activeSourceLabel: '国内加速镜像',
+      },
+    }
+
+    const savedBodies: Array<Record<string, unknown>> = []
+    const api = vi.fn(async (_path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (opts?.method === 'PUT' && opts.body) {
+        savedBodies.push(opts.body)
+        return {
+          ...baseSettings,
+          revision: 2,
+          speech: {
+            ...baseSettings.speech,
+            live_provider: String(opts.body.live_provider),
+            file_provider: String(opts.body.file_provider),
+          },
+        }
+      }
+      return baseSettings
+    })
+
+    const { rerender, container } = render(
+      <AudioSettingsTab
+        api={api as never}
+        settings={baseSettings}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={downloadingNative}
+        onSettingsUpdated={vi.fn()}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText('Qwen3-ASR')).toBeInTheDocument()
+    expect(container.textContent).not.toContain('本机高精度')
+    expect(screen.getByText(/1\.23 GB \/ 2\.47 GB \(50%\).*40\.0 MB\/s.*国内加速镜像/)).toBeInTheDocument()
+
+    const installedNative: NativeState = {
+      ...downloadingNative,
+      qwenModel: {
+        status: 'installed',
+        supportedArchitecture: true,
+        downloadedBytes: 2467856503,
+        totalBytes: 2467856503,
+        probe: {
+          status: 'passed',
+          elapsedMS: 474,
+          peakMemoryMB: 3490,
+          text: '真实交互语音转写完整识别',
+        },
+      },
+    }
+
+    rerender(
+      <AudioSettingsTab
+        api={api as never}
+        settings={baseSettings}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={installedNative}
+        onSettingsUpdated={vi.fn()}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText(/自检通过 · 474 ms · 峰值 3490 MB/)).toBeInTheDocument()
+    const liveSelect = screen.getByLabelText('实时会议') as HTMLSelectElement
+    fireEvent.change(liveSelect, { target: { value: 'qwen_local' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存并使用' }))
+
+    await waitFor(() => expect(savedBodies.length).toBe(1))
+    expect(savedBodies[0].live_provider).toBe('qwen_local')
+    expect('provider' in savedBodies[0]).toBe(false)
+  })
+
+  it('renders dual-pass pending_refinement, disputed segments, and PR #43 local failure diagnostics', () => {
+    render(
+      <TranscriptPane
+        meeting={{ id: 'm1', title: '评审会', state: 'active' }}
+        effectiveTheme="light"
+        segments={[
+          {
+            id: 's1',
+            segment_id: 's1',
+            revision: 1,
+            source: 'microphone',
+            text: '我们先看海若大模型推理吞吐指标。',
+            asr_state: 'pending_refinement',
+          },
+          {
+            id: 's2',
+            segment_id: 's2',
+            revision: 2,
+            source: 'system',
+            text: '吞吐按每秒 token 计。',
+            transcript_disputed: true,
+          },
+        ]}
+        questions={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest={true}
+        focusedSegmentId={null}
+        selectedQuestionId={null}
+        isListening={true}
+        onFollowLatestChange={vi.fn()}
+        onLoadOlder={vi.fn()}
+        onReturnToLatest={vi.fn()}
+        onInspectSegment={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+        onOpenQuestionFromComposer={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('精修中')).toBeInTheDocument()
+    expect(screen.getByText('转写有分歧 · 查看依据')).toBeInTheDocument()
+
+    render(
+      <DossierPane
+        question={{
+          id: 'q-stale',
+          version: 3,
+          title: '推理延迟上限是多少？',
+          state: 'failed',
+          stage: 'context_invalid',
+          error_details: {
+            label: '发言依据已更正',
+            message: '查证期间相关原话连续更新，已停止自动重查。',
+            suggestion: '确认最新转写稳定后，可手动重试此问题。',
+          },
+        }}
+        document={null}
+        documentContent={null}
+        documentLoading={false}
+        detailTab="answer"
+        showBackButton={false}
+        effectiveTheme="light"
+        serverOffsetMs={0}
+        nowMs={Date.now()}
+        onBack={vi.fn()}
+        onDetailTabChange={vi.fn()}
+        onLocateSegment={vi.fn()}
+        onInspectTranscriptSource={vi.fn()}
+        onQuestionAction={vi.fn().mockResolvedValue(undefined)}
+        onEditQuestion={vi.fn()}
+        onSetPublicQuery={vi.fn()}
+        onMemoryEntryAction={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText('发言依据已更正')).toBeInTheDocument()
+    expect(screen.getByText('查证期间相关原话连续更新，已停止自动重查。')).toBeInTheDocument()
+  })
+})

@@ -1,0 +1,115 @@
+export class ApiError extends Error {
+  status: number
+  details: Record<string, unknown>
+
+  constructor(message: string, status: number, details: Record<string, unknown> = {}) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+    this.details = details
+  }
+}
+
+export interface ApiRequestOptions {
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
+  body?: unknown
+  etag?: string
+  signal?: AbortSignal
+  token?: string
+}
+
+export interface ApiClientConfig {
+  getToken: () => string
+  getAuthGeneration: () => number
+  onUnauthorized?: (generation: number) => void
+}
+
+const MAX_ETAG_ENTRIES = 160
+const etagCache = new Map<string, { etag: string; data: unknown }>()
+
+function setEtagEntry(key: string, value: { etag: string; data: unknown }) {
+  if (etagCache.has(key)) etagCache.delete(key)
+  etagCache.set(key, value)
+  if (etagCache.size > MAX_ETAG_ENTRIES) {
+    const oldest = etagCache.keys().next().value
+    if (oldest !== undefined) etagCache.delete(oldest)
+  }
+}
+
+export function clearApiEtagCache() {
+  etagCache.clear()
+}
+
+export function createApiClient(config: ApiClientConfig) {
+  return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
+    const token = opts.token ?? config.getToken()
+    const generation = config.getAuthGeneration()
+    const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
+    const headers: Record<string, string> = {}
+    if (token) {
+      headers.Authorization = `Bearer ${token}`
+    }
+    if (method !== 'GET') {
+      headers['Content-Type'] = 'application/json'
+    } else if (opts.etag) {
+      headers['If-None-Match'] = opts.etag
+    } else {
+      const cached = etagCache.get(`${token}:${path}`)
+      if (cached) {
+        headers['If-None-Match'] = cached.etag
+      }
+    }
+
+    const init: RequestInit = {
+      method,
+      headers,
+      signal: opts.signal,
+      credentials: 'same-origin',
+    }
+    if (method !== 'GET') {
+      init.body = JSON.stringify(opts.body === undefined ? {} : opts.body)
+    }
+
+    const res = await fetch(path, init)
+    if (res.status === 304) {
+      const cached = etagCache.get(`${token}:${path}`)
+      if (cached) return cached.data as T
+    }
+    if (res.status === 401) {
+      config.onUnauthorized?.(generation)
+      let message = '访问凭证无效或已过期'
+      try {
+        const err = (await res.json()) as { error?: string }
+        if (err?.error) message = err.error
+      } catch {
+        // ignore JSON parse failure
+      }
+      throw new ApiError(message, 401)
+    }
+
+    let payload: unknown = null
+    const text = await res.text()
+    if (text) {
+      try {
+        payload = JSON.parse(text)
+      } catch {
+        payload = { error: text }
+      }
+    }
+
+    if (!res.ok) {
+      const obj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
+      const message =
+        typeof obj.error === 'string' && obj.error.trim()
+          ? obj.error
+          : `请求失败（${res.status}）`
+      throw new ApiError(message, res.status, obj)
+    }
+
+    const resEtag = res.headers.get('ETag')
+    if (method === 'GET' && resEtag && token) {
+      setEtagEntry(`${token}:${path}`, { etag: resEtag, data: payload })
+    }
+    return payload as T
+  }
+}

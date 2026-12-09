@@ -1,0 +1,253 @@
+import React, { useEffect, useState } from 'react'
+import { X } from 'lucide-react'
+import {
+  GlassDialog,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogTitle,
+} from '../liquid-glass/glass-dialog'
+import type { BusinessMemorySnapshot } from '../../lib/types'
+import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+
+export type MemoryConfirmMode = { kind: 'enable' } | { kind: 'backfill' }
+
+export function BusinessMemoryConfirmDialog({
+  open,
+  effectiveTheme = 'light',
+  mode,
+  snapshot,
+  api,
+  onClose,
+  onUpdated,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  mode: MemoryConfirmMode | null
+  snapshot: BusinessMemorySnapshot | null
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  onClose: () => void
+  onUpdated: (next: BusinessMemorySnapshot) => void
+}) {
+  const [learnFuture, setLearnFuture] = useState(true)
+  const [allowArchive, setAllowArchive] = useState(true)
+  const [allowHistoryAsk, setAllowHistoryAsk] = useState(true)
+  const [search, setSearch] = useState('')
+  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded)
+
+  useEffect(() => {
+    if (open) {
+      setLearnFuture(true)
+      setAllowArchive(true)
+      setAllowHistoryAsk(true)
+      setSearch('')
+      setSelectedIds(mode?.kind === 'backfill' ? candidateMeetings.slice(0, 5).map((m) => m.meeting_id) : [])
+      setError('')
+    }
+  }, [open, mode?.kind])
+
+  const filtered = candidateMeetings.filter(
+    (m) => !search.trim() || m.title.toLowerCase().includes(search.trim().toLowerCase()),
+  )
+
+  const selectedWords = candidateMeetings
+    .filter((m) => selectedIds.includes(m.meeting_id))
+    .reduce((sum, m) => sum + (m.words ?? 0), 0)
+
+  const toggleId = (id: string) => {
+    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+  }
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!snapshot || !mode || busy) return
+    const recipientId = snapshot.recipient?.recipient_id || snapshot.recipient?.id || ''
+    setBusy(true)
+    setError('')
+    try {
+      if (mode.kind === 'enable') {
+        let res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory', {
+          method: 'PUT',
+          body: {
+            recipient_id: recipientId,
+            enabled: true,
+            learn_future: learnFuture,
+            ...(allowArchive ? { allow_archive_sources: true } : {}),
+            allow_history_questions: allowHistoryAsk,
+          },
+        })
+        if (selectedIds.length > 0) {
+          res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/backfill', {
+            method: 'POST',
+            body: {
+              recipient_id: recipientId,
+              meeting_ids: selectedIds,
+              ...(allowArchive ? { allow_archive_sources: true } : {}),
+            },
+          })
+        }
+        onUpdated(res)
+      } else {
+        if (selectedIds.length === 0) {
+          setError('请至少选择一场往期会议。')
+          setBusy(false)
+          return
+        }
+        const res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/backfill', {
+          method: 'POST',
+          body: {
+            recipient_id: recipientId,
+            meeting_ids: selectedIds,
+            ...(allowArchive ? { allow_archive_sources: true } : {}),
+          },
+        })
+        onUpdated(res)
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '提交授权失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={(o: boolean) => !o && onClose()}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[520px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <GlassDialogTitle className="text-[16px] leading-[22px] font-semibold text-[var(--text)]">
+                  {mode?.kind === 'enable' ? '开启业务记忆授权' : '选择往期会议加入学习'}
+                </GlassDialogTitle>
+                <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
+                  接收模型服务：{snapshot?.recipient?.label || snapshot?.recipient?.name || '当前已配置文字模型'}
+                </GlassDialogDescription>
+              </div>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="关闭"
+                className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-[13px]">
+              {mode?.kind === 'enable' && (
+                <div className="space-y-2.5 rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5">
+                  <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={learnFuture}
+                      onChange={(e) => setLearnFuture(e.target.checked)}
+                      className="mac-checkbox"
+                    />
+                    <span>自动学习今后新完成的正式会议</span>
+                  </label>
+                  <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={allowArchive}
+                      onChange={(e) => setAllowArchive(e.target.checked)}
+                      className="mac-checkbox"
+                    />
+                    <span>同时学习纪要（含人工修订）和查证结果</span>
+                  </label>
+                  <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
+                    <input
+                      type="checkbox"
+                      checked={allowHistoryAsk}
+                      onChange={(e) => setAllowHistoryAsk(e.target.checked)}
+                      className="mac-checkbox"
+                    />
+                    <span>往期问答默认可使用这些会议</span>
+                  </label>
+                </div>
+              )}
+
+              {candidateMeetings.length > 0 && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between gap-2 text-[12px]">
+                    <span className="font-medium text-[var(--text)]">选择往期会议</span>
+                    <div className="flex items-center gap-2.5 text-[var(--accent-ink)]">
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds(candidateMeetings.slice(0, 5).map((m) => m.meeting_id))}
+                        className="hover:underline cursor-pointer"
+                      >
+                        选最近 5 场
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds(candidateMeetings.map((m) => m.meeting_id))}
+                        className="hover:underline cursor-pointer"
+                      >
+                        全选
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedIds([])}
+                        className="text-[var(--muted)] hover:underline cursor-pointer"
+                      >
+                        清空
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    type="search"
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder="筛选往期会议名称…"
+                    className="mac-field"
+                  />
+                  <div className="max-h-44 overflow-y-auto vera-scroll rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/50 p-1.5 space-y-0.5">
+                    {filtered.map((m) => (
+                      <label
+                        key={m.meeting_id}
+                        className="flex items-center gap-2.5 px-2.5 py-1.5 rounded-[8px] hover:bg-[var(--nav-hover)] cursor-pointer text-[12.5px] select-none"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.includes(m.meeting_id)}
+                          onChange={() => toggleId(m.meeting_id)}
+                          className="mac-checkbox"
+                        />
+                        <span className="truncate flex-1 text-[var(--text)]">{m.title}</span>
+                      </label>
+                    ))}
+                  </div>
+                  <p className="text-[12px] text-[var(--muted)] tabular">
+                    已选 {selectedIds.length} 场{selectedWords > 0 ? ` · 约 ${selectedWords} 字` : ''}
+                  </p>
+                </div>
+              )}
+
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button type="button" onClick={onClose} className="mac-btn-secondary !px-4">
+                取消
+              </button>
+              <button type="submit" disabled={busy} className="mac-btn-primary !px-4">
+                {busy ? '正在提交…' : '确认授权'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}

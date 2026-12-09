@@ -1,0 +1,1050 @@
+import React, { useEffect, useState, type ReactNode } from 'react'
+import {
+  Activity,
+  AudioLines,
+  HelpCircle,
+  Info,
+  MapPin,
+  PencilLine,
+  Play,
+  RotateCcw,
+  Search,
+  SlidersHorizontal,
+  X,
+} from 'lucide-react'
+import {
+  GlassDialog,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogTitle,
+} from '../liquid-glass/glass-dialog'
+import type {
+  MeetingSnapshot,
+  MemoryPreferencesResponse,
+  QuestionRecord,
+  SummaryRevisionsResponse,
+  TranscriptSourceDetail,
+} from '../../lib/types'
+import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { postNative } from '../../lib/nativeBridge'
+import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+
+function SheetHeader({
+  title,
+  description,
+  onClose,
+}: {
+  icon?: ReactNode
+  title: ReactNode
+  description?: ReactNode
+  onClose: () => void
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <GlassDialogTitle className="text-[16px] leading-[22px] font-semibold text-[var(--text)]">
+          {title}
+        </GlassDialogTitle>
+        {description && (
+          <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
+            {description}
+          </GlassDialogDescription>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="关闭"
+        className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  )
+}
+
+/* 1. Meeting Info Dialog */
+export function MeetingInfoDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  snapshot,
+  serverOffsetMs,
+  nowMs,
+  lastSyncLabel,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  snapshot: MeetingSnapshot | null
+  serverOffsetMs: number
+  nowMs: number
+  lastSyncLabel: string
+}) {
+  const meeting = snapshot?.meeting
+  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, nowMs) : null
+  const autoProg =
+    typeof snapshot?.automation_progress === 'string'
+      ? snapshot.automation_progress
+      : snapshot?.automation_progress?.label || snapshot?.automation_progress?.detail || '正常'
+  const focusRef = useQuietDialogFocus(open)
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[472px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Info className="w-5 h-5" strokeWidth={1.75} />}
+              title="会议信息"
+              description="暂停只影响自动任务，已开始的查证会继续，手动添加和重试仍可用。"
+              onClose={() => onOpenChange(false)}
+            />
+            <dl className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 grid grid-cols-[88px_minmax(0,1fr)] gap-x-3 gap-y-2.5 text-[13px]">
+              <dt className="text-[var(--muted)]">会议时间</dt>
+              <dd className="text-[var(--text)] tabular">
+                {duration?.detail || (meeting?.created_at ? formatTime(meeting.created_at, true) : '—')}
+              </dd>
+              <dt className="text-[var(--muted)]">识别进度</dt>
+              <dd className="text-[var(--text)]">{autoProg}</dd>
+              <dt className="text-[var(--muted)]">会议文件夹</dt>
+              <dd className="text-[var(--body-ink)] font-mono [overflow-wrap:anywhere] text-[12px]">
+                {snapshot?.output_directory || meeting?.output_directory || meeting?.directory || '—'}
+              </dd>
+              <dt className="text-[var(--muted)]">同步状态</dt>
+              <dd className="text-[var(--body-ink)]">{lastSyncLabel}</dd>
+            </dl>
+            <div className="flex items-center justify-end pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 2. Activity Log Dialog */
+export function ActivityDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  snapshot,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  snapshot: MeetingSnapshot | null
+}) {
+  const items = snapshot?.activity ?? []
+  const focusRef = useQuietDialogFocus(open)
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[520px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Activity className="w-5 h-5" strokeWidth={1.75} />}
+              title="运行记录"
+              description="本场会议的自动转写、查证与归档事件"
+              onClose={() => onOpenChange(false)}
+            />
+            <ol className="max-h-[360px] overflow-y-auto vera-scroll space-y-2 text-[12.5px]">
+              {items.length === 0 ? (
+                <li className="py-8 text-center text-[var(--muted)]">暂无运行记录。</li>
+              ) : (
+                items.map((item, idx) => (
+                  <li
+                    key={item.id || idx}
+                    className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 space-y-0.5"
+                  >
+                    <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
+                      <span className="font-medium text-[var(--text)]">{item.title || item.kind || '事件'}</span>
+                      <span className="tabular">{formatTime(item.at ?? item.timestamp, true)}</span>
+                    </div>
+                    {(item.message || item.detail) && (
+                      <p className="text-[var(--body-ink)] leading-relaxed">{item.message || item.detail}</p>
+                    )}
+                  </li>
+                ))
+              )}
+            </ol>
+            <div className="flex items-center justify-end pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                关闭
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 3. Summary Revision Dialog (Prefill + Live Word-Level Diff + Restore + Withdraw + Save) */
+export function SummaryRevisionDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  meetingId,
+  initialAnchor,
+  api,
+  onSaved,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  meetingId: string
+  initialAnchor?: string
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  onSaved: () => void
+}) {
+  const [listing, setListing] = useState<SummaryRevisionsResponse | null>(null)
+  const [anchor, setAnchor] = useState('')
+  const [draft, setDraft] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  // Backend moves revised anchors from `points` into `revisions` (mutually exclusive) — combine both!
+  const allEditableItems: Array<{
+    anchor: string
+    section: string
+    originalText: string
+    currentText: string
+    revision: number
+    hasRevision: boolean
+    stale: boolean
+  }> = [
+    ...(listing?.revisions ?? []).map((rev) => ({
+      anchor: rev.anchor,
+      section: rev.section || '已修订',
+      originalText: rev.original_text ?? rev.text,
+      currentText: rev.text,
+      revision: rev.revision,
+      hasRevision: true,
+      stale: rev.current_basis === false || Boolean(rev.stale),
+    })),
+    ...(listing?.points ?? []).map((pt) => ({
+      anchor: pt.anchor,
+      section: pt.section,
+      originalText: pt.original_text ?? pt.text,
+      currentText: pt.current_text ?? pt.text,
+      revision: pt.revision ?? 0,
+      hasRevision: false,
+      stale: Boolean(pt.stale),
+    })),
+  ]
+
+  const loadListing = async () => {
+    if (!meetingId) return
+    setLoading(true)
+    setError('')
+    try {
+      const res = await api<SummaryRevisionsResponse>(
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions`,
+      )
+      setListing(res)
+      const combined = [
+        ...(res.revisions ?? []).map((rev) => ({
+          anchor: rev.anchor,
+          text: rev.text,
+        })),
+        ...(res.points ?? []).map((pt) => ({
+          anchor: pt.anchor,
+          text: pt.current_text ?? pt.text,
+        })),
+      ]
+      const first =
+        (initialAnchor && combined.find((c) => c.anchor === initialAnchor)) || combined[0]
+      setAnchor(first?.anchor || '')
+      setDraft(first?.text || '')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取纪要段落失败')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    if (open) void loadListing()
+  }, [open, meetingId, initialAnchor])
+
+  const selectedItem = allEditableItems.find((item) => item.anchor === anchor)
+  const originalText = selectedItem?.originalText ?? ''
+  const baselineText = selectedItem?.currentText ?? originalText
+  const isStale = Boolean(selectedItem?.stale)
+  const existingRev = selectedItem?.hasRevision ? selectedItem : undefined
+  const diffTokens = computeTextDiff(originalText, draft)
+  const hasChangedFromBaseline = draft.trim() !== baselineText.trim()
+  const hasChangedFromOriginal = draft.trim() !== originalText.trim()
+
+  const handleSelectAnchor = (nextAnchor: string) => {
+    setAnchor(nextAnchor)
+    setError('')
+    const item = allEditableItems.find((c) => c.anchor === nextAnchor)
+    setDraft(item?.currentText ?? '')
+  }
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!anchor || !draft.trim() || !hasChangedFromBaseline || isStale || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions/${encodeURIComponent(anchor)}`,
+        {
+          method: 'PUT',
+          body: {
+            expected_revision: selectedItem?.revision ?? 0,
+            ...(listing?.summary_version ? { summary_version: listing.summary_version } : {}),
+            text: draft.trim(),
+          },
+        },
+      )
+      onSaved()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存修订失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const handleWithdraw = async () => {
+    if (!anchor || !existingRev || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await api(
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions/${encodeURIComponent(anchor)}`,
+        {
+          method: 'DELETE',
+          body: { expected_revision: existingRev.revision },
+        },
+      )
+      onSaved()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '撤回修订失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[580px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="summary-revision-form" onSubmit={handleSave} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<PencilLine className="w-5 h-5" strokeWidth={1.75} />}
+              title="修订纪要"
+              description="已预填当前段落内容，直接修改需要调整的字词；Vera 会将这段修订作为会后学习的依据。"
+              onClose={() => onOpenChange(false)}
+            />
+
+            {loading ? (
+              <p className="text-[13px] text-[var(--muted)] py-6">正在加载可修订段落…</p>
+            ) : allEditableItems.length === 0 ? (
+              <p className="text-[13px] text-[var(--muted)] py-6">当前会议尚无可修订的纪要段落。</p>
+            ) : (
+              <div className="space-y-3.5 text-[13px]">
+                <div className="space-y-1.5">
+                  <label
+                    htmlFor="summary-revision-select"
+                    className="block text-[12.5px] font-medium text-[var(--body-ink)]"
+                  >
+                    选择段落
+                  </label>
+                  <select
+                    id="summary-revision-select"
+                    value={anchor}
+                    onChange={(e) => handleSelectAnchor(e.target.value)}
+                    className="mac-select w-full !border-[var(--border-strong)]"
+                  >
+                    {allEditableItems.map((item) => (
+                      <option key={item.anchor} value={item.anchor}>
+                        {item.hasRevision ? '【已修订】' : ''}[{item.section}] {item.currentText.slice(0, 44)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="summary-revision-text"
+                      className="text-[12.5px] font-medium text-[var(--body-ink)]"
+                    >
+                      修订内容
+                    </label>
+                    <span className="text-[11.5px] text-[var(--muted)] tabular">{draft.length} 字</span>
+                  </div>
+                  <textarea
+                    id="summary-revision-text"
+                    rows={4}
+                    maxLength={1200}
+                    readOnly={isStale}
+                    value={draft}
+                    onChange={(e) => setDraft(e.target.value)}
+                    className="mac-textarea"
+                  />
+                </div>
+
+                {/* Live diff panel */}
+                <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+                    <span>改动对比</span>
+                    <span>{hasChangedFromOriginal ? '已修改' : '未改动'}</span>
+                  </div>
+                  <div className="text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--body-ink)] max-h-36 overflow-y-auto vera-scroll">
+                    {diffTokens.map((tok, idx) =>
+                      tok.type === 'del' ? (
+                        <del
+                          key={idx}
+                          className="bg-[var(--diff-del-bg)] text-[var(--danger)] px-0.5 rounded line-through"
+                        >
+                          {tok.text}
+                        </del>
+                      ) : tok.type === 'add' ? (
+                        <ins
+                          key={idx}
+                          className="bg-[var(--diff-add-bg)] text-[var(--success)] px-0.5 rounded no-underline font-medium"
+                        >
+                          {tok.text}
+                        </ins>
+                      ) : (
+                        <span key={idx}>{tok.text}</span>
+                      ),
+                    )}
+                  </div>
+                </div>
+
+                {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              {!isStale && (
+                <button
+                  type="button"
+                  disabled={!hasChangedFromOriginal || busy}
+                  onClick={() => setDraft(originalText)}
+                  className="mr-auto mac-btn-ghost !text-[12.5px]"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  恢复原文
+                </button>
+              )}
+              {existingRev && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void handleWithdraw()}
+                  className="mac-btn-secondary !text-[var(--danger)] !border-[var(--danger-line)]"
+                >
+                  撤回修订
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                关闭
+              </button>
+              {!isStale && (
+                <button
+                  type="submit"
+                  disabled={busy || !hasChangedFromBaseline || !draft.trim()}
+                  className="mac-btn-primary !px-4"
+                >
+                  {busy ? '保存中…' : '保存修订'}
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 4. Transcript Source Dialog (Relisten Audio + Locate + Edit Correction) */
+export function TranscriptSourceDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  meetingId,
+  segmentId,
+  isOwner,
+  nativeAvailable,
+  api,
+  onLocate,
+  onCorrected,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  meetingId: string
+  segmentId: string
+  isOwner: boolean
+  nativeAvailable: boolean
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  onLocate: (segmentId: string) => void
+  onCorrected: () => void
+}) {
+  const [detail, setDetail] = useState<TranscriptSourceDetail | null>(null)
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [status, setStatus] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (!open || !meetingId || !segmentId) return
+    setEditing(false)
+    setStatus('')
+    setLoading(true)
+    void (async () => {
+      try {
+        const res = await api<TranscriptSourceDetail>(
+          `/live/v2/meetings/${encodeURIComponent(meetingId)}/transcript/${encodeURIComponent(segmentId)}`,
+        )
+        setDetail(res)
+        setDraft(res.text || '')
+      } catch (err) {
+        setStatus(err instanceof Error ? err.message : '读取会议原话失败')
+      } finally {
+        setLoading(false)
+      }
+    })()
+  }, [open, meetingId, segmentId])
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!detail || !draft.trim() || busy) return
+    setBusy(true)
+    setStatus('')
+    try {
+      const res = await api<TranscriptSourceDetail>(
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/transcript/${encodeURIComponent(segmentId)}`,
+        {
+          method: 'PUT',
+          body: { expected_revision: detail.revision, text: draft.trim() },
+        },
+      )
+      setDetail(res)
+      setDraft(res.text)
+      setEditing(false)
+      setStatus('已保存原话更正。')
+      onCorrected()
+    } catch (err) {
+      setStatus(err instanceof Error ? err.message : '保存更正失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[540px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form onSubmit={handleSave} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<AudioLines className="w-5 h-5" strokeWidth={1.75} />}
+              title="会议原话"
+              description={
+                detail
+                  ? [
+                      detail.source ? SPEECH_SOURCE_LABELS[detail.source] || detail.source : '',
+                      formatTime(detail.occurred_at ?? detail.received_at, true),
+                      `版本 v${detail.revision}`,
+                    ]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : loading
+                    ? '正在读取…'
+                    : undefined
+              }
+              onClose={() => onOpenChange(false)}
+            />
+
+            <textarea
+              rows={5}
+              maxLength={5000}
+              readOnly={!editing}
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              className="mac-textarea"
+            />
+
+            {status && <p role="status" className="text-[12.5px] text-[var(--body-ink)]">{status}</p>}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-[var(--line)]">
+              {nativeAvailable && detail?.recording_id && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    postNative({
+                      action: 'playTranscriptSource',
+                      meetingId,
+                      segmentId,
+                      revision: detail.revision,
+                    })
+                  }
+                  className="mac-btn-secondary"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  听这一段
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  onOpenChange(false)
+                  onLocate(segmentId)
+                }}
+                className="mac-btn-secondary"
+              >
+                <MapPin className="w-3.5 h-3.5" />
+                定位转写
+              </button>
+              {isOwner && detail?.can_correct !== false && !editing && (
+                <button
+                  type="button"
+                  onClick={() => setEditing(true)}
+                  className="mac-btn-secondary"
+                >
+                  更正原话
+                </button>
+              )}
+              {editing && (
+                <button
+                  type="submit"
+                  disabled={busy || !draft.trim()}
+                  className="mac-btn-primary !px-4"
+                >
+                  {busy ? '保存中…' : '保存更正'}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                关闭
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 5. Question Add / Edit Dialog */
+export function QuestionDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  prefill,
+  editingQuestion,
+  onSubmit,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  prefill: string
+  editingQuestion: QuestionRecord | null
+  onSubmit: (opts: { title: string; publicQuery: string; forceWeb: boolean }) => Promise<void>
+}) {
+  const [title, setTitle] = useState('')
+  const [publicQuery, setPublicQuery] = useState('')
+  const [forceWeb, setForceWeb] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (open) {
+      setTitle(editingQuestion?.title ?? prefill ?? '')
+      setPublicQuery(editingQuestion?.public_query ?? '')
+      setForceWeb(Boolean(editingQuestion?.web_search_requested))
+      setError('')
+    }
+  }, [open, prefill, editingQuestion?.id])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!title.trim() || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onSubmit({ title: title.trim(), publicQuery: publicQuery.trim(), forceWeb })
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '提交问题失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[492px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="question-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<HelpCircle className="w-5 h-5" strokeWidth={1.75} />}
+              title={editingQuestion ? '修改查证问题' : '添加查证问题'}
+              description="提交后 Vera 会检索可靠依据并整理带出处的参考回答"
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="space-y-3.5 text-[13px]">
+              <div className="space-y-1.5">
+                <label htmlFor="question-input" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                  想查证什么？
+                </label>
+                <textarea
+                  id="question-input"
+                  rows={3}
+                  maxLength={300}
+                  required
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="例如：当前对工作流有哪些定义？请给出可靠来源和适用范围。"
+                  className="mac-textarea"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label htmlFor="new-public-query" className="block text-[12.5px] text-[var(--muted)]">
+                  可公开的搜索词（可选，仅填写允许外发的内容）
+                </label>
+                <input
+                  id="new-public-query"
+                  maxLength={128}
+                  value={publicQuery}
+                  onChange={(e) => setPublicQuery(e.target.value)}
+                  placeholder="留空则按会议权限自动处理"
+                  className="mac-field"
+                />
+              </div>
+              <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={forceWeb}
+                  onChange={(e) => setForceWeb(e.target.checked)}
+                  className="mac-checkbox"
+                />
+                <span>本次必须联网查证</span>
+              </label>
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busy || !title.trim()}
+                className="mac-btn-primary !px-4"
+              >
+                {busy ? '提交中…' : editingQuestion ? '保存修改' : '开始查证'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 6. Public Search Query Dialog */
+export function SearchQueryDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  question,
+  onSubmit,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  question: QuestionRecord | null
+  onSubmit: (q: QuestionRecord, publicQuery: string) => Promise<void>
+}) {
+  const [query, setQuery] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (open && question) {
+      setQuery(question.public_query || '')
+      setError('')
+    }
+  }, [open, question?.id])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!question || !query.trim() || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onSubmit(question, query.trim())
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '提交检索词失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[472px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="search-query-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Search className="w-5 h-5" strokeWidth={1.75} />}
+              title="公开检索词"
+              description={question?.title}
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="space-y-1.5">
+              <label htmlFor="public-query-input" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                允许发送到搜索服务的内容
+              </label>
+              <textarea
+                id="public-query-input"
+                rows={3}
+                maxLength={128}
+                required
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+                placeholder="使用可公开的表述"
+                className="mac-textarea"
+              />
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busy || !query.trim()}
+                className="mac-btn-primary !px-4"
+              >
+                用此词联网查证
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 7. Memory Feedback Dialog */
+export function MemoryFeedbackDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  target,
+  api,
+  onSubmitted,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  target: {
+    meetingId: string
+    surface: 'summary' | 'answer'
+    sessionId?: string
+    turnId?: string
+    sourceMeetingId?: string
+  } | null
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  onSubmitted: () => void
+}) {
+  const [styles, setStyles] = useState<Array<{ key: string; value: string; label: string }>>([])
+  const [choice, setChoice] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (!open) return
+    setError('')
+    void (async () => {
+      try {
+        const res = await api<MemoryPreferencesResponse>('/live/v2/settings/memory')
+        const list = (res.styles ?? []).flatMap((group) =>
+          group.options && group.options.length > 0
+            ? group.options.map((opt) => ({
+                key: group.key,
+                value: opt.value,
+                label: `${group.label} · ${opt.label}`,
+              }))
+            : [
+                {
+                  key: group.key || group.id || 'style',
+                  value: group.value || group.key || group.label,
+                  label: group.label,
+                },
+              ],
+        )
+        setStyles(list)
+        if (list[0]) setChoice(`${list[0].key}::${list[0].value}`)
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '加载写法选项失败')
+      }
+    })()
+  }, [open])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!target || !choice || busy) return
+    const [key, value] = choice.split('::')
+    setBusy(true)
+    setError('')
+    try {
+      await api(`/live/v2/meetings/${encodeURIComponent(target.meetingId)}/memory-feedback`, {
+        method: 'POST',
+        body: {
+          key,
+          value,
+          surface: target.surface,
+          ...(target.sessionId ? { session_id: target.sessionId } : {}),
+          ...(target.turnId ? { turn_id: target.turnId } : {}),
+          ...(target.sourceMeetingId ? { source_meeting_id: target.sourceMeetingId } : {}),
+        },
+      })
+      onSubmitted()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '提交反馈失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[448px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="memory-feedback-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<SlidersHorizontal className="w-5 h-5" strokeWidth={1.75} />}
+              title="反馈写法"
+              description="反馈仅保留在本机，收到多次同类反馈后可在「设置 → 输出样式」确认生效。"
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="space-y-1.5">
+              <label htmlFor="memory-feedback-choice" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                希望怎样写？
+              </label>
+              <select
+                id="memory-feedback-choice"
+                required
+                value={choice}
+                onChange={(e) => setChoice(e.target.value)}
+                className="mac-select w-full"
+              >
+                {styles.map((s) => (
+                  <option key={`${s.key}::${s.value}`} value={`${s.key}::${s.value}`}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busy || !choice}
+                className="mac-btn-primary !px-4"
+              >
+                提交反馈
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}

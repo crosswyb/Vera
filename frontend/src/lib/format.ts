@@ -1,0 +1,387 @@
+import type { MeetingRecord, RecordingInfo, TranscriptSegment } from './types'
+
+export const LOCAL_SPEECH_PROVIDERS = new Set(['apple_local', 'qwen_local'])
+
+export function isLocalSpeechProvider(provider?: string | null): boolean {
+  return LOCAL_SPEECH_PROVIDERS.has(provider || 'apple_local')
+}
+
+export const SPEECH_PROVIDER_LABELS: Record<string, string> = {
+  apple_local: 'Apple 中文识别',
+  qwen_local: 'Qwen3-ASR',
+  dashscope: '阿里云百炼',
+  deepseek: 'DeepSeek 官方 ASR',
+}
+
+export const SPEECH_SOURCE_LABELS: Record<string, string> = {
+  system: '电脑声音',
+  microphone: '麦克风',
+  both: '电脑声音＋麦克风',
+  file: '选定的音频文件',
+  manual: '手动补充',
+}
+
+export const SPEECH_GAP_REASONS: Record<string, string> = {
+  speech_input_overflow: '待转写的音频积压，识别已中断',
+  speech_output_overflow: '转写结果积压，识别已中断',
+  speech_model_unavailable: '语音识别模型不可用或启动失败',
+  speech_recognition_failed: '语音识别返回错误',
+  speech_start_failed: '本机语音识别启动失败',
+  speech_finalization_failed: '语音识别无法保存最终文字',
+  speech_finalization_incomplete: '末尾转写未完整保存',
+  speech_finalization_interrupted: '停止时仍有音频未完成转写',
+  speech_inactive: '语音识别意外停止',
+  speech_input_failed: '无法向识别服务传入录音',
+  speech_replay_window: '重连或切换服务时，部分音频超出可重放范围',
+  speech_timeout: '语音服务响应超时',
+  speech_authentication_failed: '语音服务鉴权失败',
+  speech_quota_exhausted: '语音服务额度不足',
+  speech_rate_limited: '语音服务请求受限',
+  speech_service_unavailable: '语音服务暂不可用',
+  speech_authorization_ended: '音频上传授权已撤回或到期',
+  delivery_backlog: '转写记录积压，部分内容未能保存',
+  delivery_incomplete: '部分转写未确认保存',
+  connection: '语音服务连接中断',
+}
+
+export function safeURL(value?: string | null): URL | null {
+  if (!value || typeof value !== 'string') return null
+  try {
+    const parsed = new URL(value)
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed
+    return null
+  } catch {
+    return null
+  }
+}
+
+export function formatTime(value?: string | number | null, full = false): string {
+  if (value === undefined || value === null || value === '') return '时间未知'
+  const date =
+    typeof value === 'number'
+      ? new Date(value > 1e12 ? value : value * 1000)
+      : new Date(value)
+  if (Number.isNaN(date.getTime())) return '时间未知'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const hm = `${pad(date.getHours())}:${pad(date.getMinutes())}`
+  const hms = `${hm}:${pad(date.getSeconds())}`
+  if (!full) {
+    return `${pad(date.getMonth() + 1)}/${pad(date.getDate())} ${hm}`
+  }
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hms}`
+}
+
+export function formatShortClock(value?: string | number | null): string {
+  if (value === undefined || value === null || value === '') return '--:--:--'
+  const date =
+    typeof value === 'number'
+      ? new Date(value > 1e12 ? value : value * 1000)
+      : new Date(value)
+  if (Number.isNaN(date.getTime())) return '--:--:--'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/**
+ * Delayed live ASR delivery preserves original speech timestamp (`occurred_at`).
+ * Manual notes always use `received_at`.
+ */
+export function segmentTime(seg: Pick<TranscriptSegment, 'source' | 'occurred_at' | 'received_at'>): string | number | undefined {
+  if (seg.source === 'system' || seg.source === 'microphone') {
+    return seg.occurred_at ?? seg.received_at
+  }
+  return seg.received_at ?? seg.occurred_at
+}
+
+export function audioTime(ms?: number | null): string {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '00:00'
+  return meetingClock(Math.floor(ms / 1000))
+}
+
+export function meetingClock(seconds: number): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0))
+  const hours = Math.floor(s / 3600)
+  const mins = Math.floor((s % 3600) / 60)
+  const secs = s % 60
+  const pad = (n: number) => String(n).padStart(2, '0')
+  if (hours > 0) return `${hours}:${pad(mins)}:${pad(secs)}`
+  return `${pad(mins)}:${pad(secs)}`
+}
+
+export function meetingDurationText(seconds: number, detailed = false): string {
+  const s = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0))
+  const hours = Math.floor(s / 3600)
+  const mins = Math.floor((s % 3600) / 60)
+  const secs = s % 60
+  if (hours > 0) {
+    if (detailed && secs > 0) return `${hours} 小时 ${mins} 分 ${secs} 秒`
+    if (mins > 0) return `${hours} 小时 ${mins} 分`
+    if (detailed && secs === 0) return `${hours} 小时`
+    return `${hours} 小时`
+  }
+  if (mins > 0) {
+    if (secs > 0) return `${mins} 分 ${secs} 秒`
+    return `${mins} 分钟`
+  }
+  return `${secs} 秒`
+}
+
+export function formatDurationCompactZh(seconds?: number | null): string {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return ''
+  const s = Math.max(0, Math.floor(seconds))
+  if (s < 60) return `${s}秒`
+  const hours = Math.floor(s / 3600)
+  const mins = Math.floor((s % 3600) / 60)
+  if (hours > 0) return `${hours}时${String(mins).padStart(2, '0')}分`
+  return `${mins}分`
+}
+
+export function meetingRecordingDurationSeconds(meeting?: MeetingRecord | null): number | null {
+  if (!meeting) return null
+  if (typeof meeting.merged_audio?.duration_ms === 'number' && meeting.merged_audio.duration_ms > 0) {
+    return Math.round(meeting.merged_audio.duration_ms / 1000)
+  }
+  if (typeof meeting.audio_import?.duration_ms === 'number' && meeting.audio_import.duration_ms > 0) {
+    return Math.round(meeting.audio_import.duration_ms / 1000)
+  }
+  if (typeof meeting.duration_ms === 'number' && meeting.duration_ms > 0) {
+    return Math.round(meeting.duration_ms / 1000)
+  }
+  const recs: RecordingInfo[] = Array.isArray(meeting.recordings) ? meeting.recordings : []
+  if (!recs.length) return null
+  // Deduplicate simultaneous dual-track captures sharing the same capture_epoch
+  const byEpoch = new Map<string, number>()
+  let orphanTotal = 0
+  for (const r of recs) {
+    const ms = typeof r.duration_ms === 'number' && r.duration_ms > 0 ? r.duration_ms : 0
+    if (!ms) continue
+    const epoch = r.capture_epoch || r.epoch
+    if (epoch) {
+      byEpoch.set(epoch, Math.max(byEpoch.get(epoch) ?? 0, ms))
+    } else {
+      orphanTotal += ms
+    }
+  }
+  let totalMs = orphanTotal
+  for (const ms of byEpoch.values()) totalMs += ms
+  return totalMs > 0 ? Math.round(totalMs / 1000) : null
+}
+
+export interface MeetingDurationDisplay {
+  live: boolean
+  label: string
+  detail: string
+  seconds: number | null
+}
+
+export function meetingDurationInfo(
+  meeting?: MeetingRecord | null,
+  serverOffsetMs = 0,
+  nowMs = Date.now(),
+): MeetingDurationDisplay | null {
+  if (!meeting) return null
+  const isImport = meeting.input_kind === 'audio_file'
+  if (isImport) {
+    const audioSec = meetingRecordingDurationSeconds(meeting)
+    if (audioSec !== null) {
+      return {
+        live: false,
+        label: `音频时长 ${meetingDurationText(audioSec)}`,
+        detail: `导入音频 · 时长 ${meetingDurationText(audioSec, true)}`,
+        seconds: audioSec,
+      }
+    }
+    return null
+  }
+
+  const createdAt = typeof meeting.created_at === 'number' ? meeting.created_at : null
+  if (meeting.state === 'active' && createdAt !== null) {
+    const serverNowSec = (nowMs - serverOffsetMs) / 1000
+    const elapsed = Math.max(0, Math.floor(serverNowSec - createdAt))
+    const clock = meetingClock(elapsed)
+    return {
+      live: true,
+      label: `已进行 ${clock}`,
+      detail: `开始于 ${formatTime(createdAt, true)} · 已进行 ${clock}`,
+      seconds: elapsed,
+    }
+  }
+
+  if (meeting.state === 'ended') {
+    const endedAt = typeof meeting.ended_at === 'number' ? meeting.ended_at : null
+    if (createdAt !== null && endedAt !== null && endedAt >= createdAt) {
+      const secs = Math.max(0, Math.floor(endedAt - createdAt))
+      return {
+        live: false,
+        label: `历时 ${meetingDurationText(secs)}`,
+        detail: `开始于 ${formatTime(createdAt, true)} · 结束于 ${formatTime(endedAt, true)} · 历时 ${meetingDurationText(secs, true)}`,
+        seconds: secs,
+      }
+    }
+    const recSec = meetingRecordingDurationSeconds(meeting)
+    if (recSec !== null) {
+      return {
+        live: false,
+        label: `录音时长 ${meetingDurationText(recSec)}`,
+        detail: `录音时长 ${meetingDurationText(recSec, true)}`,
+        seconds: recSec,
+      }
+    }
+  }
+  return null
+}
+
+export function libraryCurrentMetaText(meeting: MeetingRecord, serverOffsetMs = 0, nowMs = Date.now()): string {
+  const parts: string[] = []
+  const info = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
+  if (info) parts.push(info.label)
+  if (typeof meeting.question_count === 'number') parts.push(`${meeting.question_count} 个查证问题`)
+  if (typeof meeting.updated_at === 'number') parts.push(`更新于 ${formatTime(meeting.updated_at)}`)
+  return parts.join(' · ')
+}
+
+export type DiffToken = { type: 'equal' | 'add' | 'del'; text: string }
+
+export function computeTextDiff(original: string, revised: string): DiffToken[] {
+  const tokenize = (s: string) => s.match(/[\u4e00-\u9fa5]|[A-Za-z0-9._-]+|\s+|./g) ?? []
+  const a = tokenize(original)
+  const b = tokenize(revised)
+  const n = a.length
+  const m = b.length
+  if (n * m > 200_000) {
+    if (original === revised) return [{ type: 'equal', text: original }]
+    return [
+      { type: 'del', text: original },
+      { type: 'add', text: revised },
+    ]
+  }
+  const dp: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1))
+  for (let i = n - 1; i >= 0; i--) {
+    for (let j = m - 1; j >= 0; j--) {
+      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1])
+    }
+  }
+  const raw: DiffToken[] = []
+  let i = 0
+  let j = 0
+  while (i < n && j < m) {
+    if (a[i] === b[j]) {
+      raw.push({ type: 'equal', text: a[i] })
+      i++
+      j++
+    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      raw.push({ type: 'del', text: a[i] })
+      i++
+    } else {
+      raw.push({ type: 'add', text: b[j] })
+      j++
+    }
+  }
+  while (i < n) raw.push({ type: 'del', text: a[i++] })
+  while (j < m) raw.push({ type: 'add', text: b[j++] })
+
+  const merged: DiffToken[] = []
+  for (const tok of raw) {
+    const prev = merged[merged.length - 1]
+    if (prev && prev.type === tok.type) prev.text += tok.text
+    else merged.push({ ...tok })
+  }
+  return merged
+}
+
+export function summaryFailureReason(summary?: MeetingRecord['summary']): string {
+  if (!summary) return ''
+  if (summary.failure_reason) return summary.failure_reason
+  if (summary.error) return summary.error
+  const code = summary.error_code
+  const map: Record<string, string> = {
+    model_disabled: '文字模型未启用，无法生成纪要。',
+    permission_denied: '本场会议未授权发送转写到文字模型。',
+    empty_transcript: '尚无足够转写内容用于生成纪要。',
+    timeout: '生成纪要等待模型超时，可重试。',
+    invalid_output: '模型返回的纪要格式不符合契约，可重试生成。',
+  }
+  return (code && map[code]) || ''
+}
+
+export function summaryStateLabel(state?: string): string {
+  const map: Record<string, string> = {
+    ready: '已就绪 · 可逐段修订',
+    completed: '已就绪 · 可逐段修订',
+    done: '已就绪 · 可逐段修订',
+    generating: '正在整理会议纪要…',
+    updating: '正在更新会议纪要…',
+    running: '正在整理会议纪要…',
+    queued: '等待生成会议纪要…',
+    failed: '纪要整理异常，可重试生成',
+    error: '纪要整理异常，可重试生成',
+    empty: '随会议进展整理，支持逐段修订',
+    idle: '随会议进展整理，支持逐段修订',
+    pending: '随会议进展整理，支持逐段修订',
+  }
+  return (state && map[state]) || '随会议进展整理，支持逐段修订'
+}
+
+export function questionStateLabel(state?: string): string {
+  const map: Record<string, string> = {
+    candidate: '待确认',
+    needs_approval: '待确认查证',
+    needs_query: '待填检索词',
+    needs_review: '待核查',
+    backlog: '排队中',
+    queued: '排队中',
+    running: '查证中',
+    searching: '检索中',
+    synthesizing: '整理中',
+    answered: '已完成',
+    completed: '已完成',
+    done: '已完成',
+    insufficient: '证据不足',
+    outcome_unknown: '结果待确认',
+    superseded: '原话已更新',
+    failed: '查证失败',
+    cancelled: '已取消',
+    paused: '已暂停',
+  }
+  return (state && map[state]) || state || '未知状态'
+}
+
+export function evidenceStateLabel(status?: string): string {
+  const map: Record<string, string> = {
+    supported: '有来源支持',
+    mixed: '多方观点并存',
+    insufficient: '证据不足',
+    model_explanation: '模型解释 · 无外部来源',
+    meeting_context: '基于本场发言',
+  }
+  return (status && map[status]) || ''
+}
+
+export function isActionableQuestion(state?: string): boolean {
+  return [
+    'candidate',
+    'needs_approval',
+    'needs_query',
+    'needs_review',
+    'failed',
+    'outcome_unknown',
+  ].includes(state || '')
+}
+
+export function isWorkingQuestion(state?: string): boolean {
+  return ['backlog', 'queued', 'running', 'searching', 'synthesizing'].includes(state || '')
+}
+
+export function isDoneQuestion(state?: string): boolean {
+  return ['answered', 'completed', 'done', 'insufficient', 'superseded', 'cancelled'].includes(
+    state || '',
+  )
+}
+
+export function formatBytes(bytes?: number): string {
+  if (!bytes || !Number.isFinite(bytes)) return '0 B'
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}

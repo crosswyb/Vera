@@ -1,0 +1,541 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  ArrowLeft,
+  Columns2,
+  Columns3,
+  Download,
+  Mic,
+  Monitor,
+  Moon,
+  Search,
+  Sun,
+} from 'lucide-react'
+import { GlassCard, GlassLayer, GlassTabs } from '../liquid-glass'
+import { GlassInput } from '../liquid-glass/glass-input'
+import type {
+  AudioSourceKind,
+  LayoutPreference,
+  MeetingRecord,
+  MeetingSearchResult,
+  NativeState,
+  RouteKind,
+  ThemePreference,
+} from '../../lib/types'
+import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { postNative } from '../../lib/nativeBridge'
+import { POPOVER_GLASS_OPTICS, TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
+
+export interface TopBarProps {
+  route: RouteKind
+  meeting: MeetingRecord | null
+  effectiveTheme: 'light' | 'dark'
+  themePreference: ThemePreference
+  layout: LayoutPreference
+  nativeState: NativeState | null
+  serverOffsetMs: number
+  nowMs: number
+  searchQuery: string
+  searchInputRef: React.RefObject<HTMLInputElement | null>
+  meetingSearchResult: MeetingSearchResult | null
+  meetingSearchLoading: boolean
+  meetingSearchOpen: boolean
+  onSearchChange: (q: string) => void
+  onSearchOpenChange: (open: boolean) => void
+  onSelectSearchSegment: (segmentId: string) => void
+  onSelectSearchQuestion: (questionId: string) => void
+  onOpenFullMeetingSearch: () => void
+  onBackToMeetings: () => void
+  onLayoutChange: (layout: LayoutPreference) => void
+  onToggleTheme: () => void
+  onOpenUpdateSettings: () => void
+  onSelectAudioSource: (source: AudioSourceKind) => void
+}
+
+export function TopBar({
+  route,
+  meeting,
+  effectiveTheme,
+  layout,
+  nativeState,
+  searchQuery,
+  searchInputRef,
+  meetingSearchResult,
+  meetingSearchLoading,
+  meetingSearchOpen,
+  onSearchChange,
+  onSearchOpenChange,
+  onSelectSearchSegment,
+  onSelectSearchQuestion,
+  onOpenFullMeetingSearch,
+  onBackToMeetings,
+  onLayoutChange,
+  onToggleTheme,
+  onOpenUpdateSettings,
+  onSelectAudioSource,
+}: TopBarProps) {
+  const [audioOpen, setAudioOpen] = useState(false)
+  const popoverRef = useRef<HTMLDivElement | null>(null)
+  const searchBoxRef = useRef<HTMLDivElement | null>(null)
+  const audioBoxRef = useRef<HTMLDivElement | null>(null)
+  const previousFocusRef = useRef<HTMLElement | null>(null)
+
+  const breadcrumb =
+    route === 'meetings'
+      ? '全部会议'
+      : route === 'materials'
+        ? '全部资料'
+        : route === 'vera'
+          ? 'Vera 对话'
+          : route === 'guide'
+            ? '如何使用'
+            : route === 'settings'
+              ? '设置'
+              : meeting?.title || '会议工作台'
+
+  const updateInfo = nativeState?.updates
+  const showUpdateBadge = Boolean(
+    updateInfo &&
+      (updateInfo.state === 'ready' ||
+        updateInfo.state === 'downloading' ||
+        updateInfo.available),
+  )
+
+  const isListening = nativeState?.captureState === 'listening'
+  const currentAudioSource = nativeState?.audioSource || 'system'
+  const sysLevel = Math.min(1, Math.max(0, nativeState?.sourceLevels?.system ?? 0))
+  const micLevel = Math.min(1, Math.max(0, nativeState?.sourceLevels?.microphone ?? 0))
+  const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
+
+  // Close search and audio popovers on outside click / Escape
+  useEffect(() => {
+    if (!meetingSearchOpen && !audioOpen) return
+    const handlePointerDown = (e: MouseEvent) => {
+      const target = e.target as Node
+      if (
+        meetingSearchOpen &&
+        searchBoxRef.current &&
+        !searchBoxRef.current.contains(target)
+      ) {
+        onSearchOpenChange(false)
+      }
+      if (audioOpen && audioBoxRef.current && !audioBoxRef.current.contains(target)) {
+        setAudioOpen(false)
+      }
+    }
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && audioOpen) {
+        setAudioOpen(false)
+      }
+    }
+    document.addEventListener('mousedown', handlePointerDown)
+    window.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown)
+      window.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [meetingSearchOpen, audioOpen, onSearchOpenChange])
+
+  const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.preventDefault()
+      onSearchOpenChange(false)
+      const prev = previousFocusRef.current
+      if (prev && document.contains(prev) && prev !== searchInputRef.current) {
+        prev.focus()
+      } else {
+        searchInputRef.current?.blur()
+      }
+    } else if (e.key === 'ArrowDown' && meetingSearchOpen && popoverRef.current) {
+      e.preventDefault()
+      const first = popoverRef.current.querySelector<HTMLButtonElement>('button[data-search-hit]')
+      first?.focus()
+    } else if (e.key === 'Enter' && route === 'meeting' && searchQuery.trim()) {
+      e.preventDefault()
+      onOpenFullMeetingSearch()
+    }
+  }
+
+  const handlePopoverKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const items = Array.from(
+      popoverRef.current?.querySelectorAll<HTMLButtonElement>('button[data-search-hit]') ?? [],
+    )
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (e.key === 'ArrowDown') {
+      e.preventDefault()
+      items[Math.min(items.length - 1, idx + 1)]?.focus()
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault()
+      if (idx <= 0) searchInputRef.current?.focus()
+      else items[idx - 1]?.focus()
+    } else if (e.key === 'Escape') {
+      e.preventDefault()
+      onSearchOpenChange(false)
+      searchInputRef.current?.focus()
+    } else if (e.key === 'Tab') {
+      onSearchOpenChange(false)
+    }
+  }
+
+  return (
+    <header className="vera-topbar-wash h-[56px] px-4 border-b border-[var(--line)] flex items-center justify-between gap-4 shrink-0 z-30 relative select-none">
+      {/* Leading context: ONLY navigation back button on meeting detail; quiet on top-level views to avoid double H1 */}
+      <div className="flex items-center gap-2 min-w-0 flex-1">
+        {route === 'meeting' ? (
+          <button
+            id="back-library"
+            type="button"
+            onClick={onBackToMeetings}
+            aria-label="返回全部会议"
+            title="返回全部会议"
+            className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-[9px] text-[13px] font-medium text-[var(--body-ink)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors duration-150 cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          >
+            <ArrowLeft className="w-3.5 h-3.5" strokeWidth={1.9} />
+            <span>全部会议</span>
+          </button>
+        ) : (
+          <div className="w-2" aria-hidden />
+        )}
+        <span id="breadcrumb" className="sr-only">
+          {breadcrumb}
+        </span>
+      </div>
+
+      {/* Center: 40px GlassInput search matching EVERY other 40px control in this row */}
+      <div ref={searchBoxRef} className="relative w-full max-w-[360px] shrink-0">
+        <GlassInput
+          key={`topbar-search-${effectiveTheme}`}
+          ref={searchInputRef}
+          id="library-search"
+          type="search"
+          size="md"
+          tint={controlTint}
+          blur={6}
+          optics={TOPBAR_GLASS_OPTICS}
+          value={searchQuery}
+          maxLength={200}
+          autoComplete="off"
+          aria-controls="meeting-search-popover"
+          aria-label={route === 'meeting' ? '搜索本场转写或查证问题' : '搜索会议或资料'}
+          clearLabel="清除搜索"
+          placeholder={route === 'meeting' ? '搜索本场发言或问题' : '搜索会议或资料'}
+          onFocus={() => {
+            if (document.activeElement !== searchInputRef.current) {
+              previousFocusRef.current = document.activeElement as HTMLElement | null
+            }
+            if (route === 'meeting' && searchQuery.trim()) {
+              onSearchOpenChange(true)
+            }
+          }}
+          onValueChange={(val) => {
+            onSearchChange(val)
+            if (route === 'meeting') {
+              onSearchOpenChange(Boolean(val.trim()))
+            }
+          }}
+          onKeyDown={handleSearchKeyDown}
+          start={<Search className="w-4 h-4 text-[var(--muted)]" strokeWidth={1.8} />}
+          end={!searchQuery ? <kbd className="mac-kbd hidden sm:inline-flex">⌘K</kbd> : undefined}
+          className="w-full"
+          inputClassName="!text-[13px]"
+        />
+
+        {/* In-meeting live search results popover */}
+        {route === 'meeting' && meetingSearchOpen && searchQuery.trim() && (
+          <div
+            ref={popoverRef}
+            id="meeting-search-popover"
+            role="region"
+            aria-label="本场会议搜索结果"
+            onKeyDown={handlePopoverKeyDown}
+            className="absolute left-0 right-0 top-[calc(100%+8px)] rounded-[16px] border border-[var(--border)] bg-[var(--raised)]/96 backdrop-blur-2xl shadow-[0_18px_46px_rgba(15,23,42,0.18)] overflow-hidden z-50"
+          >
+            <div className="px-3.5 py-2 border-b border-[var(--line)] flex items-center justify-between text-[12px] text-[var(--muted)]">
+              <span role="status" aria-live="polite">
+                {meetingSearchLoading
+                  ? '正在检索本场会议…'
+                  : meetingSearchResult
+                    ? `找到 ${meetingSearchResult.segment_total} 条发言 · ${meetingSearchResult.question_total} 个问题`
+                    : '输入关键词检索本场会议'}
+              </span>
+              <button
+                id="search-library"
+                type="button"
+                onClick={() => {
+                  onSearchOpenChange(false)
+                  onOpenFullMeetingSearch()
+                }}
+                className="text-[var(--accent-ink)] hover:underline font-medium cursor-pointer"
+              >
+                查看本场全部结果
+              </button>
+            </div>
+            <div className="max-h-[340px] overflow-y-auto vera-scroll p-2 space-y-1">
+              {!meetingSearchLoading &&
+                meetingSearchResult &&
+                meetingSearchResult.segments.length === 0 &&
+                meetingSearchResult.questions.length === 0 && (
+                  <p className="py-6 text-center text-[13px] text-[var(--muted)]">
+                    本场未找到匹配「{searchQuery.trim()}」的内容
+                  </p>
+                )}
+
+              {meetingSearchResult?.questions.slice(0, 4).map((q) => (
+                <button
+                  key={q.id}
+                  type="button"
+                  data-search-hit="question"
+                  onClick={() => {
+                    onSearchOpenChange(false)
+                    onSelectSearchQuestion(q.id)
+                  }}
+                  className="w-full text-left px-3 py-2 rounded-[10px] hover:bg-[var(--nav-hover)] focus:bg-[var(--nav-hover)] outline-none transition cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--accent-ink)] font-medium">
+                    <span>查证问题</span>
+                    <span className="text-[var(--muted)]">{q.state}</span>
+                  </div>
+                  <div className="text-[13px] text-[var(--text)] truncate mt-0.5">{q.title}</div>
+                </button>
+              ))}
+
+              {meetingSearchResult?.segments.slice(0, 6).map((seg, idx) => {
+                const segId = seg.segment_id || seg.id || String(idx)
+                return (
+                  <button
+                    key={`${segId}-${idx}`}
+                    type="button"
+                    data-search-hit="segment"
+                    onClick={() => {
+                      onSearchOpenChange(false)
+                      onSelectSearchSegment(segId)
+                    }}
+                    className="w-full text-left px-3 py-2 rounded-[10px] hover:bg-[var(--nav-hover)] focus:bg-[var(--nav-hover)] outline-none transition cursor-pointer"
+                  >
+                    <div className="flex items-center gap-2 text-[12px] text-[var(--muted)]">
+                      <span className="mono-num">{formatShortClock(segmentTime(seg))}</span>
+                      <span>{SPEECH_SOURCE_LABELS[seg.source] || seg.source}</span>
+                    </div>
+                    <div className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-0.5">
+                      {seg.text}
+                    </div>
+                  </button>
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Trailing controls — STRICT 40px uniform height & 10px (gap-2.5) spacing */}
+      <div className="flex items-center justify-end gap-2.5 flex-1 shrink-0">
+        {showUpdateBadge && (
+          <button
+            type="button"
+            data-glass-host=""
+            onClick={onOpenUpdateSettings}
+            className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--accent-ink)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          >
+            <GlassLayer
+              key={`topbar-update-${effectiveTheme}`}
+              material="clear"
+              tint={controlTint}
+              blur={6}
+              optics={TOPBAR_GLASS_OPTICS}
+            />
+            <Download className="w-3.5 h-3.5 relative z-10" strokeWidth={1.9} />
+            <span className="relative z-10">
+              {updateInfo?.state === 'ready'
+                ? '安装更新'
+                : updateInfo?.state === 'downloading'
+                  ? '下载更新中'
+                  : '发现新版本'}
+            </span>
+          </button>
+        )}
+
+        {/* Audio Monitor Liquid Glass Button + GlassCard Popover */}
+        {(nativeState !== null || route === 'meeting') && (
+          <div ref={audioBoxRef} className="relative">
+            <button
+              type="button"
+              data-glass-host=""
+              aria-label="收听音源与实时电平"
+              aria-expanded={audioOpen}
+              onClick={() => setAudioOpen((v) => !v)}
+              className="inline-flex h-10 shrink-0 cursor-pointer items-center justify-center gap-2 rounded-full px-3.5 text-[12.5px] font-medium whitespace-nowrap text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            >
+              <GlassLayer
+                key={`topbar-audio-${effectiveTheme}`}
+                material="clear"
+                tint={controlTint}
+                blur={6}
+                optics={TOPBAR_GLASS_OPTICS}
+              />
+              {isListening ? (
+                <span
+                  className="inline-flex items-end gap-[2px] h-3.5 w-3.5 justify-center relative z-10"
+                  aria-hidden="true"
+                >
+                  <span className="w-[2.5px] h-full rounded-full bg-[var(--success)] eq-bar" />
+                  <span className="w-[2.5px] h-full rounded-full bg-[var(--success)] eq-bar [animation-delay:180ms]" />
+                  <span className="w-[2.5px] h-full rounded-full bg-[var(--success)] eq-bar [animation-delay:340ms]" />
+                </span>
+              ) : (
+                <Mic className="w-4 h-4 text-[var(--muted)] relative z-10" strokeWidth={1.8} />
+              )}
+              <span className="hidden lg:inline relative z-10">
+                {isListening ? '收音中' : '音频就绪'}
+              </span>
+            </button>
+
+            {audioOpen && (
+              <div className="absolute right-0 top-[calc(100%+10px)] z-50">
+                <GlassCard
+                  tint={0.92}
+                  blur={20}
+                  optics={POPOVER_GLASS_OPTICS}
+                  className="w-[308px] max-w-[calc(100vw-2rem)] rounded-[18px] p-4 space-y-3.5 shadow-[0_18px_46px_rgba(15,23,42,0.18)]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="text-[13.5px] font-semibold text-[var(--text)]">
+                        本机收音监测
+                      </div>
+                      <div className="text-[12px] text-[var(--muted)] mt-0.5 truncate">
+                        {nativeState?.status || '等待开始收听'}
+                      </div>
+                    </div>
+                    {isListening && (
+                      <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-[var(--success)] shrink-0">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] live-dot" />
+                        正常输入
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="space-y-2.5 text-[12px]">
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[var(--body-ink)]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Monitor className="w-3.5 h-3.5 text-[var(--muted)]" /> 电脑声音
+                        </span>
+                        <span className="tabular text-[var(--muted)]">
+                          {Math.round(sysLevel * 100)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-150"
+                          style={{ width: `${Math.round(sysLevel * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex items-center justify-between text-[var(--body-ink)]">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Mic className="w-3.5 h-3.5 text-[var(--muted)]" /> 麦克风
+                        </span>
+                        <span className="tabular text-[var(--muted)]">
+                          {Math.round(micLevel * 100)}%
+                        </span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
+                        <div
+                          className="h-full rounded-full bg-[var(--success)] transition-[width] duration-150"
+                          style={{ width: `${Math.round(micLevel * 100)}%` }}
+                        />
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="pt-2.5 border-t border-[var(--line)] space-y-1.5">
+                    <label
+                      htmlFor="topbar-audio-source"
+                      className="block text-[12px] font-medium text-[var(--muted)]"
+                    >
+                      收听音源
+                    </label>
+                    <select
+                      id="topbar-audio-source"
+                      value={currentAudioSource}
+                      disabled={nativeState ? !nativeState.canSelectSource : false}
+                      onChange={(e) => onSelectAudioSource(e.target.value as AudioSourceKind)}
+                      className="mac-select w-full"
+                    >
+                      <option value="system">电脑声音</option>
+                      <option value="microphone">麦克风</option>
+                      <option value="both">电脑声音＋麦克风</option>
+                    </select>
+                  </div>
+
+                  {nativeState?.captureProblem && (
+                    <div className="rounded-[12px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning)] space-y-1.5">
+                      <p>{nativeState.captureProblem}</p>
+                      <div className="flex gap-3">
+                        <button
+                          type="button"
+                          onClick={() => postNative({ action: 'openMicrophoneSettings' })}
+                          className="underline font-medium cursor-pointer"
+                        >
+                          麦克风权限
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => postNative({ action: 'openSystemAudioSettings' })}
+                          className="underline font-medium cursor-pointer"
+                        >
+                          系统音频权限
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </GlassCard>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Contextual View Mode: ONLY shown inside a Meeting Workspace (macOS HIG contextual toolbar) */}
+        {route === 'meeting' && (
+          <GlassTabs
+            key={`layout-tabs-${effectiveTheme}`}
+            aria-label="界面布局"
+            size="md"
+            value={layout}
+            onValueChange={(val) => onLayoutChange(val === 'b' ? 'b' : 'a')}
+            className="vera-glass-tabs"
+            highlightClassName="bg-white dark:bg-[#364156] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
+            options={[
+              { value: 'a', label: '静阅', icon: <Columns2 className="w-3.5 h-3.5" /> },
+              { value: 'b', label: '全景', icon: <Columns3 className="w-3.5 h-3.5" /> },
+            ]}
+          />
+        )}
+
+        {/* Circular Theme Toggle: 40x40 matching exact TopBar GlassLayer optics */}
+        <button
+          type="button"
+          data-glass-host=""
+          onClick={onToggleTheme}
+          aria-label={effectiveTheme === 'dark' ? '切换浅色外观' : '切换暗色外观'}
+          title={effectiveTheme === 'dark' ? '切换浅色外观' : '切换暗色外观'}
+          className="inline-flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full text-[var(--text)] outline-none select-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        >
+          <GlassLayer
+            key={`topbar-theme-${effectiveTheme}`}
+            material="clear"
+            tint={controlTint}
+            blur={6}
+            optics={TOPBAR_GLASS_OPTICS}
+          />
+          {effectiveTheme === 'dark' ? (
+            <Sun className="w-4 h-4 relative z-10" strokeWidth={1.8} />
+          ) : (
+            <Moon className="w-4 h-4 relative z-10" strokeWidth={1.8} />
+          )}
+        </button>
+      </div>
+    </header>
+  )
+}

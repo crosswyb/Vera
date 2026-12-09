@@ -1,6 +1,20 @@
 #!/bin/zsh
 set -euo pipefail
 task_project_dir="${0:A:h:h}"
+if [[ -f "$task_project_dir/frontend/package.json" ]]; then
+  if command -v pnpm >/dev/null 2>&1; then
+    if [[ ! -d "$task_project_dir/frontend/node_modules" ]]; then
+      pnpm --dir "$task_project_dir/frontend" install --frozen-lockfile
+    fi
+    pnpm --dir "$task_project_dir/frontend" build
+  else
+    print -u2 -- "WARNING: pnpm not found in PATH; reusing prebuilt static/app/ artifacts."
+  fi
+fi
+if [[ ! -s "$task_project_dir/static/app/workbench.js" || ! -s "$task_project_dir/static/app/workbench.css" ]]; then
+  print -u2 -- "Missing built frontend assets under static/app/. Run 'pnpm --dir frontend build' first."
+  exit 64
+fi
 task_python="${ZSJH_BUILD_PYTHON:-$task_project_dir/.venv-live/bin/python}"
 # Some bundled Python runtimes load a sibling rejection list when constructing
 # any SSLContext. Keep that runtime policy available at the frozen ssl.py path.

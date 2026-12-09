@@ -1,0 +1,607 @@
+import React, { useEffect, useState } from 'react'
+import type { ServiceSettingsResponse } from '../../lib/types'
+
+export interface AiSettingsTabProps {
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  settings: ServiceSettingsResponse | null
+  isOwner: boolean
+  onSettingsUpdated: (s: ServiceSettingsResponse) => void
+  onReload: () => Promise<void>
+}
+
+export function AiSettingsTab({
+  api,
+  settings,
+  isOwner,
+  onSettingsUpdated,
+  onReload,
+}: AiSettingsTabProps) {
+  const editable = Boolean(isOwner && settings?.editable)
+  const model = settings?.model
+  const search = settings?.search
+  const profiles = settings?.model_profiles ?? []
+
+  // Model state
+  const [modelEnabled, setModelEnabled] = useState(Boolean(model?.enabled))
+  const [modelProvider, setModelProvider] = useState(model?.provider || 'deepseek')
+  const [deepseekModel, setDeepseekModel] = useState(model?.name || model?.model || 'deepseek-flash')
+  const [customModelName, setCustomModelName] = useState(model?.name || model?.model || '')
+  const [selectedProfileIdx, setSelectedProfileIdx] = useState('')
+  const [modelUrl, setModelUrl] = useState(model?.base_url || 'https://api.deepseek.com')
+  const [modelKey, setModelKey] = useState('')
+  const [clearModelKey, setClearModelKey] = useState(false)
+  const [detectionMode, setDetectionMode] = useState(model?.detection_mode || 'fast')
+  const [effort, setEffort] = useState(model?.reasoning_effort || 'default')
+  const [tokenMode, setTokenMode] = useState<'auto' | 'custom'>(
+    typeof model?.max_tokens === 'number' ? 'custom' : 'auto',
+  )
+  const [maxTokens, setMaxTokens] = useState(typeof model?.max_tokens === 'number' ? model.max_tokens : 32768)
+  const [tokenParameter, setTokenParameter] = useState(model?.token_parameter || 'auto')
+  const [timeoutSec, setTimeoutSec] = useState(model?.timeout_seconds || 180)
+  const [jsonMode, setJsonMode] = useState(model?.json_mode ?? true)
+  const [thinking, setThinking] = useState(model?.thinking === 'enabled')
+
+  // Search state
+  const [searchEnabled, setSearchEnabled] = useState(Boolean(search?.enabled))
+  const [searchProvider, setSearchProvider] = useState(search?.provider || 'deepseek')
+  const [searchUrl, setSearchUrl] = useState(search?.base_url || 'https://api.deepseek.com')
+  const [searchSharedKey, setSearchSharedKey] = useState(
+    search?.use_model_key ?? search?.shared_key ?? true,
+  )
+  const [searchKey, setSearchKey] = useState('')
+  const [clearSearchKey, setClearSearchKey] = useState(false)
+
+  const [saving, setSaving] = useState(false)
+  const [testingModel, setTestingModel] = useState(false)
+  const [testingSearch, setTestingSearch] = useState(false)
+  const [modelTestMsg, setModelTestMsg] = useState('')
+  const [searchTestMsg, setSearchTestMsg] = useState('')
+  const [saveMsg, setSaveMsg] = useState('')
+
+  useEffect(() => {
+    if (!settings) return
+    const m = settings.model
+    const s = settings.search
+    setModelEnabled(Boolean(m?.enabled))
+    setModelProvider(m?.provider || 'deepseek')
+    setDeepseekModel(m?.name || m?.model || 'deepseek-flash')
+    setCustomModelName(m?.name || m?.model || '')
+    setModelUrl(m?.base_url || '')
+    setModelKey('')
+    setClearModelKey(false)
+    setDetectionMode(m?.detection_mode || 'fast')
+    setEffort(m?.reasoning_effort || 'default')
+    setTokenMode(typeof m?.max_tokens === 'number' ? 'custom' : 'auto')
+    setMaxTokens(typeof m?.max_tokens === 'number' ? m.max_tokens : 32768)
+    setTokenParameter(m?.token_parameter || 'auto')
+    setTimeoutSec(m?.timeout_seconds || 180)
+    setJsonMode(m?.json_mode ?? true)
+    setThinking(m?.thinking === 'enabled')
+
+    setSearchEnabled(Boolean(s?.enabled))
+    setSearchProvider(s?.provider || 'deepseek')
+    setSearchUrl(s?.base_url || '')
+    setSearchSharedKey(s?.use_model_key ?? s?.shared_key ?? true)
+    setSearchKey('')
+    setClearSearchKey(false)
+  }, [settings?.revision])
+
+  // Preserve clearModelKey when editing custom model name (explicit invariant from legacy tests!)
+  const handleCustomModelNameChange = (value: string) => {
+    setCustomModelName(value)
+    const matchIdx = profiles.findIndex((p) => (p.name || p.model) === value && p.base_url === modelUrl)
+    setSelectedProfileIdx(matchIdx >= 0 ? String(matchIdx) : '')
+  }
+
+  const handleProfileChange = (idxStr: string) => {
+    setSelectedProfileIdx(idxStr)
+    if (!idxStr) return
+    const prof = profiles[Number(idxStr)]
+    if (!prof) return
+    const profName = prof.name || prof.model
+    if (profName) setCustomModelName(profName)
+    if (prof.base_url) setModelUrl(prof.base_url)
+    setClearModelKey(false)
+  }
+
+  const buildPayload = () => ({
+    revision: settings?.revision ?? 0,
+    keep_original_caf: Boolean(settings?.keep_original_caf),
+    model: {
+      enabled: modelEnabled,
+      provider: modelProvider,
+      name: modelProvider === 'deepseek' ? deepseekModel : customModelName.trim(),
+      base_url: modelUrl.trim(),
+      api_key: modelKey.trim() || null,
+      clear_api_key: clearModelKey,
+      detection_mode: detectionMode,
+      reasoning_effort: effort,
+      max_tokens: tokenMode === 'custom' ? Number(maxTokens) || 32768 : null,
+      token_parameter: tokenParameter,
+      timeout_seconds: Number(timeoutSec) || 180,
+      json_mode: jsonMode,
+      thinking: thinking ? 'enabled' : 'disabled',
+    },
+    search: {
+      enabled: searchEnabled,
+      provider: searchProvider,
+      base_url: searchUrl.trim(),
+      use_model_key: searchSharedKey,
+      api_key: searchKey.trim() || null,
+      clear_api_key: clearSearchKey,
+    },
+  })
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!settings || saving) return
+    setSaving(true)
+    setSaveMsg('')
+    try {
+      const res = await api<ServiceSettingsResponse>('/live/v2/settings', {
+        method: 'PUT',
+        body: buildPayload(),
+      })
+      onSettingsUpdated(res)
+      setSaveMsg('模型与搜索设置已保存，对新任务生效。')
+    } catch (err) {
+      setSaveMsg(err instanceof Error ? err.message : '保存失败')
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  const runTest = async (kind: 'model' | 'search') => {
+    if (kind === 'model') {
+      setTestingModel(true)
+      setModelTestMsg('正在测试文字模型连接…')
+    } else {
+      setTestingSearch(true)
+      setSearchTestMsg('正在测试搜索服务连接…')
+    }
+    try {
+      const res = await api<{ ok: boolean; message?: string; elapsed_ms?: number }>(
+        `/live/v2/settings/test/${kind}`,
+        { method: 'POST', body: buildPayload() },
+      )
+      const msg = `${res.ok ? '连接正常' : '测试失败'}${res.message ? ` · ${res.message}` : ''}${res.elapsed_ms ? ` (${res.elapsed_ms} ms)` : ''}`
+      if (kind === 'model') setModelTestMsg(msg)
+      else setSearchTestMsg(msg)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '连接测试失败'
+      if (kind === 'model') setModelTestMsg(msg)
+      else setSearchTestMsg(msg)
+    } finally {
+      if (kind === 'model') setTestingModel(false)
+      else setTestingSearch(false)
+    }
+  }
+
+  return (
+    <form id="service-settings-form" onSubmit={handleSave} className="space-y-5">
+      {/* Text Model Card */}
+      <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[var(--text)]">文字模型</h2>
+            <p className="text-[12.5px] text-[var(--muted)]">识别问题、整理参考回答、生成会议纪要。</p>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
+              model?.enabled
+                ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                : 'bg-[var(--panel)] text-[var(--muted)]'
+            }`}
+          >
+            {model?.enabled ? '已启用' : '未启用'}
+          </span>
+        </div>
+
+        <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
+          <input
+            id="service-model-enabled"
+            type="checkbox"
+            className="mac-checkbox"
+            disabled={!editable}
+            checked={modelEnabled}
+            onChange={(e) => setModelEnabled(e.target.checked)}
+          />
+          启用文字模型
+        </label>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="space-y-1">
+            <label htmlFor="service-model-provider" className="text-[12.5px] text-[var(--body-ink)]">
+              接口类型
+            </label>
+            <select
+              id="service-model-provider"
+              disabled={!editable}
+              value={modelProvider}
+              onChange={(e) => setModelProvider(e.target.value)}
+              className="vera-select w-full"
+            >
+              <option value="deepseek">DeepSeek（推荐）</option>
+              <option value="openai_compatible">OpenAI / 兼容接口</option>
+            </select>
+          </div>
+
+          {modelProvider === 'deepseek' ? (
+            <div className="space-y-1">
+              <label htmlFor="service-deepseek-model" className="text-[12.5px] text-[var(--body-ink)]">
+                模型名称
+              </label>
+              <select
+                id="service-deepseek-model"
+                disabled={!editable}
+                value={deepseekModel}
+                onChange={(e) => setDeepseekModel(e.target.value)}
+                className="vera-select w-full"
+              >
+                <option value="deepseek-flash">Flash</option>
+                <option value="deepseek-v4-pro">Pro</option>
+              </select>
+            </div>
+          ) : (
+            <>
+              {profiles.length > 0 && (
+                <div className="space-y-1">
+                  <label htmlFor="service-model-profile" className="text-[12.5px] text-[var(--body-ink)]">
+                    已保存的兼容接口
+                  </label>
+                  <select
+                    id="service-model-profile"
+                    disabled={!editable}
+                    value={selectedProfileIdx}
+                    onChange={(e) => handleProfileChange(e.target.value)}
+                    className="vera-select w-full"
+                  >
+                    <option value="">新建配置</option>
+                    {profiles.map((p, idx) => (
+                      <option key={idx} value={String(idx)}>
+                        {p.name || p.model || `配置 ${idx + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+              <div className="space-y-1">
+                <label htmlFor="service-model-name" className="text-[12.5px] text-[var(--body-ink)]">
+                  模型名称
+                </label>
+                <input
+                  id="service-model-name"
+                  disabled={!editable}
+                  value={customModelName}
+                  onChange={(e) => handleCustomModelNameChange(e.target.value)}
+                  placeholder="填写服务商提供的模型 ID"
+                  className="vera-field"
+                />
+              </div>
+            </>
+          )}
+
+          <div className="space-y-1 md:col-span-2">
+            <label htmlFor="service-model-url" className="text-[12.5px] text-[var(--body-ink)]">
+              接口地址（Base URL）
+            </label>
+            <input
+              id="service-model-url"
+              type="url"
+              required
+              disabled={!editable}
+              value={modelUrl}
+              onChange={(e) => setModelUrl(e.target.value)}
+              placeholder="https://api.deepseek.com/v1"
+              className="vera-field"
+            />
+          </div>
+        </div>
+
+        <div className="space-y-1">
+          <div className="flex items-center justify-between text-[12.5px]">
+            <label htmlFor="service-model-key" className="text-[var(--body-ink)]">
+              API Key{' '}
+              <span className="text-[var(--muted)]">
+                ({clearModelKey ? '将清除' : model?.api_key_configured ? '已保存' : '未配置'})
+              </span>
+            </label>
+            <button
+              type="button"
+              disabled={!editable || !model?.api_key_configured || clearModelKey}
+              onClick={() => {
+                setClearModelKey(true)
+                setModelKey('')
+              }}
+              className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
+            >
+              清除已存密钥
+            </button>
+          </div>
+          <input
+            id="service-model-key"
+            type="password"
+            disabled={!editable}
+            value={modelKey}
+            onChange={(e) => {
+              setModelKey(e.target.value)
+              setClearModelKey(false)
+            }}
+            placeholder={model?.api_key_configured ? '留空保留密钥' : '填写密钥'}
+            className="vera-field"
+          />
+        </div>
+
+        <div className="space-y-1">
+          <label htmlFor="service-model-detection" className="text-[12.5px] text-[var(--body-ink)]">
+            问题识别模式
+          </label>
+          <select
+            id="service-model-detection"
+            disabled={!editable}
+            value={detectionMode}
+            onChange={(e) => setDetectionMode(e.target.value)}
+            className="vera-select w-full max-w-xs"
+          >
+            <option value="fast">快速识别（推荐）</option>
+            <option value="inherit">沿用回答配置</option>
+          </select>
+        </div>
+
+        <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/55 p-3.5 text-[12.5px]">
+          <summary className="cursor-pointer font-medium text-[var(--body-ink)] select-none">
+            高级设置（推理强度 / 生成额度 / 超时）
+          </summary>
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label htmlFor="service-model-effort" className="text-[var(--muted)]">推理强度</label>
+              <select
+                id="service-model-effort"
+                disabled={!editable}
+                value={effort}
+                onChange={(e) => setEffort(e.target.value)}
+                className="vera-select w-full"
+              >
+                {['default', 'none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt === 'default' ? '服务商默认' : opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="service-model-token-mode" className="text-[var(--muted)]">生成额度</label>
+              <select
+                id="service-model-token-mode"
+                disabled={!editable}
+                value={tokenMode}
+                onChange={(e) => setTokenMode(e.target.value === 'custom' ? 'custom' : 'auto')}
+                className="vera-select w-full"
+              >
+                <option value="auto">自动（推荐）</option>
+                <option value="custom">自定义</option>
+              </select>
+            </div>
+            {tokenMode === 'custom' && (
+              <div className="space-y-1">
+                <label htmlFor="service-model-tokens" className="text-[var(--muted)]">单次上限 (token)</label>
+                <input
+                  id="service-model-tokens"
+                  type="number"
+                  min={256}
+                  max={65536}
+                  disabled={!editable}
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(Number(e.target.value))}
+                  className="vera-field"
+                />
+              </div>
+            )}
+            <div className="space-y-1">
+              <label htmlFor="service-model-token-param" className="text-[var(--muted)]">输出上限参数</label>
+              <select
+                id="service-model-token-param"
+                disabled={!editable}
+                value={tokenParameter}
+                onChange={(e) => setTokenParameter(e.target.value)}
+                className="vera-select w-full"
+              >
+                <option value="auto">自动（推荐）</option>
+                <option value="max_tokens">max_tokens</option>
+                <option value="max_completion_tokens">max_completion_tokens</option>
+              </select>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="service-model-timeout" className="text-[var(--muted)]">等待时限（秒）</label>
+              <input
+                id="service-model-timeout"
+                type="number"
+                min={15}
+                max={600}
+                disabled={!editable}
+                value={timeoutSec}
+                onChange={(e) => setTimeoutSec(Number(e.target.value))}
+                className="vera-field"
+              />
+            </div>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-4">
+            <label className="flex items-center gap-2.5 cursor-pointer">
+              <input type="checkbox" className="mac-checkbox" disabled={!editable} checked={jsonMode} onChange={(e) => setJsonMode(e.target.checked)} />
+              使用 JSON 输出格式
+            </label>
+            {modelProvider === 'deepseek' && (
+              <label className="flex items-center gap-2.5 cursor-pointer">
+                <input type="checkbox" className="mac-checkbox" disabled={!editable} checked={thinking} onChange={(e) => setThinking(e.target.checked)} />
+                启用 DeepSeek 思考模式
+              </label>
+            )}
+          </div>
+        </details>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={!editable || testingModel}
+            onClick={() => void runTest('model')}
+            className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
+          >
+            {testingModel ? '测试中…' : '测试模型连接'}
+          </button>
+          <span role="status" className="text-[12.5px] text-[var(--body-ink)]">
+            {modelTestMsg}
+          </span>
+        </div>
+      </section>
+
+      {/* Search Service Card */}
+      <section className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-5 space-y-4">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[var(--text)]">搜索服务</h2>
+            <p className="text-[12.5px] text-[var(--muted)]">查找网页来源和可引用的正文。</p>
+          </div>
+          <span
+            className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
+              search?.enabled
+                ? 'bg-[var(--success-bg)] text-[var(--success)]'
+                : 'bg-[var(--panel)] text-[var(--muted)]'
+            }`}
+          >
+            {search?.enabled ? '已启用' : '未启用'}
+          </span>
+        </div>
+
+        <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
+          <input
+            id="service-search-enabled"
+            type="checkbox"
+            className="mac-checkbox"
+            disabled={!editable}
+            checked={searchEnabled}
+            onChange={(e) => setSearchEnabled(e.target.checked)}
+          />
+          启用网页搜索
+        </label>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+          <div className="space-y-1">
+            <label htmlFor="service-search-provider" className="text-[12.5px] text-[var(--body-ink)]">
+              服务商
+            </label>
+            <select
+              id="service-search-provider"
+              disabled={!editable}
+              value={searchProvider}
+              onChange={(e) => setSearchProvider(e.target.value)}
+              className="vera-select w-full"
+            >
+              <option value="deepseek">DeepSeek Search</option>
+              <option value="tavily">Tavily</option>
+            </select>
+          </div>
+          <div className="space-y-1">
+            <label htmlFor="service-search-url" className="text-[12.5px] text-[var(--body-ink)]">
+              接口地址（Base URL）
+            </label>
+            <input
+              id="service-search-url"
+              type="url"
+              required
+              disabled={!editable}
+              value={searchUrl}
+              onChange={(e) => setSearchUrl(e.target.value)}
+              placeholder="https://api.tavily.com"
+              className="vera-field"
+            />
+          </div>
+        </div>
+
+        {searchProvider === 'deepseek' && (
+          <label className="flex items-center gap-2.5 text-[13px] text-[var(--body-ink)] cursor-pointer">
+            <input
+              type="checkbox"
+              className="mac-checkbox"
+              disabled={!editable}
+              checked={searchSharedKey}
+              onChange={(e) => setSearchSharedKey(e.target.checked)}
+            />
+            复用文字模型的 DeepSeek 密钥
+          </label>
+        )}
+
+        {!(searchProvider === 'deepseek' && searchSharedKey) && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between text-[12.5px]">
+              <label htmlFor="service-search-key" className="text-[var(--body-ink)]">
+                API Key{' '}
+                <span className="text-[var(--muted)]">
+                  ({clearSearchKey ? '将清除' : search?.api_key_configured ? '已保存' : '未配置'})
+                </span>
+              </label>
+              <button
+                type="button"
+                disabled={!editable || !search?.api_key_configured || clearSearchKey}
+                onClick={() => {
+                  setClearSearchKey(true)
+                  setSearchKey('')
+                }}
+                className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
+              >
+                清除已存密钥
+              </button>
+            </div>
+            <input
+              id="service-search-key"
+              type="password"
+              disabled={!editable}
+              value={searchKey}
+              onChange={(e) => {
+                setSearchKey(e.target.value)
+                setClearSearchKey(false)
+              }}
+              placeholder={search?.api_key_configured ? '留空保留密钥' : '填写搜索服务密钥'}
+              className="vera-field"
+            />
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={!editable || testingSearch}
+            onClick={() => void runTest('search')}
+            className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
+          >
+            {testingSearch ? '测试中…' : '测试搜索连接'}
+          </button>
+          <span role="status" className="text-[12.5px] text-[var(--body-ink)]">
+            {searchTestMsg}
+          </span>
+        </div>
+      </section>
+
+      <div className="flex items-center justify-between gap-3">
+        <p role="status" className="text-[12.5px] text-[var(--body-ink)]">
+          {saveMsg}
+        </p>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void onReload()}
+            className="mac-btn-secondary"
+          >
+            重新载入
+          </button>
+          <button
+            type="submit"
+            disabled={!editable || saving}
+            className="mac-btn-primary"
+          >
+            {saving ? '保存中…' : '保存模型与搜索设置'}
+          </button>
+        </div>
+      </div>
+    </form>
+  )
+}

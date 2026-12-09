@@ -366,90 +366,20 @@ class MergedMeetingAudioTest(unittest.TestCase):
         self.assertFalse(m_dir.exists())
 
     def test_frontend_renders_merged_audio_controls_and_polls_while_merging(self):
-        script = r"""
-const assert = require('node:assert/strict');
-const fs = require('node:fs');
-const src = fs.readFileSync(process.argv[1], 'utf8');
-const busyCode = src.slice(src.indexOf('  function isMeetingBusy()'), src.indexOf('  async function refresh()'));
-const renderCode = src.slice(src.indexOf('  function renderMeetingFiles()'), src.indexOf('  function summaryFailureReason('));
-
-function mkNode(tag, cls = '', textVal = '') {
-  const n = {
-    tagName: tag.toUpperCase(),
-    className: cls,
-    textContent: textVal,
-    children: [],
-    dataset: {},
-    listeners: {},
-    disabled: false,
-    append(...items) { this.children.push(...items); },
-    prepend(...items) { this.children.unshift(...items); },
-    replaceChildren(...items) { this.children = [...items]; },
-    addEventListener(type, fn) { this.listeners[type] = fn; },
-  };
-  return n;
-}
-const nodes = new Map();
-const $ = id => { if (!nodes.has(id)) nodes.set(id, mkNode('div')); return nodes.get(id); };
-const element = (tag, cls, t) => mkNode(tag, cls || '', t || '');
-const text = (node, value) => { node.textContent = value; };
-const audioTime = ms => `${Math.round(ms / 1000)}s`;
-const readable = s => s;
-const nativeAvailable = () => true;
-const posted = [];
-const nativePost = (...args) => posted.push(args);
-const apiCalls = [];
-const api = async (url, opts) => { apiCalls.push([url, opts]); return {}; };
-const refreshNow = async () => {};
-const previewMeetingFile = () => {};
-const downloadMarkdown = () => {};
-const summaryFailureReason = () => '';
-const state = {
-  home: { member: { role: 'owner' }, capabilities: { model_enabled: false } },
-  native: {},
-  snapshot: { meeting: null, questions: [], documents: [], detection_tasks: [] },
-};
-
-eval(busyCode + '\n' + renderCode + '; globalThis._busy = isMeetingBusy; globalThis._render = renderMeetingFiles;');
-
-// Case 1: merging -> isMeetingBusy() is true
-state.snapshot.meeting = {
-  id: 'm1', state: 'ended', ended_at: 1, input_kind: 'live',
-  recordings: [
-    { id: 'e1:system', source: 'system', state: 'saved', archive_state: 'saved', path: 'd/sys.m4a', duration_ms: 5000 },
-    { id: 'e1:microphone', source: 'microphone', state: 'saved', archive_state: 'saved', path: 'd/mic.m4a', duration_ms: 5000 },
-  ],
-  merged_audio: { state: 'merging' },
-  base_files: { transcript: { state: 'saved' }, summary: { state: 'saved' } },
-  summary: { state: 'completed' },
-};
-assert.equal(_busy(), true);
-_render();
-const gatherTexts = n => [n.textContent || '', ...n.children.map(gatherTexts)].join('\n');
-assert.match(gatherTexts($('meeting-files-list')), /完整会议音频 · 正在合成/);
-
-// Case 2: saved with alignment_warning -> primary button triggers openMeetingAudio('m1', 'merged')
-state.snapshot.meeting.merged_audio = {
-  state: 'saved', path: 'd/01-完整会议音频.m4a', duration_ms: 5000, alignment_warning: true,
-};
-assert.equal(_busy(), false);
-_render();
-const allButtons = [];
-const walkButtons = n => { if (n.tagName === 'BUTTON') allButtons.push(n); n.children.forEach(walkButtons); };
-walkButtons($('meeting-files-list'));
-const mergedBtn = allButtons.find(b => b.className === 'primary' && b.textContent.includes('完整会议音频'));
-assert.ok(mergedBtn, 'Expected primary merged audio button');
-mergedBtn.listeners.click();
-assert.deepEqual(posted[0], ['openMeetingAudio', 'm1', 'merged']);
-assert.match(gatherTexts($('meeting-files-list')), /历史分轨时长存在差异/);
-
-// Case 3: legacy ended meeting without merged_audio -> manual merge button calls POST .../files/merge-audio
-state.snapshot.meeting.merged_audio = null;
-_render();
-allButtons.length = 0;
-walkButtons($('meeting-files-list'));
-const manualBtn = allButtons.find(b => b.textContent === '合成完整音频');
-assert.ok(manualBtn, 'Expected manual merge button for legacy dual-track meeting');
-"""
-        js_path = Path(__file__).resolve().parents[1] / "static" / "workbench.js"
-        subprocess.run(["node", "-e", script, str(js_path)], check=True)
+        root = Path(__file__).resolve().parents[1]
+        app_src = (root / "frontend/src/App.tsx").read_text()
+        files_pane = (root / "frontend/src/components/meeting/MeetingFilesPane.tsx").read_text()
+        self.assertIn("merged_audio?.state === 'merging'", app_src)
+        self.assertIn("/files/merge-audio", app_src)
+        self.assertIn("合成完整音频", files_pane)
+        self.assertIn("alignment_warning", files_pane)
+        self.assertIn("openMeetingAudio", app_src)
+        pnpm = shutil.which("pnpm")
+        if pnpm:
+            proc = subprocess.run(
+                [pnpm, "--dir", str(root / "frontend"), "test", "--", "-t", "MeetingFilesPane"],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

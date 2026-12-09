@@ -1,0 +1,155 @@
+import type {
+  AudioSourceKind,
+  DensityPreference,
+  LayoutPreference,
+  NativeState,
+  ThemePreference,
+} from './types'
+
+export type NativeAction =
+  | 'requestState'
+  | 'workbenchConnected'
+  | 'workbenchConnectionFailed'
+  | 'reloadWorkbench'
+  | 'reconnectBackend'
+  | 'copyDiagnostics'
+  | 'checkForUpdates'
+  | 'openUpdateRelease'
+  | 'installUpdate'
+  | 'refreshSpeechSettings'
+  | 'speechTest'
+  | 'cancelSpeechTest'
+  | 'revokeSpeech'
+  | 'setThemePreference'
+  | 'setLayoutPreference'
+  | 'setDensityPreference'
+  | 'setAudioSource'
+  | 'openMicrophoneSettings'
+  | 'openSystemAudioSettings'
+  | 'chooseAudioFile'
+  | 'useMeetingAudio'
+  | 'importAudioFile'
+  | 'resumeAudioImport'
+  | 'retranscribeAudioFile'
+  | 'playTranscriptSource'
+  | 'startCapture'
+  | 'stopCapture'
+  | 'checkModel'
+  | 'installModel'
+  | 'checkQwenModel'
+  | 'installQwenModel'
+  | 'importCachedQwenModel'
+  | 'cancelQwenDownload'
+  | 'verifyQwenModel'
+  | 'removeQwenModel'
+  | 'openConfiguration'
+  | 'chooseOutputDirectory'
+  | 'openOutput'
+  | 'openMeetingAudio'
+
+export interface NativeCommandPayload {
+  action: NativeAction
+  meetingId?: string
+  fileId?: string
+  audioSource?: AudioSourceKind
+  themePreference?: ThemePreference
+  layoutPreference?: LayoutPreference
+  densityPreference?: DensityPreference
+  testId?: string
+  segmentId?: string
+  revision?: number
+}
+
+const STANDARD_KEYS = new Set([
+  'action',
+  'meetingId',
+  'fileId',
+  'audioSource',
+  'themePreference',
+  'layoutPreference',
+  'densityPreference',
+  'testId',
+])
+
+const PLAY_SOURCE_KEYS = new Set(['action', 'meetingId', 'segmentId', 'revision'])
+
+declare global {
+  interface Window {
+    __ZSJH_WORKBENCH_ACCESS__?: string
+    __ZSJH_THEME_PREFERENCE__?: ThemePreference
+    __ZSJH_LAYOUT_PREFERENCE__?: LayoutPreference
+    __ZSJH_DENSITY_PREFERENCE__?: DensityPreference
+    __ZSJH_NATIVE__?: NativeState
+    webkit?: {
+      messageHandlers?: {
+        workbench?: {
+          postMessage: (msg: Record<string, unknown>) => void
+        }
+      }
+    }
+  }
+}
+
+export function isNativeAvailable(): boolean {
+  return Boolean(
+    typeof window !== 'undefined' &&
+      window.webkit?.messageHandlers?.workbench &&
+      typeof window.webkit.messageHandlers.workbench.postMessage === 'function',
+  )
+}
+
+export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
+  const allowed = payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS : STANDARD_KEYS
+  const cleaned: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(payload)) {
+    if (v === undefined || v === null) continue
+    if (!allowed.has(k)) continue
+    cleaned[k] = v
+  }
+  if (Object.keys(cleaned).length > 5) {
+    throw new Error(`DesktopHost message exceeds 5-key contract: ${payload.action}`)
+  }
+  return cleaned
+}
+
+export function postNative(payload: NativeCommandPayload): boolean {
+  if (!isNativeAvailable()) return false
+  const cleaned = sanitizeNativePayload(payload)
+  window.webkit!.messageHandlers!.workbench!.postMessage(cleaned)
+  return true
+}
+
+export function consumeDesktopBootstrapAccess(): { token: string; isDesktopBootstrap: boolean } {
+  if (typeof window === 'undefined') return { token: '', isDesktopBootstrap: false }
+  const injected = window.__ZSJH_WORKBENCH_ACCESS__
+  if (typeof injected === 'string' && injected.length > 0) {
+    try {
+      delete window.__ZSJH_WORKBENCH_ACCESS__
+    } catch {
+      window.__ZSJH_WORKBENCH_ACCESS__ = undefined
+    }
+    return { token: injected, isDesktopBootstrap: true }
+  }
+  return { token: '', isDesktopBootstrap: isNativeAvailable() }
+}
+
+export function readInitialNativeState(): NativeState | null {
+  if (typeof window === 'undefined') return null
+  return window.__ZSJH_NATIVE__ ?? null
+}
+
+export function downloadMarkdownFile(filename: string, content: string): void {
+  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`
+  const blob = new Blob([content], { type: 'text/markdown;charset=utf-8' })
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+  link.href = url
+  link.download = safeName
+  link.style.display = 'none'
+  document.body.appendChild(link)
+  link.click()
+  window.setTimeout(() => {
+    URL.revokeObjectURL(url)
+    link.remove()
+  }, 1500)
+}

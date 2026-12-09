@@ -28,5 +28,6 @@ dist/
 credentials.json
 providers.json
 *.log
+*.tsbuildinfo
 /CLAUDE.md
 /.claude/agents/

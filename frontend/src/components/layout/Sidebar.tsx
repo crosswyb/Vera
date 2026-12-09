@@ -1,0 +1,389 @@
+import type { ReactNode } from 'react'
+import {
+  AudioWaveform,
+  BookOpen,
+  CalendarDays,
+  ChevronRight,
+  FileAudio2,
+  HelpCircle,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Plus,
+  Radio,
+  Settings,
+} from 'lucide-react'
+import type { MeetingRecord, NativeState, RouteKind } from '../../lib/types'
+import { formatDurationCompactZh, meetingClock, meetingDurationInfo } from '../../lib/format'
+
+export interface SidebarProps {
+  collapsed: boolean
+  onToggleCollapsed: () => void
+  route: RouteKind
+  activeMeetingId: string
+  isOwner: boolean
+  appVersion: string
+  meetings: MeetingRecord[]
+  recentIds: string[]
+  nativeState: NativeState | null
+  serverOffsetMs: number
+  nowMs: number
+  onNavigate: (route: RouteKind, meetingId?: string) => void
+  onOpenNewMeeting: () => void
+  onOpenImportAudio: () => void
+}
+
+interface NavRowProps {
+  id?: string
+  active?: boolean
+  collapsed: boolean
+  icon: ReactNode
+  label: string
+  trailing?: ReactNode
+  onClick: () => void
+  title?: string
+}
+
+/**
+ * macOS 26 Tahoe Sidebar Row:
+ * - Borderless translucent accent fill for active state (no hard 1px web-form border).
+ * - Fixed 18px icon column so EVERY icon across actions/workspace/recent/footer shares one exact axis.
+ */
+function NavRow({ id, active = false, collapsed, icon, label, trailing, onClick, title }: NavRowProps) {
+  return (
+    <button
+      id={id}
+      type="button"
+      onClick={onClick}
+      aria-current={active ? 'page' : undefined}
+      title={title ?? label}
+      className={`group w-full flex items-center h-8 rounded-[8px] text-[13px] transition-[background-color,color] duration-150 cursor-pointer select-none outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+        collapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+      } ${
+        active
+          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+          : 'text-[var(--body-ink)] font-normal hover:bg-[var(--nav-hover)] hover:text-[var(--text)]'
+      }`}
+    >
+      <span
+        className={`w-[18px] h-[18px] flex items-center justify-center shrink-0 transition-colors duration-150 ${
+          active ? 'text-[var(--accent)]' : 'text-[var(--muted)] group-hover:text-[var(--body-ink)]'
+        }`}
+      >
+        {icon}
+      </span>
+      {!collapsed && <span className="truncate flex-1 text-left leading-none">{label}</span>}
+      {!collapsed && trailing}
+    </button>
+  )
+}
+
+export function Sidebar({
+  collapsed,
+  onToggleCollapsed,
+  route,
+  activeMeetingId,
+  isOwner,
+  appVersion,
+  meetings,
+  recentIds,
+  nativeState,
+  serverOffsetMs,
+  nowMs,
+  onNavigate,
+  onOpenNewMeeting,
+  onOpenImportAudio,
+}: SidebarProps) {
+  const activeMeetings = meetings.filter((m) => m.state === 'active')
+  const liveMeeting = activeMeetings[0] ?? null
+  const bgRec = nativeState?.backgroundRecording
+  const bgMeeting = bgRec?.meetingId ? meetings.find((m) => m.id === bgRec.meetingId) : null
+
+  const recentMeetings = recentIds
+    .map((id) => meetings.find((m) => m.id === id))
+    .filter((m): m is MeetingRecord => Boolean(m && m.id !== liveMeeting?.id))
+    .slice(0, 4)
+
+  const fallbackRecent = recentMeetings.length
+    ? recentMeetings
+    : meetings.filter((m) => m.id !== liveMeeting?.id).slice(0, 4)
+
+  const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, nowMs) : null
+  const isLiveSelected = Boolean(liveMeeting && route === 'meeting' && activeMeetingId === liveMeeting.id)
+  const isCapturingLive = Boolean(
+    liveMeeting &&
+      nativeState?.captureState === 'listening' &&
+      (!nativeState.meetingId || nativeState.meetingId === liveMeeting.id),
+  )
+
+  const liveStatusText = liveDuration
+    ? isCapturingLive && liveDuration.seconds !== null
+      ? `收音中 · ${meetingClock(liveDuration.seconds)}`
+      : liveDuration.label
+    : isCapturingLive
+      ? '收音中'
+      : '进行中'
+
+  return (
+    <aside
+      id="app-navigation"
+      aria-label="主导航"
+      className={`shrink-0 h-full flex flex-col rounded-[16px] bg-[var(--sidebar)] backdrop-blur-xl border border-[var(--line)] transition-[width] duration-200 select-none overflow-hidden ${
+        collapsed ? 'w-[64px]' : 'w-[248px]'
+      }`}
+    >
+      {/* Brand header — quiet monochrome mark + crisp two-line lockup */}
+      <div
+        className={`h-[56px] flex items-center shrink-0 ${
+          collapsed ? 'justify-center px-2' : 'justify-between px-3.5'
+        }`}
+      >
+        {!collapsed && (
+          <button
+            type="button"
+            onClick={() => onNavigate('meetings')}
+            className="flex items-center gap-2.5 min-w-0 text-left cursor-pointer group outline-none rounded-lg focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            title="返回全部会议"
+          >
+            <span className="w-8 h-8 rounded-[8px] bg-[var(--panel)] border border-[var(--line)] text-[var(--text)] flex items-center justify-center shrink-0">
+              <AudioWaveform className="w-4 h-4" strokeWidth={1.7} />
+            </span>
+            <span className="min-w-0 flex flex-col">
+              <span className="text-[14px] font-semibold text-[var(--text)] leading-[1.25] truncate">
+                真实交互
+              </span>
+              {appVersion && (
+                <span className="text-[12px] font-normal text-[var(--muted)] tabular leading-[1.2] mt-0.5 truncate">
+                  {appVersion}
+                </span>
+              )}
+            </span>
+          </button>
+        )}
+        <button
+          id="rail-toggle"
+          type="button"
+          onClick={onToggleCollapsed}
+          aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
+          title={collapsed ? '展开侧栏' : '收起侧栏'}
+          className="w-8 h-8 rounded-[8px] flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors duration-150 cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+        >
+          {collapsed ? (
+            <PanelLeftOpen className="w-4 h-4" strokeWidth={1.65} />
+          ) : (
+            <PanelLeftClose className="w-4 h-4" strokeWidth={1.65} />
+          )}
+        </button>
+      </div>
+
+      {/* Primary action (40px Tier M) + quick entries (32px Tier S) */}
+      <div className="px-3 pb-2 space-y-1 shrink-0">
+        <div className={collapsed ? 'flex justify-center pb-1.5' : 'pb-1.5'}>
+          <button
+            type="button"
+            aria-label="开始会议"
+            onClick={onOpenNewMeeting}
+            className={`mac-btn-primary mac-btn-lg ${
+              collapsed ? 'w-10 !px-0' : 'w-full'
+            }`}
+          >
+            <Plus className="w-4 h-4 shrink-0" strokeWidth={1.9} />
+            {!collapsed && <span>开始会议</span>}
+          </button>
+        </div>
+
+        <NavRow
+          id="import-audio"
+          collapsed={collapsed}
+          icon={<FileAudio2 className="w-4 h-4" strokeWidth={1.7} />}
+          label="导入音频"
+          onClick={onOpenImportAudio}
+        />
+
+        {isOwner && (
+          <NavRow
+            active={route === 'vera'}
+            collapsed={collapsed}
+            icon={
+              <img
+                src="/static/vera-icon.png"
+                alt=""
+                className="w-[16px] h-[16px] rounded-[4px] object-cover"
+              />
+            }
+            label="Vera"
+            title="Vera 对话"
+            onClick={() => onNavigate('vera')}
+          />
+        )}
+      </div>
+
+      {/* Scrollable workspace navigation (24px inter-group gap, 2px intra-group gap, 12px section captions) */}
+      <div className="flex-1 min-h-0 overflow-y-auto vera-scroll px-3 pb-3">
+        {/* Workspace section */}
+        <div className="pt-4">
+          {!collapsed && (
+            <div className="px-2.5 pb-2 text-[12px] font-medium text-[var(--muted)]">
+              工作区
+            </div>
+          )}
+          <nav className="space-y-0.5" aria-label="工作区">
+            <NavRow
+              active={route === 'meetings'}
+              collapsed={collapsed}
+              icon={<CalendarDays className="w-4 h-4" strokeWidth={1.7} />}
+              label="全部会议"
+              onClick={() => onNavigate('meetings')}
+            />
+            <NavRow
+              active={route === 'materials'}
+              collapsed={collapsed}
+              icon={<BookOpen className="w-4 h-4" strokeWidth={1.7} />}
+              label="全部资料"
+              onClick={() => onNavigate('materials')}
+            />
+          </nav>
+        </div>
+
+        {/* Live meeting section */}
+        {liveMeeting && (
+          <div className="pt-6">
+            {!collapsed && (
+              <div className="px-2.5 pb-2 text-[12px] font-medium text-[var(--muted)]">
+                当前会议
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('meeting', liveMeeting.id)}
+              title={liveMeeting.title}
+              aria-current={isLiveSelected ? 'page' : undefined}
+              className={`w-full flex items-center rounded-[10px] text-left cursor-pointer transition-[background-color,color] duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                collapsed ? 'justify-center px-0 py-2' : 'gap-2.5 px-2.5 py-2'
+              } ${
+                isLiveSelected
+                  ? 'bg-[var(--accent-soft)]'
+                  : 'bg-[var(--success-bg)] hover:brightness-[0.98]'
+              }`}
+            >
+              <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
+                <span className="w-2 h-2 rounded-full bg-[var(--success)] live-dot" />
+              </span>
+              {!collapsed && (
+                <>
+                  <div className="min-w-0 flex-1">
+                    <div
+                      className={`text-[13px] font-medium leading-tight truncate ${
+                        isLiveSelected ? 'text-[var(--accent-ink)]' : 'text-[var(--text)]'
+                      }`}
+                    >
+                      {liveMeeting.title}
+                    </div>
+                    <div className="text-[12px] font-medium text-[var(--success)] tabular leading-tight mt-0.5 truncate">
+                      {liveStatusText}
+                    </div>
+                  </div>
+                  <ChevronRight
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      isLiveSelected ? 'text-[var(--accent)]' : 'text-[var(--muted)]'
+                    }`}
+                  />
+                </>
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Background recording banner (when recording another meeting) */}
+        {bgRec && bgRec.meetingId !== activeMeetingId && (
+          <div className="pt-5">
+            {!collapsed && (
+              <div className="px-2.5 pb-2 text-[12px] font-medium text-[var(--record)]">
+                后台录音
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => onNavigate('meeting', bgRec.meetingId)}
+              title={bgMeeting?.title || '回到录音会议'}
+              className={`w-full flex items-center rounded-[10px] border border-[var(--danger-line)] bg-[var(--danger-bg)] text-left cursor-pointer transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
+                collapsed ? 'justify-center px-0 py-2' : 'gap-2.5 px-2.5 py-2'
+              }`}
+            >
+              <span className="w-[18px] h-[18px] flex items-center justify-center shrink-0">
+                <Radio className="w-3.5 h-3.5 text-[var(--record)]" strokeWidth={1.7} />
+              </span>
+              {!collapsed && (
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium text-[var(--text)] leading-tight truncate">
+                    {bgMeeting?.title || '正在后台录音'}
+                  </div>
+                  <div className="text-[12px] text-[var(--danger)] tabular leading-tight mt-0.5 truncate">
+                    {bgRec.status} · {bgRec.elapsed}
+                  </div>
+                </div>
+              )}
+            </button>
+          </div>
+        )}
+
+        {/* Recent meetings — unified all-Chinese compact durations */}
+        {!collapsed && fallbackRecent.length > 0 && (
+          <div className="pt-6">
+            <div className="px-2.5 pb-2 text-[12px] font-medium text-[var(--muted)]">
+              最近打开
+            </div>
+            <div className="space-y-0.5">
+              {fallbackRecent.map((m) => {
+                const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+                const compactDur = formatDurationCompactZh(dur?.seconds)
+                const isSelected = route === 'meeting' && activeMeetingId === m.id
+                return (
+                  <NavRow
+                    key={m.id}
+                    active={isSelected}
+                    collapsed={false}
+                    icon={<AudioWaveform className="w-4 h-4" strokeWidth={1.6} />}
+                    label={m.title}
+                    trailing={
+                      compactDur ? (
+                        <span
+                          className={`text-[12px] tabular shrink-0 ${
+                            isSelected ? 'text-[var(--accent-ink)]' : 'text-[var(--muted)]'
+                          }`}
+                        >
+                          {compactDur}
+                        </span>
+                      ) : undefined
+                    }
+                    onClick={() => onNavigate('meeting', m.id)}
+                  />
+                )
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Bottom utility navigation — generous bottom margin */}
+      <nav
+        aria-label="辅助导航"
+        className="px-2.5 pt-2.5 pb-3.5 border-t border-[var(--line)] space-y-0.5 shrink-0"
+      >
+        <NavRow
+          active={route === 'guide'}
+          collapsed={collapsed}
+          icon={<HelpCircle className="w-4 h-4" strokeWidth={1.7} />}
+          label="如何使用"
+          onClick={() => onNavigate('guide')}
+        />
+        <NavRow
+          active={route === 'settings'}
+          collapsed={collapsed}
+          icon={<Settings className="w-4 h-4" strokeWidth={1.7} />}
+          label="设置"
+          onClick={() => onNavigate('settings')}
+        />
+      </nav>
+    </aside>
+  )
+}

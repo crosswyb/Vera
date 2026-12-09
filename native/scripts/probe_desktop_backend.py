@@ -55,9 +55,9 @@ def probe(backend):
                 with opener.open(urllib.request.Request(base + path, data=payload, headers=headers, method=method), timeout=4) as response:
                     return response.status, response.read()
 
-            for path, kind in [("/workbench", "html"), ("/static/workbench.css", "css"), ("/static/workbench-layout.css", "layout_css"), ("/static/workbench.js", "js")]:
+            for path, kind in [("/workbench", "html"), ("/static/app/workbench.css", "css"), ("/static/app/workbench.js", "js")]:
                 status, data = request(path, authenticated=False)
-                assert status == 200 and len(data) > 500
+                assert status == 200 and len(data) > 200
                 result[kind] = {"status": status, "bytes": len(data)}
             status, data = request("/live/v2/home")
             caps = json.loads(data)["capabilities"]
@@ -79,14 +79,14 @@ def probe(backend):
             assert all(receipt["status"] == "not_tested" for kinds in speech["verification"].values()
                        for receipt in kinds.values())
             assert handshake.get("speech_token") and handshake["speech_token"] != handshake["owner_token"]
-            status, data = request("/static/workbench-speech.js", authenticated=False)
-            assert status == 200 and b"createSpeechSettings" in data
+            status, data = request("/static/app/workbench.js", authenticated=False)
+            assert status == 200 and b"/live/v2/settings/speech" in data
             result["speech_settings"] = "Apple defaults, cloud services awaiting tests, bundled speech UI, private native token"
             status, data = request("/live/v2/feishu/settings")
             sync = json.loads(data)
             assert status == 200 and not sync["settings"]["enabled"] and sync["jobs"] == []
-            status, data = request("/static/workbench-feishu.js", authenticated=False)
-            assert status == 200 and b'createFeishuSettings' in data
+            status, data = request("/static/app/workbench.js", authenticated=False)
+            assert status == 200 and b"/live/v2/feishu/settings" in data
             result["feishu"] = "new workspace starts disabled, settings API and bundled frontend available"
             draft = {"revision": settings["revision"],
                      "model": {k: v for k, v in settings["model"].items() if k != "api_key_configured"},

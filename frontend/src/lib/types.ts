@@ -1,0 +1,790 @@
+export type RouteKind = 'meetings' | 'materials' | 'meeting' | 'vera' | 'guide' | 'settings'
+export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'output' | 'feishu' | 'general'
+export type MeetingTabKey = 'transcript' | 'summary' | 'questions' | 'files'
+export type DetailTabKey = 'answer' | 'sources' | 'document'
+export type ThemePreference = 'system' | 'light' | 'dark'
+export type LayoutPreference = 'a' | 'b'
+export type DensityPreference = 'comfortable' | 'compact'
+export type AudioSourceKind = 'system' | 'microphone' | 'both'
+
+export interface MemberInfo {
+  id?: string
+  name?: string
+  role: 'owner' | 'member' | 'agent' | string
+}
+
+export interface CapabilitiesInfo {
+  reasoning?: boolean
+  search?: boolean
+  model_enabled?: boolean
+  search_enabled?: boolean
+  speech_provider?: string
+  speech_file_provider?: string
+  feishu?: boolean
+  business_memory?: boolean
+  memory_learning_quality_trial?: boolean
+  [key: string]: unknown
+}
+
+export interface RecordingInfo {
+  id: string
+  path?: string
+  state?: string
+  source?: string
+  sources?: string[]
+  capture_epoch?: string
+  epoch?: string
+  duration_ms?: number
+  bytes?: number
+  created_at?: number
+  updated_at?: number
+  error?: string
+  [key: string]: unknown
+}
+
+export interface MergedAudioInfo {
+  state?: string
+  path?: string
+  duration_ms?: number
+  bytes?: number
+  error?: string
+  can_merge?: boolean
+  [key: string]: unknown
+}
+
+export interface AudioImportInfo {
+  import_id?: string
+  file_name?: string
+  duration_ms?: number
+  bytes?: number
+  state?: string
+  progress?: number
+  processed_ms?: number
+  error?: string
+  can_resume?: boolean
+  [key: string]: unknown
+}
+
+export interface SummaryStatusInfo {
+  state?: string
+  path?: string
+  error?: string
+  error_code?: string
+  failure_reason?: string
+  updated_at?: number
+  version?: string
+  [key: string]: unknown
+}
+
+export interface SpeechAuthorizationInfo {
+  authorized?: boolean
+  provider?: string
+  kind?: string
+  sources?: string[]
+  revision?: number
+  destination?: string
+  revoked?: boolean
+  [key: string]: unknown
+}
+
+export interface MeetingPermissions {
+  model: boolean
+  search: boolean
+  auto_search: boolean
+}
+
+export interface MeetingRecord {
+  id: string
+  title: string
+  state: 'active' | 'ended' | string
+  data_scope?: 'real' | 'synthetic' | string
+  input_kind?: 'live' | 'audio_file' | string
+  created_at?: number
+  updated_at?: number
+  ended_at?: number
+  paused?: boolean
+  research_paused?: boolean
+  permissions?: MeetingPermissions
+  recordings?: RecordingInfo[]
+  merged_audio?: MergedAudioInfo
+  audio_import?: AudioImportInfo
+  audio_retranscription?: AudioImportInfo
+  summary?: SummaryStatusInfo
+  summary_state?: string
+  speech_authorization?: SpeechAuthorizationInfo
+  coordinator_error?: string
+  coordinator_state?: string
+  archive_state?: string
+  archive_error?: string
+  transcript_path?: string
+  summary_path?: string
+  directory?: string
+  output_directory?: string
+  document_count?: number
+  question_count?: number
+  file_count?: number
+  duration_ms?: number
+  [key: string]: unknown
+}
+
+export interface MaterialItem {
+  id: string
+  meeting_id: string
+  meeting_title?: string
+  meeting_state?: string
+  meeting_input_kind?: string
+  question_id?: string
+  title: string
+  state?: string
+  path?: string
+  created_at?: number
+  updated_at?: number
+  kind?: string
+  [key: string]: unknown
+}
+
+export interface HomeResponse {
+  member: MemberInfo
+  project?: {
+    name?: string
+    output_root?: string
+    retention_days?: number
+    [key: string]: unknown
+  }
+  meetings: MeetingRecord[]
+  materials: MaterialItem[]
+  capabilities: CapabilitiesInfo
+  update_readiness?: { can_install: boolean; reason: string }
+  server_time?: number
+}
+
+export interface TranscriptSegment {
+  id?: string
+  segment_id?: string
+  revision?: number
+  source: 'system' | 'microphone' | 'manual' | 'file' | string
+  provider?: 'apple_local' | 'qwen_local' | 'dashscope' | 'deepseek' | string
+  text: string
+  raw_asr_text?: string
+  occurred_at?: string | number
+  received_at?: string | number
+  first_received_at?: number
+  audio_start_ms?: number
+  audio_end_ms?: number
+  recording_id?: string
+  interim?: boolean
+  retracted?: boolean
+  corrected?: boolean
+  transcript_disputed?: boolean
+  asr_state?: 'pending_refinement' | 'refined' | 'fallback_unrefined' | string
+  asr_refined?: boolean
+  code?: string
+  speaker?: string
+  [key: string]: unknown
+}
+
+export interface ClaimItem {
+  text: string
+  source_id: string
+  quote: string
+}
+
+export interface SourceItem {
+  id?: string
+  source_id?: string
+  title?: string
+  url?: string
+  domain?: string
+  snippet?: string
+  quote?: string
+  excerpt?: string
+  published_at?: string
+  [key: string]: unknown
+}
+
+export interface AnswerBrief {
+  short_answer: string
+  key_points?: Array<{ text: string; kind?: string; claim_indices?: number[] }>
+  caveat?: string
+  follow_up_questions?: string[]
+}
+
+export interface ResearchProgressInfo {
+  phase?: string
+  title?: string
+  status_title?: string
+  query?: string
+  wait_reason?: string
+  started_at?: number
+  finished_at?: number
+  elapsed_ms?: number
+  draft_text?: string
+  draft_label?: string
+  brief_caveat?: string
+  brief_sources?: Array<string | { title?: string; url?: string }>
+  events?: Array<{ at?: number; text?: string; message?: string; stage?: string }>
+  sources?: SourceItem[]
+  thinking?: string
+  model_detail?: string
+  [key: string]: unknown
+}
+
+export interface QuestionFailureInfo {
+  heading?: string
+  label?: string
+  error?: string
+  message?: string
+  code?: string
+  category?: string
+  service?: string
+  stage?: string
+  suggestion?: string
+  note?: string
+  facts?: Record<string, string | number | boolean>
+  actions?: Array<{ action: string; label: string }>
+  [key: string]: unknown
+}
+
+export interface UsedMemoryItem {
+  id?: string
+  entry_id?: string
+  key?: string
+  subject?: string
+  text: string
+  kind?: string
+  version?: number
+  scope?: string
+  [key: string]: unknown
+}
+
+export interface QuestionResultPayload {
+  answer?: string
+  short_answer?: string
+  brief?: AnswerBrief
+  claims?: ClaimItem[]
+  uncertainty?: string[]
+  analysis?: Array<{ layout: string; items: Array<{ text: string; claim_indices?: number[] }> }>
+  evidence_status?: string
+  sources?: SourceItem[]
+  original_evidence?: { url?: string; label?: string; title?: string; quote?: string; [key: string]: unknown }
+  meeting_evidence?: Array<{ segment_id: string; revision?: number; quote: string }>
+  meeting_resolution?: string
+  [key: string]: unknown
+}
+
+export interface QuestionRecord {
+  id: string
+  version: number
+  title: string
+  state: string
+  stage?: string
+  evidence_status?: string
+  trigger_text?: string
+  trigger_quote?: string
+  source_refs?: Array<{ segment_id: string; revision?: number }>
+  public_query?: string
+  web_search_requested?: boolean
+  created_at?: number
+  updated_at?: number
+  started_at?: number
+  finished_at?: number
+  result?: QuestionResultPayload | null
+  answer?: string
+  short_answer?: string
+  brief?: AnswerBrief
+  claims?: ClaimItem[]
+  uncertainty?: string[]
+  analysis?: Array<{ layout: string; items: Array<{ text: string; claim_indices?: number[] }> }>
+  sources?: SourceItem[]
+  memory_used?: UsedMemoryItem[]
+  used_memory?: UsedMemoryItem[]
+  progress?: ResearchProgressInfo
+  error_details?: QuestionFailureInfo | null
+  failure?: QuestionFailureInfo
+  error?: string
+  artifact_id?: string | null
+  document_id?: string
+  document_path?: string
+  document_state?: string
+  original_url?: string
+  original_label?: string
+  meeting_evidence?: Array<{ segment_id: string; revision?: number; quote: string }>
+  meeting_resolution?: string
+  [key: string]: unknown
+}
+
+export interface DocumentRecord {
+  id: string
+  question_id?: string
+  title?: string
+  state?: string
+  path?: string
+  content?: string
+  updated_at?: number
+  [key: string]: unknown
+}
+
+export interface DetectionTaskRecord {
+  id: string
+  state: string
+  summary?: string
+  reason?: string
+  question_id?: string
+  question_title?: string
+  segment_id?: string
+  created_at?: number
+  [key: string]: unknown
+}
+
+export interface SpeechGapRecord {
+  id?: string
+  source?: string
+  reason?: string
+  code?: string
+  detail?: string
+  causes?: string[]
+  recording_id?: string
+  audio_start_ms?: number
+  audio_end_ms?: number
+  occurred_at?: string | number
+  [key: string]: unknown
+}
+
+export interface ActivityRecord {
+  id?: string
+  at?: number
+  timestamp?: number
+  kind?: string
+  title?: string
+  message?: string
+  detail?: string
+  [key: string]: unknown
+}
+
+export interface MeetingSnapshot {
+  server_time?: number
+  meeting: MeetingRecord
+  segments: TranscriptSegment[]
+  transcript_page?: {
+    has_more?: boolean
+    next_before?: number | null
+    revision_epoch?: number
+    changes?: TranscriptSegment[]
+  }
+  segment_count?: number
+  questions: QuestionRecord[]
+  documents: DocumentRecord[]
+  detection_tasks?: DetectionTaskRecord[]
+  automation_progress?: string | { label?: string; detail?: string; processed?: number; total?: number }
+  activity?: ActivityRecord[]
+  speech_gaps?: SpeechGapRecord[]
+  counts?: {
+    segments?: number
+    questions?: number
+    documents?: number
+    [key: string]: number | undefined
+  }
+  capabilities?: CapabilitiesInfo
+  output_directory?: string
+}
+
+export interface MeetingSearchResult {
+  segments: TranscriptSegment[]
+  questions: QuestionRecord[]
+  more_segments: boolean
+  more_questions: boolean
+  segment_total: number
+  question_total: number
+  segment_offset: number
+  question_offset: number
+}
+
+export interface SummaryPointItem {
+  anchor: string
+  section: string
+  text: string
+  revision: number
+  current_text?: string
+  original_text?: string
+  stale?: boolean
+}
+
+export interface SummaryRevisionRecord {
+  anchor: string
+  revision: number
+  text: string
+  original_text?: string
+  summary_version?: string
+  section?: string
+  current_basis?: boolean
+  stale?: boolean
+}
+
+export interface SummaryRevisionsResponse {
+  summary_version?: string
+  points: SummaryPointItem[]
+  revisions: SummaryRevisionRecord[]
+}
+
+export interface TranscriptSourceDetail {
+  segment_id?: string
+  title?: string
+  text: string
+  revision: number
+  source?: string
+  occurred_at?: string | number
+  received_at?: string | number
+  recording_id?: string
+  audio_start_ms?: number
+  audio_end_ms?: number
+  can_correct?: boolean
+  transcript_disputed?: boolean
+  meeting_title?: string
+}
+
+export interface NativeUpdatePayload {
+  state?: string
+  available?: boolean
+  currentVersion?: string
+  currentBuild?: number
+  latestVersion?: string
+  notes?: string
+  error?: string
+  failureStage?: string
+  downloadedBytes?: number
+  totalBytes?: number
+  downloadProgress?: number
+  installBlockedReason?: string
+  checkedAt?: number | string
+}
+
+export interface NativeAudioFileInfo {
+  id: string
+  name: string
+  durationMS: number
+  bytes: number
+  digest: string
+}
+
+export interface NativeQwenProbeInfo {
+  status?: 'passed' | 'failed' | string
+  elapsedMS?: number
+  peakMemoryMB?: number
+  text?: string
+  error?: string | null
+}
+
+export interface NativeQwenModelInfo {
+  status?:
+    | 'unknown'
+    | 'not_installed'
+    | 'downloading'
+    | 'verifying'
+    | 'installed'
+    | 'error'
+    | 'unsupported'
+    | string
+  supportedArchitecture?: boolean
+  downloadedBytes?: number
+  totalBytes?: number
+  speedBytesPerSec?: number
+  activeSourceLabel?: string | null
+  hasLocalCache?: boolean
+  lowMemoryWarning?: boolean
+  freeDiskBytes?: number
+  errorMessage?: string | null
+  verifyingProbe?: boolean
+  probe?: NativeQwenProbeInfo | null
+}
+
+export interface NativeState {
+  ready?: boolean
+  captureState?: 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'importing' | 'error' | string
+  status?: string
+  recoveryState?: 'ready' | 'retrying' | 'failed' | string
+  recoveryMessage?: string | null
+  diagnosticsCopied?: boolean
+  canReloadWorkbench?: boolean
+  canReconnectBackend?: boolean
+  themePreference?: ThemePreference
+  layoutPreference?: LayoutPreference
+  densityPreference?: DensityPreference
+  updates?: NativeUpdatePayload
+  meetingId?: string | null
+  lastMeetingId?: string | null
+  modelState?: string
+  fileModelState?: string
+  qwenModel?: NativeQwenModelInfo | null
+  speechLiveProvider?: string
+  speechFileProvider?: string
+  captureFinish?: string | null
+  captureFinishMeetingId?: string | null
+  speechTestError?: string | null
+  transcription?: Record<string, Record<string, string>>
+  canStart?: boolean
+  canStop?: boolean
+  canSelectSource?: boolean
+  canImport?: boolean
+  inputKind?: 'live' | 'audio_file' | string
+  audioFileError?: string
+  audioSource?: AudioSourceKind
+  sourceLevels?: Record<string, number>
+  sourceFrames?: Record<string, number>
+  captureProblem?: string | null
+  captureProblemCode?: string | null
+  backgroundRecording?: {
+    meetingId: string
+    captureState: string
+    status: string
+    elapsed: string
+  } | null
+  audioFile?: NativeAudioFileInfo | null
+}
+
+export interface ModelProfileOption {
+  id?: string
+  name?: string
+  base_url?: string
+  model?: string
+  api_key_configured?: boolean
+  [key: string]: unknown
+}
+
+export interface ServiceSettingsResponse {
+  revision: number
+  editable?: boolean
+  keep_original_caf?: boolean
+  model?: {
+    enabled?: boolean
+    provider?: string
+    name?: string
+    model?: string
+    base_url?: string
+    api_key_configured?: boolean
+    detection_mode?: string
+    reasoning_effort?: string
+    max_tokens?: number | null
+    token_parameter?: string
+    timeout_seconds?: number
+    json_mode?: boolean
+    thinking?: 'disabled' | 'enabled' | boolean
+    [key: string]: unknown
+  }
+  model_profiles?: ModelProfileOption[]
+  search?: {
+    enabled?: boolean
+    provider?: string
+    base_url?: string
+    use_model_key?: boolean
+    shared_key?: boolean
+    api_key_configured?: boolean
+    effective_key_configured?: boolean
+    [key: string]: unknown
+  }
+  speech?: {
+    live_provider?: string
+    file_provider?: string
+    fallback_to_apple?: boolean
+    providers?: Record<string, {
+      base_url?: string
+      live_model?: string
+      file_model?: string
+      api_key_configured?: boolean
+      destinations?: Record<string, string>
+    }>
+    verification?: Record<string, Record<string, {
+      status?: string
+      text?: string
+      error?: string
+      model?: string
+      duration_ms?: number
+      tested_at?: number
+    }>>
+  }
+  capabilities?: CapabilitiesInfo
+}
+
+export interface AskModelProfile {
+  id: string
+  name: string
+  version: string | number
+  efforts?: string[]
+  default_effort?: string
+}
+
+export interface AskSessionSummary {
+  session_id: string
+  meeting_id?: string | null
+  title?: string
+  updated_at?: number
+  created_at?: number
+}
+
+export interface AskCitation {
+  kind?: string
+  meeting_id?: string
+  meeting_title?: string
+  segment_id?: string
+  revision?: number
+  anchor?: string
+  quote?: string
+  label?: string
+  [key: string]: unknown
+}
+
+export interface AskRecipientInfo {
+  recipient_id?: string
+  id?: string
+  name?: string
+  label?: string
+  base_url?: string
+  endpoint?: string
+}
+
+export interface AskTurn {
+  turn_id: string
+  id?: string
+  question?: string
+  status?: 'answered' | 'choose' | 'approve' | 'cancelled' | string
+  state?: string
+  answer?: string
+  citations?: AskCitation[]
+  candidates?: Array<{ meeting_id: string; title: string; date?: string; reason?: string }>
+  coverage?: { label?: string; detail?: string; meetings?: Array<{ meeting_id: string; title: string }> }
+  approval_id?: string
+  recipient?: string | AskRecipientInfo
+  excerpts?: Array<{ meeting_id?: string; meeting_title?: string; text: string }>
+  source_meeting_id?: string
+  created_at?: number
+  [key: string]: unknown
+}
+
+export interface MemoryPreferenceRule {
+  id: string
+  kind: 'style' | 'alias' | 'term' | string
+  key?: string
+  value?: string
+  label?: string
+  style?: string
+}
+
+export interface MemoryPreferenceCandidate {
+  id: string
+  kind?: string
+  key?: string
+  value?: string
+  label?: string
+  count?: number
+  reason?: string
+}
+
+export interface MemoryStyleGroup {
+  key: string
+  label: string
+  options?: Array<{ value: string; label: string }>
+  value?: string
+  id?: string
+}
+
+export interface MemoryPreferencesResponse {
+  styles: MemoryStyleGroup[]
+  rules: MemoryPreferenceRule[]
+  candidates: MemoryPreferenceCandidate[]
+}
+
+export interface BusinessMemoryEntry {
+  id: string
+  kind: 'term' | 'rule' | 'verification' | string
+  subject: string
+  key: string
+  text: string
+  scope?: string
+  aliases?: string[]
+  effective_on?: string
+  pinned?: boolean
+  status?: string
+  version?: number
+  source_meeting_id?: string
+  source_meeting_title?: string
+  source_segment_id?: string
+  source_anchor?: string
+  updated_at?: number
+  [key: string]: unknown
+}
+
+export interface BusinessMemorySnapshot {
+  enabled: boolean
+  realtime?: boolean
+  history?: boolean
+  recipient_match?: boolean
+  learning_consent?: boolean
+  learning_paused?: boolean
+  quality_trial?: boolean
+  archive_sources_allowed?: boolean
+  recipient?: AskRecipientInfo
+  model_enabled?: boolean
+  updated_at?: number
+  entries?: BusinessMemoryEntry[]
+  managed_entries?: BusinessMemoryEntry[]
+  sources?: Array<{
+    meeting_id: string
+    title: string
+    count?: number
+    excluded?: boolean
+    eligible?: boolean
+    words?: number
+    status?: string
+    state?: string
+    error?: string | null
+    partial?: boolean
+    review_pending?: number
+    review_completed?: number
+    created_at?: number
+  }>
+  meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; status?: string; created_at?: number; words?: number }>
+  jobs?: Array<{ id: string; meeting_id?: string; meeting_title?: string; status?: string; state?: string; error?: string; created_at?: number; retryable?: boolean; partial?: boolean }>
+  progress?: {
+    active?: boolean
+    paused?: boolean
+    interrupted?: boolean
+    phase?: string
+    message?: string
+    current?: number
+    total?: number
+    meeting_title?: string
+  } | null
+  overview?: {
+    topics?: Array<{ title?: string; summary?: string; entries?: BusinessMemoryEntry[] }>
+    meetings?: Array<{ meeting_id: string; title: string; entry_count?: number }>
+  }
+}
+
+export interface FeishuSettingsPayload {
+  settings: {
+    revision: number
+    enabled: boolean
+    folder_token?: string
+    folder_name?: string
+    chat_id?: string
+    chat_name?: string
+  }
+  jobs: Array<{
+    id: string
+    title?: string
+    state: string
+    state_label?: string
+    stage?: string
+    error?: string
+    url?: string
+    retryable?: boolean
+  }>
+}
+
+export interface FeishuStatusPayload {
+  installed?: boolean
+  authorized?: boolean
+  user_name?: string
+  configured?: boolean
+  message?: string
+  version?: string
+}

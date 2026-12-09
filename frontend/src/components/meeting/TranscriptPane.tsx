@@ -1,0 +1,349 @@
+import React, { useEffect, useRef, useState } from 'react'
+import {
+  ArrowDown,
+  ChevronUp,
+  FileAudio2,
+  MessageSquarePlus,
+  Mic,
+  Monitor,
+  PenLine,
+  Send,
+} from 'lucide-react'
+import { GlassInput } from '../liquid-glass/glass-input'
+import { QuestionStateBadge } from '../common/EvidenceBadge'
+import type { MeetingRecord, QuestionRecord, TranscriptSegment } from '../../lib/types'
+import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
+
+export interface TranscriptPaneProps {
+  meeting: MeetingRecord
+  effectiveTheme: 'light' | 'dark'
+  segments: TranscriptSegment[]
+  questions: QuestionRecord[]
+  hasMoreOlder: boolean
+  showingOlderPage: boolean
+  loadingOlder: boolean
+  followLatest: boolean
+  focusedSegmentId: string | null
+  selectedQuestionId: string | null
+  isListening: boolean
+  onFollowLatestChange: (follow: boolean) => void
+  onLoadOlder: () => void
+  onReturnToLatest: () => void
+  onInspectSegment: (seg: TranscriptSegment) => void
+  onSelectQuestion: (questionId: string) => void
+  onAddUtterance: (text: string) => Promise<void>
+  onOpenQuestionFromComposer: (prefill: string) => void
+}
+
+export function TranscriptPane({
+  meeting,
+  effectiveTheme,
+  segments,
+  questions,
+  hasMoreOlder,
+  showingOlderPage,
+  loadingOlder,
+  followLatest,
+  focusedSegmentId,
+  selectedQuestionId,
+  isListening,
+  onFollowLatestChange,
+  onLoadOlder,
+  onReturnToLatest,
+  onInspectSegment,
+  onSelectQuestion,
+  onAddUtterance,
+  onOpenQuestionFromComposer,
+}: TranscriptPaneProps) {
+  const [draft, setDraft] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+  const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const isEnded = meeting.state === 'ended'
+
+  // Auto-scroll when following latest
+  useEffect(() => {
+    if (!followLatest || showingOlderPage || focusedSegmentId) return
+    const el = scrollerRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [segments.length, followLatest, showingOlderPage, focusedSegmentId])
+
+  // Scroll to located segment
+  useEffect(() => {
+    if (!focusedSegmentId || !scrollerRef.current) return
+    const target = scrollerRef.current.querySelector<HTMLElement>(
+      `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
+    )
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }
+  }, [focusedSegmentId, segments])
+
+  // Map segment_id -> attached questions
+  const questionsBySegment = new Map<string, QuestionRecord[]>()
+  for (const q of questions) {
+    const firstRef = q.source_refs?.[0]?.segment_id
+    if (firstRef) {
+      const list = questionsBySegment.get(firstRef) ?? []
+      list.push(q)
+      questionsBySegment.set(firstRef, list)
+    }
+  }
+
+  const handleSubmitUtterance = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    const clean = draft.trim()
+    if (!clean || submitting || isEnded) return
+    setSubmitting(true)
+    setSubmitError('')
+    try {
+      await onAddUtterance(clean)
+      setDraft('')
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '提交讨论失败，请重试')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const renderSourceIcon = (source: string) => {
+    if (source === 'microphone') return <Mic className="w-3.5 h-3.5" strokeWidth={1.6} />
+    if (source === 'system') return <Monitor className="w-3.5 h-3.5" strokeWidth={1.6} />
+    if (source === 'file') return <FileAudio2 className="w-3.5 h-3.5" strokeWidth={1.6} />
+    return <PenLine className="w-3.5 h-3.5" strokeWidth={1.6} />
+  }
+
+  return (
+    <section
+      id="transcript-panel"
+      aria-label="实时转写"
+      className="h-full min-h-0 flex flex-col relative bg-[var(--surface)]"
+    >
+      {/* Sub-header controls (48px row, 32px controls) */}
+      <div className="h-12 px-5 border-b border-[var(--line)] flex items-center justify-between gap-3 shrink-0 bg-[var(--surface)]">
+        <div className="flex items-center gap-2.5 min-w-0">
+          <span className="text-[13px] font-medium text-[var(--muted)] shrink-0">
+            {isListening ? '正在实时转写' : isEnded ? '会议已结束' : '等待收听'}
+          </span>
+          {(hasMoreOlder || showingOlderPage) && (
+            <div className="flex items-center gap-2">
+              {hasMoreOlder && (
+                <button
+                  id="older-transcript"
+                  type="button"
+                  disabled={loadingOlder}
+                  onClick={onLoadOlder}
+                  className="mac-btn-secondary"
+                >
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  <span>{loadingOlder ? '正在加载…' : '查看更早发言'}</span>
+                </button>
+              )}
+              {showingOlderPage && (
+                <button
+                  id="latest-transcript"
+                  type="button"
+                  onClick={onReturnToLatest}
+                  className="mac-btn-primary"
+                >
+                  <ArrowDown className="w-3.5 h-3.5" />
+                  <span>回到最新发言</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        <label className="shrink-0 inline-flex items-center gap-2 whitespace-nowrap text-[13px] text-[var(--body-ink)] cursor-pointer select-none">
+          <input
+            type="checkbox"
+            className="mac-checkbox"
+            checked={followLatest}
+            onChange={(e) => onFollowLatestChange(e.target.checked)}
+          />
+          <span>跟随最新</span>
+        </label>
+      </div>
+
+      {/* Transcript stream */}
+      <div
+        ref={scrollerRef}
+        id="transcript-list"
+        tabIndex={0}
+        aria-label="会议发言与查证便签"
+        className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 pt-4 pb-28 space-y-3"
+      >
+        {segments.length === 0 ? (
+          <div className="py-16 text-center space-y-2">
+            <p className="text-[14px] font-medium text-[var(--text)]">还没有发言记录</p>
+            <p className="text-[13px] text-[var(--muted)]">
+              {isEnded
+                ? '本场会议未记录到转写发言。'
+                : '点击上方「开始收听」采集会议声音，或在下方直接补充讨论内容。'}
+            </p>
+          </div>
+        ) : (
+          segments.map((seg, idx) => {
+            const segId = seg.segment_id || seg.id || `seg-${idx}`
+            const isFocused = focusedSegmentId === segId
+            const attached = questionsBySegment.get(segId) ?? []
+            const ts = formatShortClock(segmentTime(seg))
+            const sourceLabel = seg.speaker || SPEECH_SOURCE_LABELS[seg.source] || seg.source
+            const isRefining =
+              seg.asr_state === 'pending_refinement' || seg.code === 'pending_refinement'
+            const isDisputed = Boolean(seg.transcript_disputed)
+
+            return (
+              <div
+                key={`${segId}-${seg.revision ?? 1}-${idx}`}
+                data-segment-id={segId}
+                className={`group rounded-[14px] px-4 py-3 transition-colors duration-150 ${
+                  isFocused
+                    ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
+                    : 'hover:bg-[var(--panel)]'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex items-center gap-2 flex-wrap text-[12px]">
+                    <span className="mono-num text-[var(--muted)]">{ts}</span>
+                    <span className="inline-flex items-center gap-1.5 rounded-[6px] bg-[var(--panel)] border border-[var(--line)] px-2 py-0.5 text-[12px] font-medium text-[var(--body-ink)]">
+                      {renderSourceIcon(seg.source)}
+                      {sourceLabel}
+                    </span>
+                    {seg.interim && (
+                      <span className="text-[12px] text-[var(--accent-ink)]">识别中…</span>
+                    )}
+                    {!seg.interim && isRefining && (
+                      <span className="inline-flex items-center rounded-[6px] bg-[var(--accent-soft)] px-2 py-0.5 text-[12px] font-medium text-[var(--accent-ink)]">
+                        精修中
+                      </span>
+                    )}
+                    {seg.corrected && (
+                      <span className="text-[12px] text-[var(--success)]">已更正</span>
+                    )}
+                  </div>
+                  {!seg.interim && seg.segment_id && (
+                    <button
+                      type="button"
+                      onClick={() => onInspectSegment(seg)}
+                      className={`text-[12px] font-medium hover:underline transition-opacity cursor-pointer ${
+                        isDisputed
+                          ? 'opacity-100 text-[var(--warning)]'
+                          : 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-[var(--accent-ink)]'
+                      }`}
+                    >
+                      {isDisputed ? '转写有分歧 · 查看依据' : '原话 / 回听'}
+                    </button>
+                  )}
+                </div>
+
+                <p
+                  onClick={() => !seg.interim && seg.segment_id && onInspectSegment(seg)}
+                  className={`text-[14px] leading-[1.7] whitespace-pre-wrap ${
+                    seg.interim ? 'text-[var(--muted)]' : 'text-[var(--text)] cursor-pointer'
+                  }`}
+                >
+                  {seg.text}
+                </p>
+
+                {/* Inline verification cards attached to this turn */}
+                {attached.length > 0 && (
+                  <div className="mt-3 space-y-2">
+                    {attached.map((q) => {
+                      const active = selectedQuestionId === q.id
+                      return (
+                        <button
+                          key={q.id}
+                          type="button"
+                          onClick={() => onSelectQuestion(q.id)}
+                          className={`w-full text-left rounded-[10px] border p-3 transition-colors duration-150 cursor-pointer ${
+                            active
+                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                              : 'border-[var(--line)] bg-[var(--panel)] hover:border-[var(--border)]'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <QuestionStateBadge state={q.state} />
+                            <span className="text-[12px] text-[var(--accent-ink)]">
+                              {active ? '右侧已展开案卷' : '查看案卷 →'}
+                            </span>
+                          </div>
+                          <div className="text-[13px] font-medium text-[var(--text)]">{q.title}</div>
+                          {(q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer) && (
+                            <p className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-1">
+                              {q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer}
+                            </p>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+            )
+          })
+        )}
+      </div>
+
+      {/* Floating bottom composer (strictly 40px Tier M controls with 8px gap) */}
+      <div className="vera-bottom-veil pointer-events-none absolute inset-x-0 bottom-0 px-5 pt-8 pb-4 space-y-1.5">
+        {submitError && (
+          <p role="alert" className="pointer-events-auto text-[12px] text-[var(--danger)] px-1">
+            {submitError}
+          </p>
+        )}
+        <form
+          id="transcript-form"
+          onSubmit={handleSubmitUtterance}
+          className="pointer-events-auto flex items-center gap-2"
+        >
+          <div className="flex-1 min-w-0">
+            <GlassInput
+              key={`transcript-composer-${effectiveTheme}`}
+              size="md"
+              tint={effectiveTheme === 'dark' ? 0.56 : 0.76}
+              blur={6}
+              optics={TOPBAR_GLASS_OPTICS}
+              value={draft}
+              disabled={isEnded || submitting}
+              className={isEnded ? 'w-full !opacity-75' : 'w-full'}
+              inputClassName="!text-[13px]"
+              aria-label="补充讨论，或向 Vera 提问"
+              placeholder={isEnded ? '本场会议已结束' : '补充讨论，或向 Vera 提问'}
+              onValueChange={setDraft}
+              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault()
+                  void handleSubmitUtterance()
+                }
+              }}
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={isEnded || submitting || !draft.trim()}
+            className="mac-btn-secondary mac-btn-lg shrink-0"
+          >
+            <Send className="w-4 h-4" strokeWidth={1.7} />
+            <span>加入讨论</span>
+          </button>
+          <button
+            type="button"
+            disabled={isEnded}
+            onClick={() => {
+              onOpenQuestionFromComposer(draft.trim())
+              setDraft('')
+            }}
+            className="mac-btn-primary mac-btn-lg shrink-0"
+          >
+            <MessageSquarePlus className="w-4 h-4" strokeWidth={1.7} />
+            <span>问 Vera</span>
+          </button>
+        </form>
+      </div>
+    </section>
+  )
+}

@@ -1,0 +1,1165 @@
+import React, { useEffect, useRef, useState, type ReactNode } from 'react'
+import {
+  ArrowRightLeft,
+  FileAudio2,
+  Mic,
+  Pencil,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+  Trash2,
+  UploadCloud,
+  X,
+} from 'lucide-react'
+import { GlassSlideToConfirm } from '../liquid-glass'
+import {
+  GlassDialog,
+  GlassDialogContent,
+  GlassDialogDescription,
+  GlassDialogTitle,
+} from '../liquid-glass/glass-dialog'
+import type {
+  AudioSourceKind,
+  MeetingPermissions,
+  MeetingRecord,
+  NativeState,
+  ServiceSettingsResponse,
+} from '../../lib/types'
+import { computeSpeechUploadScope, hasSpeechScopeChanged, type SpeechUploadScope } from '../../lib/speechConsent'
+import {
+  formatBytes,
+  meetingDurationText,
+  SPEECH_PROVIDER_LABELS,
+  SPEECH_SOURCE_LABELS,
+} from '../../lib/format'
+import { postNative } from '../../lib/nativeBridge'
+import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
+
+function SheetHeader({
+  title,
+  description,
+  onClose,
+}: {
+  icon?: ReactNode
+  tone?: 'accent' | 'danger' | 'warning'
+  title: ReactNode
+  description?: ReactNode
+  onClose: () => void
+}) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <div className="min-w-0">
+        <GlassDialogTitle className="text-[16px] leading-[22px] font-semibold text-[var(--text)]">
+          {title}
+        </GlassDialogTitle>
+        {description && (
+          <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
+            {description}
+          </GlassDialogDescription>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="关闭"
+        className="w-8 h-8 rounded-full flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--nav-hover)] transition-colors cursor-pointer shrink-0 outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+      >
+        <X className="w-4 h-4" />
+      </button>
+    </div>
+  )
+}
+
+function CloudUploadConsentBox({
+  speechScope,
+  checkboxId,
+  checked,
+  onChange,
+  checkboxLabel,
+}: {
+  speechScope: SpeechUploadScope
+  checkboxId?: string
+  checked: boolean
+  onChange: (checked: boolean) => void
+  checkboxLabel: string
+}) {
+  const SOURCE_ORDER: Record<string, number> = { system: 0, microphone: 1, both: 2, file: 3 }
+  const providerLabel = SPEECH_PROVIDER_LABELS[speechScope.provider] || speechScope.provider
+  const sourceText = [...speechScope.sources]
+    .sort((a, b) => (SOURCE_ORDER[a] ?? 99) - (SOURCE_ORDER[b] ?? 99) || a.localeCompare(b))
+    .map((s) => SPEECH_SOURCE_LABELS[s] || s)
+    .join('＋')
+
+  return (
+    <div className="rounded-[12px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-3 space-y-2.5">
+      <div className="text-[12.5px] leading-[1.6] text-[var(--body-ink)]">
+        {speechScope.destination ? (
+          <>
+            将把「<span className="font-medium text-[var(--text)]">{sourceText}</span>」上传至{' '}
+            <span className="font-medium text-[var(--text)]">{providerLabel}</span> 进行
+            {speechScope.kind === 'live' ? '实时转写' : '音频转写'}：
+            <div className="mt-1.5 px-2.5 py-1.5 rounded-[8px] bg-black/[0.045] dark:bg-white/[0.06] font-mono text-[11px] leading-[1.5] text-[var(--muted)] [overflow-wrap:anywhere]">
+              {speechScope.destination}
+            </div>
+          </>
+        ) : (
+          speechScope.summary
+        )}
+      </div>
+      <label className="flex items-center gap-2.5 text-[12.5px] font-medium text-[var(--text)] cursor-pointer select-none">
+        <input
+          id={checkboxId}
+          type="checkbox"
+          checked={checked}
+          onChange={(e) => onChange(e.target.checked)}
+          className="mac-checkbox"
+        />
+        <span>{checkboxLabel}</span>
+      </label>
+    </div>
+  )
+}
+
+/* 1. Start Meeting Dialog */
+export function StartMeetingDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  settings,
+  nativeAvailable,
+  nativeState,
+  defaultAudioSource,
+  onCreate,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  settings: ServiceSettingsResponse | null
+  nativeAvailable: boolean
+  nativeState?: NativeState | null
+  defaultAudioSource: AudioSourceKind
+  onCreate: (opts: {
+    title: string
+    dataScope: 'real' | 'synthetic'
+    audioSource: AudioSourceKind
+    allowResearch: boolean
+    speechScope: SpeechUploadScope | null
+  }) => Promise<void>
+}) {
+  const [title, setTitle] = useState('')
+  const [scope, setScope] = useState<'real' | 'synthetic'>('real')
+  const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
+  const [allowResearch, setAllowResearch] = useState(true)
+  const [uploadAgreed, setUploadAgreed] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const prevScopeRef = useRef<SpeechUploadScope | null>(null)
+  const focusRef = useQuietDialogFocus(open)
+
+  const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
+  const speechScope = computeSpeechUploadScope(settings, 'live', sources)
+  const needsConsent = scope === 'real' && speechScope.requiresConsent
+
+  useEffect(() => {
+    if (open) {
+      const now = new Date()
+      const pad = (n: number) => String(n).padStart(2, '0')
+      setTitle(
+        `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
+      )
+      setScope('real')
+      setAudioSource(defaultAudioSource)
+      setAllowResearch(true)
+      setUploadAgreed(false)
+      setError('')
+    }
+  }, [open, defaultAudioSource])
+
+  // Clear consent whenever speech destination or source changes
+  useEffect(() => {
+    if (hasSpeechScopeChanged(prevScopeRef.current, speechScope)) {
+      setUploadAgreed(false)
+    }
+    prevScopeRef.current = speechScope
+  }, [speechScope.signature])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!title.trim() || busy) return
+    if (needsConsent && !uploadAgreed) {
+      setError('请先勾选同意上传选定音源进行云端实时转写。')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await onCreate({
+        title: title.trim(),
+        dataScope: scope,
+        audioSource,
+        allowResearch,
+        speechScope: needsConsent ? speechScope : null,
+      })
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '创建会议失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[472px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Mic className="w-5 h-5" strokeWidth={1.75} />}
+              title="开始一场会议"
+              description="自动收音转写，同步识别待查证问题"
+              onClose={() => onOpenChange(false)}
+            />
+
+            <div className="space-y-3.5 text-[13px]">
+              <div className="space-y-1.5">
+                <label htmlFor="meeting-title" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                  会议名称
+                </label>
+                <input
+                  id="meeting-title"
+                  required
+                  maxLength={120}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  className="mac-field"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-1.5">
+                  <label htmlFor="meeting-scope" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                    会议类型
+                  </label>
+                  <select
+                    id="meeting-scope"
+                    value={scope}
+                    onChange={(e) => setScope(e.target.value as 'real' | 'synthetic')}
+                    className="mac-select w-full"
+                  >
+                    <option value="real">正式会议</option>
+                    <option value="synthetic">示例体验 · 无需录音</option>
+                  </select>
+                </div>
+                {scope === 'real' && (
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor="meeting-audio-source"
+                      className="block text-[12.5px] font-medium text-[var(--body-ink)]"
+                    >
+                      收听音源
+                    </label>
+                    <select
+                      id="meeting-audio-source"
+                      value={audioSource}
+                      onChange={(e) => setAudioSource(e.target.value as AudioSourceKind)}
+                      className="mac-select w-full"
+                    >
+                      <option value="system">电脑声音</option>
+                      <option value="microphone">麦克风</option>
+                      <option value="both">电脑声音＋麦克风</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+
+              {scope === 'real' &&
+                (speechScope.requiresConsent ? (
+                  <CloudUploadConsentBox
+                    speechScope={speechScope}
+                    checkboxId="meeting-upload-agree"
+                    checked={uploadAgreed}
+                    onChange={setUploadAgreed}
+                    checkboxLabel="同意上传上述音源进行实时转写"
+                  />
+                ) : (
+                  <div className="rounded-[12px] border border-[var(--border)] bg-[var(--panel)] px-3.5 py-2.5 flex items-center gap-2.5 text-[13px] text-[var(--body-ink)]">
+                    <ShieldCheck className="w-4 h-4 text-[var(--success)] shrink-0" strokeWidth={1.75} />
+                    <span>
+                      {speechScope.provider === 'qwen_local'
+                        ? nativeAvailable &&
+                          nativeState?.qwenModel?.status &&
+                          nativeState.qwenModel.status !== 'installed'
+                          ? '实时转写已选 Qwen3-ASR，创建会议后可前往设置下载或导入模型。'
+                          : '当前使用 Qwen3-ASR，音频全程在本机离线处理，不上传外部服务。'
+                        : nativeAvailable && nativeState?.modelState === 'downloadable'
+                          ? '实时转写需要 Apple 中文识别模型，创建会议后可前往设置安装。'
+                          : '当前使用 Apple 中文识别，音频仅在本机处理，不上传外部服务。'}
+                    </span>
+                  </div>
+                ))}
+
+              <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={allowResearch}
+                  onChange={(e) => setAllowResearch(e.target.checked)}
+                  className="mac-checkbox"
+                />
+                <span>允许本场转写发送到文字模型，自动查证公开资料</span>
+              </label>
+
+              {error && (
+                <p role="alert" className="text-[12.5px] text-[var(--danger)]">
+                  {error}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={busy || !title.trim() || (needsConsent && !uploadAgreed)}
+                className="mac-btn-primary !px-4"
+              >
+                {busy ? '创建中…' : scope === 'real' && nativeAvailable ? '创建并开始收听' : '创建会议'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 2. Import Audio Dialog (supports both fresh import & in-place retranscription) */
+export function ImportAudioDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  settings,
+  nativeAvailable,
+  nativeState,
+  retranscribeMeetingId,
+  retranscribeMeetingTitle,
+  onImport,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  settings: ServiceSettingsResponse | null
+  nativeAvailable: boolean
+  nativeState: NativeState | null
+  retranscribeMeetingId?: string | null
+  retranscribeMeetingTitle?: string
+  onImport: (opts: {
+    title: string
+    fileId: string
+    allowModel: boolean
+    allowSearch: boolean
+    speechScope: SpeechUploadScope | null
+    retranscribeMeetingId?: string | null
+  }) => Promise<void>
+}) {
+  const isRetranscribe = Boolean(retranscribeMeetingId)
+  const [title, setTitle] = useState('')
+  const [allowModel, setAllowModel] = useState(true)
+  const [allowSearch, setAllowSearch] = useState(true)
+  const [uploadAgreed, setUploadAgreed] = useState(false)
+  const [error, setError] = useState('')
+  const [busy, setBusy] = useState(false)
+  const audioFile = nativeState?.audioFile ?? null
+  const activeFileProvider = settings?.speech?.file_provider || nativeState?.speechFileProvider || 'apple_local'
+  const appleFileInstalled =
+    (nativeState?.fileModelState || nativeState?.modelState) === 'installed' || !nativeState
+  const qwenStatus = nativeState?.qwenModel?.status || 'unknown'
+  const qwenInstalled = qwenStatus === 'installed'
+  const qwenUnsupported =
+    qwenStatus === 'unsupported' || nativeState?.qwenModel?.supportedArchitecture === false
+  const qwenMutating =
+    qwenStatus === 'downloading' ||
+    qwenStatus === 'verifying' ||
+    Boolean(nativeState?.qwenModel?.verifyingProbe)
+  const replacementProvider =
+    activeFileProvider === 'apple_local' && appleFileInstalled
+      ? 'apple_local'
+      : activeFileProvider === 'qwen_local' && qwenInstalled
+        ? 'qwen_local'
+        : qwenInstalled
+          ? 'qwen_local'
+          : 'apple_local'
+  const chosenProvider = isRetranscribe ? replacementProvider : activeFileProvider
+  const speechScope = computeSpeechUploadScope(
+    settings,
+    'file',
+    ['file'],
+    isRetranscribe ? replacementProvider : null,
+  )
+  const chosenReady =
+    !qwenMutating &&
+    (isRetranscribe
+      ? appleFileInstalled || qwenInstalled
+      : chosenProvider === 'apple_local'
+        ? appleFileInstalled
+        : chosenProvider === 'qwen_local'
+          ? qwenInstalled
+          : nativeState?.canImport !== false)
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (isRetranscribe && retranscribeMeetingTitle) {
+      setTitle(retranscribeMeetingTitle)
+    } else if (audioFile?.name && !title) {
+      setTitle(audioFile.name.replace(/\.[^.]+$/, ''))
+    }
+  }, [audioFile?.id, isRetranscribe, retranscribeMeetingTitle])
+
+  useEffect(() => {
+    if (!open) {
+      setError('')
+      setUploadAgreed(false)
+    }
+  }, [open])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!audioFile || (!isRetranscribe && !title.trim()) || busy) return
+    if (speechScope.requiresConsent && !uploadAgreed) {
+      setError('请先勾选同意上传选定音频文件进行云端转写。')
+      return
+    }
+    setBusy(true)
+    setError('')
+    try {
+      await onImport({
+        title: title.trim() || retranscribeMeetingTitle || audioFile.name,
+        fileId: audioFile.id,
+        allowModel,
+        allowSearch,
+        speechScope: speechScope.requiresConsent ? speechScope : null,
+        retranscribeMeetingId: retranscribeMeetingId ?? null,
+      })
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '导入失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[472px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="import-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<FileAudio2 className="w-5 h-5" strokeWidth={1.75} />}
+              title={isRetranscribe ? '重新转写本场录音' : '导入会议音频'}
+              description={
+                isRetranscribe
+                  ? '使用选定原录音重新生成本场转写，原录音文件保持不变'
+                  : '将本地录音转写为文字并保存到会议'
+              }
+              onClose={() => onOpenChange(false)}
+            />
+
+            <div className="space-y-3.5 text-[13px]">
+              <div className="rounded-[12px] border border-[var(--border)] bg-[var(--panel)] px-3.5 py-3 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-[13.5px] font-medium text-[var(--text)] truncate">
+                    {audioFile ? audioFile.name : '尚未选择音频'}
+                  </div>
+                  <div className="text-[12px] text-[var(--muted)] tabular mt-0.5 truncate">
+                    {audioFile
+                      ? `${meetingDurationText(Math.round(audioFile.durationMS / 1000))} · ${formatBytes(audioFile.bytes)}`
+                      : '支持 WAV、M4A、MP3、AIFF、CAF、FLAC'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={!nativeAvailable}
+                  onClick={() => postNative({ action: 'chooseAudioFile' })}
+                  className="mac-btn-secondary shrink-0 !h-8 !px-3 !text-[12.5px]"
+                >
+                  {audioFile ? '更换音频' : '选择音频'}
+                </button>
+              </div>
+
+              {nativeState?.audioFileError && (
+                <p className="text-[12.5px] text-[var(--danger)]">{nativeState.audioFileError}</p>
+              )}
+
+              <div className="space-y-1.5">
+                <label htmlFor="import-title" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                  会议名称
+                </label>
+                <input
+                  id="import-title"
+                  required
+                  maxLength={120}
+                  value={title}
+                  onChange={(e) => setTitle(e.target.value)}
+                  placeholder="默认使用音频文件名"
+                  className="mac-field"
+                />
+              </div>
+
+              {speechScope.requiresConsent ? (
+                <CloudUploadConsentBox
+                  speechScope={speechScope}
+                  checked={uploadAgreed}
+                  onChange={setUploadAgreed}
+                  checkboxLabel="同意上传选定文件进行转写"
+                />
+              ) : (
+                <div className="rounded-[12px] border border-[var(--border)] bg-[var(--panel)] px-3.5 py-2.5 flex items-center gap-2.5 text-[13px] text-[var(--body-ink)]">
+                  <ShieldCheck className="w-4 h-4 text-[var(--success)] shrink-0" strokeWidth={1.75} />
+                  <span>
+                    {chosenProvider === 'qwen_local'
+                      ? qwenUnsupported
+                        ? '当前设备非 Apple Silicon，暂不支持 Qwen3-ASR 本机推理，请在设置中改选其他服务。'
+                        : qwenMutating
+                          ? 'Qwen3-ASR 模型正在下载或校验，完成后即可导入。'
+                          : !qwenInstalled
+                            ? '请先在语音转写设置中下载或导入 Qwen3-ASR 模型。'
+                            : '使用 Qwen3-ASR 在本机离线处理音频，支持不超过 2 GB、6 小时的录音。'
+                      : '使用 Apple 中文识别在本机处理音频，支持不超过 2 GB、6 小时的录音。'}
+                  </span>
+                </div>
+              )}
+
+              <div className="space-y-2.5 pt-0.5 text-[12.5px] text-[var(--body-ink)]">
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allowModel}
+                    onChange={(e) => setAllowModel(e.target.checked)}
+                    className="mac-checkbox"
+                  />
+                  <span>允许本场转写发送到文字模型，识别待查证问题</span>
+                </label>
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={allowSearch}
+                    onChange={(e) => setAllowSearch(e.target.checked)}
+                    className="mac-checkbox"
+                  />
+                  <span>允许自动检索公开资料并生成参考回答</span>
+                </label>
+              </div>
+
+              {error && (
+                <p role="alert" className="text-[12.5px] text-[var(--danger)]">
+                  {error}
+                </p>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                disabled={
+                  busy ||
+                  !audioFile ||
+                  (!isRetranscribe && !title.trim()) ||
+                  !nativeAvailable ||
+                  !chosenReady ||
+                  (speechScope.requiresConsent && !uploadAgreed)
+                }
+                className="mac-btn-primary !px-4"
+              >
+                {busy ? '正在启动…' : isRetranscribe ? '开始重新转写' : '导入并转写'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 3. Speech Consent Dialog */
+export function SpeechConsentDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  scope,
+  onConfirm,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  scope: SpeechUploadScope | null
+  onConfirm: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  const handleConfirm = async () => {
+    setBusy(true)
+    setError('')
+    try {
+      await onConfirm()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '授权失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[440px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<UploadCloud className="w-5 h-5" strokeWidth={1.75} />}
+              tone="warning"
+              title="允许本场上传音频？"
+              description="当前已启用云端实时语音转写，确认后开始上传收听音频"
+              onClose={() => onOpenChange(false)}
+            />
+
+            {scope && (
+              <div className="rounded-[12px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-3 text-[12.5px] leading-[1.6] text-[var(--body-ink)]">
+                {scope.summary}
+                {scope.destination && (
+                  <div className="mt-1.5 px-2.5 py-1.5 rounded-[8px] bg-black/[0.045] dark:bg-white/[0.06] font-mono text-[11px] leading-[1.5] text-[var(--muted)] [overflow-wrap:anywhere]">
+                    {scope.destination}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void handleConfirm()}
+                className="mac-btn-primary !px-4"
+              >
+                {busy ? '提交中…' : '允许并开始收听'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 4. Permissions Dialog */
+export function PermissionsDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  initial,
+  onSave,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  initial: MeetingPermissions
+  onSave: (perms: MeetingPermissions) => Promise<void>
+}) {
+  const [model, setModel] = useState(initial.model)
+  const [search, setSearch] = useState(initial.search)
+  const [autoSearch, setAutoSearch] = useState(initial.auto_search)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (open) {
+      setModel(initial.model)
+      setSearch(initial.search)
+      setAutoSearch(initial.auto_search)
+      setError('')
+    }
+  }, [open, initial.model, initial.search, initial.auto_search])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    setBusy(true)
+    setError('')
+    try {
+      await onSave({ model, search, auto_search: autoSearch })
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '保存授权失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[448px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="permissions-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<SlidersHorizontal className="w-5 h-5" strokeWidth={1.75} />}
+              title="本场联网查证授权"
+              description="此处只授权转写文字的发送与查证。关闭自动检索时可逐条确认公开检索词。"
+              onClose={() => onOpenChange(false)}
+            />
+
+            <div className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 space-y-3 text-[13px] text-[var(--body-ink)]">
+              <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={model}
+                  onChange={(e) => setModel(e.target.checked)}
+                  className="mac-checkbox"
+                />
+                <span>允许转写发送到文字模型</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={search}
+                  onChange={(e) => setSearch(e.target.checked)}
+                  className="mac-checkbox"
+                />
+                <span>允许使用搜索服务</span>
+              </label>
+              <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={autoSearch}
+                  onChange={(e) => setAutoSearch(e.target.checked)}
+                  className="mac-checkbox"
+                />
+                <span>允许自动生成公开检索词并开始查证</span>
+              </label>
+            </div>
+
+            {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button type="submit" disabled={busy} className="mac-btn-primary !px-4">
+                {busy ? '保存中…' : '保存授权'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 5. End Meeting Dialog (with Liquid Glass Slide-to-Confirm) */
+export function EndMeetingDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  meetingTitle,
+  onConfirmEnd,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  meetingTitle: string
+  onConfirmEnd: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (open) setError('')
+  }, [open])
+
+  const handleConfirm = async () => {
+    if (busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onConfirmEnd()
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '结束会议失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.62 : 0.36}
+        tint={0.93}
+        blur={26}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[440px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<ShieldAlert className="w-5 h-5" strokeWidth={1.75} />}
+              tone="danger"
+              title={`结束「${meetingTitle}」？`}
+              description="将停止收听并封存会议文件；未完成的查证任务会暂停，会后仍可逐条重试或回看全部资料。"
+              onClose={() => onOpenChange(false)}
+            />
+
+            <div className="vera-slide-end pt-1 space-y-2.5">
+              <GlassSlideToConfirm
+                size="sm"
+                shimmer={false}
+                fillClassName="bg-[#d93829] text-white"
+                pendingLabel="正在封存会议…"
+                successLabel="会议已结束"
+                onConfirm={handleConfirm}
+                className="w-full"
+              >
+                滑动结束本场会议
+              </GlassSlideToConfirm>
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+
+            <div className="flex items-center justify-end pt-2.5 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                继续会议
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 6. Switch Meeting Dialog */
+export function SwitchMeetingDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  onConfirmSwitch,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  onConfirmSwitch: () => Promise<void>
+}) {
+  const [busy, setBusy] = useState(false)
+  const focusRef = useQuietDialogFocus(open)
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[432px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<ArrowRightLeft className="w-5 h-5" strokeWidth={1.75} />}
+              title="切换到另一场会议？"
+              description="这会暂停当前会议的收听，已有转写和查证任务会保留；返回当前会议后可以继续收听。"
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                留在当前会议
+              </button>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={async () => {
+                  setBusy(true)
+                  try {
+                    await onConfirmSwitch()
+                    onOpenChange(false)
+                  } finally {
+                    setBusy(false)
+                  }
+                }}
+                className="mac-btn-primary !px-4"
+              >
+                {busy ? '切换中…' : '暂停并切换'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 7. Rename Meeting Dialog */
+export function RenameMeetingDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  meeting,
+  onRename,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  meeting: MeetingRecord | null
+  onRename: (meetingId: string, title: string) => Promise<void>
+}) {
+  const [title, setTitle] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (open && meeting) {
+      setTitle(meeting.title)
+      setError('')
+    }
+  }, [open, meeting?.id])
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault()
+    if (!meeting || !title.trim() || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onRename(meeting.id, title.trim())
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重命名失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.56 : 0.34}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[432px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <form id="rename-meeting-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Pencil className="w-5 h-5" strokeWidth={1.75} />}
+              title="重命名会议"
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="space-y-1.5">
+              <label htmlFor="rename-meeting-title" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
+                会议名称
+              </label>
+              <input
+                id="rename-meeting-title"
+                required
+                maxLength={120}
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="mac-field"
+              />
+              {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button type="submit" disabled={busy || !title.trim()} className="mac-btn-primary !px-4">
+                保存名称
+              </button>
+            </div>
+          </form>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
+
+/* 8. Delete Meeting Dialog */
+export function DeleteMeetingDialog({
+  open,
+  effectiveTheme = 'light',
+  onOpenChange,
+  meeting,
+  fetchDeletionPreview,
+  onDelete,
+}: {
+  open: boolean
+  effectiveTheme?: 'light' | 'dark'
+  onOpenChange: (open: boolean) => void
+  meeting: MeetingRecord | null
+  fetchDeletionPreview: (meetingId: string) => Promise<{
+    id?: string
+    title?: string
+    file_count?: number
+    question_count?: number
+    segment_count?: number
+    audio_busy?: boolean
+    directory?: string
+  }>
+  onDelete: (meetingId: string, confirmation: string) => Promise<void>
+}) {
+  const [confirmation, setConfirmation] = useState('')
+  const [audioBusy, setAudioBusy] = useState(false)
+  const [previewText, setPreviewText] = useState('正在确认删除范围…')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const focusRef = useQuietDialogFocus(open)
+
+  useEffect(() => {
+    if (!open || !meeting) return
+    setConfirmation('')
+    setAudioBusy(false)
+    setPreviewText('正在确认删除范围…')
+    setError('')
+    void (async () => {
+      try {
+        const res = await fetchDeletionPreview(meeting.id)
+        setConfirmation(res.id || meeting.id)
+        setAudioBusy(Boolean(res.audio_busy))
+        if (res.audio_busy) {
+          setPreviewText('当前仍在录音或导入音频中，请先停止收听并等待音频保存完成后再删除。')
+        } else {
+          setPreviewText(
+            `将删除 ${res.segment_count ?? 0} 条转写、${res.question_count ?? 0} 个查证问题与 ${res.file_count ?? 0} 份会议文件夹内文件。`,
+          )
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : '读取删除范围失败')
+      }
+    })()
+  }, [open, meeting?.id])
+
+  const handleConfirm = async () => {
+    if (!meeting || !confirmation || audioBusy || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await onDelete(meeting.id, confirmation)
+      onOpenChange(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '删除会议失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return (
+    <GlassDialog open={open} onOpenChange={onOpenChange}>
+      <GlassDialogContent
+        dim={effectiveTheme === 'dark' ? 0.6 : 0.36}
+        tint={0.92}
+        blur={24}
+        optics={DIALOG_GLASS_OPTICS}
+        className="max-w-[456px] !rounded-[22px] !p-6"
+      >
+        <div ref={focusRef} tabIndex={-1} className="outline-none">
+          <div className="flex flex-col gap-4">
+            <SheetHeader
+              icon={<Trash2 className="w-5 h-5" strokeWidth={1.75} />}
+              tone="danger"
+              title={`删除「${meeting?.title}」？`}
+              description="会议专属文件夹内的全部本机录音、转写、纪要和查证资料会一起删除且不可恢复。"
+              onClose={() => onOpenChange(false)}
+            />
+            <div className="space-y-2 text-[12.5px] text-[var(--body-ink)]">
+              <p
+                role="status"
+                className="rounded-[12px] bg-[var(--panel)] border border-[var(--line)] px-3.5 py-2.5 leading-relaxed"
+              >
+                {previewText}
+              </p>
+              {error && <p className="text-[var(--danger)]">{error}</p>}
+            </div>
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                className="mac-btn-secondary !px-4"
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                disabled={busy || !confirmation || audioBusy}
+                onClick={() => void handleConfirm()}
+                className="mac-btn-danger !px-4"
+              >
+                {busy ? '删除中…' : '删除会议及全部文件'}
+              </button>
+            </div>
+          </div>
+        </div>
+      </GlassDialogContent>
+    </GlassDialog>
+  )
+}
