@@ -208,7 +208,7 @@ class MeetingAsk:
                 key = json.loads(row[0])["key"]
         self.recipient_key = bytes.fromhex(key)
 
-    def _recipient(self, db, model=None):
+    def _recipient(self, db, model=None, *, allow_write=True):
         active = self.settings.current.model
         model = active if model is None else model
         identity = json.dumps([*model.profile_key(), model.base_url, model.api_key])
@@ -219,9 +219,19 @@ class MeetingAsk:
         row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='active_recipient'").fetchone()
         binding = json.loads(row[0]) if row else {}
         if binding.get("fingerprint") != fingerprint:
+            if not allow_write:
+                return None
             binding = {"fingerprint": fingerprint, "recipient_id": secrets.token_hex(32)}
             self.store._put(db, "wb_history_private", "active_recipient", binding)
         return {"recipient_id": binding["recipient_id"], "name": model.name, "base_url": model.base_url}
+
+    def current_recipient(self):
+        with self.store.read_transaction() as db:
+            recipient = self._recipient(db, allow_write=False)
+        if recipient is not None:
+            return recipient
+        with self.store.transaction() as db:
+            return self._recipient(db)
 
     def sync_recipient(self):
         # Persist transitions without changing the provider file schema. A
@@ -244,7 +254,7 @@ class MeetingAsk:
         self._prune()
         session = self.sessions.get(sid)
         if any_scope:
-            with self.store.transaction() as db:
+            with self.store.read_transaction() as db:
                 saved = self._saved_session(db, principal, sid)
                 if session is None:
                     session = AskSession(saved["owner"], saved["meeting_id"], id=sid, durable=True,
@@ -310,7 +320,7 @@ class MeetingAsk:
         return [json.loads(row[0]) for row in rows]
 
     def list_sessions(self, principal):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             project = principal["project_id"]
             self.store._acl(db, principal, project, {"owner"})
             rows = db.execute(
@@ -329,7 +339,7 @@ class MeetingAsk:
             return {"sessions": sessions}
 
     def get_session(self, principal, sid):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             saved = self._saved_session(db, principal, sid)
             turns = []
             for record in reversed(self._saved_turns(db, sid)):
@@ -498,21 +508,22 @@ class MeetingAsk:
                 "recipient_id": recipient_id, "allowed": allowed, "version": uuid4().hex})
 
     def history_settings(self, principal):
-        with self.settings.lock, self.store.transaction() as db:
-            project = principal["project_id"]
-            self.store._acl(db, principal, project, {"owner"})
-            recipient = self._recipient(db)
-            default = self._history_default(db, principal)
-            meetings = []
-            for m in self.store._all(db, "wb_meeting"):
-                if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
-                    continue
-                _, allowed, excluded = self._history_policy(db, principal, m["id"], recipient["recipient_id"])
-                meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
-                                 "allowed": allowed, "excluded": excluded})
-            return {"recipient": recipient, "default_allowed": bool(default.get("allowed") and
-                    default.get("recipient_id") == recipient["recipient_id"]),
-                    "meetings": sorted(meetings, key=lambda m: m["created_at"], reverse=True)}
+        with self.settings.lock:
+            recipient = self.current_recipient()
+            with self.store.read_transaction() as db:
+                project = principal["project_id"]
+                self.store._acl(db, principal, project, {"owner"})
+                default = self._history_default(db, principal)
+                meetings = []
+                for m in self.store._all(db, "wb_meeting"):
+                    if m["project_id"] != project or m["state"] not in {"active", "ended"} or m.get("mode") == "demo":
+                        continue
+                    _, allowed, excluded = self._history_policy(db, principal, m["id"], recipient["recipient_id"])
+                    meetings.append({"meeting_id": m["id"], "title": m["title"], "created_at": m["created_at"],
+                                     "allowed": allowed, "excluded": excluded})
+                return {"recipient": recipient, "default_allowed": bool(default.get("allowed") and
+                        default.get("recipient_id") == recipient["recipient_id"]),
+                        "meetings": sorted(meetings, key=lambda m: m["created_at"], reverse=True)}
 
     def set_history_grant(self, principal, mid, value):
         with self.settings.lock, self.store.transaction() as db:
@@ -528,7 +539,7 @@ class MeetingAsk:
             return {"allowed": value.allowed and not value.excluded}
 
     def model_catalog(self, principal):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"owner"})
         return ask_model_profiles.catalog(self.settings, self.recipient_key)
 

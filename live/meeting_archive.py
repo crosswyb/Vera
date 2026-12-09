@@ -16,6 +16,8 @@ SOURCE_LABELS = {"system": "电脑声音", "microphone": "麦克风", "file": "�
 SUMMARY_REVISION_RECORD = "wb_summary_memory_revision"
 _SUMMARY_REVISION_LIMIT = 40
 _VERIFICATION_METHOD = re.compile(r"核对|核验|校验|验证|检查|比对|对照|查阅|复核|\b(?:verify|compare|inspect|check)\b", re.I)
+_BLEED_NONWORD_RE = re.compile(r'[^\w]+')
+_BLEED_QUALIFIER_RE = re.compile(r'[a-z0-9]+|没有|未|不|无|可|只|仅|除外')
 
 
 class SummaryValidationError(LiveError, ValueError):
@@ -38,18 +40,27 @@ def distinct_utterances(segments):
         duplicate = False
         if source in {'microphone', 'system'} and epoch and start is not None and end is not None and end > start:
             raw = segment['text'].lower()
-            text = re.sub(r'[^\w]+', '', raw)
-            qualifiers = re.findall(r'[a-z0-9]+|没有|未|不|无|可|只|仅|除外', raw)
+            text = _BLEED_NONWORD_RE.sub('', raw)
+            text_len = len(text)
+            qualifiers = _BLEED_QUALIFIER_RE.findall(raw)
             other_source = 'system' if source == 'microphone' else 'microphone'
-            for other_start, other_end, other_text, other_qualifiers in reversed(tracks.get((epoch, other_source), [])):
-                overlap = min(end, other_end) - max(start, other_start)
-                if overlap < .65 * min(end - start, other_end - other_start) or min(len(text), len(other_text)) < 12:
+            dur = end - start
+            for other_start, other_end, prefix_max_end, other_text, other_qualifiers in reversed(tracks.get((epoch, other_source), ())):
+                if prefix_max_end <= start:
+                    break
+                if text_len < 12 or len(other_text) < 12:
+                    continue
+                overlap = (end if end < other_end else other_end) - (start if start > other_start else other_start)
+                other_dur = other_end - other_start
+                if overlap < .65 * (dur if dur < other_dur else other_dur):
                     continue
                 if qualifiers == other_qualifiers and SequenceMatcher(None, text, other_text, autojunk=False).ratio() >= .88:
                     duplicate = True
                     break
             if not duplicate:
-                tracks.setdefault((epoch, source), []).append((start, end, text, qualifiers))
+                own = tracks.setdefault((epoch, source), [])
+                prev_max = own[-1][2] if own else end
+                own.append((start, end, end if end > prev_max else prev_max, text, qualifiers))
         if not duplicate:
             kept[segment['id']] = segment
     return [s for s in segments if s['id'] in kept]
@@ -274,7 +285,7 @@ class MeetingArchive(RecordingArchive):
         return {"version": version, "revisions_version": revisions_version, **sources}
 
     def summary_revisions(self, principal, mid):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})
             require(meeting["state"] == "ended", "请先结束会议", 409)
@@ -290,7 +301,7 @@ class MeetingArchive(RecordingArchive):
             ]}
 
     def get_summary_revision(self, principal, mid, anchor, revision):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})
             record = self.summary_revision_source(db, meeting, anchor, revision)
@@ -621,7 +632,7 @@ class MeetingArchive(RecordingArchive):
 
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议文件已清理", 409)
             record = m.get("base_files", {}).get(kind)

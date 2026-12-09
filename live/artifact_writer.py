@@ -5,6 +5,7 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -31,37 +32,87 @@ class ArtifactWriter:
             self.root.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.temporary_registry = Path(registry_path).expanduser().resolve() if registry_path is not None else self.path(".zsjh-temporary.sqlite3")
         self.temporary_registry.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with sqlite3.connect(self.temporary_registry) as db:
+        self._registry_lock = threading.Lock()
+        self._registry_db = None
+        with self._registry_lock:
+            db = self._conn()
             db.execute("CREATE TABLE IF NOT EXISTS temporary_files(path TEXT PRIMARY KEY, device INTEGER, inode INTEGER)")
-        self.temporary_registry.chmod(0o600)
+        for suffix in ("", "-wal", "-shm"):
+            p = Path(str(self.temporary_registry) + suffix)
+            if p.exists():
+                p.chmod(0o600)
+
+    def _conn(self):
+        if self._registry_db is None:
+            db = sqlite3.connect(self.temporary_registry, timeout=10, isolation_level=None, check_same_thread=False)
+            try:
+                db.execute("PRAGMA busy_timeout=10000")
+                db.execute("PRAGMA journal_mode=WAL")
+                db.execute("PRAGMA synchronous=FULL")
+            except BaseException:
+                db.close()
+                raise
+            self._registry_db = db
+        return self._registry_db
+
+    def close(self):
+        with self._registry_lock:
+            db, self._registry_db = self._registry_db, None
+        if db is not None:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _register_temporary(self, path, fd):
         # Commit ownership before writing any meeting content. This separate
         # registry survives a crash that rolls back the publication transaction.
         stat = os.fstat(fd)
-        with sqlite3.connect(self.temporary_registry) as db:
+        with self._registry_lock:
+            db = self._conn()
             db.execute("INSERT INTO temporary_files VALUES(?,?,?)", (str(Path(path).relative_to(self.root)), stat.st_dev, stat.st_ino))
 
     def clean_temporaries(self, directory, only=None):
         removed = 0
-        with sqlite3.connect(self.temporary_registry) as db:
+        with self._registry_lock:
+            db = self._conn()
             db.execute("PRAGMA secure_delete=ON")
-            for relative, device, inode in db.execute("SELECT path,device,inode FROM temporary_files").fetchall():
-                if str(Path(relative).parent) != directory:
-                    continue
-                if only is not None and relative != only:
-                    continue
-                path = self.path(relative)
-                if path.exists():
-                    stat = path.stat()
-                    if not path.is_file() or (stat.st_dev, stat.st_ino) != (device, inode):
-                        # Relinquish ownership without retaining expired meeting
-                        # metadata or touching the user's replacement.
-                        db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                for relative, device, inode in db.execute("SELECT path,device,inode FROM temporary_files").fetchall():
+                    if str(Path(relative).parent) != directory:
                         continue
-                    path.unlink()
-                    removed += 1
-                db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+                    if only is not None and relative != only:
+                        continue
+                    path = self.path(relative)
+                    if path.exists():
+                        stat = path.stat()
+                        if not path.is_file() or (stat.st_dev, stat.st_ino) != (device, inode):
+                            # Relinquish ownership without retaining expired meeting
+                            # metadata or touching the user's replacement.
+                            db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+                            continue
+                        path.unlink()
+                        removed += 1
+                    db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+                db.execute("COMMIT")
+            except BaseException:
+                try:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    try:
+                        db.close()
+                    except sqlite3.Error:
+                        pass
+                    self._registry_db = None
+                raise
         return removed
 
     def path(self, relative):

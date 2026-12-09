@@ -6,11 +6,14 @@ re-enter through a lease, meeting generation and field-version check.
 
 import hashlib
 import json
+import re
 import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 import uuid
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -20,6 +23,18 @@ from live.contracts import AgentPlan, Operation
 
 
 FIELDS = ("name", "constraint", "evidence", "pending", "decision", "rationale")
+_ORIG_SQLITE_CONNECT = sqlite3.connect
+_FTS_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
+_FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
+
+
+def fts_segment_tokens(text):
+    if not text:
+        return ""
+    norm = unicodedata.normalize("NFKC", text).casefold()
+    tokens = [w[i:i + 2] for w in _FTS_CJK_RUN_RE.findall(norm) for i in range(len(w) - 1)]
+    tokens.extend(_FTS_ASCII_WORD_RE.findall(norm))
+    return " ".join(dict.fromkeys(tokens))
 
 
 def uid(prefix):
@@ -42,11 +57,34 @@ def require(condition, message="没有此操作的权限", status=403, **details
 
 
 class LiveStore:
+    _instances = weakref.WeakSet()
+    _instances_lock = threading.Lock()
+
+    @classmethod
+    def close_for_path(cls, path):
+        target = Path(path).expanduser().resolve()
+        with cls._instances_lock:
+            stores = list(cls._instances)
+        for store in stores:
+            try:
+                if store.path.expanduser().resolve() == target:
+                    store.close()
+            except OSError:
+                pass
+
     def __init__(self, path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.write_version = 0
         self._version_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._write_pool = []
+        self._read_pool = []
+        self._auth_cache_version = -1
+        self._auth_cache = {}
+        self._member_acl_cache = {}
+        with self._instances_lock:
+            self._instances.add(self)
         with FileLock(str(self.path) + ".schema.lock", timeout=10):
             setup_db = sqlite3.connect(self.path, timeout=10)
             try:
@@ -60,14 +98,187 @@ class LiveStore:
                 db.execute("CREATE TABLE IF NOT EXISTS events(meeting TEXT,seq INTEGER,source TEXT,data TEXT NOT NULL,PRIMARY KEY(meeting,seq),UNIQUE(meeting,source))")
                 db.execute("CREATE TABLE IF NOT EXISTS ops(artifact TEXT,seq INTEGER,op_id TEXT,digest TEXT,data TEXT NOT NULL,PRIMARY KEY(artifact,seq),UNIQUE(artifact,op_id))")
                 existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
-                expected_indexes = {"idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status", "idx_events_non_interim"}
+                expected_indexes = {
+                    "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
+                    "idx_events_non_interim", "idx_records_seg_disputed",
+                    "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
+                    "idx_wb_seg_meta_disputed", "idx_wb_seg_fts_dirty",
+                }
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                self._init_derived_schema(db)
                 if not expected_indexes <= existing_indexes:
                     db.execute("ANALYZE")
         self._chmod_files()
+
+    @staticmethod
+    def _init_derived_schema(db):
+        db.execute("""CREATE TABLE IF NOT EXISTS wb_question_meta(
+            id TEXT PRIMARY KEY, meeting_id TEXT, title TEXT, state TEXT,
+            origin TEXT, manual_requested INTEGER, created_at REAL, updated_at REAL
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_q_meta_mid ON wb_question_meta(meeting_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS wb_document_meta(
+            id TEXT PRIMARY KEY, meeting_id TEXT, question_id TEXT, question_version INTEGER,
+            state TEXT, basis_stale INTEGER, path TEXT, hash TEXT, created_at REAL
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_d_meta_mid ON wb_document_meta(meeting_id)")
+        db.execute("""CREATE TABLE IF NOT EXISTS wb_segment_meta(
+            id TEXT PRIMARY KEY, meeting_id TEXT, event_seq INTEGER, type TEXT,
+            transcript_disputed INTEGER, text_len INTEGER
+        )""")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq ON wb_segment_meta(meeting_id, event_seq)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_disputed ON wb_segment_meta(transcript_disputed, meeting_id, event_seq) WHERE transcript_disputed=1")
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS wb_segment_fts USING fts5(seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')")
+        db.execute("CREATE TABLE IF NOT EXISTS wb_segment_fts_state(id TEXT PRIMARY KEY, dirty INTEGER NOT NULL)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_fts_dirty ON wb_segment_fts_state(dirty) WHERE dirty=1")
+
+        # Pure built-in SQL triggers using ON CONFLICT DO UPDATE (safe under outer ON CONFLICT statements).
+        expected_triggers = {
+            "trg_wb_q_meta_ins_v2", "trg_wb_q_meta_upd_v2", "trg_wb_q_meta_del_v2",
+            "trg_wb_d_meta_ins_v2", "trg_wb_d_meta_upd_v2", "trg_wb_d_meta_del_v2",
+            "trg_wb_seg_meta_ins_v4", "trg_wb_seg_meta_upd_v4", "trg_wb_seg_meta_del_v4",
+        }
+        existing_triggers = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
+        triggers_rebuilt = not (expected_triggers <= existing_triggers)
+        if triggers_rebuilt:
+            for legacy in (
+                "trg_wb_q_meta_ins", "trg_wb_q_meta_upd", "trg_wb_q_meta_del",
+                "trg_wb_d_meta_ins", "trg_wb_d_meta_upd", "trg_wb_d_meta_del",
+                "trg_wb_seg_meta_ins", "trg_wb_seg_meta_upd", "trg_wb_seg_meta_del",
+                "trg_wb_seg_meta_ins_v2", "trg_wb_seg_meta_upd_v2", "trg_wb_seg_meta_del_v2",
+                "trg_wb_seg_meta_ins_v3", "trg_wb_seg_meta_upd_v3", "trg_wb_seg_meta_del_v3",
+                *expected_triggers,
+            ):
+                if legacy in existing_triggers:
+                    db.execute(f"DROP TRIGGER IF EXISTS {legacy}")
+
+            q_upsert = """INSERT INTO wb_question_meta(id, meeting_id, title, state, origin, manual_requested, created_at, updated_at)
+                VALUES (NEW.id, json_extract(NEW.data,'$.meeting_id'), json_extract(NEW.data,'$.title'), json_extract(NEW.data,'$.state'),
+                        json_extract(NEW.data,'$.origin'), json_extract(NEW.data,'$.manual_requested'),
+                        json_extract(NEW.data,'$.created_at'), json_extract(NEW.data,'$.updated_at'))
+                ON CONFLICT(id) DO UPDATE SET
+                    meeting_id=excluded.meeting_id, title=excluded.title, state=excluded.state,
+                    origin=excluded.origin, manual_requested=excluded.manual_requested,
+                    created_at=excluded.created_at, updated_at=excluded.updated_at;"""
+            db.execute(f"CREATE TRIGGER trg_wb_q_meta_ins_v2 AFTER INSERT ON records WHEN NEW.kind='wb_question' BEGIN {q_upsert} END")
+            db.execute(f"CREATE TRIGGER trg_wb_q_meta_upd_v2 AFTER UPDATE ON records WHEN NEW.kind='wb_question' BEGIN DELETE FROM wb_question_meta WHERE id=OLD.id AND OLD.id!=NEW.id; {q_upsert} END")
+            db.execute("CREATE TRIGGER trg_wb_q_meta_del_v2 AFTER DELETE ON records WHEN OLD.kind='wb_question' BEGIN DELETE FROM wb_question_meta WHERE id=OLD.id; END")
+
+            d_upsert = """INSERT INTO wb_document_meta(id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at)
+                VALUES (NEW.id, json_extract(NEW.data,'$.meeting_id'), json_extract(NEW.data,'$.question_id'),
+                        json_extract(NEW.data,'$.question_version'), json_extract(NEW.data,'$.state'),
+                        json_extract(NEW.data,'$.basis_stale'), json_extract(NEW.data,'$.path'),
+                        json_extract(NEW.data,'$.hash'), json_extract(NEW.data,'$.created_at'))
+                ON CONFLICT(id) DO UPDATE SET
+                    meeting_id=excluded.meeting_id, question_id=excluded.question_id,
+                    question_version=excluded.question_version, state=excluded.state,
+                    basis_stale=excluded.basis_stale, path=excluded.path,
+                    hash=excluded.hash, created_at=excluded.created_at;"""
+            db.execute(f"CREATE TRIGGER trg_wb_d_meta_ins_v2 AFTER INSERT ON records WHEN NEW.kind='wb_document' BEGIN {d_upsert} END")
+            db.execute(f"CREATE TRIGGER trg_wb_d_meta_upd_v2 AFTER UPDATE ON records WHEN NEW.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id AND OLD.id!=NEW.id; {d_upsert} END")
+            db.execute("CREATE TRIGGER trg_wb_d_meta_del_v2 AFTER DELETE ON records WHEN OLD.kind='wb_document' BEGIN DELETE FROM wb_document_meta WHERE id=OLD.id; END")
+
+            seg_mid_expr = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) END)"
+            s_upsert = f"""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
+                VALUES (NEW.id, {seg_mid_expr}, json_extract(NEW.data,'$.event_seq'),
+                        json_extract(NEW.data,'$.type'), CASE WHEN json_extract(NEW.data,'$.transcript_disputed') THEN 1 ELSE 0 END,
+                        length(coalesce(json_extract(NEW.data,'$.text'),'')))
+                ON CONFLICT(id) DO UPDATE SET
+                    meeting_id=excluded.meeting_id, event_seq=excluded.event_seq, type=excluded.type,
+                    transcript_disputed=excluded.transcript_disputed, text_len=excluded.text_len;
+                INSERT INTO wb_segment_fts_state(id, dirty) VALUES (NEW.id, 1)
+                ON CONFLICT(id) DO UPDATE SET dirty=1;"""
+            db.execute(f"CREATE TRIGGER trg_wb_seg_meta_ins_v4 AFTER INSERT ON records WHEN NEW.kind='wb_segment' BEGIN {s_upsert} END")
+            db.execute(f"""CREATE TRIGGER trg_wb_seg_meta_upd_v4 AFTER UPDATE ON records WHEN NEW.kind='wb_segment' BEGIN
+                DELETE FROM wb_segment_meta WHERE id=OLD.id AND OLD.id!=NEW.id;
+                DELETE FROM wb_segment_fts WHERE OLD.id!=NEW.id AND rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
+                DELETE FROM wb_segment_fts_state WHERE id=OLD.id AND OLD.id!=NEW.id;
+                {s_upsert}
+            END""")
+            db.execute("""CREATE TRIGGER trg_wb_seg_meta_del_v4 AFTER DELETE ON records WHEN OLD.kind='wb_segment' BEGIN
+                DELETE FROM wb_segment_meta WHERE id=OLD.id;
+                DELETE FROM wb_segment_fts WHERE rowid IN (SELECT rowid FROM wb_segment_fts_state WHERE id=OLD.id);
+                DELETE FROM wb_segment_fts_state WHERE id=OLD.id;
+            END""")
+
+        if (triggers_rebuilt
+                or db.execute("SELECT COUNT(*) FROM wb_question_meta").fetchone()[0] != db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question'").fetchone()[0]):
+            db.execute("DELETE FROM wb_question_meta")
+            db.execute("""INSERT INTO wb_question_meta(id, meeting_id, title, state, origin, manual_requested, created_at, updated_at)
+                SELECT id, json_extract(data,'$.meeting_id'), json_extract(data,'$.title'), json_extract(data,'$.state'),
+                       json_extract(data,'$.origin'), json_extract(data,'$.manual_requested'),
+                       json_extract(data,'$.created_at'), json_extract(data,'$.updated_at')
+                FROM records WHERE kind='wb_question'""")
+        if (triggers_rebuilt
+                or db.execute("SELECT COUNT(*) FROM wb_document_meta").fetchone()[0] != db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_document'").fetchone()[0]):
+            db.execute("DELETE FROM wb_document_meta")
+            db.execute("""INSERT INTO wb_document_meta(id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at)
+                SELECT id, json_extract(data,'$.meeting_id'), json_extract(data,'$.question_id'),
+                       json_extract(data,'$.question_version'), json_extract(data,'$.state'),
+                       json_extract(data,'$.basis_stale'), json_extract(data,'$.path'),
+                       json_extract(data,'$.hash'), json_extract(data,'$.created_at')
+                FROM records WHERE kind='wb_document'""")
+        seg_count = db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_segment'").fetchone()[0]
+        if (triggers_rebuilt
+                or db.execute("SELECT COUNT(*) FROM wb_segment_meta").fetchone()[0] != seg_count
+                or db.execute("SELECT 1 FROM wb_segment_meta WHERE meeting_id IS NULL LIMIT 1").fetchone()):
+            db.execute("DELETE FROM wb_segment_meta")
+            db.execute("""INSERT INTO wb_segment_meta(id, meeting_id, event_seq, type, transcript_disputed, text_len)
+                SELECT id,
+                       coalesce(json_extract(data,'$.meeting_id'), CASE WHEN instr(id,':')>1 THEN substr(id,1,instr(id,':')-1) END),
+                       json_extract(data,'$.event_seq'),
+                       json_extract(data,'$.type'), CASE WHEN json_extract(data,'$.transcript_disputed') THEN 1 ELSE 0 END,
+                       length(coalesce(json_extract(data,'$.text'),''))
+                FROM records WHERE kind='wb_segment'""")
+        if triggers_rebuilt or db.execute("SELECT COUNT(*) FROM wb_segment_fts_state").fetchone()[0] != seg_count:
+            db.execute("DELETE FROM wb_segment_fts")
+            db.execute("DELETE FROM wb_segment_fts_state")
+            db.execute("INSERT INTO wb_segment_fts_state(id, dirty) SELECT id, 1 FROM records WHERE kind='wb_segment'")
+        LiveStore.sync_dirty_segment_fts(db)
+
+    @staticmethod
+    def _sync_segment_fts_row(db, key, data):
+        db.execute("INSERT INTO wb_segment_fts_state(id, dirty) VALUES (?, 0) ON CONFLICT(id) DO UPDATE SET dirty=0", (key,))
+        fts_rowid = db.execute("SELECT rowid FROM wb_segment_fts_state WHERE id=?", (key,)).fetchone()[0]
+        db.execute("DELETE FROM wb_segment_fts WHERE rowid=?", (fts_rowid,))
+        if data.get("type") == "transcript.final":
+            tokens = fts_segment_tokens(data.get("text", ""))
+            if tokens:
+                mid = data.get("meeting_id") or (key.split(":", 1)[0] if ":" in key else "")
+                db.execute("INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) VALUES (?,?,?,?)",
+                           (fts_rowid, key, mid, tokens))
+
+    @staticmethod
+    def sync_dirty_segment_fts(db):
+        dirty_rows = db.execute(
+            """SELECT st.rowid, st.id, s.id,
+                      coalesce(json_extract(s.data,'$.meeting_id'), CASE WHEN instr(s.id,':')>1 THEN substr(s.id,1,instr(s.id,':')-1) END),
+                      json_extract(s.data,'$.type'), json_extract(s.data,'$.text')
+               FROM wb_segment_fts_state AS st
+               LEFT JOIN records AS s ON s.kind='wb_segment' AND s.id=st.id
+               WHERE st.dirty=1"""
+        ).fetchall()
+        if not dirty_rows:
+            return
+        for fts_rowid, state_id, seg_key, mid, seg_type, text in dirty_rows:
+            db.execute("DELETE FROM wb_segment_fts WHERE rowid=?", (fts_rowid,))
+            if seg_key is None:
+                db.execute("DELETE FROM wb_segment_fts_state WHERE rowid=?", (fts_rowid,))
+                continue
+            if seg_type == "transcript.final" and text:
+                tokens = fts_segment_tokens(text)
+                if tokens:
+                    db.execute("INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) VALUES (?,?,?,?)",
+                               (fts_rowid, seg_key, mid, tokens))
+            db.execute("UPDATE wb_segment_fts_state SET dirty=0 WHERE rowid=?", (fts_rowid,))
+
+    @staticmethod
+    def optimize_segment_fts(db):
+        db.execute("INSERT INTO wb_segment_fts(wb_segment_fts) VALUES('optimize')")
 
     def _chmod_files(self):
         for suffix in ("", "-wal", "-shm"):
@@ -78,35 +289,101 @@ class LiveStore:
     def bump_write_version(self):
         with self._version_lock:
             self.write_version += 1
+            self._auth_cache_version = -1
+            self._auth_cache.clear()
+            self._member_acl_cache.clear()
+
+    def close(self):
+        with self._pool_lock:
+            conns = [*self._write_pool, *self._read_pool]
+            self._write_pool.clear()
+            self._read_pool.clear()
+        for db in conns:
+            try:
+                db.close()
+            except sqlite3.Error:
+                pass
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _acquire_conn(self, write):
+        patched_connect = sqlite3.connect is not _ORIG_SQLITE_CONNECT
+        if not patched_connect:
+            with self._pool_lock:
+                pool = self._write_pool if write else self._read_pool
+                if pool:
+                    return pool.pop(), True
+        db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
+        try:
+            db.row_factory = sqlite3.Row
+            if write:
+                db.execute("PRAGMA foreign_keys=ON")
+                db.execute("PRAGMA synchronous=FULL")
+            else:
+                db.execute("PRAGMA query_only=ON")
+        except BaseException:
+            db.close()
+            raise
+        return db, not patched_connect
+
+    def _release_conn(self, db, write, reusable=True):
+        limit = 4 if write else 8
+        if reusable and sqlite3.connect is _ORIG_SQLITE_CONNECT:
+            with self._pool_lock:
+                pool = self._write_pool if write else self._read_pool
+                if len(pool) < limit:
+                    pool.append(db)
+                    return
+        try:
+            db.close()
+        except sqlite3.Error:
+            pass
 
     @contextmanager
     def transaction(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
+        db, poolable = self._acquire_conn(write=True)
+        reusable = poolable
         try:
-            db.execute("PRAGMA foreign_keys=ON")
-            db.execute("PRAGMA synchronous=FULL")
+            before_changes = db.total_changes
             db.execute("BEGIN IMMEDIATE")
             yield db
-            changes = db.total_changes
-            db.commit()
+            changes = db.total_changes - before_changes
+            db.execute("COMMIT")
             if changes > 0:
                 self.bump_write_version()
         except BaseException:
-            db.rollback()
+            try:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+            except sqlite3.Error:
+                reusable = False
             raise
         finally:
-            db.close()
+            if reusable and db.in_transaction:
+                try:
+                    db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    reusable = False
+            self._release_conn(db, write=True, reusable=reusable)
 
     @contextmanager
     def read_transaction(self):
-        db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
+        db, poolable = self._acquire_conn(write=False)
+        reusable = poolable
         try:
-            db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN DEFERRED")
             yield db
         finally:
-            db.close()
+            try:
+                if db.in_transaction:
+                    db.execute("END")
+            except sqlite3.Error:
+                reusable = False
+            self._release_conn(db, write=False, reusable=reusable)
 
     @staticmethod
     def _get(db, kind, key):
@@ -117,6 +394,8 @@ class LiveStore:
     @staticmethod
     def _put(db, kind, key, data):
         db.execute("INSERT INTO records VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", (kind, key, encode(data)))
+        if kind == "wb_segment":
+            LiveStore._sync_segment_fts_row(db, key, data)
 
     @staticmethod
     def _all(db, kind):
@@ -138,12 +417,24 @@ class LiveStore:
 
     def authenticate(self, token):
         require(isinstance(token, str) and 8 <= len(token) <= 512, "请先使用成员访问码登录", 401)
+        key = hashlib.sha256(token.encode()).hexdigest()
+        ver = self.write_version
+        with self._version_lock:
+            if self._auth_cache_version == ver and key in self._auth_cache:
+                return dict(self._auth_cache[key])
         with self.read_transaction() as db:
-            key = hashlib.sha256(token.encode()).hexdigest()
             row = db.execute("SELECT data FROM records WHERE kind='credential' AND id=?", (key,)).fetchone()
             require(row, "访问码无效或已撤销", 401)
             member = self._get(db, "member", json.loads(row[0])["member_id"])
             require(member["enabled"], "成员身份已停用", 401)
+            with self._version_lock:
+                if ver == self.write_version:
+                    if self._auth_cache_version != ver:
+                        self._auth_cache.clear()
+                        self._member_acl_cache.clear()
+                        self._auth_cache_version = ver
+                    self._auth_cache[key] = dict(member)
+                    self._member_acl_cache[member["id"]] = dict(member)
             return member
 
     def _acl(self, db, principal, project_id, roles=None):

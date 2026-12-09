@@ -20,7 +20,7 @@ class CompletionLimit(RuntimeError):
         self.kind, self.limit = kind, limit
 
 
-def short_answer_preview(content):
+def _short_answer_state(content):
     value = content.lstrip()
     if value.startswith("```json"):
         value = value[7:].lstrip()
@@ -29,10 +29,23 @@ def short_answer_preview(content):
     try:
         partial = from_json(value, allow_partial="trailing-strings")
     except ValueError:
-        return ""
-    brief = partial.get("brief") if isinstance(partial, dict) else None
-    answer = brief.get("short_answer") if isinstance(brief, dict) else None
-    return answer if isinstance(answer, str) else ""
+        return "", False
+    if not isinstance(partial, dict):
+        return "", False
+    brief = partial.get("brief")
+    if not isinstance(brief, dict):
+        return "", False
+    answer = brief.get("short_answer")
+    if not isinstance(answer, str):
+        return "", False
+    brief_keys = list(brief.keys())
+    top_keys = list(partial.keys())
+    closed = (brief_keys[-1] != "short_answer") or (top_keys[-1] != "brief")
+    return answer, closed
+
+
+def short_answer_preview(content):
+    return _short_answer_state(content)[0]
 
 
 def read_completion(response, check, progress=None):
@@ -50,15 +63,32 @@ def read_completion(response, check, progress=None):
     content, reasoning_chars, finish_reason, usage = "", 0, None, {}
     decoded_bytes = 0
     last_emit, last_phase, last_draft_len = 0.0, "", 0
+    last_parsed_len = 0
+    locked_draft = None
     data = []
 
     def emit(force=False):
-        nonlocal last_emit, last_phase, last_draft_len
+        nonlocal last_emit, last_phase, last_draft_len, last_parsed_len, locked_draft
         now = time.monotonic()
         phase = "answering" if content else "thinking" if reasoning_chars else "waiting"
         if progress:
-            draft = short_answer_preview(content) if content else ""
-            draft_grew = len(draft) - last_draft_len >= 8
+            if locked_draft is not None:
+                if not (force or phase != last_phase or now - last_emit >= .15):
+                    return
+                draft = locked_draft
+                draft_grew = len(draft) - last_draft_len >= 8
+            else:
+                if (not force and phase == last_phase and now - last_emit < .15
+                        and len(content) - last_parsed_len < 8):
+                    return
+                if content:
+                    last_parsed_len = len(content)
+                    draft, closed = _short_answer_state(content)
+                    if closed:
+                        locked_draft = draft
+                else:
+                    draft = ""
+                draft_grew = len(draft) - last_draft_len >= 8
             if force or phase != last_phase or draft_grew or now - last_emit >= .15:
                 progress("model_delta", {"mode": "stream", "phase": phase, "answer_chars": len(content),
                     "reasoning_chars": reasoning_chars, "draft": draft,

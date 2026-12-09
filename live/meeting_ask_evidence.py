@@ -10,7 +10,7 @@ from difflib import SequenceMatcher
 
 from live.memory_preferences import folded, mentions
 from live.source_reader import relevance_terms
-from live.store import require
+from live.store import _FTS_ASCII_WORD_RE, _FTS_CJK_RUN_RE, require
 
 
 _READABLE = {"active", "ended"}
@@ -242,6 +242,25 @@ def _weight(term, topic=False):
     return min(12, len(term) + (1 if topic else 3))
 
 
+def _fts_needles_query(needles):
+    literal, prior_words, terms, prior_terms = needles
+    all_terms = (*literal, *prior_words, *terms, *prior_terms)
+    if not all_terms:
+        return None
+    anchors = []
+    for term in all_terms:
+        norm = folded(term)
+        if m := _FTS_CJK_RUN_RE.search(norm):
+            anchors.append(m.group(0)[:2])
+        elif term.isascii() and (m := _FTS_ASCII_WORD_RE.search(norm)):
+            anchors.append(m.group(0))
+        else:
+            return None
+    if not anchors:
+        return None
+    return " OR ".join(f'"{tok}"' for tok in dict.fromkeys(anchors))
+
+
 def _match(text, needles):
     """Reward exact phrases and meaningful shared CJK bigrams before recency."""
     value = folded(text)
@@ -445,17 +464,32 @@ class MeetingAskEvidence:
             after = rows[-1][0]
 
     def disputed(self, db, meeting, question, topic=""):
+        mid = meeting["id"]
+        disputed_ids = [r[0] for r in db.execute(
+            "SELECT id FROM wb_segment_meta WHERE meeting_id=? AND transcript_disputed=1 AND type='transcript.final'",
+            (mid,),
+        )]
+        if not disputed_ids:
+            return None
         needles = _needles(question, topic, ())
         best = None
-        for segment in self._segments(db, meeting["id"]):
-            if not segment.get("transcript_disputed"):
-                continue
-            strength = max(_match(text, needles)[0]
-                           for text in (segment["text"], segment.get("relisten_alternative", "")))
-            if strength and (best is None or strength > best[0]):
-                ref = {**_excerpt(_meeting_info(meeting), segment, ""), "text": "", "text_start": 0, "truncated": False}
-                best = strength, ref
+        disputed_ids.sort()
+        for offset in range(0, len(disputed_ids), 200):
+            chunk = disputed_ids[offset:offset + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            for (raw,) in db.execute(f"SELECT data FROM records WHERE kind='wb_segment' AND id IN ({placeholders}) ORDER BY id", chunk):
+                segment = json.loads(raw)
+                if self.archive and not self.archive.segment(mid, segment):
+                    continue
+                if not segment.get("transcript_disputed"):
+                    continue
+                strength = max(_match(text, needles)[0]
+                               for text in (segment["text"], segment.get("relisten_alternative", "")))
+                if strength and (best is None or strength > best[0]):
+                    ref = {**_excerpt(_meeting_info(meeting), segment, ""), "text": "", "text_start": 0, "truncated": False}
+                    best = strength, ref
         return best
+
 
     @staticmethod
     def dispute_relevance(text, question, topic):
@@ -471,6 +505,75 @@ class MeetingAskEvidence:
                 return False
             return any(_named_meeting(question, meeting["title"])
                        for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]))
+
+    def _prefilter_fts_hits(self, db, allowed_mids, needles):
+        fts_query = _fts_needles_query(needles)
+        if not fts_query or not allowed_mids:
+            return None
+        try:
+            if db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone():
+                return None
+            hits_by_mid = {}
+            for seg_key, mid in db.execute(
+                "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ?",
+                (fts_query,),
+            ):
+                if mid in allowed_mids:
+                    hits_by_mid.setdefault(mid, []).append(seg_key)
+            nonempty_mids = None
+            if self.archive is None:
+                nonempty_mids = set()
+                mid_list = list(allowed_mids)
+                for offset in range(0, len(mid_list), 200):
+                    chunk = mid_list[offset:offset + 200]
+                    placeholders = ",".join("?" for _ in chunk)
+                    nonempty_mids.update(
+                        r[0] for r in db.execute(
+                            f"SELECT DISTINCT meeting_id FROM wb_segment_meta WHERE type='transcript.final' AND meeting_id IN ({placeholders})",
+                            chunk,
+                        )
+                    )
+            return hits_by_mid, nonempty_mids
+        except sqlite3.OperationalError:
+            return None
+
+    def _memory_boost_indexed(self, db, mid, needles, mem_targets, stop_early, fts_bundle):
+        if fts_bundle is None or stop_early:
+            return self._memory_boost(self._segments(db, mid), needles, mem_targets, stop_early)
+        hits_by_mid, nonempty_mids = fts_bundle
+        if nonempty_mids is not None:
+            if mid not in nonempty_mids:
+                return None, 0
+        else:
+            if next(self._segments(db, mid), None) is None:
+                return None, 0
+        best = 0
+        hit_keys = hits_by_mid.get(mid, ())
+        target_keys = [f"{mid}:{sid}" for sid in mem_targets]
+        fetch_keys = list(dict.fromkeys([*hit_keys, *target_keys]))
+        mem_hit = False
+        if fetch_keys:
+            hit_set = set(hit_keys)
+            for offset in range(0, len(fetch_keys), 200):
+                chunk = fetch_keys[offset:offset + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for seg_key, raw in db.execute(
+                    f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                    chunk,
+                ):
+                    segment = json.loads(raw)
+                    if segment.get("type") != "transcript.final":
+                        continue
+                    if self.archive and not self.archive.segment(mid, segment):
+                        continue
+                    if seg_key in hit_set:
+                        strength, _ = _match(segment["text"], needles)
+                        if strength > best:
+                            best = strength
+                    if not segment.get("transcript_disputed") and mem_targets.get(segment["segment_id"]) == segment["revision"]:
+                        mem_hit = True
+        boost = (12 if best == 0 else 6) if mem_hit else 0
+        return best, boost
 
     @staticmethod
     def _memory_boost(segments, needles, mem_targets, stop_early):
@@ -510,7 +613,7 @@ class MeetingAskEvidence:
             topical = any(needles)
             relative = bool(_relative_history(scope) or _HISTORY_ACTION.search(scope) or
                             re.match(r"^(?:那(?:么)?[，,、：:\s]*)?" + _LAST_TIME, scope))
-            top = []
+            eligible_meetings = []
             for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]):
                 created = meeting["created_at"]
                 if date_filter is not None and _day(created) not in date_filter:
@@ -520,14 +623,22 @@ class MeetingAskEvidence:
                     continue
                 if (relative or not titled) and date_filter is None and created >= origin["created_at"]:
                     continue
+                eligible_meetings.append((meeting, titled))
+            fts_bundle = self._prefilter_fts_hits(
+                db, {m["id"] for m, _ in eligible_meetings}, needles
+            ) if topical and eligible_meetings else None
+            top = []
+            for meeting, titled in eligible_meetings:
+                created = meeting["created_at"]
                 title_score, _ = _match(meeting["title"], needles)
                 similar_series = meeting["title"].casefold() == origin["title"].casefold()
                 score = title_score + (4 if similar_series else 0)
                 mem_targets = {ref["segment_id"]: ref["revision"]
                                for ref in (memory_anchors or {}).get(meeting["id"], ()) if "segment_id" in ref}
-                best, boost = self._memory_boost(
-                    self._segments(db, meeting["id"]), needles, mem_targets,
+                best, boost = self._memory_boost_indexed(
+                    db, meeting["id"], needles, mem_targets,
                     not topical or (titled and date_filter is not None),
+                    fts_bundle,
                 )
                 if best is None:
                     continue
@@ -580,22 +691,30 @@ class MeetingAskEvidence:
             needles = _needles(question, topic, aliases)
             overview = (compare and bool(_EXPLICIT_MULTI.search(scope)) and
                         not any(_needles(_OVERVIEW_WORDS.sub(" ", _EXPLICIT_MULTI.sub(" ", scope)), topic, aliases)))
-            top, mem_hits, title_core_hits = [], set(), set()
+            eligible_meetings = []
             for meeting in named or meetings:
                 created = meeting["created_at"]
                 if dates is not None and _day(created) not in dates:
                     continue
                 if origin and relative and not compare and created >= origin["created_at"]:
                     continue
+                eligible_meetings.append(meeting)
+            fts_bundle = self._prefilter_fts_hits(
+                db, {m["id"] for m in eligible_meetings}, needles
+            ) if (not named and not overview and any(needles) and eligible_meetings) else None
+            top, mem_hits, title_core_hits = [], set(), set()
+            for meeting in eligible_meetings:
+                created = meeting["created_at"]
                 is_named = bool(named)
                 title_score, _ = _match(meeting["title"], needles)
                 if origin and meeting["title"].casefold() == origin["title"].casefold():
                     title_score += 4
                 mem_targets = {ref["segment_id"]: ref["revision"]
                                for ref in (memory_anchors or {}).get(meeting["id"], ()) if "segment_id" in ref}
-                best, mem_boost = self._memory_boost(
-                    self._segments(db, meeting["id"]), needles, mem_targets,
+                best, mem_boost = self._memory_boost_indexed(
+                    db, meeting["id"], needles, mem_targets,
                     is_named or overview or not any(needles),
+                    fts_bundle,
                 )
                 if best is None:
                     continue

@@ -744,6 +744,8 @@ class DetectionRecovery:
                 if isinstance(proposal.get('title'), str) and proposal['title'].strip()))
 
         tasks = [t for t in self._detection_tasks(db, m['id']) if t['state'] not in DETECTION_TERMINAL_STATES]
+        if not tasks:
+            return []
         current = {s['id']: s for s in self._items(db, 'wb_segment', m['id'])}
         questions = self._items(db, 'wb_question', m['id'])
         rows = []

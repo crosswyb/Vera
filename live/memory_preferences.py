@@ -111,7 +111,7 @@ class MemoryPreferences:
         }
 
     def list(self, principal):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             _, state = self._personal_state(db, principal)
             return self._present(state)
 

@@ -45,7 +45,8 @@ class RecordingArchive:
     def next_audio_archive(self):
         with self.store.read_transaction() as db:
             rows = db.execute(
-                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' AND data LIKE '%\"archive_state\"%'"
+                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' "
+                "AND (data LIKE '%\"archive_state\":\"pending\"%' OR data LIKE '%\"archive_state\":\"converting\"%' OR data LIKE '%\"archive_state\":\"cleanup\"%')"
             )
             for (raw,) in rows:
                 meeting = json.loads(raw)
@@ -148,8 +149,14 @@ class RecordingArchive:
                 primary = self.writer_for(m).path(r['path'])
                 require(identity(primary) == r['archive_identity'], 'M4A 文件在归档期间已变化', 409)
                 raw = self.writer_for(m).path(r['raw_path'])
+                defer_for_merge = (
+                    not r['keep_original_caf']
+                    and (m.get('merged_audio') or {}).get('state') in {'pending', 'merging'}
+                )
                 if not r['keep_original_caf']:
-                    if raw.exists():
+                    if defer_for_merge and raw.exists() and identity(raw) == r['archive_stage']['source']:
+                        r['deferred_caf'] = {'path': r['raw_path'], 'source': r['archive_stage']['source']}
+                    elif raw.exists():
                         require(identity(raw) == r['archive_stage']['source'], 'CAF 文件在归档期间已变化', 409)
                         raw.unlink()
                     r.pop('raw_path')
@@ -179,6 +186,18 @@ class RecordingArchive:
                 self._save(db, m)
             self.publish_index(mid)
 
+    @staticmethod
+    def _cleanup_deferred_cafs(writer, meeting):
+        for rec in meeting.get('recordings', []):
+            deferred = rec.pop('deferred_caf', None)
+            if isinstance(deferred, dict) and not rec.get('keep_original_caf'):
+                try:
+                    caf_path = writer.path(deferred['path'])
+                    if caf_path.is_file() and identity(caf_path) == deferred.get('source'):
+                        caf_path.unlink()
+                except (LiveError, OSError):
+                    pass
+
     def _merge_groups(self, writer, meeting, playable):
         meeting_dir = writer.path(meeting['directory'])
         grouped = {}
@@ -199,7 +218,18 @@ class RecordingArchive:
             for rec in grouped[ep]['records']:
                 path = writer.path(rec['path'])
                 require(path.parent == meeting_dir and path.is_file(), '分轨录音文件缺失或路径无效', 409)
-                tracks[rec['source']] = path
+                mix_path = path
+                if rec.get('raw_path'):
+                    raw_candidate = writer.path(rec['raw_path'])
+                    if raw_candidate.parent == meeting_dir and raw_candidate.is_file():
+                        mix_path = raw_candidate
+                elif isinstance(rec.get('deferred_caf'), dict):
+                    deferred = rec['deferred_caf']
+                    raw_candidate = writer.path(deferred['path'])
+                    if (raw_candidate.parent == meeting_dir and raw_candidate.is_file()
+                            and identity(raw_candidate) == deferred.get('source')):
+                        mix_path = raw_candidate
+                tracks[rec['source']] = mix_path
                 if rec.get('duration_ms'):
                     durations.append(rec['duration_ms'])
             if len(durations) >= 2 and abs(max(durations) - min(durations)) > 5000:
@@ -245,13 +275,16 @@ class RecordingArchive:
                 dst = writer.path(rel_path)
                 if dst.exists():
                     previous_id = merged.get('identity')
-                    if previous_id and identity(dst) == previous_id:
+                    if dst.samefile(staged_m4a):
+                        pass
+                    elif previous_id and identity(dst) == previous_id:
                         os.replace(staged_m4a, dst)
                     else:
                         raise FileExistsError(dst)
                 else:
                     os.link(staged_m4a, dst)
                 clean_audio_stage(writer, merged, key='stage')
+                self._cleanup_deferred_cafs(writer, m)
                 m['merged_audio'] = {
                     'state': 'saved',
                     'path': rel_path,
@@ -282,6 +315,10 @@ class RecordingArchive:
                     except (LiveError, OSError):
                         pass
                     merged.pop('stage', None)
+                try:
+                    self._cleanup_deferred_cafs(self.writer_for(m), m)
+                except (LiveError, OSError):
+                    pass
                 merged['state'] = 'failed'
                 merged['error'] = _archive_error_message(
                     err, duplicate_message='完整会议音频文件已存在，请先移走同名文件',

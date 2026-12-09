@@ -4,6 +4,7 @@ import hashlib
 import json
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
@@ -32,12 +33,22 @@ class ModelSessions:
 
     Retiring a configuration closes idle pools immediately. A pinned in-flight
     task may still finish its calls, with its sessions closed on release.
+    Short-lived threads also auto-release their Session on thread GC.
     """
     def __init__(self):
         self.local = threading.local()
         self.lock = threading.Lock()
         self.sessions, self.busy = set(), set()
+        self._thread_refs = set()
         self.retired = False
+
+    def _evict_dead_thread_session(self, session, ref):
+        with self.lock:
+            self._thread_refs.discard(ref)
+            if session in self.busy or session not in self.sessions:
+                return
+            self.sessions.discard(session)
+        session.close()
 
     @contextmanager
     def acquire(self):
@@ -49,6 +60,9 @@ class ModelSessions:
                 # Adapter defaults disable implicit retries of paid POSTs.
                 self.sessions.add(session)
                 self.local.session = session
+                current = threading.current_thread()
+                ref = weakref.ref(current, lambda r, s=session: self._evict_dead_thread_session(s, r))
+                self._thread_refs.add(ref)
             self.busy.add(session)
         session.cookies.clear()
         try:
@@ -67,6 +81,7 @@ class ModelSessions:
             self.retired = True
             idle = self.sessions - self.busy
             self.sessions.difference_update(idle)
+            self._thread_refs.clear()
         for session in idle:
             session.close()
 
