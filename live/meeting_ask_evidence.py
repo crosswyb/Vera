@@ -592,6 +592,11 @@ class MeetingAskEvidence:
         return best, boost
 
     def candidates(self, principal, origin_meeting_id, question, *, topic="", aliases=(), memory_anchors=None):
+        if self.archive is None:
+            try:
+                self.store.flush_dirty_segment_fts()
+            except sqlite3.OperationalError:
+                pass
         with self._read() as db:
             origin = self.check_meeting(db, principal, origin_meeting_id)
             scope = _scope_text(question)
@@ -674,6 +679,11 @@ class MeetingAskEvidence:
 
     def global_candidates(self, principal, question, *, origin=None, topic="", aliases=(), memory_anchors=None):
         """Find a bounded shortlist locally. Only the selected excerpts may be disclosed."""
+        if self.archive is None:
+            try:
+                self.store.flush_dirty_segment_fts()
+            except sqlite3.OperationalError:
+                pass
         with self._read() as db:
             project = principal["project_id"]
             self.store._acl(db, principal, project, {"owner"})
@@ -773,6 +783,7 @@ class MeetingAskEvidence:
         for _, (segment, _) in [*by_anchor.items(), *mem_by_anchor.items()]:
             pos_by_id.setdefault(segment["segment_id"], _segment_position(segment, recordings))
         if overview:
+            self.workbench._hydrate_meeting_summary(db, meeting)
             chosen = self._select_overview(
                 meeting, ordered_segments, index_by_id, pos_by_id, mem_by_anchor, limit
             )

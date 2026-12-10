@@ -23,6 +23,16 @@ from live.contracts import AgentPlan, Operation
 
 
 FIELDS = ("name", "constraint", "evidence", "pending", "decision", "rationale")
+SCHEMA_USER_VERSION = 2
+GHOST_REFERENCE_TABLES = (
+    "wb_reference_fts",
+    "wb_reference_fts_config",
+    "wb_reference_fts_content",
+    "wb_reference_fts_data",
+    "wb_reference_fts_docsize",
+    "wb_reference_fts_idx",
+    "wb_reference_chunks",
+)
 _ORIG_SQLITE_CONNECT = sqlite3.connect
 _FTS_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
@@ -110,6 +120,8 @@ class LiveStore:
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
                 self._init_derived_schema(db)
+                if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
+                    self.run_storage_migration_v2(db)
                 if not expected_indexes <= existing_indexes:
                     db.execute("ANALYZE")
         self._chmod_files()
@@ -241,18 +253,6 @@ class LiveStore:
         LiveStore.sync_dirty_segment_fts(db)
 
     @staticmethod
-    def _sync_segment_fts_row(db, key, data):
-        db.execute("INSERT INTO wb_segment_fts_state(id, dirty) VALUES (?, 0) ON CONFLICT(id) DO UPDATE SET dirty=0", (key,))
-        fts_rowid = db.execute("SELECT rowid FROM wb_segment_fts_state WHERE id=?", (key,)).fetchone()[0]
-        db.execute("DELETE FROM wb_segment_fts WHERE rowid=?", (fts_rowid,))
-        if data.get("type") == "transcript.final":
-            tokens = fts_segment_tokens(data.get("text", ""))
-            if tokens:
-                mid = data.get("meeting_id") or (key.split(":", 1)[0] if ":" in key else "")
-                db.execute("INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) VALUES (?,?,?,?)",
-                           (fts_rowid, key, mid, tokens))
-
-    @staticmethod
     def sync_dirty_segment_fts(db):
         dirty_rows = db.execute(
             """SELECT st.rowid, st.id, s.id,
@@ -263,7 +263,7 @@ class LiveStore:
                WHERE st.dirty=1"""
         ).fetchall()
         if not dirty_rows:
-            return
+            return 0
         for fts_rowid, state_id, seg_key, mid, seg_type, text in dirty_rows:
             db.execute("DELETE FROM wb_segment_fts WHERE rowid=?", (fts_rowid,))
             if seg_key is None:
@@ -275,6 +275,75 @@ class LiveStore:
                     db.execute("INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) VALUES (?,?,?,?)",
                                (fts_rowid, seg_key, mid, tokens))
             db.execute("UPDATE wb_segment_fts_state SET dirty=0 WHERE rowid=?", (fts_rowid,))
+        return len(dirty_rows)
+
+    def flush_dirty_segment_fts(self):
+        with self.read_transaction() as db:
+            if not db.execute("SELECT 1 FROM wb_segment_fts_state WHERE dirty=1 LIMIT 1").fetchone():
+                return 0
+        with self.transaction() as db:
+            return self.sync_dirty_segment_fts(db)
+
+    @staticmethod
+    def run_storage_migration_v2(db):
+        existing_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        dropped_ghost_tables = []
+        for tbl in GHOST_REFERENCE_TABLES:
+            if tbl in existing_tables:
+                db.execute(f"DROP TABLE IF EXISTS {tbl}")
+                dropped_ghost_tables.append(tbl)
+                existing_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+        stripped_questions = 0
+        stripped_question_bytes = 0
+        q_rows = db.execute(
+            "SELECT id, data FROM records WHERE kind='wb_question' AND instr(data, '\"sources\"') > 0 AND instr(data, '\"text\"') > 0"
+        ).fetchall()
+        for qid, raw_q in q_rows:
+            q = json.loads(raw_q)
+            res = q.get("result")
+            sources = res.get("sources") if isinstance(res, dict) else None
+            if isinstance(sources, list) and any(isinstance(s, dict) and "text" in s for s in sources):
+                q["result"] = {
+                    **res,
+                    "sources": [{k: v for k, v in s.items() if k != "text"} if isinstance(s, dict) else s for s in sources],
+                }
+                encoded_q = encode(q)
+                stripped_questions += 1
+                stripped_question_bytes += max(0, len(raw_q.encode("utf-8")) - len(encoded_q.encode("utf-8")))
+                db.execute("UPDATE records SET data=? WHERE kind='wb_question' AND id=?", (encoded_q, qid))
+
+        purged_cold_source_rows = db.execute("DELETE FROM records WHERE kind='wb_question_source_text'").rowcount
+
+        split_meeting_summaries = 0
+        for mid, raw_m in db.execute("SELECT id, data FROM records WHERE kind='wb_meeting'").fetchall():
+            m = json.loads(raw_m)
+            summary = m.get("summary")
+            if isinstance(summary, dict) and "result" in summary:
+                res = summary.pop("result")
+                if res is not None:
+                    res_hash = hashlib.sha256(encode(res).encode("utf-8")).hexdigest()
+                    db.execute(
+                        "INSERT INTO records VALUES ('wb_meeting_summary',?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data",
+                        (mid, encode({"meeting_id": mid, "result": res})),
+                    )
+                    summary["has_result"] = True
+                    summary["result_hash"] = res_hash
+                else:
+                    db.execute("DELETE FROM records WHERE kind='wb_meeting_summary' AND id=?", (mid,))
+                    summary["has_result"] = False
+                    summary.pop("result_hash", None)
+                db.execute("UPDATE records SET data=? WHERE kind='wb_meeting' AND id=?", (encode(m), mid))
+                split_meeting_summaries += 1
+
+        db.execute(f"PRAGMA user_version={SCHEMA_USER_VERSION}")
+        return {
+            "dropped_ghost_tables": dropped_ghost_tables,
+            "stripped_questions": stripped_questions,
+            "stripped_question_bytes": stripped_question_bytes,
+            "purged_cold_source_rows": max(0, purged_cold_source_rows),
+            "split_meeting_summaries": split_meeting_summaries,
+        }
 
     @staticmethod
     def optimize_segment_fts(db):
@@ -394,8 +463,6 @@ class LiveStore:
     @staticmethod
     def _put(db, kind, key, data):
         db.execute("INSERT INTO records VALUES (?,?,?) ON CONFLICT(kind,id) DO UPDATE SET data=excluded.data", (kind, key, encode(data)))
-        if kind == "wb_segment":
-            LiveStore._sync_segment_fts_row(db, key, data)
 
     @staticmethod
     def _all(db, kind):

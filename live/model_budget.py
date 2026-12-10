@@ -31,6 +31,7 @@ class ModelBudget:
         with self._lock:
             db = self._conn()
             db.execute("CREATE TABLE IF NOT EXISTS requests(id INTEGER PRIMARY KEY, created REAL, usage TEXT)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_requests_created ON requests(created)")
         for suffix in ("", "-wal", "-shm"):
             p = Path(str(self.path) + suffix)
             if p.exists():

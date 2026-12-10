@@ -5,10 +5,12 @@ model calls run outside these transactions; version/generation fences decide
 whether a returned result is still relevant.
 """
 
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import threading
 import time
 from collections import Counter
@@ -50,6 +52,8 @@ IMPORT_BATCH_CHARACTERS = 4000
 IMPORT_MIN_CHARACTERS = 3000
 IMPORT_MAX_SEGMENTS = 256
 TRANSCRIPT_PAGE_SIZE = 120
+MAX_ACTIVE_INDEX_SNAPSHOTS = 4
+_INDEX_SNAPSHOT_NAME_RE = re.compile(r"index-\d{8,}\.md")
 _SENTENCE_END_PUNCT_CHARS = frozenset("。！？；.!?;")
 _TRAILING_WRAP_CHARS = " \t\r\n\"'”’）)】》]"
 
@@ -215,8 +219,102 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._ephemeral_model_deltas = {}
         self._etag_cache_version = -1
         self._etag_meetings = {}
+        self._legacy_failure_cache = {}
+        configured_root = str(Path(root).expanduser().resolve())
         with store.transaction() as db:
-            store._put(db, "wb_schema", "version", {"version": 1})
+            row = db.execute("SELECT data FROM records WHERE kind='wb_schema' AND id='version'").fetchone()
+            prev_ver = json.loads(row[0]).get("version", 0) if row else 0
+            if prev_ver < 2:
+                self._migrate_workbench_v2(db, configured_root)
+                store._put(db, "wb_schema", "version", {"version": 2})
+
+    @staticmethod
+    def _cleanup_empty_legacy_temp_registry(root_dir):
+        legacy_db = Path(root_dir) / ".zsjh-temporary.sqlite3"
+        if not legacy_db.is_file() or legacy_db.is_symlink():
+            return False
+        try:
+            conn = sqlite3.connect(legacy_db, timeout=0.5)
+            try:
+                has_tbl = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temporary_files'"
+                ).fetchone()
+                count = conn.execute("SELECT COUNT(*) FROM temporary_files").fetchone()[0] if has_tbl else 0
+            finally:
+                conn.close()
+            if count != 0:
+                return False
+            for suffix in ("", "-wal", "-shm"):
+                p = Path(str(legacy_db) + suffix)
+                if p.is_file() and not p.is_symlink():
+                    p.unlink(missing_ok=True)
+            return True
+        except (sqlite3.Error, OSError):
+            return False
+
+    def _prune_meeting_index_snapshots(self, m, *, keep):
+        directory = m.get("directory")
+        latest = m.get("index_path")
+        if not directory or not latest or keep < 1:
+            return False
+        try:
+            writer = self.writer_for(m)
+            latest_abs = writer.path(latest)
+            if not latest_abs.is_file() or latest_abs.is_symlink():
+                return False
+        except (OSError, LiveError):
+            return False
+        prior = [p for p in dict.fromkeys(m.get("index_paths") or ()) if p != latest]
+        ordered = [*prior, latest]
+        retained = ordered[-keep:]
+        retained_names = {Path(p).name for p in retained}
+        for old_rel in ordered[:-keep]:
+            try:
+                old_abs = writer.path(old_rel)
+                if (_INDEX_SNAPSHOT_NAME_RE.fullmatch(old_abs.name)
+                        and old_abs.name not in retained_names
+                        and old_abs.is_file() and not old_abs.is_symlink()):
+                    old_abs.unlink(missing_ok=True)
+            except (OSError, LiveError):
+                pass
+        if keep == 1:
+            try:
+                meeting_dir = writer.path(directory)
+                if meeting_dir.is_dir() and not meeting_dir.is_symlink():
+                    for entry in meeting_dir.iterdir():
+                        if (_INDEX_SNAPSHOT_NAME_RE.fullmatch(entry.name)
+                                and entry.name not in retained_names
+                                and entry.is_file() and not entry.is_symlink()):
+                            entry.unlink(missing_ok=True)
+            except (OSError, LiveError):
+                pass
+        surviving = [
+            p for p in retained[:-1]
+            if self._safe_index_exists(writer, p)
+        ] + [latest]
+        if m.get("index_paths") != surviving:
+            m["index_paths"] = surviving
+            return True
+        return False
+
+    @staticmethod
+    def _safe_index_exists(writer, rel_path):
+        try:
+            p = writer.path(rel_path)
+            return p.is_file() and not p.is_symlink()
+        except (OSError, LiveError):
+            return False
+
+    def _migrate_workbench_v2(self, db, configured_root):
+        self.store.run_storage_migration_v2(db)
+        meetings = self.store._all(db, "wb_meeting")
+        for m in meetings:
+            if m.get("output_root") != configured_root:
+                continue
+            keep = 1 if m.get("state") == "ended" else MAX_ACTIVE_INDEX_SNAPSHOTS
+            if self._prune_meeting_index_snapshots(m, keep=keep):
+                self._save(db, m)
+        self._cleanup_empty_legacy_temp_registry(configured_root)
 
     def _notify_work(self):
         callback = getattr(self, "on_work_available", None)
@@ -287,6 +385,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if name != "updated_at":
                     model[name] = val
 
+    @staticmethod
+    def _hydrate_meeting_summary(db, m):
+        summary = m.get("summary")
+        if not isinstance(summary, dict) or "result" in summary:
+            return m
+        if "has_result" not in summary:
+            return m
+        if summary.get("has_result"):
+            row = db.execute(
+                "SELECT data FROM records WHERE kind='wb_meeting_summary' AND id=?",
+                (m["id"],),
+            ).fetchone()
+            summary["result"] = json.loads(row[0]).get("result") if row else None
+        else:
+            summary["result"] = None
+        return m
+
     def _save(self, db, m):
         with self._ephemeral_lock:
             lvl = self._ephemeral_levels.get(m["id"])
@@ -295,7 +410,35 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lvl = None
         if lvl and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"].update(updated_at=lvl[0], level=lvl[1])
-        self.store._put(db, "wb_meeting", m["id"], m)
+        to_store = m
+        summary = m.get("summary")
+        if isinstance(summary, dict):
+            if "result" in summary:
+                res = summary["result"]
+                persisted_summary = {k: v for k, v in summary.items() if k != "result"}
+                if res is not None:
+                    res_hash = hashlib.sha256(encode(res).encode("utf-8")).hexdigest()
+                    if summary.get("result_hash") != res_hash or summary.get("has_result") is not True:
+                        self.store._put(db, "wb_meeting_summary", m["id"], {"meeting_id": m["id"], "result": res})
+                    persisted_summary["has_result"] = True
+                    persisted_summary["result_hash"] = res_hash
+                    summary["has_result"] = True
+                    summary["result_hash"] = res_hash
+                else:
+                    db.execute("DELETE FROM records WHERE kind='wb_meeting_summary' AND id=?", (m["id"],))
+                    persisted_summary["has_result"] = False
+                    persisted_summary.pop("result_hash", None)
+                    summary["has_result"] = False
+                    summary.pop("result_hash", None)
+                to_store = {**m, "summary": persisted_summary}
+            elif not summary.get("has_result"):
+                db.execute("DELETE FROM records WHERE kind='wb_meeting_summary' AND id=?", (m["id"],))
+                if "result_hash" in summary:
+                    summary.pop("result_hash", None)
+                    to_store = {**m, "summary": {k: v for k, v in summary.items() if k != "result_hash"}}
+        else:
+            db.execute("DELETE FROM records WHERE kind='wb_meeting_summary' AND id=?", (m["id"],))
+        self.store._put(db, "wb_meeting", m["id"], to_store)
 
     def _event(self, db, m, kind, payload):
         self.store._append(db, m, uid("wb-event"), kind, "workbench", payload)
@@ -307,22 +450,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"])
             meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
-            mids = {m["id"] for m in meetings}
+            mid_list = [m["id"] for m in meetings]
             questions = {}
-            for (qid, mid, title, state, created_at, updated_at, origin, manual_req) in db.execute(
-                "SELECT id, meeting_id, title, state, created_at, updated_at, origin, manual_requested FROM wb_question_meta"
-            ):
-                if mid in mids:
+            documents = []
+            for offset in range(0, len(mid_list), 200):
+                chunk = mid_list[offset:offset + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for (qid, mid, title, state, created_at, updated_at, origin, manual_req) in db.execute(
+                    f"SELECT id, meeting_id, title, state, created_at, updated_at, origin, manual_requested FROM wb_question_meta WHERE meeting_id IN ({placeholders})",
+                    chunk,
+                ):
                     q = {"id": qid, "meeting_id": mid, "title": title, "state": state,
                          "created_at": created_at, "updated_at": updated_at, "origin": origin}
                     if manual_req is not None:
                         q["manual_requested"] = bool(manual_req)
                     questions[qid] = q
-            documents = []
-            for (did, mid, qid, qver, state, basis_stale, created_at) in db.execute(
-                "SELECT id, meeting_id, question_id, question_version, state, basis_stale, created_at FROM wb_document_meta"
-            ):
-                if mid in mids:
+                for (did, mid, qid, qver, state, basis_stale, created_at) in db.execute(
+                    f"SELECT id, meeting_id, question_id, question_version, state, basis_stale, created_at FROM wb_document_meta WHERE meeting_id IN ({placeholders})",
+                    chunk,
+                ):
                     documents.append({
                         "id": did, "meeting_id": mid, "question_id": qid,
                         "question_version": qver, "state": state,
@@ -348,8 +494,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 base_count = sum(f["state"] == "saved" for f in m.get("base_files", {}).values())
                 audio_count = sum(r["state"] in {"saved", "partial"} for r in m.get("recordings", []))
                 row = dict(m)
-                if isinstance(row.get("summary"), dict) and "result" in row["summary"]:
-                    row["summary"] = {k: v for k, v in row["summary"].items() if k != "result"}
+                if isinstance(row.get("summary"), dict) and ("result" in row["summary"] or "result_hash" in row["summary"]):
+                    row["summary"] = {k: v for k, v in row["summary"].items() if k not in {"result", "result_hash"}}
                 row["question_count"] = len(qs)
                 row["document_count"] = sum(d["state"] == "saved" for d in ds) + base_count + audio_count
                 row["updated_at"] = max(
@@ -367,23 +513,27 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"])
             meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
-            mids = {m["id"] for m in meetings}
+            mid_list = [m["id"] for m in meetings]
             questions = []
-            for (mid, state, origin, manual_req) in db.execute(
-                "SELECT meeting_id, state, origin, manual_requested FROM wb_question_meta"
-            ):
-                if mid in mids:
+            documents = []
+            for offset in range(0, len(mid_list), 200):
+                chunk = mid_list[offset:offset + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for (mid, state, origin, manual_req) in db.execute(
+                    f"SELECT meeting_id, state, origin, manual_requested FROM wb_question_meta WHERE meeting_id IN ({placeholders})",
+                    chunk,
+                ):
                     q = {"meeting_id": mid, "state": state, "origin": origin}
                     if manual_req is not None:
                         q["manual_requested"] = bool(manual_req)
                     questions.append(q)
-            documents = [
-                {"state": state}
-                for (mid, state) in db.execute(
-                    "SELECT meeting_id, state FROM wb_document_meta"
+                documents.extend(
+                    {"state": state}
+                    for (state,) in db.execute(
+                        f"SELECT state FROM wb_document_meta WHERE meeting_id IN ({placeholders})",
+                        chunk,
+                    )
                 )
-                if mid in mids
-            ]
             return self._update_readiness(meetings, questions, documents)
 
     def state_etag(self, principal, scope, mid=None):
@@ -564,7 +714,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?", (kind, mid))
                 self.store.optimize_segment_fts(db)
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
-                db.execute("DELETE FROM records WHERE kind='wb_meeting' AND id=?", (mid,))
+                db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
         require(error is None, (error or "") + " 部分文件可能已清理，会议记录暂时保留，后续任务已停止。", 409)
         return {"deleted": True, "id": mid}
@@ -600,21 +750,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             segment_total = db.execute("SELECT COUNT(*) """ + segment_filter,
                                        (mid + ':', mid + ';', query)).fetchone()[0]
             segments = [json.loads(row[0]) for row in rows[:20]]
-            question_filter = """FROM records WHERE kind='wb_question'
-                AND json_extract(data,'$.meeting_id')=?
-                AND json_extract(data,'$.state')!='superseded'
-                AND instr(lower(json_extract(data,'$.title')),lower(?))>0"""
-            questions = db.execute("""SELECT data """ + question_filter +
-                                   " ORDER BY json_extract(data,'$.created_at') DESC LIMIT 21 OFFSET ?",
-                                   (mid, query, question_offset)).fetchall()
-            question_total = db.execute("SELECT COUNT(*) """ + question_filter,
+            question_meta_filter = """FROM wb_question_meta AS qm
+                WHERE qm.meeting_id=? AND qm.state!='superseded'
+                AND instr(lower(qm.title),lower(?))>0"""
+            questions = db.execute(
+                """SELECT qm.id, qm.title, qm.state, json_extract(q.data,'$.version')
+                   FROM wb_question_meta AS qm
+                   LEFT JOIN records AS q ON q.kind='wb_question' AND q.id=qm.id
+                   WHERE qm.meeting_id=? AND qm.state!='superseded'
+                   AND instr(lower(qm.title),lower(?))>0
+                   ORDER BY qm.created_at DESC LIMIT 21 OFFSET ?""",
+                (mid, query, question_offset),
+            ).fetchall()
+            question_total = db.execute("SELECT COUNT(*) " + question_meta_filter,
                                         (mid, query)).fetchone()[0]
             return {"segments": [{key: segment.get(key) for key in
                         ("segment_id", "revision", "event_seq", "text", "source", "occurred_at", "received_at",
                          "audio_start_ms", "transcript_disputed")}
                         for segment in segments],
-                    "questions": [{key: question.get(key) for key in ("id", "title", "state", "version")}
-                        for question in (json.loads(row[0]) for row in questions[:20])],
+                    "questions": [{"id": row[0], "title": row[1], "state": row[2], "version": row[3]}
+                        for row in questions[:20]],
                     "more_segments": segment_offset + len(rows) > 20 and segment_offset + 20 < segment_total,
                     "more_questions": question_offset + len(questions) > 20 and question_offset + 20 < question_total,
                     "segment_total": segment_total, "question_total": question_total,
@@ -622,7 +777,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def snapshot(self, principal, mid, *, include_document_content=True):
         with self.store.read_transaction() as db:
-            m = self._meeting(db, principal, mid)
+            m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid))
             with self._ephemeral_lock:
                 lvl = self._ephemeral_levels.get(mid)
             if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
@@ -730,9 +885,29 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                   and (not q.get("error_details") or (not q["error_details"].get("response") and any(i.get("code") == "output_incomplete" for i in q["error_details"].get("issues", []))))]
         if not legacy:
             return
-        events = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('research.failed','research.started','research.searching','research.synthesizing') ORDER BY seq", (mid,))]
-        ledger = read_historical_ledger(self.store.path.with_name("model-usage.sqlite3").resolve())
+        ledger_path = self.store.path.with_name("model-usage.sqlite3").resolve()
+        try:
+            ledger_mtime = ledger_path.stat().st_mtime_ns
+        except OSError:
+            ledger_mtime = 0
+        uncached = []
         for q in legacy:
+            cache_key = (q["id"], q.get("version"), q.get("generation"), q.get("state"), q.get("updated_at"), ledger_mtime)
+            cached = self._legacy_failure_cache.get(cache_key)
+            if cached is not None:
+                details, err_msg = cached
+                q.update(error_details=dict(details), error=err_msg)
+            else:
+                uncached.append((q, cache_key))
+        if not uncached:
+            return
+        events = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('research.failed','research.started','research.searching','research.synthesizing') ORDER BY seq", (mid,))]
+        synth_times = [e["received_at"] for e in events if e.get("type") == "research.synthesizing" and isinstance(e.get("received_at"), (int, float))]
+        ledger = (
+            read_historical_ledger(ledger_path, min_created=min(synth_times) - 0.05, max_created=max(synth_times) + 0.15)
+            if synth_times else []
+        )
+        for q, cache_key in uncached:
             details = historical_question_details(q, events, ledger)
             if details is None and q.get("error_details"):
                 details = output_presentation(q["error_details"])
@@ -740,7 +915,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 previous = next((e for e in reversed(events) if e["payload"].get("question_id") == q["id"] and e["type"] != "research.failed"), None)
                 stage = previous["type"].removeprefix("research.") if previous else "detecting"
                 details = {**request_details("unknown_outcome"), "stage": stage, "provenance": "legacy_incomplete"}
-            q.update(error_details=details, error=failure_message(details))
+            err_msg = failure_message(details)
+            if len(self._legacy_failure_cache) >= 512:
+                self._legacy_failure_cache.clear()
+            self._legacy_failure_cache[cache_key] = (dict(details), err_msg)
+            q.update(error_details=details, error=err_msg)
 
     def begin_import(self, principal, mid, value):
         with self.store.transaction() as db:
@@ -2124,14 +2303,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(ref['quote'] in segment['text'], '会中引文未在转写中找到', 409, code='quote_not_in_transcript')
             result = with_original_evidence(q, result)
             rendered_markdown = render_document(m, q, result)
-            cold_texts = {s["id"]: s["text"] for s in result.get("sources", ()) if s.get("text")}
-            if cold_texts:
-                self.store._put(db, "wb_question_source_text", q["id"], {
-                    "meeting_id": m["id"], "question_id": q["id"],
-                    "version": q["version"], "generation": q["generation"], "texts": cold_texts,
-                })
-            else:
-                db.execute("DELETE FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],))
+            db.execute("DELETE FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],))
             if result.get("sources"):
                 result = {**result, "sources": [{k: v for k, v in s.items() if k != "text"} for s in result["sources"]]}
             q.pop("auto_query_pending", None)
@@ -2454,12 +2626,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             content = "\n".join(lines) + "\n"
             content_hash = digest(content)
             existing_path = m.get("index_path")
+            keep = 1 if m.get("state") == "ended" else MAX_ACTIVE_INDEX_SNAPSHOTS
             if (
                 m.get("index_state") == "saved"
                 and m.get("index_hash") == content_hash
                 and existing_path
                 and self.writer_for(m).path(existing_path).is_file()
             ):
+                if self._prune_meeting_index_snapshots(m, keep=keep):
+                    self._save(db, m)
                 return
             try:
                 index_path = m["directory"] + f"/index-{m['seq']:08d}.md"
@@ -2467,6 +2642,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["index_path"] = index_path
                 m["index_paths"] = list(dict.fromkeys(m.get("index_paths", []) + [index_path]))
                 m["index_state"] = "saved"
+                self._prune_meeting_index_snapshots(m, keep=keep)
             except (OSError, LiveError):
                 m["index_state"] = "save_failed"
             self._save(db, m)
@@ -2552,7 +2728,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if m.get("summary", {}).get("state") == "running":
                     summary = m["summary"]
                     summary.pop("regenerate", None)
-                    if summary.get("result"):
+                    if summary.get("result") or summary.get("has_result"):
                         summary.update(state="completed", error="outcome_unknown")
                     else:
                         from live.meeting_archive import final_segments, render_summary

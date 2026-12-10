@@ -14,10 +14,55 @@ from filelock import FileLock, Timeout
 from werkzeug.serving import make_server
 
 from live.local_files import private_write
-from live.store import LiveStore
+from live.store import GHOST_REFERENCE_TABLES, LiveStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def _resolve_env_path(names, default):
+    for name in names:
+        raw = (os.getenv(name) or "").strip()
+        if raw:
+            return Path(raw).expanduser()
+    return default
+
+
+def _ended_prunable_event_rowids(db):
+    has_records = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'").fetchone()
+    has_events = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
+    if not has_records or not has_events:
+        return [], 0
+    ended_mids = [
+        r[0] for r in db.execute(
+            "SELECT id FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended'"
+        )
+    ]
+    rowids = []
+    total_bytes = 0
+    for mid in ended_mids:
+        for rid, length in db.execute(
+            "SELECT rowid, LENGTH(data) FROM events WHERE meeting=? AND json_extract(data,'$.type')='audio.level'",
+            (mid,),
+        ):
+            rowids.append(rid)
+            total_bytes += int(length or 0)
+        cutoff = db.execute(
+            """SELECT seq FROM events
+               WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level')
+               ORDER BY seq DESC LIMIT 1 OFFSET 39""",
+            (mid,),
+        ).fetchone()
+        if cutoff is not None:
+            for rid, length in db.execute(
+                """SELECT rowid, LENGTH(data) FROM events
+                   WHERE meeting=? AND seq<?
+                   AND json_extract(data,'$.type') IN ('coordinator.processed','transcript.retracted')""",
+                (mid, cutoff[0]),
+            ):
+                rowids.append(rid)
+                total_bytes += int(length or 0)
+    return rowids, total_bytes
 
 
 def check_provider(config=None):
@@ -73,18 +118,42 @@ def compact_database(database, *, dry_run=False):
             interim_rows, interim_bytes = db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM events WHERE json_extract(data,'$.type')='transcript.interim'"
             ).fetchone()
+            ended_rowids, ended_event_bytes = _ended_prunable_event_rowids(db)
+            existing_tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            ghost_tables = [t for t in GHOST_REFERENCE_TABLES if t in existing_tables]
+            cold_source_rows = db.execute(
+                "SELECT COUNT(*) FROM records WHERE kind='wb_question_source_text'"
+            ).fetchone()[0] if "records" in existing_tables else 0
+            inline_source_questions = db.execute(
+                "SELECT COUNT(*) FROM records WHERE kind='wb_question' AND instr(data, '\"sources\"') > 0 AND instr(data, '\"text\"') > 0"
+            ).fetchone()[0] if "records" in existing_tables else 0
+            inline_summary_meetings = db.execute(
+                "SELECT COUNT(*) FROM records WHERE kind='wb_meeting' AND json_type(data, '$.summary.result') IS NOT NULL"
+            ).fetchone()[0] if "records" in existing_tables else 0
             if dry_run:
                 return {
                     "dry_run": True,
                     "database": str(database),
                     "interim_rows": int(interim_rows),
                     "interim_bytes": int(interim_bytes),
+                    "ended_operational_event_rows": len(ended_rowids),
+                    "ended_operational_event_bytes": int(ended_event_bytes),
+                    "ghost_tables": ghost_tables,
+                    "cold_source_rows": int(cold_source_rows),
+                    "inline_source_question_candidates": int(inline_source_questions),
+                    "inline_summary_meetings": int(inline_summary_meetings),
                     "before_bytes": before_bytes,
                 }
             free_bytes = shutil.disk_usage(database.parent).free
             if free_bytes < before_bytes * 1.5:
                 raise SystemExit("磁盘可用空间不足（需要至少 1.5 倍数据库大小），已取消清理。")
-            deleted_rows = 0
+            db.execute("BEGIN IMMEDIATE")
+            migration = LiveStore.run_storage_migration_v2(db)
+            if "wb_segment_fts" in {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
+                LiveStore.sync_dirty_segment_fts(db)
+                LiveStore.optimize_segment_fts(db)
+            db.commit()
+            deleted_interim_rows = 0
             while True:
                 db.execute("BEGIN IMMEDIATE")
                 cur = db.execute(
@@ -95,7 +164,16 @@ def compact_database(database, *, dry_run=False):
                 db.commit()
                 if cur.rowcount <= 0:
                     break
-                deleted_rows += cur.rowcount
+                deleted_interim_rows += cur.rowcount
+            deleted_ended_op_rows = 0
+            for offset in range(0, len(ended_rowids), 5000):
+                chunk = ended_rowids[offset:offset + 5000]
+                placeholders = ",".join("?" for _ in chunk)
+                db.execute("BEGIN IMMEDIATE")
+                cur = db.execute(f"DELETE FROM events WHERE rowid IN ({placeholders})", chunk)
+                db.commit()
+                deleted_ended_op_rows += max(0, cur.rowcount)
+            deleted_rows = deleted_interim_rows + deleted_ended_op_rows
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             db.execute("VACUUM")
         finally:
@@ -109,6 +187,9 @@ def compact_database(database, *, dry_run=False):
             "dry_run": False,
             "database": str(database),
             "deleted_rows": deleted_rows,
+            "deleted_interim_rows": deleted_interim_rows,
+            "deleted_ended_operational_rows": deleted_ended_op_rows,
+            "migration": migration,
             "before_bytes": before_bytes,
             "after_bytes": after_bytes,
             "reclaimed_bytes": max(0, before_bytes - after_bytes),
@@ -121,8 +202,16 @@ def compact_database(database, *, dry_run=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "serve", "doctor", "compact"])
-    parser.add_argument("--state-dir", type=Path, default=ROOT / ".zsjh/workbench-pilot")
-    parser.add_argument("--output-root", type=Path, default=Path.home() / "Documents/ZSJH/Meetings")
+    parser.add_argument(
+        "--state-dir",
+        type=Path,
+        default=_resolve_env_path(("VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"), ROOT / ".zsjh/workbench-pilot"),
+    )
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=_resolve_env_path(("VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"), Path.home() / "Documents/ZSJH/Meetings"),
+    )
     parser.add_argument("--env-file", type=Path, default=ROOT / ".env.live")
     parser.add_argument("--port", type=int, default=8767, help="0 selects a free loopback port")
     parser.add_argument("--synthetic-network", action="store_true", help="Explicit finite synthetic model/search probe, using the persisted 6/10 request ceilings")

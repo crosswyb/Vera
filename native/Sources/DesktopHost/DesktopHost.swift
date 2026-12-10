@@ -214,13 +214,38 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         config.timeoutIntervalForResource = 4
         return URLSession(configuration: config, delegate: LocalRequestDelegate(), delegateQueue: nil)
     }()
-    private let stateDirectory = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/ZSJH/Workbench", isDirectory: true)
-    private let outputRoot = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Documents/ZSJH/Meetings", isDirectory: true)
+    private static func resolveDirectoryOverride(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        keys: [String],
+        defaultRelativePath: String
+    ) -> URL {
+        for key in keys {
+            if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let expanded = (raw as NSString).expandingTildeInPath
+                if expanded.hasPrefix("/") {
+                    return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+                }
+            }
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(defaultRelativePath, isDirectory: true)
+    }
+
+    private let stateDirectory = DesktopController.resolveDirectoryOverride(
+        keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
+        defaultRelativePath: "Library/Application Support/ZSJH/Workbench"
+    )
+    private let outputRoot = DesktopController.resolveDirectoryOverride(
+        keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
+        defaultRelativePath: "Documents/ZSJH/Meetings"
+    )
 
     private var childEnvironment: [String: String] {
-        let systemKeys = Set(["HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING"])
+        let systemKeys = Set([
+            "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
+            "VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR",
+            "VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT",
+        ])
         var values = ProcessInfo.processInfo.environment.filter { systemKeys.contains($0.key) }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         return values
