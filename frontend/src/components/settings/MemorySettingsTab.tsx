@@ -109,6 +109,7 @@ export function MemorySettingsTab({
   }, [derivedProgress?.active, derivedProgress?.paused])
 
   const recipientId = snap?.recipient?.recipient_id || snap?.recipient?.id || historyRecipient.id || ''
+  const recipientMismatch = Boolean(snap?.enabled && snap?.recipient_match === false)
 
   const handleToggleMaster = async (next: boolean) => {
     if (!snap || busy) return
@@ -305,7 +306,7 @@ export function MemorySettingsTab({
         <div className="flex items-center gap-3">
           <span className="text-[12.5px] font-medium text-[var(--body-ink)]">使用记忆</span>
           <Switch
-            checked={Boolean(snap?.enabled)}
+            checked={Boolean(snap?.enabled && !recipientMismatch)}
             disabled={!snap || busy}
             theme={effectiveTheme}
             color={effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'}
@@ -314,6 +315,44 @@ export function MemorySettingsTab({
           />
         </div>
       </div>
+
+      {recipientMismatch && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+        >
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-semibold text-[var(--text)]">
+              当前文字模型尚未授权使用业务记忆
+            </div>
+            <p className="text-[var(--body-ink)] leading-relaxed">
+              文字模型配置已切换，会后自动学习与跨会记忆召回已暂停。确认对当前模型授权后即可恢复学习
+              {(snap?.reauth_candidate_ids?.length ?? 0) > 0
+                ? `（含 ${snap?.reauth_candidate_ids?.length} 场待补学会议）`
+                : ''}
+              。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleToggleMaster(false)}
+              className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+            >
+              停用记忆
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmMode({ kind: 'enable' })}
+              className="mac-btn-primary !h-[30px] !px-3.5 text-[12px]"
+            >
+              授权当前模型
+            </button>
+          </div>
+        </div>
+      )}
 
       {statusMsg && (
         <p role="status" className="text-[12.5px] text-[var(--body-ink)]">

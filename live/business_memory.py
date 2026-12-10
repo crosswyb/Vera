@@ -507,6 +507,23 @@ class BusinessMemory:
         return bool(config["enabled"] and recipient_id and config["recipient_id"] == recipient_id
                     and (not realtime or config["realtime"]))
 
+    def _current_recipient_id(self, db):
+        ask = getattr(self.wb, "meeting_ask", None)
+        if ask is None:
+            return None
+        settings = getattr(ask, "settings", None)
+        if settings is not None and not settings.current.model.enabled:
+            return ""
+        info = ask._recipient(db)
+        return info["recipient_id"] if info else ""
+
+    def _recipient_ready_for_auto_schedule(self, db, config):
+        configured_recipient = config.get("recipient_id") or ""
+        if not re.fullmatch(r"[a-f0-9]{64}", configured_recipient):
+            return bool(configured_recipient)
+        active_recipient = self._current_recipient_id(db)
+        return active_recipient is None or bool(active_recipient and configured_recipient == active_recipient)
+
     def _quality_trial(self):
         return self.wb.capabilities.get("memory_learning_quality_trial") is True
 
@@ -568,6 +585,7 @@ class BusinessMemory:
         updated_source = {**source, "archive_version": version, "archive_revisions_version": rev_version}
         self.store._put(db, _SOURCE, key, updated_source)
         if (self._quality_trial() and config["enabled"] and job
+                and self._recipient_ready_for_auto_schedule(db, config)
                 and self._source_allowed(updated_source, config, meeting)):
             self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config))
 
@@ -902,7 +920,7 @@ class BusinessMemory:
         project, mid = meeting["project_id"], meeting["id"]
         key = project + ":" + mid
         config = self._config(db, project)
-        if not config["enabled"]:
+        if not config["enabled"] or not self._recipient_ready_for_auto_schedule(db, config):
             return
         source = self._read(db, _SOURCE, key)
         if config.get("learn_future") is False and (not source or source.get("automatic", True)):
@@ -2859,6 +2877,8 @@ class BusinessMemory:
                 for claim in claims:
                     claim["status"] = "conflict"
         sources = []
+        recipient_mismatch = bool(config["enabled"] and recipient_id and config["recipient_id"] != recipient_id)
+        reauth_candidates = []
         archive_allowed = bool(recipient_id and config["recipient_id"] == recipient_id
                                and config.get("allow_archive_sources") is True)
         seg_stats = {
@@ -2875,14 +2895,22 @@ class BusinessMemory:
             if (recipient_id and source.get("recipient_id") == recipient_id
                     and not source.get("excluded") and source.get("allow_archive_sources") is True):
                 archive_allowed = True
-            job = jobs_by_mid.get(mid)
-            if job is None:
-                job = self._read(db, _JOB, _entry_key(project, mid)) or {}
-            if job.get("recipient_id") != recipient_id:
-                job = {}
+            raw_job = jobs_by_mid.get(mid)
+            if raw_job is None:
+                raw_job = self._read(db, _JOB, _entry_key(project, mid)) or {}
+            seg_total, transcript_chars = seg_stats.get(mid, (0, 0))
+            if (recipient_mismatch and meeting["state"] == "ended"
+                    and not source.get("excluded") and seg_total > 0):
+                stale_pending = (raw_job.get("recipient_id") == config["recipient_id"]
+                                 and raw_job.get("status") in {"queued", "running", "paused"})
+                missed_future = (config.get("learn_future") is True
+                                 and (meeting.get("ended_at") or 0) >= config.get("enabled_since", 0)
+                                 and raw_job.get("status") != "done")
+                if stale_pending or missed_future:
+                    reauth_candidates.append((meeting.get("ended_at") or meeting["created_at"], mid))
+            job = raw_job if raw_job.get("recipient_id") == recipient_id else {}
             is_current = self._source_allowed(source, config, meeting) and (
                 job.get("grant_id") == source["grant_id"] or job.get("error") in {"outcome_unknown", "interrupted", "stopped"})
-            seg_total, transcript_chars = seg_stats.get(mid, (0, 0))
             if is_current:
                 status = job.get("status", "not_started")
             elif meeting["state"] == "ended" and not source.get("excluded") and not seg_total:
@@ -2922,9 +2950,12 @@ class BusinessMemory:
                             "error": ("collection_limit" if collection_limit else job.get("error")) if is_current else None})
         entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
         sources.sort(key=lambda item: -item["created_at"])
+        reauth_candidates.sort(key=lambda item: -item[0])
         payload = {"enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
                    **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
                       if quality_view else {}),
+                   **({"reauth_candidate_ids": [mid for _, mid in reauth_candidates]}
+                      if recipient_mismatch else {}),
                    "overview": build_memory_overview(entries, sources),
                    "learn_completed": bool(config.get("learn_completed")),
                    "learning_consent": config.get("learn_future"),
