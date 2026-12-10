@@ -76,10 +76,14 @@ _EXPLICIT_MULTI = re.compile(
     r"历次(?:会|评审|讨论)|各场|多场|两(?:场|次)(?:会|评审|讨论)|这(?:两|几)场|最近(?:几|数)场|跨(?:场|会)|"
     r"(?:全部|所有)会议|\bacross (?:all |multiple |both )?(?:past )?meetings?\b", re.I)
 _OVERVIEW_WORDS = re.compile(
-    r"汇总|总结|梳理|整理|一下|帮我|看看|说了|做了|定了|有什么|有哪些|什么|"
+    r"汇总|总结|梳理|整理|一下|帮我|看看|说了(?!算)|说什么|讲什么|聊啥|谈什么|做了|定了|有什么|有哪些|什么|啥|"
     r"后续|下一步|行动(?:项|安排)?|待办|安排|结论|决定|要点|重点|主要|的|都|"
-    r"核心|内容|概要|概览|纪要|摘要|复盘|回顾|讲了|聊了|讨论了|关键|全貌")
-_OVERVIEW_INTENT = re.compile(r"汇总|总结|梳理|整理|要点|重点|核心|内容|概要|概览|纪要|摘要|复盘|回顾|讲了|聊了|讨论了|关键|全貌")
+    r"核心|内容|概要|概览|纪要|摘要|复盘|回顾|讲了|聊了|谈了|讨论了|关键|全貌|"
+    r"大概|大意|主题|议题|这(?:场|次|个)|那(?:场|次|个)|这(?=会议?)|那(?=会议?)|会议")
+_OVERVIEW_INTENT = re.compile(
+    r"汇总|总结|梳理|整理|要点|重点|核心|内容|概要|概览|纪要|摘要|复盘|回顾|"
+    r"说了(?!算)|说什么|讲了|讲什么|聊了|聊啥|谈了|谈什么|讨论了|主要|关键|全貌|大概|大意|主题|议题")
+_OVERVIEW_SUBJECT_BLOCK = re.compile(r"[谁他她它]")
 _FOLLOWUP = re.compile(
     # Inherit a previous meeting only when the question has no independent topic.
     r"(?:(?:那(?:么)?|然后|也就是说)[，,、：:\s]*)?"
@@ -333,6 +337,8 @@ def _is_single_meeting_overview(question, title, topic, aliases):
     stripped = _DATE_MEETING.sub(" ", stripped)
     stripped = _OVERVIEW_WORDS.sub(" ", stripped)
     stripped = re.sub(r"会[上中里]?", " ", stripped)
+    if _OVERVIEW_SUBJECT_BLOCK.search(stripped):
+        return False
     return not any(_needles(stripped, "", aliases))
 
 

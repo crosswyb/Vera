@@ -3,6 +3,7 @@
 from typing import Annotated, Generic, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_core import PydanticCustomError
 
 
 class Contract(BaseModel):
@@ -342,10 +343,16 @@ class MeetingReply(Contract):
     @model_validator(mode="after")
     def support_required(self):
         if self.status != "missing" and not self.evidence_ids:
-            raise ValueError("meeting replies require transcript evidence")
+            raise PydanticCustomError("missing_evidence_ids", "meeting replies require transcript evidence")
         if self.status in {"partial", "missing"} and not self.gap.strip():
-            raise ValueError("partial or missing replies must name the gap")
+            raise PydanticCustomError("missing_gap", "partial or missing replies must name the gap")
         return self
+
+
+class AskMeetingReply(MeetingReply):
+    short_answer: str = Field(min_length=1, max_length=800)
+    gap: str = Field(default="", max_length=240)
+    evidence_ids: list[int] = Field(default_factory=list, max_length=8)
 
 
 class MeetingEvidence(SourceRef):

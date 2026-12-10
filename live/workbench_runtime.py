@@ -42,7 +42,7 @@ from live.source_reader import DeepSeekSearch, DemoResearcher, PublicQueryRequir
 from live.store import LiveError, require
 from live.workbench_contracts import (
     AnalysisItem, AnalysisSection, AnswerBrief, AnswerPoint, CitationChoice, Decisions,
-    MeetingOverview, MeetingReply, MeetingSummaryDraft, MemoryVerification,
+    AskMeetingReply, MeetingOverview, MeetingReply, MeetingSummaryDraft, MemoryVerification,
     PublicQueryDraft, ResearchDraft, SearchDecision, SUMMARY_SECTIONS, TriageDecision,
 )
 
@@ -504,6 +504,25 @@ def _normalize_summary_draft(raw):
     return cleaned
 
 
+def _normalize_meeting_reply(raw, contract=MeetingReply):
+    """Strip unexpected extra keys and deduplicate repeated positive int evidence_ids without masking overflow."""
+    if not isinstance(raw, dict):
+        return raw
+    cleaned = _strip_extra_fields(raw, contract)
+    if isinstance(cleaned.get("evidence_ids"), list):
+        deduped = []
+        seen_ints = set()
+        for ref in cleaned["evidence_ids"]:
+            if isinstance(ref, int) and not isinstance(ref, bool) and ref >= 1:
+                if ref not in seen_ints:
+                    seen_ints.add(ref)
+                    deduped.append(ref)
+            else:
+                deduped.append(ref)
+        cleaned["evidence_ids"] = deduped
+    return cleaned
+
+
 class TextModel:
     supports_research_progress = True
     supports_single_pass_brief = True
@@ -650,6 +669,8 @@ class TextModel:
                     progress("model_validating", {})
                 if contract is MeetingSummaryDraft:
                     candidate_raw = _normalize_summary_draft(raw)
+                elif issubclass(contract, MeetingReply):
+                    candidate_raw = _normalize_meeting_reply(raw, contract)
                 elif attempt and contract is ResearchDraft:
                     candidate_raw = _strip_extra_fields(raw, contract)
                 else:
@@ -677,6 +698,14 @@ class TextModel:
                 elif contract is ResearchDraft:
                     correction += ("只从 quote_options 已有 id 中选择 quote_id，不要输出 Schema 以外的额外字段；"
                                    "无法在 quote_options 中找到直接原文支撑的 claim 直接删去，并同步更新 brief.key_points 与 analysis 中的 claim_indices。")
+                elif issubclass(contract, MeetingReply):
+                    is_ask = contract is AskMeetingReply
+                    max_ev = 8 if is_ask else 4
+                    max_ans = 800 if is_ask else 360
+                    max_gap = 240 if is_ask else 180
+                    correction += ("仅返回包含 status、short_answer、gap、evidence_ids 四个字段的 JSON，不要输出额外字段。"
+                                   f"status 为 answered/partial/follow_up 时，evidence_ids 必须从 utterances 已有 id 中选择 1 至 {max_ev} 条；"
+                                   f"status 为 partial 或 missing 时，gap 不能为空；short_answer 最多 {max_ans} 字，gap 最多 {max_gap} 字。")
                 elif contract is MeetingSummaryDraft:
                     correction += ("按标记的条目核对依据编号。分批时从 segments 选择，复核时从 source_quotes 选择。"
                                    "每条的 evidence_ids 去重后不得超过 12 个；topics/decisions/open_questions 最多 16 条，actions 最多 20 条。"
@@ -1037,7 +1066,7 @@ class TextModel:
                 raise OutputValidationError([{"field": "evidence_ids", "code": "quote_id_not_found"}])
             return reply
 
-        return self._structured(system, content, MeetingReply, validate, conversation_id=request_id,
+        return self._structured(system, content, AskMeetingReply, validate, conversation_id=request_id,
                                 before_request=before_request, before_dispatch=before_dispatch, realtime=True,
                                 observe_dispatch=observe_dispatch)
 

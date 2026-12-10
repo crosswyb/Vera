@@ -25,7 +25,7 @@ from live.meeting_ask_evidence import (
 from live.memory_preferences import folded
 from live.model_budget import ModelBudget
 from live.model_transport import ModelHTTPError, ModelRequestError
-from live.output_validation import OutputValidationError
+from live.output_validation import OutputValidationError, failure_details, failure_message
 from live.source_reader import relevance_terms
 from live.store import LiveError, require
 from live.workbench_contracts import Contract, SourceRef
@@ -1257,7 +1257,11 @@ class MeetingAsk:
             raise LiveError("模型请求结果未知。可以手动重新提问", 502) from None
         except ModelRequestError as exc:
             raise LiveError(exc.public_message(), 502) from None
-        except (ModelHTTPError, OutputValidationError, ValueError, RuntimeError):
+        except OutputValidationError as exc:
+            detail = failure_message(failure_details(exc, "synthesizing"))
+            suffix = "可手动重试或切换其他文字模型" if detail.endswith("。") else "。可手动重试或切换其他文字模型"
+            raise LiveError(f"{detail}{suffix}", 502) from None
+        except (ModelHTTPError, ValueError, RuntimeError):
             raise LiveError("文字模型未能给出有效回答。请检查模型连接和额度，再手动重试", 502) from None
         finally:
             if temporary_model:

@@ -9,10 +9,11 @@ FIELDS = {"actions", "title", "question_id", "expected_version", "source_refs", 
           "answer", "claims", "text", "source_id", "quote", "uncertainty", "evidence_status", "overview", "topics",
           "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points", "caveat", "kind", "claim_indices",
           "evidence_ids", "entries", "subject", "key", "aliases", "effective_on", "scope", "confidence", "change",
-          "verdict", "entry", "details", "meeting_evidence"}
+          "verdict", "entry", "details", "meeting_evidence", "status", "gap"}
 LABELS = {"actions": "问题识别动作", "title": "问题标题", "source_refs": "发言依据", "public_query": "公开检索词",
           "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答",
-          "meeting_evidence": "会中引文"}
+          "meeting_evidence": "会中引文", "status": "回答状态", "short_answer": "简短回答", "gap": "缺口说明",
+          "evidence_ids": "原话编号"}
 MEETING_EVIDENCE_CODES = {
     "quote_not_in_transcript",
     "invalid_segment_revision",
@@ -36,7 +37,10 @@ def issues_for(exc):
         issues = []
         for error in exc.errors(include_input=False, include_context=True, include_url=False)[:8]:
             field = ".".join(str(p) if isinstance(p, int) or p in FIELDS else "unknown_field" for p in error["loc"])
-            issue = {"field": field or "response", "code": error["type"]}
+            code = error["type"]
+            if not field:
+                field = {"missing_evidence_ids": "evidence_ids", "missing_gap": "gap"}.get(code, "response")
+            issue = {"field": field, "code": code}
             context = error.get("ctx") or {}
             for key, source in (("limit", "max_length"), ("actual", "actual_length")):
                 if type(context.get(source)) is int:
@@ -109,6 +113,8 @@ def failure_message(details):
                 "overview_coverage": "会议概述没有覆盖会议目的、讨论、决定、后续行动和未决边界",
                 "source_ref_not_in_transcript": "纪要依据的片段编号或版本不在本次输入中",
                 "summary_quote_not_in_transcript": "纪要引文与转录不一致",
+                "missing_evidence_ids": "回答缺少有效的原话编号",
+                "missing_gap": "部分回答或缺失状态未写明缺口说明",
                 "extra_forbidden": f"{label}包含不支持的字段", "missing": f"{label}缺少必要字段"}.get(issue["code"], f"{label}格式不符合要求"))
     corrected = "；已自动修正一次，仍未通过" if details.get("correction_attempts") else ""
     return stage + "未通过校验：" + "；".join(reasons) + corrected + "。"

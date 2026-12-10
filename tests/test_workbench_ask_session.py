@@ -1144,6 +1144,149 @@ class AskIntegration(unittest.TestCase):
                       prompt.get("preferred_terms", []))
         self.assertNotIn("内部备注勿泄露", json.dumps(prompt, ensure_ascii=False))
 
+    def test_single_meeting_colloquial_overview_triggers_overview_selection(self):
+        from live.meeting_ask_evidence import _is_single_meeting_overview
+        self.assertTrue(_is_single_meeting_overview("这个会议主要说了什么", "季度评审会", "", ()))
+        self.assertTrue(_is_single_meeting_overview("这个会议说什么", "季度评审会", "", ()))
+        self.assertTrue(_is_single_meeting_overview("这场会讲什么", "季度评审会", "", ()))
+        self.assertTrue(_is_single_meeting_overview("这场会主要聊了啥", "季度评审会", "", ()))
+        self.assertTrue(_is_single_meeting_overview("这个会议主要谈了哪些议题", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("这个会议关于梧桐说了什么", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("谁说了算", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("谁说了？", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("他主要说了什么？", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("那版主要定了什么", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("这批主要说了什么", "季度评审会", "", ()))
+        self.assertFalse(_is_single_meeting_overview("那曲主要说了什么", "季度评审会", "", ()))
+
+        mid = self.wb.create(self.owner, NewMeeting(title="季度评审会", data_scope="synthetic"))["id"]
+        key_text = "本次评审确定新平台采用模块化路线，并优先落地检索与协作场景。"
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="seg-key", text=key_text))
+        for idx in range(1, 16):
+            self.wb.utterance(
+                self.owner,
+                mid,
+                Utterance(segment_id=f"seg-noise-{idx}", text=f"这个主要说说第{idx}个测试超时片段。"),
+            )
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting.update(
+                created_at=time.time() - 3600,
+                state="ended",
+                summary={
+                    "state": "completed",
+                    "result": {
+                        "overview": "本次评审明确通专融合路线。",
+                        "topics": [{
+                            "text": "确定通专融合路线与首批落地场景",
+                            "source_refs": [{"segment_id": f"manual:{self.owner['id']}:seg-key", "revision": 1, "quote": key_text[:40]}],
+                        }],
+                        "decisions": [],
+                        "actions": [],
+                        "open_questions": [],
+                    },
+                },
+            )
+            self.wb._save(db, meeting)
+        self.grant(True, mid)
+        sid = self.open_workspace_from_meeting(mid)
+        self.provider.calls.clear()
+        shown = self.global_show(sid, self.global_send(sid, question="这个会议主要说了什么", scope_meeting_id=mid))
+        self.assertEqual(shown["status"], "answered")
+        sent_quotes = [u["quote"] for u in self.provider.calls[-1]["utterances"]]
+        self.assertIn(key_text, sent_quotes)
+
+    def test_meeting_reply_validation_normalization_retry_and_error_message(self):
+        self.grant(True, self.current)
+        sid = self.open_global()
+
+        # 1) Duplicate evidence_ids and >360-char overview short_answer succeed on first call
+        long_answer = "本次会议确认：" + "梧桐验收口径选同批复核由周宁牵头。" * 25
+        self.assertGreater(len(long_answer), 400)
+        self.provider.calls.clear()
+        self.provider.on_call = lambda prompt: {
+            "status": "answered",
+            "short_answer": long_answer,
+            "gap": "",
+            "evidence_ids": [1, 1, len(prompt["utterances"]), len(prompt["utterances"])],
+        }
+        shown = self.global_show(sid, self.global_send(sid, question="梧桐验收口径怎么定的？", scope_meeting_id=self.current))
+        self.assertEqual(len(self.provider.calls), 1)
+        self.assertEqual(shown["answer"], long_answer)
+
+        # 2) Missing gap on partial status gives explicit validation_feedback and recovers on retry
+        self.provider.calls.clear()
+        attempt_counter = {"n": 0}
+
+        def partial_then_fixed(prompt):
+            attempt_counter["n"] += 1
+            if attempt_counter["n"] == 1:
+                return {
+                    "status": "partial",
+                    "short_answer": self.new_quote,
+                    "gap": "",
+                    "evidence_ids": [len(prompt["utterances"])],
+                    "extra_note": "should be stripped on retry",
+                }
+            return {
+                "status": "partial",
+                "short_answer": self.new_quote,
+                "gap": "具体执行截止日期尚未在会议中明确。",
+                "evidence_ids": [len(prompt["utterances"])],
+            }
+
+        self.provider.on_call = partial_then_fixed
+        shown_retry = self.global_show(sid, self.global_send(sid, question="梧桐验收安排？", scope_meeting_id=self.current))
+        self.assertEqual(len(self.provider.calls), 2)
+        retry_prompt = self.provider.calls[1]
+        self.assertEqual(retry_prompt["validation_feedback"], [{"field": "gap", "code": "missing_gap"}])
+        self.assertIn("evidence_ids", retry_prompt["correction_instruction"])
+        self.assertEqual(shown_retry["uncertainty"], ["具体执行截止日期尚未在会议中明确。"])
+
+        # 3) Terminal OutputValidationError reports validation cause rather than quota/connection error
+        self.provider.calls.clear()
+        self.provider.on_call = lambda _prompt: {
+            "status": "answered",
+            "short_answer": self.new_quote,
+            "gap": "",
+            "evidence_ids": [999],
+        }
+        failed = self.global_send(sid, question="梧桐复核人是谁？", scope_meeting_id=self.current, status=502)
+        self.assertIn("未通过校验", failed["error"])
+        self.assertNotIn("检查模型连接和额度", failed["error"])
+        self.assertNotIn("。 ", failed["error"])
+
+        # 4) Contract isolation & no silent truncation of overflow/invalid IDs
+        from pydantic import ValidationError
+        from live.output_validation import issues_for
+        from live.workbench_contracts import AskMeetingReply, MeetingReply
+        from live.workbench_runtime import _normalize_meeting_reply
+
+        with self.assertRaises(ValidationError) as strict_err:
+            MeetingReply.model_validate({
+                "status": "answered",
+                "short_answer": "简短回答",
+                "gap": "缺" * 181,
+                "evidence_ids": [1, 2, 3, 4, 5],
+            })
+        strict_fields = {item["field"] for item in issues_for(strict_err.exception)}
+        self.assertEqual(strict_fields, {"gap", "evidence_ids"})
+
+        with self.assertRaises(ValidationError) as missing_ev_err:
+            AskMeetingReply.model_validate({
+                "status": "answered",
+                "short_answer": "无依据回答",
+                "gap": "",
+                "evidence_ids": [],
+            })
+        self.assertEqual(issues_for(missing_ev_err.exception), [{"field": "evidence_ids", "code": "missing_evidence_ids"}])
+
+        normalized = _normalize_meeting_reply(
+            {"status": "answered", "short_answer": "ok", "evidence_ids": [1, 1, 2, 3, 4, 5, 6, 7, 8, 999]},
+            AskMeetingReply,
+        )
+        self.assertEqual(normalized["evidence_ids"], [1, 2, 3, 4, 5, 6, 7, 8, 999])
+
 
 if __name__ == "__main__":
     unittest.main()
