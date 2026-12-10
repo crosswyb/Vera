@@ -192,7 +192,25 @@ extension DesktopController {
         try require(interrupted.activeMeeting == nil && interrupted.captureFinish == "failed" &&
                     interrupted.captureProblemCode == "capture_interrupted" && FileManager.default.fileExists(atPath: unfinished.2.path),
                     "helper failure retired the journal or incorrectly reported successful finalization")
-        print("Capture finish and recovery passed: recording blocks reconnect, stopped inputs and a dead helper allow recovery, the unsealed journal remains, and save retries remain explicit.")
+        let browsing = DesktopController()
+        var stateQueries = 0
+        let mockState: (String) async throws -> String = { id in
+            stateQueries += 1
+            if id == "ended-archive" { return "ended" }
+            if id == "other-active" { return "active" }
+            throw DesktopError(message: "transient lookup error")
+        }
+        let sameStop = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "live-meeting", stateProvider: mockState)
+        try require(!sameStop && stateQueries == 0, "viewing the capturing meeting itself triggered a stop or network query")
+        let endedStopFirst = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "ended-archive", stateProvider: mockState)
+        let endedStopCached = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "ended-archive", stateProvider: mockState)
+        try require(!endedStopFirst && !endedStopCached && stateQueries == 1,
+                    "browsing an ended meeting stopped active capture or failed to cache ended state")
+        let transientStop = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "missing-404", stateProvider: mockState)
+        try require(!transientStop, "transient snapshot failure while browsing killed active capture")
+        let otherActiveStop = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "other-active", stateProvider: mockState)
+        try require(otherActiveStop, "switching to another active meeting failed to stop previous capture")
+        print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, and save retries remain explicit.")
     }
 }
 

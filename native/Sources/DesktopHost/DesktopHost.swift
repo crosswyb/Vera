@@ -154,6 +154,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var captureStoppedAt: Date?
     private var recordingStatusTimer: Timer?
     private var lastMeeting: String?
+    private var knownEndedMeetings: Set<String> = []
     private var captureState = "idle" { didSet { publishNativeState() } }
     private var modelState = "unknown" { didSet { publishNativeState() } }
     private var fileModelState = "unknown" { didSet { publishNativeState() } }
@@ -2209,12 +2210,47 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private func isReadOnlyEndedMeeting(_ id: String) async -> Bool {
+        if knownEndedMeetings.contains(id) { return true }
+        guard let state = try? await meetingState(id) else { return false }
+        if state == "ended" {
+            knownEndedMeetings.insert(id)
+            return true
+        }
+        return false
+    }
+
+    private func shouldStopCaptureForSelection(capturing meeting: String, selected: String,
+                                               stateProvider: ((String) async throws -> String)? = nil) async -> Bool {
+        guard selected != meeting else { return false }
+        if knownEndedMeetings.contains(selected) { return false }
+        let resolve = stateProvider ?? { [self] id in try await self.meetingState(id) }
+        guard let selectedState = try? await resolve(selected) else { return false }
+        if selectedState == "ended" {
+            knownEndedMeetings.insert(selected)
+            return false
+        }
+        return true
+    }
+
+    private func selectionAllowsStoppingCapture(expectedMeeting: String) async throws -> Bool {
+        guard pageLoaded, isWorkbench(webView.url) else {
+            throw DesktopError(message: "请等待会议页面完成连接。")
+        }
+        let raw = try await webView.evaluateJavaScript("document.getElementById('meeting-select')?.value || ''")
+        guard let selected = raw as? String else { return false }
+        if selected.isEmpty || selected == expectedMeeting { return true }
+        guard validMeetingID(selected) else { return false }
+        return await isReadOnlyEndedMeeting(selected)
+    }
+
     private func monitorMeeting(meeting: String, epoch: String) {
         healthTask = Task { [weak self] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
                 guard let self, !self.closing, self.activeEpoch == epoch else { return }
-                if let selected = try? await self.selectedMeeting(), selected != meeting {
+                if let selected = try? await self.selectedMeeting(),
+                   await self.shouldStopCaptureForSelection(capturing: meeting, selected: selected) {
                     self.stopWithStatus("会议切换，正在保存录音和转写…"); return
                 }
                 if let state = try? await self.meetingState(meeting), state != "active", !Task.isCancelled {
@@ -2231,14 +2267,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let generation = captureGeneration
         Task {
             do {
-                guard activeMeeting == expectedMeeting, try await selectedMeeting() == expectedMeeting else {
+                guard activeMeeting == expectedMeeting,
+                      try await selectionAllowsStoppingCapture(expectedMeeting: expectedMeeting) else {
                     throw DesktopError(message: "当前收听的会议已变化，请检查会议状态。")
                 }
                 // Ended/expired meetings must still be stoppable. The authenticated
                 // local snapshot and exact binding are required in every case.
                 let state = try await meetingState(expectedMeeting)
                 guard ["active", "ended", "expired"].contains(state), activeMeeting == expectedMeeting,
-                      try await selectedMeeting() == expectedMeeting else {
+                      try await selectionAllowsStoppingCapture(expectedMeeting: expectedMeeting) else {
                     throw DesktopError(message: "会议已切换，请等待收听安全停止。")
                 }
                 guard !closing, captureGeneration == generation else { return }

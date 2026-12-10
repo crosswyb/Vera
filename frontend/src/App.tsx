@@ -47,6 +47,11 @@ import {
 } from './lib/preferences'
 import { computeSpeechUploadScope, type SpeechUploadScope } from './lib/speechConsent'
 import { formatTime, isWorkingQuestion } from './lib/format'
+import {
+  isActiveCaptureState,
+  resolveBackgroundLiveMeeting,
+  shouldPromptSwitchMeeting,
+} from './lib/navigation'
 import { useNativeState } from './hooks/useNativeState'
 import type {
   AudioSourceKind,
@@ -402,15 +407,22 @@ export function App() {
   }, [nativeState?.themePreference, nativeState?.layoutPreference, nativeState?.densityPreference])
 
   // Hash navigation helper
+  const homeMeetingsRef = useRef<MeetingRecord[]>([])
+  homeMeetingsRef.current = home?.meetings ?? []
+  const nativeStateRef = useRef(nativeState)
+  nativeStateRef.current = nativeState
+
   const navigateTo = useCallback(
     (nextRoute: RouteKind, idOrSub?: string, opts?: { skipSwitchCheck?: boolean }) => {
       if (
-        !opts?.skipSwitchCheck &&
-        nextRoute === 'meeting' &&
         idOrSub &&
-        nativeState?.captureState === 'listening' &&
-        nativeState?.meetingId &&
-        nativeState.meetingId !== idOrSub
+        shouldPromptSwitchMeeting({
+          nextRoute,
+          targetMeetingId: idOrSub,
+          skipSwitchCheck: opts?.skipSwitchCheck,
+          nativeState: nativeStateRef.current,
+          meetings: homeMeetingsRef.current,
+        })
       ) {
         setSwitchPendingId(idOrSub)
         return
@@ -605,13 +617,28 @@ export function App() {
     void loadSnapshot(activeMeetingId, true)
   }, [authed, route, activeMeetingId, loadSnapshot])
 
+  const isCapturingViewedMeeting = Boolean(
+    snapshot &&
+      nativeState?.meetingId === snapshot.meeting.id &&
+      isActiveCaptureState(nativeState?.captureState),
+  )
+
   const isMeetingBusy = Boolean(
     snapshot &&
       (snapshot.meeting.state === 'active' ||
         snapshot.meeting.merged_audio?.state === 'merging' ||
         snapshot.questions.some((q) => isWorkingQuestion(q.state)) ||
-        nativeState?.captureState === 'listening' ||
-        nativeState?.captureState === 'importing'),
+        isCapturingViewedMeeting),
+  )
+
+  const backgroundLiveMeeting = useMemo(
+    () =>
+      resolveBackgroundLiveMeeting({
+        meetings: home?.meetings ?? [],
+        nativeState,
+        viewedMeetingId: activeMeetingId,
+      }),
+    [home?.meetings, nativeState, activeMeetingId],
   )
 
   const isRealtimeHotPipeline = Boolean(
@@ -1095,6 +1122,10 @@ export function App() {
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
               nativeState={nativeState}
+              backgroundLiveMeeting={backgroundLiveMeeting}
+              onReturnToLiveMeeting={(mid) =>
+                navigateTo('meeting', mid, { skipSwitchCheck: true })
+              }
               liveSpeechProvider={liveSpeechProvider}
               layout={layoutPref}
               effectiveTheme={effectiveTheme}
@@ -1387,6 +1418,10 @@ export function App() {
               }
               onRetranscribeRecording={(fileId) => {
                 if (!activeMeetingId) return
+                if (isActiveCaptureState(nativeState?.captureState) && nativeState?.meetingId) {
+                  notify('当前有会议正在收听或转写，请先暂停或结束后再重新转写历史录音。')
+                  return
+                }
                 postNative({ action: 'useMeetingAudio', meetingId: activeMeetingId, fileId })
                 setRetranscribeTarget({
                   meetingId: activeMeetingId,

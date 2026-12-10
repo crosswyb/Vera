@@ -27,6 +27,7 @@ import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
+import type { BackgroundLiveMeetingInfo } from '../../lib/navigation'
 import type {
   DetailTabKey,
   DocumentRecord,
@@ -55,6 +56,8 @@ export interface MeetingViewProps {
   isOwner: boolean
   nativeAvailable: boolean
   nativeState: NativeState | null
+  backgroundLiveMeeting?: BackgroundLiveMeetingInfo | null
+  onReturnToLiveMeeting?: (meetingId: string) => void
   liveSpeechProvider?: string
   layout: LayoutPreference
   effectiveTheme: 'light' | 'dark'
@@ -440,6 +443,34 @@ export function MeetingView(props: MeetingViewProps) {
 
       {/* Conditional status notices */}
       <div className="px-5 space-y-2 empty:hidden pt-2.5 shrink-0">
+        {isEnded && props.backgroundLiveMeeting && (
+          <div
+            id="background-live-banner"
+            role="status"
+            className="rounded-xl border border-[var(--success-line)] bg-[var(--success-bg)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+          >
+            <span className="inline-flex items-center gap-2 text-[var(--text)] min-w-0">
+              <span className="w-2 h-2 rounded-full bg-[var(--success)] live-dot shrink-0" />
+              <span className="truncate">
+                「{props.backgroundLiveMeeting.title}」正在后台持续收听
+                {props.backgroundLiveMeeting.elapsed
+                  ? `（${props.backgroundLiveMeeting.elapsed}）`
+                  : ''}
+                ，当前为已结束会议只读浏览
+              </span>
+            </span>
+            {props.onReturnToLiveMeeting && (
+              <button
+                type="button"
+                onClick={() => props.onReturnToLiveMeeting?.(props.backgroundLiveMeeting!.id)}
+                className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
+              >
+                返回进行中会议
+              </button>
+            )}
+          </div>
+        )}
+
         {showImportProgress && audioImport && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <div className="space-y-1 min-w-0 flex-1">

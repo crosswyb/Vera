@@ -1,11 +1,17 @@
 import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
+import { MeetingView } from '../components/meeting/MeetingView'
+import { Sidebar } from '../components/layout/Sidebar'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
+import {
+  resolveBackgroundLiveMeeting,
+  shouldPromptSwitchMeeting,
+} from '../lib/navigation'
 import type {
   MeetingRecord,
   NativeState,
@@ -442,5 +448,186 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
 
     expect(screen.getByText('发言依据已更正')).toBeInTheDocument()
     expect(screen.getByText('查证期间相关原话连续更新，已停止自动重查。')).toBeInTheDocument()
+  })
+})
+
+describe('Read-only browsing of ended meetings during active capture', () => {
+  const meetings: MeetingRecord[] = [
+    { id: 'm-live-1', title: '产品周例会', state: 'active', created_at: 1_765_000_000 },
+    { id: 'm-live-2', title: '临时并行会议', state: 'active', created_at: 1_765_000_100 },
+    { id: 'm-ended-1', title: '上周架构评审', state: 'ended', created_at: 1_764_900_000 },
+  ]
+  const liveNativeState: NativeState = {
+    ready: true,
+    captureState: 'listening',
+    meetingId: 'm-live-1',
+    status: '正在录音',
+    backgroundRecording: {
+      meetingId: 'm-live-1',
+      captureState: 'listening',
+      status: '正在录音',
+      elapsed: '12:34',
+    },
+  }
+
+  it('allows zero-pause navigation to ended meetings while still guarding switches to another active meeting', () => {
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-ended-1',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-live-2',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-live-1',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(false)
+  })
+
+  it('shows background live status banner on viewed ended meeting without leaking live stop/end controls or duplicating sidebar cards', () => {
+    const bgInfo = resolveBackgroundLiveMeeting({
+      meetings,
+      nativeState: liveNativeState,
+      viewedMeetingId: 'm-ended-1',
+    })
+    expect(bgInfo).toEqual({
+      id: 'm-live-1',
+      title: '产品周例会',
+      elapsed: '12:34',
+      captureState: 'listening',
+    })
+
+    const onReturn = vi.fn()
+    render(
+      <MeetingView
+        snapshot={{
+          meeting: meetings[2],
+          segments: [],
+          questions: [],
+          documents: [],
+        }}
+        loading={false}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={liveNativeState}
+        backgroundLiveMeeting={bgInfo}
+        onReturnToLiveMeeting={onReturn}
+        layout="b"
+        effectiveTheme="light"
+        serverOffsetMs={0}
+        nowMs={1_765_000_800_000}
+        meetingTab="summary"
+        detailTab="answer"
+        queueFilter="all"
+        selectedQuestionId={null}
+        selectedDocContent={null}
+        selectedDocLoading={false}
+        summaryContent="# 历史纪要正文"
+        summaryLoading={false}
+        filePreviewKind={null}
+        filePreviewContent={null}
+        filePreviewLoading={false}
+        segments={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest={true}
+        focusedSegmentId={null}
+        fullSearchOpen={false}
+        searchQuery=""
+        searchFilter="all"
+        searchResult={null}
+        searchLoading={false}
+        syncStatus="已同步"
+        onMeetingTabChange={vi.fn()}
+        onDetailTabChange={vi.fn()}
+        onQueueFilterChange={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        onFollowLatestChange={vi.fn()}
+        onLoadOlderSegments={vi.fn()}
+        onReturnToLatestSegments={vi.fn()}
+        onInspectSegment={vi.fn()}
+        onInspectSegmentById={vi.fn()}
+        onLocateSegment={vi.fn()}
+        onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+        onOpenQuestionDialog={vi.fn()}
+        onOpenPublicQueryDialog={vi.fn()}
+        onQuestionAction={vi.fn().mockResolvedValue(undefined)}
+        onMemoryEntryAction={vi.fn().mockResolvedValue(undefined)}
+        onStartListening={vi.fn()}
+        onStopListening={vi.fn()}
+        onToggleResearchAutomation={vi.fn().mockResolvedValue(undefined)}
+        onRetryCoordinator={vi.fn().mockResolvedValue(undefined)}
+        onDetectionTaskAction={vi.fn().mockResolvedValue(undefined)}
+        onRunDemo={vi.fn().mockResolvedValue(undefined)}
+        onRevokeSpeech={vi.fn().mockResolvedValue(undefined)}
+        onOpenPermissionsDialog={vi.fn()}
+        onOpenMeetingInfoDialog={vi.fn()}
+        onOpenActivityDialog={vi.fn()}
+        onOpenEndMeetingDialog={vi.fn()}
+        onOpenSummaryRevisionDialog={vi.fn()}
+        onOpenSummaryFeedbackDialog={vi.fn()}
+        onOpenMeetingFolder={vi.fn()}
+        onOpenAudioSettings={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenFilePreview={vi.fn().mockResolvedValue(undefined)}
+        onCloseFilePreview={vi.fn()}
+        onDownloadTranscript={vi.fn().mockResolvedValue(undefined)}
+        onRetryArchive={vi.fn().mockResolvedValue(undefined)}
+        onRegenerateSummary={vi.fn().mockResolvedValue(undefined)}
+        onMergeAudio={vi.fn().mockResolvedValue(undefined)}
+        onOpenRecording={vi.fn()}
+        onRetranscribeRecording={vi.fn()}
+        onContinueImport={vi.fn()}
+        onRestartImport={vi.fn()}
+        onSearchFilterChange={vi.fn()}
+        onLoadMoreSearch={vi.fn()}
+        onCloseFullSearch={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText(/「产品周例会」正在后台持续收听/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /暂停收听/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '结束会议' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '返回进行中会议' }))
+    expect(onReturn).toHaveBeenCalledWith('m-live-1')
+
+    const onNav = vi.fn()
+    render(
+      <Sidebar
+        collapsed={false}
+        onToggleCollapsed={vi.fn()}
+        route="meeting"
+        activeMeetingId="m-ended-1"
+        isOwner={true}
+        appVersion="0.2.3 build 72"
+        meetings={meetings}
+        recentIds={['m-ended-1']}
+        nativeState={liveNativeState}
+        serverOffsetMs={0}
+        nowMs={1_765_000_800_000}
+        onNavigate={onNav}
+        onOpenNewMeeting={vi.fn()}
+        onOpenImportAudio={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('当前会议')).toBeInTheDocument()
+    expect(screen.queryByText('后台录音')).toBeNull()
   })
 })
