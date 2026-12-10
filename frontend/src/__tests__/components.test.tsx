@@ -9,6 +9,7 @@ import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
+import { VeraChatView } from '../components/views/VeraChatView'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import {
   resolveBackgroundLiveMeeting,
@@ -1188,5 +1189,298 @@ describe('AudioSettingsTab local resident custom hotwords (V-27)', () => {
     await waitFor(() => {
       expect(document.activeElement?.id).toBe('custom-hotword-input')
     })
+  })
+})
+
+describe('VeraChatView ask protocol and rendering', () => {
+  it('completes two-step display confirmation and renders answer, uncertainty, coverage, and citations', async () => {
+    const askPayloads: Array<Record<string, unknown>> = []
+    let savedTurns: Array<Record<string, unknown>> = []
+    const onOpenTranscriptSource = vi.fn()
+
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      if (path === '/live/v2/ask/sessions') {
+        return {
+          sessions: savedTurns.length
+            ? [{ session_id: 'a'.repeat(32), title: '什么是三层架构方案', updated_at: 1765000000 }]
+            : [],
+        }
+      }
+      if (path === '/live/v2/ask/models') {
+        return {
+          default_id: 'p'.repeat(64),
+          profiles: [{ id: 'p'.repeat(64), name: 'deepseek-v4.1-flash', version: 'v'.repeat(64) }],
+        }
+      }
+      if (path === '/live/v2/ask/session' && opts?.method === 'POST') {
+        return { session_id: 'a'.repeat(32) }
+      }
+      if (path === `/live/v2/ask/session/${'a'.repeat(32)}`) {
+        return { session_id: 'a'.repeat(32), meeting_id: null, turns: savedTurns }
+      }
+      if (path === '/live/v2/ask' && opts?.method === 'POST') {
+        const body = (opts.body ?? {}) as Record<string, unknown>
+        askPayloads.push(body)
+        if (body.display === true) {
+          const displayed = {
+            turn_id: 'b'.repeat(32),
+            status: 'answered',
+            question: '什么是三层架构方案',
+            answer: '核心层负责调度，平台层提供知识检索，应用层覆盖多端交互。',
+            uncertainty: ['具体排期仍待后续确认。'],
+            coverage: [{ meeting_id: 'wb-1', title: '季度评审会', date: '2026-12-07' }],
+            citations: [
+              {
+                meeting_id: 'wb-1',
+                title: '季度评审会',
+                segment_id: 'seg-42',
+                source: 'system',
+                occurred_at: '2026-12-07T10:15:30+08:00',
+                text: '我们总体方案采用三层架构，围绕知识检索和多端交互展开。',
+              },
+            ],
+          }
+          savedTurns = [displayed]
+          return displayed
+        }
+        // First step intentionally omits answer and does not persist to GET /session yet
+        return { turn_id: 'b'.repeat(32), status: 'answered', source_meeting_id: 'wb-1' }
+      }
+      return {}
+    })
+
+    render(
+      <VeraChatView
+        api={api as never}
+        meetings={[{ id: 'wb-1', title: '季度评审会', state: 'ended' }]}
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={onOpenTranscriptSource}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+      />,
+    )
+
+    const input = await screen.findByPlaceholderText(/输入问题/)
+    fireEvent.change(input, { target: { value: '什么是三层架构方案' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+    expect(
+      await screen.findByText(/核心层负责调度，平台层提供知识检索/),
+    ).toBeInTheDocument()
+    expect(screen.getByText('具体排期仍待后续确认。')).toBeInTheDocument()
+    expect(screen.getByText('回答依据 · 季度评审会')).toBeInTheDocument()
+    expect(
+      screen.getByText('我们总体方案采用三层架构，围绕知识检索和多端交互展开。'),
+    ).toBeInTheDocument()
+
+    // Verify two-step protocol and explicit null scope_meeting_id on global ask
+    expect(askPayloads).toHaveLength(2)
+    expect(askPayloads[0]).toMatchObject({
+      session_id: 'a'.repeat(32),
+      question: '什么是三层架构方案',
+      scope_meeting_id: null,
+    })
+    expect(askPayloads[1]).toEqual({
+      session_id: 'a'.repeat(32),
+      turn_id: 'b'.repeat(32),
+      display: true,
+    })
+
+    // Click citation opens transcript source
+    fireEvent.click(screen.getByRole('button', { name: /季度评审会/ }))
+    expect(onOpenTranscriptSource).toHaveBeenCalledWith('wb-1', 'seg-42')
+  })
+
+  it('handles approve follow-up -> display:true, hides unavailable partial button, and renders citation text', async () => {
+    const askPayloads: Array<Record<string, unknown>> = []
+    let savedTurns: Array<Record<string, unknown>> = []
+
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      if (path === '/live/v2/ask/sessions') return { sessions: [] }
+      if (path === '/live/v2/ask/models') {
+        return {
+          default_id: 'p'.repeat(64),
+          profiles: [{ id: 'p'.repeat(64), name: 'deepseek-v4.1-flash', version: 'v'.repeat(64) }],
+        }
+      }
+      if (path === '/live/v2/meetings/wb-1/ask/workspace-session' && opts?.method === 'POST') {
+        return { session_id: 'c'.repeat(32) }
+      }
+      if (path === `/live/v2/ask/session/${'c'.repeat(32)}`) {
+        return { session_id: 'c'.repeat(32), meeting_id: 'wb-1', turns: savedTurns }
+      }
+      if (path === '/live/v2/ask' && opts?.method === 'POST') {
+        const body = (opts.body ?? {}) as Record<string, unknown>
+        askPayloads.push(body)
+        if (body.question) {
+          return {
+            turn_id: 'd'.repeat(32),
+            status: 'approve',
+            approval_id: 'e'.repeat(32),
+            can_use_available: false,
+            recipient: { name: 'deepseek-v4.1-flash', base_url: 'https://example.invalid/v1' },
+            meetings: [{ meeting_id: 'wb-1', title: '季度评审会' }],
+            citations: [
+              {
+                meeting_id: 'wb-1',
+                title: '季度评审会',
+                segment_id: 'seg-1',
+                text: '这是待授权的会议原话摘录。',
+              },
+            ],
+          }
+        }
+        if (body.approval_id) {
+          return { turn_id: 'd'.repeat(32), status: 'answered', source_meeting_id: 'wb-1' }
+        }
+        if (body.display === true) {
+          const displayed = {
+            turn_id: 'd'.repeat(32),
+            status: 'answered',
+            question: '这个会议主要说了什么',
+            answer: '本场会议主要对齐了项目里程碑。',
+            source_meeting_id: 'wb-1',
+            coverage: [{ meeting_id: 'wb-1', title: '季度评审会' }],
+            citations: [
+              {
+                meeting_id: 'wb-1',
+                title: '季度评审会',
+                segment_id: 'seg-1',
+                text: '这是待授权的会议原话摘录。',
+              },
+            ],
+          }
+          savedTurns = [displayed]
+          return displayed
+        }
+      }
+      return {}
+    })
+
+    render(
+      <VeraChatView
+        api={api as never}
+        meetings={[{ id: 'wb-1', title: '季度评审会', state: 'ended' }]}
+        meetingEntryId="wb-1"
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+      />,
+    )
+
+    const input = await screen.findByPlaceholderText(/输入问题/)
+    fireEvent.change(input, { target: { value: '这个会议主要说了什么' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+
+    expect(await screen.findByText('发送往期会议摘录前请确认授权')).toBeInTheDocument()
+    expect(screen.getByText('这是待授权的会议原话摘录。')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '仅用已授权会议回答' })).not.toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '仅允许本次发送' }))
+    expect(await screen.findByText('本场会议主要对齐了项目里程碑。')).toBeInTheDocument()
+    expect(askPayloads.map((p) => Object.keys(p).sort())).toEqual([
+      ['model_profile_id', 'model_profile_version', 'question', 'scope_meeting_id', 'session_id'],
+      ['approval_id', 'session_id', 'turn_id'],
+      ['display', 'session_id', 'turn_id'],
+    ])
+  })
+
+  it('recovers cleanly after deleting a session, validates default_effort, and clears failed approve cards', async () => {
+    const sid1 = '1'.repeat(32)
+    const sid2 = '2'.repeat(32)
+    const sessionCalls: Array<{ path: string; body?: unknown }> = []
+    let remainingSessions = [
+      { session_id: sid1, title: '会话一', updated_at: 1765000200 },
+      { session_id: sid2, title: '会话二', updated_at: 1765000100 },
+    ]
+    const askPayloads: Array<Record<string, unknown>> = []
+
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: unknown }) => {
+      if (path === '/live/v2/ask/sessions') return { sessions: remainingSessions }
+      if (path === '/live/v2/ask/models') {
+        return {
+          default_id: 'p'.repeat(64),
+          profiles: [
+            {
+              id: 'p'.repeat(64),
+              name: 'deepseek-v4.1-flash',
+              version: 'v'.repeat(64),
+              efforts: ['high', 'max'],
+              default_effort: 'medium', // Not in efforts — must fall back to 'high'
+            },
+          ],
+        }
+      }
+      if (path === `/live/v2/ask/session/${sid1}` && opts?.method === 'DELETE') {
+        remainingSessions = [{ session_id: sid2, title: '会话二', updated_at: 1765000100 }]
+        return { cleared: true }
+      }
+      if (path === `/live/v2/ask/session/${sid1}`) {
+        return { session_id: sid1, meeting_id: null, turns: [] }
+      }
+      if (path === `/live/v2/ask/session/${sid2}`) {
+        return {
+          session_id: sid2,
+          meeting_id: null,
+          turns: [{ turn_id: '9'.repeat(32), status: 'answered', question: '旧问题', answer: '旧回答' }],
+        }
+      }
+      if (path === '/live/v2/ask/session' && opts?.method === 'POST') {
+        sessionCalls.push({ path, body: opts.body })
+        return { session_id: '3'.repeat(32) }
+      }
+      if (path === '/live/v2/ask' && opts?.method === 'POST') {
+        const body = (opts.body ?? {}) as Record<string, unknown>
+        askPayloads.push(body)
+        if (body.question) {
+          return {
+            turn_id: 'f'.repeat(32),
+            status: 'approve',
+            approval_id: 'a'.repeat(32),
+            can_use_available: false,
+            citations: [{ meeting_id: 'wb-1', title: '季度评审会', text: '摘录' }],
+          }
+        }
+        if (body.approval_id) {
+          throw new Error('授权已变更，请重新提问')
+        }
+      }
+      return {}
+    })
+
+    render(
+      <VeraChatView
+        api={api as never}
+        meetings={[{ id: 'wb-1', title: '季度评审会', state: 'ended' }]}
+        onNotify={vi.fn()}
+        onOpenSettingsAI={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+        onOpenAnswerFeedback={vi.fn()}
+      />,
+    )
+
+    // Delete first session; should open second session AND leave input enabled (no busy deadlock)
+    const deleteBtn = await screen.findByRole('button', { name: '删除会话' })
+    fireEvent.click(deleteBtn)
+    expect(await screen.findByText('旧回答')).toBeInTheDocument()
+
+    const input = screen.getByLabelText('向 Vera 提问') as HTMLTextAreaElement
+    await waitFor(() => expect(input.disabled).toBe(false))
+
+    // Ask question -> reasoning_effort falls back to 'high' (not invalid 'medium')
+    fireEvent.change(input, { target: { value: '再查一次' } })
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
+    expect(await screen.findByText('发送往期会议摘录前请确认授权')).toBeInTheDocument()
+    expect(askPayloads[0]).toMatchObject({ reasoning_effort: 'high' })
+
+    // Approve fails -> zombie approve card is cleared and error is shown
+    fireEvent.click(screen.getByRole('button', { name: '仅允许本次发送' }))
+    expect(await screen.findByText('授权已变更，请重新提问')).toBeInTheDocument()
+    expect(screen.queryByText('发送往期会议摘录前请确认授权')).not.toBeInTheDocument()
+    expect(sessionCalls).toEqual([])
   })
 })

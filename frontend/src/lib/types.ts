@@ -633,13 +633,30 @@ export interface AskSessionSummary {
 export interface AskCitation {
   kind?: string
   meeting_id?: string
+  title?: string
   meeting_title?: string
+  date?: string
+  created_at?: number
   segment_id?: string
   revision?: number
+  source?: string
+  occurred_at?: string | number
+  received_at?: string | number
+  audio_start_ms?: number
+  audio_end_ms?: number
   anchor?: string
+  text?: string
   quote?: string
   label?: string
+  transcript_disputed?: boolean
   [key: string]: unknown
+}
+
+export interface AskCoverageMeeting {
+  meeting_id: string
+  title: string
+  date?: string
+  created_at?: number
 }
 
 export interface AskRecipientInfo {
@@ -655,15 +672,21 @@ export interface AskTurn {
   turn_id: string
   id?: string
   question?: string
-  status?: 'answered' | 'choose' | 'approve' | 'cancelled' | string
+  status?: 'answered' | 'choose' | 'approve' | 'local' | 'forgotten' | 'cancelled' | string
   state?: string
   answer?: string
+  uncertainty?: string[]
   citations?: AskCitation[]
   candidates?: Array<{ meeting_id: string; title: string; date?: string; reason?: string }>
-  coverage?: { label?: string; detail?: string; meetings?: Array<{ meeting_id: string; title: string }> }
+  coverage?: AskCoverageMeeting[] | { label?: string; detail?: string; meetings?: AskCoverageMeeting[] }
+  meetings?: AskCoverageMeeting[]
+  topic?: string
+  can_use_available?: boolean
+  meeting_id?: string | null
+  scope_explicit?: boolean
   approval_id?: string
   recipient?: string | AskRecipientInfo
-  excerpts?: Array<{ meeting_id?: string; meeting_title?: string; text: string }>
+  excerpts?: Array<{ meeting_id?: string; meeting_title?: string; title?: string; text: string }>
   source_meeting_id?: string
   created_at?: number
   [key: string]: unknown

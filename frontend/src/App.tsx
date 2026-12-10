@@ -1743,8 +1743,7 @@ export function App() {
             <VeraChatView
               api={api}
               meetings={knownMeetings}
-              initialSessionId={veraSessionId}
-              initialMeetingId={activeMeetingId || null}
+              initialSessionId={veraSessionId || null}
               onNotify={notify}
               onOpenSettingsAI={() => navigateTo('settings', 'ai')}
               onOpenTranscriptSource={(mid, sid) =>
