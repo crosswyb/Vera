@@ -60,6 +60,7 @@ export interface AudioSettingsTabProps {
   isOwner: boolean
   nativeAvailable: boolean
   nativeState: NativeState | null
+  focusHotwordsSeq?: number
   onSettingsUpdated: (s: ServiceSettingsResponse) => void
   onReload: () => Promise<void>
 }
@@ -94,6 +95,7 @@ export function AudioSettingsTab({
   isOwner,
   nativeAvailable,
   nativeState,
+  focusHotwordsSeq = 0,
   onSettingsUpdated,
   onReload,
 }: AudioSettingsTabProps) {
@@ -125,7 +127,24 @@ export function AudioSettingsTab({
   const [activeTestId, setActiveTestId] = useState<string | null>(null)
   const [saving, setSaving] = useState(false)
   const [resultMsg, setResultMsg] = useState('')
+  const [highlightHotwords, setHighlightHotwords] = useState(false)
   const pollRef = useRef<number | null>(null)
+  const hotwordsSectionRef = useRef<HTMLElement | null>(null)
+  const hotwordInputRef = useRef<HTMLInputElement | null>(null)
+
+  useEffect(() => {
+    if (!focusHotwordsSeq) return
+    setHighlightHotwords(true)
+    const frame = window.requestAnimationFrame(() => {
+      hotwordsSectionRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      hotwordInputRef.current?.focus?.({ preventScroll: true })
+    })
+    const timer = window.setTimeout(() => setHighlightHotwords(false), 1600)
+    return () => {
+      window.cancelAnimationFrame(frame)
+      window.clearTimeout(timer)
+    }
+  }, [focusHotwordsSeq])
 
   useEffect(() => {
     if (nativeAvailable) {
@@ -855,8 +874,13 @@ export function AudioSettingsTab({
         {/* Local Private Resident Custom Hotwords (V-27: feeds Qwen3-ASR / Cloud ASR hotwords + Summary preferred_terms) */}
         <section
           id="custom-hotwords-section"
+          ref={hotwordsSectionRef}
           aria-labelledby="custom-hotwords-heading"
-          className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] p-5 space-y-4"
+          className={`rounded-[14px] border bg-[var(--raised)] p-5 space-y-4 transition-all duration-300 ${
+            highlightHotwords
+              ? 'border-[var(--accent)] ring-2 ring-[var(--accent)]/30'
+              : 'border-[var(--line)]'
+          }`}
         >
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-0.5 min-w-0 flex-1">
@@ -913,6 +937,7 @@ export function AudioSettingsTab({
             </label>
             <input
               id="custom-hotword-input"
+              ref={hotwordInputRef}
               type="text"
               disabled={!editable || saving || savingHotwords}
               value={hotwordInput}

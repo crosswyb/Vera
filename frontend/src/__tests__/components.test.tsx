@@ -4,6 +4,7 @@ import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
+import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import type {
@@ -52,6 +53,26 @@ vi.mock('../components/liquid-glass/glass-dialog', () => ({
   GlassDialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
   GlassDialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
   GlassDialogFooter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}))
+
+vi.mock('../components/liquid-glass/controls/Switch', () => ({
+  Switch: ({
+    checked,
+    disabled,
+    onChange,
+  }: {
+    checked?: boolean
+    disabled?: boolean
+    onChange?: (next: boolean) => void
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      disabled={disabled}
+      onClick={() => onChange?.(!checked)}
+    />
+  ),
 }))
 
 describe('MeetingFilesPane business invariants', () => {
@@ -516,5 +537,65 @@ describe('AudioSettingsTab local resident custom hotwords (V-27)', () => {
     expect(calls[0].path).toBe('/live/v2/settings/speech')
     expect(calls[0].opts?.method).toBe('PUT')
     expect(calls[0].opts?.body?.custom_hotwords).toEqual(['梧桐平台', '青松专项', 'Neo4j'])
+  })
+
+  it('shows lightweight hotword count bridge in Memory tab and jumps directly to Audio hotwords input', async () => {
+    const settingsPayload: ServiceSettingsResponse = {
+      revision: 2,
+      editable: true,
+      speech: {
+        live_provider: 'qwen_local',
+        file_provider: 'qwen_local',
+        fallback_to_apple: true,
+        custom_hotwords: ['梧桐平台', '青松专项', 'Neo4j'],
+      },
+    }
+    const api = vi.fn(async (path: string) => {
+      if (path === '/live/v2/settings/business-memory') {
+        return { enabled: false, entries: [], sources: [], meetings: [] }
+      }
+      if (path === '/live/v2/settings/memory/history') {
+        return { meetings: [] }
+      }
+      return {}
+    })
+    const onTabChange = vi.fn()
+    const baseProps = {
+      api: api as never,
+      isOwner: true,
+      nativeAvailable: true,
+      nativeState: {
+        ready: true,
+        modelState: 'installed',
+        fileModelState: 'installed',
+        qwenModel: { status: 'installed', supportedArchitecture: true },
+      } as NativeState,
+      effectiveTheme: 'light' as const,
+      themePreference: 'system' as const,
+      layoutPreference: 'a' as const,
+      densityPreference: 'comfortable' as const,
+      storageRefreshSeq: 0,
+      settings: settingsPayload,
+      onTabChange,
+      onSettingsUpdated: vi.fn(),
+      onReloadSettings: vi.fn().mockResolvedValue(undefined),
+      onThemePreferenceChange: vi.fn(),
+      onLayoutPreferenceChange: vi.fn(),
+      onDensityPreferenceChange: vi.fn(),
+      onOpenTranscriptSource: vi.fn(),
+      onOpenSummaryRevision: vi.fn(),
+    }
+
+    const { rerender } = render(<SettingsView {...baseProps} activeTab="memory" />)
+
+    expect(await screen.findByText('已配置 3 个')).toBeInTheDocument()
+    const jumpBtn = screen.getByRole('button', { name: /去语音转写管理/ })
+    fireEvent.click(jumpBtn)
+    expect(onTabChange).toHaveBeenCalledWith('audio')
+
+    rerender(<SettingsView {...baseProps} activeTab="audio" />)
+    await waitFor(() => {
+      expect(document.activeElement?.id).toBe('custom-hotword-input')
+    })
   })
 })

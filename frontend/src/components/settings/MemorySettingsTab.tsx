@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowLeft, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import type { BusinessMemoryEntry, BusinessMemorySnapshot } from '../../lib/types'
 import { formatTime } from '../../lib/format'
@@ -8,6 +8,8 @@ import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/
 export interface MemorySettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   effectiveTheme?: 'light' | 'dark'
+  customHotwordCount?: number
+  onOpenCustomHotwords?: () => void
   onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
   onOpenSummaryRevision: (meetingId: string, anchor?: string) => void
 }
@@ -22,6 +24,8 @@ interface HistoryGrantItem {
 export function MemorySettingsTab({
   api,
   effectiveTheme = 'light',
+  customHotwordCount = 0,
+  onOpenCustomHotwords,
   onOpenTranscriptSource,
   onOpenSummaryRevision,
 }: MemorySettingsTabProps) {
@@ -424,6 +428,36 @@ export function MemorySettingsTab({
               查看全部记忆（{entries.length} 条） →
             </button>
           </div>
+
+          {onOpenCustomHotwords && (
+            <div
+              id="memory-hotwords-bridge"
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-medium text-[var(--text)]">
+                    本机常驻专名热词
+                  </span>
+                  <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--muted)] mono-num">
+                    {customHotwordCount > 0 ? `已配置 ${customHotwordCount} 个` : '未配置'}
+                  </span>
+                </div>
+                <p className="text-[12px] text-[var(--muted)] mt-0.5">
+                  独立于上方业务记忆开关，仅存本机私有配置，始终优先用于语音识别热词与纪要专名纠偏。
+                </p>
+              </div>
+              <button
+                id="open-custom-hotwords-from-memory"
+                type="button"
+                onClick={onOpenCustomHotwords}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--hover)] transition shrink-0 cursor-pointer"
+              >
+                <span>去语音转写管理</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Learning records (from explicit jobs or sources[]) */}
           {((snap?.jobs?.length ?? 0) > 0 || sourceJobs.length > 0) && (
