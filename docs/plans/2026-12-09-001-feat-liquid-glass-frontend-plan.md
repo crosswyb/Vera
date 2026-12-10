@@ -1,6 +1,6 @@
 # Vera Liquid Glass Frontend Migration Plan (Path B)
 
-> Branch: `feat/liquid-glass-frontend`  
+> Branch: `feat/liquid-glass-frontend`
 > Base Commit: `4a5b96f` (PR #43 `feat/qwen3-local-asr`)
 
 ## 1. Decision & Gate Verification
