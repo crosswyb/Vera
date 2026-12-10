@@ -94,9 +94,15 @@ export function Sidebar({
   onOpenImportAudio,
 }: SidebarProps) {
   const activeMeetings = meetings.filter((m) => m.state === 'active')
-  const liveMeeting = activeMeetings[0] ?? null
+  const liveMeeting =
+    activeMeetings.find((m) => m.id === nativeState?.meetingId) ?? activeMeetings[0] ?? null
   const bgRec = nativeState?.backgroundRecording
   const bgMeeting = bgRec?.meetingId ? meetings.find((m) => m.id === bgRec.meetingId) : null
+  const showSeparateBgBanner = Boolean(
+    bgRec &&
+      !(route === 'meeting' && bgRec.meetingId === activeMeetingId) &&
+      bgRec.meetingId !== liveMeeting?.id,
+  )
 
   const recentMeetings = recentIds
     .map((id) => meetings.find((m) => m.id === id))
@@ -293,8 +299,8 @@ export function Sidebar({
           </div>
         )}
 
-        {/* Background recording banner (when recording another meeting) */}
-        {bgRec && bgRec.meetingId !== activeMeetingId && (
+        {/* Background recording banner (when recording a meeting other than liveMeeting) */}
+        {showSeparateBgBanner && bgRec && (
           <div className="pt-5">
             {!collapsed && (
               <div className="px-2.5 pb-2 text-[12px] font-medium text-[var(--record)]">

@@ -128,7 +128,8 @@ class ArtifactWriter:
         return f"{stamp(meeting['created_at'])}-{safe_name(meeting['title'], 40)}-{meeting['id'][-8:]}"
 
     def document_path(self, meeting, question):
-        return f"{meeting['directory']}/{stamp(question['created_at'])}-{safe_name(question['original_title'])}-{question['id'][-8:]}-v{question['version']}-g{question['generation']}.md"
+        title = question.get("title") or question.get("original_title") or ""
+        return f"{meeting['directory']}/{stamp(question['created_at'])}-{safe_name(title)}-{question['id'][-8:]}-v{question['version']}-g{question['generation']}.md"
 
     def write(self, relative, content, previous_hash=None):
         path = self.path(relative)

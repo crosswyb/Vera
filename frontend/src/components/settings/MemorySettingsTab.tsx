@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowLeft, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import type { BusinessMemoryEntry, BusinessMemorySnapshot } from '../../lib/types'
 import { formatTime } from '../../lib/format'
@@ -8,6 +8,8 @@ import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/
 export interface MemorySettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   effectiveTheme?: 'light' | 'dark'
+  customHotwordCount?: number
+  onOpenCustomHotwords?: () => void
   onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
   onOpenSummaryRevision: (meetingId: string, anchor?: string) => void
 }
@@ -22,6 +24,8 @@ interface HistoryGrantItem {
 export function MemorySettingsTab({
   api,
   effectiveTheme = 'light',
+  customHotwordCount = 0,
+  onOpenCustomHotwords,
   onOpenTranscriptSource,
   onOpenSummaryRevision,
 }: MemorySettingsTabProps) {
@@ -109,6 +113,7 @@ export function MemorySettingsTab({
   }, [derivedProgress?.active, derivedProgress?.paused])
 
   const recipientId = snap?.recipient?.recipient_id || snap?.recipient?.id || historyRecipient.id || ''
+  const recipientMismatch = Boolean(snap?.enabled && snap?.recipient_match === false)
 
   const handleToggleMaster = async (next: boolean) => {
     if (!snap || busy) return
@@ -305,7 +310,7 @@ export function MemorySettingsTab({
         <div className="flex items-center gap-3">
           <span className="text-[12.5px] font-medium text-[var(--body-ink)]">使用记忆</span>
           <Switch
-            checked={Boolean(snap?.enabled)}
+            checked={Boolean(snap?.enabled && !recipientMismatch)}
             disabled={!snap || busy}
             theme={effectiveTheme}
             color={effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'}
@@ -314,6 +319,44 @@ export function MemorySettingsTab({
           />
         </div>
       </div>
+
+      {recipientMismatch && (
+        <div
+          role="alert"
+          className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+        >
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-semibold text-[var(--text)]">
+              当前文字模型尚未授权使用业务记忆
+            </div>
+            <p className="text-[var(--body-ink)] leading-relaxed">
+              文字模型配置已切换，会后自动学习与跨会记忆召回已暂停。确认对当前模型授权后即可恢复学习
+              {(snap?.reauth_candidate_ids?.length ?? 0) > 0
+                ? `（含 ${snap?.reauth_candidate_ids?.length} 场待补学会议）`
+                : ''}
+              。
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void handleToggleMaster(false)}
+              className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+            >
+              停用记忆
+            </button>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => setConfirmMode({ kind: 'enable' })}
+              className="mac-btn-primary !h-[30px] !px-3.5 text-[12px]"
+            >
+              授权当前模型
+            </button>
+          </div>
+        </div>
+      )}
 
       {statusMsg && (
         <p role="status" className="text-[12.5px] text-[var(--body-ink)]">
@@ -424,6 +467,36 @@ export function MemorySettingsTab({
               查看全部记忆（{entries.length} 条） →
             </button>
           </div>
+
+          {onOpenCustomHotwords && (
+            <div
+              id="memory-hotwords-bridge"
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[13px] font-medium text-[var(--text)]">
+                    本机常驻专名热词
+                  </span>
+                  <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--muted)] mono-num">
+                    {customHotwordCount > 0 ? `已配置 ${customHotwordCount} 个` : '未配置'}
+                  </span>
+                </div>
+                <p className="text-[12px] text-[var(--muted)] mt-0.5">
+                  独立于上方业务记忆开关，仅存本机私有配置，始终优先用于语音识别热词与纪要专名纠偏。
+                </p>
+              </div>
+              <button
+                id="open-custom-hotwords-from-memory"
+                type="button"
+                onClick={onOpenCustomHotwords}
+                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--hover)] transition shrink-0 cursor-pointer"
+              >
+                <span>去语音转写管理</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
 
           {/* Learning records (from explicit jobs or sources[]) */}
           {((snap?.jobs?.length ?? 0) > 0 || sourceJobs.length > 0) && (

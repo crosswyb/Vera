@@ -73,7 +73,7 @@ _ROLLING_COLLOQUIAL_SUBSTRINGS = (
 )
 
 
-def _is_valid_rolling_term(term, marker=""):
+def _is_valid_rolling_term(term, marker="", definition=""):
     if not term or term.lower() in _ROLLING_TERM_STOPWORDS:
         return False
     if any(sub in term for sub in _ROLLING_COLLOQUIAL_SUBSTRINGS):
@@ -86,6 +86,16 @@ def _is_valid_rolling_term(term, marker=""):
             return False
         if marker == "意思是" and (len(term) > 6 or "的" in term):
             return False
+    if definition:
+        norm_term = term.strip().lower()
+        norm_def = definition.strip().lower()
+        if norm_def == norm_term:
+            return False
+        if not has_ascii and norm_term in norm_def:
+            residual = re.sub(r"^(?:咱们|我们|这个|那个|所谓)", "", norm_def.replace(norm_term, ""))
+            residual = residual.replace("的", "").strip()
+            if len(residual) <= 3:
+                return False
     return True
 
 
@@ -3152,15 +3162,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         for seg in new_segs:
             txt = (seg.get("text") or "").strip()
             for match in re.finditer(r"([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})\s*(是指|指的是|定义为|全称是|意思是)\s*([^\s，。；！？]{2,24})", txt):
-                term, marker = match.group(1).strip(), match.group(2)
-                if not _is_valid_rolling_term(term, marker):
+                term, marker, definition = match.group(1).strip(), match.group(2), match.group(3).strip()
+                if not _is_valid_rolling_term(term, marker, definition):
                     continue
-                terms[term] = match.group(3)
+                terms[term] = definition
             for match in re.finditer(r"([^\s，。；！？]{2,14})(?:简称|缩写为)\s*([A-Za-z\u4e00-\u9fff][A-Za-z0-9_\u4e00-\u9fff-]{1,15})", txt):
-                term = match.group(2).strip()
-                if not _is_valid_rolling_term(term):
+                term, definition = match.group(2).strip(), match.group(1).strip()
+                if not _is_valid_rolling_term(term, definition=definition):
                     continue
-                terms[term] = match.group(1)
+                terms[term] = definition
             if any(marker in txt for marker in ("决定", "确定在", "定在", "最终采用", "结论是", "确认使用")):
                 conclusions.append(txt[:90])
         for action in actions:

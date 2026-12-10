@@ -594,6 +594,7 @@ export interface ServiceSettingsResponse {
     live_provider?: string
     file_provider?: string
     fallback_to_apple?: boolean
+    custom_hotwords?: string[]
     providers?: Record<string, {
       base_url?: string
       live_model?: string
@@ -726,6 +727,7 @@ export interface BusinessMemorySnapshot {
   realtime?: boolean
   history?: boolean
   recipient_match?: boolean
+  reauth_candidate_ids?: string[]
   learning_consent?: boolean
   learning_paused?: boolean
   quality_trial?: boolean
@@ -742,6 +744,7 @@ export interface BusinessMemorySnapshot {
     excluded?: boolean
     eligible?: boolean
     words?: number
+    transcript_chars?: number
     status?: string
     state?: string
     error?: string | null
@@ -750,7 +753,7 @@ export interface BusinessMemorySnapshot {
     review_completed?: number
     created_at?: number
   }>
-  meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; status?: string; created_at?: number; words?: number }>
+  meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; status?: string; created_at?: number; words?: number; transcript_chars?: number }>
   jobs?: Array<{ id: string; meeting_id?: string; meeting_title?: string; status?: string; state?: string; error?: string; created_at?: number; retryable?: boolean; partial?: boolean }>
   progress?: {
     active?: boolean

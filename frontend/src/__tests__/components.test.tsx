@@ -3,11 +3,17 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
+import { Sidebar } from '../components/layout/Sidebar'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
-import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
+import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
+import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
+import {
+  resolveBackgroundLiveMeeting,
+  shouldPromptSwitchMeeting,
+} from '../lib/navigation'
 import type {
   MeetingRecord,
   MeetingSnapshot,
@@ -181,6 +187,26 @@ function buildMeetingViewProps(
     ...overrides,
   }
 }
+
+vi.mock('../components/liquid-glass/controls/Switch', () => ({
+  Switch: ({
+    checked,
+    disabled,
+    onChange,
+  }: {
+    checked?: boolean
+    disabled?: boolean
+    onChange?: (next: boolean) => void
+  }) => (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      disabled={disabled}
+      onClick={() => onChange?.(!checked)}
+    />
+  ),
+}))
 
 describe('MeetingFilesPane business invariants', () => {
   it('shows manual 合成完整音频 button for legacy dual-track meeting and triggers POST callback', async () => {
@@ -847,5 +873,320 @@ describe('Audio-file import startup race fence and MeetingView lifecycle parity'
       window.__ZSJH_NATIVE__ = previousNative
       window.webkit = previousWebkit
     }
+  })
+})
+
+describe('Read-only browsing of ended meetings during active capture', () => {
+  const meetings: MeetingRecord[] = [
+    { id: 'm-live-1', title: '产品周例会', state: 'active', created_at: 1_765_000_000 },
+    { id: 'm-live-2', title: '临时并行会议', state: 'active', created_at: 1_765_000_100 },
+    { id: 'm-ended-1', title: '上周架构评审', state: 'ended', created_at: 1_764_900_000 },
+  ]
+  const liveNativeState: NativeState = {
+    ready: true,
+    captureState: 'listening',
+    meetingId: 'm-live-1',
+    status: '正在录音',
+    backgroundRecording: {
+      meetingId: 'm-live-1',
+      captureState: 'listening',
+      status: '正在录音',
+      elapsed: '12:34',
+    },
+  }
+
+  it('allows zero-pause navigation to ended meetings while still guarding switches to another active meeting', () => {
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-ended-1',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(false)
+
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-live-2',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(true)
+
+    expect(
+      shouldPromptSwitchMeeting({
+        nextRoute: 'meeting',
+        targetMeetingId: 'm-live-1',
+        nativeState: liveNativeState,
+        meetings,
+      }),
+    ).toBe(false)
+  })
+
+  it('shows background live status banner on viewed ended meeting without leaking live stop/end controls or duplicating sidebar cards', () => {
+    const bgInfo = resolveBackgroundLiveMeeting({
+      meetings,
+      nativeState: liveNativeState,
+      viewedMeetingId: 'm-ended-1',
+    })
+    expect(bgInfo).toEqual({
+      id: 'm-live-1',
+      title: '产品周例会',
+      elapsed: '12:34',
+      captureState: 'listening',
+    })
+
+    const onReturn = vi.fn()
+    render(
+      <MeetingView
+        snapshot={{
+          meeting: meetings[2],
+          segments: [],
+          questions: [],
+          documents: [],
+        }}
+        loading={false}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={liveNativeState}
+        backgroundLiveMeeting={bgInfo}
+        onReturnToLiveMeeting={onReturn}
+        layout="b"
+        effectiveTheme="light"
+        serverOffsetMs={0}
+        nowMs={1_765_000_800_000}
+        meetingTab="summary"
+        detailTab="answer"
+        queueFilter="all"
+        selectedQuestionId={null}
+        selectedDocContent={null}
+        selectedDocLoading={false}
+        summaryContent="# 历史纪要正文"
+        summaryLoading={false}
+        filePreviewKind={null}
+        filePreviewContent={null}
+        filePreviewLoading={false}
+        segments={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest={true}
+        focusedSegmentId={null}
+        fullSearchOpen={false}
+        searchQuery=""
+        searchFilter="all"
+        searchResult={null}
+        searchLoading={false}
+        syncStatus="已同步"
+        onMeetingTabChange={vi.fn()}
+        onDetailTabChange={vi.fn()}
+        onQueueFilterChange={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        onFollowLatestChange={vi.fn()}
+        onLoadOlderSegments={vi.fn()}
+        onReturnToLatestSegments={vi.fn()}
+        onInspectSegment={vi.fn()}
+        onInspectSegmentById={vi.fn()}
+        onLocateSegment={vi.fn()}
+        onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+        onOpenQuestionDialog={vi.fn()}
+        onOpenPublicQueryDialog={vi.fn()}
+        onQuestionAction={vi.fn().mockResolvedValue(undefined)}
+        onMemoryEntryAction={vi.fn().mockResolvedValue(undefined)}
+        onStartListening={vi.fn()}
+        onStopListening={vi.fn()}
+        onToggleResearchAutomation={vi.fn().mockResolvedValue(undefined)}
+        onRetryCoordinator={vi.fn().mockResolvedValue(undefined)}
+        onDetectionTaskAction={vi.fn().mockResolvedValue(undefined)}
+        onRunDemo={vi.fn().mockResolvedValue(undefined)}
+        onRevokeSpeech={vi.fn().mockResolvedValue(undefined)}
+        onOpenPermissionsDialog={vi.fn()}
+        onOpenMeetingInfoDialog={vi.fn()}
+        onOpenActivityDialog={vi.fn()}
+        onOpenEndMeetingDialog={vi.fn()}
+        onOpenSummaryRevisionDialog={vi.fn()}
+        onOpenSummaryFeedbackDialog={vi.fn()}
+        onOpenMeetingFolder={vi.fn()}
+        onOpenAudioSettings={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenFilePreview={vi.fn().mockResolvedValue(undefined)}
+        onCloseFilePreview={vi.fn()}
+        onDownloadTranscript={vi.fn().mockResolvedValue(undefined)}
+        onRetryArchive={vi.fn().mockResolvedValue(undefined)}
+        onRegenerateSummary={vi.fn().mockResolvedValue(undefined)}
+        onMergeAudio={vi.fn().mockResolvedValue(undefined)}
+        onOpenRecording={vi.fn()}
+        onRetranscribeRecording={vi.fn()}
+        onContinueImport={vi.fn()}
+        onRestartImport={vi.fn()}
+        onSearchFilterChange={vi.fn()}
+        onLoadMoreSearch={vi.fn()}
+        onCloseFullSearch={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText(/「产品周例会」正在后台持续收听/)).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /暂停收听/ })).toBeNull()
+    expect(screen.queryByRole('button', { name: '结束会议' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '返回进行中会议' }))
+    expect(onReturn).toHaveBeenCalledWith('m-live-1')
+
+    const onNav = vi.fn()
+    render(
+      <Sidebar
+        collapsed={false}
+        onToggleCollapsed={vi.fn()}
+        route="meeting"
+        activeMeetingId="m-ended-1"
+        isOwner={true}
+        appVersion="0.2.3 build 72"
+        meetings={meetings}
+        recentIds={['m-ended-1']}
+        nativeState={liveNativeState}
+        serverOffsetMs={0}
+        nowMs={1_765_000_800_000}
+        onNavigate={onNav}
+        onOpenNewMeeting={vi.fn()}
+        onOpenImportAudio={vi.fn()}
+      />,
+    )
+
+    expect(screen.getByText('当前会议')).toBeInTheDocument()
+    expect(screen.queryByText('后台录音')).toBeNull()
+  })
+})
+
+describe('AudioSettingsTab local resident custom hotwords (V-27)', () => {
+  it('parses multi-delimiter terms, extracts arrow canonical targets, deduplicates, and rejects invalid tokens', () => {
+    const parsed = parseCustomHotwordInput(
+      '梧桐平台、吴桐平台 -> 梧桐平台，青松专项; Neo4j\nneo4j, 单, 括号(错误)',
+      ['已有专名'],
+    )
+    expect(parsed.next).toEqual(['已有专名', '梧桐平台', '青松专项', 'Neo4j'])
+    expect(parsed.addedCount).toBe(3)
+    expect(parsed.invalid).toEqual(['单', '括号(错误)'])
+    expect(parsed.overLimit).toBe(false)
+  })
+
+  it('auto-commits pending input and saves custom_hotwords via PUT /live/v2/settings/speech', async () => {
+    const initialSettings: ServiceSettingsResponse = {
+      revision: 4,
+      editable: true,
+      speech: {
+        live_provider: 'qwen_local',
+        file_provider: 'qwen_local',
+        fallback_to_apple: true,
+        custom_hotwords: ['梧桐平台'],
+      },
+    }
+    const nativeState: NativeState = {
+      ready: true,
+      modelState: 'installed',
+      fileModelState: 'installed',
+      qwenModel: { status: 'installed', supportedArchitecture: true },
+    }
+    const calls: Array<{ path: string; opts?: { method?: string; body?: Record<string, unknown> } }> = []
+    const api = vi.fn(async (path: string, opts?: unknown) => {
+      const typedOpts = opts as { method?: string; body?: Record<string, unknown> } | undefined
+      calls.push({ path, opts: typedOpts })
+      return {
+        ...initialSettings,
+        revision: 5,
+        speech: {
+          ...initialSettings.speech,
+          custom_hotwords: (typedOpts?.body?.custom_hotwords as string[]) ?? [],
+        },
+      }
+    })
+    const onSettingsUpdated = vi.fn()
+
+    render(
+      <AudioSettingsTab
+        api={api as never}
+        settings={initialSettings}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={nativeState}
+        onSettingsUpdated={onSettingsUpdated}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText('本机常驻专名热词')).toBeInTheDocument()
+    expect(screen.getByText('梧桐平台')).toBeInTheDocument()
+
+    // Type multi-term input and click 保存热词 directly without clicking 添加 first
+    const input = screen.getByLabelText('添加常驻专名热词')
+    fireEvent.change(input, { target: { value: '青松专项、Neo4j' } })
+    const saveHotwordsBtn = screen.getByRole('button', { name: '保存热词' })
+    expect(saveHotwordsBtn).toBeEnabled()
+    fireEvent.click(saveHotwordsBtn)
+
+    await waitFor(() => expect(onSettingsUpdated).toHaveBeenCalledTimes(1))
+    expect(calls).toHaveLength(1)
+    expect(calls[0].path).toBe('/live/v2/settings/speech')
+    expect(calls[0].opts?.method).toBe('PUT')
+    expect(calls[0].opts?.body?.custom_hotwords).toEqual(['梧桐平台', '青松专项', 'Neo4j'])
+  })
+
+  it('shows lightweight hotword count bridge in Memory tab and jumps directly to Audio hotwords input', async () => {
+    const settingsPayload: ServiceSettingsResponse = {
+      revision: 2,
+      editable: true,
+      speech: {
+        live_provider: 'qwen_local',
+        file_provider: 'qwen_local',
+        fallback_to_apple: true,
+        custom_hotwords: ['梧桐平台', '青松专项', 'Neo4j'],
+      },
+    }
+    const api = vi.fn(async (path: string) => {
+      if (path === '/live/v2/settings/business-memory') {
+        return { enabled: false, entries: [], sources: [], meetings: [] }
+      }
+      if (path === '/live/v2/settings/memory/history') {
+        return { meetings: [] }
+      }
+      return {}
+    })
+    const onTabChange = vi.fn()
+    const baseProps = {
+      api: api as never,
+      isOwner: true,
+      nativeAvailable: true,
+      nativeState: {
+        ready: true,
+        modelState: 'installed',
+        fileModelState: 'installed',
+        qwenModel: { status: 'installed', supportedArchitecture: true },
+      } as NativeState,
+      effectiveTheme: 'light' as const,
+      themePreference: 'system' as const,
+      layoutPreference: 'a' as const,
+      densityPreference: 'comfortable' as const,
+      storageRefreshSeq: 0,
+      settings: settingsPayload,
+      onTabChange,
+      onSettingsUpdated: vi.fn(),
+      onReloadSettings: vi.fn().mockResolvedValue(undefined),
+      onThemePreferenceChange: vi.fn(),
+      onLayoutPreferenceChange: vi.fn(),
+      onDensityPreferenceChange: vi.fn(),
+      onOpenTranscriptSource: vi.fn(),
+      onOpenSummaryRevision: vi.fn(),
+    }
+
+    const { rerender } = render(<SettingsView {...baseProps} activeTab="memory" />)
+
+    expect(await screen.findByText('已配置 3 个')).toBeInTheDocument()
+    const jumpBtn = screen.getByRole('button', { name: /去语音转写管理/ })
+    fireEvent.click(jumpBtn)
+    expect(onTabChange).toHaveBeenCalledWith('audio')
+
+    rerender(<SettingsView {...baseProps} activeTab="audio" />)
+    await waitFor(() => {
+      expect(document.activeElement?.id).toBe('custom-hotword-input')
+    })
   })
 })
