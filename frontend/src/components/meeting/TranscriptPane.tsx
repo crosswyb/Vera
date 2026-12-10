@@ -27,6 +27,7 @@ export interface TranscriptPaneProps {
   focusedSegmentId: string | null
   selectedQuestionId: string | null
   isListening: boolean
+  isImporting?: boolean
   onFollowLatestChange: (follow: boolean) => void
   onLoadOlder: () => void
   onReturnToLatest: () => void
@@ -48,6 +49,7 @@ export function TranscriptPane({
   focusedSegmentId,
   selectedQuestionId,
   isListening,
+  isImporting = false,
   onFollowLatestChange,
   onLoadOlder,
   onReturnToLatest,
@@ -126,7 +128,15 @@ export function TranscriptPane({
       <div className="h-12 px-5 border-b border-[var(--line)] flex items-center justify-between gap-3 shrink-0 bg-[var(--surface)]">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="text-[13px] font-medium text-[var(--muted)] shrink-0">
-            {isListening ? '正在实时转写' : isEnded ? '会议已结束' : '等待收听'}
+            {isListening
+              ? '正在实时转写'
+              : isImporting
+                ? '转写逐段更新'
+                : isEnded
+                  ? '会议已结束'
+                  : meeting.input_kind === 'audio_file'
+                    ? '等待音频转写'
+                    : '等待收听'}
           </span>
           {(hasMoreOlder || showingOlderPage) && (
             <div className="flex items-center gap-2">
@@ -182,7 +192,11 @@ export function TranscriptPane({
             <p className="text-[13px] text-[var(--muted)]">
               {isEnded
                 ? '本场会议未记录到转写发言。'
-                : '点击上方「开始收听」采集会议声音，或在下方直接补充讨论内容。'}
+                : meeting.input_kind === 'audio_file'
+                  ? isImporting
+                    ? '正在识别音频，转写结果会逐段出现在这里。'
+                    : '暂未识别到转写发言，可在上方选择音频导入或在下方手动补充。'
+                  : '点击上方「开始收听」采集会议声音，或在下方直接补充讨论内容。'}
             </p>
           </div>
         ) : (

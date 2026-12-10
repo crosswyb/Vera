@@ -49,6 +49,30 @@ import {
   summaryStateLabel,
 } from '../../lib/format'
 
+const AUDIO_IMPORT_STATE_LABELS: Record<string, string> = {
+  processing: '正在转写',
+  importing: '正在转写',
+  running: '正在转写',
+  paused: '导入已暂停',
+  completed: '转写完成',
+  cancelled: '导入已停止',
+  failed: '导入失败',
+  interrupted: '导入已中断',
+}
+
+const ACTIVE_IMPORT_STATES = new Set(['processing', 'importing', 'running'])
+const VISIBLE_IMPORT_BANNER_STATES = new Set([
+  'processing',
+  'importing',
+  'running',
+  'paused',
+  'failed',
+  'cancelled',
+  'interrupted',
+])
+const RESUMABLE_IMPORT_STATES = new Set(['failed', 'cancelled', 'interrupted'])
+const CLOUD_RESUMABLE_PROVIDERS = new Set(['dashscope', 'deepseek'])
+
 export interface MeetingViewProps {
   snapshot: MeetingSnapshot | null
   loading: boolean
@@ -56,6 +80,7 @@ export interface MeetingViewProps {
   nativeAvailable: boolean
   nativeState: NativeState | null
   liveSpeechProvider?: string
+  fileSpeechProvider?: string
   layout: LayoutPreference
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
@@ -120,6 +145,8 @@ export interface MeetingViewProps {
   onOpenSummaryFeedbackDialog: () => void
   onOpenMeetingFolder: () => void
   onOpenAudioSettings: () => void
+  onOpenMicrophoneSettings?: () => void
+  onOpenSystemAudioSettings?: () => void
   onOpenSettings: () => void
   onOpenFilePreview: (kind: 'transcript' | 'summary') => Promise<void>
   onCloseFilePreview: () => void
@@ -144,6 +171,7 @@ export function MeetingView(props: MeetingViewProps) {
     nativeAvailable,
     nativeState,
     liveSpeechProvider = 'apple_local',
+    fileSpeechProvider = 'apple_local',
     layout,
     effectiveTheme,
     serverOffsetMs,
@@ -187,10 +215,17 @@ export function MeetingView(props: MeetingViewProps) {
   const { meeting, questions, documents } = snapshot
   const isEnded = meeting.state === 'ended'
   const isSynthetic = meeting.data_scope === 'synthetic'
-  const isListeningThis =
-    nativeState?.captureState === 'listening' && nativeState?.meetingId === meeting.id
-  const isStartingThis =
-    nativeState?.captureState === 'starting' && nativeState?.meetingId === meeting.id
+  const isAudioFileMeeting = meeting.input_kind === 'audio_file'
+  const isBoundToNative = nativeState?.meetingId === meeting.id
+  const isListeningThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'listening'
+  const isStartingThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'starting'
+  const isStoppingImportThis =
+    isBoundToNative &&
+    nativeState?.captureState === 'stopping' &&
+    (isAudioFileMeeting || nativeState?.inputKind === 'audio_file')
+  const isImportingThis =
+    isBoundToNative && (nativeState?.captureState === 'importing' || isStoppingImportThis)
+
   const qwenStatus = nativeState?.qwenModel?.status || 'unknown'
   const qwenUnsupported =
     qwenStatus === 'unsupported' || nativeState?.qwenModel?.supportedArchitecture === false
@@ -229,10 +264,92 @@ export function MeetingView(props: MeetingViewProps) {
   const detectionTasks = (snapshot.detection_tasks ?? []).filter(
     (t) => t.state !== 'dismissed' && t.state !== 'resolved' && t.state !== 'completed',
   )
-  const audioImport = meeting.audio_import || meeting.audio_retranscription
-  const showImportProgress = Boolean(
-    audioImport && ['running', 'importing', 'paused', 'failed', 'cancelled'].includes(audioImport.state || ''),
+
+  const activeRetranscription =
+    meeting.audio_retranscription &&
+    VISIBLE_IMPORT_BANNER_STATES.has(meeting.audio_retranscription.state || '')
+      ? meeting.audio_retranscription
+      : null
+  const audioImport = activeRetranscription || meeting.audio_import || meeting.audio_retranscription
+  const isRetranscriptionJob = Boolean(activeRetranscription && audioImport === activeRetranscription)
+  const importState = audioImport?.state || ''
+  const importStateLabel = AUDIO_IMPORT_STATE_LABELS[importState] || '等待导入'
+  const showImportProgress = Boolean(audioImport && VISIBLE_IMPORT_BANNER_STATES.has(importState))
+
+  const importDurationMs =
+    typeof audioImport?.duration_ms === 'number' && audioImport.duration_ms > 0
+      ? audioImport.duration_ms
+      : 0
+  const importProcessedMs =
+    typeof audioImport?.processed_ms === 'number' && audioImport.processed_ms >= 0
+      ? Math.min(importDurationMs || audioImport.processed_ms, audioImport.processed_ms)
+      : 0
+  const computedImportRatio =
+    typeof audioImport?.progress === 'number' && Number.isFinite(audioImport.progress)
+      ? Math.min(1, Math.max(0, audioImport.progress))
+      : importDurationMs > 0
+        ? Math.min(1, Math.max(0, importProcessedMs / importDurationMs))
+        : null
+  const importPercent =
+    computedImportRatio !== null ? Math.round(computedImportRatio * 100) : null
+  const hasSavedFileRecording = Boolean(
+    audioImport?.original_state === 'saved' ||
+      (meeting.recordings ?? []).some(
+        (rec) =>
+          rec.source === 'file' &&
+          (rec.state === 'saved' || rec.state === 'partial') &&
+          (!audioImport?.import_id || !rec.epoch || rec.epoch === audioImport.import_id),
+      ),
   )
+  const canResumeImport =
+    typeof audioImport?.can_resume === 'boolean'
+      ? audioImport.can_resume
+      : Boolean(
+          isAudioFileMeeting &&
+            !isEnded &&
+            !isRetranscriptionJob &&
+            !isBoundToNative &&
+            audioImport &&
+            RESUMABLE_IMPORT_STATES.has(importState) &&
+            CLOUD_RESUMABLE_PROVIDERS.has(audioImport.provider || '') &&
+            hasSavedFileRecording,
+        )
+  const resumeBreakpointMs = audioImport?.failed_at_ms ?? audioImport?.processed_ms ?? 0
+  const importErrorMessage = audioImport?.error || audioImport?.last_error || ''
+  const effectiveFileProvider = audioImport?.provider || fileSpeechProvider
+
+  const errorBelongsToOtherMeeting = Boolean(
+    (nativeState?.captureFinishMeetingId && nativeState.captureFinishMeetingId !== meeting.id) ||
+      (nativeState?.meetingId && nativeState.meetingId !== meeting.id),
+  )
+  const nativeErrorTargetsThisMeeting = Boolean(
+    nativeState?.captureState === 'error' &&
+      !errorBelongsToOtherMeeting &&
+      (nativeState.captureFinishMeetingId === meeting.id ||
+        nativeState.meetingId === meeting.id ||
+        (isAudioFileMeeting && !audioImport)),
+  )
+  const preRegistrationImportError =
+    isAudioFileMeeting && !isEnded && !audioImport && !isImportingThis && !errorBelongsToOtherMeeting
+      ? (nativeErrorTargetsThisMeeting && (nativeState?.audioFileError || nativeState?.status)) ||
+        nativeState?.audioFileError ||
+        ''
+      : ''
+  const showUnstartedImportNotice =
+    isAudioFileMeeting && !isEnded && !isSynthetic && !audioImport && !isImportingThis
+  const showLiveNativeError =
+    !isAudioFileMeeting &&
+    !isEnded &&
+    !isSynthetic &&
+    Boolean(
+      nativeState?.captureState === 'error' &&
+        (nativeState.captureFinishMeetingId === meeting.id || nativeState.meetingId === meeting.id),
+    )
+  const liveNativeErrorText =
+    nativeState?.captureProblem ||
+    nativeState?.status ||
+    '音频收听未能正常启动或已中断，请检查音源与系统权限后重试。'
+
   const showResearchWarning = Boolean(
     !isEnded &&
       !isSynthetic &&
@@ -313,16 +430,31 @@ export function MeetingView(props: MeetingViewProps) {
                 </span>
               </>
             )}
-            {nativeState?.audioSource && !isEnded && (
+            {isAudioFileMeeting ? (
               <>
                 <span>·</span>
-                <span>{SPEECH_SOURCE_LABELS[nativeState.audioSource] || nativeState.audioSource}</span>
+                <span>{SPEECH_SOURCE_LABELS.file}</span>
+                {!isSynthetic && effectiveFileProvider && (
+                  <>
+                    <span>·</span>
+                    <span>{SPEECH_PROVIDER_LABELS[effectiveFileProvider] || effectiveFileProvider}</span>
+                  </>
+                )}
               </>
-            )}
-            {!isEnded && !isSynthetic && (
+            ) : (
               <>
-                <span>·</span>
-                <span>{SPEECH_PROVIDER_LABELS[liveSpeechProvider] || liveSpeechProvider}</span>
+                {nativeState?.audioSource && !isEnded && (
+                  <>
+                    <span>·</span>
+                    <span>{SPEECH_SOURCE_LABELS[nativeState.audioSource] || nativeState.audioSource}</span>
+                  </>
+                )}
+                {!isEnded && !isSynthetic && (
+                  <>
+                    <span>·</span>
+                    <span>{SPEECH_PROVIDER_LABELS[liveSpeechProvider] || liveSpeechProvider}</span>
+                  </>
+                )}
               </>
             )}
           </div>
@@ -331,7 +463,28 @@ export function MeetingView(props: MeetingViewProps) {
         {/* Right Tahoe toolbar controls (32px uniform height tier) */}
         <div className="flex items-center gap-2 shrink-0">
           {!isEnded && !isSynthetic && (
-            isListeningThis ? (
+            isAudioFileMeeting ? (
+              isImportingThis ? (
+                <button
+                  type="button"
+                  disabled={isStoppingImportThis}
+                  onClick={props.onStopListening}
+                  className="mac-btn-primary"
+                >
+                  <Pause className="w-3.5 h-3.5" />
+                  <span>{isStoppingImportThis ? '正在停止导入…' : '停止导入'}</span>
+                </button>
+              ) : !audioImport ? (
+                <button
+                  type="button"
+                  onClick={props.onRestartImport}
+                  className="mac-btn-primary"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  <span>选择音频导入</span>
+                </button>
+              ) : null
+            ) : isListeningThis ? (
               <button
                 type="button"
                 onClick={props.onStopListening}
@@ -443,43 +596,77 @@ export function MeetingView(props: MeetingViewProps) {
         {showImportProgress && audioImport && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <div className="space-y-1 min-w-0 flex-1">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="font-medium text-[var(--text)] truncate">
-                  音频导入：{audioImport.file_name || '录音文件'}
+                  {isRetranscriptionJob ? '重新转写' : '音频导入'}：{audioImport.file_name || '录音文件'}
+                  {' · '}
+                  {importStateLabel}
                 </span>
                 <span className="text-[var(--muted)] mono-num">
-                  {typeof audioImport.progress === 'number'
-                    ? `${Math.round(audioImport.progress * 100)}%`
-                    : audioImport.state}
+                  {importDurationMs > 0
+                    ? `${audioTime(importProcessedMs)} / ${audioTime(importDurationMs)}${
+                        importPercent !== null ? `（${importPercent}%）` : ''
+                      }`
+                    : importPercent !== null
+                      ? `${importPercent}%`
+                      : importStateLabel}
                 </span>
               </div>
               <div className="h-1.5 rounded-full bg-[var(--line)] overflow-hidden">
                 <div
-                  className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-200"
+                  className={`h-full rounded-full transition-[width] duration-200 ${
+                    RESUMABLE_IMPORT_STATES.has(importState)
+                      ? 'bg-[var(--danger)]'
+                      : 'bg-[var(--accent)]'
+                  }`}
                   style={{
-                    width: `${Math.min(100, Math.max(4, Math.round((audioImport.progress ?? 0) * 100)))}%`,
+                    width: `${Math.min(100, Math.max(ACTIVE_IMPORT_STATES.has(importState) ? 4 : 0, importPercent ?? 0))}%`,
                   }}
                 />
               </div>
-              {audioImport.error && <p className="text-[var(--danger)]">{audioImport.error}</p>}
+              {importErrorMessage && (
+                <p className="text-[var(--danger)]">
+                  {importErrorMessage}
+                  {typeof audioImport.failed_at_ms === 'number' && audioImport.failed_at_ms > 0
+                    ? `（中断位置 ${audioTime(audioImport.failed_at_ms)}）`
+                    : ''}
+                </p>
+              )}
             </div>
             <div className="flex items-center gap-2 shrink-0">
-              {audioImport.can_resume && (
+              {ACTIVE_IMPORT_STATES.has(importState) && isImportingThis ? (
                 <button
                   type="button"
-                  onClick={props.onContinueImport}
-                  className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
+                  disabled={isStoppingImportThis}
+                  onClick={props.onStopListening}
+                  className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
                 >
-                  继续导入
+                  {isStoppingImportThis ? '正在停止…' : '停止导入'}
                 </button>
+              ) : (
+                <>
+                  {canResumeImport && (
+                    <button
+                      type="button"
+                      onClick={props.onContinueImport}
+                      className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
+                    >
+                      {resumeBreakpointMs > 0
+                        ? `继续导入（从 ${audioTime(resumeBreakpointMs)}）`
+                        : '继续导入'}
+                    </button>
+                  )}
+                  {!ACTIVE_IMPORT_STATES.has(importState) && (
+                    <button
+                      type="button"
+                      onClick={props.onRestartImport}
+                      className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
+                    >
+                      重新选择音频
+                    </button>
+                  )}
+                </>
               )}
-              <button
-                type="button"
-                onClick={props.onRestartImport}
-                className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
-              >
-                重新选择音频
-              </button>
               <button
                 type="button"
                 onClick={() => void props.onDownloadTranscript()}
@@ -487,6 +674,79 @@ export function MeetingView(props: MeetingViewProps) {
               >
                 <Download className="w-3.5 h-3.5" />
                 导出转写
+              </button>
+            </div>
+          </div>
+        )}
+
+        {showUnstartedImportNotice && (
+          <div
+            className={`rounded-xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px] ${
+              preRegistrationImportError
+                ? 'border border-[var(--danger-line)] bg-[var(--danger-bg)]'
+                : 'border border-[var(--line)] bg-[var(--panel)]'
+            }`}
+          >
+            <span
+              className={`inline-flex items-center gap-1.5 ${
+                preRegistrationImportError ? 'text-[var(--danger)]' : 'text-[var(--body-ink)]'
+              }`}
+            >
+              {preRegistrationImportError && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+              {preRegistrationImportError || '尚未启动音频转写，请选择录音文件开始导入。'}
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={props.onRestartImport}
+                className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
+              >
+                {preRegistrationImportError ? '重新选择音频' : '选择音频导入'}
+              </button>
+              {preRegistrationImportError && (
+                <button
+                  type="button"
+                  onClick={props.onOpenAudioSettings}
+                  className="text-[var(--body-ink)] hover:underline text-[12px]"
+                >
+                  检查语音设置
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {showLiveNativeError && (
+          <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
+            <span className="text-[var(--danger)] inline-flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              {liveNativeErrorText}
+            </span>
+            <div className="flex items-center gap-2 shrink-0 text-[12px]">
+              {nativeState?.captureProblemCode === 'microphone_denied' && props.onOpenMicrophoneSettings && (
+                <button
+                  type="button"
+                  onClick={props.onOpenMicrophoneSettings}
+                  className="font-medium text-[var(--danger)] hover:underline"
+                >
+                  打开麦克风权限设置
+                </button>
+              )}
+              {nativeState?.captureProblemCode === 'system_audio_denied' && props.onOpenSystemAudioSettings && (
+                <button
+                  type="button"
+                  onClick={props.onOpenSystemAudioSettings}
+                  className="font-medium text-[var(--danger)] hover:underline"
+                >
+                  打开系统音频权限设置
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={props.onOpenAudioSettings}
+                className="text-[var(--body-ink)] hover:underline"
+              >
+                语音设置
               </button>
             </div>
           </div>
@@ -756,6 +1016,7 @@ export function MeetingView(props: MeetingViewProps) {
               focusedSegmentId={focusedSegmentId}
               selectedQuestionId={selectedQuestionId}
               isListening={isListeningThis}
+              isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
               onFollowLatestChange={props.onFollowLatestChange}
               onLoadOlder={props.onLoadOlderSegments}
               onReturnToLatest={props.onReturnToLatestSegments}

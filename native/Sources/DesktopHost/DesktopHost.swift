@@ -1549,6 +1549,49 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return id
     }
 
+    private func resolveStartupSelectedMeeting(
+        expected: String,
+        mismatchMessage: String,
+        pollInterval: Duration = .milliseconds(25),
+        timeout: Duration = .milliseconds(750),
+        readSelection: () async throws -> String
+    ) async throws -> String {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        var lastError: Error?
+        while !Task.isCancelled {
+            do {
+                let current = try await readSelection()
+                if current == expected {
+                    return current
+                }
+                lastError = DesktopError(message: mismatchMessage)
+            } catch {
+                lastError = error
+            }
+            guard ContinuousClock.now < deadline else { break }
+            try await Task.sleep(for: pollInterval)
+        }
+        try Task.checkCancellation()
+        throw lastError ?? DesktopError(message: mismatchMessage)
+    }
+
+    private func awaitSelectedMeeting(expected: String, mismatchMessage: String) async throws -> String {
+        guard pageLoaded, isWorkbench(webView?.url) else {
+            throw DesktopError(message: "请等待会议页面完成连接。")
+        }
+        return try await resolveStartupSelectedMeeting(expected: expected, mismatchMessage: mismatchMessage) { [self] in
+            try await selectedMeeting()
+        }
+    }
+
+    private func recordUnregisteredFileImportFailure(meeting: String, message: String) {
+        captureFinish = "failed"
+        captureFinishMeetingId = meeting
+        selectedAudioError = message
+        captureState = "error"
+        status = "导入失败：" + message
+    }
+
     private func request(_ path: String, body: Data? = nil, method: String? = nil, owner: Bool = false,
                          speech: Bool = false) async throws -> Data {
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
@@ -1956,19 +1999,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false) {
-        guard let selection = selectedAudio, selection.id == fileID, (resume || replacing || canImport),
-              activeMeeting == nil, !beginningCapture, !replacing || fileModelState == "installed" || isQwenInstalled else {
-            selectedAudioError = "所选文件转写服务尚未就绪，或当前已有任务。"; publishNativeState(); return
+        guard activeMeeting == nil, !beginningCapture else {
+            selectedAudioError = "请先停止当前收听或导入。"; publishNativeState(); return
         }
+        guard let selection = selectedAudio, selection.id == fileID, (resume || replacing || canImport),
+              !replacing || fileModelState == "installed" || isQwenInstalled else {
+            recordUnregisteredFileImportFailure(meeting: meeting, message: "所选文件转写服务尚未就绪。")
+            publishNativeState()
+            return
+        }
+        selectedAudioError = ""
         beginningCapture = true
         fileTask = Task { [self] in
             var registered = false
+            var preserveSelectedAudio = false
             var epoch = UUID().uuidString
             var startMS = 0
             var revision = 1
             var initialSequence = 0
             do {
-                guard try await selectedMeeting() == meeting else { throw DesktopError(message: "会议已切换，请重新导入。") }
+                _ = try await awaitSelectedMeeting(expected: meeting, mismatchMessage: "会议已切换，请重新导入。")
                 try await validateCaptureMeeting(meeting, inputKind: "audio_file", replacing: replacing)
                 guard hostReady, !quitting, try await selectedMeeting() == meeting, activeMeeting == nil else {
                     throw DesktopError(message: "应用状态已变化，请重新导入。")
@@ -2061,7 +2111,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     try await worker.run(url: destination, meetingID: meeting, epoch: epoch, startMS: startMS, revision: revision)
                 } else if provider == "qwen_local" {
                     guard isQwenInstalled else {
-                        throw DesktopError(message: "尚未安装 Qwen3-ASR 本机高精度模型，请先在设置中下载或导入。")
+                        throw DesktopError(message: "尚未安装 Qwen3-ASR 模型，请先在设置中下载或导入。")
                     }
                     let hotwords = (job["hotwords"] as? [String]) ?? (registeredMeeting["hotwords"] as? [String]) ?? []
                     let localConfig = SpeechSessionConfig.localQwen(
@@ -2095,6 +2145,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
             } catch {
                 let cancelled = error is CancellationError || Task.isCancelled
+                captureFinishMeetingId = meeting
                 if registered, !closing {
                     let message = String(error.localizedDescription.prefix(300))
                     let finish = try? JSONSerialization.data(withJSONObject: ["import_id": epoch,
@@ -2105,12 +2156,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         return (try? await request("/internal/live/v2/meetings/\(meeting)/audio-import/finish", body: finish)) != nil
                     }
                     captureFinish = await save.value ? "with_gaps" : "failed"
+                    captureState = cancelled && captureFinish != "failed" ? "stopped" : "error"
+                    status = cancelled ? "导入已停止，已有转写保留" : "导入失败：" + error.localizedDescription
+                } else if cancelled {
+                    captureState = "stopped"
+                    status = "导入已停止，已有转写保留"
+                } else {
+                    preserveSelectedAudio = true
+                    recordUnregisteredFileImportFailure(meeting: meeting, message: error.localizedDescription)
                 }
-                captureState = cancelled && captureFinish != "failed" ? "stopped" : "error"
-                status = cancelled ? "导入已停止，已有转写保留" : "导入失败：" + error.localizedDescription
             }
             revokeSpeech(); fileLease = nil; fileTranscriber = nil; fileTask = nil; beginningCapture = false
-            activeEpoch = nil; activeMeeting = nil; selectedAudio = nil
+            activeEpoch = nil; activeMeeting = nil
+            if !preserveSelectedAudio { selectedAudio = nil }
             publishNativeState()
         }
     }
@@ -2130,8 +2188,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             defer { beginningCapture = false }
             var unopened: (CaptureEventOutbox.Manifest, URL)?
             do {
-                let meeting = try await selectedMeeting()
-                guard expectedMeeting == nil || expectedMeeting == meeting else { throw DesktopError(message: "会议已切换，请重新开始收听。") }
+                let meeting: String
+                if let expectedMeeting {
+                    meeting = try await awaitSelectedMeeting(expected: expectedMeeting, mismatchMessage: "会议已切换，请重新开始收听。")
+                } else {
+                    meeting = try await selectedMeeting()
+                }
                 try await validateCaptureMeeting(meeting)
                 try await refreshSpeechConfiguration()
                 let provider = speechLiveProvider
@@ -2203,6 +2265,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                        (row["capture_epochs"] as? [String: Any])?[manifest.epoch] == nil {
                         try? FileManager.default.removeItem(at: outbox)
                     } else { _ = try? await drainOutbox(manifest, directory: outbox) }
+                }
+                if let target = unopened?.0.meetingID ?? expectedMeeting {
+                    captureFinish = "failed"
+                    captureFinishMeetingId = target
                 }
                 captureState = "error"; status = error.localizedDescription
             }
@@ -2468,7 +2534,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         let installed = isQwenInstalled
         let alert = NSAlert()
-        alert.messageText = installed ? "移除 Qwen3-ASR 本机高精度模型？" : "清理未完成的模型下载缓存？"
+        alert.messageText = installed ? "移除 Qwen3-ASR 模型？" : "清理未完成的模型下载缓存？"
         alert.informativeText = installed
             ? "将释放约 2.47 GB 磁盘空间。若默认转写方式正在使用该模型，将自动切回 Apple 中文识别；后续可随时重新下载或导入。"
             : "将删除已下载的临时分片文件。"

@@ -192,7 +192,71 @@ extension DesktopController {
         try require(interrupted.activeMeeting == nil && interrupted.captureFinish == "failed" &&
                     interrupted.captureProblemCode == "capture_interrupted" && FileManager.default.fileExists(atPath: unfinished.2.path),
                     "helper failure retired the journal or incorrectly reported successful finalization")
-        print("Capture finish and recovery passed: recording blocks reconnect, stopped inputs and a dead helper allow recovery, the unsealed journal remains, and save retries remain explicit.")
+
+        // Startup selection race & pre-registration file import failure attribution
+        let raceHost = DesktopController()
+        var selectionReads = 0
+        let stagedSelections = ["", "wb-previous", "wb-target-import"]
+        let resolvedMeeting = try await raceHost.resolveStartupSelectedMeeting(
+            expected: "wb-target-import",
+            mismatchMessage: "会议已切换，请重新导入。",
+            pollInterval: .milliseconds(5),
+            timeout: .milliseconds(200)
+        ) {
+            defer { selectionReads += 1 }
+            let idx = min(selectionReads, stagedSelections.count - 1)
+            let value = stagedSelections[idx]
+            guard raceHost.validMeetingID(value) else {
+                throw DesktopError(message: "请先在应用选择一场进行中的会议。")
+            }
+            return value
+        }
+        try require(resolvedMeeting == "wb-target-import" && selectionReads == 3,
+                    "startup selection fence did not wait for delayed DOM commit")
+
+        var mismatchCaught = false
+        do {
+            _ = try await raceHost.resolveStartupSelectedMeeting(
+                expected: "wb-expected",
+                mismatchMessage: "会议已切换，请重新导入。",
+                pollInterval: .milliseconds(5),
+                timeout: .milliseconds(30)
+            ) {
+                "wb-other"
+            }
+        } catch {
+            mismatchCaught = error.localizedDescription == "会议已切换，请重新导入。"
+        }
+        try require(mismatchCaught, "persistent meeting mismatch did not report localized switch error")
+
+        let wavURL = URL(fileURLWithPath: "/tmp/synthetic-smoke-sample.wav")
+        let inspectedInfo = AudioFileInfo(name: "sample.wav", durationMS: 500, bytes: 16_044)
+        let preRegHost = DesktopController()
+        preRegHost.port = 9999
+        preRegHost.pageLoaded = true
+        preRegHost.backend = completed.1
+        preRegHost.helper = completed.1
+        preRegHost.fileModelState = "installed"
+        preRegHost.selectedAudio = SelectedAudio(
+            id: "file-smoke-1",
+            url: wavURL,
+            info: inspectedInfo,
+            digest: String(repeating: "a", count: 64)
+        )
+        // Unloaded webView URL simulates pre-registration failure before /audio-import commits
+        preRegHost.beginFileImport(meeting: "wb-unregistered-import", fileID: "file-smoke-1")
+        let preRegDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while preRegHost.fileTask != nil, .now < preRegDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(preRegHost.captureState == "error" &&
+                    preRegHost.captureFinish == "failed" &&
+                    preRegHost.captureFinishMeetingId == "wb-unregistered-import" &&
+                    preRegHost.selectedAudio?.id == "file-smoke-1" &&
+                    !preRegHost.selectedAudioError.isEmpty,
+                    "pre-registration file import failure dropped meeting attribution or cleared selectedAudio")
+
+        print("Capture finish and recovery passed: recording blocks reconnect, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, and startup DOM race fences hold.")
     }
 }
 

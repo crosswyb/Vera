@@ -55,12 +55,21 @@ export interface MergedAudioInfo {
 export interface AudioImportInfo {
   import_id?: string
   file_name?: string
+  provider?: 'apple_local' | 'qwen_local' | 'dashscope' | 'deepseek' | string
   duration_ms?: number
   bytes?: number
-  state?: string
+  state?: 'processing' | 'completed' | 'failed' | 'cancelled' | 'interrupted' | string
   progress?: number
   processed_ms?: number
+  failed_at_ms?: number
+  resume_from_ms?: number
+  resume_count?: number
+  transcript_path?: string
+  transcript_state?: string
+  original_path?: string
+  original_state?: string
   error?: string
+  last_error?: string
   can_resume?: boolean
   [key: string]: unknown
 }

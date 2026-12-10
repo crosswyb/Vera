@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { flushSync } from 'react-dom'
 import { GlassStyles } from './components/liquid-glass'
 import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
 import { Sidebar } from './components/layout/Sidebar'
@@ -58,6 +59,7 @@ import type {
   MeetingSearchResult,
   MeetingSnapshot,
   MeetingTabKey,
+  NativeState,
   QuestionRecord,
   RouteKind,
   ServiceSettingsResponse,
@@ -274,6 +276,7 @@ export function App() {
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [retranscribeTarget, setRetranscribeTarget] = useState<{ meetingId: string; title: string } | null>(null)
+  const [bindImportTarget, setBindImportTarget] = useState<{ meetingId: string; title: string } | null>(null)
   const [speechConsentState, setSpeechConsentState] = useState<{
     open: boolean
     scope: SpeechUploadScope | null
@@ -344,6 +347,9 @@ export function App() {
   // Native state hook (including PR #43 zsjh-meeting-dirty & zsjh-speech-settings-changed)
   const scheduleFastRefreshRef = useRef<(delayMs?: number) => void>(() => {})
   const reloadAllSettingsRef = useRef<() => void>(() => {})
+  const lastNativeErrorSigRef = useRef('')
+  const lastCaptureFinishSigRef = useRef('')
+  const pendingResumeRef = useRef<{ meetingId: string; requestedAt: number } | null>(null)
 
   const { nativeState } = useNativeState({
     onShowRecording: (mid) => {
@@ -366,6 +372,9 @@ export function App() {
       reloadAllSettingsRef.current()
     },
   })
+
+  const nativeStateRef = useRef<NativeState | null>(nativeState)
+  nativeStateRef.current = nativeState
 
   // Apply theme & density synchronously before GlassLens measures colors
   useLayoutEffect(() => {
@@ -442,6 +451,75 @@ export function App() {
       }
     },
     [nativeState?.captureState, nativeState?.meetingId, settingsTab],
+  )
+
+  /**
+   * Synchronously commits React meeting selection to `#meeting-select` before calling
+   * `postNative`, eliminating the WKWebView `evaluateJavaScript` vs. React async render race.
+   */
+  const commitMeetingSelection = useCallback(
+    (targetMeetingId: string) => {
+      if (!targetMeetingId) return
+      flushSync(() => {
+        navigateTo('meeting', targetMeetingId, { skipSwitchCheck: true })
+      })
+      activeMeetingIdRef.current = targetMeetingId
+      routeRef.current = 'meeting'
+      const selectEl = document.getElementById('meeting-select') as HTMLSelectElement | null
+      if (selectEl && selectEl.value !== targetMeetingId) {
+        selectEl.value = targetMeetingId
+      }
+    },
+    [navigateTo],
+  )
+
+  /**
+   * Stops active native live capture or file import bound to `targetMeetingId` and waits
+   * for DesktopHost to release `meetingId` before mutating meeting lifecycle (`end` / `DELETE`).
+   */
+  const stopNativeCaptureAndWait = useCallback(
+    async (targetMeetingId: string) => {
+      if (!nativeAvailable || !targetMeetingId) return
+      const current = nativeStateRef.current
+      if (
+        !current ||
+        current.meetingId !== targetMeetingId ||
+        !['listening', 'starting', 'importing', 'stopping'].includes(current.captureState || '')
+      ) {
+        return
+      }
+      await new Promise<void>((resolve) => {
+        let settled = false
+        const finish = () => {
+          if (settled) return
+          settled = true
+          window.removeEventListener('zsjh-native-state', onNativeUpdate)
+          window.clearTimeout(timer)
+          resolve()
+        }
+        const onNativeUpdate = (ev: Event) => {
+          const detail = (ev as CustomEvent<NativeState | undefined>).detail
+          if (!detail) return
+          if (
+            detail.meetingId !== targetMeetingId ||
+            detail.captureState === 'error' ||
+            detail.captureState === 'stopped' ||
+            detail.captureState === 'idle'
+          ) {
+            finish()
+          }
+        }
+        const timer = window.setTimeout(finish, 12000)
+        window.addEventListener('zsjh-native-state', onNativeUpdate)
+        if (current.captureState !== 'stopping') {
+          if (activeMeetingIdRef.current === targetMeetingId) {
+            commitMeetingSelection(targetMeetingId)
+          }
+          postNative({ action: 'stopCapture', meetingId: targetMeetingId })
+        }
+      })
+    },
+    [nativeAvailable, commitMeetingSelection],
   )
 
   useEffect(() => {
@@ -547,6 +625,69 @@ export function App() {
     void loadSettings().catch(() => {})
     void loadHome().catch(() => {})
   }
+
+  // Surface native capture/import errors once per transition, fast-refresh on finish, and complete pending cloud resumes
+  useEffect(() => {
+    if (!nativeState) return
+
+    if (
+      nativeState.captureState === 'listening' ||
+      nativeState.captureState === 'importing' ||
+      nativeState.captureState === 'starting'
+    ) {
+      lastNativeErrorSigRef.current = ''
+    } else if (nativeState.captureState === 'error') {
+      const errorMessage =
+        nativeState.captureProblem || nativeState.audioFileError || nativeState.status || ''
+      const errorSig = `${nativeState.captureFinishMeetingId || nativeState.meetingId || ''}:${errorMessage}`
+      if (errorMessage && errorSig !== lastNativeErrorSigRef.current) {
+        lastNativeErrorSigRef.current = errorSig
+        notify(errorMessage)
+      }
+    }
+
+    if (nativeState.captureFinish) {
+      const finishSig = `${nativeState.captureFinishMeetingId || ''}:${nativeState.captureFinish}`
+      if (finishSig !== lastCaptureFinishSigRef.current) {
+        lastCaptureFinishSigRef.current = finishSig
+        if (authed) {
+          void loadHome().catch(() => {})
+          if (
+            routeRef.current === 'meeting' &&
+            activeMeetingIdRef.current &&
+            (!nativeState.captureFinishMeetingId ||
+              nativeState.captureFinishMeetingId === activeMeetingIdRef.current)
+          ) {
+            scheduleFastSnapshotRefresh(25)
+          }
+        }
+      }
+    } else {
+      lastCaptureFinishSigRef.current = ''
+    }
+
+    const pendingResume = pendingResumeRef.current
+    if (pendingResume) {
+      if (Date.now() - pendingResume.requestedAt > 15000) {
+        pendingResumeRef.current = null
+      } else if (nativeState.audioFileError) {
+        const message = nativeState.audioFileError
+        pendingResumeRef.current = null
+        notify(message)
+      } else if (nativeState.audioFile?.id) {
+        const targetMid = pendingResume.meetingId
+        pendingResumeRef.current = null
+        if (activeMeetingIdRef.current === targetMid) {
+          commitMeetingSelection(targetMid)
+          postNative({
+            action: 'resumeAudioImport',
+            meetingId: targetMid,
+            fileId: nativeState.audioFile.id,
+          })
+        }
+      }
+    }
+  }, [nativeState, authed, notify, loadHome, scheduleFastSnapshotRefresh, commitMeetingSelection])
 
   // Initial auth bootstrap
   useEffect(() => {
@@ -775,6 +916,12 @@ export function App() {
     persistDensityPreference(next, nativeAvailable)
   }
 
+  const openFreshImportDialog = useCallback(() => {
+    setRetranscribeTarget(null)
+    setBindImportTarget(null)
+    setImportOpen(true)
+  }, [])
+
   const handleStartMeeting = async (opts: {
     title: string
     dataScope: 'real' | 'synthetic'
@@ -807,7 +954,7 @@ export function App() {
       })
     }
     await loadHome()
-    navigateTo('meeting', created.id, { skipSwitchCheck: true })
+    commitMeetingSelection(created.id)
     if (opts.dataScope === 'real' && nativeAvailable) {
       postNative({ action: 'setAudioSource', audioSource: opts.audioSource })
       postNative({ action: 'startCapture', meetingId: created.id, audioSource: opts.audioSource })
@@ -836,11 +983,57 @@ export function App() {
           },
         })
       }
-      postNative({ action: 'retranscribeAudioFile', meetingId: targetId, fileId: opts.fileId })
       setRetranscribeTarget(null)
-      notify('已开始重新转写本场录音')
+      commitMeetingSelection(targetId)
+      const dispatched = postNative({
+        action: 'retranscribeAudioFile',
+        meetingId: targetId,
+        fileId: opts.fileId,
+      })
+      notify(dispatched ? '正在准备重新转写本场录音…' : '请在桌面端运行重新转写。')
       return
     }
+
+    if (bindImportTarget && bindImportTarget.meetingId) {
+      const targetId = bindImportTarget.meetingId
+      const trimmedTitle = opts.title.trim()
+      if (trimmedTitle && trimmedTitle !== bindImportTarget.title) {
+        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}`, {
+          method: 'PATCH',
+          body: { title: trimmedTitle },
+        })
+      }
+      await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/permissions`, {
+        method: 'POST',
+        body: {
+          model: opts.allowModel,
+          search: opts.allowSearch,
+          auto_search: opts.allowSearch,
+        },
+      })
+      if (opts.speechScope) {
+        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
+          method: 'PUT',
+          body: {
+            provider: opts.speechScope.provider,
+            kind: 'file',
+            sources: ['file'],
+            revision: opts.speechScope.revision,
+          },
+        })
+      }
+      setBindImportTarget(null)
+      await loadHome()
+      commitMeetingSelection(targetId)
+      const dispatched = postNative({
+        action: 'importAudioFile',
+        meetingId: targetId,
+        fileId: opts.fileId,
+      })
+      notify(dispatched ? '正在准备导入音频…' : '已保存导入设置，请在桌面端选择音频开始转写。')
+      return
+    }
+
     const created = await api<MeetingRecord>('/live/v2/meetings', {
       method: 'POST',
       body: {
@@ -866,13 +1059,19 @@ export function App() {
       })
     }
     await loadHome()
-    navigateTo('meeting', created.id, { skipSwitchCheck: true })
-    postNative({ action: 'importAudioFile', meetingId: created.id, fileId: opts.fileId })
-    notify('已开始导入并转写音频')
+    commitMeetingSelection(created.id)
+    const dispatched = postNative({
+      action: 'importAudioFile',
+      meetingId: created.id,
+      fileId: opts.fileId,
+    })
+    notify(dispatched ? '正在准备导入音频…' : '已创建导入会议，请在桌面端选择音频开始转写。')
   }
 
   const liveSpeechProvider =
     serviceSettings?.speech?.live_provider || nativeState?.speechLiveProvider || 'apple_local'
+  const fileSpeechProvider =
+    serviceSettings?.speech?.file_provider || nativeState?.speechFileProvider || 'apple_local'
 
   const handleStartListening = () => {
     if (!activeMeetingId) return
@@ -923,13 +1122,97 @@ export function App() {
               revision: scope.revision,
             },
           })
+          commitMeetingSelection(activeMeetingId)
           postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource })
         },
       })
       return
     }
+    commitMeetingSelection(activeMeetingId)
     postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource })
   }
+
+  const handleContinueImport = useCallback(() => {
+    if (!activeMeetingId || !snapshot) return
+    const existingJob = snapshot.meeting.audio_import
+    const provider = existingJob?.provider || fileSpeechProvider
+    const dispatchResume = () => {
+      const currentAudio = nativeStateRef.current?.audioFile
+      const digestMatches =
+        !existingJob?.audio_digest ||
+        !currentAudio?.digest ||
+        currentAudio.digest === existingJob.audio_digest
+      if (currentAudio?.id && digestMatches) {
+        commitMeetingSelection(activeMeetingId)
+        postNative({
+          action: 'resumeAudioImport',
+          meetingId: activeMeetingId,
+          fileId: currentAudio.id,
+        })
+        return
+      }
+      const savedRecording = (snapshot.meeting.recordings ?? []).find(
+        (rec) =>
+          rec.source === 'file' &&
+          (rec.state === 'saved' || rec.state === 'partial') &&
+          (!existingJob?.import_id || !rec.epoch || rec.epoch === existingJob.import_id),
+      )
+      if (!savedRecording?.id) {
+        notify('找不到已保存的原始音频，请重新选择音频导入。')
+        return
+      }
+      pendingResumeRef.current = { meetingId: activeMeetingId, requestedAt: Date.now() }
+      postNative({
+        action: 'useMeetingAudio',
+        meetingId: activeMeetingId,
+        fileId: savedRecording.id,
+      })
+    }
+
+    const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], provider)
+    const speechAuth = snapshot.meeting.speech_authorization
+    const authorizedCurrentRevision = Boolean(
+      speechAuth?.authorized &&
+        !speechAuth.revoked &&
+        (!scope.revision || !speechAuth.revision || speechAuth.revision === scope.revision),
+    )
+    if (scope.requiresConsent && !authorizedCurrentRevision) {
+      setSpeechConsentState({
+        open: true,
+        scope,
+        pendingAction: async () => {
+          await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/speech-authorization`, {
+            method: 'PUT',
+            body: {
+              provider: scope.provider,
+              kind: 'file',
+              sources: ['file'],
+              revision: scope.revision,
+            },
+          })
+          dispatchResume()
+        },
+      })
+      return
+    }
+    dispatchResume()
+  }, [activeMeetingId, snapshot, fileSpeechProvider, serviceSettings, api, commitMeetingSelection, notify])
+
+  const handleRestartImportFromMeeting = useCallback(() => {
+    setRetranscribeTarget(null)
+    if (
+      snapshot &&
+      snapshot.meeting.id === activeMeetingId &&
+      snapshot.meeting.state === 'active' &&
+      snapshot.meeting.input_kind === 'audio_file' &&
+      !snapshot.meeting.audio_import
+    ) {
+      setBindImportTarget({ meetingId: snapshot.meeting.id, title: snapshot.meeting.title })
+    } else {
+      setBindImportTarget(null)
+    }
+    setImportOpen(true)
+  }, [snapshot, activeMeetingId])
 
   const handleTryDemo = async () => {
     try {
@@ -969,13 +1252,17 @@ export function App() {
     return <LoginView error={loginError} loading={authLoading} onSubmit={handleManualLogin} />
   }
 
+  const knownMeetings = home?.meetings ?? []
+  const needsFallbackSelectedOption =
+    Boolean(activeMeetingId) && !knownMeetings.some((m) => m.id === activeMeetingId)
+
   return (
     <div
       id="workspace"
       className="h-full w-full flex gap-2.5 p-2.5 overflow-hidden bg-[var(--canvas)] text-[var(--text)]"
     >
       <GlassStyles />
-      {/* Mandatory DesktopHost.swift:1483 DOM contract */}
+      {/* Mandatory DesktopHost.swift DOM contract */}
       <select
         id="meeting-select"
         hidden
@@ -984,7 +1271,10 @@ export function App() {
         onChange={() => {}}
       >
         <option value="">选择会议</option>
-        {(home?.meetings ?? []).map((m) => (
+        {needsFallbackSelectedOption && (
+          <option value={activeMeetingId}>{activeMeetingId}</option>
+        )}
+        {knownMeetings.map((m) => (
           <option key={m.id} value={m.id}>
             {m.title}
           </option>
@@ -998,14 +1288,14 @@ export function App() {
         activeMeetingId={activeMeetingId}
         isOwner={isOwner}
         appVersion={appVersion}
-        meetings={home?.meetings ?? []}
+        meetings={knownMeetings}
         recentIds={recentIds}
         nativeState={nativeState}
         serverOffsetMs={serverOffsetMs}
         nowMs={nowMs}
         onNavigate={(nextRoute, mid) => navigateTo(nextRoute, mid)}
         onOpenNewMeeting={() => setNewMeetingOpen(true)}
-        onOpenImportAudio={() => setImportOpen(true)}
+        onOpenImportAudio={openFreshImportDialog}
       />
 
       <div className="flex-1 min-w-0 min-h-0 flex flex-col rounded-[16px] border border-[var(--line)] bg-[var(--surface)] shadow-[0_1px_3px_rgba(15,23,42,0.04),0_8px_24px_rgba(15,23,42,0.03)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden">
@@ -1053,7 +1343,7 @@ export function App() {
         <main id="main" className="flex-1 min-h-0 overflow-hidden">
           {route === 'meetings' && (
             <MeetingsView
-              meetings={home?.meetings ?? []}
+              meetings={knownMeetings}
               isOwner={isOwner}
               searchQuery={searchQuery}
               refreshFailed={homeRefreshFailed}
@@ -1063,7 +1353,7 @@ export function App() {
               onRetryRefresh={() => void loadHome()}
               onOpenMeeting={(mid) => navigateTo('meeting', mid)}
               onOpenNewMeeting={() => setNewMeetingOpen(true)}
-              onOpenImportAudio={() => setImportOpen(true)}
+              onOpenImportAudio={openFreshImportDialog}
               onTryDemo={() => void handleTryDemo()}
               onOpenFirstSetup={() => navigateTo('settings', 'start')}
               onRenameMeeting={(m) => setRenameTarget(m)}
@@ -1073,7 +1363,7 @@ export function App() {
 
           {route === 'materials' && (
             <MaterialsView
-              meetings={home?.meetings ?? []}
+              meetings={knownMeetings}
               materials={home?.materials ?? []}
               searchQuery={searchQuery}
               fetchArtifact={(id) =>
@@ -1096,6 +1386,7 @@ export function App() {
               nativeAvailable={nativeAvailable}
               nativeState={nativeState}
               liveSpeechProvider={liveSpeechProvider}
+              fileSpeechProvider={fileSpeechProvider}
               layout={layoutPref}
               effectiveTheme={effectiveTheme}
               serverOffsetMs={serverOffsetMs}
@@ -1227,9 +1518,11 @@ export function App() {
                 }
               }}
               onStartListening={handleStartListening}
-              onStopListening={() =>
-                activeMeetingId && postNative({ action: 'stopCapture', meetingId: activeMeetingId })
-              }
+              onStopListening={() => {
+                if (!activeMeetingId) return
+                commitMeetingSelection(activeMeetingId)
+                postNative({ action: 'stopCapture', meetingId: activeMeetingId })
+              }}
               onToggleResearchAutomation={async () => {
                 if (!activeMeetingId || !snapshot) return
                 try {
@@ -1310,6 +1603,8 @@ export function App() {
                 activeMeetingId && postNative({ action: 'openOutput', meetingId: activeMeetingId })
               }
               onOpenAudioSettings={() => navigateTo('settings', 'audio')}
+              onOpenMicrophoneSettings={() => postNative({ action: 'openMicrophoneSettings' })}
+              onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
               onOpenFilePreview={async (kind) => {
                 if (!activeMeetingId) return
@@ -1387,6 +1682,7 @@ export function App() {
               }
               onRetranscribeRecording={(fileId) => {
                 if (!activeMeetingId) return
+                setBindImportTarget(null)
                 postNative({ action: 'useMeetingAudio', meetingId: activeMeetingId, fileId })
                 setRetranscribeTarget({
                   meetingId: activeMeetingId,
@@ -1394,16 +1690,8 @@ export function App() {
                 })
                 setImportOpen(true)
               }}
-              onContinueImport={() => {
-                if (activeMeetingId && nativeState?.audioFile?.id) {
-                  postNative({
-                    action: 'resumeAudioImport',
-                    meetingId: activeMeetingId,
-                    fileId: nativeState.audioFile.id,
-                  })
-                }
-              }}
-              onRestartImport={() => setImportOpen(true)}
+              onContinueImport={handleContinueImport}
+              onRestartImport={handleRestartImportFromMeeting}
               onSearchFilterChange={setSearchFilter}
               onLoadMoreSearch={() => {
                 if (!meetingSearchResult) return
@@ -1421,7 +1709,7 @@ export function App() {
           {route === 'vera' && isOwner && (
             <VeraChatView
               api={api}
-              meetings={home?.meetings ?? []}
+              meetings={knownMeetings}
               initialSessionId={veraSessionId}
               initialMeetingId={activeMeetingId || null}
               onNotify={notify}
@@ -1451,7 +1739,7 @@ export function App() {
             <GuideView
               onOpenFirstSetup={() => navigateTo('settings', 'start')}
               onStartMeeting={() => setNewMeetingOpen(true)}
-              onImportAudio={() => setImportOpen(true)}
+              onImportAudio={openFreshImportDialog}
               onTryDemo={() => void handleTryDemo()}
             />
           )}
@@ -1505,13 +1793,16 @@ export function App() {
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => {
           setImportOpen(open)
-          if (!open) setRetranscribeTarget(null)
+          if (!open) {
+            setRetranscribeTarget(null)
+            setBindImportTarget(null)
+          }
         }}
         settings={serviceSettings}
         nativeAvailable={nativeAvailable}
         nativeState={nativeState}
         retranscribeMeetingId={retranscribeTarget?.meetingId ?? null}
-        retranscribeMeetingTitle={retranscribeTarget?.title}
+        retranscribeMeetingTitle={retranscribeTarget?.title || bindImportTarget?.title}
         onImport={handleImportAudio}
       />
 
@@ -1548,9 +1839,7 @@ export function App() {
         meetingTitle={snapshot?.meeting.title || '本场会议'}
         onConfirmEnd={async () => {
           if (!activeMeetingId) return
-          if (nativeState?.captureState === 'listening' && nativeState?.meetingId === activeMeetingId) {
-            postNative({ action: 'stopCapture', meetingId: activeMeetingId })
-          }
+          await stopNativeCaptureAndWait(activeMeetingId)
           await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
             method: 'POST',
             body: { action: 'end' },
@@ -1568,7 +1857,7 @@ export function App() {
           const targetId = switchPendingId
           setSwitchPendingId(null)
           if (nativeState?.meetingId) {
-            postNative({ action: 'stopCapture', meetingId: nativeState.meetingId })
+            await stopNativeCaptureAndWait(nativeState.meetingId)
           }
           if (targetId) navigateTo('meeting', targetId, { skipSwitchCheck: true })
         }}
@@ -1599,6 +1888,7 @@ export function App() {
           api(`/live/v2/meetings/${encodeURIComponent(mid)}/deletion`)
         }
         onDelete={async (mid, confirmation) => {
+          await stopNativeCaptureAndWait(mid)
           await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
             method: 'DELETE',
             body: { confirmation },

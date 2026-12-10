@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { App } from '../App'
+import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
@@ -8,6 +10,7 @@ import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import type {
   MeetingRecord,
+  MeetingSnapshot,
   NativeState,
   QuestionRecord,
   ServiceSettingsResponse,
@@ -15,9 +18,23 @@ import type {
 } from '../lib/types'
 
 // Mock liquid-glass primitives so jsdom tests exercise real React business logic cleanly
-vi.mock('../components/liquid-glass', () => ({
+vi.mock('../components/liquid-glass', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../components/liquid-glass')>()),
+  GlassStyles: () => null,
+  GlassLayer: () => null,
   GlassButton: ({ children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement>) => (
     <button {...props}>{children}</button>
+  ),
+  GlassSlideToConfirm: ({
+    children,
+    onConfirm,
+  }: {
+    children: React.ReactNode
+    onConfirm?: () => void
+  }) => (
+    <button type="button" onClick={onConfirm}>
+      {children}
+    </button>
   ),
   GlassTabs: ({
     options,
@@ -53,6 +70,117 @@ vi.mock('../components/liquid-glass/glass-dialog', () => ({
   GlassDialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
   GlassDialogFooter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
 }))
+
+vi.mock('../components/liquid-glass/glass-dropdown-menu', () => ({
+  GlassDropdownMenu: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  GlassDropdownMenuTrigger: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+  GlassDropdownMenuContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  GlassDropdownMenuItem: ({
+    children,
+    onSelect,
+  }: {
+    children: React.ReactNode
+    onSelect?: () => void
+  }) => (
+    <button type="button" onClick={onSelect}>
+      {children}
+    </button>
+  ),
+  GlassDropdownMenuSeparator: () => <hr />,
+}))
+
+vi.mock('../components/liquid-glass/glass-toast', () => ({
+  GlassToaster: () => null,
+  toast: vi.fn(),
+}))
+
+function buildMeetingViewProps(
+  snapshot: MeetingSnapshot,
+  nativeState: NativeState | null,
+  overrides: Partial<React.ComponentProps<typeof MeetingView>> = {},
+): React.ComponentProps<typeof MeetingView> {
+  return {
+    snapshot,
+    loading: false,
+    isOwner: true,
+    nativeAvailable: true,
+    nativeState,
+    liveSpeechProvider: 'apple_local',
+    fileSpeechProvider: 'qwen_local',
+    layout: 'a',
+    effectiveTheme: 'light',
+    serverOffsetMs: 0,
+    nowMs: 1_765_000_000_000,
+    meetingTab: 'transcript',
+    detailTab: 'answer',
+    queueFilter: 'all',
+    selectedQuestionId: null,
+    selectedDocContent: null,
+    selectedDocLoading: false,
+    summaryContent: null,
+    summaryLoading: false,
+    filePreviewKind: null,
+    filePreviewContent: null,
+    filePreviewLoading: false,
+    segments: snapshot.segments,
+    hasMoreOlder: false,
+    showingOlderPage: false,
+    loadingOlder: false,
+    followLatest: true,
+    focusedSegmentId: null,
+    fullSearchOpen: false,
+    searchQuery: '',
+    searchFilter: 'all',
+    searchResult: null,
+    searchLoading: false,
+    syncStatus: '已同步',
+    onMeetingTabChange: vi.fn(),
+    onDetailTabChange: vi.fn(),
+    onQueueFilterChange: vi.fn(),
+    onSelectQuestion: vi.fn(),
+    onFollowLatestChange: vi.fn(),
+    onLoadOlderSegments: vi.fn(),
+    onReturnToLatestSegments: vi.fn(),
+    onInspectSegment: vi.fn(),
+    onInspectSegmentById: vi.fn(),
+    onLocateSegment: vi.fn(),
+    onAddUtterance: vi.fn().mockResolvedValue(undefined),
+    onOpenQuestionDialog: vi.fn(),
+    onOpenPublicQueryDialog: vi.fn(),
+    onQuestionAction: vi.fn().mockResolvedValue(undefined),
+    onMemoryEntryAction: vi.fn().mockResolvedValue(undefined),
+    onStartListening: vi.fn(),
+    onStopListening: vi.fn(),
+    onToggleResearchAutomation: vi.fn().mockResolvedValue(undefined),
+    onRetryCoordinator: vi.fn().mockResolvedValue(undefined),
+    onDetectionTaskAction: vi.fn().mockResolvedValue(undefined),
+    onRunDemo: vi.fn().mockResolvedValue(undefined),
+    onRevokeSpeech: vi.fn().mockResolvedValue(undefined),
+    onOpenPermissionsDialog: vi.fn(),
+    onOpenMeetingInfoDialog: vi.fn(),
+    onOpenActivityDialog: vi.fn(),
+    onOpenEndMeetingDialog: vi.fn(),
+    onOpenSummaryRevisionDialog: vi.fn(),
+    onOpenSummaryFeedbackDialog: vi.fn(),
+    onOpenMeetingFolder: vi.fn(),
+    onOpenAudioSettings: vi.fn(),
+    onOpenSettings: vi.fn(),
+    onOpenFilePreview: vi.fn().mockResolvedValue(undefined),
+    onCloseFilePreview: vi.fn(),
+    onDownloadTranscript: vi.fn().mockResolvedValue(undefined),
+    onRetryArchive: vi.fn().mockResolvedValue(undefined),
+    onRegenerateSummary: vi.fn().mockResolvedValue(undefined),
+    onMergeAudio: vi.fn().mockResolvedValue(undefined),
+    onOpenRecording: vi.fn(),
+    onRetranscribeRecording: vi.fn(),
+    onContinueImport: vi.fn(),
+    onRestartImport: vi.fn(),
+    onSearchFilterChange: vi.fn(),
+    onLoadMoreSearch: vi.fn(),
+    onCloseFullSearch: vi.fn(),
+    ...overrides,
+  }
+}
 
 describe('MeetingFilesPane business invariants', () => {
   it('shows manual 合成完整音频 button for legacy dual-track meeting and triggers POST callback', async () => {
@@ -153,7 +281,6 @@ describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw'
     expect(calls.some((c) => c.path.includes('/summary-revisions/minutes-1'))).toBe(true)
   })
 })
-
 
 describe('P0 backend contract regressions (nested result, delete confirmation, revised summary withdraw)', () => {
   it('renders nested question.result brief, answer, claims, sources, and error_details in DossierPane', () => {
@@ -442,5 +569,283 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
 
     expect(screen.getByText('发言依据已更正')).toBeInTheDocument()
     expect(screen.getByText('查证期间相关原话连续更新，已停止自动重查。')).toBeInTheDocument()
+  })
+})
+
+describe('Audio-file import startup race fence and MeetingView lifecycle parity', () => {
+  it('renders localized processing progress, 停止导入 controls, and zero raw English states or 开始收听', () => {
+    const onStopListening = vi.fn()
+    const snapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'wb-import-active',
+        title: '季度技术复盘录音',
+        state: 'active',
+        data_scope: 'real',
+        input_kind: 'audio_file',
+        created_at: 1_765_000_000,
+        audio_import: {
+          import_id: 'imp-1',
+          file_name: 'review-session.m4a',
+          state: 'processing',
+          provider: 'qwen_local',
+          processed_ms: 90_000,
+          duration_ms: 180_000,
+        },
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      capabilities: { model_enabled: true },
+    }
+    const nativeState: NativeState = {
+      ready: true,
+      captureState: 'importing',
+      meetingId: 'wb-import-active',
+      inputKind: 'audio_file',
+    }
+
+    const { container } = render(
+      <MeetingView {...buildMeetingViewProps(snapshot, nativeState, { onStopListening })} />,
+    )
+
+    expect(screen.getByText(/音频导入：review-session\.m4a · 正在转写/)).toBeInTheDocument()
+    expect(screen.getByText('01:30 / 03:00（50%）')).toBeInTheDocument()
+    expect(screen.getByText('选定的音频文件')).toBeInTheDocument()
+    expect(screen.getByText('Qwen3-ASR')).toBeInTheDocument()
+    expect(screen.getByText('正在识别音频，转写结果会逐段出现在这里。')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /开始收听/ })).not.toBeInTheDocument()
+    expect(container.textContent).not.toContain('processing')
+
+    const stopButtons = screen.getAllByRole('button', { name: '停止导入' })
+    expect(stopButtons.length).toBeGreaterThanOrEqual(1)
+    fireEvent.click(stopButtons[0])
+    expect(onStopListening).toHaveBeenCalledTimes(1)
+  })
+
+  it('surfaces pre-registration native import failure on an unbound audio_file meeting', () => {
+    const onRestartImport = vi.fn()
+    const snapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'wb-import-unregistered',
+        title: '未启动导入会议',
+        state: 'active',
+        data_scope: 'real',
+        input_kind: 'audio_file',
+        created_at: 1_765_000_000,
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      capabilities: { model_enabled: true },
+    }
+    const nativeState: NativeState = {
+      ready: true,
+      captureState: 'error',
+      captureFinish: 'failed',
+      captureFinishMeetingId: 'wb-import-unregistered',
+      audioFileError: '会议已切换，请重新导入。',
+      status: '导入失败：会议已切换，请重新导入。',
+    }
+
+    render(
+      <MeetingView {...buildMeetingViewProps(snapshot, nativeState, { onRestartImport })} />,
+    )
+
+    expect(screen.getByText('会议已切换，请重新导入。')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: /开始收听/ })).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重新选择音频' }))
+    expect(onRestartImport).toHaveBeenCalledTimes(1)
+  })
+
+  it('computes cloud breakpoint resume eligibility for dashscope while keeping qwen_local non-resumable', () => {
+    const onContinueImport = vi.fn()
+    const cloudFailedSnapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'wb-cloud-failed',
+        title: '云端断点续传测试',
+        state: 'active',
+        data_scope: 'real',
+        input_kind: 'audio_file',
+        created_at: 1_765_000_000,
+        recordings: [
+          {
+            id: 'imp-cloud:file',
+            epoch: 'imp-cloud',
+            source: 'file',
+            state: 'saved',
+            duration_ms: 300_000,
+          },
+        ],
+        audio_import: {
+          import_id: 'imp-cloud',
+          file_name: 'cloud-meeting.m4a',
+          state: 'failed',
+          provider: 'dashscope',
+          processed_ms: 75_000,
+          failed_at_ms: 75_000,
+          duration_ms: 300_000,
+          error: '语音服务响应超时',
+        },
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      capabilities: { model_enabled: true },
+    }
+
+    const { rerender, container } = render(
+      <MeetingView {...buildMeetingViewProps(cloudFailedSnapshot, null, { onContinueImport })} />,
+    )
+
+    expect(screen.getByText(/音频导入：cloud-meeting\.m4a · 导入失败/)).toBeInTheDocument()
+    expect(container.textContent).not.toContain('failed')
+    const resumeBtn = screen.getByRole('button', { name: '继续导入（从 01:15）' })
+    fireEvent.click(resumeBtn)
+    expect(onContinueImport).toHaveBeenCalledTimes(1)
+
+    const localFailedSnapshot: MeetingSnapshot = {
+      ...cloudFailedSnapshot,
+      meeting: {
+        ...cloudFailedSnapshot.meeting,
+        audio_import: {
+          ...cloudFailedSnapshot.meeting.audio_import,
+          provider: 'qwen_local',
+        },
+      },
+    }
+    rerender(
+      <MeetingView {...buildMeetingViewProps(localFailedSnapshot, null, { onContinueImport })} />,
+    )
+    expect(screen.queryByRole('button', { name: /继续导入/ })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '重新选择音频' })).toBeInTheDocument()
+  })
+
+  it('commits #meeting-select.value synchronously before postNative(importAudioFile) fires', async () => {
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+    const previousNative = window.__ZSJH_NATIVE__
+    const previousWebkit = window.webkit
+    const originalFetch = globalThis.fetch
+
+    window.location.hash = '#meetings'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'test-owner-token'
+    window.__ZSJH_NATIVE__ = {
+      ready: true,
+      captureState: 'idle',
+      modelState: 'installed',
+      fileModelState: 'installed',
+      canImport: true,
+      speechLiveProvider: 'apple_local',
+      speechFileProvider: 'apple_local',
+      audioFile: {
+        id: 'native-file-42',
+        name: 'architecture-review.m4a',
+        durationMS: 240_000,
+        bytes: 4_194_304,
+        digest: 'c'.repeat(64),
+      },
+    }
+
+    const postedMessages: Array<{ msg: Record<string, unknown>; selectValueAtPost: string }> = []
+    window.webkit = {
+      messageHandlers: {
+        workbench: {
+          postMessage: (msg: Record<string, unknown>) => {
+            const selectEl = document.getElementById('meeting-select') as HTMLSelectElement | null
+            postedMessages.push({
+              msg,
+              selectValueAtPost: selectEl?.value ?? '<missing>',
+            })
+          },
+        },
+      },
+    }
+
+    let createdMeeting: MeetingRecord | null = null
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const jsonResponse = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.endsWith('/live/v2/meetings') && init?.method === 'POST') {
+        createdMeeting = {
+          id: 'wb-sync-import-1',
+          title: 'architecture-review',
+          state: 'active',
+          data_scope: 'real',
+          input_kind: 'audio_file',
+          created_at: 1_765_000_000,
+        }
+        return jsonResponse(createdMeeting)
+      }
+      if (url.includes('/live/v2/home')) {
+        return jsonResponse({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: createdMeeting ? [createdMeeting] : [],
+          materials: [],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return jsonResponse({
+          revision: 1,
+          editable: true,
+          speech: {
+            live_provider: 'apple_local',
+            file_provider: 'apple_local',
+            fallback_to_apple: true,
+          },
+        })
+      }
+      if (url.includes('/live/v2/meetings/wb-sync-import-1/snapshot')) {
+        return jsonResponse({
+          server_time: 1_765_000_001,
+          meeting: createdMeeting ?? {
+            id: 'wb-sync-import-1',
+            title: 'architecture-review',
+            state: 'active',
+            input_kind: 'audio_file',
+          },
+          segments: [],
+          questions: [],
+          documents: [],
+          capabilities: { model_enabled: true },
+        })
+      }
+      return jsonResponse({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+
+      await waitFor(() => {
+        expect(document.getElementById('meeting-select')).not.toBeNull()
+      })
+      expect((document.getElementById('meeting-select') as HTMLSelectElement).value).toBe('')
+
+      const importTriggers = await screen.findAllByRole('button', { name: /导入音频/ })
+      fireEvent.click(importTriggers[0])
+
+      const submitBtn = await screen.findByRole('button', { name: '导入并转写' })
+      fireEvent.click(submitBtn)
+
+      await waitFor(() => {
+        expect(postedMessages.some((entry) => entry.msg.action === 'importAudioFile')).toBe(true)
+      })
+      const importCall = postedMessages.find((entry) => entry.msg.action === 'importAudioFile')!
+      expect(importCall.msg.meetingId).toBe('wb-sync-import-1')
+      expect(importCall.msg.fileId).toBe('native-file-42')
+      expect(importCall.selectValueAtPost).toBe('wb-sync-import-1')
+
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+      window.__ZSJH_NATIVE__ = previousNative
+      window.webkit = previousWebkit
+    }
   })
 })
