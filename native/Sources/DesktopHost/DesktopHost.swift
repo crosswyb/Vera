@@ -108,9 +108,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speechToken = ""
     private var speechLiveProvider = "apple_local"
     private var speechFileProvider = "apple_local"
+    private var speechFallbackToApple = true
     private var speechLiveReady = false
     private var speechFileReady = false
     private var speechRevision = 0
+    private var qwenModelSnapshot: QwenModelSnapshotStatus?
+    private var qwenVerifyRunning = false
+    private var qwenMutatingModel = false
+    private var qwenProbeResult: [String: Any]?
+    private var qwenLastProgressPublish: ContinuousClock.Instant = .now
     private var speechTestID: String?
     private var speechTestError: String?
     private var speechLeaseTask: Task<Void, Never>?
@@ -121,6 +127,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
     private var activeOutbox: URL?
     private var outboxTask: Task<Void, Never>?
+    private var outboxWakeContinuation: CheckedContinuation<Void, Never>?
+    private var outboxWakeWaitID: UUID?
+    private var outboxWakePending = false
+    private var lastMeetingDirtyPushAt: ContinuousClock.Instant?
+    private var meetingDirtyFlushTask: Task<Void, Never>?
     private var replayTask: Task<Void, Never>?
     private var captureFinish: String?
     private var captureFinishMeetingId: String?
@@ -227,6 +238,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 loadWorkbench()
                 status = "未在收听"
                 checkModel()
+                checkQwenModel()
             } catch {
                 status = error.localizedDescription
                 showStartupFailure(error.localizedDescription)
@@ -881,9 +893,49 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         !closing && !bridgeFailed && port > 0 && backend?.isRunning == true && helper?.isRunning == true
     }
 
+    private var isQwenInstalled: Bool {
+        qwenModelSnapshot?.status == "installed"
+    }
+
+    private var qwenModelPayload: [String: Any] {
+        guard let snap = qwenModelSnapshot else {
+            return [
+                "status": "unknown",
+                "supportedArchitecture": QwenModelManager.isAppleSilicon,
+                "downloadedBytes": 0,
+                "totalBytes": QwenModelManifest.totalBytes,
+                "speedBytesPerSec": 0,
+                "activeSourceLabel": NSNull(),
+                "hasLocalCache": false,
+                "lowMemoryWarning": ProcessInfo.processInfo.physicalMemory < QwenModelManifest.recommendedMemoryBytes,
+                "freeDiskBytes": 0,
+                "errorMessage": NSNull(),
+                "verifyingProbe": qwenVerifyRunning,
+                "probe": qwenProbeResult as Any? ?? NSNull(),
+            ]
+        }
+        return [
+            "status": snap.status,
+            "supportedArchitecture": snap.supportedArchitecture,
+            "downloadedBytes": snap.downloadedBytes,
+            "totalBytes": snap.totalBytes,
+            "speedBytesPerSec": snap.speedBytesPerSec,
+            "activeSourceLabel": snap.activeSourceLabel as Any? ?? NSNull(),
+            "hasLocalCache": snap.hasLocalCache,
+            "lowMemoryWarning": snap.lowMemoryWarning,
+            "freeDiskBytes": snap.freeDiskBytes,
+            "errorMessage": snap.errorMessage as Any? ?? NSNull(),
+            "verifyingProbe": qwenVerifyRunning,
+            "probe": qwenProbeResult as Any? ?? NSNull(),
+        ]
+    }
+
     private var canStart: Bool {
         hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
-            && (speechLiveProvider == "apple_local" ? modelState == "installed" : speechLiveReady)
+            && !qwenVerifyRunning && !qwenMutatingModel
+            && (speechLiveProvider == "apple_local" ? modelState == "installed"
+                : speechLiveProvider == "qwen_local" ? isQwenInstalled
+                : speechLiveReady)
     }
 
     private var canStop: Bool {
@@ -892,7 +944,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private var canImport: Bool {
         hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
-            && (speechFileProvider == "apple_local" ? fileModelState == "installed" : speechFileReady)
+            && !qwenVerifyRunning && !qwenMutatingModel
+            && (speechFileProvider == "apple_local" ? fileModelState == "installed"
+                : speechFileProvider == "qwen_local" ? isQwenInstalled
+                : speechFileReady)
     }
 
     private func applyThemePreference(_ value: String) {
@@ -937,6 +992,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "densityPreference": densityPreference,
             "updates": updates.payload,
             "meetingId": activeMeeting.map { $0 as Any } ?? NSNull(), "modelState": modelState,
+            "qwenModel": qwenModelPayload,
             "speechLiveProvider": speechLiveProvider, "speechFileProvider": speechFileProvider,
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),
@@ -1130,6 +1186,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             else { stopRequestedCapture(expectedMeeting: id) }
         case "checkModel": if modelItem.isEnabled { checkModel() }
         case "installModel": if installItem.isEnabled { installModel() }
+        case "checkQwenModel": checkQwenModel()
+        case "installQwenModel": installQwenModel()
+        case "importCachedQwenModel": importCachedQwenModel()
+        case "cancelQwenDownload": cancelQwenDownload()
+        case "verifyQwenModel": verifyQwenModel()
+        case "removeQwenModel": removeQwenModel()
         case "openConfiguration": openConfiguration()
         case "chooseOutputDirectory": chooseOutputDirectory()
         case "openOutput":
@@ -1515,6 +1577,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         speechRevision = revision
         speechLiveProvider = value["live_provider"] as? String ?? "apple_local"
         speechFileProvider = value["file_provider"] as? String ?? "apple_local"
+        speechFallbackToApple = value["fallback_to_apple"] as? Bool ?? true
         let statuses = value["verification"] as? [String: [String: [String: Any]]] ?? [:]
         speechLiveReady = statuses[speechLiveProvider]?["live"]?["status"] as? String == "passed"
         speechFileReady = statuses[speechFileProvider]?["file"]?["status"] as? String == "passed"
@@ -1669,6 +1732,36 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func postAudio(_ meeting: String, _ data: Data) async throws {
         _ = try await request("/internal/live/v2/meetings/\(meeting)/audio-events", body: data)
+        notifyWorkbenchMeetingDirty(meeting)
+    }
+
+    private func notifyWorkbenchMeetingDirty(_ meeting: String) {
+        guard let webView, pageLoaded, isWorkbench(webView.url), !closing else { return }
+        let now = ContinuousClock.now
+        let minInterval: Duration = .milliseconds(75)
+        if let last = lastMeetingDirtyPushAt, now < last.advanced(by: minInterval) {
+            guard meetingDirtyFlushTask == nil else { return }
+            let wait = now.duration(to: last.advanced(by: minInterval))
+            meetingDirtyFlushTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: wait)
+                guard let self else { return }
+                self.meetingDirtyFlushTask = nil
+                self.emitWorkbenchMeetingDirty(meeting)
+            }
+            return
+        }
+        emitWorkbenchMeetingDirty(meeting)
+    }
+
+    private func emitWorkbenchMeetingDirty(_ meeting: String) {
+        guard let webView, pageLoaded, isWorkbench(webView.url), !closing,
+              let payload = try? JSONSerialization.data(withJSONObject: ["meetingId": meeting]),
+              let encoded = String(data: payload, encoding: .utf8) else { return }
+        lastMeetingDirtyPushAt = .now
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty',{detail:\(encoded)}));",
+            completionHandler: nil
+        )
     }
 
     @objc private func startCapture() { beginCapture(expectedMeeting: nil) }
@@ -1727,12 +1820,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private var canRelisten: Bool {
         hostReady && !closing && !quitting && !beginningCapture && activeMeeting == nil &&
-            fileTask == nil && speechTestID == nil && fileModelState == "installed"
+            fileTask == nil && speechTestID == nil && !qwenVerifyRunning && !qwenMutatingModel &&
+            (fileModelState == "installed" || isQwenInstalled)
     }
 
     private func interruptRelisten() {
         relistenTask?.cancel()
         if let worker = relistenWorker { Task { await worker.cancel() } }
+        Task { await QwenASRClient.shared.shutdownIfIdle() }
     }
 
     private func claimRelistenIfIdle() {
@@ -1749,6 +1844,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                   0 <= from, from <= start, start < end, end <= until, until - from <= 34_000,
                   canRelisten, !Task.isCancelled else { return }
             var text = ""
+            var relistenProvider = "apple_local"
             do {
                 let snapshot = try await meetingSnapshot(meeting)
                 guard let info = snapshot["meeting"] as? [String: Any],
@@ -1772,12 +1868,29 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     await worker.cancel()
                 }
                 defer { timeout.cancel() }
-                try await worker.run(url: url, meetingID: meeting, epoch: lease, localWindowMS: from..<until)
+                let relistenHotwords = job["hotwords"] as? [String] ?? []
+                let requestedProvider = job["provider"] as? String
+                let useQwenForRelisten = (requestedProvider == "qwen_local" && isQwenInstalled)
+                    || (requestedProvider != "qwen_local" && fileModelState != "installed" && isQwenInstalled)
+                relistenProvider = useQwenForRelisten ? "qwen_local" : "apple_local"
+                let relistenSpeech: SpeechSessionConfig? = useQwenForRelisten
+                    ? .localQwen(hotwords: relistenHotwords, fallbackToApple: speechFallbackToApple, revision: speechRevision)
+                    : nil
+                let targetWindow: Range<Int>
+                if relistenSpeech != nil {
+                    let qLow = max(from, max(0, start - 120))
+                    let qHigh = min(until, end + 120)
+                    guard qLow < qHigh else { return }
+                    targetWindow = qLow..<qHigh
+                } else {
+                    targetWindow = from..<until
+                }
+                try await worker.run(url: url, meetingID: meeting, epoch: lease, speech: relistenSpeech, localWindowMS: targetWindow)
             } catch {
                 text = ""
             }
             guard canRelisten, !Task.isCancelled else { return }
-            if let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text]) {
+            if let body = try? JSONSerialization.data(withJSONObject: ["lease": lease, "text": text, "provider": relistenProvider]) {
                 _ = try? await request("/internal/live/v2/meetings/\(meeting)/transcript-relisten/finish",
                                        body: body, speech: true)
             }
@@ -1844,7 +1957,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false) {
         guard let selection = selectedAudio, selection.id == fileID, (resume || replacing || canImport),
-              activeMeeting == nil, !beginningCapture, !replacing || fileModelState == "installed" else {
+              activeMeeting == nil, !beginningCapture, !replacing || fileModelState == "installed" || isQwenInstalled else {
             selectedAudioError = "所选文件转写服务尚未就绪，或当前已有任务。"; publishNativeState(); return
         }
         beginningCapture = true
@@ -1862,7 +1975,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 try await refreshSpeechConfiguration()
                 let info = try await AudioFileInfo.inspect(selection.url)
-                var provider = replacing ? "apple_local" : speechFileProvider
+                let replacingProvider: String
+                if speechFileProvider == "apple_local", fileModelState == "installed" {
+                    replacingProvider = "apple_local"
+                } else if speechFileProvider == "qwen_local", isQwenInstalled {
+                    replacingProvider = "qwen_local"
+                } else {
+                    replacingProvider = isQwenInstalled ? "qwen_local" : "apple_local"
+                }
+                var provider = replacing ? replacingProvider : speechFileProvider
                 let registeredData: Data
                 if resume {
                     let snapshot = try await meetingSnapshot(meeting)
@@ -1878,7 +1999,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     let body = try JSONSerialization.data(withJSONObject: ["import_id": epoch])
                     registeredData = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/resume", body: body, speech: true)
                 } else {
-                    guard provider == "apple_local" ? fileModelState == "installed" : speechFileReady else {
+                    let fileReady = provider == "apple_local" ? (fileModelState == "installed")
+                        : provider == "qwen_local" ? isQwenInstalled
+                        : speechFileReady
+                    guard fileReady else {
                         throw DesktopError(message: "所选文件转写服务尚未就绪。")
                     }
                     let body = try JSONSerialization.data(withJSONObject: ["import_id": epoch, "file_name": info.name,
@@ -1935,6 +2059,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 if provider == "apple_local" {
                     try await worker.run(url: destination, meetingID: meeting, epoch: epoch, startMS: startMS, revision: revision)
+                } else if provider == "qwen_local" {
+                    guard isQwenInstalled else {
+                        throw DesktopError(message: "尚未安装 Qwen3-ASR 本机高精度模型，请先在设置中下载或导入。")
+                    }
+                    let hotwords = (job["hotwords"] as? [String]) ?? (registeredMeeting["hotwords"] as? [String]) ?? []
+                    let localConfig = SpeechSessionConfig.localQwen(
+                        hotwords: hotwords,
+                        fallbackToApple: speechFallbackToApple,
+                        revision: speechRevision
+                    )
+                    try await worker.run(url: destination, meetingID: meeting, epoch: epoch, speech: localConfig,
+                                        startMS: startMS, revision: revision, initialSequence: initialSequence)
                 } else {
                     let privateConfig = try await speechSession(meeting: meeting, epoch: epoch, kind: "file", sources: [.file])
                     let config = try JSONDecoder().decode(SpeechSessionConfig.self, from: JSONSerialization.data(withJSONObject: privateConfig))
@@ -2000,7 +2136,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 try await refreshSpeechConfiguration()
                 let provider = speechLiveProvider
                 let sources = requestedInput.sources
-                guard hostReady, (provider == "apple_local" ? modelState == "installed" : speechLiveReady),
+                let liveReady = provider == "apple_local" ? (modelState == "installed")
+                    : provider == "qwen_local" ? isQwenInstalled
+                    : speechLiveReady
+                guard hostReady, liveReady,
                       !quitting, try await selectedMeeting() == meeting else { throw DesktopError(message: "会议或语音服务未就绪。") }
                 let epoch = UUID().uuidString
                 let manifest = CaptureEventOutbox.Manifest(meetingID: meeting, epoch: epoch, sources: sources)
@@ -2020,11 +2159,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 var command: [String: Any] = ["command": "start", "meeting_id": meeting, "sources": sources.map(\.rawValue),
                     "locale": "zh-CN", "capture_epoch": epoch, "recording_directory": directory, "outbox": outbox.path]
-                if provider != "apple_local" {
+                if provider == "qwen_local" {
+                    let hotwords = registered["hotwords"] as? [String] ?? []
+                    command["speech"] = SpeechSessionConfig.localQwen(
+                        hotwords: hotwords,
+                        fallbackToApple: speechFallbackToApple,
+                        revision: speechRevision
+                    ).dictionaryRepresentation()
+                } else if provider != "apple_local" {
                     var speech = try await speechSession(meeting: meeting, epoch: epoch, kind: "live", sources: sources)
                     command["lease_expires_uptime"] = speech.removeValue(forKey: "lease_expires_uptime")
                     command["speech"] = speech
                 }
+                await QwenASRClient.shared.shutdown()
                 guard hostReady, !quitting, try await selectedMeeting() == meeting, activeMeeting == nil else {
                     throw DesktopError(message: "会议已变化，未开始收听。")
                 }
@@ -2039,7 +2186,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 unopened = nil
                 sendHelper(command)
                 processActiveOutbox(manifest, directory: outbox)
-                if provider != "apple_local" { renewSpeechLease(meeting: meeting, epoch: epoch, kind: "live", sources: sources) }
+                if provider != "apple_local" && provider != "qwen_local" { renewSpeechLease(meeting: meeting, epoch: epoch, kind: "live", sources: sources) }
                 monitorMeeting(meeting: meeting, epoch: epoch)
             } catch {
                 if let (manifest, outbox) = unopened {
@@ -2166,6 +2313,213 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         sendHelper(["command": "install_model", "locale": "zh-CN", "allow_download": true])
     }
 
+    private func checkQwenModel() {
+        Task { @MainActor [weak self] in
+            let snap = await QwenModelManager.shared.statusSnapshot()
+            guard let self else { return }
+            self.qwenModelSnapshot = snap
+            self.publishNativeState()
+        }
+    }
+
+    private func updateQwenProgress(_ snap: QwenModelSnapshotStatus, force: Bool = false) {
+        let statusChanged = qwenModelSnapshot?.status != snap.status
+        qwenModelSnapshot = snap
+        let now = ContinuousClock.now
+        if force || statusChanged || qwenLastProgressPublish.duration(to: now) >= .milliseconds(120) {
+            qwenLastProgressPublish = now
+            publishNativeState()
+        }
+    }
+
+    private func installQwenModel() {
+        guard hostReady, activeMeeting == nil, !beginningCapture, fileTask == nil,
+              !qwenVerifyRunning, !qwenMutatingModel, speechTestID == nil else { return }
+        let current = qwenModelSnapshot?.status
+        guard current != "downloading" && current != "verifying" else { return }
+        qwenMutatingModel = true
+        qwenProbeResult = nil
+        interruptRelisten()
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            defer {
+                self?.qwenMutatingModel = false
+                self?.publishNativeState()
+            }
+            await QwenASRClient.shared.shutdown()
+            do {
+                let finalSnap = try await QwenModelManager.shared.downloadAndInstall { [weak self] snap in
+                    Task { @MainActor in self?.updateQwenProgress(snap) }
+                }
+                self?.updateQwenProgress(finalSnap, force: true)
+            } catch let err as QwenModelError where err == .cancelled {
+                let snap = await QwenModelManager.shared.statusSnapshot()
+                self?.updateQwenProgress(snap, force: true)
+            } catch {
+                let snap = await QwenModelManager.shared.statusSnapshot()
+                self?.updateQwenProgress(snap, force: true)
+            }
+        }
+    }
+
+    private func importCachedQwenModel() {
+        guard hostReady, activeMeeting == nil, !beginningCapture, fileTask == nil,
+              !qwenVerifyRunning, !qwenMutatingModel, speechTestID == nil else { return }
+        let current = qwenModelSnapshot?.status
+        guard current != "downloading" && current != "verifying" else { return }
+        qwenMutatingModel = true
+        qwenProbeResult = nil
+        interruptRelisten()
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            defer {
+                self?.qwenMutatingModel = false
+                self?.publishNativeState()
+            }
+            await QwenASRClient.shared.shutdown()
+            do {
+                let finalSnap = try await QwenModelManager.shared.importFromLocalCache { [weak self] snap in
+                    Task { @MainActor in self?.updateQwenProgress(snap) }
+                }
+                self?.updateQwenProgress(finalSnap, force: true)
+            } catch {
+                let snap = await QwenModelManager.shared.statusSnapshot()
+                self?.updateQwenProgress(snap, force: true)
+            }
+        }
+    }
+
+    private func cancelQwenDownload() {
+        Task { @MainActor [weak self] in
+            await QwenModelManager.shared.cancelDownload()
+            let snap = await QwenModelManager.shared.statusSnapshot()
+            self?.updateQwenProgress(snap, force: true)
+        }
+    }
+
+    private func resolveProbeSampleURL() -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let res = Bundle.main.resourceURL {
+            candidates.append(res.appendingPathComponent("ZSJHAudioHelper.app/Contents/Resources/speech-probe-zh-CN.wav"))
+            candidates.append(res.appendingPathComponent("speech-probe-zh-CN.wav"))
+        }
+        if let direct = Bundle.main.url(forResource: "speech-probe-zh-CN", withExtension: "wav") {
+            candidates.append(direct)
+        }
+        if let exec = Bundle.main.executableURL {
+            var cursor = exec.deletingLastPathComponent()
+            for _ in 0..<5 {
+                candidates.append(cursor.appendingPathComponent("build/ZSJHAudioHelper.app/Contents/Resources/speech-probe-zh-CN.wav"))
+                candidates.append(cursor.appendingPathComponent("Resources/speech-probe-zh-CN.wav"))
+                cursor.deleteLastPathComponent()
+            }
+        }
+        return candidates.first { fm.isReadableFile(atPath: $0.path) }
+    }
+
+    private func verifyQwenModel() {
+        guard hostReady, !qwenVerifyRunning, !qwenMutatingModel, speechTestID == nil, isQwenInstalled,
+              activeMeeting == nil, !beginningCapture, fileTask == nil else { return }
+        guard let sampleURL = resolveProbeSampleURL() else {
+            qwenProbeResult = ["status": "failed", "error": "未找到内置语音测试样本，请检查安装包。"]
+            publishNativeState()
+            return
+        }
+        interruptRelisten()
+        qwenVerifyRunning = true
+        qwenProbeResult = nil
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            defer {
+                self?.qwenVerifyRunning = false
+                self?.publishNativeState()
+            }
+            do {
+                let resp = try await QwenASRClient.shared.probe(sampleURL: sampleURL)
+                await QwenASRClient.shared.shutdownIfIdle()
+                let trimmed = resp.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let passed = !trimmed.isEmpty && (trimmed.contains("语音转写") || trimmed.contains("完整识别") || trimmed.count >= 6)
+                self?.qwenProbeResult = [
+                    "status": passed ? "passed" : "failed",
+                    "elapsedMS": resp.elapsedMS,
+                    "peakMemoryMB": resp.peakMemoryMB,
+                    "text": trimmed,
+                    "error": passed ? NSNull() : "样本转写结果不完整",
+                ]
+            } catch {
+                await QwenASRClient.shared.shutdownIfIdle()
+                self?.qwenProbeResult = [
+                    "status": "failed",
+                    "error": error.localizedDescription,
+                ]
+            }
+        }
+    }
+
+    private func removeQwenModel() {
+        guard hostReady else { return }
+        let current = qwenModelSnapshot?.status
+        guard activeMeeting == nil, !beginningCapture, fileTask == nil,
+              !qwenVerifyRunning, !qwenMutatingModel, speechTestID == nil,
+              current != "downloading", current != "verifying" else {
+            showNativeError("当前有正在运行的转写、下载或自检任务，请先停止后再移除模型。")
+            return
+        }
+        let installed = isQwenInstalled
+        let alert = NSAlert()
+        alert.messageText = installed ? "移除 Qwen3-ASR 本机高精度模型？" : "清理未完成的模型下载缓存？"
+        alert.informativeText = installed
+            ? "将释放约 2.47 GB 磁盘空间。若默认转写方式正在使用该模型，将自动切回 Apple 中文识别；后续可随时重新下载或导入。"
+            : "将删除已下载的临时分片文件。"
+        alert.addButton(withTitle: installed ? "移除模型" : "清理缓存")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let postModal = qwenModelSnapshot?.status
+        guard hostReady, !closing, !quitting, activeMeeting == nil, !beginningCapture, fileTask == nil,
+              !qwenVerifyRunning, !qwenMutatingModel, speechTestID == nil,
+              postModal != "downloading", postModal != "verifying" else {
+            showNativeError("任务状态已变化，请确认没有正在进行的转写或下载后再试。")
+            return
+        }
+        qwenMutatingModel = true
+        publishNativeState()
+        interruptRelisten()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.qwenMutatingModel = false
+                self.publishNativeState()
+            }
+            await QwenASRClient.shared.shutdown()
+            do {
+                let snap = try await QwenModelManager.shared.removeModel()
+                self.qwenProbeResult = nil
+                self.qwenModelSnapshot = snap
+                if self.speechLiveProvider == "qwen_local" || self.speechFileProvider == "qwen_local" {
+                    let revertedLive = self.speechLiveProvider == "qwen_local" ? "apple_local" : self.speechLiveProvider
+                    let revertedFile = self.speechFileProvider == "qwen_local" ? "apple_local" : self.speechFileProvider
+                    if let payload = try? JSONSerialization.data(withJSONObject: [
+                        "revision": self.speechRevision,
+                        "live_provider": revertedLive,
+                        "file_provider": revertedFile,
+                        "fallback_to_apple": self.speechFallbackToApple,
+                    ]) {
+                        _ = try? await self.request("/live/v2/settings/speech", body: payload, method: "PUT", owner: true)
+                        try? await self.refreshSpeechConfiguration()
+                        self.webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('zsjh-speech-settings-changed'));", completionHandler: nil)
+                    }
+                }
+                self.publishNativeState()
+            } catch {
+                let snap = await QwenModelManager.shared.statusSnapshot()
+                self.qwenModelSnapshot = snap
+                self.publishNativeState()
+                self.showNativeError(error.localizedDescription)
+            }
+        }
+    }
+
     private func audioLine(_ data: Data) {
         guard !closing, let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String else { return }
@@ -2208,6 +2562,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 pendingInterims[key] = (meeting, data)
                 pumpInterims()
             }
+        } else if type != "audio.level" {
+            wakeOutbox()
         }
         switch type {
         case "audio.status" where event["state"] as? String == "running":
@@ -2298,9 +2654,80 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return result == "no_audio" ? "complete" : result
     }
 
+    private func wakeOutbox() {
+        if let cont = outboxWakeContinuation {
+            outboxWakeContinuation = nil
+            outboxWakeWaitID = nil
+            cont.resume()
+        } else {
+            outboxWakePending = true
+        }
+    }
+
+    private func waitForOutboxWake(timeout: Duration) async {
+        if outboxWakePending {
+            outboxWakePending = false
+            return
+        }
+        let waitID = UUID()
+        var timeoutTask: Task<Void, Never>?
+        defer { timeoutTask?.cancel() }
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                if outboxWakePending {
+                    outboxWakePending = false
+                    continuation.resume()
+                    return
+                }
+                if let stale = outboxWakeContinuation {
+                    outboxWakeContinuation = nil
+                    outboxWakeWaitID = nil
+                    stale.resume()
+                }
+                outboxWakeContinuation = continuation
+                outboxWakeWaitID = waitID
+                timeoutTask = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: timeout)
+                    guard let self, !Task.isCancelled, self.outboxWakeWaitID == waitID else { return }
+                    let c = self.outboxWakeContinuation
+                    self.outboxWakeContinuation = nil
+                    self.outboxWakeWaitID = nil
+                    c?.resume()
+                }
+            }
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                guard let self, self.outboxWakeWaitID == waitID else { return }
+                let c = self.outboxWakeContinuation
+                self.outboxWakeContinuation = nil
+                self.outboxWakeWaitID = nil
+                c?.resume()
+            }
+        }
+    }
+
     private func processActiveOutbox(_ manifest: CaptureEventOutbox.Manifest, directory: URL) {
         outboxTask?.cancel()
+        outboxWakePending = false
         outboxTask = Task {
+            let dirFD = Darwin.open(directory.path, O_EVTONLY)
+            var fsWatcher: (any DispatchSourceFileSystemObject)?
+            if dirFD >= 0 {
+                let source = DispatchSource.makeFileSystemObjectSource(
+                    fileDescriptor: dirFD,
+                    eventMask: [.write, .extend, .rename],
+                    queue: .main
+                )
+                source.setEventHandler { [weak self] in
+                    Task { @MainActor [weak self] in self?.wakeOutbox() }
+                }
+                source.setCancelHandler {
+                    Darwin.close(dirFD)
+                }
+                source.resume()
+                fsWatcher = source
+            }
+            defer { fsWatcher?.cancel() }
             var delayed = false
             while !Task.isCancelled, !closing, activeEpoch == manifest.epoch {
                 do {
@@ -2331,7 +2758,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     }
                     delayed = true
                 }
-                do { try await Task.sleep(for: delayed ? .seconds(1) : .milliseconds(200)) } catch { return }
+                if delayed {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                } else {
+                    await waitForOutboxWake(timeout: .milliseconds(200))
+                }
             }
         }
     }
@@ -2413,6 +2844,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()
         fileTask?.cancel()
+        Task { await QwenASRClient.shared.shutdown() }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "workbench")
         for record in exports.values {
             record.download.cancel(nil)

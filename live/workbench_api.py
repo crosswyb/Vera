@@ -13,7 +13,7 @@ from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
 from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
-from live.speech_settings import SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
+from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.store import LiveError, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, Contract, DeleteMeeting,
@@ -65,6 +65,7 @@ class BusinessMemoryAction(Contract):
 class TranscriptRelistenResult(Contract):
     lease: str = Field(pattern=r"^[a-f0-9]{32}$")
     text: str = Field(max_length=5000)
+    provider: Literal["apple_local", "qwen_local"] | None = Field(default=None)
 
 
 def register_workbench(app, store):
@@ -544,7 +545,7 @@ def register_workbench(app, store):
         require_native_speech()
         require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
         value = body(TranscriptRelistenResult)
-        return jsonify(finish_relisten(wb, g.member, mid, value.lease, value.text))
+        return jsonify(finish_relisten(wb, g.member, mid, value.lease, value.text, provider=value.provider))
 
     @app.post("/internal/live/v2/meetings/<mid>/recordings")
     def workbench_recording(mid):

@@ -1300,6 +1300,7 @@ class WorkbenchRuntime:
         # Keep the task identity until its local outcome has been recorded.
         # A done Future can still contain a failed SQLite write.
         self.worker_tasks = {}
+        self._claimed_research_leases = set()
         self.lock = FileLock(str(workbench.store.path) + ".workbench-runtime.lock")
         self.wake_event = threading.Event()
         self.thread = None
@@ -1692,6 +1693,15 @@ class WorkbenchRuntime:
                     self.next_audio_check = 0
                     submitted = True
         self.research_jobs = {job for job in self.research_jobs if not job.done()}
+        active_research_leases = {
+            self.worker_tasks[job][2]["question"].get("lease_id")
+            for job in self.research_jobs
+            if job in self.worker_tasks and self.worker_tasks[job][2].get("question", {}).get("lease_id")
+        }
+        if self._claimed_research_leases - active_research_leases:
+            if self.wb.reap_orphan_research_leases(active_research_leases, self._claimed_research_leases):
+                submitted = True
+            self._claimed_research_leases = set(active_research_leases)
         for actor in self.principals():
             if self.model is not None and (self.summary_job is None or self.summary_job.done()):
                 work = self.wb.summary_work(actor)
@@ -1738,6 +1748,10 @@ class WorkbenchRuntime:
         future = pool.submit(function, actor, work, service)
         future.add_done_callback(lambda _f: self.notify())
         self.worker_tasks[future] = (kind, actor, work)
+        if kind == "research":
+            lease_id = work.get("question", {}).get("lease_id")
+            if lease_id:
+                self._claimed_research_leases.add(lease_id)
         return future
 
     def _reap_workers(self):
@@ -2026,6 +2040,31 @@ class WorkbenchRuntime:
                 if live_exc.status not in {404, 409}:
                     raise
             return
+        except LiveError as exc:
+            if self.stop_event.is_set():
+                return
+            details = describe_failure(exc, current_stage, "search" if current_stage == "searching" else "model")
+            if exc.status == 404:
+                code = "invalid_evidence_or_contract" if current_stage in {"synthesizing", "publishing"} else "research_unavailable"
+                self.wb.fail(actor, work, code, details=details)
+                return
+            if exc.status == 409:
+                err_code = (exc.details or {}).get("code")
+                if err_code == "source_revision_stale":
+                    code = "context_invalid"
+                elif err_code in {
+                    "quote_not_in_transcript",
+                    "invalid_segment_revision",
+                    "segment_not_found",
+                    "segment_not_in_context",
+                    "invalid_segment_state",
+                }:
+                    code = "invalid_evidence_or_contract"
+                else:
+                    code = "invalid_evidence_or_contract" if current_stage in {"synthesizing", "publishing"} else "research_unavailable"
+                self.wb.fail(actor, work, code, details=details)
+                return
+            self.wb.fail(actor, work, "research_unavailable", details=details)
         except Exception as exc:
             if self.stop_event.is_set():
                 return

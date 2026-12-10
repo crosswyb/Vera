@@ -4,7 +4,7 @@ import json
 import time
 
 from live.recording_archive import identity
-from live.speech_settings import PROVIDER_KINDS, DashScopeVocabularySync
+from live.speech_settings import LOCAL_SPEECH_PROVIDERS, PROVIDER_KINDS, DashScopeVocabularySync
 from live.store import require
 
 
@@ -81,10 +81,12 @@ class SpeechWorkbench:
     def _configured_speech(self, meeting, provider, kind, sources, revision):
         """Validate registration while the meeting transaction is held."""
         settings = self.provider_settings.current
-        require(settings.revision == revision, '设置已更新，请重新选择语音转写服务', 409)
+        if revision is not None:
+            require(settings.revision == revision, '设置已更新，请重新选择语音转写服务', 409)
         require(kind in PROVIDER_KINDS[provider], '服务不支持本场转写用途', 400)
-        if provider == 'apple_local':
+        if provider in LOCAL_SPEECH_PROVIDERS:
             return {'provider': provider}
+        require(revision is not None and settings.revision == revision, '设置已更新，请重新选择语音转写服务', 409)
         require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
         require(settings.speech.available(provider, kind), '语音服务还未通过测试', 409)
         session = settings.speech.session(provider, kind)
@@ -148,35 +150,8 @@ class SpeechWorkbench:
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
 
     def _collect_hotwords(self, db, meeting):
-        from live.transcript_refiner import COMMON_TECH_HOTWORDS
-        memory_entries = []
-        if hasattr(self, 'business_memory'):
-            try:
-                config = self.business_memory._config(db, meeting['project_id'])
-                if config.get('enabled'):
-                    for e in self.store._all(db, 'wb_business_memory_entry'):
-                        if e.get('project_id') == meeting['project_id'] and e.get('state') == 'active':
-                            item = {}
-                            subj = str(e.get('subject') or '').strip()
-                            if 2 <= len(subj) <= 24 and not any(ch in subj for ch in '，。！？；：,.!?;:'):
-                                item['subject'] = subj
-                            if e.get('kind') == 'term' and e.get('key'):
-                                item['key'] = str(e.get('key')).strip()
-                            if item:
-                                memory_entries.append(item)
-            except Exception:
-                memory_entries = []
-        preferred = []
-        if hasattr(self, 'memory_preferences'):
-            try:
-                state = self.memory_preferences._read(db, meeting['project_id'])
-                preferred = [{'term': r.get('value')} for r in state.get('rules', ())
-                             if r.get('kind') in {'alias', 'term'} and r.get('value')]
-            except Exception:
-                preferred = []
-        return DashScopeVocabularySync.extract_terms(
-            memory_entries, preferred, meeting.get('title', ''), limit=200, fallback_terms=COMMON_TECH_HOTWORDS
-        )
+        from live.transcript_refiner import collect_speech_hotwords
+        return collect_speech_hotwords(self, db, meeting, limit=200, max_bytes=None)
 
     def capture_finish(self, principal, mid, value):
         with self.store.transaction() as db:

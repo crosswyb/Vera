@@ -73,7 +73,7 @@ class AudioImport(Contract):
     file_name: str = Field(min_length=1, max_length=255)
     duration_ms: int = Field(gt=0, le=21600000)
     bytes: int = Field(gt=0, le=2000000000)
-    provider: Literal["apple_local", "dashscope", "deepseek"] = "apple_local"
+    provider: Literal["apple_local", "qwen_local", "dashscope", "deepseek"] = "apple_local"
     settings_revision: int | None = Field(default=None, ge=0)
     audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
 
@@ -96,7 +96,7 @@ class TranscriptCorrection(Contract):
 class RecordingStart(Contract):
     recording_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
     sources: list[Literal["system", "microphone"]] = Field(min_length=1, max_length=2)
-    provider: Literal["apple_local", "dashscope", "deepseek"] = "apple_local"
+    provider: Literal["apple_local", "qwen_local", "dashscope", "deepseek"] = "apple_local"
     settings_revision: int | None = Field(default=None, ge=0)
 
 
@@ -148,7 +148,7 @@ class AudioEvent(Contract):
                   "audio.error", "audio.level", "audio.status", "audio.recording", "audio.model_status", "model.status", "import.progress",
                   "asr.status", "asr.error", "asr.gap"]
     source: Literal["system", "microphone", "file"]
-    provider: Literal["apple_local", "dashscope", "deepseek"] | None = None
+    provider: Literal["apple_local", "qwen_local", "dashscope", "deepseek"] | None = None
     occurred_at: str = Field(min_length=1, max_length=64)
     segment_id: str | None = Field(default=None, max_length=120)
     revision: int | None = Field(default=None, ge=1)
@@ -176,6 +176,10 @@ class AudioEvent(Contract):
                 or self.paragraph_breaks != sorted(set(self.paragraph_breaks))
                 or any(offset < 0 or offset >= len(self.text) for offset in self.paragraph_breaks)):
             raise ValueError("invalid live transcript paragraph offsets")
+        if self.supersedes_revision is not None and (
+                not self.type.startswith("transcript.") or self.revision is None
+                or self.supersedes_revision >= self.revision):
+            raise ValueError("invalid supersedes_revision")
         if self.type.startswith("transcript."):
             if not self.segment_id or self.revision is None or self.text is None:
                 raise ValueError("transcript requires segment, revision and text")

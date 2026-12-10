@@ -91,6 +91,257 @@ struct CoreSmoke {
             do { _ = try await AudioFileInfo.inspect(url); throw NSError(domain: "expected rejection", code: 1) }
             catch AudioCoreError.invalidConfig { }
         }
-        print("AudioCore smoke: transcript, lifecycle, WAV and Opus-in-M4A checks passed; no capture or external service used.")
+
+        // Offline QwenModelManager & QwenASRClient contract checks (zero network, zero external dependencies).
+        try require(QwenModelManifest.files.count == 9 && QwenModelManifest.totalBytes == 2_467_856_503,
+                    "Qwen3-ASR 8-bit manifest must lock all 9 files and exact byte total")
+        let sampleContent = Data("synthetic-qwen-weight".utf8)
+        let sampleHash = "a888029a9779dc29047e45ee17d090d7aa167794a9b6ca0b902ab05a5d48cd83"
+        let fakeCacheRoot = temporary.appendingPathComponent("hf-hub", isDirectory: true)
+        let blobsDir = fakeCacheRoot.appendingPathComponent("models--mlx-community--Qwen3-ASR-1.7B-8bit/blobs", isDirectory: true)
+        let snapDir = fakeCacheRoot.appendingPathComponent("models--mlx-community--Qwen3-ASR-1.7B-8bit/snapshots/\(QwenModelManifest.revision)", isDirectory: true)
+        try FileManager.default.createDirectory(at: blobsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        let blobFile = blobsDir.appendingPathComponent("blob0")
+        try sampleContent.write(to: blobFile)
+        let actualSampleHash = try QwenModelManager.sha256Hex(of: blobFile)
+        _ = sampleHash
+        // Symlink inside snapshot just like Hugging Face Hub cache to ensure symlink resolution produces standalone files.
+        try FileManager.default.createSymbolicLink(at: snapDir.appendingPathComponent("config.json"), withDestinationURL: blobFile)
+        let modelStoreDir = temporary.appendingPathComponent("qwen-store", isDirectory: true)
+        let testSpec = [QwenModelFileSpec(name: "config.json", bytes: Int64(sampleContent.count), sha256: actualSampleHash)]
+        let manager = QwenModelManager(storageDirectory: modelStoreDir, files: testSpec, sources: [], cacheRootsOverride: [fakeCacheRoot])
+        let beforeSnap = await manager.statusSnapshot()
+        try require(beforeSnap.status == "not_installed" && beforeSnap.hasLocalCache, "detect local HF cache snapshot")
+        let importedSnap = try await manager.importFromLocalCache()
+        let isInstalledNow = await manager.isInstalled()
+        try require(importedSnap.status == "installed" && isInstalledNow, "local cache import marks model installed")
+        // Removing original blob must not break standalone installed copy.
+        try FileManager.default.removeItem(at: blobFile)
+        let verifiedNow = try await manager.verifyIntegrity(deepHash: true)
+        try require(verifiedNow, "imported model is standalone and passes SHA-256")
+        // Tampering with installed file must fail deep integrity verification.
+        try Data("tampered!!12345678901".utf8).write(to: modelStoreDir.appendingPathComponent("config.json"))
+        var caughtTamper = false
+        do { _ = try await manager.verifyIntegrity(deepHash: true) }
+        catch QwenModelError.checksumMismatch { caughtTamper = true }
+        try require(caughtTamper, "tampered weight file must be rejected by SHA-256 verification")
+        let removedSnap = try await manager.removeModel()
+        try require(removedSnap.status == "not_installed", "removeModel cleans directory")
+
+        // Mock NDJSON worker testing priority scheduling (liveRefinement > relisten > fileChunk), backpressure, and shutdown.
+        let mockWorker = temporary.appendingPathComponent("mock-qwen-worker.py")
+        let firstStartedMarker = temporary.appendingPathComponent("first-started.flag")
+        let cancelStartedMarker = temporary.appendingPathComponent("cancel-started.flag")
+        let workerScript = """
+        #!/usr/bin/env python3
+        import json, pathlib, sys, time
+        first_marker = pathlib.Path(\(String(reflecting: firstStartedMarker.path)))
+        cancel_marker = pathlib.Path(\(String(reflecting: cancelStartedMarker.path)))
+        for raw in sys.stdin:
+            req = json.loads(raw)
+            op = req.get("op")
+            if op == "shutdown":
+                print(json.dumps({"id": req.get("id"), "ok": True, "status": "shutdown"}), flush=True)
+                sys.exit(0)
+            hw_list = req.get("hotwords") or []
+            hw = ",".join(hw_list)
+            if "first" in hw_list:
+                first_marker.write_text("1", encoding="utf-8")
+                time.sleep(0.55)
+            elif "cancel-me" in hw_list:
+                cancel_marker.write_text("1", encoding="utf-8")
+                time.sleep(0.55)
+            else:
+                time.sleep(0.03)
+            print(json.dumps({"id": req.get("id"), "ok": True, "text": f"{op}:{hw}", "elapsed_ms": 30, "audio_ms": 1000, "peak_memory_mb": 128}), flush=True)
+        """
+        try Data(workerScript.utf8).write(to: mockWorker)
+        _ = Darwin.chmod(mockWorker.path, 0o755)
+        let client = QwenASRClient(binaryOverride: mockWorker, modelDirectoryOverride: temporary, idleTimeoutSeconds: 10, maxLiveBacklog: 2)
+        // Fire 1 slow first job and wait for worker execution marker so subsequent jobs deterministically queue.
+        let firstJob = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["first"], priority: .fileChunk))
+        }
+        for _ in 0..<400 {
+            if FileManager.default.fileExists(atPath: firstStartedMarker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(FileManager.default.fileExists(atPath: firstStartedMarker.path), "first mock worker job started")
+        func waitForQueuedCount(_ expected: Int) async throws {
+            for _ in 0..<500 {
+                if await client.queuedJobCount >= expected { return }
+                await Task.yield()
+                try await Task.sleep(for: .milliseconds(2))
+            }
+            let actual = await client.queuedJobCount
+            try require(actual >= expected, "expected queuedJobCount >= \(expected), got \(actual)")
+        }
+        let lowJob = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["file"], priority: .fileChunk))
+        }
+        try await waitForQueuedCount(1)
+        let midJob = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["relisten"], priority: .relisten))
+        }
+        try await waitForQueuedCount(2)
+        let liveOld = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["live1"], priority: .liveRefinement))
+        }
+        try await waitForQueuedCount(3)
+        let liveMid = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["live2"], priority: .liveRefinement))
+        }
+        try await waitForQueuedCount(4)
+        // Exceeding maxLiveBacklog=2 deterministically evicts liveOld with skippedBackpressure!
+        let liveNew = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["live3"], priority: .liveRefinement))
+        }
+        let rFirst = try await firstJob.value
+        try require(rFirst.text == "transcribe:first", "first worker response")
+        var evictedOldest = false
+        do { _ = try await liveOld.value }
+        catch QwenASRError.skippedBackpressure { evictedOldest = true }
+        try require(evictedOldest, "live backlog exceeding limit evicts oldest queued live refinement")
+        let rLive2 = try await liveMid.value
+        let rLive3 = try await liveNew.value
+        let rMid = try await midJob.value
+        let rLow = try await lowJob.value
+        try require(rLive2.text == "transcribe:live2" && rLive3.text == "transcribe:live3"
+                    && rMid.text == "transcribe:relisten" && rLow.text == "transcribe:file",
+                    "priority queue processes liveRefinement, relisten, and fileChunk without drop")
+        // Verify duplicate warmup is coalesced on warm worker and in-flight offline job cancellation terminates promptly.
+        try await client.warmup()
+        try await client.warmup()
+        let cancelTask = Task {
+            try await client.transcribe(.init(audioURL: audioURL, hotwords: ["cancel-me"], priority: .fileChunk))
+        }
+        for _ in 0..<400 {
+            if FileManager.default.fileExists(atPath: cancelStartedMarker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        cancelTask.cancel()
+        var cancelledCleanly = false
+        do { _ = try await cancelTask.value }
+        catch QwenASRError.cancelled { cancelledCleanly = true }
+        catch is CancellationError { cancelledCleanly = true }
+        try require(cancelledCleanly, "cancelling in-flight offline Qwen job aborts worker promptly")
+        await client.shutdown()
+        let runningAfterShutdown = await client.isWorkerRunning
+        try require(!runningAfterShutdown, "worker exits cleanly on shutdown")
+
+        // Dual-pass utterance finalization, dynamic Apple Pass-1 acronym hotwords, and transcript normalization.
+        try require(
+            QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "这一句有句号。", elapsed: 1.2, silenceSeconds: 0.39),
+            "terminal punctuation fast-cuts at 0.38s real silence"
+        )
+        try require(
+            !QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "传统重化工在当地工业里", elapsed: 1.5, silenceSeconds: 0.52),
+            "unpunctuated mid-sentence pause under 0.85s must not chop sentence"
+        )
+        try require(
+            !QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "这里刚停在逗号，", elapsed: 2.0, silenceSeconds: 0.42),
+            "comma before 7s breath window must not chop sentence at 0.38s"
+        )
+        try require(
+            QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "没有标点但已经停顿足够久", elapsed: 1.6, silenceSeconds: 0.86),
+            "unpunctuated real silence >= 0.85s finalizes utterance"
+        )
+        try require(
+            QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "长句到七秒出现逗号，", elapsed: 7.2, silenceSeconds: 0.20),
+            "breath split >= 7s finalizes cleanly on comma + brief silence"
+        )
+        try require(
+            QwenASRClient.shouldFinalizeDualPassUtterance(latestText: "连续快语速无停顿兜底", elapsed: 11.1, silenceSeconds: 0.0),
+            "11s hard ceiling flushes continuous speech within ring buffer"
+        )
+
+        let mergedHW = QwenASRClient.mergedSegmentHotwords(
+            base: ["DeepSeek", "算力调度平台", "cluster"],
+            applePass1Text: "我们对比 CLUSTER 平台在 H20、L20 和 BGE-M3 上的 GDP 表现"
+        )
+        try require(
+            Array(mergedHW.prefix(5)) == ["CLUSTER", "H20", "L20", "BGE-M3", "GDP"]
+                && mergedHW.contains("算力调度平台")
+                && mergedHW.filter({ $0.lowercased() == "cluster" }).count == 1,
+            "mergedSegmentHotwords prepends deduplicated Pass-1 acronyms/models without prose leakage: \(mergedHW)"
+        )
+        let oversizedBase = (1...35).map { "专有术语词条测试编号\($0)" }
+        let cappedHW = QwenASRClient.mergedSegmentHotwords(
+            base: oversizedBase,
+            applePass1Text: "测试 H20 与 L20",
+            limit: 40,
+            maxUTF8Bytes: 400
+        )
+        let cappedBytes = cappedHW.joined(separator: "、").utf8.count
+        try require(
+            cappedBytes <= 400 && cappedHW.first == "H20",
+            "mergedSegmentHotwords enforces 400-byte UTF-8 budget (\(cappedBytes) bytes)"
+        )
+
+        let normSample = QwenASRClient.normalizeTranscript(
+            "部署 A I 集群与 H 二零、L 二十、H 二百、N V L 七二 节点，保留 A Mac、A 二十个节点与 A 一级",
+            hotwords: ["H20", "L20", "H200"],
+            referenceText: "部署 AI 集群与 NVL72 节点"
+        )
+        try require(
+            normSample == "部署 AI 集群与 H20、L20、H200、NVL72 节点，保留 A Mac、A 二十个节点与 A 一级",
+            "normalizeTranscript whitelist-grounded acronym & model normalization mismatch: \(normSample)"
+        )
+        for untouched in ["Q三四季度", "B 二三线城市", "给 A 二十多人", "第 C 一二节", "OK 一二三四", "对比方案 A B 与选项 B C"] {
+            let actual = QwenASRClient.normalizeTranscript(
+                untouched,
+                hotwords: ["H20", "L20", "H200", "A100", "A20"],
+                referenceText: "本场讨论 H20 与 L20 显卡参数"
+            )
+            try require(
+                actual == untouched,
+                "normalizeTranscript must never corrupt natural Chinese phrase '\(untouched)', got '\(actual)'"
+            )
+        }
+        let ungroundedModel = QwenASRClient.normalizeTranscript("无热词上下文 H 二零 但有 G P U")
+        try require(
+            ungroundedModel == "无热词上下文 H 二零 但有 GPU",
+            "normalizeTranscript must not convert Chinese numerals without whitelist grounding: \(ungroundedModel)"
+        )
+
+        // Mirror header Content-Range / Content-Length expected byte parsing and FileTranscription.cancel() Qwen propagation.
+        try require(
+            QwenModelManager.parseExpectedTotalBytes(statusCode: 206, headers: ["Content-Range": "bytes 0-0/7188"]) == 7188
+                && QwenModelManager.parseExpectedTotalBytes(statusCode: 206, headers: ["content-range": "bytes 100-200/9999"]) == 9999
+                && QwenModelManager.parseExpectedTotalBytes(statusCode: 200, headers: ["Content-Length": "7188"]) == 7188
+                && QwenModelManager.parseExpectedTotalBytes(statusCode: 200, headers: ["Content-Length": "1024", "Content-Encoding": "gzip"]) == nil,
+            "parseExpectedTotalBytes validates identity Content-Range / Content-Length and ignores compressed encodings"
+        )
+        try? FileManager.default.removeItem(at: cancelStartedMarker)
+        let cancelClient = QwenASRClient(binaryOverride: mockWorker, modelDirectoryOverride: temporary, idleTimeoutSeconds: 10, maxLiveBacklog: 2)
+        let cancelWorker = FileTranscription(qwenClient: cancelClient, qwenInstalledOverride: true)
+        let cancelWorkerTask = Task { @MainActor in
+            try await cancelWorker.run(
+                url: audioURL,
+                meetingID: "m-cancel",
+                epoch: "e-cancel",
+                speech: .localQwen(hotwords: ["cancel-me"], fallbackToApple: true, revision: 1),
+                localWindowMS: 0..<1000
+            )
+        }
+        for _ in 0..<400 {
+            if FileManager.default.fileExists(atPath: cancelStartedMarker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(FileManager.default.fileExists(atPath: cancelStartedMarker.path), "FileTranscription started mock Qwen relisten job")
+        await cancelWorker.cancel()
+        var workerCancelled = false
+        do {
+            try await cancelWorkerTask.value
+        } catch is CancellationError {
+            workerCancelled = true
+        } catch QwenASRError.cancelled {
+            workerCancelled = true
+        }
+        try require(workerCancelled, "FileTranscription.cancel() propagates cancellation to active QwenASRClient task")
+        await cancelClient.shutdown()
+
+        print("AudioCore smoke: transcript, lifecycle, WAV, Opus-in-M4A, QwenModelManager and QwenASRClient checks passed; no capture or external service used.")
     }
 }

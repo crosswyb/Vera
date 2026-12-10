@@ -19,6 +19,8 @@ native/build/
 .pytest_cache/
 native/.build/
 native/.swiftpm/
+native/QwenASR/.build/
+native/QwenASR/.swiftpm/
 dist/
 *.sqlite3
 *.sqlite3-*

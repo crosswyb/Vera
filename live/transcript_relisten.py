@@ -5,14 +5,16 @@ import re
 import time
 from uuid import uuid4
 
+from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.store import require
+from live.transcript_refiner import collect_speech_hotwords, normalize_qwen_transcript
 
 
 def _grant(wb, db, meeting, config):
     memory = wb.business_memory
     source = memory._read(db, "wb_business_memory_source", meeting["project_id"] + ":" + meeting["id"])
     version = meeting.get("audio_retranscription") or {}
-    if (config.get("enabled") and version.get("state") == "completed" and version.get("provider") == "apple_local"
+    if (config.get("enabled") and version.get("state") == "completed" and version.get("provider") in LOCAL_SPEECH_PROVIDERS
             and memory._source_allowed(source, config, meeting)):
         return [config["epoch"], source["grant_id"], version["import_id"]]
 
@@ -72,7 +74,9 @@ def claim_relisten(wb, principal):
             wb.store._put(db, "wb_segment", meeting["id"] + ":" + segment["id"], segment)
             return {"meeting_id": meeting["id"], "recording_id": recording["id"], "lease": lease,
                     "start_ms": start, "end_ms": end, "from_ms": max(0, start - 2000),
-                    "until_ms": min(recording["duration_ms"], end + 2000)}
+                    "until_ms": min(recording["duration_ms"], end + 2000),
+                    "provider": (meeting.get("audio_retranscription") or {}).get("provider") or "apple_local",
+                    "hotwords": collect_speech_hotwords(wb, db, meeting, limit=40, max_bytes=400)}
         return {}
 
 
@@ -97,7 +101,7 @@ def _support(wb, db, meeting, segment, text):
             return {"id": other["id"], "revision": other["revision"]}
 
 
-def finish_relisten(wb, principal, mid, lease, text):
+def finish_relisten(wb, principal, mid, lease, text, provider=None):
     with wb.store.transaction() as db:
         meeting = wb._meeting(db, principal, mid, True)
         project = meeting["project_id"]
@@ -114,12 +118,26 @@ def finish_relisten(wb, principal, mid, lease, text):
                 and attempt["deadline"] > time.time() and not wb.business_memory._learning_blocked(db)
                 and segment["transcript_disputed"] and not segment.get("manually_corrected")
                 and _recording(meeting, segment), "复听依据或授权已变化", 409)
-        support = _support(wb, db, meeting, segment, text) if text else None
+        actual_provider = (
+            provider
+            if provider in LOCAL_SPEECH_PROVIDERS
+            else (meeting.get("audio_retranscription") or {}).get("provider")
+        )
+        normalized_text = (
+            normalize_qwen_transcript(
+                text,
+                reference_texts=lambda: (segment.get("raw_asr_text") or "", segment.get("text") or ""),
+                hotwords=lambda: collect_speech_hotwords(wb, db, meeting),
+            )
+            if (text and actual_provider == "qwen_local")
+            else text
+        )
+        support = _support(wb, db, meeting, segment, normalized_text) if normalized_text else None
         if not support:
             segment["relisten_attempt"] = {"finished": True}
             wb.store._put(db, "wb_segment", mid + ":" + segment["id"], segment)
             return {"resolved": False}
-        wb._replace_utterance(db, meeting, segment, principal["id"], text=text.strip(), relisten_support=support)
+        wb._replace_utterance(db, meeting, segment, principal["id"], text=normalized_text.strip(), relisten_support=support)
         wb._refresh_transcript_dependents(db, meeting, [segment], reconsider=True)
         wb._save(db, meeting)
     wb.archive_meeting(mid)

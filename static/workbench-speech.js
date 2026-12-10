@@ -1,7 +1,7 @@
 /* Speech settings drafts, verification results, and meeting upload consent. */
 'use strict';
 window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, postNative, renderRuntime, time, audioTime}) {
-  const labels = {apple_local: 'Apple 中文识别', dashscope: '阿里云百炼', deepseek: 'DeepSeek 官方 ASR'};
+  const labels = {apple_local: 'Apple 中文识别', qwen_local: 'Qwen3-ASR 本机高精度', dashscope: '阿里云百炼', deepseek: 'DeepSeek 官方 ASR'};
   const sourceLabels = {system: '电脑声音', microphone: '麦克风', file: '选定的音频文件'};
   const kinds = ['live', 'file'];
   const kindLabels = {live: '实时转写', file: '文件转写'};
@@ -28,8 +28,9 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
   let gapSignature = '';
 
   function feedback(id, message, status = '') {
-    text($(id), message);
-    $(id).dataset.state = status;
+    const node = $(id);
+    text(node, message);
+    if (node.dataset) node.dataset.state = status;
   }
 
   function label(provider) { return labels[provider] || ''; }
@@ -83,7 +84,7 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
     const saved = savedConfig(provider);
     if (patch.api_key || patch.clear_api_key || !matchingSavedDestination(provider, patch)) return kinds;
     if (provider === 'deepseek') return [];
-    return kinds.filter(kind => patch[`${kind}_model`] !== saved[`${kind}_model`]);
+    return kinds.filter(kind => (patch[`${kind}_model`] || '') !== String(saved[`${kind}_model`] || '').trim());
   }
 
   function resultFor(provider, kind) {
@@ -141,19 +142,27 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
     $('speech-default-fields').disabled = !editable || busy;
     $('speech-cloud-fields').disabled = !editable || busy;
     $('speech-dashscope-fields').hidden = provider !== 'dashscope';
+    $('speech-base-url').disabled = provider !== 'dashscope';
     $('speech-deepseek-info').hidden = provider !== 'deepseek';
     $('speech-live-test-row').hidden = provider !== 'dashscope';
     $('speech-clear-key').disabled = busy || !editable || !savedKey || patch.clear_api_key;
     text($('speech-key-state'), patch.clear_api_key ? '将清除' : savedKey ? '已保存' : '未配置');
     $('speech-key').placeholder = patch.clear_api_key ? '保存后清除' : savedKey ? '留空保留密钥' : '请输入语音服务密钥';
     const readyToTest = editable && !busy && nativeAvailable() && state.native?.ready && hasKey;
+    const qwenReady = state.native?.qwenModel?.status === 'installed';
     for (const kind of kinds) {
       const selected = defaults?.[kind] || 'apple_local';
       const picker = $(`speech-${kind}-provider`);
       for (const option of picker.options) {
         const value = option.value;
-        const candidate = value === provider ? resultFor(value, kind) : settings?.speech?.verification?.[value]?.[kind];
-        option.disabled = value !== 'apple_local' && candidate?.status !== 'passed';
+        if (value === 'apple_local') {
+          option.disabled = false;
+        } else if (value === 'qwen_local') {
+          option.disabled = !qwenReady;
+        } else {
+          const candidate = value === provider ? resultFor(value, kind) : settings?.speech?.verification?.[value]?.[kind];
+          option.disabled = candidate?.status !== 'passed';
+        }
       }
       picker.value = selected;
       const testButton = $(`speech-test-${kind}`);
@@ -174,9 +183,12 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
     $('speech-reload').disabled = !owner || busy;
     $('speech-cancel-test').hidden = !operation?.test || !operation.id;
     $('speech-cancel-test').disabled = Boolean(operation?.cancelled);
+    const notReadyNotice = '当前所选转写方式尚未就绪，请先下载模型、完成测试或改选已就绪的服务。';
     if (!owner) feedback('speech-settings-result', '只有工作区主持人可修改转写设置。');
     else if (settings && !editable) feedback('speech-settings-result', '当前运行方式无法保存语音转写设置。');
+    else if (!choicesReady) feedback('speech-settings-result', notReadyNotice);
     else if (!nativeAvailable()) feedback('speech-settings-result', '请在桌面 App 中测试云端转写。');
+    else if ($('speech-settings-result').textContent === notReadyNotice) feedback('speech-settings-result', '');
   }
 
   function readFields(event) {
@@ -266,22 +278,26 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
 
   async function save(event) {
     event.preventDefault();
-    if (operation || !defaults || $('speech-save').disabled || !$('speech-settings-form').reportValidity()) return;
+    if (operation || !defaults || $('speech-save').disabled) return;
     const provider = selectedProvider();
     const config = draftPatch(provider);
     const testIds = {};
     for (const [kind, result] of Object.entries(draftFor(provider).results)) {
       if (result.status === 'passed') testIds[kind] = result.testId;
     }
+    const hasCloudChanges = editedKinds(provider, config).length > 0 || Object.keys(testIds).length > 0;
+    if (hasCloudChanges && !$('speech-settings-form').reportValidity()) return;
     const job = {token:state.token};
     operation = job;
     feedback('speech-settings-result', '正在保存…');
     render();
     try {
-      const result = await api('/live/v2/settings/speech', {method:'PUT', body:{
-        revision:state.serviceSettings.revision, provider, config, test_ids:testIds,
+      const body = {
+        revision:state.serviceSettings.revision,
         live_provider:defaults.live, file_provider:defaults.file, fallback_to_apple:defaults.fallback,
-      }});
+        ...(hasCloudChanges ? {provider, config, test_ids:testIds} : {}),
+      };
+      const result = await api('/live/v2/settings/speech', {method:'PUT', body});
       if (operation !== job || job.token !== state.token) return;
       const otherProvider = provider === 'dashscope' ? 'deepseek' : 'dashscope';
       const otherDraft = drafts[otherProvider];
@@ -305,7 +321,7 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
 
   function scope(kind, sources, settings = latestSettings()) {
     const provider = settings?.speech?.[`${kind}_provider`] || activeProvider(kind);
-    if (provider === 'apple_local') return null;
+    if (provider === 'apple_local' || provider === 'qwen_local') return null;
     const destination = settings?.speech?.providers?.[provider]?.destinations?.[kind];
     return {provider, kind, sources, destination, revision:settings?.revision};
   }
@@ -331,18 +347,18 @@ window.createSpeechSettings = function ({api, state, $, text, nativeAvailable, p
     return JSON.stringify([value.provider, value.kind, value.destination, ...[...value.sources].sort()]);
   }
 
-  async function refreshScope(kind, sources) {
-    if (state.home?.member?.role !== 'owner') return scope(kind, sources);
+  async function refreshScope(kind, sources, provider = null) {
+    if (state.home?.member?.role !== 'owner') return scopeFor(kind, sources, provider);
     const token = state.token;
     const settings = await api('/live/v2/settings');
     if (token !== state.token) throw new Error('登录状态已变化，请重新操作。');
     if (settings.revision >= (latestSettings()?.revision ?? -1)) runtimeSettings = settings;
     renderRuntime();
-    return scope(kind, sources);
+    return scopeFor(kind, sources, provider);
   }
 
-  async function checkScope(kind, sources, approved) {
-    const current = await refreshScope(kind, sources);
+  async function checkScope(kind, sources, approved, provider = null) {
+    const current = await refreshScope(kind, sources, provider);
     if (scopeSignature(current) !== scopeSignature(approved)) {
       throw new Error('语音转写方式或音频接收地址已变化，请确认更新后的设置再继续。');
     }
