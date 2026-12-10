@@ -17,6 +17,13 @@ CANDIDATE_STANDARD_HOSTS = STANDARDS | {"spc.org.cn", "std.sacinfo.org.cn", "sac
 _STANDARD_OVERVIEW_HOSTS = CANDIDATE_STANDARD_HOSTS | {"caict.ac.cn", "catarc.org.cn"}
 _STANDARD_OVERVIEW_RE = re.compile(r"国家标准|国标|GB\s*/?\s*T|标委会|标准化")
 _DATED_GB = re.compile(r"(?<![A-Za-z0-9_])GB\s*(?:/\s*T\s*)?\d+(?:\.\d+)*\s*[-–—−]\s*\d{4}(?![\d.])", re.I)
+_METHODOLOGY_DEFINITION_RE = re.compile(
+    r"(?:如何|怎么|怎样|应如何|该怎么|该如何|怎样去|谁来)\s*(?:进行\s*)?定义"
+    r"|定义\s*(?:与|和|及|方法|流程|机制|体系|管理|治理|原则|思路)"
+)
+_FORMAL_DEFINITION_RE = re.compile(
+    r"(?:正式|官方|原文|规范)的?\s*定义|定义(?:的)?\s*(?:原文|官方条文|正式条文)"
+)
 POLICY_PUBLISHERS = {"ndrc.gov.cn": "国家发展和改革委员会", "miit.gov.cn": "工业和信息化部", "samr.gov.cn": "国家市场监督管理总局",
                      "mof.gov.cn": "财政部", "mohrss.gov.cn": "人力资源和社会保障部", "mee.gov.cn": "生态环境部"}
 # Publisher, official domain, document path, aliases. Unknown hosts can be
@@ -71,7 +78,7 @@ def target_for(question):
             kind = "standard"
         elif numbers or (names and re.search(r"原文|文号|政策|条款|规定|第.+条", title)):
             kind = "policy"
-        elif re.search(r"(?:正式|官方|原文|规范).{0,15}定义|定义.{0,10}(?:原文|官方)", title):
+        elif not _METHODOLOGY_DEFINITION_RE.search(title) and _FORMAL_DEFINITION_RE.search(title):
             kind = "definition"
         else:
             return None
@@ -90,9 +97,19 @@ def target_for(question):
         if not issuer:
             match = re.search(r"国务院办公厅|国务院|国家[^，。、《》]{2,16}(?:委员会|管理局|总局)", title)
             issuer = match.group() if match else ""
-    elif not identifier:
-        match = re.search(r"(?:对|关于)\s*([^，。？?]{2,60}?)\s*的(?:正式|官方|规范)定义", title)
-        identifier = match.group(1).strip("《》“” ") if match else ""
+    else:
+        has_known_publisher = any(
+            contains(issuer or scope, alias)
+            for _, _, _, aliases in DEFINITION_DOCS
+            for alias in aliases
+        )
+        if _METHODOLOGY_DEFINITION_RE.search(title) and not has_known_publisher:
+            return None
+        if not identifier:
+            match = re.search(r"(?:对|关于)\s*([^，。？?]{2,60}?)\s*的(?:正式|官方|规范)定义", title)
+            identifier = match.group(1).strip("《》“” ") if match else ""
+        if not saved.get("kind") and not identifier:
+            return None
     sections = set(ARTICLE.findall(normal(title))) or set(ARTICLE.findall(normal(query)))
     if kind == "standard" and not sections:
         sections = set(re.findall(r"(?<![\d.])\d+(?:\.\d+)+(?=\s*(?:条款|条|款|节))", normal(scope)))

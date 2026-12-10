@@ -53,6 +53,7 @@ export function SettingsView(props: SettingsViewProps) {
   } = props
 
   const [reloadError, setReloadError] = useState('')
+  const [focusHotwordsSeq, setFocusHotwordsSeq] = useState(0)
 
   useEffect(() => {
     if (isOwner && !settings) {
@@ -198,6 +199,7 @@ export function SettingsView(props: SettingsViewProps) {
             isOwner={isOwner}
             nativeAvailable={nativeAvailable}
             nativeState={nativeState}
+            focusHotwordsSeq={focusHotwordsSeq}
             onSettingsUpdated={onSettingsUpdated}
             onReload={onReloadSettings}
           />
@@ -217,6 +219,11 @@ export function SettingsView(props: SettingsViewProps) {
           <MemorySettingsTab
             api={api}
             effectiveTheme={effectiveTheme}
+            customHotwordCount={settings?.speech?.custom_hotwords?.length ?? 0}
+            onOpenCustomHotwords={() => {
+              onTabChange('audio')
+              setFocusHotwordsSeq((s) => s + 1)
+            }}
             onOpenTranscriptSource={props.onOpenTranscriptSource}
             onOpenSummaryRevision={props.onOpenSummaryRevision}
           />

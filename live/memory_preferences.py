@@ -228,7 +228,7 @@ class MemoryPreferences:
         return [(rule["key"], rule["value"]) for rule in self._read(db, project_id)["rules"] if rule["kind"] == "alias"]
 
     @staticmethod
-    def scoped_model_preferences(rules, surface, texts):
+    def scoped_model_preferences(rules, surface, texts, custom_hotwords=()):
         style = [WRITING_INSTRUCTIONS[rule["value"]] for rule in rules
                  if rule["kind"] == "style" and (surface != "summary" or rule["key"] != "format")]
         preferred_terms = []
@@ -239,6 +239,19 @@ class MemoryPreferences:
                 if mentions(context, rule["key"]) or mentions(context, rule["value"]):
                     preferred_terms.append({"kind": rule["kind"], "mentioned_as": rule["key"],
                                             "preferred_as": rule["value"]})
+        if surface == "summary" and custom_hotwords:
+            seen_preferred = {folded(item.get("preferred_as", "")) for item in preferred_terms}
+            for raw in custom_hotwords:
+                term = unicodedata.normalize("NFC", str(raw or "").strip())
+                if not term:
+                    continue
+                key = folded(term)
+                if key in seen_preferred:
+                    continue
+                seen_preferred.add(key)
+                preferred_terms.append({"kind": "hotword", "preferred_as": term})
+                if len(preferred_terms) >= MAX_TERMS:
+                    break
         output = {}
         if style:
             output["writing_preferences"] = style
