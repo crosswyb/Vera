@@ -29,6 +29,43 @@ TEST_SAMPLE_VERSION = "381dcd158ed6f6e17effd0676cfc4664c9aabf4911da2597a46d71ce6
 TEST_TIMEOUT_SECONDS = 30
 TEST_RETENTION_SECONDS = 300
 MAX_TESTS = 64
+MAX_CUSTOM_HOTWORDS = 64
+_CUSTOM_HOTWORD_ALLOWED_RE = re.compile(
+    r'^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._+\-/#&· ]{0,30}[A-Za-z0-9\u4e00-\u9fff+#]$'
+)
+_CUSTOM_HOTWORD_FORBIDDEN_CHARS = frozenset('\r\n\t，。、！？；：,.!?;:"\'“”‘’<>|[]{}()（）【】《》\\`')
+_CUSTOM_HOTWORD_FORBIDDEN_SUBSTRINGS = ('<|', '|>', '<asr_text>', '</asr_text>', '```')
+
+
+def normalize_custom_hotwords(values):
+    if values is None:
+        return ()
+    if not isinstance(values, (list, tuple)):
+        raise ValueError('常驻热词格式无效')
+    out = []
+    seen = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            raise ValueError('常驻热词必须是字符串')
+        term = unicodedata.normalize('NFC', raw).strip()
+        if not term:
+            continue
+        if not (2 <= len(term) <= 32):
+            raise ValueError(f'热词「{term[:24]}」长度需在 2 到 32 字之间')
+        if (any(unicodedata.category(ch)[0] == 'C' or unicodedata.category(ch) in {'Zl', 'Zp'} for ch in term)
+                or any(ch in _CUSTOM_HOTWORD_FORBIDDEN_CHARS for ch in term)
+                or any(sub in term for sub in _CUSTOM_HOTWORD_FORBIDDEN_SUBSTRINGS)
+                or '  ' in term or term.count(' ') > 2
+                or not _CUSTOM_HOTWORD_ALLOWED_RE.match(term)):
+            raise ValueError(f'热词「{term[:24]}」包含不支持的标点或特殊符号')
+        key = term.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(term)
+        if len(out) > MAX_CUSTOM_HOTWORDS:
+            raise ValueError(f'常驻热词最多可配置 {MAX_CUSTOM_HOTWORDS} 个')
+    return tuple(out)
 
 
 def dashscope_base_url(value):
@@ -127,8 +164,11 @@ class SpeechSettings(Contract):
     live_provider: SpeechProvider = 'apple_local'
     file_provider: SpeechProvider = 'apple_local'
     fallback_to_apple: bool = True
+    custom_hotwords: tuple[str, ...] = ()
     providers: SpeechProviders = Field(default_factory=SpeechProviders)
     verification: dict[CloudProvider, dict[SpeechKind, Verification]] = Field(default_factory=dict)
+
+    _normalize_hotwords = field_validator('custom_hotwords', mode='before')(normalize_custom_hotwords)
 
     def session(self, provider, kind):
         require(kind in PROVIDER_KINDS[provider], '这个服务不支持所选转写用途', 400)
@@ -173,7 +213,8 @@ class SpeechSettings(Contract):
                 receipt = self.verification.get(provider, {}).get(kind)
                 verification[provider][kind] = receipt.model_dump() if self.available(provider, kind) else {'status': 'not_tested'}
         return {'live_provider': self.live_provider, 'file_provider': self.file_provider,
-                'fallback_to_apple': self.fallback_to_apple, 'providers': providers, 'verification': verification}
+                'fallback_to_apple': self.fallback_to_apple, 'custom_hotwords': list(self.custom_hotwords),
+                'providers': providers, 'verification': verification}
 
     def edited(self, provider, patch):
         previous = getattr(self.providers, provider)
@@ -214,7 +255,13 @@ class SpeechSettingsUpdate(Contract):
     live_provider: SpeechProvider
     file_provider: SpeechProvider
     fallback_to_apple: bool
+    custom_hotwords: list[str] | None = None
     test_ids: dict[SpeechKind, str] = Field(default_factory=dict)
+
+    @field_validator('custom_hotwords')
+    @classmethod
+    def validate_hotwords(cls, value):
+        return None if value is None else list(normalize_custom_hotwords(value))
 
 
 DASHSCOPE_VOCABULARY_PATH = '/api/v1/services/audio/asr/customization'
@@ -236,7 +283,7 @@ class DashScopeVocabularySync:
                 if 2 <= len(val) <= 32:
                     candidates.append(val)
         for item in preferred_terms:
-            for field in ('preferred', 'term', 'target'):
+            for field in ('preferred_as', 'preferred', 'term', 'target'):
                 val = str(item.get(field) or '').strip() if isinstance(item, dict) else ''
                 if 2 <= len(val) <= 32:
                     candidates.append(val)
@@ -398,6 +445,15 @@ class SpeechTests:
             configured = getattr(speech.providers, request.provider)
             require(configured == previous or not configured.api_key or speech.verification.get(request.provider),
                     '请先测试语音服务，再保存配置', 409)
-        speech = speech.model_copy(update={'live_provider': request.live_provider, 'file_provider': request.file_provider,
-                                          'fallback_to_apple': request.fallback_to_apple})
+        custom_hotwords = (
+            speech.custom_hotwords
+            if request.custom_hotwords is None
+            else tuple(request.custom_hotwords)
+        )
+        speech = speech.model_copy(update={
+            'live_provider': request.live_provider,
+            'file_provider': request.file_provider,
+            'fallback_to_apple': request.fallback_to_apple,
+            'custom_hotwords': custom_hotwords,
+        })
         return settings.model_copy(update={'revision': settings.revision + 1, 'speech': speech})

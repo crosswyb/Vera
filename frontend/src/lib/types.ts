@@ -585,6 +585,7 @@ export interface ServiceSettingsResponse {
     live_provider?: string
     file_provider?: string
     fallback_to_apple?: boolean
+    custom_hotwords?: string[]
     providers?: Record<string, {
       base_url?: string
       live_model?: string

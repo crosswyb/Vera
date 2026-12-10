@@ -494,8 +494,14 @@ class MeetingArchive(RecordingArchive):
                 segments = final_segments(self, db, m)
                 summary.update(state="running", lease_id=uid("summary"))
                 rules, presentation = self.memory_preferences.summary_settings(db, m["project_id"])
+                custom_hotwords = (
+                    list(self.provider_settings.current.speech.custom_hotwords)
+                    if m.get("data_scope", "real") == "real" and getattr(self, "provider_settings", None) is not None
+                    else []
+                )
                 work = {"meeting": m, "segments": segments, "fingerprint": summary["fingerprint"],
-                        "lease_id": summary["lease_id"], "preference_rules": rules, "summary_presentation": presentation}
+                        "lease_id": summary["lease_id"], "preference_rules": rules,
+                        "summary_presentation": presentation, "custom_hotwords": custom_hotwords}
                 if summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
                     work["overview_draft"] = summary["result"]
                     work["summary_presentation"] = summary.get("presentation", {})

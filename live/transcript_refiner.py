@@ -179,6 +179,14 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
         used_bytes += sep_bytes + term_bytes
 
     is_real_scope = meeting.get("data_scope", "real") == "real"
+    if is_real_scope:
+        provider_settings = getattr(wb, "provider_settings", None)
+        if provider_settings is not None:
+            try:
+                for term in getattr(provider_settings.current.speech, "custom_hotwords", ()):
+                    add(term)
+            except Exception:
+                pass
     if is_real_scope and hasattr(wb, "memory_preferences"):
         try:
             state = wb.memory_preferences._read(db, meeting["project_id"])

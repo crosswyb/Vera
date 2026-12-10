@@ -1,8 +1,58 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { CheckCircle2, Download, FolderInput, Play, RefreshCw, Trash2, X } from 'lucide-react'
+import { CheckCircle2, Download, FolderInput, Play, Plus, RefreshCw, Trash2, X } from 'lucide-react'
 import type { NativeState, ServiceSettingsResponse } from '../../lib/types'
 import { formatTime, SPEECH_PROVIDER_LABELS } from '../../lib/format'
 import { postNative } from '../../lib/nativeBridge'
+
+export const MAX_CUSTOM_HOTWORDS = 64
+const HOTWORD_ALLOWED_RE =
+  /^[A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff._+\-/#&· ]{0,30}[A-Za-z0-9\u4e00-\u9fff+#]$/
+const HOTWORD_FORBIDDEN_SUBSTRINGS = ['<|', '|>', '<asr_text>', '</asr_text>', '```']
+
+export function parseCustomHotwordInput(
+  raw: string,
+  existing: string[] = [],
+  limit = MAX_CUSTOM_HOTWORDS,
+): {
+  next: string[]
+  addedCount: number
+  invalid: string[]
+  overLimit: boolean
+} {
+  const next = [...existing]
+  const seen = new Set(existing.map((t) => t.toLowerCase()))
+  const invalid: string[] = []
+  let addedCount = 0
+  let overLimit = false
+
+  for (const piece of raw.split(/[\r\n,，、;；]+/)) {
+    const trimmed = piece.trim()
+    if (!trimmed) continue
+    const arrowParts = trimmed.split(/->|→/)
+    const candidate = arrowParts[arrowParts.length - 1].trim().normalize('NFC')
+    if (!candidate) continue
+
+    const badLength = candidate.length < 2 || candidate.length > 32
+    const badSpaces = candidate.includes('  ') || (candidate.match(/ /g)?.length ?? 0) > 2
+    const badSub = HOTWORD_FORBIDDEN_SUBSTRINGS.some((s) => candidate.includes(s))
+    if (badLength || badSpaces || badSub || !HOTWORD_ALLOWED_RE.test(candidate)) {
+      invalid.push(candidate)
+      continue
+    }
+
+    const key = candidate.toLowerCase()
+    if (seen.has(key)) continue
+    if (next.length >= limit) {
+      overLimit = true
+      continue
+    }
+    seen.add(key)
+    next.push(candidate)
+    addedCount += 1
+  }
+
+  return { next, addedCount, invalid, overLimit }
+}
 
 export interface AudioSettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
@@ -53,6 +103,10 @@ export function AudioSettingsTab({
   const [liveProvider, setLiveProvider] = useState(speech?.live_provider || 'apple_local')
   const [fileProvider, setFileProvider] = useState(speech?.file_provider || 'apple_local')
   const [fallbackToApple, setFallbackToApple] = useState(speech?.fallback_to_apple ?? true)
+  const [customHotwords, setCustomHotwords] = useState<string[]>(speech?.custom_hotwords ?? [])
+  const [hotwordInput, setHotwordInput] = useState('')
+  const [hotwordMsg, setHotwordMsg] = useState('')
+  const [savingHotwords, setSavingHotwords] = useState(false)
   const [cloudProvider, setCloudProvider] = useState<'dashscope' | 'deepseek'>('dashscope')
   const [drafts, setDrafts] = useState<Record<string, CloudDraft>>({})
   const [testResults, setTestResults] = useState<
@@ -84,6 +138,8 @@ export function AudioSettingsTab({
     setLiveProvider(speech.live_provider || 'apple_local')
     setFileProvider(speech.file_provider || 'apple_local')
     setFallbackToApple(speech.fallback_to_apple ?? true)
+    setCustomHotwords(speech.custom_hotwords ?? [])
+    setHotwordInput('')
     const nextDrafts: Record<string, CloudDraft> = {}
     for (const p of ['dashscope', 'deepseek']) {
       const saved = speech.providers?.[p]
@@ -96,7 +152,13 @@ export function AudioSettingsTab({
       }
     }
     setDrafts(nextDrafts)
-  }, [settings?.revision, speech?.live_provider, speech?.file_provider, speech?.fallback_to_apple])
+  }, [
+    settings?.revision,
+    speech?.live_provider,
+    speech?.file_provider,
+    speech?.fallback_to_apple,
+    speech?.custom_hotwords,
+  ])
 
   useEffect(() => {
     return () => {
@@ -316,11 +378,95 @@ export function AudioSettingsTab({
     }
   }
 
+  const savedHotwords = speech?.custom_hotwords ?? []
+  const hotwordsDirty =
+    Boolean(hotwordInput.trim()) ||
+    customHotwords.length !== savedHotwords.length ||
+    customHotwords.some((w, idx) => w !== savedHotwords[idx])
+
+  const commitPendingHotwordInput = (): string[] | null => {
+    if (!hotwordInput.trim()) return customHotwords
+    const parsed = parseCustomHotwordInput(hotwordInput, customHotwords)
+    if (parsed.invalid.length > 0) {
+      setHotwordMsg(
+        `热词「${parsed.invalid[0].slice(0, 20)}」格式不支持（需 2–32 字中英文/数字/常见连接符，不含句号或括号）。`,
+      )
+      return null
+    }
+    if (parsed.overLimit) {
+      setHotwordMsg(`常驻热词最多可配置 ${MAX_CUSTOM_HOTWORDS} 个。`)
+      return null
+    }
+    setCustomHotwords(parsed.next)
+    setHotwordInput('')
+    return parsed.next
+  }
+
+  const handleAddHotwords = () => {
+    if (!hotwordInput.trim()) return
+    const parsed = parseCustomHotwordInput(hotwordInput, customHotwords)
+    setCustomHotwords(parsed.next)
+    if (parsed.invalid.length > 0) {
+      setHotwordInput(parsed.invalid.join('、'))
+      setHotwordMsg(
+        `已跳过格式无效项「${parsed.invalid[0].slice(0, 20)}」（需 2–32 字，不含句号或括号）。`,
+      )
+      return
+    }
+    setHotwordInput('')
+    if (parsed.overLimit) {
+      setHotwordMsg(`已达上限 ${MAX_CUSTOM_HOTWORDS} 个，超出部分未添加。`)
+    } else if (parsed.addedCount > 0) {
+      setHotwordMsg(`已加入 ${parsed.addedCount} 个词条，点击「保存热词」或底部「保存并使用」生效。`)
+    } else {
+      setHotwordMsg('该词条已在列表中。')
+    }
+  }
+
+  const handleRemoveHotword = (target: string) => {
+    setCustomHotwords((prev) => prev.filter((item) => item !== target))
+    setHotwordMsg('')
+  }
+
+  const handleSaveHotwordsOnly = async () => {
+    if (!settings || !speech || saving || savingHotwords) return
+    const nextList = commitPendingHotwordInput()
+    if (!nextList) return
+    setSavingHotwords(true)
+    setHotwordMsg('')
+    try {
+      const updated = await api<ServiceSettingsResponse>('/live/v2/settings/speech', {
+        method: 'PUT',
+        body: {
+          revision: settings.revision,
+          live_provider: speech.live_provider || 'apple_local',
+          file_provider: speech.file_provider || 'apple_local',
+          fallback_to_apple: speech.fallback_to_apple ?? true,
+          custom_hotwords: nextList,
+        },
+      })
+      onSettingsUpdated(updated)
+      postNative({ action: 'refreshSpeechSettings' })
+      setHotwordMsg(
+        nextList.length > 0
+          ? `已保存 ${nextList.length} 个本机常驻热词，将自动注入语音识别热词槽与纪要专名对照。`
+          : '已清空本机常驻热词。',
+      )
+    } catch (err) {
+      setHotwordMsg(err instanceof Error ? err.message : '保存常驻热词失败')
+    } finally {
+      setSavingHotwords(false)
+    }
+  }
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!settings || saving) return
+    if (!settings || saving || savingHotwords) return
+    const nextHotwords = commitPendingHotwordInput()
+    if (!nextHotwords) return
     setSaving(true)
     setResultMsg('')
+    setHotwordMsg('')
     try {
       const testIds: Record<string, string> = {}
       for (const kind of ['live', 'file'] as const) {
@@ -351,6 +497,7 @@ export function AudioSettingsTab({
         live_provider: liveProvider,
         file_provider: fileProvider,
         fallback_to_apple: fallbackToApple,
+        custom_hotwords: nextHotwords,
         ...(hasCloudChanges
           ? {
               provider: cloudProvider,
@@ -701,6 +848,131 @@ export function AudioSettingsTab({
           {!choicesReady && (
             <p className="rounded-[10px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 text-[12px] text-[var(--warning)]">
               当前所选转写方式尚未就绪，请先下载模型、完成连接测试或改选已就绪的服务。
+            </p>
+          )}
+        </section>
+
+        {/* Local Private Resident Custom Hotwords (V-27: feeds Qwen3-ASR / Cloud ASR hotwords + Summary preferred_terms) */}
+        <section
+          id="custom-hotwords-section"
+          aria-labelledby="custom-hotwords-heading"
+          className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="space-y-0.5 min-w-0 flex-1">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2
+                  id="custom-hotwords-heading"
+                  className="text-[15px] font-semibold text-[var(--text)]"
+                >
+                  本机常驻专名热词
+                </h2>
+                <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--panel)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--muted)] mono-num">
+                  {customHotwords.length} / {MAX_CUSTOM_HOTWORDS}
+                </span>
+                {hotwordsDirty && (
+                  <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--warning)]">
+                    未保存
+                  </span>
+                )}
+              </div>
+              <p className="text-[13px] text-[var(--muted)]">
+                仅保存在本机私有配置文件（不写入开源代码库）；正式会议中自动优先注入 Qwen3-ASR 及云端热词槽，并同步作为标准专名供会后纪要统一同音错写。
+              </p>
+            </div>
+
+            <div className="flex items-center gap-2 shrink-0">
+              {customHotwords.length > 0 && (
+                <button
+                  type="button"
+                  disabled={!editable || saving || savingHotwords}
+                  onClick={() => {
+                    setCustomHotwords([])
+                    setHotwordMsg('已清空列表，点击「保存热词」后生效。')
+                  }}
+                  className="mac-btn-ghost hover:!text-[var(--danger)]"
+                >
+                  清空
+                </button>
+              )}
+              <button
+                id="save-custom-hotwords"
+                type="button"
+                disabled={!editable || saving || savingHotwords || !hotwordsDirty}
+                onClick={() => void handleSaveHotwordsOnly()}
+                className="mac-btn-primary"
+              >
+                {savingHotwords ? '保存中…' : '保存热词'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <label htmlFor="custom-hotword-input" className="sr-only">
+              添加常驻专名热词
+            </label>
+            <input
+              id="custom-hotword-input"
+              type="text"
+              disabled={!editable || saving || savingHotwords}
+              value={hotwordInput}
+              onChange={(e) => setHotwordInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault()
+                  handleAddHotwords()
+                }
+              }}
+              placeholder="输入平台名、客户简称、人名或技术词，多个可用顿号/逗号分隔后回车"
+              className="mac-field flex-1 min-w-[240px]"
+            />
+            <button
+              id="add-custom-hotword"
+              type="button"
+              disabled={!editable || saving || savingHotwords || !hotwordInput.trim()}
+              onClick={handleAddHotwords}
+              className="mac-btn-secondary shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" strokeWidth={1.8} />
+              <span>添加</span>
+            </button>
+          </div>
+
+          {customHotwords.length > 0 ? (
+            <div
+              aria-label="已配置的常驻热词列表"
+              className="flex flex-wrap gap-1.5 rounded-[12px] border border-[var(--line)] bg-[var(--panel)]/65 p-3"
+            >
+              {customHotwords.map((term) => (
+                <span
+                  key={term}
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] pl-2.5 pr-1.5 py-0.5 text-[12.5px] font-medium text-[var(--text)]"
+                >
+                  <span>{term}</span>
+                  {editable && (
+                    <button
+                      type="button"
+                      disabled={saving || savingHotwords}
+                      aria-label={`移除热词 ${term}`}
+                      title={`移除 ${term}`}
+                      onClick={() => handleRemoveHotword(term)}
+                      className="w-4 h-4 rounded-full inline-flex items-center justify-center text-[var(--muted)] hover:text-[var(--danger)] hover:bg-[var(--nav-hover)] transition cursor-pointer"
+                    >
+                      <X className="w-3 h-3" strokeWidth={2} />
+                    </button>
+                  )}
+                </span>
+              ))}
+            </div>
+          ) : (
+            <p className="rounded-[10px] border border-dashed border-[var(--line)] bg-[var(--panel)]/40 px-3.5 py-2.5 text-[12.5px] text-[var(--muted)]">
+              尚未添加本机常驻热词。添加常开会议的专有名词、团队产品名或参会人姓名后，可显著减少同音误识与纪要错字。
+            </p>
+          )}
+
+          {hotwordMsg && (
+            <p role="status" className="text-[12.5px] text-[var(--body-ink)]">
+              {hotwordMsg}
             </p>
           )}
         </section>

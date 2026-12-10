@@ -3,7 +3,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
-import { AudioSettingsTab } from '../components/settings/AudioSettingsTab'
+import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
 import type {
@@ -442,5 +442,79 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
 
     expect(screen.getByText('发言依据已更正')).toBeInTheDocument()
     expect(screen.getByText('查证期间相关原话连续更新，已停止自动重查。')).toBeInTheDocument()
+  })
+})
+
+describe('AudioSettingsTab local resident custom hotwords (V-27)', () => {
+  it('parses multi-delimiter terms, extracts arrow canonical targets, deduplicates, and rejects invalid tokens', () => {
+    const parsed = parseCustomHotwordInput(
+      '梧桐平台、吴桐平台 -> 梧桐平台，青松专项; Neo4j\nneo4j, 单, 括号(错误)',
+      ['已有专名'],
+    )
+    expect(parsed.next).toEqual(['已有专名', '梧桐平台', '青松专项', 'Neo4j'])
+    expect(parsed.addedCount).toBe(3)
+    expect(parsed.invalid).toEqual(['单', '括号(错误)'])
+    expect(parsed.overLimit).toBe(false)
+  })
+
+  it('auto-commits pending input and saves custom_hotwords via PUT /live/v2/settings/speech', async () => {
+    const initialSettings: ServiceSettingsResponse = {
+      revision: 4,
+      editable: true,
+      speech: {
+        live_provider: 'qwen_local',
+        file_provider: 'qwen_local',
+        fallback_to_apple: true,
+        custom_hotwords: ['梧桐平台'],
+      },
+    }
+    const nativeState: NativeState = {
+      ready: true,
+      modelState: 'installed',
+      fileModelState: 'installed',
+      qwenModel: { status: 'installed', supportedArchitecture: true },
+    }
+    const calls: Array<{ path: string; opts?: { method?: string; body?: Record<string, unknown> } }> = []
+    const api = vi.fn(async (path: string, opts?: unknown) => {
+      const typedOpts = opts as { method?: string; body?: Record<string, unknown> } | undefined
+      calls.push({ path, opts: typedOpts })
+      return {
+        ...initialSettings,
+        revision: 5,
+        speech: {
+          ...initialSettings.speech,
+          custom_hotwords: (typedOpts?.body?.custom_hotwords as string[]) ?? [],
+        },
+      }
+    })
+    const onSettingsUpdated = vi.fn()
+
+    render(
+      <AudioSettingsTab
+        api={api as never}
+        settings={initialSettings}
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={nativeState}
+        onSettingsUpdated={onSettingsUpdated}
+        onReload={vi.fn().mockResolvedValue(undefined)}
+      />,
+    )
+
+    expect(screen.getByText('本机常驻专名热词')).toBeInTheDocument()
+    expect(screen.getByText('梧桐平台')).toBeInTheDocument()
+
+    // Type multi-term input and click 保存热词 directly without clicking 添加 first
+    const input = screen.getByLabelText('添加常驻专名热词')
+    fireEvent.change(input, { target: { value: '青松专项、Neo4j' } })
+    const saveHotwordsBtn = screen.getByRole('button', { name: '保存热词' })
+    expect(saveHotwordsBtn).toBeEnabled()
+    fireEvent.click(saveHotwordsBtn)
+
+    await waitFor(() => expect(onSettingsUpdated).toHaveBeenCalledTimes(1))
+    expect(calls).toHaveLength(1)
+    expect(calls[0].path).toBe('/live/v2/settings/speech')
+    expect(calls[0].opts?.method).toBe('PUT')
+    expect(calls[0].opts?.body?.custom_hotwords).toEqual(['梧桐平台', '青松专项', 'Neo4j'])
   })
 })
