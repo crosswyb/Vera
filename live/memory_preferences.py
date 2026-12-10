@@ -184,7 +184,8 @@ class MemoryPreferences:
             require(meeting["project_id"] == project_id)
             require(meeting["state"] in {"active", "ended"}, "会议不可用", 409)
             if surface == "summary":
-                require(meeting.get("summary", {}).get("result"), "暂无可反馈的纪要", 409)
+                summary = meeting.get("summary", {})
+                require(summary.get("result") or summary.get("has_result"), "暂无可反馈的纪要", 409)
             active = next((rule for rule in state["rules"] if rule["kind"] == "style" and rule["key"] == key), {})
             signals = state["signals"].setdefault(key, {})
             previous = signals.get(mid)

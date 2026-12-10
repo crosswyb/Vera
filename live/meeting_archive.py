@@ -277,6 +277,7 @@ class MeetingArchive(RecordingArchive):
 
     def memory_learning_sources(self, db, meeting):
         """Return current source material only. Callers must check learning authorization."""
+        self._hydrate_meeting_summary(db, meeting)
         segments = final_segments(self, db, meeting)
         current = {segment["id"]: segment for segment in segments}
         _, result = _current_summary(meeting, segments)
@@ -318,7 +319,7 @@ class MeetingArchive(RecordingArchive):
 
     def summary_revisions(self, principal, mid):
         with self.store.read_transaction() as db:
-            meeting = self._meeting(db, principal, mid)
+            meeting = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid))
             self.store._acl(db, principal, meeting["project_id"], {"owner"})
             require(meeting["state"] == "ended", "请先结束会议", 409)
             segments = final_segments(self, db, meeting)
@@ -342,7 +343,7 @@ class MeetingArchive(RecordingArchive):
 
     def edit_summary_revision(self, principal, mid, anchor, value, *, withdraw=False):
         with self.store.transaction() as db:
-            meeting = self._meeting(db, principal, mid, True)
+            meeting = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             owner = self.store._acl(db, principal, meeting["project_id"], {"owner"})
             require(meeting["state"] == "ended", "请先结束会议", 409)
             require(re.fullmatch(r"minutes-[a-f0-9]{24}", anchor), "纪要段落无效", 400)
@@ -481,7 +482,7 @@ class MeetingArchive(RecordingArchive):
 
     def archive_meeting(self, mid):
         with self.store.transaction() as db:
-            m = self.store._get(db, "wb_meeting", mid)
+            m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
             transcript_segments = final_segments(self, db, m, include_disputed=True)
             segments = [s for s in transcript_segments if not s.get("transcript_disputed")]
@@ -514,6 +515,8 @@ class MeetingArchive(RecordingArchive):
                 m.pop("transcript_archive_pending", None)
                 self._save(db, m)
             if m["state"] == "ended":
+                if self.store.sync_dirty_segment_fts(db):
+                    self.store.optimize_segment_fts(db)
                 self.business_memory.schedule(db, m)
         self.publish_index(mid)
         self._notify_work()
@@ -534,6 +537,8 @@ class MeetingArchive(RecordingArchive):
                 summary = m.get("summary", {})
                 if m["project_id"] != principal["project_id"] or m["state"] != "ended" or summary.get("state") != "pending":
                     continue
+                self._hydrate_meeting_summary(db, m)
+                summary = m.get("summary", {})
                 if not m.get("permissions", {}).get("model") or not self.capabilities.get("model_enabled"):
                     summary["state"] = "completed" if summary.get("result") else "local_only"
                     self._save(db, m)
@@ -596,7 +601,7 @@ class MeetingArchive(RecordingArchive):
         if result is not None:
             result = validate_summary(result, work["segments"])
         with self.store.transaction() as db:
-            m = self._meeting(db, principal, work["meeting"]["id"], True)
+            m = self._hydrate_meeting_summary(db, self._meeting(db, principal, work["meeting"]["id"], True))
             self.store._acl(db, principal, m["project_id"], {"agent"})
             summary = m.get("summary", {})
             require(m["state"] == "ended" and summary.get("state") == "running" and summary.get("lease_id") == work["lease_id"]
@@ -627,7 +632,7 @@ class MeetingArchive(RecordingArchive):
 
     def retry_summary(self, principal, mid, *, regenerate=False):
         with self.store.transaction() as db:
-            m = self._meeting(db, principal, mid, True)
+            m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
             require(m.get("permissions", {}).get("model") and self.capabilities.get("model_enabled"), "本场未启用模型总结", 409)
@@ -704,6 +709,7 @@ class MeetingArchive(RecordingArchive):
             # Older generated minutes recorded a segment count in the header.
             # Render from the saved result only when the file still matches the archive.
             if kind == "summary" and "\n- 转录片段：" in content and record.get("hash") == digest(content):
+                self._hydrate_meeting_summary(db, m)
                 summary = m.get("summary", {})
                 result = summary.get("result")
                 if result is not None or "\n## 讨论摘录\n" in content:

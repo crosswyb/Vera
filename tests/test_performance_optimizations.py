@@ -378,11 +378,13 @@ class PerformanceOptimizationTest(unittest.TestCase):
         res = DemoResearcher().run(work["meeting"], work["question"], lambda _s: None)
         finished = self.wb.finish(self.agent, work, res)
 
-        # Cold source text is offloaded out of wb_question and preserved in wb_question_source_text
+        # Cold source text is stripped from wb_question and retired write-only wb_question_source_text is not written
         self.assertTrue(all("text" not in s for s in finished["result"]["sources"]))
         with self.store.read_transaction() as db:
-            cold = self.store._get(db, "wb_question_source_text", q["id"])
-            self.assertTrue(cold["texts"])
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],)).fetchone()[0],
+                0,
+            )
 
         # HTTP /snapshot trims document.content, while Python wb.snapshot() and /artifacts/<did> retain it
         http_snap = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_headers).json
