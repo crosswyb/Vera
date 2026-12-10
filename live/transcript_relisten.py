@@ -26,8 +26,26 @@ def _recording(meeting, segment):
 
 
 def claim_relisten(wb, principal):
+    project = principal["project_id"]
+    with wb.store.read_transaction() as db:
+        wb.store._acl(db, principal, project, {"agent"})
+        now_pre = time.time()
+        has_disputed = db.execute(
+            """SELECT 1 FROM records WHERE kind='wb_segment'
+               AND json_extract(data,'$.transcript_disputed')=1
+               AND json_extract(data,'$.relisten_attempt.finished') IS NULL
+               AND coalesce(json_extract(data,'$.relisten_attempt.deadline'),0)<=?
+               AND coalesce(json_extract(data,'$.relisten_attempt.count'),0)<2
+               LIMIT 1""",
+            (now_pre,),
+        ).fetchone()
+        if not has_disputed:
+            return {}
+        memory = wb.business_memory
+        config = memory._config(db, project)
+        if not config["enabled"] or memory._learning_blocked(db):
+            return {}
     with wb.store.transaction() as db:
-        project = principal["project_id"]
         wb.store._acl(db, principal, project, {"agent"})
         memory = wb.business_memory
         config = memory._config(db, project)

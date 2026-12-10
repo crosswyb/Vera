@@ -60,18 +60,22 @@ class FeishuSync:
                 or restrict_public_query(question.get('title', '')) or question.get('defer_research')):
             return False
         segments = [json.loads(row[0]) for row in db.execute(
-            """SELECT data FROM records WHERE kind='wb_segment' AND json_extract(data,'$.meeting_id')=?
-               AND json_extract(data,'$.type')='transcript.final' ORDER BY json_extract(data,'$.event_seq')""", (meeting['id'],))]
+            """SELECT s.data FROM wb_segment_meta AS sm
+               JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+               WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
+            (meeting['id'],),
+        )]
         return not restricted_meeting_context(segments, question.get('source_refs', []))
 
     def __init__(self, store, cli):
         self.store, self.cli = store, cli
+        self._verified_account_cache = None
         with self.store.transaction() as db:
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
 
     def settings(self, principal):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
             return _settings(db, principal['project_id'])
 
@@ -97,6 +101,7 @@ class FeishuSync:
             self.store._acl(db, principal, pid, {'owner'})
             require(_settings(db, pid)['revision'] == original['revision'], '设置已更新，请刷新后重试', 409)
             if settings != original:
+                self._verified_account_cache = None
                 settings['revision'] += 1
                 self.store._put(db, SETTING, pid, settings)
                 db.execute("""UPDATE records SET data=json_set(data,'$.state','cancelled','$.error',?, '$.updated_at',?)
@@ -142,7 +147,7 @@ class FeishuSync:
             return self._insert(db, settings, pid, uid('test'), TEST_TITLE, test=True)
 
     def recent(self, principal):
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
             return [json.loads(row[0]) for row in db.execute("SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50", (JOB, principal['project_id']))]
 
@@ -194,7 +199,7 @@ class FeishuSync:
                     (json_extract(data,'$.state')='running' AND json_extract(data,'$.updated_at')<?))
                    ORDER BY json_extract(data,'$.updated_at'),id LIMIT 1"""
         cutoff = time.time() - 600  # Longer than the bounded CLI call and auth preflight combined.
-        with closing(sqlite3.connect(self.store.path)) as db:
+        with self.store.read_transaction() as db:
             if not db.execute(query, (cutoff,)).fetchone():
                 return None
         with self.store.transaction() as db:
@@ -221,8 +226,27 @@ class FeishuSync:
         dispatched = False
         update = {}
         try:
-            account = self.cli.status(verify=True)
-            with self.store.transaction() as db:
+            from live.feishu_cli import FeishuCLI
+            can_cache_auth = (
+                job['stage'] == 'message'
+                and isinstance(self.cli, FeishuCLI)
+                and getattr(self.cli.status, '__func__', None) is FeishuCLI.status
+                and getattr(self.cli._run, '__func__', None) is FeishuCLI._run
+            )
+            now_mono = time.monotonic()
+            auth_epoch = getattr(self.cli, '_auth_epoch', 0)
+            if (can_cache_auth and self._verified_account_cache
+                    and self._verified_account_cache[0] > now_mono
+                    and self._verified_account_cache[1] == auth_epoch):
+                account = self._verified_account_cache[2]
+            else:
+                account = self.cli.status(verify=True)
+                if (isinstance(self.cli, FeishuCLI)
+                        and getattr(self.cli.status, '__func__', None) is FeishuCLI.status
+                        and getattr(self.cli._run, '__func__', None) is FeishuCLI._run
+                        and account.get('connected')):
+                    self._verified_account_cache = (now_mono + 15.0, getattr(self.cli, '_auth_epoch', 0), dict(account))
+            with self.store.read_transaction() as db:
                 current = _row(db, JOB, job['id'])
                 payload = self._payload(db, current) if current and current.get('lease') == job['lease'] and current['state'] == 'running' else None
             if not payload:
@@ -241,9 +265,11 @@ class FeishuSync:
                     receipt = self.cli.send_message(settings['chat_id'], f"{title}\n{answer}\n{job['url']}", job['id'])
                     update = dict(state='sent', message_id=receipt['message_id'])
         except LiveError as exc:
+            self._verified_account_cache = None
             unknown = dispatched and getattr(exc, 'uncertain', True)
             update = dict(state='unknown' if unknown else 'failed', error=str(exc)[:500])
         except Exception:
+            self._verified_account_cache = None
             update = dict(state='unknown' if dispatched else 'failed', error='未收到可核验的飞书回执，请检查连接和目标')
         with self.store.transaction() as db:
             current = _row(db, JOB, job['id'])

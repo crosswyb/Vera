@@ -73,22 +73,53 @@ def folder_token(raw):
     raise FeishuError("请输入飞书云盘文件夹的链接或标识；单篇文档和群邀请链接无法作为保存位置。")
 
 
+_BINARY_CACHE = None
+_BINARY_CACHE_LOCK = threading.Lock()
+
+
+def _valid_macho_binary(path, prefix_resolved):
+    st = path.stat()
+    if not path.is_relative_to(prefix_resolved) or not stat.S_ISREG(st.st_mode):
+        return None
+    if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022 or not os.access(path, os.X_OK):
+        return None
+    return st
+
+
 def _native_binary():
     # A Finder-launched app has no npm PATH. Only consider known install prefixes,
     # and an actual, executable Mach-O owned by root/current user, never a JS wrapper.
+    global _BINARY_CACHE
+    with _BINARY_CACHE_LOCK:
+        cached = _BINARY_CACHE
+    if cached is not None:
+        cached_candidate, cached_prefix, cached_id = cached
+        try:
+            resolved = cached_candidate.resolve(strict=True)
+            prefix_resolved = cached_prefix.resolve(strict=True)
+            st = _valid_macho_binary(resolved, prefix_resolved)
+            if st is not None and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) == cached_id:
+                return resolved
+        except (OSError, RuntimeError):
+            pass
     user = Path.home()
     nvm_prefixes = sorted((user / ".nvm/versions/node").glob("v[0-9]*"), reverse=True)
     for prefix in (user / ".local", user / ".npm-global", Path("/opt/homebrew"), Path("/usr/local"), *nvm_prefixes):
         for candidate in (prefix / "lib/node_modules/@larksuite/cli/bin/lark-cli", prefix / "bin/lark-cli"):
             try:
                 path = candidate.resolve(strict=True)
-                st = path.stat()
-                if not path.is_relative_to(prefix.resolve()) or not stat.S_ISREG(st.st_mode):
-                    continue
-                if st.st_uid not in (0, os.getuid()) or st.st_mode & 0o022 or not os.access(path, os.X_OK):
+                prefix_resolved = prefix.resolve()
+                st = _valid_macho_binary(path, prefix_resolved)
+                if st is None:
                     continue
                 with path.open("rb") as stream:
                     if stream.read(4) in (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xca\xfe\xba\xbf"):
+                        with _BINARY_CACHE_LOCK:
+                            _BINARY_CACHE = (
+                                candidate,
+                                prefix,
+                                (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns),
+                            )
                         return path
             except (OSError, RuntimeError):
                 continue
@@ -147,6 +178,8 @@ class FeishuCLI:
     def __init__(self):
         self._auth_lock = threading.Lock()
         self._auth = None
+        self._auth_epoch = 0
+        self._version_cache = None
 
     def _run(self, args, *, content=None, timeout=25, ambiguous=False, plain=False):
         binary = _native_binary()
@@ -199,11 +232,22 @@ class FeishuCLI:
         return value
 
     def _version(self):
+        unpatched = getattr(self._run, "__func__", None) is FeishuCLI._run
+        bin_key = None
+        if unpatched:
+            binary = _native_binary()
+            st = binary.stat()
+            bin_key = (binary, st.st_dev, st.st_ino, st.st_mtime_ns)
+            if self._version_cache and self._version_cache[0] == bin_key:
+                return self._version_cache[1]
         version = self._run(["--version"], timeout=5, plain=True)
         match = re.fullmatch(r"lark-cli version (\d+)\.(\d+)\.(\d+)", version)
         if not match or tuple(map(int, match.groups())) < MIN_VERSION:
             raise FeishuError("飞书 CLI 版本过低或不受支持，请升级到 1.0.100 或以上稳定版。", "version")
-        return ".".join(match.groups())
+        parsed = ".".join(match.groups())
+        if bin_key is not None:
+            self._version_cache = (bin_key, parsed)
+        return parsed
 
     def status(self, verify=True):
         state = dict(
@@ -253,6 +297,7 @@ class FeishuCLI:
                 seconds = max(1, min(int(res.get("expires_in", 300)), 3600))
             except (ValueError, TypeError):
                 raise FeishuError("飞书授权有效期无效，请重新连接。", "authorization") from None
+            self._auth_epoch += 1
             flow = dict(state="pending", message="请在飞书页面完成授权。", url=url, deadline=time.monotonic() + seconds)
             self._auth = flow
             threading.Thread(
@@ -269,6 +314,7 @@ class FeishuCLI:
         except FeishuError as exc:
             state, message = "failed", str(exc)
         with self._auth_lock:
+            self._auth_epoch += 1
             if self._auth is flow:
                 self._auth = {"state": state, "message": message}
 

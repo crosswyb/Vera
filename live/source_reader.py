@@ -75,14 +75,18 @@ class SearchHTTP:
         use_cache = not loopback_url(self.endpoint)
         now = time.monotonic()
         if use_cache:
+            cached_raw = None
             with self._cache_lock:
                 cached = self._cache.get(cache_key)
                 if cached is not None:
                     expires_at, data = cached
                     if expires_at > now:
                         self._cache.move_to_end(cache_key)
-                        return json.loads(data)
-                    self._cache.pop(cache_key, None)
+                        cached_raw = data
+                    else:
+                        self._cache.pop(cache_key, None)
+            if cached_raw is not None:
+                return json.loads(cached_raw)
         reservation = self.budget.reserve()
         started = time.monotonic()
         with self.sessions.acquire() as session:
@@ -169,6 +173,8 @@ def read_sources(results, *, include_metadata=False):
             continue
         body = item.get("content")
         if isinstance(body, str):
+            if len(body) > 96_000:
+                body = body[:96_000]
             body = clean_source_text(body)
         has_body = isinstance(body, str) and len(body.strip()) >= 80
         if url in seen or not (has_body or include_metadata):
@@ -652,6 +658,26 @@ class Researcher:
     def __init__(self, search, model, *, choose_search=None):
         self.search, self.model = search, model
         self.choose_search = choose_search
+        self._pool_lock = threading.Lock()
+        self._search_pool = None
+
+    def _get_search_pool(self):
+        with self._pool_lock:
+            if self._search_pool is None:
+                self._search_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="vera-search")
+            return self._search_pool
+
+    def close(self):
+        with self._pool_lock:
+            pool, self._search_pool = self._search_pool, None
+        if pool is not None:
+            pool.shutdown(wait=False)
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def run(self, meeting, question, stage):
         need = question.get('evidence_need')
@@ -730,8 +756,7 @@ class Researcher:
         if multi_search:
             queries = build_search_queries(question, target, query)
             if len(queries) > 1:
-                with ThreadPoolExecutor(max_workers=min(3, len(queries))) as pool:
-                    batches = list(pool.map(call_search, queries))
+                batches = list(self._get_search_pool().map(call_search, queries))
                 results = [item for batch in batches for item in (batch or [])]
             else:
                 results = call_search(query)

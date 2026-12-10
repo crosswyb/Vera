@@ -293,8 +293,7 @@ def register_workbench(app, store):
         return jsonify(ask.set_history_grant(g.member, mid, body(HistoryGrant)))
 
     def memory_recipient(expected=None, *, enabled=False):
-        with store.transaction() as db:
-            recipient = ask._recipient(db)
+        recipient = ask.current_recipient()
         require(expected is None or recipient["recipient_id"] == expected, "模型接收方已变更，请重新确认用途", 409)
         if enabled:
             require(settings.current.model.enabled and settings.current.model.configured,
@@ -480,7 +479,7 @@ def register_workbench(app, store):
         etag = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag:
             return "", 304, {"ETag": etag}
-        response = jsonify(wb.snapshot(g.member, mid))
+        response = jsonify(wb.snapshot(g.member, mid, include_document_content=False))
         response.headers["ETag"] = etag
         return response
 

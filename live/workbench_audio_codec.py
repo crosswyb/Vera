@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack
 import ctypes as C
+from functools import lru_cache
 import math
 import os
 from pathlib import Path
@@ -77,6 +78,7 @@ def _bind(lib, name, result, *args):
     return fn
 
 
+@lru_cache(maxsize=1)
 def _core_audio_api():
     u32, ptr = C.c_uint32, C.c_void_p
     cf = C.CDLL('/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation')
@@ -91,17 +93,28 @@ def _core_audio_api():
     }
 
 
+@lru_cache(maxsize=1)
 def _vdsp_api():
-    flt_p, c_long, c_ulong = C.POINTER(C.c_float), C.c_long, C.c_ulong
+    flt_p, c_long, c_ulong, i32_p = C.POINTER(C.c_float), C.c_long, C.c_ulong, C.POINTER(C.c_int32)
     accel = C.CDLL('/System/Library/Frameworks/Accelerate.framework/Accelerate')
-    return {
+    api = {
         'rmsqv': _bind(accel, 'vDSP_rmsqv', None, flt_p, c_long, flt_p, c_ulong),
         'vsmul': _bind(accel, 'vDSP_vsmul', None, flt_p, c_long, flt_p, flt_p, c_long, c_ulong),
         'vadd': _bind(accel, 'vDSP_vadd', None, flt_p, c_long, flt_p, c_long, flt_p, c_long, c_ulong),
+        'vsadd': _bind(accel, 'vDSP_vsadd', None, flt_p, c_long, flt_p, flt_p, c_long, c_ulong),
+        'vsma': _bind(accel, 'vDSP_vsma', None, flt_p, c_long, flt_p, flt_p, c_long, flt_p, c_long, c_ulong),
+        'vabs': _bind(accel, 'vDSP_vabs', None, flt_p, c_long, flt_p, c_long, c_ulong),
+        'vthr': _bind(accel, 'vDSP_vthr', None, flt_p, c_long, flt_p, flt_p, c_long, c_ulong),
         'maxmgv': _bind(accel, 'vDSP_maxmgv', None, flt_p, c_long, flt_p, c_ulong),
         'vclip': _bind(accel, 'vDSP_vclip', None, flt_p, c_long, flt_p, flt_p, flt_p, c_long, c_ulong),
         'vfix16': _bind(accel, 'vDSP_vfix16', None, flt_p, c_long, C.POINTER(C.c_int16), c_long, c_ulong),
     }
+    try:
+        api['vvtanhf'] = _bind(accel, 'vvtanhf', None, flt_p, flt_p, i32_p)
+        api['vvcopysignf'] = _bind(accel, 'vvcopysignf', None, flt_p, flt_p, flt_p, i32_p)
+    except AttributeError:
+        pass
+    return api
 
 
 def _open_audio_reader(api, stack: ExitStack, path: Path, client_format: _StreamFormat, action: str):
@@ -193,9 +206,38 @@ def _float_ptr(buf, offset=0):
     return C.cast(C.addressof(buf) + offset * 4, C.POINTER(C.c_float))
 
 
-def _soft_limit_slice(vdsp, buf, offset, count, peak_out):
-    vdsp['maxmgv'](_float_ptr(buf, offset), 1, C.byref(peak_out), count)
+_LIM_ZERO = C.c_float(0.0)
+_LIM_THRESH = C.c_float(0.85)
+_LIM_NEG_THRESH = C.c_float(-0.85)
+_LIM_HEADROOM = C.c_float(0.14)
+_LIM_INV_HEADROOM = C.c_float(1.0 / 0.14)
+
+
+def _soft_limit_slice(vdsp, buf, offset, count, peak_out, scratch=None):
+    src = _float_ptr(buf, offset)
+    vdsp['maxmgv'](src, 1, C.byref(peak_out), count)
     if peak_out.value > 0.85:
+        if 'vvtanhf' in vdsp and 'vvcopysignf' in vdsp and count > 0:
+            if scratch is None or len(scratch[0]) < count:
+                abs_buf = (C.c_float * count)()
+                lin_buf = (C.c_float * count)()
+                exc_buf = (C.c_float * count)()
+            else:
+                abs_buf, lin_buf, exc_buf = scratch
+            p_abs = _float_ptr(abs_buf)
+            p_lin = _float_ptr(lin_buf)
+            p_exc = _float_ptr(exc_buf)
+            n_i32 = C.c_int32(count)
+            vdsp['vabs'](src, 1, p_abs, 1, count)
+            vdsp['vclip'](p_abs, 1, C.byref(_LIM_ZERO), C.byref(_LIM_THRESH), p_lin, 1, count)
+            vdsp['vsadd'](p_abs, 1, C.byref(_LIM_NEG_THRESH), p_exc, 1, count)
+            vdsp['vthr'](p_exc, 1, C.byref(_LIM_ZERO), p_exc, 1, count)
+            vdsp['vsmul'](p_exc, 1, C.byref(_LIM_INV_HEADROOM), p_exc, 1, count)
+            vdsp['vvtanhf'](p_exc, p_exc, C.byref(n_i32))
+            vdsp['vsma'](p_exc, 1, C.byref(_LIM_HEADROOM), p_lin, 1, p_abs, 1, count)
+            vdsp['vvcopysignf'](p_lin, p_abs, src, C.byref(n_i32))
+            C.memmove(src, p_lin, count * 4)
+            return
         for idx in range(offset, offset + count):
             val = buf[idx]
             aval = abs(val)
@@ -215,6 +257,7 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
     sys_buf = (C.c_float * chunk_frames)()
     mic_buf = (C.c_float * chunk_frames)()
     mix_buf = (C.c_float * chunk_frames)()
+    lim_scratch = ((C.c_float * chunk_frames)(), (C.c_float * chunk_frames)(), (C.c_float * chunk_frames)())
     out_i16 = (C.c_int16 * chunk_frames)()
     rms_out = C.c_float()
     peak_out = C.c_float()
@@ -297,9 +340,9 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
                                 vdsp['vsmul'](mp, 1, C.byref(gain_scalar), mp, 1, sub_n)
 
                             vdsp['vadd'](sp, 1, mp, 1, xp, 1, sub_n)
-                            _soft_limit_slice(vdsp, mix_buf, offset, sub_n, peak_out)
                             offset += sub_n
 
+                        _soft_limit_slice(vdsp, mix_buf, 0, n, peak_out, lim_scratch)
                         emit_int16(caf_fp, _float_ptr(mix_buf, 0), n)
                         total_frames += n
                 else:
@@ -308,7 +351,7 @@ def _mix_to_int16_caf(epoch_groups, temp_caf: Path, sample_rate: int, epoch_gap_
                         n = read_chunk(sole_h, mix_buf)
                         if n == 0:
                             break
-                        _soft_limit_slice(vdsp, mix_buf, 0, n, peak_out)
+                        _soft_limit_slice(vdsp, mix_buf, 0, n, peak_out, lim_scratch)
                         emit_int16(caf_fp, _float_ptr(mix_buf, 0), n)
                         total_frames += n
 

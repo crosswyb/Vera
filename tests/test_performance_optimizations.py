@@ -325,3 +325,132 @@ class PerformanceOptimizationTest(unittest.TestCase):
         # Reaping the completed worker marks submitted=True and clears worker_tasks.
         self.assertTrue(runtime.tick())
         self.assertEqual(runtime.worker_tasks, {})
+
+    def test_ephemeral_level_and_model_delta_skip_sqlite_writes_and_isolate_home_etag(self):
+        m = self.wb.create(self.owner, NewMeeting(title="瞬态内存隔离测试", data_scope="synthetic"))
+        mid = m["id"]
+        self.wb.audio(
+            self.agent, mid,
+            AudioEvent(meeting_id=mid, capture_epoch="ep1", stream_id="sys", seq=1,
+                       type="audio.ready", source="system", occurred_at="2026-12-09T00:00:00Z"),
+        )
+        q = self.wb.question(self.owner, mid, NewQuestion(title="合成问题", public_query="workflow"))
+        self.wb.action(self.owner, q["id"], QuestionAction(action="approve", expected_version=1))
+        work = self.wb.claim(self.agent)
+
+        home1 = self.client.get("/live/v2/home", headers=self.owner_headers)
+        home_etag = home1.headers["ETag"]
+        snap1 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_headers)
+        snap_etag1 = snap1.headers["ETag"]
+        v_before = self.store.write_version
+
+        for i in range(10):
+            self.wb.audio(
+                self.agent, mid,
+                AudioEvent(meeting_id=mid, capture_epoch="ep1", stream_id="sys", seq=2 + i,
+                           type="audio.level", source="system", occurred_at="2026-12-09T00:00:01Z", rms=0.42),
+            )
+            self.wb.progress(self.agent, work, "model_delta", {
+                "mode": "stream", "phase": "answering", "answer_chars": 20 + i, "draft": f"草稿-{i}",
+            })
+
+        self.assertEqual(self.store.write_version, v_before)
+        home2 = self.client.get("/live/v2/home", headers={**self.owner_headers, "If-None-Match": home_etag})
+        self.assertEqual(home2.status_code, 304)
+
+        snap2 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self.owner_headers, "If-None-Match": snap_etag1})
+        self.assertEqual(snap2.status_code, 200)
+        self.assertNotEqual(snap2.headers["ETag"], snap_etag1)
+        self.assertAlmostEqual(snap2.json["meeting"]["capture"]["level"], 0.42)
+        self.assertEqual(snap2.json["questions"][0]["progress"]["model"]["draft"], "草稿-9")
+
+        snap3 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self.owner_headers, "If-None-Match": snap2.headers["ETag"]})
+        self.assertEqual(snap3.status_code, 304)
+
+    def test_derived_meta_cold_source_offload_http_trim_and_clean_deletion(self):
+        from live.source_reader import DemoResearcher
+        m = self.wb.create(self.owner, NewMeeting(title="冷热分离与删除清理", data_scope="synthetic"))
+        mid = m["id"]
+        self.wb.demo(self.owner, mid)
+        q = self.wb.question(self.owner, mid, NewQuestion(title="切流核验标准", public_query="gateway rollout"))
+        self.wb.action(self.owner, q["id"], QuestionAction(action="approve", expected_version=1))
+        work = self.wb.claim(self.agent)
+        res = DemoResearcher().run(work["meeting"], work["question"], lambda _s: None)
+        finished = self.wb.finish(self.agent, work, res)
+
+        # Cold source text is offloaded out of wb_question and preserved in wb_question_source_text
+        self.assertTrue(all("text" not in s for s in finished["result"]["sources"]))
+        with self.store.read_transaction() as db:
+            cold = self.store._get(db, "wb_question_source_text", q["id"])
+            self.assertTrue(cold["texts"])
+
+        # HTTP /snapshot trims document.content, while Python wb.snapshot() and /artifacts/<did> retain it
+        http_snap = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_headers).json
+        self.assertNotIn("content", http_snap["documents"][0])
+        py_snap = self.wb.snapshot(self.owner, mid)
+        self.assertIn("content", py_snap["documents"][0])
+        did = http_snap["documents"][0]["id"]
+        art = self.client.get(f"/live/v2/artifacts/{did}", headers=self.owner_headers).json
+        self.assertTrue(art["content"])
+
+        # Deleting meeting leaves zero orphan rows in any derived or cold table
+        self.wb.control(self.owner, mid, "end")
+        self.wb.delete_meeting(self.owner, mid, mid)
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_question_meta WHERE meeting_id=?", (mid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_document_meta WHERE meeting_id=?", (mid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_meta WHERE meeting_id=?", (mid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE mid=?", (mid,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],)).fetchone()[0], 0)
+
+    def test_model_sessions_pool_vdsp_limiter_and_recent_pairs(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import ctypes as C
+        import gc
+        import math
+        from live.business_memory import _recent_pairs
+        from live.model_transport import ModelSessions
+        from live.workbench_audio_codec import _soft_limit_slice, _vdsp_api
+
+        sessions = ModelSessions()
+        for _ in range(8):
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                list(pool.map(lambda _: (lambda ctx: (ctx.__enter__(), ctx.__exit__(None, None, None)))(sessions.acquire()), range(3)))
+        gc.collect()
+        self.assertLessEqual(len(sessions.sessions), 3)
+        sessions.close()
+        self.assertEqual(len(sessions.sessions), 0)
+
+        samples = [-2.2, -1.1, -0.85, -0.4, 0.0, 0.4, 0.85, 0.95, 1.8]
+        arr = (C.c_float * len(samples))(*samples)
+        peak = C.c_float()
+        _soft_limit_slice(_vdsp_api(), arr, 0, len(samples), peak)
+        for orig, got in zip(samples, arr):
+            expected = orig if abs(orig) <= 0.85 else math.copysign(0.85 + 0.14 * math.tanh((abs(orig) - 0.85) / 0.14), orig)
+            self.assertAlmostEqual(got, expected, places=5)
+
+        long_text = "".join(f"a{i:03d}" for i in range(400)) + "星桥网关鸿蒙验收"
+        recent = _recent_pairs(long_text, limit=800)
+        for bigram in ("星桥", "网关", "鸿蒙", "验收"):
+            self.assertIn(bigram, recent)
+
+    def test_fts5_ask_evidence_matches_linear_scan_parity(self):
+        from unittest.mock import patch
+        from live.meeting_ask_evidence import MeetingAskEvidence
+
+        samples = [
+            ("星桥网关灰度评审", "星桥网关切流阈值定为异常率低于千分之五，由张工负责。"),
+            ("海若模型算力排期", "训练集群使用 H800 与国产备选算力双通道保障。"),
+            ("安全网关审计复盘", "DeepSeek-V3.2 接口网关启用双向证书校验。"),
+        ]
+        for title, text in samples:
+            m = self.wb.create(self.owner, NewMeeting(title=title, data_scope="synthetic"))
+            self.wb.utterance(self.owner, m["id"], Utterance(text=text))
+            self.wb.control(self.owner, m["id"], "end")
+
+        ev = MeetingAskEvidence(self.wb)
+        for query in ("星桥网关切流阈值是多少？", "DeepSeek-V3.2 证书校验怎么定的？", "国产备选算力怎么安排？"):
+            fts_res = ev.global_candidates(self.owner, query)
+            with patch.object(ev, "_prefilter_fts_hits", return_value=None):
+                linear_res = ev.global_candidates(self.owner, query)
+            self.assertEqual(fts_res, linear_res)

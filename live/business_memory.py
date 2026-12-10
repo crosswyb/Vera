@@ -1,9 +1,11 @@
 """Personal meeting knowledge and its source-bound learning and use permissions."""
 
+import copy
 import hashlib
 import json
 import re
 import sqlite3
+import threading
 import time
 import unicodedata
 from collections import Counter
@@ -272,6 +274,19 @@ def _pairs(value, size=2):
     return {value[i:i + size] for i in range(len(value) - size + 1)}
 
 
+def _recent_pairs(value, limit=800, size=2):
+    seen = set()
+    out = []
+    for i in range(len(value) - size, -1, -1):
+        pair = value[i:i + size]
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def _today(stamp=None):
     return datetime.fromtimestamp(stamp).date().isoformat() if stamp else date.today().isoformat()
 
@@ -434,6 +449,8 @@ class BusinessMemory:
     def __init__(self, workbench):
         self.wb = workbench
         self.store = workbench.store
+        self._view_cache_lock = threading.Lock()
+        self._view_cache = {}
         with self.store.transaction() as db:
             db.execute("""CREATE TABLE IF NOT EXISTS wb_business_memory_terms (
                 project TEXT NOT NULL, prefix TEXT NOT NULL, entry_id TEXT NOT NULL,
@@ -925,12 +942,11 @@ class BusinessMemory:
     @staticmethod
     def _snapshot(db, meeting):
         mid = meeting["id"]
-        row = db.execute("""SELECT count(*), coalesce(max(json_extract(data,'$.event_seq')),0)
-            FROM records WHERE kind='wb_segment' AND id>? AND id<?
-            AND json_extract(data,'$.type')='transcript.final'
-            AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""", (mid + ":", mid + ";")).fetchone()
+        row = db.execute("""SELECT count(*), coalesce(max(event_seq), 0)
+            FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.final' AND transcript_disputed=0""",
+            (mid,)).fetchone()
         return {"transcript_epoch": meeting.get("transcript_revision_epoch", 0),
-                "total": row[0], "last_seq": row[1]}
+                "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
     def _schedule(self, db, key, meeting, config, refs, *, explicit=False):
         revision = self._learning_revision()
@@ -2041,12 +2057,22 @@ class BusinessMemory:
         require(self._active(config, recipient_id) and job and job["status"] == "running"
                 and job["lease"] == work["lease"] and job["deadline"] > time.time()
                 and self._current_job(db, project, config, job), "本次学习已停止或依据已变更", 409)
-        for item in (*work["before"], *work["segments"], *work["after"]):
-            if item.get("summary_anchor"):
-                continue  # The archive revision is covered by the same transactional snapshot.
-            segment = self._segment(db, work["meeting_id"], item["segment_id"])
-            require(segment and segment["text"] == item["text"] and segment["revision"] == item["revision"]
-                    and segment["event_seq"] == item["event_seq"], "学习依据已变更", 409)
+        mid = work["meeting_id"]
+        check_items = [item for item in (*work["before"], *work["segments"], *work["after"]) if not item.get("summary_anchor")]
+        if check_items:
+            wanted_keys = list(dict.fromkeys(f"{mid}:{item['segment_id']}" for item in check_items))
+            seg_by_sid = {}
+            for offset in range(0, len(wanted_keys), 200):
+                chunk = wanted_keys[offset:offset + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for row_id, raw in db.execute(f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", chunk):
+                    seg = json.loads(raw)
+                    if seg.get("type") == "transcript.final" and not seg.get("transcript_disputed"):
+                        seg_by_sid[row_id[len(mid) + 1:]] = seg
+            for item in check_items:
+                segment = seg_by_sid.get(item["segment_id"])
+                require(segment and segment["text"] == item["text"] and segment["revision"] == item["revision"]
+                        and segment["event_seq"] == item["event_seq"], "学习依据已变更", 409)
         return project, key, job
 
     def check_work(self, actor, work, recipient_id, *, dispatch=False, correcting=False, request_timeout=None,
@@ -2514,6 +2540,8 @@ class BusinessMemory:
 
     def _strip_source(self, db, project, meeting_id, *, segment_id=None, segment_ids=None,
                       summary_revisions=(), archive_only=False):
+        with self._view_cache_lock:
+            self._view_cache.clear()
         db.execute("PRAGMA secure_delete=ON")
         affected = segment_ids if segment_ids is not None else ({segment_id} if segment_id else None)
 
@@ -2587,7 +2615,7 @@ class BusinessMemory:
                     meeting.setdefault("memory_recheck", {})[sid] = segment["revision"]
             self.schedule(db, meeting)
 
-    def _quote(self, db, meeting, ref):
+    def _quote(self, db, meeting, ref, *, seg_cache=None):
         if anchor := ref.get("summary_anchor"):
             revision = self.wb.summary_revision_source(db, meeting, anchor, ref["revision"])
             if not revision:
@@ -2597,7 +2625,13 @@ class BusinessMemory:
                 return None
             return {"meeting_id": meeting["id"], "title": meeting["title"], "summary_anchor": anchor,
                     "revision": ref["revision"], "quote": quote}
-        segment = self._segment(db, meeting["id"], ref["segment_id"])
+        if seg_cache is not None:
+            key = (meeting["id"], ref["segment_id"])
+            if key not in seg_cache:
+                seg_cache[key] = self._segment(db, meeting["id"], ref["segment_id"])
+            segment = seg_cache[key]
+        else:
+            segment = self._segment(db, meeting["id"], ref["segment_id"])
         if (not segment or segment.get("transcript_disputed")
                 or segment["revision"] != ref["revision"] or segment["event_seq"] != ref["event_seq"]):
             return None
@@ -2616,12 +2650,16 @@ class BusinessMemory:
                 and self.wb.summary_revision_source(db, meeting, item["anchor"], item["revision"])]
 
     def _valid_groups(self, db, project, entry, config, *, before=None, include_legacy=False, local_preview=False,
-                      quality_view=False):
+                      quality_view=False, memo=None):
         if entry.get("quality_only") and entry["origin"] == "learned" and not (include_legacy or quality_view):
             return []
         if entry["origin"] == "learned" and contains_credential_instruction(
                 entry["text"], entry["subject"], entry["key"], entry["scope"], *entry["aliases"]):
             return []
+        meetings_cache = memo.get("meetings") if memo else None
+        sources_cache = memo.get("sources") if memo else None
+        snapshots_cache = memo.get("snapshots") if memo else None
+        seg_cache = memo.get("segments") if memo else None
         result = []
         for group in entry["groups"]:
             quality = group.get("learning_revision") == QUALITY_REVISION
@@ -2640,15 +2678,31 @@ class BusinessMemory:
             mid = group["meeting_id"]
             if before is not None and group["meeting_at"] > before:
                 continue
-            meeting = self._meeting(db, project, mid)
-            source = self._read(db, _SOURCE, _entry_key(project, mid))
+            if meetings_cache is not None:
+                if mid not in meetings_cache:
+                    meetings_cache[mid] = self._meeting(db, project, mid)
+                meeting = meetings_cache[mid]
+            else:
+                meeting = self._meeting(db, project, mid)
+            if sources_cache is not None:
+                if mid not in sources_cache:
+                    sources_cache[mid] = self._read(db, _SOURCE, _entry_key(project, mid))
+                source = sources_cache[mid]
+            else:
+                source = self._read(db, _SOURCE, _entry_key(project, mid))
             if not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
                 continue
             if (group.get("learning_revision") == 2 and not group.get("dependencies")
                     and meeting.get("transcript_revision_epoch")):
                 # Older extraction did not record unquoted context dependencies.
                 continue
-            if quality and (group.get("snapshot") != self._snapshot(db, meeting)
+            if snapshots_cache is not None:
+                if mid not in snapshots_cache:
+                    snapshots_cache[mid] = self._snapshot(db, meeting)
+                snap = snapshots_cache[mid]
+            else:
+                snap = self._snapshot(db, meeting)
+            if quality and (group.get("snapshot") != snap
                             or group.get("archive_used") and (source.get("allow_archive_sources") is not True
                                 or "archive_version" in group and group["archive_version"] != source.get("archive_version"))
                             or any(not self.wb.summary_revision_source(db, meeting, ref["anchor"], ref["revision"])
@@ -2656,7 +2710,7 @@ class BusinessMemory:
                             or (entry["origin"] == "learned" and source.get("allow_archive_sources") is True
                                 and group.get("manual_versions", []) != self._relevant_manual_versions(db, meeting, entry, group))):
                 continue
-            quotes = [self._quote(db, meeting, ref) for ref in group["quotes"]]
+            quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache) for ref in group["quotes"]]
             if all(quotes) and (entry["origin"] != "learned" or
                                 not contains_credential_instruction(*(quote["quote"] for quote in quotes))):
                 recording = meeting.get("audio_import", {}).get("audio_digest")
@@ -2722,24 +2776,73 @@ class BusinessMemory:
         ])
         return view
 
-    def _view(self, db, project, recipient_id):
-        config = self._config(db, project)
-        entries = []
-        current_claims = {}
+    def _view(self, db, project, recipient_id, *, expected_version=None):
         quality_view = self._quality_trial()
-        for entry in self._project_rows(db, _ENTRY, project):
+        today = _today()
+        cache_key = (project, recipient_id, quality_view, today)
+        if expected_version is not None and self.store.write_version == expected_version:
+            with self._view_cache_lock:
+                cached = self._view_cache.get(cache_key)
+                if cached is not None and cached[0] == expected_version:
+                    return copy.deepcopy(cached[1])
+        config = self._config(db, project)
+        all_meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == project]
+        meetings_by_id = {m["id"]: m for m in all_meetings}
+        sources_by_mid = {s_row["meeting_id"]: s_row for s_row in self._project_rows(db, _SOURCE, project) if "meeting_id" in s_row}
+        for m in all_meetings:
+            if m["id"] not in sources_by_mid:
+                sources_by_mid[m["id"]] = self._read(db, _SOURCE, _entry_key(project, m["id"]))
+        jobs_by_mid = {}
+        for j_row in self._project_rows(db, _JOB, project):
+            if "meeting_id" in j_row:
+                jobs_by_mid[j_row["meeting_id"]] = j_row
+        raw_entries = self._project_rows(db, _ENTRY, project)
+        seg_cache = {}
+        needed_seg_keys = []
+        for entry in raw_entries:
             if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
                 continue
-            groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view)
+            for group in entry.get("groups", ()):
+                gmid = group["meeting_id"]
+                for ref in group.get("quotes", ()):
+                    if not ref.get("summary_anchor") and "segment_id" in ref:
+                        needed_seg_keys.append((gmid, ref["segment_id"]))
+                if quality_view and entry["origin"] == "learned":
+                    for detail in group.get("details", ()):
+                        for ref in detail.get("quotes", ()):
+                            if not ref.get("summary_anchor") and "segment_id" in ref:
+                                needed_seg_keys.append((gmid, ref["segment_id"]))
+        if needed_seg_keys:
+            uniq_pairs = list(dict.fromkeys(needed_seg_keys))
+            for pair in uniq_pairs:
+                seg_cache[pair] = None
+            full_ids = [f"{m_id}:{s_id}" for m_id, s_id in uniq_pairs]
+            for offset in range(0, len(full_ids), 200):
+                chunk = full_ids[offset:offset + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                for row_id, raw in db.execute(f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", chunk):
+                    seg = json.loads(raw)
+                    if seg.get("type") == "transcript.final" and not seg.get("transcript_disputed"):
+                        sep = row_id.find(":")
+                        if sep > 0:
+                            seg_cache[(row_id[:sep], row_id[sep + 1:])] = seg
+        snapshots_by_mid = {}
+        memo = {"meetings": meetings_by_id, "sources": sources_by_mid, "snapshots": snapshots_by_mid, "segments": seg_cache}
+        entries = []
+        current_claims = {}
+        for entry in raw_entries:
+            if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
+                continue
+            groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view, memo=memo)
             if quality_view and entry["origin"] == "learned" and not groups and entry["status"] != "forgotten":
                 continue
-            view = self._present(self._with_supported_fields(entry, groups), groups, as_of=_today())
+            view = self._present(self._with_supported_fields(entry, groups), groups, as_of=today)
             if quality_view and view["status"] in {"ready", "pending"} and entry["origin"] == "learned":
                 details = {}
                 for group, _ in groups:
-                    meeting = self._meeting(db, project, group["meeting_id"])
+                    meeting = meetings_by_id.get(group["meeting_id"]) or self._meeting(db, project, group["meeting_id"])
                     for detail in group.get("details", []):
-                        quotes = [self._quote(db, meeting, ref) for ref in detail["quotes"]]
+                        quotes = [self._quote(db, meeting, ref, seg_cache=seg_cache) for ref in detail["quotes"]]
                         if all(quotes) and not contains_credential_instruction(
                                 detail["text"], *(quote["quote"] for quote in quotes)):
                             details.setdefault(_canonical(detail["text"]), {"text": detail["text"], "sources": [
@@ -2758,28 +2861,28 @@ class BusinessMemory:
         sources = []
         archive_allowed = bool(recipient_id and config["recipient_id"] == recipient_id
                                and config.get("allow_archive_sources") is True)
-        for meeting in self.store._all(db, "wb_meeting"):
-            if (meeting["project_id"] != project or meeting["state"] not in {"active", "ended"}
-                    or meeting.get("mode") == "demo"):
+        seg_stats = {
+            r[0]: (int(r[1] or 0), int(r[2] or 0))
+            for r in db.execute(
+                "SELECT meeting_id, COUNT(*), COALESCE(SUM(text_len), 0) FROM wb_segment_meta WHERE type='transcript.final' AND transcript_disputed=0 GROUP BY meeting_id"
+            )
+        }
+        for meeting in all_meetings:
+            if meeting["state"] not in {"active", "ended"} or meeting.get("mode") == "demo":
                 continue
             mid = meeting["id"]
-            source = self._read(db, _SOURCE, _entry_key(project, mid)) or {}
+            source = sources_by_mid.get(mid) or {}
             if (recipient_id and source.get("recipient_id") == recipient_id
                     and not source.get("excluded") and source.get("allow_archive_sources") is True):
                 archive_allowed = True
-            job = self._read(db, _JOB, _entry_key(project, mid)) or {}
+            job = jobs_by_mid.get(mid)
+            if job is None:
+                job = self._read(db, _JOB, _entry_key(project, mid)) or {}
             if job.get("recipient_id") != recipient_id:
                 job = {}
             is_current = self._source_allowed(source, config, meeting) and (
                 job.get("grant_id") == source["grant_id"] or job.get("error") in {"outcome_unknown", "interrupted", "stopped"})
-            seg_row = db.execute(
-                """SELECT count(*), coalesce(sum(length(coalesce(json_extract(data,'$.text'),''))), 0)
-                   FROM records WHERE kind='wb_segment' AND id>? AND id<?
-                     AND json_extract(data,'$.type')='transcript.final'
-                     AND NOT coalesce(json_extract(data,'$.transcript_disputed'),0)""",
-                (mid + ":", mid + ";"),
-            ).fetchone()
-            seg_total, transcript_chars = int(seg_row[0] or 0), int(seg_row[1] or 0)
+            seg_total, transcript_chars = seg_stats.get(mid, (0, 0))
             if is_current:
                 status = job.get("status", "not_started")
             elif meeting["state"] == "ended" and not source.get("excluded") and not seg_total:
@@ -2819,20 +2922,29 @@ class BusinessMemory:
                             "error": ("collection_limit" if collection_limit else job.get("error")) if is_current else None})
         entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
         sources.sort(key=lambda item: -item["created_at"])
-        return {"enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
-                **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
-                   if quality_view else {}),
-                "overview": build_memory_overview(entries, sources),
-                "learn_completed": bool(config.get("learn_completed")),
-                "learning_consent": config.get("learn_future"),
-                "learning_paused": bool(config.get("learning_paused")),
-                "scanning_history": bool(config.get("learn_completed") and config.get("scan_after") is not None),
-                "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
-                "entries": entries, "sources": sources}
+        payload = {"enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
+                   **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
+                      if quality_view else {}),
+                   "overview": build_memory_overview(entries, sources),
+                   "learn_completed": bool(config.get("learn_completed")),
+                   "learning_consent": config.get("learn_future"),
+                   "learning_paused": bool(config.get("learning_paused")),
+                   "scanning_history": bool(config.get("learn_completed") and config.get("scan_after") is not None),
+                   "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
+                   "entries": entries, "sources": sources}
+        if expected_version is not None and expected_version == self.store.write_version:
+            with self._view_cache_lock:
+                for stale_k in [k for k, v in self._view_cache.items() if v[0] != expected_version]:
+                    self._view_cache.pop(stale_k, None)
+                if len(self._view_cache) >= 16:
+                    self._view_cache.clear()
+                self._view_cache[cache_key] = (expected_version, copy.deepcopy(payload))
+        return payload
 
     def settings(self, principal, recipient_id):
-        with self.store.transaction() as db:
-            return self._view(db, self._owner(db, principal), recipient_id)
+        expected_version = self.store.write_version
+        with self.store.read_transaction() as db:
+            return self._view(db, self._owner(db, principal), recipient_id, expected_version=expected_version)
 
     def ask_recall(self, db, project, recipient_id, scope, authorized, question):
         """Return authorized local aliases and transcript segment anchors across all memory kinds."""
@@ -2981,6 +3093,8 @@ class BusinessMemory:
             entry = json.loads(row[0])
             if (entry["meeting_id"] and entry["meeting_id"] != meeting_id
                     or entry["superseded_on"] and entry["superseded_on"] <= today):
+                continue
+            if not any(g["meeting_id"] == meeting_id and g["effective_on"] <= today for g in entry["groups"]):
                 continue
             groups = [
                 (group, quotes)
@@ -3260,6 +3374,8 @@ class BusinessMemory:
                 self._revise(db, project, entry, status="disabled" if action == "disable" else "active")
             elif action == "forget":
                 require(entry["text"], "这条记忆已失去依据", 409)
+                with self._view_cache_lock:
+                    self._view_cache.clear()
                 db.execute("PRAGMA secure_delete=ON")
                 self.store._put(db, _FORGOTTEN, key, {**self._fingerprint(entry), "entry_id": entry_id,
                                                      "allowed_meeting": None, "created_at": time.time()})
@@ -3328,7 +3444,7 @@ class BusinessMemory:
                 if not context:
                     return {}
                 config, current, as_of = context
-                prefixes = sorted(_pairs(_canonical(text)))[:800]
+                prefixes = _recent_pairs(_canonical(text), 800)
                 rows = db.execute("""SELECT DISTINCT entry_id FROM wb_business_memory_terms
                     WHERE project=? AND prefix IN (SELECT value FROM json_each(?))
                     LIMIT ?""", (project, json.dumps(prefixes), _MAX_MATCH_CANDIDATES + 1)).fetchall()

@@ -65,6 +65,7 @@ def compact_database(database, *, dry_run=False):
                 if (p := Path(str(database) + suffix)).exists()
             )
 
+        LiveStore.close_for_path(database)
         before_bytes = total_size()
         db = sqlite3.connect(database, timeout=10)
         try:
