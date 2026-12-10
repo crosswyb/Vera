@@ -902,9 +902,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if not uncached:
             return
         events = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') IN ('research.failed','research.started','research.searching','research.synthesizing') ORDER BY seq", (mid,))]
-        synth_times = [e["received_at"] for e in events if e.get("type") == "research.synthesizing" and isinstance(e.get("received_at"), (int, float))]
+        uncached_qids = {q["id"] for q, _ in uncached}
+        synth_times = [
+            e["received_at"]
+            for e in events
+            if e.get("type") == "research.synthesizing"
+            and e.get("payload", {}).get("question_id") in uncached_qids
+            and isinstance(e.get("received_at"), (int, float))
+        ]
         ledger = (
-            read_historical_ledger(ledger_path, min_created=min(synth_times) - 0.05, max_created=max(synth_times) + 0.15)
+            read_historical_ledger(ledger_path, windows=[(t - 0.05, t + 0.15) for t in synth_times])
             if synth_times else []
         )
         for q, cache_key in uncached:

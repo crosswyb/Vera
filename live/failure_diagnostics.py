@@ -180,15 +180,29 @@ def historical_question_details(question, events, ledger):
     return None
 
 
-def read_historical_ledger(path, *, min_created=None, max_created=None):
+def read_historical_ledger(path, *, min_created=None, max_created=None, windows=None):
     if not path.is_file():
         return []
     try:
         with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=.2) as db:
             result = []
+            if windows is not None:
+                seen_ids = set()
+                for lo, hi in windows:
+                    for rid, created, raw_usage in db.execute(
+                        "SELECT id,created,usage FROM requests WHERE created>=? AND created<=? ORDER BY id DESC LIMIT 50",
+                        (lo, hi),
+                    ):
+                        if rid in seen_ids:
+                            continue
+                        seen_ids.add(rid)
+                        usage = json.loads(raw_usage) if raw_usage else {}
+                        if type(created) in {int, float} and isinstance(usage, dict):
+                            result.append({"created": created, "usage": usage})
+                return result
             if min_created is not None and max_created is not None:
                 rows = db.execute(
-                    "SELECT created,usage FROM requests WHERE created>=? AND created<=? ORDER BY id DESC LIMIT 200",
+                    "SELECT created,usage FROM requests WHERE created>=? AND created<=? ORDER BY id DESC LIMIT 10000",
                     (min_created, max_created),
                 )
             else:
