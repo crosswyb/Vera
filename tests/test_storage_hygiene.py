@@ -285,12 +285,26 @@ class StorageHygieneTest(unittest.TestCase):
             budget.record(rid, {"state": "outcome_unknown", "error_kind": "ReadTimeout"})
         with patch("live.workbench.time.time", return_value=2045.5):
             self.wb.fail(self.agent, work, "outcome_unknown", details=None)
+        # Inject >250 intervening requests and a later unrelated synthesizing event to prove
+        # per-question windowed ledger lookup never truncates an early failed question.
+        with sqlite3.connect(budget.path) as bdb:
+            bdb.executemany(
+                "INSERT INTO requests(created, usage) VALUES (?, ?)",
+                [(2100.0 + idx, json.dumps({"state": "ok"})) for idx in range(260)],
+            )
+            bdb.commit()
+        with self.store.transaction() as db:
+            db.execute(
+                "INSERT INTO events VALUES (?,?,?,?)",
+                (mid, 4900, "later-synth", encode({"id": "ev-later", "seq": 4900, "type": "research.synthesizing", "received_at": 2500.0, "payload": {"question_id": "q-other"}})),
+            )
 
         # Repeated snapshot() polls cache legacy failure lookup without mutating wb_question
         with patch("live.workbench.read_historical_ledger", wraps=read_historical_ledger) as spy:
             snap1 = self.wb.snapshot(self.owner, mid)
             snap2 = self.wb.snapshot(self.owner, mid)
             self.assertEqual(spy.call_count, 1)
+            self.assertEqual(snap1["questions"][0]["error_details"]["provenance"], "historical_ledger")
             self.assertEqual(snap1["questions"][0]["error_details"], snap2["questions"][0]["error_details"])
 
         # End meeting and inject 80 old coordinator.processed/transcript.retracted events + 45 recent events
