@@ -45,7 +45,13 @@ export function BusinessMemoryConfirmDialog({
       setAllowArchive(true)
       setAllowHistoryAsk(true)
       setSearch('')
-      setSelectedIds(mode?.kind === 'backfill' ? candidateMeetings.slice(0, 5).map((m) => m.meeting_id) : [])
+      const candidateSet = new Set(candidateMeetings.map((m) => m.meeting_id))
+      const reauthIds = (snapshot?.reauth_candidate_ids ?? []).filter((id) => candidateSet.has(id))
+      setSelectedIds(
+        mode?.kind === 'backfill'
+          ? candidateMeetings.slice(0, 5).map((m) => m.meeting_id)
+          : reauthIds,
+      )
       setError('')
     }
   }, [open, mode?.kind])
@@ -56,7 +62,7 @@ export function BusinessMemoryConfirmDialog({
 
   const selectedWords = candidateMeetings
     .filter((m) => selectedIds.includes(m.meeting_id))
-    .reduce((sum, m) => sum + (m.words ?? 0), 0)
+    .reduce((sum, m) => sum + (m.words ?? m.transcript_chars ?? 0), 0)
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))

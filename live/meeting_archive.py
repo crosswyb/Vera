@@ -109,12 +109,43 @@ def render_transcript(meeting, segments):
         lines += ["音频：" + job["file_name"], "", "导入状态：" + job["state"], ""]
     if not segments:
         lines += ["本场没有已确认的转录文字。请检查录音与识别状态；此文件不代表识别成功。", ""]
+    epoch_order = []
+    epoch_durations = {}
+    for rec in meeting.get("recordings", ()):
+        if rec.get("source") == "file" or not rec.get("epoch"):
+            continue
+        ep = rec["epoch"]
+        if ep not in epoch_durations:
+            epoch_order.append(ep)
+            epoch_durations[ep] = 0
+        if rec.get("state") != "missing":
+            epoch_durations[ep] = max(epoch_durations[ep], int(rec.get("duration_ms") or 0))
+    for s in segments:
+        ep = s.get("capture_epoch")
+        if not ep or ep == "manual" or s.get("source") == "file":
+            continue
+        if ep not in epoch_durations:
+            epoch_order.append(ep)
+            epoch_durations[ep] = 0
+    for ep in epoch_order:
+        if epoch_durations[ep] <= 0:
+            epoch_durations[ep] = max(
+                (int(s.get("audio_end_ms") or s.get("audio_start_ms") or 0)
+                 for s in segments if s.get("capture_epoch") == ep and s.get("source") != "file"),
+                default=0,
+            )
+    epoch_offsets = {}
+    running_offset_ms = 0
+    for ep in epoch_order:
+        epoch_offsets[ep] = running_offset_ms
+        running_offset_ms += epoch_durations[ep]
     for index, s in enumerate(segments, 1):
         source = "文字补充" if s["capture_epoch"] == "manual" else SOURCE_LABELS[s["source"]]
         service = {"apple_local": "Apple 中文识别", "qwen_local": "Qwen3-ASR 本机精转", "dashscope": "阿里云百炼", "deepseek": "DeepSeek 官方 ASR"}
         label = service.get(s.get("provider"), "Apple 中文识别") if s["capture_epoch"] != "manual" else "手动"
+        seg_offset_ms = 0 if (s["capture_epoch"] == "manual" or s.get("source") == "file") else epoch_offsets.get(s["capture_epoch"], 0)
         lines += [f"<a id=\"{transcript_anchor(s['id'], s['revision'])}\"></a>",
-                  f"## S{index:04d} · {clock(s.get('audio_start_ms'))} · {source}", "",
+                  f"## S{index:04d} · {clock((s.get('audio_start_ms') or 0) + seg_offset_ms)} · {source}", "",
                   f"录音段：{s['capture_epoch']} · 识别服务：{label} · 识别时间：{s.get('occurred_at', '')}", ""]
         if s.get("transcript_disputed"):
             lines += ["> 此处转写有分歧，请核对原音。", ""]
@@ -408,8 +439,24 @@ class MeetingArchive(RecordingArchive):
 
     def _archive_file(self, db, m, kind, content, name):
         m.setdefault("base_files", {})
+        wanted = digest(content)
+        current = m["base_files"].get(kind)
+        if current and current.get("hash") == wanted and current.get("path"):
+            cur_name = current["path"].rsplit("/", 1)[-1]
+            if cur_name == f"{name}.md" or re.fullmatch(re.escape(name) + r"-v\d+\.md", cur_name):
+                try:
+                    cur_path = self.writer_for(m).path(current["path"])
+                    if cur_path.is_file() and digest(cur_path.read_text(encoding="utf-8")) == wanted:
+                        current.update(state="saved", updated_at=time.time())
+                        current.pop("error", None)
+                        m.setdefault("base_file_paths", [])
+                        if current["path"] not in m["base_file_paths"]:
+                            m["base_file_paths"].append(current["path"])
+                        return current
+                except (OSError, LiveError):
+                    pass
         path = m["directory"] + "/" + name + ".md"
-        record = {"path": path, "state": "saved", "hash": digest(content), "updated_at": time.time()}
+        record = {"path": path, "state": "saved", "hash": wanted, "updated_at": time.time()}
         try:
             if self.writer_for(m).path(path).exists() and digest(content) != digest(self.writer_for(m).path(path).read_text(encoding="utf-8")):
                 version = 2
