@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
-import { AudioSettingsTab } from './AudioSettingsTab'
+import { AudioSettingsTab, MAX_CUSTOM_HOTWORDS, parseCustomHotwordInput } from './AudioSettingsTab'
 import { AiSettingsTab } from './AiSettingsTab'
 import { MemorySettingsTab } from './MemorySettingsTab'
 import { OutputSettingsTab } from './OutputSettingsTab'
 import { FeishuSettingsTab } from './FeishuSettingsTab'
 import { GeneralSettingsTab } from './GeneralSettingsTab'
+import { postNative } from '../../lib/nativeBridge'
 import type {
   DensityPreference,
   LayoutPreference,
@@ -84,6 +85,38 @@ export function SettingsView(props: SettingsViewProps) {
   )
   const modelStateText = modelConfigured ? '已启用' : '待配置'
   const searchStateText = searchConfigured ? '已启用' : '待配置'
+
+  const handlePromoteCustomHotwords = async (terms: string[]) => {
+    if (!settings) {
+      await onReloadSettings()
+      throw new Error('正在同步语音转写配置，请再点一次确认。')
+    }
+    const speech = settings.speech
+    const existing = speech?.custom_hotwords ?? []
+    const parsed = parseCustomHotwordInput(terms.join('、'), existing, MAX_CUSTOM_HOTWORDS)
+    if (parsed.addedCount === 0) {
+      if (parsed.overLimit) {
+        throw new Error(`常驻热词最多可配置 ${MAX_CUSTOM_HOTWORDS} 个。`)
+      }
+      return { addedCount: 0, totalCount: existing.length }
+    }
+    const updated = await api<ServiceSettingsResponse>('/live/v2/settings/speech', {
+      method: 'PUT',
+      body: {
+        revision: settings.revision,
+        live_provider: speech?.live_provider || 'apple_local',
+        file_provider: speech?.file_provider || 'apple_local',
+        fallback_to_apple: speech?.fallback_to_apple ?? true,
+        custom_hotwords: parsed.next,
+      },
+    })
+    onSettingsUpdated(updated)
+    postNative({ action: 'refreshSpeechSettings' })
+    return {
+      addedCount: parsed.addedCount,
+      totalCount: updated.speech?.custom_hotwords?.length ?? parsed.next.length,
+    }
+  }
 
   return (
     <section
@@ -219,7 +252,9 @@ export function SettingsView(props: SettingsViewProps) {
           <MemorySettingsTab
             api={api}
             effectiveTheme={effectiveTheme}
+            customHotwords={settings?.speech?.custom_hotwords ?? []}
             customHotwordCount={settings?.speech?.custom_hotwords?.length ?? 0}
+            onPromoteCustomHotwords={handlePromoteCustomHotwords}
             onOpenCustomHotwords={() => {
               onTabChange('audio')
               setFocusHotwordsSeq((s) => s + 1)

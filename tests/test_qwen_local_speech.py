@@ -1964,6 +1964,51 @@ class QwenLocalSpeechTests(unittest.TestCase):
         snap_updated = self.wb.snapshot(self.owner, self.mid)
         self.assertEqual(len(snap_updated["meeting"]["index_paths"]), len(initial_paths) + 1)
 
+    def test_hotwords_filter_aspect_header_keys_and_prioritize_meeting_title_relevance(self):
+        self.wb.business_memory.configure(self.owner, "local-fixture", True)
+        m_scoped = self.wb.create(self.owner, NewMeeting(title="星桥网关专项评审", data_scope="real"))
+        mid_scoped = m_scoped["id"]
+        proj = m_scoped["project_id"]
+        with self.wb.store.transaction() as db:
+            for idx in range(35):
+                self.wb.store._put(db, "wb_business_memory_entry", f"{proj}:unrel-{idx:02d}", {
+                    "id": f"unrel-{idx:02d}",
+                    "kind": "term",
+                    "origin": "manual",
+                    "status": "active",
+                    "pinned": False,
+                    "subject": f"无关产线组件{idx:02d}",
+                    "key": "核心要素与构建方式",
+                    "scope": "其他业务线",
+                    "text": "不应因说明标题占满热词槽",
+                    "aliases": [],
+                    "effective_on": "2026-01-01",
+                })
+            self.wb.store._put(db, "wb_business_memory_entry", f"{proj}:rel-target", {
+                "id": "rel-target",
+                "kind": "term",
+                "origin": "manual",
+                "status": "active",
+                "pinned": False,
+                "subject": "StarBridgeMesh",
+                "key": "文档解析项目的能力与部署形态",
+                "scope": "星桥网关",
+                "text": "与本场会议标题高度关联的专名应优先入选",
+                "aliases": ["星桥服务网格"],
+                "effective_on": "2026-01-01",
+            })
+
+        rec = self.wb.start_recording(
+            self.agent,
+            mid_scoped,
+            RecordingStart(provider="qwen_local", recording_id="epoch-rel", sources=["microphone"]),
+        )
+        hw = rec["hotwords"]
+        self.assertIn("StarBridgeMesh", hw)
+        self.assertIn("星桥服务网格", hw)
+        self.assertNotIn("核心要素与构建方式", hw)
+        self.assertNotIn("文档解析项目的能力与部署形态", hw)
+
 
 if __name__ == "__main__":
     unittest.main()

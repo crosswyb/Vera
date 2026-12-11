@@ -134,6 +134,21 @@ _TITLE_NOISE_TOKENS = frozenset({
     "microphone", "system", "audio", "recording", "original", "import", "file",
     "wav", "m4a", "mp3", "caf", "flac", "aiff", "aif",
 })
+_ASPECT_KEY_CONJUNCTIONS_RE = re.compile(r"[与及和的或/、]")
+_ASPECT_KEY_META_WORDS = (
+    "定义", "边界", "用途", "作用", "方式", "流程", "区别", "构成", "要素",
+    "范围", "定位", "形态", "含义", "步骤", "分层", "层级", "别名", "编码",
+    "分工", "比喻", "说明", "职责", "要求", "原因",
+)
+
+
+def _is_hotword_eligible_term_key(value):
+    v = unicodedata.normalize("NFC", str(value or "")).strip()
+    if not (2 <= len(v) <= 12):
+        return False
+    if _PUNCT_SPACE_RE.search(v) or _ASPECT_KEY_CONJUNCTIONS_RE.search(v):
+        return False
+    return not any(word in v for word in _ASPECT_KEY_META_WORDS)
 
 
 def _extract_title_hotword_tokens(title):
@@ -224,7 +239,8 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
         except Exception:
             pass
 
-    for token in _extract_title_hotword_tokens(meeting.get("title")):
+    title_tokens = _extract_title_hotword_tokens(meeting.get("title"))
+    for token in title_tokens:
         add(token)
 
     if is_real_scope and hasattr(wb, "business_memory"):
@@ -243,7 +259,9 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
                 for entry in wb.store._all(db, "wb_business_memory_entry"):
                     if entry.get("project_id") == project_id and entry.get("id") not in seen_entry_ids:
                         entries.append(entry)
-                for entry in entries:
+                title_needles = [t.lower() for t in title_tokens if len(t) >= 2]
+                qualified_entries = []
+                for idx, entry in enumerate(entries):
                     status = entry.get("status") or entry.get("state")
                     if status != "active" or entry.get("quality_only"):
                         continue
@@ -259,10 +277,25 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
                         groups = wb.business_memory._valid_groups(db, project_id, entry, config, local_preview=True)
                         if not wb.business_memory._qualified(entry, groups):
                             continue
+                    hay = " ".join([
+                        str(entry.get("subject") or ""),
+                        str(entry.get("scope") or ""),
+                        *(str(a or "") for a in (entry.get("aliases") or ())),
+                    ]).lower()
+                    title_hit = any(tok in hay for tok in title_needles) if title_needles else False
+                    qualified_entries.append((
+                        -int(title_hit),
+                        -int(bool(entry.get("pinned"))),
+                        -int(entry.get("origin") in {"manual", "corrected"}),
+                        idx,
+                        entry,
+                    ))
+                qualified_entries.sort(key=lambda item: item[:4])
+                for _, _, _, _, entry in qualified_entries:
                     subj = str(entry.get("subject") or "").strip()
                     if 2 <= len(subj) <= 24 and not _PUNCT_SPACE_RE.search(subj):
                         add(subj)
-                    if entry.get("kind") == "term":
+                    if entry.get("kind") == "term" and _is_hotword_eligible_term_key(entry.get("key")):
                         add(entry.get("key"))
                     for alias in entry.get("aliases") or ():
                         alias_str = str(alias or "").strip()

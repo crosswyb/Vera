@@ -1,8 +1,13 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowLeft, ChevronRight, Pause, Pencil, Play, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
+import { ArrowLeft, Check, ChevronRight, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import type { BusinessMemoryEntry, BusinessMemorySnapshot } from '../../lib/types'
 import { formatTime } from '../../lib/format'
+import {
+  collectCuratedMemoryHotwordSuggestions,
+  extractDraftHotwordCandidates,
+} from '../../lib/memoryHotwords'
+import { MAX_CUSTOM_HOTWORDS } from './AudioSettingsTab'
 import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/BusinessMemoryConfirmDialog'
 
 type MemoryEntryKind = 'term' | 'rule' | 'verification'
@@ -144,7 +149,9 @@ function validateMemoryDraft(draft: {
 export interface MemorySettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   effectiveTheme?: 'light' | 'dark'
+  customHotwords?: string[]
   customHotwordCount?: number
+  onPromoteCustomHotwords?: (terms: string[]) => Promise<{ addedCount: number; totalCount: number }>
   onOpenCustomHotwords?: () => void
   onOpenTranscriptSource: (meetingId: string, segmentId: string) => void
   onOpenSummaryRevision: (meetingId: string, anchor?: string) => void
@@ -160,7 +167,9 @@ interface HistoryGrantItem {
 export function MemorySettingsTab({
   api,
   effectiveTheme = 'light',
+  customHotwords,
   customHotwordCount = 0,
+  onPromoteCustomHotwords,
   onOpenCustomHotwords,
   onOpenTranscriptSource,
   onOpenSummaryRevision,
@@ -192,7 +201,31 @@ export function MemorySettingsTab({
 
   const [confirmMode, setConfirmMode] = useState<MemoryConfirmMode | null>(null)
   const [busy, setBusy] = useState(false)
+  const [promotingHotword, setPromotingHotword] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
+
+  const effectiveHotwords = customHotwords ?? []
+  const effectiveHotwordCount = customHotwords ? customHotwords.length : customHotwordCount
+  const remainingHotwordSlots = Math.max(0, MAX_CUSTOM_HOTWORDS - effectiveHotwordCount)
+
+  const handlePromoteTerms = async (terms: string[]) => {
+    if (!onPromoteCustomHotwords || promotingHotword || terms.length === 0) return
+    setPromotingHotword(true)
+    setStatusMsg('')
+    try {
+      const res = await onPromoteCustomHotwords(terms)
+      if (res.addedCount > 0) {
+        const preview = terms.length === 1 ? `「${terms[0]}」` : ` ${res.addedCount} 个专名`
+        setStatusMsg(`已将${preview}加入本机常驻热词（${res.totalCount} / ${MAX_CUSTOM_HOTWORDS}）。`)
+      } else {
+        setStatusMsg('该专名已在常驻热词列表中。')
+      }
+    } catch (err) {
+      setStatusMsg(err instanceof Error ? err.message : '加入常驻热词失败')
+    } finally {
+      setPromotingHotword(false)
+    }
+  }
 
   const loadAll = async () => {
     try {
@@ -505,6 +538,54 @@ export function MemorySettingsTab({
   const canEditSelectedEntry = Boolean(
     selectedEntry && selectedEntry.status !== 'forgotten' && selectedEntry.status !== 'unavailable',
   )
+  const curatedHotwordSuggestions = collectCuratedMemoryHotwordSuggestions(
+    entries,
+    effectiveHotwords,
+    8,
+  )
+  const inlineHotwordCandidates = activeInlineDraft
+    ? extractDraftHotwordCandidates(
+        {
+          kind: activeInlineDraft.kind,
+          subject: activeInlineDraft.subject,
+          key: activeInlineDraft.key,
+          aliases: parseAliasesInput(activeInlineDraft.aliasesText),
+          text: activeInlineDraft.text,
+        },
+        effectiveHotwords,
+        selectedEntry,
+      )
+    : null
+  const detailHotwordCandidates =
+    selectedEntry &&
+    !activeInlineDraft &&
+    (selectedEntry.origin === 'corrected' || selectedEntry.origin === 'manual') &&
+    selectedEntry.status !== 'forgotten' &&
+    selectedEntry.status !== 'unavailable'
+      ? extractDraftHotwordCandidates(
+          {
+            kind: selectedEntry.kind,
+            subject: selectedEntry.subject ?? '',
+            key: selectedEntry.key ?? '',
+            aliases: selectedEntry.aliases ?? [],
+            text: '',
+          },
+          effectiveHotwords,
+        )
+      : null
+  const manualHotwordCandidates =
+    entrySubject.trim().length >= 2 || entryAliases.trim().length >= 2
+      ? extractDraftHotwordCandidates(
+          {
+            kind: entryKind,
+            subject: entrySubject,
+            key: entryKey,
+            aliases: parseAliasesInput(entryAliases),
+            text: entryText,
+          },
+          effectiveHotwords,
+        )
+      : null
 
   const meetingsList = snap?.meetings ?? snap?.sources ?? []
   const filteredExclMeetings = meetingsList.filter((m) => {
@@ -715,30 +796,72 @@ export function MemorySettingsTab({
           {onOpenCustomHotwords && (
             <div
               id="memory-hotwords-bridge"
-              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 px-4 py-3 flex flex-wrap items-center justify-between gap-3"
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 px-4 py-3 space-y-2.5"
             >
-              <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <span className="text-[13px] font-medium text-[var(--text)]">
-                    本机常驻专名热词
-                  </span>
-                  <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--muted)] mono-num">
-                    {customHotwordCount > 0 ? `已配置 ${customHotwordCount} 个` : '未配置'}
-                  </span>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="text-[13px] font-medium text-[var(--text)]">
+                      本机常驻专名热词
+                    </span>
+                    <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--muted)] mono-num">
+                      {effectiveHotwordCount > 0 ? `已配置 ${effectiveHotwordCount} 个` : '未配置'}
+                    </span>
+                  </div>
+                  <p className="text-[12px] text-[var(--muted)] mt-0.5">
+                    独立于上方业务记忆开关，仅存本机私有配置，始终优先用于语音识别热词与纪要专名纠偏。
+                  </p>
                 </div>
-                <p className="text-[12px] text-[var(--muted)] mt-0.5">
-                  独立于上方业务记忆开关，仅存本机私有配置，始终优先用于语音识别热词与纪要专名纠偏。
-                </p>
+                <button
+                  id="open-custom-hotwords-from-memory"
+                  type="button"
+                  onClick={onOpenCustomHotwords}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--hover)] transition shrink-0 cursor-pointer"
+                >
+                  <span>去语音转写管理</span>
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
               </div>
-              <button
-                id="open-custom-hotwords-from-memory"
-                type="button"
-                onClick={onOpenCustomHotwords}
-                className="inline-flex items-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-[12.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--hover)] transition shrink-0 cursor-pointer"
-              >
-                <span>去语音转写管理</span>
-                <ChevronRight className="w-3.5 h-3.5" />
-              </button>
+
+              {onPromoteCustomHotwords &&
+                remainingHotwordSlots > 0 &&
+                curatedHotwordSuggestions.length > 0 && (
+                  <div
+                    id="memory-curated-hotword-suggestions"
+                    className="pt-2 border-t border-[var(--line)] flex flex-wrap items-center gap-1.5"
+                  >
+                    <span className="text-[11.5px] text-[var(--muted)] mr-0.5">
+                      已精调记忆可加入热词：
+                    </span>
+                    {curatedHotwordSuggestions.slice(0, remainingHotwordSlots).map((item) => (
+                      <button
+                        key={item.term}
+                        type="button"
+                        disabled={promotingHotword || busy}
+                        title={`来自已精调记忆「${item.entrySubject}」，点击加入本机常驻热词`}
+                        onClick={() => void handlePromoteTerms([item.term])}
+                        className="inline-flex items-center gap-1 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+                      >
+                        <Plus className="w-3 h-3" />
+                        <span>{item.term}</span>
+                      </button>
+                    ))}
+                    {curatedHotwordSuggestions.length >= 2 &&
+                      curatedHotwordSuggestions.length <= remainingHotwordSlots && (
+                        <button
+                          id="promote-all-curated-hotwords"
+                          type="button"
+                          disabled={promotingHotword || busy}
+                          onClick={() =>
+                            void handlePromoteTerms(curatedHotwordSuggestions.map((s) => s.term))
+                          }
+                          className="ml-1 text-[11.5px] font-medium text-[var(--accent-ink)] hover:underline cursor-pointer disabled:opacity-50"
+                        >
+                          全部加入
+                        </button>
+                      )}
+                  </div>
+                )}
             </div>
           )}
 
@@ -972,6 +1095,26 @@ export function MemorySettingsTab({
                   placeholder="记忆内容（4-400 字）"
                   className="mac-textarea text-[12.5px]"
                 />
+                {onPromoteCustomHotwords &&
+                  manualHotwordCandidates &&
+                  remainingHotwordSlots > 0 &&
+                  manualHotwordCandidates.toAdd.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
+                      <span className="text-[var(--muted)]">顺手加入常驻热词：</span>
+                      {manualHotwordCandidates.toAdd.slice(0, remainingHotwordSlots).map((term) => (
+                        <button
+                          key={term}
+                          type="button"
+                          disabled={promotingHotword || busy}
+                          onClick={() => void handlePromoteTerms([term])}
+                          className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--panel)] px-2 py-0.5 text-[11.5px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+                        >
+                          <Plus className="w-3 h-3" />
+                          <span>{term}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                 <div className="flex items-center gap-2">
                   <button
                     type="submit"
@@ -1208,6 +1351,45 @@ export function MemorySettingsTab({
                       )}
                     </div>
 
+                    {onPromoteCustomHotwords &&
+                      inlineHotwordCandidates &&
+                      (inlineHotwordCandidates.toAdd.length > 0 ||
+                        inlineHotwordCandidates.alreadySaved.length > 0) && (
+                        <div
+                          id="inline-edit-hotword-candidates"
+                          className="flex flex-wrap items-center gap-1.5 rounded-lg border border-[var(--line)] bg-[var(--panel)]/45 px-3 py-2 text-[11.5px]"
+                        >
+                          {remainingHotwordSlots > 0 && inlineHotwordCandidates.toAdd.length > 0 && (
+                            <>
+                              <span className="text-[var(--muted)]">顺手沉淀到常驻热词：</span>
+                              {inlineHotwordCandidates.toAdd
+                                .slice(0, remainingHotwordSlots)
+                                .map((term) => (
+                                  <button
+                                    key={term}
+                                    type="button"
+                                    disabled={promotingHotword || busy}
+                                    onClick={() => void handlePromoteTerms([term])}
+                                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    <span>{term}</span>
+                                  </button>
+                                ))}
+                            </>
+                          )}
+                          {inlineHotwordCandidates.alreadySaved.map((term) => (
+                            <span
+                              key={term}
+                              className="inline-flex items-center gap-0.5 rounded-full border border-[var(--line)] bg-[var(--surface)]/75 px-2 py-0.5 text-[11.5px] text-[var(--muted)]"
+                            >
+                              <Check className="w-3 h-3 text-[var(--success)]" />
+                              <span>{term} 已在热词</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+
                     {(inlineError || inlineValidationError) && (
                       <p role="alert" className="text-[12px] text-[var(--danger)]">
                         {inlineError || inlineValidationError}
@@ -1266,6 +1448,44 @@ export function MemorySettingsTab({
                         )}
                       </div>
                     )}
+                    {onPromoteCustomHotwords &&
+                      detailHotwordCandidates &&
+                      (detailHotwordCandidates.toAdd.length > 0 ||
+                        detailHotwordCandidates.alreadySaved.length > 0) && (
+                        <div
+                          id="detail-curated-hotword-candidates"
+                          className="flex flex-wrap items-center gap-1.5 pt-1 text-[11.5px]"
+                        >
+                          {remainingHotwordSlots > 0 && detailHotwordCandidates.toAdd.length > 0 && (
+                            <>
+                              <span className="text-[var(--muted)]">可加入常驻热词：</span>
+                              {detailHotwordCandidates.toAdd
+                                .slice(0, remainingHotwordSlots)
+                                .map((term) => (
+                                  <button
+                                    key={term}
+                                    type="button"
+                                    disabled={promotingHotword || busy}
+                                    onClick={() => void handlePromoteTerms([term])}
+                                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--border)] bg-[var(--panel)]/65 px-2.5 py-0.5 text-[12px] font-medium text-[var(--accent-ink)] hover:bg-[var(--accent-soft)] transition cursor-pointer disabled:opacity-50"
+                                  >
+                                    <Plus className="w-3 h-3" />
+                                    <span>{term}</span>
+                                  </button>
+                                ))}
+                            </>
+                          )}
+                          {detailHotwordCandidates.alreadySaved.map((term) => (
+                            <span
+                              key={term}
+                              className="inline-flex items-center gap-0.5 rounded-full border border-[var(--line)] bg-[var(--panel)]/45 px-2 py-0.5 text-[11.5px] text-[var(--muted)]"
+                            >
+                              <Check className="w-3 h-3 text-[var(--success)]" />
+                              <span>{term} 已在常驻热词</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
                     {selectedEntrySources.length > 0 && (
                       <div className="space-y-1.5 text-[12px] pt-2 border-t border-[var(--line)]">
                         {selectedEntrySources.map((src, idx) => (

@@ -2175,3 +2175,101 @@ describe('MeetingView inline audio source switching while paused', () => {
     expect(retryingButtons[0].disabled).toBe(true)
   })
 })
+
+describe('MemorySettingsTab curated hotword promotion', () => {
+  it('promotes curated proper nouns to speech.custom_hotwords while hiding learned typos and generic topics', async () => {
+    let savedHotwords = ['AgentRuntime']
+    const onPromote = vi.fn(async (terms: string[]) => {
+      const next = Array.from(new Set([...savedHotwords, ...terms]))
+      const addedCount = next.length - savedHotwords.length
+      savedHotwords = next
+      return { addedCount, totalCount: savedHotwords.length }
+    })
+
+    const api = vi.fn(async (path: string) => {
+      if (path === '/live/v2/settings/business-memory') {
+        return {
+          enabled: true,
+          entries: [
+            {
+              id: 'm-learned',
+              kind: 'term',
+              origin: 'learned',
+              status: 'ready',
+              subject: '木马',
+              key: '定位与接入方式',
+              text: '生态模型平台接入',
+              aliases: ['木马'],
+              version: 1,
+            },
+            {
+              id: 'm-corrected-good',
+              kind: 'term',
+              origin: 'corrected',
+              status: 'ready',
+              subject: 'MinerU',
+              key: '文档解析项目的能力与部署形态',
+              text: '文档解析模型项目',
+              aliases: ['MinerU'],
+              version: 2,
+            },
+            {
+              id: 'm-corrected-generic',
+              kind: 'rule',
+              origin: 'corrected',
+              status: 'ready',
+              subject: '结构层下来',
+              key: '先立关键用户主线',
+              text: '先确立主线再组织数据',
+              aliases: ['关键数据'],
+              version: 2,
+            },
+          ],
+          sources: [],
+        }
+      }
+      return { meetings: [] }
+    })
+
+    const { rerender } = render(
+      <MemorySettingsTab
+        api={api as never}
+        customHotwords={savedHotwords}
+        onPromoteCustomHotwords={onPromote}
+        onOpenCustomHotwords={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    await waitFor(() => expect(screen.getByText('已精调记忆可加入热词：')).toBeInTheDocument())
+    // Curated proper noun "MinerU" is suggested; unedited learned "木马" and generic "结构层下来" are NOT suggested
+    const mineruBtn = screen.getByRole('button', { name: 'MinerU' })
+    expect(mineruBtn).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '木马' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '结构层下来' })).not.toBeInTheDocument()
+
+    fireEvent.click(mineruBtn)
+    await waitFor(() => expect(onPromote).toHaveBeenCalledWith(['MinerU']))
+
+    rerender(
+      <MemorySettingsTab
+        api={api as never}
+        customHotwords={savedHotwords}
+        onPromoteCustomHotwords={onPromote}
+        onOpenCustomHotwords={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    // Switch to library view and fix "木马" -> "MOMA" inline -> inline promotion chip "+ MOMA" appears immediately
+    fireEvent.click(screen.getByRole('button', { name: /查看全部记忆/ }))
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }))
+    const subjectInput = screen.getByLabelText('项目或对象')
+    fireEvent.change(subjectInput, { target: { value: 'MOMA' } })
+    const momaChip = await screen.findByRole('button', { name: 'MOMA' })
+    fireEvent.click(momaChip)
+    await waitFor(() => expect(onPromote).toHaveBeenCalledWith(['MOMA']))
+  })
+})
