@@ -518,3 +518,53 @@ class MeetingArchiveTest(unittest.TestCase):
         self.assertIn("磁盘失败", self.wb.transcript(self.owner, self.mid)["content"])
         self.wb.archive_meeting(self.mid)
         self.assertIn("磁盘失败", self.wb.meeting_file(self.owner, self.mid, "transcript")["content"])
+
+    def test_summary_revisions_render_into_summary_file_and_restore_on_withdraw(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="周宁负责安排首批内网试点，周五前发确认邮件。"))
+        self.wb.control(self.owner, self.mid, "end")
+        work = self.wb.summary_work(self.agent)
+        result = self.result(work)
+        self.wb.finish_summary(self.agent, work, result=result)
+
+        initial_file = self.wb.meeting_file(self.owner, self.mid, "summary")
+        initial_path = Path(initial_file["path"])
+        listing = f"/live/v2/meetings/{self.mid}/summary-revisions"
+        data = self.client.get(listing, headers=self.owner_headers).json
+        point = next(p for p in data["points"] if p["section"] == "decisions")
+        original_text = point["text"]
+        revised_text = "周宁确认首批内网试点方案，周五前发邮件。"
+
+        # Saving a revision updates meeting_file("summary") and publishes a no-clobber version on disk
+        saved = self.client.put(
+            f"{listing}/{point['anchor']}",
+            headers=self.owner_headers,
+            json={"expected_revision": 0, "summary_version": data["summary_version"], "text": revised_text},
+        )
+        self.assertEqual(saved.status_code, 200)
+        updated_file = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertIn("## 明确决定\n\n- " + revised_text, updated_file["content"])
+        self.assertIn("## 讨论要点\n\n- " + original_text, updated_file["content"])
+        self.assertIn("## 明确决定\n\n- " + revised_text, Path(updated_file["path"]).read_text(encoding="utf-8"))
+
+        # Legacy/un-synced summary file on disk still renders saved revisions on read for owner
+        from live.meeting_archive import digest as content_digest
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            m["base_files"]["summary"]["path"] = str(initial_path.relative_to(self.wb.writer.root))
+            m["base_files"]["summary"]["hash"] = content_digest(initial_file["content"])
+            self.wb._save(db, m)
+        read_overlay = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertIn("## 明确决定\n\n- " + revised_text, read_overlay["content"])
+        self.assertNotIn("## 明确决定\n\n- " + original_text, read_overlay["content"])
+
+        # Withdrawing restores original AI text and reuses the unrevised summary file cleanly
+        withdrawn = self.client.delete(
+            f"{listing}/{point['anchor']}",
+            headers=self.owner_headers,
+            json={"expected_revision": 1},
+        )
+        self.assertEqual(withdrawn.status_code, 200)
+        restored_file = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(Path(restored_file["path"]), initial_path)
+        self.assertIn("## 明确决定\n\n- " + original_text, restored_file["content"])
+        self.assertNotIn(revised_text, restored_file["content"])

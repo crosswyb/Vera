@@ -47,8 +47,20 @@ class SpeechWorkbench:
                 key = (*binding, value.get('audio_start_ms'), value.get('audio_end_ms'), value.get('code'))
                 diagnostics[key] = {'provider': value.get('provider'), 'detail': value.get('detail'),
                                     'causes': list(causes)}
-        return [{**gap, **diagnostics.get((gap['capture_epoch'], gap.get('source'), gap.get('start_ms'),
-                                          gap.get('end_ms'), gap.get('code')), {})} for gap in gaps]
+        recording_by_binding = {
+            (r.get('epoch'), r.get('source')): r['id']
+            for r in meeting.get('recordings', [])
+            if r.get('id') and r.get('epoch') and r.get('source') and r.get('state') in {'saved', 'partial'}
+        }
+        enriched = []
+        for gap in gaps:
+            binding = (gap['capture_epoch'], gap.get('source'))
+            item = {**gap, **diagnostics.get((*binding, gap.get('start_ms'), gap.get('end_ms'), gap.get('code')), {})}
+            rec_id = recording_by_binding.get(binding)
+            if rec_id and not item.get('recording_id'):
+                item['recording_id'] = rec_id
+            enriched.append(item)
+        return enriched
 
     def speech_authorize(self, principal, mid, value):
         with self.store.transaction() as db:

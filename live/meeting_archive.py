@@ -153,8 +153,13 @@ def render_transcript(meeting, segments):
     return "\n".join(lines)
 
 
+def _summary_point_anchor(section, point):
+    refs = sorted({(ref["segment_id"], ref["revision"]) for ref in point["source_refs"]})
+    return "minutes-" + digest(encode([section, point["text"], refs]))[:24]
+
+
 def render_summary(meeting, segments, result=None, status="local_only", *, overview_needs_review=False,
-                   presentation=None):
+                   presentation=None, revisions=None):
     lines = ["# " + meeting["title"] + " · 会议纪要", "", "> 根据会议转录整理，供参会者核对；不替代正式确认。", "",
              "- 会议日期：" + datetime.fromtimestamp(meeting["created_at"]).astimezone().strftime("%Y-%m-%d %H:%M"), ""]
     if result is not None:
@@ -171,10 +176,16 @@ def render_summary(meeting, segments, result=None, status="local_only", *, overv
             lines += ["## " + title, ""]
             items = result.get(key, [])
             if items:
+                rendered_items = [
+                    revisions[_summary_point_anchor(key, item)]
+                    if revisions and item.get("source_refs") and _summary_point_anchor(key, item) in revisions
+                    else item["text"]
+                    for item in items
+                ]
                 if presentation.get("format") == "paragraphs":
-                    lines.append("\n\n".join(item["text"] for item in items))
+                    lines.append("\n\n".join(rendered_items))
                 else:
-                    lines.extend("- " + item["text"] for item in items)
+                    lines.extend("- " + text for text in rendered_items)
             else:
                 lines += ["转录中未提取到明确内容。"]
             lines += [""]
@@ -253,10 +264,41 @@ class MeetingArchive(RecordingArchive):
         for section in SUMMARY_SECTIONS:
             for point in result.get(section, ()):
                 if _summary_refs_current(point["source_refs"], segments):
-                    refs = sorted({(ref["segment_id"], ref["revision"]) for ref in point["source_refs"]})
-                    anchor = "minutes-" + digest(encode([section, point["text"], refs]))[:24]
+                    anchor = _summary_point_anchor(section, point)
                     points[anchor] = {**point, "section": section, "anchor": anchor}
         return list(points.values())
+
+    def _active_summary_revisions(self, db, meeting, segments=None):
+        records = [row for row in self._summary_revisions(db, meeting["id"])
+                   if not row.get("withdrawn") and row.get("text")]
+        if not records:
+            return {}
+        segs = segments if segments is not None else final_segments(self, db, meeting)
+        current = {segment["id"]: segment for segment in segs}
+        return {
+            row["anchor"]: row["text"]
+            for row in records
+            if _summary_refs_current(row["source_refs"], current)
+        }
+
+    def _sync_summary_file_with_revisions(self, db, meeting, segments=None):
+        summary = meeting.get("summary", {})
+        result = summary.get("result")
+        if result is None:
+            return
+        segs = segments if segments is not None else final_segments(self, db, meeting)
+        revisions = self._active_summary_revisions(db, meeting, segs)
+        content = render_summary(
+            meeting,
+            segs,
+            result,
+            summary.get("state", "completed"),
+            overview_needs_review=summary.get("overview_needs_review", False),
+            presentation=summary.get("presentation"),
+            revisions=revisions,
+        )
+        self._archive_file(db, meeting, "summary", content, "03-会议纪要")
+        self._save(db, meeting)
 
     def summary_revision_source(self, db, meeting, anchor, revision):
         if meeting["state"] != "ended":
@@ -379,9 +421,12 @@ class MeetingArchive(RecordingArchive):
                               "created_at": time.time(), "text": text, "withdrawn": False}
             record.update(author_id=owner["id"], revision=revision + 1, updated_at=time.time())
             self.store._put(db, SUMMARY_REVISION_RECORD, mid + ":" + anchor, record)
+            self._sync_summary_file_with_revisions(db, meeting)
             self.business_memory.refresh_learning_sources(
                 db, meeting, invalidated_revisions={(anchor, revision)} if revision else ())
-            return {"anchor": anchor, "revision": record["revision"], "withdrawn": withdraw}
+            result = {"anchor": anchor, "revision": record["revision"], "withdrawn": withdraw}
+        self.publish_index(mid)
+        return result
 
     def start_recording(self, principal, mid, value):
         with self.store.transaction() as db:
@@ -496,8 +541,10 @@ class MeetingArchive(RecordingArchive):
                 if not self._saved_file_exists(m, transcript):
                     self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
                 if not self._saved_file_exists(m, summary_file):
+                    revisions = self._active_summary_revisions(db, m, segments) if old.get("result") else None
                     self._archive_file(db, m, "summary", render_summary(m, segments, old.get("result"), old["state"],
-                        overview_needs_review=old.get("overview_needs_review", False), presentation=old.get("presentation")),
+                        overview_needs_review=old.get("overview_needs_review", False), presentation=old.get("presentation"),
+                        revisions=revisions),
                         "03-会议纪要" if old.get("result") else "03-会议纪要-状态")
                 self._save(db, m)
             else:
@@ -621,8 +668,10 @@ class MeetingArchive(RecordingArchive):
             summary.update(state="completed" if summary["result"] is not None else "permission_revoked" if error == "permission_revoked" else "outcome_unknown" if error == "outcome_unknown" else "failed",
                            error=error, error_details=error_details, finished_at=time.time())
             if not kept_draft:
+                revisions = self._active_summary_revisions(db, m, work["segments"]) if result is not None else None
                 self._archive_file(db, m, "summary", render_summary(m, work["segments"], result, summary["state"],
-                    overview_needs_review=summary["overview_needs_review"], presentation=summary.get("presentation")),
+                    overview_needs_review=summary["overview_needs_review"], presentation=summary.get("presentation"),
+                    revisions=revisions),
                     "03-会议纪要" if result is not None else "03-会议纪要-状态")
             self._event(db, m, "summary." + summary["state"], {})
             self._save(db, m)
@@ -706,16 +755,22 @@ class MeetingArchive(RecordingArchive):
             require(path.is_file(), "文件未成功保存，请检查目录权限后重试", 409)
             content = path.read_text(encoding="utf-8")
             filename = path.name
-            # Older generated minutes recorded a segment count in the header.
+            # Older generated minutes recorded a segment count in the header, or
+            # persisted before summary revisions were rendered into the markdown.
             # Render from the saved result only when the file still matches the archive.
-            if kind == "summary" and "\n- 转录片段：" in content and record.get("hash") == digest(content):
-                self._hydrate_meeting_summary(db, m)
-                summary = m.get("summary", {})
-                result = summary.get("result")
-                if result is not None or "\n## 讨论摘录\n" in content:
-                    segments = final_segments(self, db, m) if result is None else []
-                    content = render_summary(m, segments, result, summary.get("state", "local_only"),
-                                             overview_needs_review=summary.get("overview_needs_review", False),
-                                             presentation=summary.get("presentation"))
-                    filename = filename.replace("03-会议纪要-本机摘录", "03-会议纪要-状态", 1)
+            if kind == "summary" and record.get("hash") == digest(content):
+                legacy_header = "\n- 转录片段：" in content
+                revisions = self._active_summary_revisions(db, m) if principal.get("role") == "owner" else {}
+                if legacy_header or revisions:
+                    self._hydrate_meeting_summary(db, m)
+                    summary = m.get("summary", {})
+                    result = summary.get("result")
+                    if result is not None or (legacy_header and "\n## 讨论摘录\n" in content):
+                        segments = final_segments(self, db, m) if result is None else []
+                        content = render_summary(m, segments, result, summary.get("state", "local_only"),
+                                                 overview_needs_review=summary.get("overview_needs_review", False),
+                                                 presentation=summary.get("presentation"),
+                                                 revisions=revisions)
+                        if legacy_header:
+                            filename = filename.replace("03-会议纪要-本机摘录", "03-会议纪要-状态", 1)
             return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}

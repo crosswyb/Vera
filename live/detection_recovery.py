@@ -680,7 +680,9 @@ class DetectionRecovery:
             self.clear_detection_service_error(m)
             self._event(db, m, 'detection.retry_requested', {'task_id': tid})
             self._save(db, m)
-            return {'id': tid, 'state': task['state']}
+            result = {'id': tid, 'state': task['state']}
+        self._notify_work()
+        return result
 
     def recover_detection_tasks(self, db, m, tasks=None):
         unfinished = False
