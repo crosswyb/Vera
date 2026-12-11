@@ -260,7 +260,7 @@ export function GeneralSettingsTab({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
             <div className="text-[13px] font-medium text-[var(--text)]">会议文件保存位置</div>
-            <p className="text-[12.5px] text-[var(--muted)] mono-num break-all mt-0.5">{outputRoot}</p>
+            <p className="text-[12.5px] text-[var(--muted)] font-mono break-all mt-0.5">{outputRoot}</p>
           </div>
           <div className="flex items-center gap-2 shrink-0">
             <button
