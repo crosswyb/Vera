@@ -25,10 +25,12 @@ export interface TranscriptPaneProps {
   loadingOlder: boolean
   followLatest: boolean
   focusedSegmentId: string | null
+  focusRequestSeq?: number
   selectedQuestionId: string | null
   isListening: boolean
   isImporting?: boolean
   onFollowLatestChange: (follow: boolean) => void
+  onClearFocusedSegment?: () => void
   onLoadOlder: () => void
   onReturnToLatest: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
@@ -47,10 +49,12 @@ export function TranscriptPane({
   loadingOlder,
   followLatest,
   focusedSegmentId,
+  focusRequestSeq = 0,
   selectedQuestionId,
   isListening,
   isImporting = false,
   onFollowLatestChange,
+  onClearFocusedSegment,
   onLoadOlder,
   onReturnToLatest,
   onInspectSegment,
@@ -62,7 +66,13 @@ export function TranscriptPane({
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
   const scrollerRef = useRef<HTMLDivElement | null>(null)
+  const lastScrolledFocusRef = useRef<string | null>(null)
   const isEnded = meeting.state === 'ended'
+  const lastSegment = segments.length > 0 ? segments[segments.length - 1] : null
+  const lastSegmentSig = lastSegment
+    ? `${lastSegment.segment_id || lastSegment.id || ''}:${lastSegment.revision ?? 0}:${lastSegment.text.length}`
+    : ''
+  const focusKey = focusedSegmentId ? `${focusedSegmentId}:${focusRequestSeq}` : null
 
   // Auto-scroll when following latest
   useEffect(() => {
@@ -71,18 +81,23 @@ export function TranscriptPane({
     if (el) {
       el.scrollTop = el.scrollHeight
     }
-  }, [segments.length, followLatest, showingOlderPage, focusedSegmentId])
+  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId])
 
-  // Scroll to located segment
+  // Scroll to located segment ONCE per focus request — never yank back on live transcript updates
   useEffect(() => {
-    if (!focusedSegmentId || !scrollerRef.current) return
+    if (!focusKey || !focusedSegmentId) {
+      lastScrolledFocusRef.current = null
+      return
+    }
+    if (lastScrolledFocusRef.current === focusKey || !scrollerRef.current) return
     const target = scrollerRef.current.querySelector<HTMLElement>(
       `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
     )
     if (target) {
-      target.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      target.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+      lastScrolledFocusRef.current = focusKey
     }
-  }, [focusedSegmentId, segments])
+  }, [focusKey, focusedSegmentId, segments])
 
   // Map segment_id -> attached questions
   const questionsBySegment = new Map<string, QuestionRecord[]>()
@@ -167,15 +182,35 @@ export function TranscriptPane({
           )}
         </div>
 
-        <label className="shrink-0 inline-flex items-center gap-2 whitespace-nowrap text-[13px] text-[var(--body-ink)] cursor-pointer select-none">
-          <input
-            type="checkbox"
-            className="mac-checkbox"
-            checked={followLatest}
-            onChange={(e) => onFollowLatestChange(e.target.checked)}
-          />
-          <span>跟随最新</span>
-        </label>
+        <div className="shrink-0 flex items-center gap-3">
+          {focusedSegmentId && onClearFocusedSegment && (
+            <button
+              type="button"
+              onClick={() => {
+                onClearFocusedSegment()
+                onFollowLatestChange(true)
+              }}
+              className="text-[12px] font-medium text-[var(--accent-ink)] hover:underline whitespace-nowrap cursor-pointer"
+            >
+              回到最新
+            </button>
+          )}
+          <label className="shrink-0 inline-flex items-center gap-2 whitespace-nowrap text-[13px] text-[var(--body-ink)] cursor-pointer select-none">
+            <input
+              type="checkbox"
+              className="mac-checkbox"
+              checked={followLatest}
+              onChange={(e) => {
+                const next = e.target.checked
+                if (next && focusedSegmentId) {
+                  onClearFocusedSegment?.()
+                }
+                onFollowLatestChange(next)
+              }}
+            />
+            <span>跟随最新</span>
+          </label>
+        </div>
       </div>
 
       {/* Transcript stream */}
@@ -184,6 +219,15 @@ export function TranscriptPane({
         id="transcript-list"
         tabIndex={0}
         aria-label="会议发言与查证便签"
+        onWheel={(e) => {
+          if (e.deltaY === 0) return
+          if (focusKey) {
+            lastScrolledFocusRef.current = focusKey
+          }
+          if (e.deltaY < 0 && followLatest) {
+            onFollowLatestChange(false)
+          }
+        }}
         className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 pt-4 pb-28 space-y-3"
       >
         {segments.length === 0 ? (

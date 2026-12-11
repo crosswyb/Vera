@@ -29,6 +29,7 @@ import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
 import type { BackgroundLiveMeetingInfo } from '../../lib/navigation'
 import type {
+  AudioSourceKind,
   DetailTabKey,
   DocumentRecord,
   LayoutPreference,
@@ -41,6 +42,8 @@ import type {
 } from '../../lib/types'
 import {
   audioTime,
+  formatDetectionIssues,
+  formatSpeechGapCause,
   formatTime,
   meetingDurationInfo,
   SPEECH_GAP_REASONS,
@@ -105,6 +108,7 @@ export interface MeetingViewProps {
   loadingOlder: boolean
   followLatest: boolean
   focusedSegmentId: string | null
+  focusRequestSeq?: number
   fullSearchOpen: boolean
   searchQuery: string
   searchFilter: SearchFilterKind
@@ -116,6 +120,7 @@ export interface MeetingViewProps {
   onQueueFilterChange: (filter: QueueFilterKind) => void
   onSelectQuestion: (id: string | null) => void
   onFollowLatestChange: (follow: boolean) => void
+  onClearFocusedSegment?: () => void
   onLoadOlderSegments: () => void
   onReturnToLatestSegments: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
@@ -133,6 +138,7 @@ export interface MeetingViewProps {
     action: 'only_meeting' | 'forget' | 'irrelevant',
     questionId: string,
   ) => Promise<void>
+  onSelectAudioSource?: (source: AudioSourceKind) => void
   onStartListening: () => void
   onStopListening: () => void
   onToggleResearchAutomation: () => Promise<void>
@@ -196,6 +202,7 @@ export function MeetingView(props: MeetingViewProps) {
     loadingOlder,
     followLatest,
     focusedSegmentId,
+    focusRequestSeq = 0,
     fullSearchOpen,
     searchQuery,
     searchFilter,
@@ -263,9 +270,27 @@ export function MeetingView(props: MeetingViewProps) {
     : null
 
   const speechAuth = meeting.speech_authorization
-  const speechGaps = snapshot.speech_gaps ?? []
+  const speechGaps = (snapshot.speech_gaps ?? []).filter((gap) => {
+    const startMs = gap.start_ms ?? gap.audio_start_ms
+    const endMs = gap.end_ms ?? gap.audio_end_ms
+    const durationMs =
+      typeof startMs === 'number' && typeof endMs === 'number' ? Math.max(0, endMs - startMs) : null
+    const isBenignStopTail =
+      (gap.code === 'speech_finalization_interrupted' || gap.code === 'speech_finalization_incomplete') &&
+      (!gap.causes || gap.causes.length === 0) &&
+      durationMs !== null &&
+      durationMs < 1000
+    return !isBenignStopTail
+  })
+  const hasSpeechServiceError = speechGaps.some(
+    (gap) =>
+      Boolean(gap.causes?.length) ||
+      (gap.code &&
+        gap.code !== 'speech_finalization_interrupted' &&
+        gap.code !== 'speech_finalization_incomplete'),
+  )
   const detectionTasks = (snapshot.detection_tasks ?? []).filter(
-    (t) => t.state !== 'dismissed' && t.state !== 'resolved' && t.state !== 'completed',
+    (t) => t.state !== 'dismissed' && t.state !== 'resolved' && t.state !== 'completed' && t.state !== 'superseded',
   )
 
   const activeRetranscription =
@@ -449,7 +474,9 @@ export function MeetingView(props: MeetingViewProps) {
                 {nativeState?.audioSource && !isEnded && (
                   <>
                     <span>·</span>
-                    <span>{SPEECH_SOURCE_LABELS[nativeState.audioSource] || nativeState.audioSource}</span>
+                    <span title={isListeningThis ? '暂停收听后可切换音源' : undefined}>
+                      {SPEECH_SOURCE_LABELS[nativeState.audioSource] || nativeState.audioSource}
+                    </span>
                   </>
                 )}
                 {!isEnded && !isSynthetic && (
@@ -497,15 +524,36 @@ export function MeetingView(props: MeetingViewProps) {
                 <span>暂停收听</span>
               </button>
             ) : (
-              <button
-                type="button"
-                disabled={!canClickStart}
-                onClick={props.onStartListening}
-                className="mac-btn-primary"
-              >
-                <Play className="w-3.5 h-3.5" />
-                <span>{startButtonLabel}</span>
-              </button>
+              <>
+                {nativeAvailable && props.onSelectAudioSource && !isStartingThis && (
+                  <select
+                    id="meeting-audio-source"
+                    aria-label="收听音源"
+                    value={nativeState?.audioSource || 'system'}
+                    disabled={nativeState ? !nativeState.canSelectSource : false}
+                    title={
+                      nativeState && !nativeState.canSelectSource
+                        ? '其他会议正在收音，暂停后可切换音源'
+                        : '切换收听音源'
+                    }
+                    onChange={(e) => props.onSelectAudioSource?.(e.target.value as AudioSourceKind)}
+                    className="mac-select !h-8 !rounded-[8px] !pl-2.5 !pr-7 !text-[12.5px] !bg-[position:right_7px_center]"
+                  >
+                    <option value="system">电脑声音</option>
+                    <option value="microphone">麦克风</option>
+                    <option value="both">电脑声音＋麦克风</option>
+                  </select>
+                )}
+                <button
+                  type="button"
+                  disabled={!canClickStart}
+                  onClick={props.onStartListening}
+                  className="mac-btn-primary"
+                >
+                  <Play className="w-3.5 h-3.5" />
+                  <span>{startButtonLabel}</span>
+                </button>
+              </>
             )
           )}
 
@@ -808,28 +856,46 @@ export function MeetingView(props: MeetingViewProps) {
             </summary>
             <ul className="mt-2 space-y-1.5 text-[var(--body-ink)]">
               {speechGaps.map((gap, idx) => {
+                const startMs = gap.start_ms ?? gap.audio_start_ms
+                const endMs = gap.end_ms ?? gap.audio_end_ms
+                const hasRange = typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
+                const durationSec = hasRange ? Math.max(0.1, (endMs - startMs) / 1000) : null
+                const range = hasRange
+                  ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
+                  : ''
                 const reasonText =
-                  (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
-                  gap.reason ||
-                  gap.detail ||
-                  '语音识别短暂中断'
-                const range =
-                  typeof gap.audio_start_ms === 'number' && typeof gap.audio_end_ms === 'number'
-                    ? `${audioTime(gap.audio_start_ms)} - ${audioTime(gap.audio_end_ms)}`
-                    : ''
+                  (gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
+                    ? '暂停或停止收听时，末尾音频尚未完成实时转写'
+                    : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
+                      gap.reason ||
+                      gap.detail ||
+                      '语音识别短暂中断')
+                const formattedCauses = (gap.causes ?? [])
+                  .map(formatSpeechGapCause)
+                  .filter(Boolean)
+                const recordingId =
+                  gap.recording_id ||
+                  (gap.capture_epoch && gap.source
+                    ? (meeting.recordings ?? []).find(
+                        (r) =>
+                          r.epoch === gap.capture_epoch &&
+                          r.source === gap.source &&
+                          (r.state === 'saved' || r.state === 'partial'),
+                      )?.id
+                    : undefined)
                 return (
-                  <li key={gap.id || idx} className="flex flex-wrap items-center justify-between gap-2">
+                  <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
                     <span>
                       {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
                       {range ? `${range} · ` : ''}
                       {reasonText}
-                      {gap.causes?.length ? `（${gap.causes.join(' → ')}）` : ''}
+                      {formattedCauses.length > 0 ? `（${formattedCauses.join(' → ')}）` : ''}
                     </span>
-                    {gap.recording_id && nativeAvailable && (
+                    {recordingId && nativeAvailable && (
                       <button
                         type="button"
-                        onClick={() => props.onOpenRecording(gap.recording_id!)}
-                        className="text-[var(--accent-ink)] hover:underline font-medium"
+                        onClick={() => props.onOpenRecording(recordingId)}
+                        className="text-[var(--accent-ink)] hover:underline font-medium shrink-0 cursor-pointer"
                       >
                         打开原录音
                       </button>
@@ -838,10 +904,23 @@ export function MeetingView(props: MeetingViewProps) {
                 )
               })}
             </ul>
-            <div className="mt-2 flex items-center gap-3 text-[12px]">
-              <button type="button" onClick={props.onOpenAudioSettings} className="text-[var(--accent-ink)] hover:underline">
-                检查语音设置
+            <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
+              <button
+                type="button"
+                onClick={() => props.onMeetingTabChange('files')}
+                className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+              >
+                前往「会议文件」查看或重新转写录音
               </button>
+              {hasSpeechServiceError && (
+                <button
+                  type="button"
+                  onClick={props.onOpenAudioSettings}
+                  className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                >
+                  检查语音设置
+                </button>
+              )}
             </div>
           </details>
         )}
@@ -895,55 +974,82 @@ export function MeetingView(props: MeetingViewProps) {
               有 {detectionTasks.length} 条问题识别待核查
             </summary>
             <div className="mt-2 space-y-2">
-              {detectionTasks.map((task) => (
-                <div
-                  key={task.id}
-                  className="rounded-lg bg-[var(--surface)]/80 border border-[var(--line)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="min-w-0">
-                    <div className="text-[var(--text)] font-medium">
-                      {task.summary || task.question_title || '待核查识别片段'}
+              {detectionTasks.map((task) => {
+                const isTaskRunning = task.state === 'pending' || task.state === 'running'
+                const isThisRetrying = detectionBusy === `${task.id}:retry` || isTaskRunning
+                const isThisDismissing = detectionBusy === `${task.id}:dismiss`
+                const issueSummary = formatDetectionIssues(task.issues) || task.reason || ''
+                const locateSegmentId = task.segment_id || task.source_refs?.[0]?.segment_id || ''
+                const title =
+                  task.summary ||
+                  task.question_title ||
+                  task.proposal_title ||
+                  task.proposal_titles?.[0] ||
+                  '待核查识别片段'
+                return (
+                  <div
+                    key={task.id}
+                    className="rounded-lg bg-[var(--surface)]/80 border border-[var(--line)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                  >
+                    <div className="min-w-0 flex-1 space-y-0.5">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-[var(--text)] font-medium">{title}</span>
+                        {isTaskRunning ? (
+                          <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
+                            重试中…
+                          </span>
+                        ) : (
+                          typeof task.attempts === 'number' &&
+                          task.attempts > 1 && (
+                            <span className="inline-flex items-center rounded-full bg-[var(--panel)] border border-[var(--line)] px-2 py-0.5 text-[11px] text-[var(--muted)] mono-num">
+                              已尝试 {task.attempts} 次
+                            </span>
+                          )
+                        )}
+                      </div>
+                      {issueSummary && (
+                        <div className="text-[12px] text-[var(--muted)]">{issueSummary}</div>
+                      )}
                     </div>
-                    {task.reason && <div className="text-[12px] text-[var(--muted)]">{task.reason}</div>}
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0 text-[12px]">
-                    {task.question_id && (
+                    <div className="flex items-center gap-2.5 shrink-0 text-[12px]">
+                      {task.question_id && (
+                        <button
+                          type="button"
+                          onClick={() => props.onSelectQuestion(task.question_id!)}
+                          className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                        >
+                          查看相关问题
+                        </button>
+                      )}
+                      {locateSegmentId && (
+                        <button
+                          type="button"
+                          onClick={() => props.onLocateSegment(locateSegmentId)}
+                          className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                        >
+                          定位转写
+                        </button>
+                      )}
                       <button
                         type="button"
-                        onClick={() => props.onSelectQuestion(task.question_id!)}
-                        className="text-[var(--accent-ink)] hover:underline"
+                        disabled={detectionBusy !== null || isTaskRunning}
+                        onClick={() => void handleDetectionAction(task.id, 'retry')}
+                        className="text-[var(--accent-ink)] hover:underline disabled:opacity-50 disabled:no-underline cursor-pointer disabled:cursor-default"
                       >
-                        查看相关问题
+                        {isThisRetrying ? '重试中…' : '重试'}
                       </button>
-                    )}
-                    {task.segment_id && (
                       <button
                         type="button"
-                        onClick={() => props.onLocateSegment(task.segment_id!)}
-                        className="text-[var(--body-ink)] hover:underline"
+                        disabled={detectionBusy !== null || isTaskRunning}
+                        onClick={() => void handleDetectionAction(task.id, 'dismiss')}
+                        className="text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
                       >
-                        定位转写
+                        {isThisDismissing ? '处理中…' : '忽略'}
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={detectionBusy !== null}
-                      onClick={() => void handleDetectionAction(task.id, 'retry')}
-                      className="text-[var(--accent-ink)] hover:underline disabled:opacity-50"
-                    >
-                      重试
-                    </button>
-                    <button
-                      type="button"
-                      disabled={detectionBusy !== null}
-                      onClick={() => void handleDetectionAction(task.id, 'dismiss')}
-                      className="text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50"
-                    >
-                      忽略
-                    </button>
+                    </div>
                   </div>
-                </div>
-              ))}
+                )
+              })}
             </div>
           </details>
         )}
@@ -1045,10 +1151,12 @@ export function MeetingView(props: MeetingViewProps) {
               loadingOlder={loadingOlder}
               followLatest={followLatest}
               focusedSegmentId={focusedSegmentId}
+              focusRequestSeq={focusRequestSeq}
               selectedQuestionId={selectedQuestionId}
               isListening={isListeningThis}
               isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
               onFollowLatestChange={props.onFollowLatestChange}
+              onClearFocusedSegment={props.onClearFocusedSegment}
               onLoadOlder={props.onLoadOlderSegments}
               onReturnToLatest={props.onReturnToLatestSegments}
               onInspectSegment={props.onInspectSegment}

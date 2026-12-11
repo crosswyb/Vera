@@ -7,6 +7,7 @@ import { Sidebar } from '../components/layout/Sidebar'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
+import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
@@ -1482,5 +1483,695 @@ describe('VeraChatView ask protocol and rendering', () => {
     expect(await screen.findByText('授权已变更，请重新提问')).toBeInTheDocument()
     expect(screen.queryByText('发送往期会议摘录前请确认授权')).not.toBeInTheDocument()
     expect(sessionCalls).toEqual([])
+  })
+})
+
+describe('MemorySettingsTab in-place entry editing', () => {
+  it('prefills entry fields in place, shows live change feedback, and PATCHes with expected_version and null effective_on', async () => {
+    const patchCalls: Array<{ path: string; body: Record<string, unknown> }> = []
+    let currentEntry = {
+      id: 'mem-1',
+      kind: 'term',
+      subject: '示例平台',
+      key: '核心定位与演进',
+      scope: '产品定位',
+      text: '平台本质是协作引擎，原句里有识别错字。',
+      aliases: ['协作引擎'],
+      effective_on: null as string | null,
+      pinned: false,
+      origin: 'learned',
+      status: 'ready',
+      version: 3,
+      source_meeting_id: 'wb-1',
+      source_meeting_title: '季度评审会',
+    }
+
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (path === '/live/v2/settings/business-memory' && (!opts?.method || opts.method === 'GET')) {
+        return {
+          enabled: true,
+          recipient: { recipient_id: 'r-1', label: 'test-model' },
+          entries: [currentEntry],
+          sources: [{ meeting_id: 'wb-1', title: '季度评审会', excluded: false }],
+        }
+      }
+      if (path === '/live/v2/settings/memory/history') {
+        return { recipient: { recipient_id: 'r-1', label: 'test-model' }, meetings: [] }
+      }
+      if (path === '/live/v2/settings/business-memory/entries/mem-1' && opts?.method === 'PATCH') {
+        const body = opts.body ?? {}
+        patchCalls.push({ path, body })
+        currentEntry = {
+          ...currentEntry,
+          kind: String(body.kind),
+          subject: String(body.subject),
+          key: String(body.key),
+          scope: String(body.scope ?? ''),
+          text: String(body.text),
+          aliases: (body.aliases as string[]) ?? [],
+          effective_on: (body.effective_on as string | null) ?? null,
+          pinned: Boolean(body.pinned),
+          origin: 'corrected',
+          version: currentEntry.version + 1,
+        }
+        return {
+          enabled: true,
+          recipient: { recipient_id: 'r-1', label: 'test-model' },
+          entries: [currentEntry],
+          sources: [{ meeting_id: 'wb-1', title: '季度评审会', excluded: false }],
+        }
+      }
+      return {}
+    })
+
+    render(
+      <MemorySettingsTab
+        api={api as never}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /查看全部记忆/ }))
+    fireEvent.click(await screen.findByRole('button', { name: '编辑' }))
+
+    const textArea = screen.getByLabelText('记忆内容') as HTMLTextAreaElement
+    expect(textArea.value).toBe('平台本质是协作引擎，原句里有识别错字。')
+    expect(screen.getByText('尚未修改内容')).toBeInTheDocument()
+    const saveBtn = screen.getByRole('button', { name: '保存修改' }) as HTMLButtonElement
+    expect(saveBtn.disabled).toBe(true)
+
+    fireEvent.change(textArea, {
+      target: { value: '平台本质是协作引擎，已修正识别错字。' },
+    })
+    expect(screen.getByText('已修改 1 项：内容')).toBeInTheDocument()
+    expect(saveBtn.disabled).toBe(false)
+
+    // Restore works in place
+    fireEvent.click(screen.getByRole('button', { name: '还原改动' }))
+    expect(textArea.value).toBe('平台本质是协作引擎，原句里有识别错字。')
+    expect(saveBtn.disabled).toBe(true)
+
+    // Edit again and submit
+    fireEvent.change(textArea, {
+      target: { value: '平台本质是协作引擎，已修正识别错字。' },
+    })
+    fireEvent.click(saveBtn)
+
+    await waitFor(() => expect(patchCalls).toHaveLength(1))
+    expect(patchCalls[0]).toEqual({
+      path: '/live/v2/settings/business-memory/entries/mem-1',
+      body: {
+        kind: 'term',
+        subject: '示例平台',
+        key: '核心定位与演进',
+        scope: '产品定位',
+        aliases: ['协作引擎'],
+        effective_on: null,
+        text: '平台本质是协作引擎，已修正识别错字。',
+        pinned: false,
+        expected_version: 3,
+      },
+    })
+
+    expect(await screen.findByText('已人工修订')).toBeInTheDocument()
+    expect(screen.getAllByText('平台本质是协作引擎，已修正识别错字。').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('keeps draft on 409 conflict error, cancels on Escape, and hides edit on forgotten entries', async () => {
+    const entries = [
+      {
+        id: 'mem-1',
+        kind: 'rule',
+        subject: '项目A',
+        key: '发布规则',
+        text: '发布前必须通过全部本地门禁校验。',
+        aliases: [],
+        effective_on: '2026-12-01',
+        pinned: true,
+        origin: 'learned',
+        status: 'ready',
+        version: 2,
+      },
+      {
+        id: 'mem-2',
+        kind: 'term',
+        subject: '项目B',
+        key: '已忘条目',
+        text: '',
+        aliases: [],
+        effective_on: null,
+        pinned: false,
+        origin: 'learned',
+        status: 'forgotten',
+        version: 1,
+      },
+    ]
+
+    const api = vi.fn(async (path: string, opts?: { method?: string }) => {
+      if (path === '/live/v2/settings/business-memory') {
+        return { enabled: true, entries, sources: [] }
+      }
+      if (path === '/live/v2/settings/memory/history') {
+        return { meetings: [] }
+      }
+      if (opts?.method === 'PATCH') {
+        throw new Error('记忆已有新版本，请刷新后再修改')
+      }
+      return {}
+    })
+
+    render(
+      <MemorySettingsTab
+        api={api as never}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    // Jump straight into edit from home preview card
+    fireEvent.click(await screen.findByRole('button', { name: '编辑 项目A · 发布规则' }))
+    const textArea = await screen.findByLabelText('记忆内容') as HTMLTextAreaElement
+    fireEvent.change(textArea, { target: { value: '发布前必须通过门禁与隐私扫描。' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修改' }))
+
+    // Draft and error stay visible so user edits are not lost
+    expect(await screen.findByText('记忆已有新版本，请刷新后再修改')).toBeInTheDocument()
+    expect((screen.getByLabelText('记忆内容') as HTMLTextAreaElement).value).toBe('发布前必须通过门禁与隐私扫描。')
+
+    // Escape closes inline editor cleanly
+    fireEvent.keyDown(screen.getByLabelText('记忆内容'), { key: 'Escape' })
+    expect(screen.queryByLabelText('记忆内容')).not.toBeInTheDocument()
+
+    // Forgotten entry does not expose edit button
+    fireEvent.click(screen.getByRole('button', { name: /项目B · 已忘条目/ }))
+    expect(screen.queryByRole('button', { name: '编辑' })).not.toBeInTheDocument()
+  })
+
+  it('displays backend sources[] meeting titles with transcript/summary jump links and filters by source meeting', async () => {
+    const onOpenTranscriptSource = vi.fn()
+    const onOpenSummaryRevision = vi.fn()
+    const entries = [
+      {
+        id: 'mem-src-1',
+        kind: 'rule',
+        subject: '交付口径',
+        key: '验收规范',
+        text: '项目验收前需先提交结构说明文档。',
+        origin: 'learned',
+        status: 'ready',
+        version: 1,
+        meeting_id: null,
+        sources: [
+          { meeting_id: 'wb-m1', title: '架构评审会', segment_id: 'seg-10' },
+          { meeting_id: 'wb-m2', title: '交付复盘会', summary_anchor: 'minutes-abcdef1234567890abcdef12' },
+        ],
+      },
+      {
+        id: 'mem-src-2',
+        kind: 'term',
+        subject: '其他项目',
+        key: '独立术语',
+        text: '仅在另一场会议出现的术语定义。',
+        origin: 'learned',
+        status: 'ready',
+        version: 1,
+        meeting_id: null,
+        sources: [{ meeting_id: 'wb-m2', title: '交付复盘会', segment_id: 'seg-22' }],
+      },
+    ]
+
+    const api = vi.fn(async (path: string) => {
+      if (path === '/live/v2/settings/business-memory') {
+        return {
+          enabled: true,
+          entries,
+          sources: [
+            { meeting_id: 'wb-m1', title: '架构评审会', excluded: false },
+            { meeting_id: 'wb-m2', title: '交付复盘会', excluded: false },
+          ],
+        }
+      }
+      if (path === '/live/v2/settings/memory/history') {
+        return { meetings: [] }
+      }
+      return {}
+    })
+
+    render(
+      <MemorySettingsTab
+        api={api as never}
+        onOpenTranscriptSource={onOpenTranscriptSource}
+        onOpenSummaryRevision={onOpenSummaryRevision}
+      />,
+    )
+
+    fireEvent.click(await screen.findByRole('button', { name: /查看全部记忆/ }))
+    expect(screen.getByText('来源：架构评审会')).toBeInTheDocument()
+    expect(screen.getByText('来源：交付复盘会')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '查看原话' }))
+    expect(onOpenTranscriptSource).toHaveBeenCalledWith('wb-m1', 'seg-10')
+
+    fireEvent.click(screen.getByRole('button', { name: '查看纪要修订' }))
+    expect(onOpenSummaryRevision).toHaveBeenCalledWith('wb-m2', 'minutes-abcdef1234567890abcdef12')
+
+    // Filtering by source meeting uses sources[].meeting_id
+    const meetingFilter = screen.getByDisplayValue('全部来源会议') as HTMLSelectElement
+    fireEvent.change(meetingFilter, { target: { value: 'wb-m1' } })
+    expect(screen.getByText('匹配 1 / 2 条')).toBeInTheDocument()
+  })
+})
+
+describe('TranscriptPane focus scroll-lock and follow-latest behavior', () => {
+  it('scrolls to a focused segment only once across live segment updates, clears focus when re-enabling followLatest, and pauses followLatest on wheel-up', () => {
+    const prevCss = globalThis.CSS
+    if (!globalThis.CSS || typeof globalThis.CSS.escape !== 'function') {
+      ;(globalThis as unknown as { CSS: { escape: (v: string) => string } }).CSS = {
+        escape: (v: string) => v.replace(/[^\w-]/g, '\\$&'),
+      }
+    }
+    const scrollIntoViewMock = vi.fn()
+    const prevScrollIntoView = Element.prototype.scrollIntoView
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+
+    try {
+      const meeting: MeetingRecord = { id: 'm-1', title: '例会', state: 'active' }
+      const seg1 = { segment_id: 'seg-1', source: 'system', text: '第一段历史发言', revision: 1 }
+      const seg2 = { segment_id: 'seg-2', source: 'system', text: '第二段实时发言', revision: 1 }
+      const seg3 = { segment_id: 'seg-3', source: 'system', text: '第三段新增发言', revision: 1 }
+      const onFollowLatestChange = vi.fn()
+      const onClearFocusedSegment = vi.fn()
+
+      const { rerender } = render(
+        <TranscriptPane
+          meeting={meeting}
+          effectiveTheme="light"
+          segments={[seg1, seg2]}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest={false}
+          focusedSegmentId="seg-1"
+          focusRequestSeq={1}
+          selectedQuestionId={null}
+          isListening={true}
+          onFollowLatestChange={onFollowLatestChange}
+          onClearFocusedSegment={onClearFocusedSegment}
+          onLoadOlder={vi.fn()}
+          onReturnToLatest={vi.fn()}
+          onInspectSegment={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          onAddUtterance={vi.fn(async () => {})}
+          onOpenQuestionFromComposer={vi.fn()}
+        />,
+      )
+
+      // Initial focus scrolls once
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
+
+      // New live transcript arrives -> must NOT yank user back to seg-1
+      rerender(
+        <TranscriptPane
+          meeting={meeting}
+          effectiveTheme="light"
+          segments={[seg1, seg2, seg3]}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest={false}
+          focusedSegmentId="seg-1"
+          focusRequestSeq={1}
+          selectedQuestionId={null}
+          isListening={true}
+          onFollowLatestChange={onFollowLatestChange}
+          onClearFocusedSegment={onClearFocusedSegment}
+          onLoadOlder={vi.fn()}
+          onReturnToLatest={vi.fn()}
+          onInspectSegment={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          onAddUtterance={vi.fn(async () => {})}
+          onOpenQuestionFromComposer={vi.fn()}
+        />,
+      )
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(1)
+
+      // Re-locating the same segment increments focusRequestSeq -> scrolls once more
+      rerender(
+        <TranscriptPane
+          meeting={meeting}
+          effectiveTheme="light"
+          segments={[seg1, seg2, seg3]}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest={false}
+          focusedSegmentId="seg-1"
+          focusRequestSeq={2}
+          selectedQuestionId={null}
+          isListening={true}
+          onFollowLatestChange={onFollowLatestChange}
+          onClearFocusedSegment={onClearFocusedSegment}
+          onLoadOlder={vi.fn()}
+          onReturnToLatest={vi.fn()}
+          onInspectSegment={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          onAddUtterance={vi.fn(async () => {})}
+          onOpenQuestionFromComposer={vi.fn()}
+        />,
+      )
+      expect(scrollIntoViewMock).toHaveBeenCalledTimes(2)
+
+      // Checking "跟随最新" clears focusedSegmentId and turns followLatest back on
+      fireEvent.click(screen.getByRole('checkbox', { name: '跟随最新' }))
+      expect(onClearFocusedSegment).toHaveBeenCalledTimes(1)
+      expect(onFollowLatestChange).toHaveBeenCalledWith(true)
+
+      // While followLatest is active, wheeling up pauses followLatest
+      rerender(
+        <TranscriptPane
+          meeting={meeting}
+          effectiveTheme="light"
+          segments={[seg1, seg2, seg3]}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest={true}
+          focusedSegmentId={null}
+          focusRequestSeq={2}
+          selectedQuestionId={null}
+          isListening={true}
+          onFollowLatestChange={onFollowLatestChange}
+          onClearFocusedSegment={onClearFocusedSegment}
+          onLoadOlder={vi.fn()}
+          onReturnToLatest={vi.fn()}
+          onInspectSegment={vi.fn()}
+          onSelectQuestion={vi.fn()}
+          onAddUtterance={vi.fn(async () => {})}
+          onOpenQuestionFromComposer={vi.fn()}
+        />,
+      )
+      fireEvent.wheel(screen.getByLabelText('会议发言与查证便签'), { deltaY: -120 })
+      expect(onFollowLatestChange).toHaveBeenLastCalledWith(false)
+    } finally {
+      Element.prototype.scrollIntoView = prevScrollIntoView
+      if (prevCss !== undefined) {
+        globalThis.CSS = prevCss
+      }
+    }
+  })
+})
+
+describe('MeetingView inline audio source switching while paused', () => {
+  it('shows audio source switcher beside Start Listening when paused, updates source, disables when another meeting records, and hides while listening', () => {
+    const onSelectAudioSource = vi.fn()
+    const baseMeeting: MeetingRecord = { id: 'm-live-1', title: '产品周例会', state: 'active' }
+    const baseProps = {
+      snapshot: { meeting: baseMeeting, segments: [], questions: [], documents: [] },
+      loading: false,
+      effectiveTheme: 'light' as const,
+      isOwner: true,
+      nativeAvailable: true,
+      layout: 'b' as const,
+      serverOffsetMs: 0,
+      nowMs: 1_765_000_800_000,
+      meetingTab: 'transcript' as const,
+      detailTab: 'answer' as const,
+      queueFilter: 'all' as const,
+      selectedQuestionId: null,
+      selectedDocContent: null,
+      selectedDocLoading: false,
+      summaryContent: null,
+      summaryLoading: false,
+      filePreviewKind: null,
+      filePreviewContent: null,
+      filePreviewLoading: false,
+      segments: [],
+      hasMoreOlder: false,
+      showingOlderPage: false,
+      loadingOlder: false,
+      followLatest: true,
+      focusedSegmentId: null,
+      fullSearchOpen: false,
+      searchQuery: '',
+      searchFilter: 'all' as const,
+      searchResult: null,
+      searchLoading: false,
+      syncStatus: '已同步',
+      onMeetingTabChange: vi.fn(),
+      onDetailTabChange: vi.fn(),
+      onQueueFilterChange: vi.fn(),
+      onSelectQuestion: vi.fn(),
+      onFollowLatestChange: vi.fn(),
+      onLoadOlderSegments: vi.fn(),
+      onReturnToLatestSegments: vi.fn(),
+      onInspectSegment: vi.fn(),
+      onInspectSegmentById: vi.fn(),
+      onLocateSegment: vi.fn(),
+      onAddUtterance: vi.fn(async () => {}),
+      onOpenQuestionDialog: vi.fn(),
+      onOpenPublicQueryDialog: vi.fn(),
+      onQuestionAction: vi.fn(async () => {}),
+      onMemoryEntryAction: vi.fn(async () => {}),
+      onSelectAudioSource,
+      onStartListening: vi.fn(),
+      onStopListening: vi.fn(),
+      onToggleResearchAutomation: vi.fn(async () => {}),
+      onRetryCoordinator: vi.fn(async () => {}),
+      onDetectionTaskAction: vi.fn(async () => {}),
+      onRunDemo: vi.fn(async () => {}),
+      onRevokeSpeech: vi.fn(async () => {}),
+      onOpenPermissionsDialog: vi.fn(),
+      onOpenMeetingInfoDialog: vi.fn(),
+      onOpenActivityDialog: vi.fn(),
+      onOpenEndMeetingDialog: vi.fn(),
+      onOpenSummaryRevisionDialog: vi.fn(),
+      onOpenSummaryFeedbackDialog: vi.fn(),
+      onOpenMeetingFolder: vi.fn(),
+      onOpenAudioSettings: vi.fn(),
+      onOpenSettings: vi.fn(),
+      onOpenFilePreview: vi.fn(async () => {}),
+      onCloseFilePreview: vi.fn(),
+      onDownloadTranscript: vi.fn(async () => {}),
+      onRetryArchive: vi.fn(async () => {}),
+      onRegenerateSummary: vi.fn(async () => {}),
+      onMergeAudio: vi.fn(async () => {}),
+      onOpenRecording: vi.fn(),
+      onRetranscribeRecording: vi.fn(),
+      onContinueImport: vi.fn(),
+      onRestartImport: vi.fn(),
+      onSearchFilterChange: vi.fn(),
+      onLoadMoreSearch: vi.fn(),
+      onCloseFullSearch: vi.fn(),
+    }
+
+    const { rerender } = render(
+      <MeetingView
+        {...baseProps}
+        nativeState={{
+          ready: true,
+          captureState: 'idle',
+          audioSource: 'system',
+          canSelectSource: true,
+          canStart: true,
+        }}
+      />,
+    )
+
+    const select = screen.getByLabelText('收听音源') as HTMLSelectElement
+    expect(select.value).toBe('system')
+    expect(select.disabled).toBe(false)
+
+    fireEvent.change(select, { target: { value: 'both' } })
+    expect(onSelectAudioSource).toHaveBeenCalledWith('both')
+
+    // Disabled when another meeting is recording (canSelectSource: false)
+    rerender(
+      <MeetingView
+        {...baseProps}
+        nativeState={{
+          ready: true,
+          captureState: 'listening',
+          meetingId: 'm-other',
+          audioSource: 'system',
+          canSelectSource: false,
+          canStart: false,
+        }}
+      />,
+    )
+    expect((screen.getByLabelText('收听音源') as HTMLSelectElement).disabled).toBe(true)
+
+    // Hidden while this meeting is actively listening
+    rerender(
+      <MeetingView
+        {...baseProps}
+        nativeState={{
+          ready: true,
+          captureState: 'listening',
+          meetingId: 'm-live-1',
+          audioSource: 'both',
+          canSelectSource: false,
+          canStart: false,
+        }}
+      />,
+    )
+    expect(screen.queryByLabelText('收听音源')).not.toBeInTheDocument()
+  })
+
+  it('renders detection task issues, attempts, locate link, retrying state, and filters benign sub-second stop-tail speech gaps', () => {
+    const onLocateSegment = vi.fn()
+    const onOpenRecording = vi.fn()
+    const onMeetingTabChange = vi.fn()
+    const baseMeeting: MeetingRecord = {
+      id: 'm-live-2',
+      title: '评审例会',
+      state: 'active',
+      recordings: [
+        { id: 'ep-1:system', epoch: 'ep-1', source: 'system', state: 'partial', duration_ms: 55181 },
+      ],
+    }
+
+    render(
+      <MeetingView
+        snapshot={{
+          meeting: baseMeeting,
+          segments: [],
+          questions: [],
+          documents: [],
+          speech_gaps: [
+            {
+              capture_epoch: 'ep-1',
+              source: 'system',
+              start_ms: 49698,
+              end_ms: 55181,
+              code: 'speech_finalization_interrupted',
+            },
+            {
+              capture_epoch: 'ep-2',
+              source: 'system',
+              start_ms: 1094144,
+              end_ms: 1094507,
+              code: 'speech_finalization_interrupted',
+            },
+          ],
+          detection_tasks: [
+            {
+              id: 'dt-1',
+              kind: 'correction',
+              state: 'needs_review',
+              attempts: 2,
+              issues: [{ field: 'actions.0.public_query', code: 'correction_changed_intent' }],
+              source_refs: [{ segment_id: 'seg-99', revision: 2 }],
+              question_id: 'q-1',
+              question_title: '测试框架搭建方式',
+            },
+            {
+              id: 'dt-2',
+              kind: 'correction',
+              state: 'pending',
+              attempts: 2,
+              issues: [],
+              source_refs: [],
+              question_title: '正在重试的任务',
+            },
+          ],
+        }}
+        loading={false}
+        effectiveTheme="light"
+        isOwner={true}
+        nativeAvailable={true}
+        nativeState={{ ready: true, captureState: 'idle', audioSource: 'system', canSelectSource: true, canStart: true }}
+        layout="b"
+        serverOffsetMs={0}
+        nowMs={1_765_000_800_000}
+        meetingTab="transcript"
+        detailTab="answer"
+        queueFilter="all"
+        selectedQuestionId={null}
+        selectedDocContent={null}
+        selectedDocLoading={false}
+        summaryContent={null}
+        summaryLoading={false}
+        filePreviewKind={null}
+        filePreviewContent={null}
+        filePreviewLoading={false}
+        segments={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest={true}
+        focusedSegmentId={null}
+        fullSearchOpen={false}
+        searchQuery=""
+        searchFilter="all"
+        searchResult={null}
+        searchLoading={false}
+        syncStatus="已同步"
+        onMeetingTabChange={onMeetingTabChange}
+        onDetailTabChange={vi.fn()}
+        onQueueFilterChange={vi.fn()}
+        onSelectQuestion={vi.fn()}
+        onFollowLatestChange={vi.fn()}
+        onLoadOlderSegments={vi.fn()}
+        onReturnToLatestSegments={vi.fn()}
+        onInspectSegment={vi.fn()}
+        onInspectSegmentById={vi.fn()}
+        onLocateSegment={onLocateSegment}
+        onAddUtterance={vi.fn(async () => {})}
+        onOpenQuestionDialog={vi.fn()}
+        onOpenPublicQueryDialog={vi.fn()}
+        onQuestionAction={vi.fn(async () => {})}
+        onMemoryEntryAction={vi.fn(async () => {})}
+        onStartListening={vi.fn()}
+        onStopListening={vi.fn()}
+        onToggleResearchAutomation={vi.fn(async () => {})}
+        onRetryCoordinator={vi.fn(async () => {})}
+        onDetectionTaskAction={vi.fn(async () => {})}
+        onRunDemo={vi.fn(async () => {})}
+        onRevokeSpeech={vi.fn(async () => {})}
+        onOpenPermissionsDialog={vi.fn()}
+        onOpenMeetingInfoDialog={vi.fn()}
+        onOpenActivityDialog={vi.fn()}
+        onOpenEndMeetingDialog={vi.fn()}
+        onOpenSummaryRevisionDialog={vi.fn()}
+        onOpenSummaryFeedbackDialog={vi.fn()}
+        onOpenMeetingFolder={vi.fn()}
+        onOpenAudioSettings={vi.fn()}
+        onOpenSettings={vi.fn()}
+        onOpenFilePreview={vi.fn(async () => {})}
+        onCloseFilePreview={vi.fn()}
+        onDownloadTranscript={vi.fn(async () => {})}
+        onRetryArchive={vi.fn(async () => {})}
+        onRegenerateSummary={vi.fn(async () => {})}
+        onMergeAudio={vi.fn(async () => {})}
+        onOpenRecording={onOpenRecording}
+        onRetranscribeRecording={vi.fn()}
+        onContinueImport={vi.fn()}
+        onRestartImport={vi.fn()}
+        onSearchFilterChange={vi.fn()}
+        onLoadMoreSearch={vi.fn()}
+        onCloseFullSearch={vi.fn()}
+      />,
+    )
+
+    // Benign 0.36s stop-tail gap is filtered out, leaving only the 5.5s gap with real range & recording button
+    expect(screen.getByText(/有 1 段音频未能完成实时转写/)).toBeInTheDocument()
+    expect(screen.getByText(/00:49 - 00:55（约 5\.5 秒）/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '打开原录音' }))
+    expect(onOpenRecording).toHaveBeenCalledWith('ep-1:system')
+    fireEvent.click(screen.getByRole('button', { name: '前往「会议文件」查看或重新转写录音' }))
+    expect(onMeetingTabChange).toHaveBeenCalledWith('files')
+
+    // Detection task shows translated issue, attempt count, locate link, and retrying badge/disabled button
+    expect(screen.getByText('已尝试 2 次')).toBeInTheDocument()
+    expect(screen.getByText(/模型改动了原有查证方向，已被保护拦截/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '定位转写' }))
+    expect(onLocateSegment).toHaveBeenCalledWith('seg-99')
+    const retryingButtons = screen.getAllByRole('button', { name: '重试中…' }) as HTMLButtonElement[]
+    expect(retryingButtons[0].disabled).toBe(true)
   })
 })

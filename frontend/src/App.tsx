@@ -257,6 +257,7 @@ export function App() {
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [followLatest, setFollowLatest] = useState(true)
   const [focusedSegmentId, setFocusedSegmentId] = useState<string | null>(null)
+  const [focusRequestSeq, setFocusRequestSeq] = useState(0)
 
   // Documents & summary preview cache
   const [docContentCache, setDocContentCache] = useState<Record<string, string>>({})
@@ -1129,9 +1130,11 @@ export function App() {
     const audioSource = nativeState?.audioSource || 'system'
     const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
     const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    const authorizedSources = snapshot?.meeting.speech_authorization?.sources ?? []
     const alreadyAuthorized = Boolean(
       snapshot?.meeting.speech_authorization?.authorized &&
-        !snapshot.meeting.speech_authorization.revoked,
+        !snapshot.meeting.speech_authorization.revoked &&
+        (!authorizedSources.length || sources.every((s) => authorizedSources.includes(s))),
     )
     if (scope.requiresConsent && !alreadyAuthorized) {
       setSpeechConsentState({
@@ -1281,6 +1284,10 @@ export function App() {
   const needsFallbackSelectedOption =
     Boolean(activeMeetingId) && !knownMeetings.some((m) => m.id === activeMeetingId)
 
+  const handleSelectAudioSource = (src: AudioSourceKind) => {
+    postNative({ action: 'setAudioSource', audioSource: src })
+  }
+
   return (
     <div
       id="workspace"
@@ -1345,6 +1352,7 @@ export function App() {
             setMeetingTab('transcript')
             setFollowLatest(false)
             setFocusedSegmentId(segId)
+            setFocusRequestSeq((n) => n + 1)
           }}
           onSelectSearchQuestion={(qid) => {
             setFullSearchOpen(false)
@@ -1360,7 +1368,7 @@ export function App() {
           onLayoutChange={handleLayoutChange}
           onToggleTheme={handleToggleTheme}
           onOpenUpdateSettings={() => navigateTo('settings', 'general')}
-          onSelectAudioSource={(src) => postNative({ action: 'setAudioSource', audioSource: src })}
+          onSelectAudioSource={handleSelectAudioSource}
         />
 
         <NativeRecoveryBanner nativeState={nativeState} />
@@ -1437,6 +1445,7 @@ export function App() {
               loadingOlder={loadingOlder}
               followLatest={followLatest}
               focusedSegmentId={focusedSegmentId}
+              focusRequestSeq={focusRequestSeq}
               fullSearchOpen={fullSearchOpen}
               searchQuery={searchQuery}
               searchFilter={searchFilter}
@@ -1454,7 +1463,17 @@ export function App() {
                 setSelectedQuestionId(qid)
                 if (qid) setDetailTab('answer')
               }}
-              onFollowLatestChange={setFollowLatest}
+              onFollowLatestChange={(next) => {
+                setFollowLatest(next)
+                if (next) {
+                  setFocusedSegmentId(null)
+                  if (showingOlderPage) {
+                    setShowingOlderPage(false)
+                    setOlderSegments([])
+                  }
+                }
+              }}
+              onClearFocusedSegment={() => setFocusedSegmentId(null)}
               onLoadOlderSegments={async () => {
                 if (!activeMeetingId || !nextBefore || loadingOlder) return
                 setLoadingOlder(true)
@@ -1499,6 +1518,7 @@ export function App() {
                 setMeetingTab('transcript')
                 setFollowLatest(false)
                 setFocusedSegmentId(sid)
+                setFocusRequestSeq((n) => n + 1)
               }}
               onAddUtterance={async (text) => {
                 if (!activeMeetingId) return
@@ -1546,6 +1566,7 @@ export function App() {
                   throw err
                 }
               }}
+              onSelectAudioSource={handleSelectAudioSource}
               onStartListening={handleStartListening}
               onStopListening={() => {
                 if (!activeMeetingId) return
@@ -1585,7 +1606,11 @@ export function App() {
                     `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/detection-tasks/${encodeURIComponent(taskId)}/${action}`,
                     { method: 'POST', body: {} },
                   )
+                  notify(action === 'retry' ? '已发起补充识别重试，稍后自动更新' : '已忽略该识别核查项')
                   await loadSnapshot(activeMeetingId, false)
+                  if (action === 'retry') {
+                    scheduleFastRefreshRef.current(1200)
+                  }
                 } catch (err) {
                   notify(err instanceof Error ? err.message : '处理识别恢复项失败')
                   throw err
@@ -1985,6 +2010,7 @@ export function App() {
           setMeetingTab('transcript')
           setFollowLatest(false)
           setFocusedSegmentId(sid)
+          setFocusRequestSeq((n) => n + 1)
         }}
         onCorrected={() => {
           notify('已保存原话更正')

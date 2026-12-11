@@ -1,4 +1,10 @@
-import type { MeetingRecord, RecordingInfo, TranscriptSegment } from './types'
+import type {
+  DetectionTaskIssue,
+  MeetingRecord,
+  RecordingInfo,
+  SpeechGapCause,
+  TranscriptSegment,
+} from './types'
 
 export const LOCAL_SPEECH_PROVIDERS = new Set(['apple_local', 'qwen_local'])
 
@@ -42,6 +48,51 @@ export const SPEECH_GAP_REASONS: Record<string, string> = {
   delivery_backlog: '转写记录积压，部分内容未能保存',
   delivery_incomplete: '部分转写未确认保存',
   connection: '语音服务连接中断',
+}
+
+export const DETECTION_ISSUE_LABELS: Record<string, string> = {
+  missing_intent: '模型未补全问题标题或查证意图，可直接打开原问题核对或忽略',
+  correction_changed_intent: '模型改动了原有查证方向，已被保护拦截；建议查看原问题或忽略',
+  context_stale: '关联问题或会议上下文已更新，建议查看最新问题或忽略',
+  question_version_stale: '关联问题版本已更新，请直接查看最新问题',
+  question_not_found: '关联问题已不存在，可直接忽略',
+  source_not_in_new_segment: '模型未定位到有效原话片段',
+  quote_id_not_found: '模型引用的原话编号不匹配',
+  quote_not_in_new_segment: '模型引用的原话与当前转写不一致',
+  missing_external_fact: '缺少外部查证要点，未能自动补充',
+  conflicting_target: '查证范围与目标冲突，建议手动核对',
+  overlapping_proposal: '与已有查证问题高度重叠，避免重复创建',
+  correction_count_mismatch: '模型返回数量不符合纠偏格式',
+  invalid_envelope: '模型返回结构不完整',
+  scan_incomplete: '单次识别条数达到上限，可重试补扫',
+  interrupted: '上次识别被中断，可点击重试恢复',
+  request_failed: '文字模型请求失败，请检查模型状态后重试',
+  timeout: '文字模型响应超时，可点击重试',
+}
+
+export function formatDetectionIssues(issues?: DetectionTaskIssue[]): string {
+  if (!issues || issues.length === 0) return ''
+  const parts: string[] = []
+  for (const issue of issues) {
+    const label =
+      (issue.code && DETECTION_ISSUE_LABELS[issue.code]) ||
+      issue.message ||
+      (issue.code ? `识别校验未通过（${issue.code}）` : '')
+    if (label && !parts.includes(label)) {
+      parts.push(label)
+    }
+  }
+  return parts.join('；')
+}
+
+export function formatSpeechGapCause(cause: string | SpeechGapCause): string {
+  if (typeof cause === 'string') return SPEECH_GAP_REASONS[cause] || cause
+  const codeText = cause.code ? SPEECH_GAP_REASONS[cause.code] || cause.code : ''
+  const detailText = cause.detail?.trim() || ''
+  if (codeText && detailText && !detailText.includes(codeText)) {
+    return `${codeText}：${detailText}`
+  }
+  return detailText || codeText || (cause.provider ? `${SPEECH_PROVIDER_LABELS[cause.provider] || cause.provider} 异常` : '')
 }
 
 export function safeURL(value?: string | null): URL | null {

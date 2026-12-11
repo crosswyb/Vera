@@ -333,26 +333,50 @@ export interface DocumentRecord {
   [key: string]: unknown
 }
 
+export interface DetectionTaskIssue {
+  field?: string
+  code?: string
+  message?: string
+}
+
 export interface DetectionTaskRecord {
   id: string
+  kind?: string
   state: string
+  attempts?: number
+  issues?: DetectionTaskIssue[]
+  source_refs?: Array<{ segment_id: string; revision?: number }>
   summary?: string
   reason?: string
+  proposal_title?: string
+  proposal_titles?: string[]
   question_id?: string
   question_title?: string
   segment_id?: string
+  audio_start_ms?: number
+  audio_end_ms?: number
   created_at?: number
   [key: string]: unknown
 }
 
+export interface SpeechGapCause {
+  provider?: string | null
+  code?: string | null
+  detail?: string | null
+}
+
 export interface SpeechGapRecord {
   id?: string
+  capture_epoch?: string
   source?: string
+  provider?: string
   reason?: string
   code?: string
   detail?: string
-  causes?: string[]
+  causes?: Array<string | SpeechGapCause>
   recording_id?: string
+  start_ms?: number
+  end_ms?: number
   audio_start_ms?: number
   audio_end_ms?: number
   occurred_at?: string | number
@@ -733,14 +757,27 @@ export interface BusinessMemoryEntry {
   text: string
   scope?: string
   aliases?: string[]
-  effective_on?: string
+  effective_on?: string | null
   pinned?: boolean
+  origin?: 'learned' | 'manual' | 'corrected' | string
   status?: string
   version?: number
+  meeting_id?: string | null
   source_meeting_id?: string
   source_meeting_title?: string
   source_segment_id?: string
   source_anchor?: string
+  sources?: Array<{
+    meeting_id?: string
+    title?: string
+    meeting_title?: string
+    segment_id?: string
+    summary_anchor?: string
+    revision?: number
+    occurred_at?: string | number
+    audio_start_ms?: number
+    [key: string]: unknown
+  }>
   updated_at?: number
   [key: string]: unknown
 }

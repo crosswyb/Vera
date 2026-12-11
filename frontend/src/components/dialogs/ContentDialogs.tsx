@@ -371,7 +371,7 @@ export function SummaryRevisionDialog({
             <SheetHeader
               icon={<PencilLine className="w-5 h-5" strokeWidth={1.75} />}
               title="修订纪要"
-              description="已预填当前段落内容，直接修改需要调整的字词；Vera 会将这段修订作为会后学习的依据。"
+              description="已预填当前段落内容，直接修改需要调整的字词；保存后将立即更新纪要正文，并作为会后学习的依据。"
               onClose={() => onOpenChange(false)}
             />
 

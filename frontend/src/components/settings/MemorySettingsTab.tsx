@@ -1,9 +1,145 @@
 import React, { useEffect, useState } from 'react'
-import { ArrowLeft, ChevronRight, Pause, Play, RefreshCw, Square, Trash2 } from 'lucide-react'
+import { ArrowLeft, ChevronRight, Pause, Pencil, Play, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import type { BusinessMemoryEntry, BusinessMemorySnapshot } from '../../lib/types'
 import { formatTime } from '../../lib/format'
 import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/BusinessMemoryConfirmDialog'
+
+type MemoryEntryKind = 'term' | 'rule' | 'verification'
+
+interface MemoryEditDraft {
+  id: string
+  version: number
+  pinned: boolean
+  kind: MemoryEntryKind
+  subject: string
+  key: string
+  scope: string
+  aliasesText: string
+  effective_on: string
+  text: string
+}
+
+const MEMORY_KIND_LABELS: Record<string, string> = {
+  term: '术语',
+  rule: '业务口径',
+  verification: '查证依据',
+}
+
+interface NormalizedMemorySource {
+  meeting_id: string
+  title: string
+  segment_id?: string
+  summary_anchor?: string
+}
+
+function getEntrySources(
+  entry: BusinessMemoryEntry,
+  meetingTitles?: Map<string, string>,
+): NormalizedMemorySource[] {
+  const out: NormalizedMemorySource[] = []
+  const seen = new Set<string>()
+  const push = (
+    meetingId?: string | null,
+    title?: string | null,
+    segmentId?: string | null,
+    summaryAnchor?: string | null,
+  ) => {
+    if (!meetingId) return
+    const key = `${meetingId}|${segmentId || ''}|${summaryAnchor || ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push({
+      meeting_id: meetingId,
+      title: (title && title.trim()) || meetingTitles?.get(meetingId) || meetingId,
+      segment_id: segmentId || undefined,
+      summary_anchor: summaryAnchor || undefined,
+    })
+  }
+  for (const src of entry.sources ?? []) {
+    push(src.meeting_id, src.title || src.meeting_title, src.segment_id, src.summary_anchor)
+  }
+  if (out.length === 0) {
+    push(
+      entry.source_meeting_id || entry.meeting_id,
+      entry.source_meeting_title,
+      entry.source_segment_id,
+      entry.source_anchor,
+    )
+  }
+  return out
+}
+
+function normalizeEntryKind(kind?: string): MemoryEntryKind {
+  if (kind === 'rule' || kind === 'verification') return kind
+  return 'term'
+}
+
+function parseAliasesInput(raw: string): string[] {
+  return Array.from(
+    new Set(
+      raw
+        .split(/[,，、]/)
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  )
+}
+
+function createDraftFromEntry(entry: BusinessMemoryEntry): MemoryEditDraft {
+  return {
+    id: entry.id,
+    version: entry.version ?? 1,
+    pinned: Boolean(entry.pinned),
+    kind: normalizeEntryKind(entry.kind),
+    subject: entry.subject ?? '',
+    key: entry.key ?? '',
+    scope: entry.scope ?? '',
+    aliasesText: (entry.aliases ?? []).join('，'),
+    effective_on: entry.effective_on ?? '',
+    text: entry.text ?? '',
+  }
+}
+
+function getChangedMemoryFields(entry: BusinessMemoryEntry, draft: MemoryEditDraft): string[] {
+  const changed: string[] = []
+  if (normalizeEntryKind(entry.kind) !== draft.kind) changed.push('分类')
+  if ((entry.subject ?? '').trim() !== draft.subject.trim()) changed.push('对象')
+  if ((entry.key ?? '').trim() !== draft.key.trim()) changed.push('名称')
+  if ((entry.scope ?? '').trim() !== draft.scope.trim()) changed.push('适用范围')
+  const origAliases = parseAliasesInput((entry.aliases ?? []).join(','))
+  const nextAliases = parseAliasesInput(draft.aliasesText)
+  if (origAliases.length !== nextAliases.length || origAliases.some((a, i) => a !== nextAliases[i])) {
+    changed.push('别名')
+  }
+  if ((entry.effective_on ?? '').trim() !== draft.effective_on.trim()) changed.push('生效日期')
+  if ((entry.text ?? '').trim() !== draft.text.trim()) changed.push('内容')
+  return changed
+}
+
+function validateMemoryDraft(draft: {
+  subject: string
+  key: string
+  scope: string
+  aliasesText: string
+  effective_on: string
+  text: string
+}): string | null {
+  const subject = draft.subject.trim()
+  const key = draft.key.trim()
+  const text = draft.text.trim()
+  const scope = draft.scope.trim()
+  const effectiveOn = draft.effective_on.trim()
+  const aliases = parseAliasesInput(draft.aliasesText)
+  if (subject.length < 2 || subject.length > 80) return '项目或对象需 2–80 字。'
+  if (key.length < 2 || key.length > 80) return '记忆名称需 2–80 字。'
+  if (text.length < 4 || text.length > 400) return '记忆内容需 4–400 字。'
+  if (scope.length > 120) return '适用范围不能超过 120 字。'
+  if (aliases.length > 6) return '别名最多填写 6 个。'
+  if (aliases.some((a) => a.length < 2 || a.length > 80)) return '每个别名需 2–80 字。'
+  if (effectiveOn && !/^\d{4}-\d{2}-\d{2}$/.test(effectiveOn)) return '生效日期格式应为 YYYY-MM-DD。'
+  return null
+}
 
 export interface MemorySettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
@@ -41,16 +177,18 @@ export function MemorySettingsTab({
   const [histFilter, setHistFilter] = useState('')
   const [histStatus, setHistStatus] = useState<'all' | 'allowed' | 'excluded' | 'ask'>('all')
 
-  // Manual entry form
-  const [editingEntryId, setEditingEntryId] = useState<string | null>(null)
-  const [editingVersion, setEditingVersion] = useState<number>(1)
-  const [entryKind, setEntryKind] = useState<'term' | 'rule' | 'verification'>('term')
+  // Manual entry form (create new)
+  const [entryKind, setEntryKind] = useState<MemoryEntryKind>('term')
   const [entrySubject, setEntrySubject] = useState('')
   const [entryKey, setEntryKey] = useState('')
   const [entryScope, setEntryScope] = useState('')
   const [entryAliases, setEntryAliases] = useState('')
   const [entryEffective, setEntryEffective] = useState('')
   const [entryText, setEntryText] = useState('')
+
+  // In-place editor for selected entry in library view
+  const [inlineDraft, setInlineDraft] = useState<MemoryEditDraft | null>(null)
+  const [inlineError, setInlineError] = useState('')
 
   const [confirmMode, setConfirmMode] = useState<MemoryConfirmMode | null>(null)
   const [busy, setBusy] = useState(false)
@@ -187,14 +325,19 @@ export function MemorySettingsTab({
     setBusy(true)
     try {
       const body: Record<string, unknown> = { action, expected_version: entry.version ?? 1 }
-      if (action === 'only_meeting' && entry.source_meeting_id) {
-        body.meeting_id = entry.source_meeting_id
+      const sourceMeetingId = entry.source_meeting_id || entry.meeting_id || entry.sources?.[0]?.meeting_id
+      if (action === 'only_meeting' && sourceMeetingId) {
+        body.meeting_id = sourceMeetingId
       }
       const res = await api<BusinessMemorySnapshot>(
         `/live/v2/settings/business-memory/entries/${encodeURIComponent(entry.id)}/action`,
         { method: 'POST', body },
       )
       setSnap(res)
+      if (inlineDraft?.id === entry.id) {
+        setInlineDraft(null)
+        setInlineError('')
+      }
       setStatusMsg(action === 'forget' ? '已忘掉该条记忆。' : '已设为仅来源会议适用。')
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : '操作失败')
@@ -203,38 +346,102 @@ export function MemorySettingsTab({
     }
   }
 
+  const startInlineEdit = (entry: BusinessMemoryEntry) => {
+    if (entry.status === 'forgotten' || entry.status === 'unavailable') return
+    if (view !== 'library') {
+      setDirQuery('')
+      setDirMeeting('')
+    }
+    setSelectedEntryId(entry.id)
+    setView('library')
+    setInlineDraft(createDraftFromEntry(entry))
+    setInlineError('')
+    setStatusMsg('')
+  }
+
+  const cancelInlineEdit = () => {
+    setInlineDraft(null)
+    setInlineError('')
+  }
+
+  const handleSaveInlineEdit = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    if (!inlineDraft || !selectedEntry || inlineDraft.id !== selectedEntry.id || busy) return
+    const validationError = validateMemoryDraft(inlineDraft)
+    if (validationError) {
+      setInlineError(validationError)
+      return
+    }
+    const changedFields = getChangedMemoryFields(selectedEntry, inlineDraft)
+    if (changedFields.length === 0) {
+      setInlineDraft(null)
+      setInlineError('')
+      return
+    }
+    setBusy(true)
+    setInlineError('')
+    setStatusMsg('')
+    try {
+      const res = await api<BusinessMemorySnapshot>(
+        `/live/v2/settings/business-memory/entries/${encodeURIComponent(inlineDraft.id)}`,
+        {
+          method: 'PATCH',
+          body: {
+            kind: inlineDraft.kind,
+            subject: inlineDraft.subject.trim(),
+            key: inlineDraft.key.trim(),
+            scope: inlineDraft.scope.trim(),
+            aliases: parseAliasesInput(inlineDraft.aliasesText),
+            effective_on: inlineDraft.effective_on.trim() || null,
+            text: inlineDraft.text.trim(),
+            pinned: inlineDraft.pinned,
+            expected_version: inlineDraft.version,
+          },
+        },
+      )
+      setSnap(res)
+      setInlineDraft(null)
+      setStatusMsg('记忆修改已保存，已标记为人工修订。')
+    } catch (err) {
+      setInlineError(err instanceof Error ? err.message : '保存修改失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const handleSaveManualEntry = async (e: React.FormEvent) => {
     e.preventDefault()
     if (busy) return
+    const validationError = validateMemoryDraft({
+      subject: entrySubject,
+      key: entryKey,
+      scope: entryScope,
+      aliasesText: entryAliases,
+      effective_on: entryEffective,
+      text: entryText,
+    })
+    if (validationError) {
+      setStatusMsg(validationError)
+      return
+    }
     setBusy(true)
     setStatusMsg('')
     try {
-      const aliases = entryAliases
-        .split(/[,，]/)
-        .map((s) => s.trim())
-        .filter(Boolean)
       const body = {
         kind: entryKind,
         subject: entrySubject.trim(),
         key: entryKey.trim(),
         scope: entryScope.trim(),
-        aliases,
-        effective_on: entryEffective.trim(),
+        aliases: parseAliasesInput(entryAliases),
+        effective_on: entryEffective.trim() || null,
         text: entryText.trim(),
         pinned: true,
-        ...(editingEntryId ? { expected_version: editingVersion } : {}),
       }
-      const res = editingEntryId
-        ? await api<BusinessMemorySnapshot>(
-            `/live/v2/settings/business-memory/entries/${encodeURIComponent(editingEntryId)}`,
-            { method: 'PATCH', body },
-          )
-        : await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/entries', {
-            method: 'POST',
-            body,
-          })
+      const res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/entries', {
+        method: 'POST',
+        body,
+      })
       setSnap(res)
-      setEditingEntryId(null)
       setEntrySubject('')
       setEntryKey('')
       setEntryScope('')
@@ -266,8 +473,22 @@ export function MemorySettingsTab({
   }
 
   const entries = snap?.entries ?? []
+  const meetingTitleMap = new Map<string, string>()
+  for (const src of snap?.sources ?? []) {
+    if (src.meeting_id && src.title) meetingTitleMap.set(src.meeting_id, src.title)
+  }
+  for (const m of snap?.meetings ?? []) {
+    if (m.meeting_id && m.title && !meetingTitleMap.has(m.meeting_id)) {
+      meetingTitleMap.set(m.meeting_id, m.title)
+    }
+  }
   const filteredEntries = entries.filter((ent) => {
-    if (dirMeeting && ent.source_meeting_id !== dirMeeting) return false
+    if (dirMeeting) {
+      const entrySources = getEntrySources(ent, meetingTitleMap)
+      const matchesMeeting =
+        ent.meeting_id === dirMeeting || entrySources.some((src) => src.meeting_id === dirMeeting)
+      if (!matchesMeeting) return false
+    }
     if (dirQuery.trim()) {
       const hay = `${ent.subject} ${ent.key} ${ent.text} ${(ent.aliases || []).join(' ')}`.toLowerCase()
       return hay.includes(dirQuery.trim().toLowerCase())
@@ -275,6 +496,15 @@ export function MemorySettingsTab({
     return true
   })
   const selectedEntry = filteredEntries.find((e) => e.id === selectedEntryId) ?? filteredEntries[0] ?? null
+  const selectedEntrySources = selectedEntry ? getEntrySources(selectedEntry, meetingTitleMap) : []
+  const activeInlineDraft =
+    inlineDraft && selectedEntry && inlineDraft.id === selectedEntry.id ? inlineDraft : null
+  const inlineChangedFields =
+    activeInlineDraft && selectedEntry ? getChangedMemoryFields(selectedEntry, activeInlineDraft) : []
+  const inlineValidationError = activeInlineDraft ? validateMemoryDraft(activeInlineDraft) : null
+  const canEditSelectedEntry = Boolean(
+    selectedEntry && selectedEntry.status !== 'forgotten' && selectedEntry.status !== 'unavailable',
+  )
 
   const meetingsList = snap?.meetings ?? snap?.sources ?? []
   const filteredExclMeetings = meetingsList.filter((m) => {
@@ -447,14 +677,28 @@ export function MemorySettingsTab({
                       </span>
                       <p className="text-[var(--body-ink)] mt-0.5 line-clamp-2">{ent.text}</p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void handleEntryAction(ent, 'forget')}
-                      className="text-[var(--muted)] hover:text-[var(--danger)] shrink-0"
-                      title="忘掉"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {ent.status !== 'forgotten' && ent.status !== 'unavailable' && (
+                        <button
+                          type="button"
+                          onClick={() => startInlineEdit(ent)}
+                          className="text-[var(--muted)] hover:text-[var(--accent-ink)]"
+                          title="编辑"
+                          aria-label={`编辑 ${ent.subject} · ${ent.key}`}
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void handleEntryAction(ent, 'forget')}
+                        className="text-[var(--muted)] hover:text-[var(--danger)]"
+                        title="忘掉"
+                        aria-label={`忘掉 ${ent.subject} · ${ent.key}`}
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -666,13 +910,13 @@ export function MemorySettingsTab({
             {/* Manual Entry Form */}
             <details className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3">
               <summary className="cursor-pointer font-medium text-[var(--body-ink)] text-[12.5px]">
-                {editingEntryId ? '编辑记忆条目' : '手动添加记忆'}
+                手动添加记忆
               </summary>
               <form onSubmit={handleSaveManualEntry} className="mt-3 space-y-2.5">
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
                   <select
                     value={entryKind}
-                    onChange={(e) => setEntryKind(e.target.value as typeof entryKind)}
+                    onChange={(e) => setEntryKind(e.target.value as MemoryEntryKind)}
                     className="vera-select"
                   >
                     <option value="term">术语</option>
@@ -721,11 +965,11 @@ export function MemorySettingsTab({
                 <textarea
                   required
                   minLength={4}
-                  maxLength={240}
+                  maxLength={400}
                   rows={2}
                   value={entryText}
                   onChange={(e) => setEntryText(e.target.value)}
-                  placeholder="记忆内容（4-240 字）"
+                  placeholder="记忆内容（4-400 字）"
                   className="mac-textarea text-[12.5px]"
                 />
                 <div className="flex items-center gap-2">
@@ -734,17 +978,8 @@ export function MemorySettingsTab({
                     disabled={busy}
                     className="mac-btn-primary !h-[32px] !px-3.5 text-[12px]"
                   >
-                    {editingEntryId ? '保存修改' : '添加记忆'}
+                    添加记忆
                   </button>
-                  {editingEntryId && (
-                    <button
-                      type="button"
-                      onClick={() => setEditingEntryId(null)}
-                      className="text-[12px] text-[var(--muted)]"
-                    >
-                      取消
-                    </button>
-                  )}
                 </div>
               </form>
             </details>
@@ -756,7 +991,10 @@ export function MemorySettingsTab({
           <div className="flex items-center justify-between gap-2">
             <button
               type="button"
-              onClick={() => setView('home')}
+              onClick={() => {
+                cancelInlineEdit()
+                setView('home')
+              }}
               className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--accent-ink)] hover:underline"
             >
               <ArrowLeft className="w-3.5 h-3.5" />
@@ -795,7 +1033,10 @@ export function MemorySettingsTab({
                 <button
                   key={ent.id}
                   type="button"
-                  onClick={() => setSelectedEntryId(ent.id)}
+                  onClick={() => {
+                    if (inlineDraft && inlineDraft.id !== ent.id) cancelInlineEdit()
+                    setSelectedEntryId(ent.id)
+                  }}
                   className={`w-full text-left rounded-lg px-2.5 py-2 text-[12.5px] transition ${
                     selectedEntry?.id === ent.id
                       ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
@@ -810,70 +1051,288 @@ export function MemorySettingsTab({
 
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4">
               {selectedEntry ? (
-                <div className="space-y-3">
-                  <div>
-                    <div className="text-[11.5px] text-[var(--muted)]">
-                      {selectedEntry.kind} {selectedEntry.scope ? `· ${selectedEntry.scope}` : ''}
-                    </div>
-                    <h3 className="text-[15px] font-semibold text-[var(--text)] mt-0.5">
-                      {selectedEntry.subject} · {selectedEntry.key}
-                    </h3>
-                  </div>
-                  <p className="text-[13.5px] text-[var(--body-ink)] leading-relaxed">
-                    {selectedEntry.text}
-                  </p>
-                  {selectedEntry.source_meeting_id && (
-                    <div className="flex flex-wrap gap-3 text-[12px] pt-2 border-t border-[var(--line)]">
-                      <span className="text-[var(--muted)]">
-                        来源：{selectedEntry.source_meeting_title || selectedEntry.source_meeting_id}
+                activeInlineDraft ? (
+                  <form
+                    onSubmit={handleSaveInlineEdit}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        e.preventDefault()
+                        cancelInlineEdit()
+                      } else if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault()
+                        void handleSaveInlineEdit()
+                      }
+                    }}
+                    className="space-y-3"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold text-[var(--text)]">编辑记忆条目</span>
+                      <span className="text-[11.5px] text-[var(--muted)]">
+                        保存后将标记为人工修订，并保留原有来源依据
                       </span>
-                      {selectedEntry.source_segment_id && (
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">分类</span>
+                        <select
+                          aria-label="记忆分类"
+                          value={activeInlineDraft.kind}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, kind: e.target.value as MemoryEntryKind })
+                          }}
+                          className="vera-select w-full !py-1.5 text-[12.5px]"
+                        >
+                          <option value="term">术语</option>
+                          <option value="rule">业务口径</option>
+                          <option value="verification">查证依据</option>
+                        </select>
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">项目或对象</span>
+                        <input
+                          aria-label="项目或对象"
+                          required
+                          minLength={2}
+                          maxLength={80}
+                          value={activeInlineDraft.subject}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, subject: e.target.value })
+                          }}
+                          className="vera-field w-full !py-1.5 text-[12.5px]"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">记忆名称</span>
+                        <input
+                          aria-label="记忆名称"
+                          required
+                          minLength={2}
+                          maxLength={80}
+                          value={activeInlineDraft.key}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, key: e.target.value })
+                          }}
+                          className="vera-field w-full !py-1.5 text-[12.5px]"
+                        />
+                      </label>
+                    </div>
+
+                    <label className="block space-y-1">
+                      <div className="flex items-center justify-between text-[11.5px] text-[var(--muted)]">
+                        <span>记忆内容</span>
+                        <span className="mono-num">{activeInlineDraft.text.trim().length} / 400</span>
+                      </div>
+                      <textarea
+                        aria-label="记忆内容"
+                        required
+                        minLength={4}
+                        maxLength={400}
+                        rows={4}
+                        autoFocus
+                        value={activeInlineDraft.text}
+                        onChange={(e) => {
+                          setInlineError('')
+                          setInlineDraft({ ...activeInlineDraft, text: e.target.value })
+                        }}
+                        className="mac-textarea w-full text-[13px] leading-relaxed"
+                      />
+                    </label>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">适用范围（可选）</span>
+                        <input
+                          aria-label="适用范围"
+                          maxLength={120}
+                          value={activeInlineDraft.scope}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, scope: e.target.value })
+                          }}
+                          placeholder="如：政府类业务与产品定位"
+                          className="vera-field w-full !py-1.5 text-[12.5px]"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">别名（逗号分隔，最多 6 个）</span>
+                        <input
+                          aria-label="别名"
+                          maxLength={240}
+                          value={activeInlineDraft.aliasesText}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, aliasesText: e.target.value })
+                          }}
+                          placeholder="可选"
+                          className="vera-field w-full !py-1.5 text-[12.5px]"
+                        />
+                      </label>
+                      <label className="space-y-1">
+                        <span className="text-[11.5px] text-[var(--muted)]">生效日期</span>
+                        <input
+                          aria-label="生效日期"
+                          type="date"
+                          value={activeInlineDraft.effective_on}
+                          onChange={(e) => {
+                            setInlineError('')
+                            setInlineDraft({ ...activeInlineDraft, effective_on: e.target.value })
+                          }}
+                          className="vera-field w-full !py-1.5 text-[12.5px]"
+                        />
+                      </label>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-[var(--panel)]/65 px-3 py-2 text-[12px]">
+                      <span className={inlineChangedFields.length > 0 ? 'text-[var(--accent-ink)] font-medium' : 'text-[var(--muted)]'}>
+                        {inlineChangedFields.length > 0
+                          ? `已修改 ${inlineChangedFields.length} 项：${inlineChangedFields.join('、')}`
+                          : '尚未修改内容'}
+                      </span>
+                      {inlineChangedFields.length > 0 && (
                         <button
                           type="button"
-                          onClick={() =>
-                            onOpenTranscriptSource(
-                              selectedEntry.source_meeting_id!,
-                              selectedEntry.source_segment_id!,
-                            )
-                          }
-                          className="text-[var(--accent-ink)] hover:underline"
+                          disabled={busy}
+                          onClick={() => {
+                            setInlineDraft(createDraftFromEntry(selectedEntry))
+                            setInlineError('')
+                          }}
+                          className="inline-flex items-center gap-1 text-[12px] text-[var(--muted)] hover:text-[var(--text)]"
                         >
-                          查看原话
-                        </button>
-                      )}
-                      {selectedEntry.source_anchor && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            onOpenSummaryRevision(
-                              selectedEntry.source_meeting_id!,
-                              selectedEntry.source_anchor,
-                            )
-                          }
-                          className="text-[var(--accent-ink)] hover:underline"
-                        >
-                          查看纪要修订
+                          <RotateCcw className="w-3 h-3" />
+                          还原改动
                         </button>
                       )}
                     </div>
-                  )}
-                  <div className="flex flex-wrap gap-2 pt-2">
-                    <button
-                      type="button"
-                      onClick={() => void handleEntryAction(selectedEntry, 'only_meeting')}
-                      className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
-                    >
-                      仅来源会议适用
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handleEntryAction(selectedEntry, 'forget')}
-                      className="mac-btn-danger !h-[30px] !px-3 text-[12px]"
-                    >
-                      忘掉这条记忆
-                    </button>
+
+                    {(inlineError || inlineValidationError) && (
+                      <p role="alert" className="text-[12px] text-[var(--danger)]">
+                        {inlineError || inlineValidationError}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="submit"
+                        disabled={busy || inlineChangedFields.length === 0 || Boolean(inlineValidationError)}
+                        className="mac-btn-primary !h-[30px] !px-3.5 text-[12px]"
+                      >
+                        {busy ? '保存中…' : '保存修改'}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={cancelInlineEdit}
+                        className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+                      >
+                        取消
+                      </button>
+                    </div>
+                  </form>
+                ) : (
+                  <div className="space-y-3">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-[var(--muted)]">
+                        <span>{MEMORY_KIND_LABELS[selectedEntry.kind] || selectedEntry.kind}</span>
+                        {selectedEntry.scope && <span>· {selectedEntry.scope}</span>}
+                        {selectedEntry.origin === 'corrected' && (
+                          <span className="rounded-full border border-[var(--line)] bg-[var(--panel)] px-2 py-0.5 text-[11px] text-[var(--accent-ink)]">
+                            已人工修订
+                          </span>
+                        )}
+                        {selectedEntry.origin === 'manual' && (
+                          <span className="rounded-full border border-[var(--line)] bg-[var(--panel)] px-2 py-0.5 text-[11px] text-[var(--body-ink)]">
+                            手动录入
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="text-[15px] font-semibold text-[var(--text)] mt-0.5">
+                        {selectedEntry.subject} · {selectedEntry.key}
+                      </h3>
+                    </div>
+                    <p className="text-[13.5px] text-[var(--body-ink)] leading-relaxed whitespace-pre-wrap">
+                      {selectedEntry.text}
+                    </p>
+                    {((selectedEntry.aliases?.length ?? 0) > 0 || selectedEntry.effective_on) && (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--muted)]">
+                        {(selectedEntry.aliases?.length ?? 0) > 0 && (
+                          <span>别名：{(selectedEntry.aliases ?? []).join('、')}</span>
+                        )}
+                        {selectedEntry.effective_on && (
+                          <span className="mono-num">生效日期：{selectedEntry.effective_on}</span>
+                        )}
+                      </div>
+                    )}
+                    {selectedEntrySources.length > 0 && (
+                      <div className="space-y-1.5 text-[12px] pt-2 border-t border-[var(--line)]">
+                        {selectedEntrySources.map((src, idx) => (
+                          <div
+                            key={`${src.meeting_id}-${src.segment_id || src.summary_anchor || idx}`}
+                            className="flex flex-wrap items-center gap-x-3 gap-y-1"
+                          >
+                            <span className="text-[var(--muted)]">
+                              来源：{src.title}
+                            </span>
+                            {src.segment_id && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenTranscriptSource(src.meeting_id, src.segment_id!)
+                                }
+                                className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                              >
+                                查看原话
+                              </button>
+                            )}
+                            {src.summary_anchor && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenSummaryRevision(src.meeting_id, src.summary_anchor)
+                                }
+                                className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                              >
+                                查看纪要修订
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex flex-wrap gap-2 pt-2">
+                      {canEditSelectedEntry && (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => startInlineEdit(selectedEntry)}
+                          className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+                        >
+                          <Pencil className="w-3 h-3" />
+                          编辑
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleEntryAction(selectedEntry, 'only_meeting')}
+                        className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
+                      >
+                        仅来源会议适用
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleEntryAction(selectedEntry, 'forget')}
+                        className="mac-btn-danger !h-[30px] !px-3 text-[12px]"
+                      >
+                        忘掉这条记忆
+                      </button>
+                    </div>
                   </div>
-                </div>
+                )
               ) : (
                 <p className="text-[13px] text-[var(--muted)]">选择左侧条目查看详情。</p>
               )}
