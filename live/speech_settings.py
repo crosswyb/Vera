@@ -204,9 +204,12 @@ class SpeechSettings(Contract):
         verification = {}
         for provider in ('dashscope', 'deepseek'):
             config = getattr(self.providers, provider)
+            destinations = {kind: self.session(provider, kind)['endpoint'] for kind in PROVIDER_KINDS[provider]}
+            if provider == 'dashscope' and config.base_url:
+                destinations['vocabulary'] = config.base_url.rstrip('/') + DASHSCOPE_VOCABULARY_PATH
             providers[provider] = {
                 **config.model_dump(exclude={'api_key'}), 'api_key_configured': bool(config.api_key),
-                'destinations': {kind: self.session(provider, kind)['endpoint'] for kind in PROVIDER_KINDS[provider]},
+                'destinations': destinations,
             }
             verification[provider] = {}
             for kind in PROVIDER_KINDS[provider]:

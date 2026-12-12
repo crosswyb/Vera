@@ -106,7 +106,11 @@ class M2TranscriptionTest(unittest.TestCase):
         self.assertTrue(validate_refinement(raw, refined, glossary=()))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            app = create_app(root / "state.sqlite3", {"TESTING": True, "WORKBENCH_ROOT": root / "meetings"})
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True},
+            })
             wb = app.extensions["workbench"]
             members = wb.store.seed(fixture=True)["members"]
             owner = wb.store.authenticate(members[0]["token"])
@@ -120,6 +124,46 @@ class M2TranscriptionTest(unittest.TestCase):
                 terms = extract_glossary_terms(wb, db, wb._meeting(db, owner, mid))
             self.assertIn("DashScope", terms)
             self.assertIn("DeepSeek", terms)
+
+            # Real meetings must NOT pull business_memory into cloud LLM refiner glossary when realtime=False
+            real_mid = wb.create(
+                owner,
+                NewMeeting(title="正式评审会议", data_scope="real", permissions=MeetingPermissions(model=True)),
+            )["id"]
+            with wb.store.transaction() as db:
+                wb.store._put(
+                    db,
+                    "wb_business_memory_settings",
+                    owner["project_id"],
+                    {"enabled": True, "realtime": False},
+                )
+                wb.store._put(db, "wb_business_memory_entry", "mem-secret", {
+                    "id": "mem-secret",
+                    "project_id": owner["project_id"],
+                    "state": "active",
+                    "kind": "term",
+                    "subject": "SecretProjAlpha",
+                    "key": "SecretKeyBeta",
+                })
+                real_meeting = wb._meeting(db, owner, real_mid)
+                terms_disabled_rt = extract_glossary_terms(wb, db, real_meeting)
+                local_terms = __import__(
+                    "live.transcript_refiner", fromlist=["collect_speech_hotwords"]
+                ).collect_speech_hotwords(wb, db, real_meeting)
+                wb.store._put(
+                    db,
+                    "wb_business_memory_settings",
+                    owner["project_id"],
+                    {"enabled": True, "realtime": True},
+                )
+                terms_enabled_rt = extract_glossary_terms(wb, db, real_meeting)
+
+            self.assertNotIn("SecretProjAlpha", terms_disabled_rt)
+            self.assertNotIn("SecretKeyBeta", terms_disabled_rt)
+            # Local qwen_local hotwords stay available on-device when enabled=True
+            self.assertIn("SecretProjAlpha", local_terms)
+            # Once realtime=True is authorized, cloud LLM refiner glossary includes business_memory
+            self.assertIn("SecretProjAlpha", terms_enabled_rt)
 
 
 if __name__ == "__main__":

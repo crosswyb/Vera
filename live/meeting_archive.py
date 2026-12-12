@@ -439,6 +439,9 @@ class MeetingArchive(RecordingArchive):
             require(not any(r["epoch"] == value.recording_id for r in recordings), "录音标识已使用", 409)
             if value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS:
                 self._register_speech_capture(m, value)
+            if isinstance(m.get("capture"), dict):
+                m["capture"].pop("interrupted_code", None)
+                m["capture"].pop("interrupted_epoch", None)
             for source in value.sources:
                 path = f"{m['directory']}/01-原始音频-{source}-{value.recording_id}.caf"
                 require(not self.writer_for(m).path(path).exists(), "录音文件已存在", 409)

@@ -33,11 +33,13 @@ import type {
   DetailTabKey,
   DocumentRecord,
   LayoutPreference,
+  MeetingRecord,
   MeetingSearchResult,
   MeetingSnapshot,
   MeetingTabKey,
   NativeState,
   QuestionRecord,
+  SpeechGapRecord,
   TranscriptSegment,
 } from '../../lib/types'
 import {
@@ -77,6 +79,125 @@ const VISIBLE_IMPORT_BANNER_STATES = new Set([
 const RESUMABLE_IMPORT_STATES = new Set(['failed', 'cancelled', 'interrupted'])
 const CLOUD_RESUMABLE_PROVIDERS = new Set(['dashscope', 'deepseek'])
 
+type CaptureInterruptionSaveState = 'saved' | 'saving' | 'no_audio' | 'failed'
+
+const CAPTURE_INTERRUPTED_BANNERS: Record<
+  string,
+  Record<CaptureInterruptionSaveState, string>
+> = {
+  system_sleep: {
+    saved:
+      '系统休眠已暂停本轮收听，休眠前可用录音已自动保存；如需继续记录请手动开启新一轮收听。',
+    saving: '系统休眠已暂停本轮收听，正在确认录音保存状态…',
+    no_audio:
+      '系统休眠已暂停本轮收听，本轮尚未录到有效音频；如需继续记录请手动开启新一轮收听。',
+    failed:
+      '系统休眠已暂停本轮收听，录音保存异常，请检查磁盘空间与会议文件后再继续。',
+  },
+  device_changed: {
+    saved:
+      '音频输入或输出设备发生变化，本轮收听已自动暂停并保存前段录音；确认音源后可点击「继续收听」。',
+    saving: '音频输入或输出设备发生变化，正在确认前段录音保存状态…',
+    no_audio:
+      '音频输入或输出设备发生变化，本轮收听已自动暂停（本轮尚未录到有效音频）；确认音源后可点击「继续收听」。',
+    failed:
+      '音频输入或输出设备发生变化，前段录音保存异常，请检查磁盘空间与会议文件后再继续。',
+  },
+  capture_overflow: {
+    saved:
+      '音频采集缓冲积压导致本轮收听中断，前段可用录音已保存；请点击「继续收听」开启新一轮记录。',
+    saving: '音频采集缓冲积压导致本轮收听中断，正在确认录音保存状态…',
+    no_audio:
+      '音频采集缓冲积压导致本轮收听中断，本轮尚未录到有效音频；请点击「继续收听」开启新一轮记录。',
+    failed:
+      '音频采集缓冲积压导致本轮收听中断，录音保存异常，请检查磁盘空间与会议文件后再继续。',
+  },
+}
+
+function sleepRecordingMessage(track?: string, epoch?: string, recordingId?: string): string {
+  if (track === 'missing' || track === 'no_audio') return '本轮未录到有效音频'
+  if (track === 'failed') return '录音保存异常'
+  if (track === 'saved' || track === 'partial' || recordingId) return '休眠前录音已保存'
+  if (epoch === 'failed') return '录音保存异常'
+  if (epoch === 'no_audio') return '本轮未录到有效音频'
+  if (track === 'recording' || track === 'copying' || epoch === 'recording') {
+    return '正在确认录音保存状态'
+  }
+  return '该音源录音保存状态未确认'
+}
+
+function resolveInterruptedCaptureSaveState(
+  meeting: MeetingRecord,
+  allGaps: SpeechGapRecord[],
+  interruptedCode: string,
+  nativeState: NativeState | null,
+  isBoundToNative: boolean,
+): CaptureInterruptionSaveState {
+  const epochs = meeting.capture_epochs ?? {}
+  let targetEpochId = meeting.capture?.interrupted_epoch || ''
+  if (!targetEpochId) {
+    for (let i = allGaps.length - 1; i >= 0; i--) {
+      const g = allGaps[i]
+      if (g.code === interruptedCode && g.capture_epoch) {
+        targetEpochId = g.capture_epoch
+        break
+      }
+    }
+  }
+  if (!targetEpochId) {
+    let latestStarted = -Infinity
+    for (const [epId, ep] of Object.entries(epochs)) {
+      const started = typeof ep?.started_at === 'number' ? ep.started_at : 0
+      if (started >= latestStarted) {
+        latestStarted = started
+        targetEpochId = epId
+      }
+    }
+  }
+
+  const targetEpoch = targetEpochId ? epochs[targetEpochId] : undefined
+  const relevantRecordings = (meeting.recordings ?? []).filter((r) =>
+    targetEpochId ? (r.epoch || r.capture_epoch) === targetEpochId : r.source !== 'file',
+  )
+
+  // A failed finish can leave the individual tracks marked as recording.
+  if (targetEpoch?.state === 'failed') return 'failed'
+
+  if (
+    (isBoundToNative && nativeState?.captureState === 'stopping') ||
+    targetEpoch?.state === 'recording' ||
+    relevantRecordings.some((r) => r.state === 'recording' || r.state === 'copying')
+  ) {
+    return 'saving'
+  }
+
+  const epochSettled =
+    targetEpoch?.state === 'complete' ||
+    targetEpoch?.state === 'with_gaps' ||
+    targetEpoch?.state === 'no_audio'
+  const nativeFailedThisMeeting = Boolean(
+    nativeState?.captureFinish === 'failed' &&
+      nativeState.captureFinishMeetingId === meeting.id &&
+      !epochSettled,
+  )
+  if (
+    nativeFailedThisMeeting ||
+    relevantRecordings.some((r) => r.state === 'failed')
+  ) {
+    return 'failed'
+  }
+
+  if (
+    relevantRecordings.some((r) => r.state === 'saved' || r.state === 'partial') ||
+    targetEpoch?.state === 'complete' ||
+    targetEpoch?.state === 'with_gaps'
+  ) {
+    return 'saved'
+  }
+
+  return 'no_audio'
+}
+
 export interface MeetingViewProps {
   snapshot: MeetingSnapshot | null
   loading: boolean
@@ -99,6 +220,8 @@ export interface MeetingViewProps {
   selectedDocLoading: boolean
   summaryContent: string | null
   summaryLoading: boolean
+  summaryLoadError?: string | null
+  onRetrySummaryLoad?: () => void
   filePreviewKind: 'transcript' | 'summary' | null
   filePreviewContent: string | null
   filePreviewLoading: boolean
@@ -115,6 +238,7 @@ export interface MeetingViewProps {
   searchResult: MeetingSearchResult | null
   searchLoading: boolean
   syncStatus: string
+  onRetryTranscriptGap?: () => void
   onMeetingTabChange: (tab: MeetingTabKey) => void
   onDetailTabChange: (tab: DetailTabKey) => void
   onQueueFilterChange: (filter: QueueFilterKind) => void
@@ -246,6 +370,21 @@ export function MeetingView(props: MeetingViewProps) {
     liveSpeechProvider === 'qwen_local' &&
     !qwenUnsupported &&
     qwenStatus !== 'installed'
+  const interruptedCode = meeting.capture?.interrupted_code || ''
+  const interruptedBannerMap = CAPTURE_INTERRUPTED_BANNERS[interruptedCode]
+  const interruptedSaveState = interruptedBannerMap
+    ? resolveInterruptedCaptureSaveState(
+        meeting,
+        snapshot.speech_gaps ?? [],
+        interruptedCode,
+        nativeState,
+        isBoundToNative,
+      )
+    : null
+  const interruptedBannerText =
+    !isAudioFileMeeting && !isEnded && !isSynthetic && interruptedBannerMap && interruptedSaveState
+      ? interruptedBannerMap[interruptedSaveState]
+      : ''
   const canClickStart =
     !isStartingThis &&
     (!nativeAvailable ||
@@ -257,7 +396,9 @@ export function MeetingView(props: MeetingViewProps) {
       ? '安装中文模型'
       : needsQwenSetup
         ? '配置 Qwen3-ASR'
-        : '开始收听'
+        : interruptedBannerText
+          ? '继续收听'
+          : '开始收听'
   const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
   const selectedQuestion = questions.find((q) => q.id === selectedQuestionId) ?? null
   const selectedDoc: DocumentRecord | null = selectedQuestion
@@ -270,6 +411,13 @@ export function MeetingView(props: MeetingViewProps) {
     : null
 
   const speechAuth = meeting.speech_authorization
+  const isCloudSpeechAuthorized = Boolean(
+    (speechAuth?.state === 'authorized' || (speechAuth?.authorized && !speechAuth.revoked)) &&
+      speechAuth?.provider &&
+      speechAuth.provider !== 'apple_local' &&
+      speechAuth.provider !== 'qwen_local',
+  )
+  const authorizedHotwordCount = speechAuth?.custom_hotwords?.length ?? 0
   const speechGaps = (snapshot.speech_gaps ?? []).filter((gap) => {
     const startMs = gap.start_ms ?? gap.audio_start_ms
     const endMs = gap.end_ms ?? gap.audio_end_ms
@@ -831,11 +979,33 @@ export function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {speechAuth?.authorized && !speechAuth.revoked && speechAuth.provider && speechAuth.provider !== 'apple_local' && (
+        {!isListeningThis && !isStartingThis && !showLiveNativeError && interruptedBannerText && (
+          <div
+            id="capture-interrupted-banner"
+            className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]"
+          >
+            <span className="text-[var(--warning)] font-medium flex items-center gap-1.5">
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              {interruptedBannerText}
+            </span>
+            <button
+              type="button"
+              disabled={!canClickStart}
+              onClick={props.onStartListening}
+              className="mac-btn-primary !h-7 !px-2.5 !text-[12px] shrink-0"
+            >
+              <Play className="w-3 h-3" />
+              <span>继续收听</span>
+            </button>
+          </div>
+        )}
+
+        {isCloudSpeechAuthorized && speechAuth?.provider && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3.5 py-2 flex items-center justify-between gap-2 text-[12.5px]">
             <span className="text-[var(--body-ink)]">
               已授权上传音频至 {SPEECH_PROVIDER_LABELS[speechAuth.provider] || speechAuth.provider}
               {speechAuth.destination ? `（${speechAuth.destination}）` : ''}
+              {authorizedHotwordCount > 0 ? ` · 同步 ${authorizedHotwordCount} 个常驻热词` : ''}
             </span>
             {isOwner && !isEnded && (
               <button
@@ -863,26 +1033,35 @@ export function MeetingView(props: MeetingViewProps) {
                 const range = hasRange
                   ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
                   : ''
-                const reasonText =
-                  (gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
+                const matchedRec =
+                  gap.capture_epoch && gap.source
+                    ? (meeting.recordings ?? []).find(
+                        (r) => (r.epoch || r.capture_epoch) === gap.capture_epoch && r.source === gap.source,
+                      )
+                    : undefined
+                const recordingId =
+                  gap.recording_id ||
+                  (matchedRec && (matchedRec.state === 'saved' || matchedRec.state === 'partial')
+                    ? matchedRec.id
+                    : undefined)
+                const gapRecState = gap.recording_state || matchedRec?.state
+                const gapEpochState =
+                  gap.epoch_state ||
+                  (gap.capture_epoch ? meeting.capture_epochs?.[gap.capture_epoch]?.state : undefined)
+                const baseReasonText =
+                  gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
                     ? '暂停或停止收听时，末尾音频尚未完成实时转写'
                     : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
                       gap.reason ||
                       gap.detail ||
-                      '语音识别短暂中断')
+                      '语音识别短暂中断'
+                const sleepSaveSuffix = gap.code === 'system_sleep'
+                  ? `（${sleepRecordingMessage(gapRecState, gapEpochState, recordingId)}）`
+                  : ''
+                const reasonText = `${baseReasonText}${sleepSaveSuffix}`
                 const formattedCauses = (gap.causes ?? [])
                   .map(formatSpeechGapCause)
                   .filter(Boolean)
-                const recordingId =
-                  gap.recording_id ||
-                  (gap.capture_epoch && gap.source
-                    ? (meeting.recordings ?? []).find(
-                        (r) =>
-                          r.epoch === gap.capture_epoch &&
-                          r.source === gap.source &&
-                          (r.state === 'saved' || r.state === 'partial'),
-                      )?.id
-                    : undefined)
                 return (
                   <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
                     <span>
@@ -1112,7 +1291,13 @@ export function MeetingView(props: MeetingViewProps) {
               )}
             </button>
           )}
-          <span className="text-[11.5px] text-[var(--muted)] hidden md:inline">{syncStatus}</span>
+          {props.onRetryTranscriptGap ? (
+            <button type="button" className="text-xs text-[var(--accent-ink)] hover:underline" onClick={props.onRetryTranscriptGap}>
+              {syncStatus}，重试补齐发言
+            </button>
+          ) : (
+            <span className="text-[11.5px] text-[var(--muted)] hidden md:inline">{syncStatus}</span>
+          )}
         </div>
       </div>
 
@@ -1206,10 +1391,56 @@ export function MeetingView(props: MeetingViewProps) {
                   {summaryFailure}
                 </div>
               )}
-              {summaryLoading ? (
+              {props.summaryLoadError && summaryContent && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+                >
+                  <span className="text-[var(--warning)]">
+                    刷新最新会议纪要失败：{props.summaryLoadError}（当前展示上一版纪要）
+                  </span>
+                  {props.onRetrySummaryLoad && (
+                    <button
+                      type="button"
+                      disabled={summaryLoading}
+                      onClick={props.onRetrySummaryLoad}
+                      className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>{summaryLoading ? '重试中…' : '重试读取'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+              {summaryLoading && !summaryContent ? (
                 <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
               ) : summaryContent ? (
                 <MarkdownView content={summaryContent} />
+              ) : props.summaryLoadError ? (
+                <div
+                  id="summary-load-error"
+                  role="alert"
+                  className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-4 py-5 flex flex-wrap items-center justify-between gap-3 text-[13px]"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <p className="font-medium text-[var(--danger)] flex items-center gap-1.5">
+                      <AlertTriangle className="w-4 h-4 shrink-0" />
+                      <span>会议纪要读取失败</span>
+                    </p>
+                    <p className="text-[12.5px] text-[var(--body-ink)]">{props.summaryLoadError}</p>
+                  </div>
+                  {props.onRetrySummaryLoad && (
+                    <button
+                      type="button"
+                      disabled={summaryLoading}
+                      onClick={props.onRetrySummaryLoad}
+                      className="mac-btn-secondary !h-[30px] !px-3.5 text-[12px] shrink-0"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      <span>重试读取</span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 <div className="py-12 text-center space-y-2">
                   <p className="text-[14px] font-medium text-[var(--text)]">会议纪要尚未生成</p>

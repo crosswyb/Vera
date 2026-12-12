@@ -112,7 +112,7 @@ class LiveStore:
                     "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_events_non_interim", "idx_records_seg_disputed",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
-                    "idx_wb_seg_meta_disputed", "idx_wb_seg_fts_dirty",
+                    "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                 }
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
@@ -144,6 +144,7 @@ class LiveStore:
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_seq ON wb_segment_meta(meeting_id, event_seq)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_disputed ON wb_segment_meta(transcript_disputed, meeting_id, event_seq) WHERE transcript_disputed=1")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_meta_retracted ON wb_segment_meta(meeting_id, id) WHERE type='transcript.retracted'")
         db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS wb_segment_fts USING fts5(seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')")
         db.execute("CREATE TABLE IF NOT EXISTS wb_segment_fts_state(id TEXT PRIMARY KEY, dirty INTEGER NOT NULL)")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_fts_dirty ON wb_segment_fts_state(dirty) WHERE dirty=1")

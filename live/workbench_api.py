@@ -486,8 +486,10 @@ def register_workbench(app, store):
     @app.get("/live/v2/meetings/<mid>/segments")
     def workbench_earlier_segments(mid):
         before = request.args.get('before', type=int)
-        require(before is not None and 0 < before <= 2**63 - 1, '发言分页位置无效', 400)
-        return jsonify(wb.earlier_segments(g.member, mid, before))
+        after = request.args.get('after', type=int) if 'after' in request.args else 0
+        require(before is not None and 0 < before <= 2**63 - 1
+                and after is not None and 0 <= after < before, '发言分页位置无效', 400)
+        return jsonify(wb.earlier_segments(g.member, mid, before, after=after))
 
     @app.get("/live/v2/meetings/<mid>/search")
     def workbench_search_meeting(mid):

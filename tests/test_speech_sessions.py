@@ -506,3 +506,194 @@ class SpeechSessionTest(unittest.TestCase):
         transcript = self.wb.transcript(self.owner, self.mid)['content']
         self.assertIn('已完成的第一段', transcript)
         self.assertIn('DeepSeek 官方 ASR', transcript)
+
+    def test_cloud_dashscope_syncs_only_custom_hotwords_and_reauthorizes_on_hotword_edit(self):
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, 'wb_business_memory_settings', self.owner['project_id'],
+                               {'enabled': True, 'realtime': False})
+            self.wb.store._put(db, 'wb_business_memory_entry', 'mem-private-1', {
+                'id': 'mem-private-1', 'project_id': self.owner['project_id'],
+                'state': 'active', 'kind': 'term', 'subject': 'PrivateProjectX', 'key': 'SecretAliasY',
+            })
+            self.wb.store._put(db, 'wb_memory_preference', 'pref-private-1', {
+                'id': 'pref-private-1', 'project_id': self.owner['project_id'],
+                'state': 'active', 'kind': 'term', 'term': 'PrivatePrefTermZ',
+            })
+
+        with patch('live.speech_workbench.DashScopeVocabularySync.sync', return_value='vocab-should-not-fire') as sync_mock:
+            self.assertEqual(self.authorize(provider='dashscope', kind='live', sources=('system',)).status_code, 200)
+            self.assertEqual(self.capture(epoch='run-zero', provider='dashscope').status_code, 200)
+            sess_zero = self.session(epoch='run-zero', kind='live', sources=('system',))
+            self.assertEqual(sess_zero.status_code, 200, sess_zero.get_json())
+            self.assertNotIn('vocabulary_id', sess_zero.get_json())
+            sync_mock.assert_not_called()
+            self.assertEqual(self.seal(epoch='run-zero', no_audio=True).status_code, 200)
+
+        settings = self.wb.provider_settings.current
+        self.wb.provider_settings.commit(settings.model_copy(update={
+            'revision': settings.revision + 1,
+            'speech': settings.speech.model_copy(update={'custom_hotwords': ('海若', 'Vera')}),
+        }))
+        # Previous authorization had custom_hotwords=[]; adding custom_hotwords must force re-authorization (409)
+        self.assertEqual(self.capture(epoch='run-unauth', provider='dashscope').status_code, 409)
+
+        auth_resp = self.authorize(provider='dashscope', kind='live', sources=('system',))
+        self.assertEqual(auth_resp.status_code, 200, auth_resp.get_json())
+        self.assertEqual(auth_resp.get_json()['custom_hotwords'], ['海若', 'Vera'])
+
+        with patch('live.speech_workbench.DashScopeVocabularySync.sync', return_value='vocab-custom-only') as sync_mock:
+            self.assertEqual(self.capture(epoch='run-custom', provider='dashscope').status_code, 200)
+            sess_custom = self.session(epoch='run-custom', kind='live', sources=('system',))
+            self.assertEqual(sess_custom.status_code, 200, sess_custom.get_json())
+            self.assertEqual(sess_custom.get_json()['vocabulary_id'], 'vocab-custom-only')
+            sync_mock.assert_called_once()
+            synced_terms = sync_mock.call_args[0][3]
+            self.assertEqual(synced_terms, ['海若', 'Vera'])
+            self.assertNotIn('PrivateProjectX', synced_terms)
+            self.assertNotIn('PrivatePrefTermZ', synced_terms)
+            self.assertNotIn('语音转写测试', synced_terms)
+            self.assertEqual(self.seal(epoch='run-custom', no_audio=True).status_code, 200)
+
+        # Mid-meeting edit to custom_hotwords invalidates existing speech_authorization until re-confirmed
+        settings = self.wb.provider_settings.current
+        self.wb.provider_settings.commit(settings.model_copy(update={
+            'revision': settings.revision + 1,
+            'speech': settings.speech.model_copy(update={'custom_hotwords': ('海若', 'Vera', 'MinerU')}),
+        }))
+        self.assertEqual(self.capture(epoch='run-edited', provider='dashscope').status_code, 409)
+        self.assertEqual(self.authorize(provider='dashscope', kind='live', sources=('system',)).status_code, 200)
+        self.assertEqual(self.capture(epoch='run-edited', provider='dashscope').status_code, 200)
+
+    def test_system_sleep_audio_gap_persists_4_key_gaps_links_partial_recording_and_clears_on_resume(self):
+        self.assertEqual(self.capture(epoch='run-1', provider='apple_local', sources=('microphone',)).status_code, 200)
+        rec = next(r for r in self.snapshot()['meeting']['recordings']
+                   if r['source'] == 'microphone' and r['epoch'] == 'run-1')
+        rec_path = self.wb.writer_for(self.meeting).path(rec['path'])
+        rec_path.write_bytes(b'partial sleep recording bytes')
+
+        sleep_gap = {
+            'meeting_id': self.mid,
+            'capture_epoch': 'run-1',
+            'source': 'system',
+            'stream_id': 'control-run-1',
+            'seq': 1,
+            'occurred_at': self.now,
+            'type': 'audio.gap',
+            'code': 'system_sleep',
+            'detail': '系统休眠，录音已暂停并保存前段可用音频',
+            'audio_start_ms': 12_000,
+            'audio_end_ms': 12_500,
+        }
+        self.assertEqual(self.send(sleep_gap).status_code, 200)
+        self.assertEqual(self.send({
+            'meeting_id': self.mid,
+            'capture_epoch': 'run-1',
+            'source': 'microphone',
+            'stream_id': 'microphone',
+            'seq': 1,
+            'occurred_at': self.now,
+            'type': 'audio.recording',
+            'state': 'partial',
+            'frames_received': 16_000 * 12,
+            'audio_end_ms': 12_000,
+        }).status_code, 200)
+        self.assertEqual(self.send({
+            'meeting_id': self.mid,
+            'capture_epoch': 'run-1',
+            'source': 'system',
+            'stream_id': 'control-run-1',
+            'seq': 2,
+            'occurred_at': self.now,
+            'type': 'audio.status',
+            'state': 'stopped',
+        }).status_code, 200)
+
+        sealed = self.seal(epoch='run-1', saved=True)
+        self.assertEqual(sealed.status_code, 200, sealed.get_json())
+        self.assertEqual(sealed.get_json()['state'], 'with_gaps')
+
+        snap = self.snapshot()
+        epoch_gaps = snap['meeting']['capture_epochs']['run-1']['gaps']
+        self.assertEqual(len(epoch_gaps), 1)
+        self.assertEqual(set(epoch_gaps[0].keys()), {'source', 'start_ms', 'end_ms', 'code'})
+        self.assertEqual(epoch_gaps[0], {
+            'source': 'microphone',
+            'start_ms': 12_000,
+            'end_ms': 12_500,
+            'code': 'system_sleep',
+        })
+        self.assertEqual(snap['meeting']['capture'].get('interrupted_code'), 'system_sleep')
+        self.assertEqual(len(snap['speech_gaps']), 1)
+        self.assertEqual(snap['speech_gaps'][0]['code'], 'system_sleep')
+        self.assertEqual(snap['speech_gaps'][0]['source'], 'microphone')
+        self.assertEqual(snap['speech_gaps'][0]['recording_id'], rec['id'])
+
+        # Starting the next round deterministically clears interrupted_code and interrupted_epoch
+        self.assertEqual(self.capture(epoch='run-2', provider='apple_local', sources=('microphone',)).status_code, 200)
+        snap_resumed = self.snapshot()
+        self.assertNotIn('interrupted_code', snap_resumed['meeting'].get('capture') or {})
+        self.assertNotIn('interrupted_epoch', snap_resumed['meeting'].get('capture') or {})
+
+    def test_vocabulary_destination_disclosure_dual_to_single_reconsent_and_multi_sleep_epoch_attribution(self):
+        # 1. Public speech settings expose DashScope vocabulary customization URL
+        public_settings = self.client.get('/live/v2/settings', headers=self.owner_headers).get_json()
+        dash_dest = public_settings['speech']['providers']['dashscope']['destinations']
+        self.assertEqual(dash_dest['vocabulary'], 'https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization')
+
+        # Configure custom hotwords so vocabulary_destination participates in authorization scope
+        settings = self.wb.provider_settings.current
+        self.wb.provider_settings.commit(settings.model_copy(update={
+            'revision': settings.revision + 1,
+            'speech': settings.speech.model_copy(update={'custom_hotwords': ('海若', 'Vera')}),
+        }))
+
+        # 2. Authorize dual-source ('system', 'microphone'), then verify narrowing to single source forces 409 re-authorization
+        dual_auth = self.authorize(provider='dashscope', kind='live', sources=('system', 'microphone'))
+        self.assertEqual(dual_auth.status_code, 200, dual_auth.get_json())
+        self.assertEqual(
+            dual_auth.get_json()['vocabulary_destination'],
+            'https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization',
+        )
+        self.assertEqual(self.capture(epoch='narrow-sys', provider='dashscope', sources=('system',)).status_code, 409)
+        self.assertEqual(self.capture(epoch='narrow-mic', provider='dashscope', sources=('microphone',)).status_code, 409)
+        # Re-authorizing exact single source succeeds
+        self.assertEqual(self.authorize(provider='dashscope', kind='live', sources=('system',)).status_code, 200)
+
+        # 3. Multi-round sleep: Round 1 saves partial audio; Round 2 sleeps immediately with no_audio
+        self.assertEqual(self.capture(epoch='sleep-r1', provider='apple_local', sources=('microphone',)).status_code, 200)
+        rec1 = next(r for r in self.snapshot()['meeting']['recordings']
+                    if r['source'] == 'microphone' and r['epoch'] == 'sleep-r1')
+        self.wb.writer_for(self.meeting).path(rec1['path']).write_bytes(b'round 1 saved audio')
+        self.assertEqual(self.send({
+            'meeting_id': self.mid, 'capture_epoch': 'sleep-r1', 'source': 'system',
+            'stream_id': 'control-sleep-r1', 'seq': 1, 'occurred_at': self.now,
+            'type': 'audio.gap', 'code': 'system_sleep', 'audio_start_ms': 5000, 'audio_end_ms': 5200,
+        }).status_code, 200)
+        self.assertEqual(self.send({
+            'meeting_id': self.mid, 'capture_epoch': 'sleep-r1', 'source': 'microphone',
+            'stream_id': 'microphone', 'seq': 1, 'occurred_at': self.now,
+            'type': 'audio.recording', 'state': 'partial', 'frames_received': 80_000, 'audio_end_ms': 5000,
+        }).status_code, 200)
+        self.assertEqual(self.seal(epoch='sleep-r1', saved=True).get_json()['state'], 'with_gaps')
+
+        self.assertEqual(self.capture(epoch='sleep-r2', provider='apple_local', sources=('microphone',)).status_code, 200)
+        self.assertEqual(self.send({
+            'meeting_id': self.mid, 'capture_epoch': 'sleep-r2', 'source': 'system',
+            'stream_id': 'control-sleep-r2', 'seq': 1, 'occurred_at': self.now,
+            'type': 'audio.gap', 'code': 'system_sleep', 'audio_start_ms': 0, 'audio_end_ms': 0,
+        }).status_code, 200)
+        self.assertEqual(self.send({
+            'meeting_id': self.mid, 'capture_epoch': 'sleep-r2', 'source': 'microphone',
+            'stream_id': 'microphone', 'seq': 1, 'occurred_at': self.now,
+            'type': 'audio.recording', 'state': 'missing', 'frames_received': 0, 'audio_end_ms': 0,
+        }).status_code, 200)
+        self.assertEqual(self.seal(epoch='sleep-r2', saved=True, no_audio=True).get_json()['state'], 'no_audio')
+
+        snap = self.snapshot()
+        self.assertEqual(snap['meeting']['capture']['interrupted_code'], 'system_sleep')
+        self.assertEqual(snap['meeting']['capture']['interrupted_epoch'], 'sleep-r2')
+        gaps_by_epoch = {g['capture_epoch']: g for g in snap['speech_gaps']}
+        self.assertEqual(gaps_by_epoch['sleep-r1']['epoch_state'], 'with_gaps')
+        self.assertEqual(gaps_by_epoch['sleep-r1']['recording_state'], 'partial')
+        self.assertEqual(gaps_by_epoch['sleep-r2']['epoch_state'], 'no_audio')
+        self.assertEqual(gaps_by_epoch['sleep-r2']['recording_state'], 'missing')
