@@ -31,7 +31,7 @@ import {
   SummaryRevisionDialog,
   TranscriptSourceDialog,
 } from './components/dialogs/ContentDialogs'
-import { clearApiEtagCache, createApiClient } from './lib/api'
+import { ApiError, clearApiEtagCache, createApiClient } from './lib/api'
 import {
   consumeDesktopBootstrapAccess,
   downloadMarkdownFile,
@@ -46,7 +46,11 @@ import {
   persistThemePreference,
   readInitialPreferences,
 } from './lib/preferences'
-import { computeSpeechUploadScope, type SpeechUploadScope } from './lib/speechConsent'
+import {
+  computeSpeechUploadScope,
+  matchesAuthorizedSpeechScope,
+  type SpeechUploadScope,
+} from './lib/speechConsent'
 import { formatTime, isWorkingQuestion } from './lib/format'
 import {
   isActiveCaptureState,
@@ -183,6 +187,137 @@ function parseHash(raw: string): ParsedHash {
   }
 }
 
+function buildMeetingHash(
+  meetingId: string,
+  opts?: {
+    meetingTab?: MeetingTabKey
+    detailTab?: DetailTabKey
+    questionId?: string | null
+  },
+): string {
+  const params = new URLSearchParams()
+  if (opts?.meetingTab && opts.meetingTab !== 'transcript') {
+    params.set('view', opts.meetingTab)
+  }
+  if (opts?.questionId) {
+    params.set('question', opts.questionId)
+  }
+  if (opts?.detailTab && opts.detailTab !== 'answer') {
+    params.set('tab', opts.detailTab)
+  }
+  const qs = params.toString()
+  return `#meeting/${encodeURIComponent(meetingId)}${qs ? `?${qs}` : ''}`
+}
+
+function computeSummaryRevisionKey(meeting: MeetingRecord | null | undefined): string {
+  if (!meeting) return 'pending-snapshot'
+  const state = meeting.summary?.state || meeting.summary_state || ''
+  const generation = meeting.summary?.generation ?? ''
+  const hash = meeting.base_files?.summary?.hash || ''
+  const path = meeting.base_files?.summary?.path || ''
+  return `${state}:${generation}:${hash}:${path}`
+}
+
+function segmentKey(seg: TranscriptSegment): string {
+  return seg.segment_id || seg.id || ''
+}
+
+function segmentEventSeq(seg: TranscriptSegment): number | null {
+  if (typeof seg.event_seq === 'number' && Number.isFinite(seg.event_seq)) return seg.event_seq
+  const legacySeq = (seg as { seq?: unknown }).seq
+  if (typeof legacySeq === 'number' && Number.isFinite(legacySeq)) return legacySeq
+  return null
+}
+
+function segmentOrderKey(seg: TranscriptSegment): number | null {
+  if (typeof seg.transcript_order === 'number' && Number.isFinite(seg.transcript_order)) {
+    return seg.transcript_order
+  }
+  return segmentEventSeq(seg)
+}
+
+function mergeDeduplicatedSegments(
+  older: TranscriptSegment[],
+  newer: TranscriptSegment[],
+  retractedIds?: ReadonlySet<string>,
+): TranscriptSegment[] {
+  const indexById = new Map<string, number>()
+  const merged: TranscriptSegment[] = []
+  for (const seg of [...older, ...newer]) {
+    if (seg.retracted || seg.type === 'transcript.retracted') continue
+    const key = segmentKey(seg)
+    if (key && retractedIds?.has(key)) continue
+    if (!key) {
+      merged.push(seg)
+      continue
+    }
+    const existingIdx = indexById.get(key)
+    if (existingIdx === undefined) {
+      indexById.set(key, merged.length)
+      merged.push(seg)
+    } else {
+      const prev = merged[existingIdx]
+      const prevRev = typeof prev.revision === 'number' ? prev.revision : 0
+      const nextRev = typeof seg.revision === 'number' ? seg.revision : 0
+      if (nextRev >= prevRev) {
+        merged[existingIdx] = seg
+      }
+    }
+  }
+  if (merged.length > 1 && merged.every((s) => segmentOrderKey(s) !== null)) {
+    return [...merged].sort((a, b) => segmentOrderKey(a)! - segmentOrderKey(b)!)
+  }
+  return merged
+}
+
+interface TranscriptPageResponse {
+  segments: TranscriptSegment[]
+  has_more?: boolean
+  next_before?: number | null
+}
+
+interface TranscriptGap {
+  after: number
+  before: number
+  failures: number
+}
+
+interface TranscriptHistory {
+  meetingId: string
+  segments: TranscriptSegment[]
+  nextBefore: number | null
+  hasMore: boolean
+  gaps: TranscriptGap[]
+}
+
+function advanceTranscriptWindow(
+  history: TranscriptHistory,
+  previous: MeetingSnapshot,
+  current: MeetingSnapshot,
+): TranscriptHistory {
+  if (previous === current) return history
+  const retracted = new Set(current.transcript_page?.retracted_ids ?? [])
+  const latestIds = new Set(current.segments.map(segmentKey))
+  const before = current.segments.length ? segmentEventSeq(current.segments[0]) : null
+  const slidOut = previous.segments.filter((segment) => {
+    const key = segmentKey(segment)
+    if (!key || latestIds.has(key) || retracted.has(key)) return false
+    const seq = segmentEventSeq(segment)
+    if (seq !== null && before !== null) return seq < before
+    return current.segments.length >= 120
+  })
+
+  // A revision keeps its segment ID but moves to a new event. Only event
+  // positions establish continuity, even when all previous IDs were retracted.
+  const after = previous.segments.reduce((max, segment) => Math.max(max, segmentEventSeq(segment) ?? 0), 0)
+  let gaps = history.gaps
+  if (current.transcript_page?.has_more && before !== null && after > 0 && before > after + 1) {
+    gaps = [...gaps, { after, before, failures: 0 }]
+  }
+  if (!slidOut.length && !retracted.size && gaps === history.gaps) return history
+  return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted) }
+}
+
 export function App() {
   const nativeAvailable = isNativeAvailable()
 
@@ -235,6 +370,9 @@ export function App() {
   const [homeRefreshFailed, setHomeRefreshFailed] = useState(false)
   const [serviceSettings, setServiceSettings] = useState<ServiceSettingsResponse | null>(null)
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
+  const snapshotRef = useRef<MeetingSnapshot | null>(null)
+  snapshotRef.current = snapshot
+  const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
   const [snapshotLoading, setSnapshotLoading] = useState(false)
   const [serverOffsetMs, setServerOffsetMs] = useState(0)
   const [lastSyncLabel, setLastSyncLabel] = useState('已连接')
@@ -249,33 +387,61 @@ export function App() {
   const lastSnapshotPollAtRef = useRef(0)
   const fastRefreshTimerRef = useRef<number | null>(null)
 
-  // Transcript paging & follow
-  const [olderSegments, setOlderSegments] = useState<TranscriptSegment[]>([])
-  const [showingOlderPage, setShowingOlderPage] = useState(false)
-  const [nextBefore, setNextBefore] = useState<number | null>(null)
-  const [hasMoreOlder, setHasMoreOlder] = useState(false)
+  // Transcript paging & follow (scoped by meetingId)
+  const [olderPage, setOlderPage] = useState<TranscriptHistory | null>(null)
+  const olderRequestRef = useRef(0)
+  const activeOlderPage = olderPage?.meetingId === activeMeetingId ? olderPage : null
+  const pendingGap = activeOlderPage?.gaps[0]
+  const gapNeedsRetry = pendingGap && pendingGap.failures >= 2
+  const syncStatus = gapNeedsRetry ? '历史发言未补齐' : pendingGap ? '正在补齐历史发言…' : lastSyncLabel
+  const showingOlderPage = Boolean(activeOlderPage && activeOlderPage.segments.length > 0)
+  const hasMoreOlder = activeOlderPage
+    ? activeOlderPage.hasMore
+    : Boolean(activeSnapshot?.transcript_page?.has_more)
   const [loadingOlder, setLoadingOlder] = useState(false)
   const [followLatest, setFollowLatest] = useState(true)
   const [focusedSegmentId, setFocusedSegmentId] = useState<string | null>(null)
   const [focusRequestSeq, setFocusRequestSeq] = useState(0)
 
-  // Documents & summary preview cache
+  // Documents & summary preview cache (scoped by meetingId + revisionKey)
   const [docContentCache, setDocContentCache] = useState<Record<string, string>>({})
   const [docLoading, setDocLoading] = useState(false)
-  const [summaryContent, setSummaryContent] = useState<string | null>(null)
+  const [summaryCache, setSummaryCache] = useState<{
+    meetingId: string
+    revisionKey: string
+    content: string
+  } | null>(null)
+  const [summaryError, setSummaryError] = useState<{
+    meetingId: string
+    revisionKey: string
+    message: string
+    retried: boolean
+  } | null>(null)
+  const summaryReqSeqRef = useRef(0)
+  const summaryInFlightRef = useRef<string | null>(null)
+  const activeSummaryContent = summaryCache?.meetingId === activeMeetingId ? summaryCache.content : null
   const [summaryLoading, setSummaryLoading] = useState(false)
-  const [filePreviewKind, setFilePreviewKind] = useState<'transcript' | 'summary' | null>(null)
-  const [filePreviewContent, setFilePreviewContent] = useState<string | null>(null)
+  const [filePreview, setFilePreview] = useState<{
+    meetingId: string
+    kind: 'transcript' | 'summary'
+    content: string | null
+  } | null>(null)
+  const activeFilePreview = filePreview?.meetingId === activeMeetingId ? filePreview : null
   const [filePreviewLoading, setFilePreviewLoading] = useState(false)
 
-  // Search state
+  // Search state (scoped by meetingId)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const searchSeqRef = useRef(0)
   const [searchQuery, setSearchQuery] = useState('')
   const [meetingSearchOpen, setMeetingSearchOpen] = useState(false)
   const [fullSearchOpen, setFullSearchOpen] = useState(false)
   const [searchFilter, setSearchFilter] = useState<SearchFilterKind>('all')
-  const [meetingSearchResult, setMeetingSearchResult] = useState<MeetingSearchResult | null>(null)
+  const [meetingSearch, setMeetingSearch] = useState<{
+    meetingId: string
+    result: MeetingSearchResult
+  } | null>(null)
+  const activeMeetingSearchResult =
+    meetingSearch?.meetingId === activeMeetingId ? meetingSearch.result : null
   const [meetingSearchLoading, setMeetingSearchLoading] = useState(false)
 
   // Dialog states
@@ -421,7 +587,17 @@ export function App() {
   homeMeetingsRef.current = home?.meetings ?? []
 
   const navigateTo = useCallback(
-    (nextRoute: RouteKind, idOrSub?: string, opts?: { skipSwitchCheck?: boolean }) => {
+    (
+      nextRoute: RouteKind,
+      idOrSub?: string,
+      opts?: {
+        skipSwitchCheck?: boolean
+        questionId?: string | null
+        meetingTab?: MeetingTabKey
+        detailTab?: DetailTabKey
+        preserveScrollFocus?: boolean
+      },
+    ) => {
       if (
         idOrSub &&
         shouldPromptSwitchMeeting({
@@ -435,30 +611,66 @@ export function App() {
         setSwitchPendingId(idOrSub)
         return
       }
+      searchSeqRef.current += 1
       setFullSearchOpen(false)
       setMeetingSearchOpen(false)
+      routeRef.current = nextRoute
       setRoute(nextRoute)
       if (nextRoute === 'meeting' && idOrSub) {
+        const isSwitchingMeeting = idOrSub !== activeMeetingIdRef.current
+        activeMeetingIdRef.current = idOrSub
         setActiveMeetingId(idOrSub)
-        setMeetingTab('transcript')
-        setSelectedQuestionId(null)
-        setOlderSegments([])
-        setShowingOlderPage(false)
-        setFollowLatest(true)
-        setFocusedSegmentId(null)
-        setFilePreviewKind(null)
-        setSummaryContent(null)
+        const nextTab = opts?.meetingTab ?? 'transcript'
+        const nextDetailTab = opts?.detailTab ?? 'answer'
+        const nextQuestionId = opts?.questionId ?? null
+        setMeetingTab(nextTab)
+        setDetailTab(nextDetailTab)
+        setSelectedQuestionId(nextQuestionId)
+        if (isSwitchingMeeting) {
+          summaryReqSeqRef.current += 1
+          summaryInFlightRef.current = null
+          olderRequestRef.current += 1
+          setSummaryLoading(false)
+          setSummaryError(null)
+          setOlderPage(null)
+          setLoadingOlder(false)
+          setFilePreview(null)
+          setFilePreviewLoading(false)
+          setMeetingSearch(null)
+          setMeetingSearchLoading(false)
+          setSummaryCache((prev) => (prev?.meetingId === idOrSub ? prev : null))
+        }
+        if (!opts?.preserveScrollFocus) {
+          setFollowLatest(true)
+          setFocusedSegmentId(null)
+        }
         setRecentIds((prev) => [idOrSub, ...prev.filter((x) => x !== idOrSub)].slice(0, 8))
-        window.location.hash = `#meeting/${encodeURIComponent(idOrSub)}`
+        const targetHash = buildMeetingHash(idOrSub, {
+          meetingTab: nextTab,
+          detailTab: nextDetailTab,
+          questionId: nextQuestionId,
+        })
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash
+        }
       } else if (nextRoute === 'settings') {
         const sub = (idOrSub as SettingsTabKey) || settingsTab || 'start'
         setSettingsTab(sub)
-        window.location.hash = `#settings/${sub}`
+        const targetHash = `#settings/${sub}`
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash
+        }
       } else if (nextRoute === 'vera') {
         if (idOrSub) setVeraSessionId(idOrSub)
-        window.location.hash = idOrSub ? `#vera/${encodeURIComponent(idOrSub)}` : '#vera'
+        const targetHash = idOrSub ? `#vera/${encodeURIComponent(idOrSub)}` : '#vera'
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash
+        }
       } else {
-        window.location.hash = `#${nextRoute}`
+        const targetHash = `#${nextRoute}`
+        if (window.location.hash !== targetHash) {
+          window.location.hash = targetHash
+        }
       }
     },
     [nativeState?.captureState, nativeState?.meetingId, settingsTab],
@@ -534,20 +746,49 @@ export function App() {
   )
 
   useEffect(() => {
-    const onHash = () => {
+    const applyParsedRoute = () => {
       const parsed = parseHash(window.location.hash)
+      routeRef.current = parsed.route
       setRoute(parsed.route)
-      if (parsed.meetingId) setActiveMeetingId(parsed.meetingId)
       if (parsed.veraSessionId) setVeraSessionId(parsed.veraSessionId)
       if (parsed.route === 'settings') setSettingsTab(parsed.settingsTab)
-      if (parsed.questionId) setSelectedQuestionId(parsed.questionId)
       if (parsed.route === 'meeting') {
+        setMeetingTab(parsed.meetingTab)
         setDetailTab(parsed.detailTab)
-        if (parsed.meetingTab !== 'transcript') setMeetingTab(parsed.meetingTab)
+        setSelectedQuestionId(parsed.questionId)
+        if (parsed.meetingId && parsed.meetingId !== activeMeetingIdRef.current) {
+          activeMeetingIdRef.current = parsed.meetingId
+          setActiveMeetingId(parsed.meetingId)
+          searchSeqRef.current += 1
+          summaryReqSeqRef.current += 1
+          summaryInFlightRef.current = null
+          olderRequestRef.current += 1
+          setSummaryLoading(false)
+          setSummaryError(null)
+          setFollowLatest(true)
+          setFocusedSegmentId(null)
+          setOlderPage(null)
+          setLoadingOlder(false)
+          setFilePreview(null)
+          setFilePreviewLoading(false)
+          setMeetingSearch(null)
+          setMeetingSearchLoading(false)
+          setSummaryCache((prev) => (prev?.meetingId === parsed.meetingId ? prev : null))
+          setFullSearchOpen(false)
+          setMeetingSearchOpen(false)
+          setRecentIds((prev) => [parsed.meetingId, ...prev.filter((x) => x !== parsed.meetingId)].slice(0, 8))
+        }
+      } else {
+        setFullSearchOpen(false)
+        setMeetingSearchOpen(false)
       }
     }
-    window.addEventListener('hashchange', onHash)
-    return () => window.removeEventListener('hashchange', onHash)
+    window.addEventListener('hashchange', applyParsedRoute)
+    window.addEventListener('popstate', applyParsedRoute)
+    return () => {
+      window.removeEventListener('hashchange', applyParsedRoute)
+      window.removeEventListener('popstate', applyParsedRoute)
+    }
   }, [])
 
   // Keyboard shortcut: ⌘K / Ctrl+K -> focus search
@@ -580,6 +821,53 @@ export function App() {
     return data
   }, [api])
 
+  // Keep the head stable across snapshot polls. Later gaps and manual history
+  // pages must not cancel an in-flight request or overwrite its cursor.
+  useEffect(() => {
+    if (!pendingGap || gapNeedsRetry || !authed || route !== 'meeting') return
+    const controller = new AbortController()
+    const { after, before } = pendingGap
+    const fillGap = async () => {
+      try {
+        const page = await api<TranscriptPageResponse>(
+          `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/segments?before=${before}&after=${after}`,
+          { signal: controller.signal },
+        )
+        if (controller.signal.aborted) return
+        const next = page.has_more ? page.next_before : null
+        if (page.has_more && (!next || next <= after || next >= before)) {
+          throw new Error('补取发言的分页位置无效')
+        }
+        const retracted = new Set(snapshotRef.current?.transcript_page?.retracted_ids ?? [])
+        setOlderPage((history) => {
+          if (!history || history.gaps[0] !== pendingGap) return history
+          const gaps = history.gaps.slice(1)
+          if (next) gaps.unshift({ after, before: next, failures: 0 })
+          return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, page.segments, retracted) }
+        })
+      } catch {
+        if (controller.signal.aborted) return
+        setOlderPage((history) => {
+          if (!history || history.gaps[0] !== pendingGap) return history
+          const retry = { ...pendingGap, failures: pendingGap.failures + 1 }
+          return { ...history, gaps: [retry, ...history.gaps.slice(1)] }
+        })
+      }
+    }
+    const timer = window.setTimeout(fillGap, pendingGap.failures ? 1000 : 0)
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [api, activeMeetingId, authed, route, pendingGap, gapNeedsRetry])
+
+  const retryTranscriptGap = () => {
+    setOlderPage((history) => {
+      if (!history || !pendingGap || history.gaps[0] !== pendingGap) return history
+      return { ...history, gaps: [{ ...pendingGap, failures: 0 }, ...history.gaps.slice(1)] }
+    })
+  }
+
   const loadSnapshot = useCallback(
     async (mid: string, showSpinner = false) => {
       if (!mid) return
@@ -593,12 +881,18 @@ export function App() {
       try {
         const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`)
         if (activeMeetingIdRef.current && mid !== activeMeetingIdRef.current) return
+        const prevSnap = snapshotRef.current
+        snapshotRef.current = data
         setSnapshot(data)
+        if (prevSnap && prevSnap !== data && prevSnap.meeting.id === mid) {
+          setOlderPage((history) => history?.meetingId === mid
+            ? advanceTranscriptWindow(history, prevSnap, data)
+            : history,
+          )
+        }
         if (typeof data.server_time === 'number') {
           setServerOffsetMs(Date.now() - data.server_time * 1000)
         }
-        setHasMoreOlder(Boolean(data.transcript_page?.has_more))
-        setNextBefore(data.transcript_page?.next_before ?? null)
         setLastSyncLabel(`已同步 · ${formatTime(Date.now(), false)}`)
       } finally {
         snapshotInFlightRef.current = false
@@ -758,16 +1052,16 @@ export function App() {
   }, [authed, route, activeMeetingId, loadSnapshot])
 
   const isCapturingViewedMeeting = Boolean(
-    snapshot &&
-      nativeState?.meetingId === snapshot.meeting.id &&
+    activeSnapshot &&
+      nativeState?.meetingId === activeSnapshot.meeting.id &&
       isActiveCaptureState(nativeState?.captureState),
   )
 
   const isMeetingBusy = Boolean(
-    snapshot &&
-      (snapshot.meeting.state === 'active' ||
-        snapshot.meeting.merged_audio?.state === 'merging' ||
-        snapshot.questions.some((q) => isWorkingQuestion(q.state)) ||
+    activeSnapshot &&
+      (activeSnapshot.meeting.state === 'active' ||
+        activeSnapshot.meeting.merged_audio?.state === 'merging' ||
+        activeSnapshot.questions.some((q) => isWorkingQuestion(q.state)) ||
         isCapturingViewedMeeting),
   )
 
@@ -782,14 +1076,14 @@ export function App() {
   )
 
   const isRealtimeHotPipeline = Boolean(
-    snapshot &&
-      snapshot.meeting.state !== 'ended' &&
-      (['pending', 'running'].includes(snapshot.meeting.coordinator_state || '') ||
-        snapshot.segments.some(
+    activeSnapshot &&
+      activeSnapshot.meeting.state !== 'ended' &&
+      (['pending', 'running'].includes(activeSnapshot.meeting.coordinator_state || '') ||
+        activeSnapshot.segments.some(
           (s) => s.asr_state === 'pending_refinement' || s.code === 'pending_refinement',
         ) ||
-        snapshot.questions.some((q) => ['queued', 'running'].includes(q.state)) ||
-        snapshot.documents.some((d) => d.state === 'pending')),
+        activeSnapshot.questions.some((q) => ['queued', 'running'].includes(q.state)) ||
+        activeSnapshot.documents.some((d) => d.state === 'pending')),
   )
 
   useEffect(() => {
@@ -806,8 +1100,8 @@ export function App() {
   // 1s live clock ticker ONLY when live duration or working research is present
   const needsClockTick = Boolean(
     home?.meetings.some((m) => m.state === 'active') ||
-      snapshot?.meeting.state === 'active' ||
-      snapshot?.questions.some((q) => isWorkingQuestion(q.state)),
+      activeSnapshot?.meeting.state === 'active' ||
+      activeSnapshot?.questions.some((q) => isWorkingQuestion(q.state)),
   )
   useEffect(() => {
     if (!needsClockTick) return
@@ -815,42 +1109,127 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [needsClockTick])
 
-  // Auto-load summary content when switching to summary tab
-  const loadSummaryMarkdown = useCallback(async () => {
+  // Auto-load summary content when switching to summary tab or when summary revision advances
+  const hasActiveSnapshot = Boolean(activeSnapshot)
+  const currentSummaryRevisionKey = computeSummaryRevisionKey(activeSnapshot?.meeting)
+  const activeSummaryError =
+    summaryError?.meetingId === activeMeetingId &&
+    summaryError?.revisionKey === currentSummaryRevisionKey
+      ? summaryError
+      : null
+  const loadSummaryMarkdown = useCallback(
+    async (targetMid: string, revisionKey: string, isRetry = false) => {
+      if (!targetMid) return
+      const flightKey = `${targetMid}|${revisionKey}`
+      if (!isRetry && summaryInFlightRef.current === flightKey) return
+      summaryInFlightRef.current = flightKey
+      const seq = ++summaryReqSeqRef.current
+      setSummaryLoading(true)
+      try {
+        const res = await api<{ content?: string }>(
+          `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`,
+        )
+        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        setSummaryCache({
+          meetingId: targetMid,
+          revisionKey,
+          content: res.content || '',
+        })
+        setSummaryError((prev) => (prev?.meetingId === targetMid ? null : prev))
+      } catch (err) {
+        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        const curMeeting =
+          snapshotRef.current?.meeting.id === targetMid ? snapshotRef.current.meeting : null
+        const summaryExpected = Boolean(
+          curMeeting?.base_files?.summary ||
+            ['completed', 'ready', 'done'].includes(
+              curMeeting?.summary?.state || curMeeting?.summary_state || '',
+            ),
+        )
+        if (err instanceof ApiError && err.status === 404 && !summaryExpected) {
+          setSummaryCache({
+            meetingId: targetMid,
+            revisionKey,
+            content: '',
+          })
+          setSummaryError((prev) => (prev?.meetingId === targetMid ? null : prev))
+        } else {
+          setSummaryError({
+            meetingId: targetMid,
+            revisionKey,
+            message: err instanceof Error ? err.message : '读取会议纪要失败',
+            retried: isRetry,
+          })
+        }
+      } finally {
+        if (summaryInFlightRef.current === flightKey) {
+          summaryInFlightRef.current = null
+        }
+        if (summaryReqSeqRef.current === seq) {
+          setSummaryLoading(false)
+        }
+      }
+    },
+    [api],
+  )
+
+  const handleRetrySummaryLoad = useCallback(() => {
     if (!activeMeetingId) return
-    setSummaryLoading(true)
-    try {
-      const res = await api<{ content?: string }>(
-        `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/files/summary`,
-      )
-      setSummaryContent(res.content || '')
-    } catch {
-      setSummaryContent('')
-    } finally {
-      setSummaryLoading(false)
-    }
-  }, [api, activeMeetingId])
+    summaryInFlightRef.current = null
+    setSummaryError(null)
+    void loadSummaryMarkdown(activeMeetingId, currentSummaryRevisionKey, true)
+  }, [activeMeetingId, currentSummaryRevisionKey, loadSummaryMarkdown])
 
   useEffect(() => {
-    if (route === 'meeting' && meetingTab === 'summary' && activeMeetingId && summaryContent === null) {
-      void loadSummaryMarkdown()
+    if (
+      route !== 'meeting' ||
+      meetingTab !== 'summary' ||
+      !activeMeetingId ||
+      !hasActiveSnapshot
+    ) {
+      return
     }
-  }, [route, meetingTab, activeMeetingId, summaryContent, loadSummaryMarkdown])
+    const cacheMatches =
+      summaryCache?.meetingId === activeMeetingId &&
+      summaryCache?.revisionKey === currentSummaryRevisionKey
+    if (cacheMatches) return
+    if (!activeSummaryError) {
+      void loadSummaryMarkdown(activeMeetingId, currentSummaryRevisionKey, false)
+      return
+    }
+    if (!activeSummaryError.retried) {
+      const targetMid = activeMeetingId
+      const targetRev = currentSummaryRevisionKey
+      const timer = window.setTimeout(() => {
+        void loadSummaryMarkdown(targetMid, targetRev, true)
+      }, 1500)
+      return () => window.clearTimeout(timer)
+    }
+  }, [
+    route,
+    meetingTab,
+    activeMeetingId,
+    hasActiveSnapshot,
+    summaryCache,
+    activeSummaryError,
+    currentSummaryRevisionKey,
+    loadSummaryMarkdown,
+  ])
 
   // Auto-load selected question markdown document
   const selectedQuestion = useMemo(
-    () => snapshot?.questions.find((q) => q.id === selectedQuestionId) ?? null,
-    [snapshot?.questions, selectedQuestionId],
+    () => activeSnapshot?.questions.find((q) => q.id === selectedQuestionId) ?? null,
+    [activeSnapshot?.questions, selectedQuestionId],
   )
   const selectedDocId = useMemo(() => {
-    if (!selectedQuestion || !snapshot) return null
+    if (!selectedQuestion || !activeSnapshot) return null
     return (
       selectedQuestion.artifact_id ||
       selectedQuestion.document_id ||
-      snapshot.documents.find((d) => d.question_id === selectedQuestion.id)?.id ||
+      activeSnapshot.documents.find((d) => d.question_id === selectedQuestion.id)?.id ||
       null
     )
-  }, [selectedQuestion, snapshot])
+  }, [selectedQuestion, activeSnapshot])
 
   useEffect(() => {
     if (detailTab !== 'document' || !selectedDocId || docContentCache[selectedDocId] !== undefined) return
@@ -870,40 +1249,44 @@ export function App() {
   // In-meeting search query execution with race-condition fence
   const runMeetingSearch = useCallback(
     async (q: string, segOffset = 0, qOffset = 0, append = false) => {
-      if (!activeMeetingId || !q.trim()) {
-        setMeetingSearchResult(null)
+      const targetMid = activeMeetingId
+      if (!targetMid || !q.trim()) {
+        setMeetingSearch(null)
         return
       }
       const seq = ++searchSeqRef.current
       setMeetingSearchLoading(true)
       try {
         const res = await api<MeetingSearchResult>(
-          `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/search?q=${encodeURIComponent(q.trim())}&segment_offset=${segOffset}&question_offset=${qOffset}`,
+          `/live/v2/meetings/${encodeURIComponent(targetMid)}/search?q=${encodeURIComponent(q.trim())}&segment_offset=${segOffset}&question_offset=${qOffset}`,
         )
         if (searchSeqRef.current !== seq) return
-        setMeetingSearchResult((prev) =>
-          append && prev
-            ? {
-                ...res,
-                segments: [...prev.segments, ...res.segments],
-                questions: [...prev.questions, ...res.questions],
-              }
-            : res,
-        )
+        if (activeMeetingIdRef.current !== targetMid) return
+        setMeetingSearch((prev) => ({
+          meetingId: targetMid,
+          result:
+            append && prev && prev.meetingId === targetMid
+              ? {
+                  ...res,
+                  segments: [...prev.result.segments, ...res.segments],
+                  questions: [...prev.result.questions, ...res.questions],
+                }
+              : res,
+        }))
       } catch (err) {
-        if (searchSeqRef.current === seq) {
+        if (searchSeqRef.current === seq && activeMeetingIdRef.current === targetMid) {
           notify(err instanceof Error ? err.message : '搜索本场会议失败')
         }
       } finally {
         if (searchSeqRef.current === seq) setMeetingSearchLoading(false)
       }
     },
-    [api, activeMeetingId],
+    [api, activeMeetingId, notify],
   )
 
   useEffect(() => {
     if (route !== 'meeting' || !searchQuery.trim()) {
-      setMeetingSearchResult(null)
+      setMeetingSearch(null)
       return
     }
     const t = window.setTimeout(() => void runMeetingSearch(searchQuery), 180)
@@ -1130,13 +1513,8 @@ export function App() {
     const audioSource = nativeState?.audioSource || 'system'
     const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
     const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
-    const authorizedSources = snapshot?.meeting.speech_authorization?.sources ?? []
-    const alreadyAuthorized = Boolean(
-      snapshot?.meeting.speech_authorization?.authorized &&
-        !snapshot.meeting.speech_authorization.revoked &&
-        (!authorizedSources.length || sources.every((s) => authorizedSources.includes(s))),
-    )
-    if (scope.requiresConsent && !alreadyAuthorized) {
+    const speechAuth = activeSnapshot?.meeting.speech_authorization
+    if (!matchesAuthorizedSpeechScope(speechAuth, scope)) {
       setSpeechConsentState({
         open: true,
         scope,
@@ -1161,8 +1539,8 @@ export function App() {
   }
 
   const handleContinueImport = useCallback(() => {
-    if (!activeMeetingId || !snapshot) return
-    const existingJob = snapshot.meeting.audio_import
+    if (!activeMeetingId || !activeSnapshot) return
+    const existingJob = activeSnapshot.meeting.audio_import
     const provider = existingJob?.provider || fileSpeechProvider
     const dispatchResume = () => {
       const currentAudio = nativeStateRef.current?.audioFile
@@ -1179,7 +1557,7 @@ export function App() {
         })
         return
       }
-      const savedRecording = (snapshot.meeting.recordings ?? []).find(
+      const savedRecording = (activeSnapshot.meeting.recordings ?? []).find(
         (rec) =>
           rec.source === 'file' &&
           (rec.state === 'saved' || rec.state === 'partial') &&
@@ -1198,13 +1576,8 @@ export function App() {
     }
 
     const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], provider)
-    const speechAuth = snapshot.meeting.speech_authorization
-    const authorizedCurrentRevision = Boolean(
-      speechAuth?.authorized &&
-        !speechAuth.revoked &&
-        (!scope.revision || !speechAuth.revision || speechAuth.revision === scope.revision),
-    )
-    if (scope.requiresConsent && !authorizedCurrentRevision) {
+    const speechAuth = activeSnapshot.meeting.speech_authorization
+    if (!matchesAuthorizedSpeechScope(speechAuth, scope)) {
       setSpeechConsentState({
         open: true,
         scope,
@@ -1224,23 +1597,22 @@ export function App() {
       return
     }
     dispatchResume()
-  }, [activeMeetingId, snapshot, fileSpeechProvider, serviceSettings, api, commitMeetingSelection, notify])
+  }, [activeMeetingId, activeSnapshot, fileSpeechProvider, serviceSettings, api, commitMeetingSelection, notify])
 
   const handleRestartImportFromMeeting = useCallback(() => {
     setRetranscribeTarget(null)
     if (
-      snapshot &&
-      snapshot.meeting.id === activeMeetingId &&
-      snapshot.meeting.state === 'active' &&
-      snapshot.meeting.input_kind === 'audio_file' &&
-      !snapshot.meeting.audio_import
+      activeSnapshot &&
+      activeSnapshot.meeting.state === 'active' &&
+      activeSnapshot.meeting.input_kind === 'audio_file' &&
+      !activeSnapshot.meeting.audio_import
     ) {
-      setBindImportTarget({ meetingId: snapshot.meeting.id, title: snapshot.meeting.title })
+      setBindImportTarget({ meetingId: activeSnapshot.meeting.id, title: activeSnapshot.meeting.title })
     } else {
       setBindImportTarget(null)
     }
     setImportOpen(true)
-  }, [snapshot, activeMeetingId])
+  }, [activeSnapshot])
 
   const handleTryDemo = async () => {
     try {
@@ -1263,11 +1635,19 @@ export function App() {
       : `${nativeState.updates.currentVersion}`
     : ''
   const visibleSegments = useMemo(() => {
-    const latest = snapshot?.segments ?? []
-    if (!showingOlderPage || olderSegments.length === 0) return latest
-    const seen = new Set(olderSegments.map((s) => s.segment_id || s.id))
-    return [...olderSegments, ...latest.filter((s) => !seen.has(s.segment_id || s.id))]
-  }, [snapshot?.segments, olderSegments, showingOlderPage])
+    const latest = activeSnapshot?.segments ?? []
+    const retractedSet = new Set(activeSnapshot?.transcript_page?.retracted_ids ?? [])
+    if (!activeOlderPage || activeOlderPage.segments.length === 0) {
+      return retractedSet.size > 0
+        ? latest.filter((s) => {
+            if (s.retracted || s.type === 'transcript.retracted') return false
+            const key = segmentKey(s)
+            return !key || !retractedSet.has(key)
+          })
+        : latest
+    }
+    return mergeDeduplicatedSegments(activeOlderPage.segments, latest, retractedSet)
+  }, [activeSnapshot?.segments, activeSnapshot?.transcript_page?.retracted_ids, activeOlderPage])
 
   if (!authed) {
     if (authLoading || bootstrapRef.current?.isDesktopBootstrap) {
@@ -1333,7 +1713,7 @@ export function App() {
       <div className="flex-1 min-w-0 min-h-0 flex flex-col rounded-[16px] border border-[var(--line)] bg-[var(--surface)] shadow-[0_1px_3px_rgba(15,23,42,0.04),0_8px_24px_rgba(15,23,42,0.03)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.05)] overflow-hidden">
         <TopBar
           route={route}
-          meeting={snapshot?.meeting ?? null}
+          meeting={activeSnapshot?.meeting ?? null}
           effectiveTheme={effectiveTheme}
           themePreference={themePref}
           layout={layoutPref}
@@ -1342,7 +1722,7 @@ export function App() {
           nowMs={nowMs}
           searchQuery={searchQuery}
           searchInputRef={searchInputRef}
-          meetingSearchResult={meetingSearchResult}
+          meetingSearchResult={activeMeetingSearchResult}
           meetingSearchLoading={meetingSearchLoading}
           meetingSearchOpen={meetingSearchOpen}
           onSearchChange={setSearchQuery}
@@ -1405,15 +1785,17 @@ export function App() {
                 )
               }
               onOpenInMeeting={(mid, qid) => {
-                navigateTo('meeting', mid)
-                if (qid) setSelectedQuestionId(qid)
+                navigateTo('meeting', mid, {
+                  meetingTab: qid ? 'questions' : 'transcript',
+                  questionId: qid || null,
+                })
               }}
             />
           )}
 
           {route === 'meeting' && (
             <MeetingView
-              snapshot={snapshot}
+              snapshot={activeSnapshot}
               loading={snapshotLoading}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
@@ -1434,10 +1816,12 @@ export function App() {
               selectedQuestionId={selectedQuestionId}
               selectedDocContent={selectedDocId ? docContentCache[selectedDocId] ?? null : null}
               selectedDocLoading={docLoading}
-              summaryContent={summaryContent}
+              summaryContent={activeSummaryContent}
               summaryLoading={summaryLoading}
-              filePreviewKind={filePreviewKind}
-              filePreviewContent={filePreviewContent}
+              summaryLoadError={activeSummaryError?.message ?? null}
+              onRetrySummaryLoad={handleRetrySummaryLoad}
+              filePreviewKind={activeFilePreview?.kind ?? null}
+              filePreviewContent={activeFilePreview?.content ?? null}
               filePreviewLoading={filePreviewLoading}
               segments={visibleSegments}
               hasMoreOlder={hasMoreOlder}
@@ -1449,13 +1833,24 @@ export function App() {
               fullSearchOpen={fullSearchOpen}
               searchQuery={searchQuery}
               searchFilter={searchFilter}
-              searchResult={meetingSearchResult}
+              searchResult={activeMeetingSearchResult}
               searchLoading={meetingSearchLoading}
-              syncStatus={lastSyncLabel}
+              syncStatus={syncStatus}
+              onRetryTranscriptGap={gapNeedsRetry ? retryTranscriptGap : undefined}
               onMeetingTabChange={(tab) => {
                 searchSeqRef.current += 1
                 setFullSearchOpen(false)
                 setMeetingTab(tab)
+                if (activeMeetingIdRef.current) {
+                  const nextHash = buildMeetingHash(activeMeetingIdRef.current, {
+                    meetingTab: tab,
+                    detailTab,
+                    questionId: selectedQuestionId,
+                  })
+                  if (window.location.hash !== nextHash) {
+                    window.history.replaceState(null, '', nextHash)
+                  }
+                }
               }}
               onDetailTabChange={setDetailTab}
               onQueueFilterChange={setQueueFilter}
@@ -1467,38 +1862,53 @@ export function App() {
                 setFollowLatest(next)
                 if (next) {
                   setFocusedSegmentId(null)
-                  if (showingOlderPage) {
-                    setShowingOlderPage(false)
-                    setOlderSegments([])
-                  }
+                  olderRequestRef.current += 1
+                  setLoadingOlder(false)
+                  setOlderPage(null)
                 }
               }}
               onClearFocusedSegment={() => setFocusedSegmentId(null)}
               onLoadOlderSegments={async () => {
-                if (!activeMeetingId || !nextBefore || loadingOlder) return
+                const targetMid = activeMeetingId
+                const effectiveNextBefore = activeOlderPage
+                  ? activeOlderPage.nextBefore
+                  : (activeSnapshot?.transcript_page?.next_before ?? null)
+                if (!targetMid || !activeSnapshot || !effectiveNextBefore || loadingOlder) return
+                const requestId = ++olderRequestRef.current
                 setLoadingOlder(true)
                 try {
-                  const res = await api<{
-                    segments: TranscriptSegment[]
-                    has_more?: boolean
-                    next_before?: number | null
-                  }>(
-                    `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/segments?before=${nextBefore}`,
+                  const res = await api<TranscriptPageResponse>(
+                    `/live/v2/meetings/${encodeURIComponent(targetMid)}/segments?before=${effectiveNextBefore}`,
                   )
-                  setOlderSegments((prev) => [...res.segments, ...prev])
-                  setShowingOlderPage(true)
+                  if (olderRequestRef.current !== requestId || activeMeetingIdRef.current !== targetMid) return
+                  const current = snapshotRef.current
+                  if (current?.meeting.id !== targetMid) return
+                  const retracted = new Set(current.transcript_page?.retracted_ids ?? [])
+                  setOlderPage((prev) => {
+                    const existing = prev?.meetingId === targetMid ? prev : null
+                    const history = {
+                      meetingId: targetMid,
+                      segments: mergeDeduplicatedSegments(res.segments, existing?.segments ?? [], retracted),
+                      gaps: existing?.gaps ?? [],
+                      nextBefore: res.next_before ?? null,
+                      hasMore: Boolean(res.has_more),
+                    }
+                    // During the first page request there was no history to advance on poll.
+                    return existing ? history : advanceTranscriptWindow(history, activeSnapshot, current)
+                  })
                   setFollowLatest(false)
-                  setHasMoreOlder(Boolean(res.has_more))
-                  setNextBefore(res.next_before ?? null)
                 } catch (err) {
-                  notify(err instanceof Error ? err.message : '加载更早发言失败')
+                  if (olderRequestRef.current === requestId && activeMeetingIdRef.current === targetMid) {
+                    notify(err instanceof Error ? err.message : '加载更早发言失败')
+                  }
                 } finally {
-                  setLoadingOlder(false)
+                  if (olderRequestRef.current === requestId) setLoadingOlder(false)
                 }
               }}
               onReturnToLatestSegments={() => {
-                setShowingOlderPage(false)
-                setOlderSegments([])
+                olderRequestRef.current += 1
+                setLoadingOlder(false)
+                setOlderPage(null)
                 setFocusedSegmentId(null)
                 setFollowLatest(true)
               }}
@@ -1574,9 +1984,9 @@ export function App() {
                 postNative({ action: 'stopCapture', meetingId: activeMeetingId })
               }}
               onToggleResearchAutomation={async () => {
-                if (!activeMeetingId || !snapshot) return
+                if (!activeMeetingId || !activeSnapshot) return
                 try {
-                  const action = snapshot.meeting.research_paused ? 'resume_research' : 'pause_research'
+                  const action = activeSnapshot.meeting.research_paused ? 'resume_research' : 'pause_research'
                   await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
                     method: 'POST',
                     body: { action },
@@ -1661,22 +2071,25 @@ export function App() {
               onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
               onOpenFilePreview={async (kind) => {
-                if (!activeMeetingId) return
-                setFilePreviewKind(kind)
+                const targetMid = activeMeetingId
+                if (!targetMid) return
+                setFilePreview({ meetingId: targetMid, kind, content: null })
                 setFilePreviewLoading(true)
                 try {
                   const res = await api<{ content?: string }>(
-                    `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/files/${kind}`,
+                    `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/${kind}`,
                   )
-                  setFilePreviewContent(res.content || '')
+                  if (activeMeetingIdRef.current !== targetMid) return
+                  setFilePreview({ meetingId: targetMid, kind, content: res.content || '' })
                 } catch (err) {
+                  if (activeMeetingIdRef.current !== targetMid) return
                   notify(err instanceof Error ? err.message : '读取会议文件失败')
-                  setFilePreviewContent('')
+                  setFilePreview({ meetingId: targetMid, kind, content: '' })
                 } finally {
                   setFilePreviewLoading(false)
                 }
               }}
-              onCloseFilePreview={() => setFilePreviewKind(null)}
+              onCloseFilePreview={() => setFilePreview(null)}
               onDownloadTranscript={async () => {
                 if (!activeMeetingId) return
                 try {
@@ -1684,7 +2097,7 @@ export function App() {
                     `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/transcript`,
                   )
                   downloadMarkdownFile(
-                    res.filename || `${snapshot?.meeting.title || 'transcript'}.md`,
+                    res.filename || `${activeSnapshot?.meeting.title || 'transcript'}.md`,
                     res.content || '',
                   )
                 } catch (err) {
@@ -1711,7 +2124,10 @@ export function App() {
                     body: { regenerate },
                   })
                   notify('已触发纪要生成')
-                  setSummaryContent(null)
+                  summaryReqSeqRef.current += 1
+                  summaryInFlightRef.current = null
+                  setSummaryError(null)
+                  setSummaryCache(null)
                   await loadSnapshot(activeMeetingId, false)
                 } catch (err) {
                   notify(err instanceof Error ? err.message : '触发纪要生成失败')
@@ -1744,7 +2160,7 @@ export function App() {
                 postNative({ action: 'useMeetingAudio', meetingId: activeMeetingId, fileId })
                 setRetranscribeTarget({
                   meetingId: activeMeetingId,
-                  title: snapshot?.meeting.title || '本场会议',
+                  title: activeSnapshot?.meeting.title || '本场会议',
                 })
                 setImportOpen(true)
               }}
@@ -1752,11 +2168,11 @@ export function App() {
               onRestartImport={handleRestartImportFromMeeting}
               onSearchFilterChange={setSearchFilter}
               onLoadMoreSearch={() => {
-                if (!meetingSearchResult) return
+                if (!activeMeetingSearchResult) return
                 void runMeetingSearch(
                   searchQuery,
-                  meetingSearchResult.segments.length,
-                  meetingSearchResult.questions.length,
+                  activeMeetingSearchResult.segments.length,
+                  activeMeetingSearchResult.questions.length,
                   true,
                 )
               }}
@@ -1877,7 +2293,9 @@ export function App() {
         open={permissionsOpen}
         effectiveTheme={effectiveTheme}
         onOpenChange={setPermissionsOpen}
-        initial={snapshot?.meeting.permissions ?? { model: false, search: false, auto_search: false }}
+        initial={
+          activeSnapshot?.meeting.permissions ?? { model: false, search: false, auto_search: false }
+        }
         onSave={async (perms) => {
           if (!activeMeetingId) return
           await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/permissions`, {
@@ -1893,7 +2311,7 @@ export function App() {
         open={endDialogOpen}
         effectiveTheme={effectiveTheme}
         onOpenChange={setEndDialogOpen}
-        meetingTitle={snapshot?.meeting.title || '本场会议'}
+        meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
         onConfirmEnd={async () => {
           if (!activeMeetingId) return
           await stopNativeCaptureAndWait(activeMeetingId)
@@ -1953,7 +2371,9 @@ export function App() {
           notify('会议及本机文件已删除')
           await loadHome()
           if (activeMeetingId === mid) {
+            activeMeetingIdRef.current = ''
             setActiveMeetingId('')
+            snapshotRef.current = null
             setSnapshot(null)
             navigateTo('meetings')
           }
@@ -1964,17 +2384,17 @@ export function App() {
         open={meetingInfoOpen}
         effectiveTheme={effectiveTheme}
         onOpenChange={setMeetingInfoOpen}
-        snapshot={snapshot}
+        snapshot={activeSnapshot}
         serverOffsetMs={serverOffsetMs}
         nowMs={nowMs}
-        lastSyncLabel={lastSyncLabel}
+        lastSyncLabel={syncStatus}
       />
 
       <ActivityDialog
         open={activityOpen}
         effectiveTheme={effectiveTheme}
         onOpenChange={setActivityOpen}
-        snapshot={snapshot}
+        snapshot={activeSnapshot}
       />
 
       <SummaryRevisionDialog
@@ -1986,9 +2406,11 @@ export function App() {
         api={api}
         onSaved={() => {
           notify('纪要修订已保存')
-          setSummaryContent(null)
+          summaryReqSeqRef.current += 1
+          summaryInFlightRef.current = null
+          setSummaryError(null)
+          setSummaryCache(null)
           if (activeMeetingId === summaryRevState.meetingId) {
-            void loadSummaryMarkdown()
             void loadSnapshot(activeMeetingId, false)
           }
         }}
@@ -2004,10 +2426,14 @@ export function App() {
         nativeAvailable={nativeAvailable}
         api={api}
         onLocate={(sid) => {
-          if (sourceDialogState.meetingId !== activeMeetingId) {
-            navigateTo('meeting', sourceDialogState.meetingId)
+          if (sourceDialogState.meetingId !== activeMeetingIdRef.current) {
+            navigateTo('meeting', sourceDialogState.meetingId, {
+              meetingTab: 'transcript',
+              preserveScrollFocus: true,
+            })
+          } else {
+            setMeetingTab('transcript')
           }
-          setMeetingTab('transcript')
           setFollowLatest(false)
           setFocusedSegmentId(sid)
           setFocusRequestSeq((n) => n + 1)

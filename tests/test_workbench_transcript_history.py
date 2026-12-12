@@ -75,9 +75,40 @@ class TranscriptHistoryTest(unittest.TestCase):
         self.assertFalse({'demo:mic:3', 'demo:mic:4'} & {s['id'] for s in older['segments']})
 
     def test_cursor_is_bounded_and_other_project_cannot_read(self):
-        for query in ('', '?before=0', '?before=q', '?before=9223372036854775808'):
+        for query in ('', '?before=0', '?before=q', '?before=9223372036854775808',
+                      '?before=10&after=-1', '?before=10&after=10', '?before=10&after=15',
+                      '?before=10&after=bad', '?before=10&after=9223372036854775808'):
             self.assertEqual(self.client.get(self.uri + '/segments' + query, headers=self.headers).status_code, 400)
         path = self.uri + '/segments?before=999'
         self.assertEqual(self.client.get(path).status_code, 401)
         other = self.store.seed()['members'][0]['token']
         self.assertEqual(self.client.get(path, headers={'Authorization': 'Bearer ' + other}).status_code, 403)
+
+    def test_disjoint_gap_backfill_interval_and_retracted_ids_snapshot_contract(self):
+        for n in range(1, 351):
+            self.ingest(n, n)
+        # Retract an early segment (seq 12) and a gap-range segment (seq 180)
+        self.ingest(351, 12, 2, 'retracted')
+        self.ingest(352, 180, 2, 'retracted')
+
+        snap = self.client.get(self.uri + '/snapshot', headers=self.headers).get_json()
+        tp = snap['transcript_page']
+        self.assertEqual(set(tp['retracted_ids']), {'demo:mic:12', 'demo:mic:180'})
+        # changes keeps strict 3-key backward-compatible contract
+        self.assertTrue(all(set(c.keys()) == {'epoch', 'segment_id', 'revision'} for c in tp['changes']))
+
+        # Disjoint range backfill: open interval (after_seq, before_seq) excluding retracted seq 180
+        all_before = self.client.get(
+            self.uri + '/segments?before=9999&after=1', headers=self.headers,
+        ).get_json()['segments']
+        seq_by_id = {s['id']: s['event_seq'] for s in all_before}
+        after_seq = seq_by_id['demo:mic:150']
+        before_seq = seq_by_id['demo:mic:231']
+        gap_page = self.client.get(
+            f'{self.uri}/segments?before={before_seq}&after={after_seq}',
+            headers=self.headers,
+        ).get_json()
+        expected_ids = [f'demo:mic:{n}' for n in range(151, 231) if n != 180]
+        self.assertEqual([s['id'] for s in gap_page['segments']], expected_ids)
+        self.assertFalse(gap_page['has_more'])
+        self.assertIsNone(gap_page['next_before'])

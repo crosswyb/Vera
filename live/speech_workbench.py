@@ -4,7 +4,12 @@ import json
 import time
 
 from live.recording_archive import identity
-from live.speech_settings import LOCAL_SPEECH_PROVIDERS, PROVIDER_KINDS, DashScopeVocabularySync
+from live.speech_settings import (
+    DASHSCOPE_VOCABULARY_PATH,
+    LOCAL_SPEECH_PROVIDERS,
+    PROVIDER_KINDS,
+    DashScopeVocabularySync,
+)
 from live.store import require
 
 
@@ -13,8 +18,22 @@ CAPTURE_SAVED = {'complete', 'with_gaps', 'no_audio'}
 
 
 class SpeechWorkbench:
+    @staticmethod
+    def _cloud_hotwords_for_scope(settings, provider, kind):
+        if (provider == 'dashscope' and kind == 'live'
+                and not settings.speech.providers.dashscope.vocabulary_id):
+            return list(settings.speech.custom_hotwords)
+        return []
+
+    @staticmethod
+    def _cloud_vocabulary_destination_for_scope(settings, provider, kind, custom_hotwords):
+        if (provider == 'dashscope' and kind == 'live' and custom_hotwords
+                and settings.speech.providers.dashscope.base_url):
+            return settings.speech.providers.dashscope.base_url.rstrip('/') + DASHSCOPE_VOCABULARY_PATH
+        return ''
+
     def _speech_gaps(self, db, meeting):
-        """Join saved gaps to their durable ASR events, including older meetings."""
+        """Join saved gaps to their durable ASR and native audio control events."""
         gaps = [{**gap, 'capture_epoch': epoch_id}
                 for epoch_id, epoch in meeting.get('capture_epochs', {}).items()
                 for gap in epoch.get('gaps', [])]
@@ -28,34 +47,60 @@ class SpeechWorkbench:
         failures, diagnostics = {}, {}
         rows = db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') "
                           "NOT IN ('transcript.interim','audio.level') AND json_extract(data,'$.type') "
-                          "IN ('asr.error','asr.status','asr.gap') ORDER BY seq", (meeting['id'],))
+                          "IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap') ORDER BY seq",
+                          (meeting['id'],))
         for row in rows:
             event = json.loads(row[0])
             value = event['payload']
-            binding = (value.get('capture_epoch'), value.get('source'))
-            if binding not in bindings:
-                continue
-            causes = failures.setdefault(binding, [])
-            if event['type'] == 'asr.error':
-                cause = {key: value.get(key) for key in ('provider', 'code', 'detail')}
-                if not causes or causes[-1] != cause:
-                    causes.append(cause)
-            elif event['type'] == 'asr.status' and (value.get('state') or value.get('status')) in {
-                    'running', 'ready', 'recognizing', 'local', 'degraded'}:
-                causes.clear()
-            elif event['type'] == 'asr.gap':
-                key = (*binding, value.get('audio_start_ms'), value.get('audio_end_ms'), value.get('code'))
-                diagnostics[key] = {'provider': value.get('provider'), 'detail': value.get('detail'),
-                                    'causes': list(causes)}
-        recording_by_binding = {
-            (r.get('epoch'), r.get('source')): r['id']
+            epoch_id = value.get('capture_epoch')
+            is_control = (
+                event['type'] in {'audio.error', 'audio.gap'}
+                and epoch_id
+                and value.get('stream_id') == 'control-' + str(epoch_id)
+            )
+            if is_control:
+                target_bindings = [b for b in bindings if b[0] == epoch_id]
+            else:
+                candidate = (epoch_id, value.get('source'))
+                target_bindings = [candidate] if candidate in bindings else []
+            for binding in target_bindings:
+                causes = failures.setdefault(binding, [])
+                if event['type'] in {'asr.error', 'audio.error'}:
+                    cause = {key: value.get(key) for key in ('provider', 'code', 'detail')}
+                    if not causes or causes[-1] != cause:
+                        causes.append(cause)
+                elif event['type'] == 'asr.status' and (value.get('state') or value.get('status')) in {
+                        'running', 'ready', 'recognizing', 'local', 'degraded'}:
+                    causes.clear()
+                elif event['type'] in {'asr.gap', 'audio.gap'}:
+                    key = (*binding, value.get('audio_start_ms'), value.get('audio_end_ms'), value.get('code'))
+                    diag = {'causes': list(causes)}
+                    if value.get('provider') is not None:
+                        diag['provider'] = value.get('provider')
+                    if value.get('detail') is not None:
+                        diag['detail'] = value.get('detail')
+                    diagnostics[key] = diag
+        epochs_by_id = meeting.get('capture_epochs', {})
+        recording_record_by_binding = {
+            (r.get('epoch'), r.get('source')): r
             for r in meeting.get('recordings', [])
-            if r.get('id') and r.get('epoch') and r.get('source') and r.get('state') in {'saved', 'partial'}
+            if r.get('epoch') and r.get('source')
+        }
+        recording_by_binding = {
+            binding: r['id']
+            for binding, r in recording_record_by_binding.items()
+            if r.get('id') and r.get('state') in {'saved', 'partial'}
         }
         enriched = []
         for gap in gaps:
             binding = (gap['capture_epoch'], gap.get('source'))
             item = {**gap, **diagnostics.get((*binding, gap.get('start_ms'), gap.get('end_ms'), gap.get('code')), {})}
+            epoch_state = (epochs_by_id.get(gap['capture_epoch']) or {}).get('state')
+            if epoch_state:
+                item['epoch_state'] = epoch_state
+            rec_state = (recording_record_by_binding.get(binding) or {}).get('state')
+            if rec_state:
+                item['recording_state'] = rec_state
             rec_id = recording_by_binding.get(binding)
             if rec_id and not item.get('recording_id'):
                 item['recording_id'] = rec_id
@@ -79,10 +124,17 @@ class SpeechWorkbench:
                 require(meeting.get('data_scope') == 'real', '此会议不允许上传音频', 409)
                 require(settings.speech.available(value.provider, kind), '语音服务还未通过测试', 409)
                 destination = settings.speech.session(value.provider, kind)['endpoint']
+                custom_hotwords = self._cloud_hotwords_for_scope(settings, value.provider, kind)
+                vocab_dest = self._cloud_vocabulary_destination_for_scope(
+                    settings, value.provider, kind, custom_hotwords)
                 scope = {'state': 'authorized', 'provider': value.provider, 'kind': kind,
-                         'destination': destination, 'sources': sorted(value.sources), 'version': version}
+                         'destination': destination, 'sources': sorted(set(value.sources)),
+                         'custom_hotwords': custom_hotwords,
+                         'vocabulary_destination': vocab_dest, 'version': version}
                 # Showing the same scope twice must not invalidate a running lease.
-                if all(previous.get(key) == scope[key] for key in ('state', 'provider', 'kind', 'destination', 'sources')):
+                if (all(previous.get(key) == scope[key] for key in ('state', 'provider', 'kind', 'destination', 'sources'))
+                        and previous.get('custom_hotwords', []) == custom_hotwords
+                        and previous.get('vocabulary_destination', '') == vocab_dest):
                     return previous
             scope.update(updated_at=time.time(), actor_id=principal['id'])
             meeting['speech_authorization'] = scope
@@ -103,8 +155,14 @@ class SpeechWorkbench:
         require(settings.speech.available(provider, kind), '语音服务还未通过测试', 409)
         session = settings.speech.session(provider, kind)
         scope = meeting.get('speech_authorization', {})
+        expected_hotwords = self._cloud_hotwords_for_scope(settings, provider, kind)
+        expected_vocab_dest = self._cloud_vocabulary_destination_for_scope(
+            settings, provider, kind, expected_hotwords)
         require(scope.get('state') == 'authorized' and scope.get('provider') == provider and scope.get('kind') == kind
-                and scope.get('destination') == session['endpoint'] and set(sources) <= set(scope.get('sources', [])),
+                and scope.get('destination') == session['endpoint']
+                and sorted(set(sources)) == sorted(set(scope.get('sources', [])))
+                and scope.get('custom_hotwords', []) == expected_hotwords
+                and scope.get('vocabulary_destination', '') == expected_vocab_dest,
                 '请主持人确认本场音频上传服务和音源', 409)
         return {'provider': provider, 'authorization_version': scope['version'], 'destination': session['endpoint'],
                 'settings_revision': settings.revision}
@@ -162,8 +220,9 @@ class SpeechWorkbench:
             return {**result, 'lease_seconds': SPEECH_LEASE_SECONDS}
 
     def _collect_hotwords(self, db, meeting):
-        from live.transcript_refiner import collect_speech_hotwords
-        return collect_speech_hotwords(self, db, meeting, limit=200, max_bytes=None)
+        if meeting.get('data_scope') != 'real' or getattr(self, 'provider_settings', None) is None:
+            return []
+        return self._cloud_hotwords_for_scope(self.provider_settings.current, 'dashscope', 'live')
 
     def capture_finish(self, principal, mid, value):
         with self.store.transaction() as db:

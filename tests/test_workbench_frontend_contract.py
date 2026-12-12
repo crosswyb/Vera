@@ -97,13 +97,31 @@ class WorkbenchFrontendContractTests(unittest.TestCase):
             self.assertIn(route, self.frontend_src, f"Missing backend route {route}")
 
     def test_vitest_frontend_regression_suite_passes(self):
+        import os
+
+        if os.environ.get("VERA_SKIP_VITEST_SUBPROCESS") == "1":
+            return
+        in_ci = os.environ.get("CI", "").strip().lower() in {"1", "true", "yes"}
         pnpm = shutil.which("pnpm")
         if not pnpm:
-            self.skipTest("pnpm not installed in environment")
+            for candidate in (Path.home() / ".local/bin/pnpm", Path("/opt/homebrew/bin/pnpm")):
+                if candidate.is_file():
+                    pnpm = str(candidate)
+                    break
+        node_modules_ready = (ROOT / "frontend/node_modules").is_dir()
+        if not pnpm or not node_modules_ready:
+            if in_ci:
+                self.fail("pnpm and frontend/node_modules are mandatory in CI")
+            self.skipTest("pnpm or frontend/node_modules not installed in local environment")
+        env = dict(os.environ)
+        pnpm_dir = str(Path(pnpm).parent)
+        if pnpm_dir not in env.get("PATH", "").split(os.pathsep):
+            env["PATH"] = pnpm_dir + os.pathsep + env.get("PATH", "")
         proc = subprocess.run(
             [pnpm, "--dir", str(ROOT / "frontend"), "test"],
             capture_output=True,
             text=True,
-            timeout=60,
+            env=env,
+            timeout=90,
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)

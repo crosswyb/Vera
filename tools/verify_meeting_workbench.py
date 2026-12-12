@@ -39,7 +39,7 @@ def main():
                    "seconds": round(time.monotonic() - started, 3), "evidence": "workbench-unittest.log"})
     commands = [
         (f"javascript_syntax_{script.stem}", ["node", "--check", str(script.relative_to(ROOT))])
-        for script in sorted((ROOT / "static").glob("*.js"))
+        for script in sorted((ROOT / "static/app").glob("*.js"))
     ]
     commands.append(("tracked_diff_whitespace", ["git", "diff", "--check"]))
     if args.native:

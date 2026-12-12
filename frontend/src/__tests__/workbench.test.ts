@@ -19,11 +19,20 @@ import {
   normalizeTheme,
   readInitialPreferences,
 } from '../lib/preferences'
-import { computeSpeechUploadScope, hasSpeechScopeChanged } from '../lib/speechConsent'
+import {
+  computeSpeechUploadScope,
+  hasSpeechScopeChanged,
+  matchesAuthorizedSpeechScope,
+} from '../lib/speechConsent'
 import { computeResearchElapsedLabel } from '../components/meeting/DossierPane'
 import { describeUpdateStatus } from '../components/settings/GeneralSettingsTab'
 import { createApiClient, clearApiEtagCache } from '../lib/api'
-import type { MeetingRecord, QuestionRecord, ServiceSettingsResponse } from '../lib/types'
+import type {
+  MeetingRecord,
+  QuestionRecord,
+  ServiceSettingsResponse,
+  SpeechAuthorizationInfo,
+} from '../lib/types'
 
 describe('Meeting duration helpers and live clock invariants', () => {
   it('formats clocks and human durations accurately', () => {
@@ -186,6 +195,124 @@ describe('Speech upload consent scope invalidation', () => {
     const cloudResume = computeSpeechUploadScope(qwenSettings, 'file', ['file'], 'dashscope')
     expect(cloudResume.provider).toBe('dashscope')
     expect(cloudResume.requiresConsent).toBe(true)
+  })
+
+  it('discloses custom_hotwords count and invalidates signature only for live dashscope without preset vocabulary_id', () => {
+    const base: ServiceSettingsResponse = {
+      revision: 5,
+      speech: {
+        live_provider: 'dashscope',
+        custom_hotwords: [],
+        providers: { dashscope: { destinations: { live: 'wss://dashscope.example/ws' } } },
+      },
+    }
+    const zeroHotwords = computeSpeechUploadScope(base, 'live', ['microphone'])
+    expect(zeroHotwords.customHotwordCount).toBe(0)
+    expect(zeroHotwords.hotwordDisclosure).toBe('')
+
+    const twoHotwords = computeSpeechUploadScope(
+      {
+        ...base,
+        speech: {
+          ...base.speech,
+          custom_hotwords: ['海若', 'Vera'],
+        },
+      },
+      'live',
+      ['microphone'],
+    )
+    expect(twoHotwords.customHotwords).toEqual(['海若', 'Vera'])
+    expect(twoHotwords.customHotwordCount).toBe(2)
+    expect(twoHotwords.hotwordDestination).toBe(
+      'https://dashscope.example/api/v1/services/audio/asr/customization',
+    )
+    expect(twoHotwords.hotwordDisclosure).toContain('同时同步已配置的 2 个常驻热词用于本场云端识别（不含业务记忆）')
+    expect(hasSpeechScopeChanged(zeroHotwords, twoHotwords)).toBe(true)
+
+    const changedVocabHost = computeSpeechUploadScope(
+      {
+        ...base,
+        speech: {
+          ...base.speech,
+          custom_hotwords: ['海若', 'Vera'],
+          providers: {
+            dashscope: {
+              destinations: {
+                live: 'wss://dashscope.example/ws',
+                vocabulary: 'https://dashscope-intl.aliyuncs.com/api/v1/services/audio/asr/customization',
+              },
+            },
+          },
+        },
+      },
+      'live',
+      ['microphone'],
+    )
+    expect(changedVocabHost.hotwordDestination).toBe(
+      'https://dashscope-intl.aliyuncs.com/api/v1/services/audio/asr/customization',
+    )
+    expect(hasSpeechScopeChanged(twoHotwords, changedVocabHost)).toBe(true)
+
+    const threeHotwords = computeSpeechUploadScope(
+      {
+        ...base,
+        speech: {
+          ...base.speech,
+          custom_hotwords: ['海若', 'Vera', 'MinerU'],
+        },
+      },
+      'live',
+      ['microphone'],
+    )
+    expect(threeHotwords.customHotwordCount).toBe(3)
+    expect(hasSpeechScopeChanged(twoHotwords, threeHotwords)).toBe(true)
+
+    const withPresetVocab = computeSpeechUploadScope(
+      {
+        ...base,
+        speech: {
+          ...base.speech,
+          custom_hotwords: ['海若', 'Vera'],
+          providers: {
+            dashscope: {
+              vocabulary_id: 'vocab-fixed-01',
+              destinations: { live: 'wss://dashscope.example/ws' },
+            },
+          },
+        },
+      },
+      'live',
+      ['microphone'],
+    )
+    expect(withPresetVocab.customHotwordCount).toBe(0)
+    expect(withPresetVocab.hotwordDisclosure).toBe('')
+  })
+
+  it.each<
+    [string, 'live' | 'file', string[], SpeechAuthorizationInfo, boolean]
+  >([
+    ['exact live match', 'live', ['system'], { state: 'authorized', provider: 'dashscope', kind: 'live', destination: 'wss://dashscope.example/ws', sources: ['system'], custom_hotwords: ['海若'], vocabulary_destination: 'https://dashscope.example/api/v1/services/audio/asr/customization' }, true],
+    ['dual-to-single narrowing', 'live', ['system'], { state: 'authorized', provider: 'dashscope', kind: 'live', destination: 'wss://dashscope.example/ws', sources: ['microphone', 'system'], custom_hotwords: ['海若'], vocabulary_destination: 'https://dashscope.example/api/v1/services/audio/asr/customization' }, false],
+    ['vocabulary endpoint changed', 'live', ['system'], { state: 'authorized', provider: 'dashscope', kind: 'live', destination: 'wss://dashscope.example/ws', sources: ['system'], custom_hotwords: ['海若'], vocabulary_destination: 'https://old.example/api/v1/services/audio/asr/customization' }, false],
+    ['exact file resume match', 'file', ['file'], { state: 'authorized', provider: 'deepseek', kind: 'file', destination: 'https://deepseek.example/v1/tools/asr', sources: ['file'] }, true],
+    ['empty sources on file resume', 'file', ['file'], { state: 'authorized', provider: 'deepseek', kind: 'file', destination: 'https://deepseek.example/v1/tools/asr', sources: [] }, false],
+    ['kind mismatch live vs file', 'file', ['file'], { state: 'authorized', provider: 'deepseek', kind: 'live', destination: 'https://deepseek.example/v1/tools/asr', sources: ['file'] }, false],
+    ['revoked authorization', 'file', ['file'], { state: 'revoked', provider: 'deepseek', kind: 'file', destination: 'https://deepseek.example/v1/tools/asr', sources: ['file'] }, false],
+  ])('matchesAuthorizedSpeechScope enforces backend parity: %s', (_case, kind, sources, auth, expected) => {
+    const settings: ServiceSettingsResponse = {
+      revision: 7,
+      speech: {
+        live_provider: 'dashscope',
+        file_provider: 'deepseek',
+        custom_hotwords: ['海若'],
+        providers: {
+          dashscope: { destinations: { live: 'wss://dashscope.example/ws' } },
+          deepseek: { destinations: { file: 'https://deepseek.example/v1/tools/asr' } },
+        },
+      },
+    }
+    const scope = computeSpeechUploadScope(settings, kind, sources)
+    expect(matchesAuthorizedSpeechScope(auth, scope)).toBe(expected)
   })
 })
 

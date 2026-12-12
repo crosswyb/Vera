@@ -31,6 +31,49 @@ const MEMORY_KIND_LABELS: Record<string, string> = {
   verification: '查证依据',
 }
 
+const LEARNING_JOB_STATUS_LABELS: Record<string, string> = {
+  queued: '排队中',
+  running: '正在学习',
+  processing: '正在整理',
+  paused: '已暂停',
+  failed: '学习未完成',
+  partial: '部分完成',
+  interrupted: '已中断',
+  done: '已完成',
+  completed: '已完成',
+  cancelled: '已停止',
+  stopped: '已停止',
+}
+
+function formatLearningJobStatus(status?: string): string {
+  if (!status) return '处理中'
+  return LEARNING_JOB_STATUS_LABELS[status] || '处理中'
+}
+
+const LEARNING_ERROR_LABELS: Record<string, string> = {
+  stopped: '已停止',
+  interrupted: '学习中断',
+  collection_limit: '已达到学习内容采集上限',
+  outcome_unknown: '学习结果待确认',
+  request_failed: '模型请求失败',
+  timeout: '模型响应超时',
+}
+
+function formatLearningError(error: string): string {
+  if (LEARNING_ERROR_LABELS[error]) return LEARNING_ERROR_LABELS[error]
+  return /^[a-z][a-z0-9_.-]*$/i.test(error) ? '学习任务异常' : error
+}
+
+function canResumePausedJob(
+  job: { paused_by_user?: boolean } | undefined | null,
+  snapshot: BusinessMemorySnapshot | null,
+): boolean {
+  if (!job || !snapshot?.enabled) return false
+  // Manual history jobs can resume without opting into automatic learning.
+  if (typeof job.paused_by_user === 'boolean') return job.paused_by_user
+  return snapshot.learning_consent !== false && Boolean(snapshot.learning_paused)
+}
+
 interface NormalizedMemorySource {
   meeting_id: string
   title: string
@@ -254,20 +297,39 @@ export function MemorySettingsTab({
 
   // Derive active learning progress and job records from backend sources[] (plus optional progress/jobs)
   const sourceJobs = (snap?.sources ?? []).filter((s) =>
-    ['queued', 'running', 'processing', 'failed', 'partial', 'interrupted'].includes(
+    ['queued', 'running', 'processing', 'paused', 'failed', 'partial', 'interrupted'].includes(
       s.status || s.state || '',
     ) || s.partial || Boolean(s.error),
   )
-  const activeSourceJob = sourceJobs.find((s) =>
-    ['queued', 'running', 'processing'].includes(s.status || s.state || ''),
+  const activeSourceJob =
+    sourceJobs.find((s) => ['running', 'processing', 'queued'].includes(s.status || s.state || '')) ??
+    sourceJobs.find((s) => (s.status || s.state) === 'paused' && canResumePausedJob(s, snap)) ??
+    sourceJobs.find((s) => (s.status || s.state) === 'paused')
+  const isActiveJobPaused = Boolean(
+    activeSourceJob &&
+      (snap?.learning_paused || (activeSourceJob.status || activeSourceJob.state) === 'paused'),
   )
+  const canResumeActivePausedJob = isActiveJobPaused && canResumePausedJob(activeSourceJob, snap)
+  const isMemoryDisabledPause = Boolean(isActiveJobPaused && !canResumeActivePausedJob && !snap?.enabled)
   const derivedProgress = snap?.progress ?? (activeSourceJob
     ? {
         active: true,
-        paused: Boolean(snap?.learning_paused),
+        paused: isActiveJobPaused,
         interrupted: false,
-        phase: activeSourceJob.status || activeSourceJob.state || '学习中',
-        message: `正在学习：${activeSourceJob.title}`,
+        phase: isActiveJobPaused
+          ? canResumeActivePausedJob
+            ? '已暂停'
+            : isMemoryDisabledPause
+              ? '业务记忆已停用'
+              : '自动学习已关闭'
+          : formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state),
+        message: isActiveJobPaused
+          ? canResumeActivePausedJob
+            ? `学习已暂停：${activeSourceJob.title}`
+            : isMemoryDisabledPause
+              ? `业务记忆已停用，任务已暂停：${activeSourceJob.title}`
+              : `自动学习已关闭，任务已暂停：${activeSourceJob.title}`
+          : `正在学习：${activeSourceJob.title}`,
         meeting_title: activeSourceJob.title,
         current: activeSourceJob.review_completed ?? 0,
         total: (activeSourceJob.review_completed ?? 0) + (activeSourceJob.review_pending ?? 0),
@@ -685,15 +747,26 @@ export function MemorySettingsTab({
             </span>
             <div className="flex items-center gap-2">
               {derivedProgress.paused ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleLearningControl('resume')}
-                  className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                >
-                  <Play className="w-3 h-3" />
-                  继续
-                </button>
+                (!activeSourceJob || canResumeActivePausedJob) ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleLearningControl('resume')}
+                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+                  >
+                    <Play className="w-3 h-3" />
+                    继续
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => setConfirmMode({ kind: 'enable' })}
+                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+                  >
+                    {isMemoryDisabledPause ? '启用业务记忆' : '开启自动学习'}
+                  </button>
+                )
               ) : (
                 <button
                   type="button"
@@ -880,11 +953,20 @@ export function MemorySettingsTab({
                       meeting_title: s.title,
                       status: s.status || s.state,
                       state: s.state,
+                      paused_by_user: s.paused_by_user,
                       error: s.error || undefined,
                       retryable: Boolean(s.error || s.partial),
                       partial: s.partial,
                     }))
-                ).map((job) => (
+                ).map((job) => {
+                  const jobStatus = job.status || job.state
+                  const jobStatusLabel =
+                    jobStatus === 'paused' && !canResumePausedJob(job, snap)
+                      ? !snap?.enabled
+                        ? '记忆已停用 · 已暂停'
+                        : '自动学习已关闭 · 已暂停'
+                      : formatLearningJobStatus(jobStatus)
+                  return (
                   <div
                     key={job.id}
                     className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 flex items-center justify-between gap-2"
@@ -894,8 +976,8 @@ export function MemorySettingsTab({
                         {job.meeting_title || job.meeting_id || '学习任务'}
                       </div>
                       <div className="text-[11.5px] text-[var(--muted)]">
-                        {job.status || job.state}
-                        {job.error ? ` · ${job.error}` : ''}
+                        {jobStatusLabel}
+                        {job.error ? ` · ${formatLearningError(job.error)}` : ''}
                       </div>
                     </div>
                     {(job.retryable || job.partial) && job.meeting_id && (
@@ -909,7 +991,8 @@ export function MemorySettingsTab({
                       </button>
                     )}
                   </div>
-                ))}
+                  )
+                })}
               </div>
             </details>
           )}

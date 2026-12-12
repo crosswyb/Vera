@@ -52,6 +52,7 @@ IMPORT_BATCH_CHARACTERS = 4000
 IMPORT_MIN_CHARACTERS = 3000
 IMPORT_MAX_SEGMENTS = 256
 TRANSCRIPT_PAGE_SIZE = 120
+TRANSCRIPT_GAP_BACKFILL_LIMIT = TRANSCRIPT_PAGE_SIZE * 10
 MAX_ACTIVE_INDEX_SNAPSHOTS = 4
 _INDEX_SNAPSHOT_NAME_RE = re.compile(r"index-\d{8,}\.md")
 _SENTENCE_END_PUNCT_CHARS = frozenset("。！？；.!?;")
@@ -719,16 +720,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         require(error is None, (error or "") + " 部分文件可能已清理，会议记录暂时保留，后续任务已停止。", 409)
         return {"deleted": True, "id": mid}
 
-    def earlier_segments(self, principal, mid, before):
+    def earlier_segments(self, principal, mid, before, after=0):
+        require(isinstance(after, int) and not isinstance(after, bool) and 0 <= after < before,
+                '发言分页位置无效', 400)
+        limit = TRANSCRIPT_GAP_BACKFILL_LIMIT if after > 0 else TRANSCRIPT_PAGE_SIZE
         with self.store.read_transaction() as db:
             m = self._meeting(db, principal, mid)
-            rows = db.execute("""SELECT s.data FROM wb_segment_meta AS sm
-                JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-                WHERE sm.meeting_id=? AND sm.type='transcript.final' AND sm.event_seq<?
-                ORDER BY sm.event_seq DESC, sm.id DESC LIMIT ?""",
-                (mid, before, TRANSCRIPT_PAGE_SIZE + 1)).fetchall()
-            page = [self._public_utterance(json.loads(row[0])) for row in reversed(rows[:TRANSCRIPT_PAGE_SIZE])]
-            more = len(rows) > TRANSCRIPT_PAGE_SIZE
+            if after > 0:
+                rows = db.execute("""SELECT s.data FROM wb_segment_meta AS sm
+                    JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                    WHERE sm.meeting_id=? AND sm.type='transcript.final' AND sm.event_seq>? AND sm.event_seq<?
+                    ORDER BY sm.event_seq DESC, sm.id DESC LIMIT ?""",
+                    (mid, after, before, limit + 1)).fetchall()
+            else:
+                rows = db.execute("""SELECT s.data FROM wb_segment_meta AS sm
+                    JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                    WHERE sm.meeting_id=? AND sm.type='transcript.final' AND sm.event_seq<?
+                    ORDER BY sm.event_seq DESC, sm.id DESC LIMIT ?""",
+                    (mid, before, limit + 1)).fetchall()
+            page = [self._public_utterance(json.loads(row[0])) for row in reversed(rows[:limit])]
+            more = len(rows) > limit
             return {'segments': page, 'has_more': more, 'next_before': page[0]['event_seq'] if more else None,
                     'revision_epoch': m.get('transcript_revision_epoch', 0)}
 
@@ -856,10 +867,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             counts["documents"] = sum(d["state"] == "saved" for d in docs)
             recovery = self.detection_task_snapshot(db, m)
             dismissed = sum(t['state'] == 'dismissed' for t in self._detection_tasks(db, mid))
+            retracted_rows = db.execute(
+                "SELECT id FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.retracted'",
+                (mid,),
+            ).fetchall()
+            retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
             return {"server_time": time.time(), "meeting": m, "segments": segments,
                     "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
                                         "revision_epoch": m.get('transcript_revision_epoch', 0),
-                                        "changes": m.get('transcript_revision_changes', [])},
+                                        "changes": m.get('transcript_revision_changes', []),
+                                        "retracted_ids": retracted_ids},
                     "segment_count": visible_count,
                     "questions": questions, "documents": docs,
                     "detection_tasks": recovery,
@@ -1625,10 +1642,47 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     m["capture"].update(updated_at=time.time(), level=value.level if value.level is not None else min(value.rms or 0, 1))
                     self._save(db, m)
                     return {"type": value.type, "accepted": True}
+                if value.type == "audio.gap" and epoch is not None:
+                    control = value.stream_id == "control-" + value.capture_epoch
+                    gap_sources = list(epoch.get("sources") or ()) if control else [value.source]
+                    for src in gap_sources:
+                        gap = {"source": src, "start_ms": value.audio_start_ms,
+                               "end_ms": value.audio_end_ms, "code": value.code}
+                        if gap not in epoch["gaps"]:
+                            epoch["gaps"].append(gap)
+                        tx_src = m.setdefault("transcription", {}).setdefault(src, {})
+                        if tx_src.get("capture_epoch") != value.capture_epoch:
+                            tx_src.clear()
+                            tx_src.update(capture_epoch=value.capture_epoch, gaps=[])
+                        tx_gaps = tx_src.setdefault("gaps", [])
+                        if gap not in tx_gaps:
+                            tx_gaps.append(gap)
+                        tx_src["updated_at"] = time.time()
                 if value.type not in {"audio.recording", "audio.model_status", "model.status"}:
+                    prev_capture = m.get("capture") or {}
+                    prev_interrupted = prev_capture.get("interrupted_code")
+                    prev_interrupted_epoch = prev_capture.get("interrupted_epoch")
+                    normalized_status = value.state or value.status or value.type.removeprefix("audio.")
+                    if value.type == "audio.gap" and value.code:
+                        next_interrupted = value.code
+                        next_interrupted_epoch = value.capture_epoch
+                    elif value.type == "audio.ready" or (
+                            value.type == "audio.status"
+                            and normalized_status in {"running", "listening", "recording"}):
+                        next_interrupted = None
+                        next_interrupted_epoch = None
+                    else:
+                        next_interrupted = prev_interrupted
+                        next_interrupted_epoch = prev_interrupted_epoch
                     self._clear_ephemeral_level(mid)
-                    m["capture"] = {"status": value.state or value.status or value.type.removeprefix("audio."), "updated_at": time.time(),
-                                    "source": value.source, "level": value.level if value.level is not None else min(value.rms or 0, 1), "code": value.code}
+                    m["capture"] = {"status": normalized_status, "updated_at": time.time(),
+                                    "source": value.source,
+                                    "level": value.level if value.level is not None else min(value.rms or 0, 1),
+                                    "code": value.code}
+                    if next_interrupted:
+                        m["capture"]["interrupted_code"] = next_interrupted
+                        if next_interrupted_epoch:
+                            m["capture"]["interrupted_epoch"] = next_interrupted_epoch
                 if value.type == "audio.status" and value.state == "stopped":
                     for recording in m.get("recordings", []):
                         if recording["epoch"] == value.capture_epoch and recording["state"] == "recording":

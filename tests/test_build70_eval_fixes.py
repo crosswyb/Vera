@@ -387,14 +387,18 @@ class Build70EvalFixesTest(unittest.TestCase):
             self.assertNotIn("验证", terms)
             self.assertEqual(terms.get("AICC"), "人工智能能力中心")
 
-            # Cold start hotwords must still include title entities + common tech hotwords even when memory is empty
+            # On-device cold start hotwords still include title entities + common tech hotwords,
+            # while cloud vocabulary sync strictly sends only explicit speech.custom_hotwords.
+            from live.transcript_refiner import collect_speech_hotwords
             with wb.store.transaction() as db:
                 meeting = wb._meeting(db, owner, mid)
-                hotwords = wb._collect_hotwords(db, meeting)
+                local_hotwords = collect_speech_hotwords(wb, db, meeting)
+                cloud_hotwords = wb._collect_hotwords(db, meeting)
                 glossary = extract_glossary_terms(wb, db, meeting)
-            self.assertIn("京博石化大模型评审", hotwords)
-            self.assertIn("Claude", hotwords)
-            self.assertIn("CPT", hotwords)
+            self.assertIn("京博石化大模型评审", local_hotwords)
+            self.assertIn("Claude", local_hotwords)
+            self.assertIn("CPT", local_hotwords)
+            self.assertEqual(cloud_hotwords, [])
             self.assertIn("DeepSeek", glossary)
 
     def test_v07_quote_id_conflict_and_missing_claim_recovery(self):

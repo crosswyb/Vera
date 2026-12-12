@@ -11,7 +11,8 @@ import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
-import { DeleteMeetingDialog } from '../components/dialogs/MeetingDialogs'
+import { DeleteMeetingDialog, SpeechConsentDialog } from '../components/dialogs/MeetingDialogs'
+import { computeSpeechUploadScope } from '../lib/speechConsent'
 import {
   resolveBackgroundLiveMeeting,
   shouldPromptSwitchMeeting,
@@ -2272,4 +2273,1231 @@ describe('MemorySettingsTab curated hotword promotion', () => {
     fireEvent.click(momaChip)
     await waitFor(() => expect(onPromote).toHaveBeenCalledWith(['MOMA']))
   })
+
+  it.each([
+    { mode: 'legacy', consent: undefined, pausedByUser: undefined },
+    { mode: 'manual history', consent: false, pausedByUser: true },
+  ])('keeps resume/stop controls after reload for $mode learning', async ({ consent, pausedByUser }) => {
+    const actions: Array<{ action: string }> = []
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (path === '/live/v2/settings/business-memory/learning' && opts?.method === 'POST') {
+        actions.push({ action: String(opts.body?.action || '') })
+        return { enabled: true, learning_paused: false, entries: [], sources: [] }
+      }
+      if (path === '/live/v2/settings/business-memory') {
+        return {
+          enabled: true,
+          learning_paused: true,
+          learning_consent: consent,
+          entries: [],
+          sources: [
+            {
+              meeting_id: 'm-paused-1',
+              paused_by_user: pausedByUser,
+              title: 'Q4 架构复盘',
+              status: 'paused',
+              entry_count: 2,
+              updated_at: 1_765_000_200,
+            },
+            {
+              meeting_id: 'm-done-1',
+              title: 'Q3 交付评审',
+              status: 'completed',
+              entry_count: 5,
+              updated_at: 1_765_000_100,
+            },
+            { meeting_id: 'm-stopped', title: '已停止的任务', status: 'failed', error: 'stopped' },
+          ],
+        }
+      }
+      return { meetings: [] }
+    })
+
+    render(
+      <MemorySettingsTab
+        api={api as never}
+        customHotwords={[]}
+        onPromoteCustomHotwords={vi.fn(async () => ({ addedCount: 0, totalCount: 0 }))}
+        onOpenCustomHotwords={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    await waitFor(() =>
+      expect(screen.getByText('学习已暂停：Q4 架构复盘')).toBeInTheDocument(),
+    )
+    expect(screen.getByRole('button', { name: '继续' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '立即停止' })).toBeInTheDocument()
+    expect(screen.getAllByText('已暂停').length).toBeGreaterThan(0)
+    expect(screen.queryByText('paused')).not.toBeInTheDocument()
+    expect(screen.queryByText('completed')).not.toBeInTheDocument()
+    expect(screen.getByText('学习未完成 · 已停止')).toBeInTheDocument()
+
+    fireEvent.click(screen.getByRole('button', { name: '继续' }))
+    await waitFor(() => expect(actions).toEqual([{ action: 'resume' }]))
+    expect(api.mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
+  })
+})
+
+describe('Build 77 stability, hotword consent disclosure, and sleep interruption regressions', () => {
+  it('renders localized system_sleep manual resume banner without auto-starting capture and discloses cloud hotword count', () => {
+    const onStartListening = vi.fn()
+    const snapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'm-sleep-1',
+        title: '石化方案评审',
+        state: 'active',
+        data_scope: 'real',
+        input_kind: 'live',
+        created_at: 1_765_000_000,
+        capture: {
+          state: 'stopped',
+          interrupted_code: 'system_sleep',
+        },
+        speech_authorization: {
+          state: 'authorized',
+          provider: 'dashscope',
+          destination: 'wss://dashscope.example/ws',
+          sources: ['microphone'],
+          custom_hotwords: ['海若', 'Vera'],
+        },
+        recordings: [
+          {
+            id: 'run-1:microphone',
+            epoch: 'run-1',
+            source: 'microphone',
+            state: 'partial',
+            path: '02-音频/run-1-microphone.caf',
+          },
+        ],
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      speech_gaps: [
+        {
+          id: 'gap-sleep-1',
+          capture_epoch: 'run-1',
+          source: 'microphone',
+          code: 'system_sleep',
+          start_ms: 12_000,
+          end_ms: 12_500,
+          recording_id: 'run-1:microphone',
+        },
+      ],
+    }
+    const stoppedNative: NativeState = {
+      ready: true,
+      canStart: true,
+      canSelectSource: true,
+      captureState: 'stopped',
+      audioSource: 'microphone',
+      speechLiveProvider: 'dashscope',
+    }
+
+    render(
+      <MeetingView
+        {...buildMeetingViewProps(snapshot, stoppedNative, {
+          liveSpeechProvider: 'dashscope',
+          onStartListening,
+        })}
+      />,
+    )
+
+    // Never auto-starts listening on mount after sleep interruption
+    expect(onStartListening).not.toHaveBeenCalled()
+
+    const banner = document.getElementById('capture-interrupted-banner')
+    expect(banner).not.toBeNull()
+    expect(banner?.textContent).toContain('系统休眠已暂停本轮收听')
+    expect(screen.getByText(/同步 2 个常驻热词/)).toBeInTheDocument()
+    expect(screen.getByText(/系统休眠导致本轮收听中断（休眠前录音已保存）/)).toBeInTheDocument()
+    expect(document.body.textContent).not.toContain('system_sleep')
+
+    const resumeButtons = screen.getAllByRole('button', { name: '继续收听' })
+    expect(resumeButtons.length).toBeGreaterThanOrEqual(2)
+    fireEvent.click(resumeButtons[0])
+    expect(onStartListening).toHaveBeenCalledTimes(1)
+  })
+
+  it('prevents cross-meeting summary/transcript bleed across hashchange Back/Forward and preserves MaterialsView question jump', async () => {
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+
+    window.location.hash = '#meeting/m-alpha'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'desktop-test-token'
+
+    const alphaOlder = Array.from({ length: 120 }, (_, i) => ({
+      id: `a-old-${i + 1}`,
+      segment_id: `a-old-${i + 1}`,
+      seq: i + 1,
+      source: 'system',
+      text: `甲会历史发言-${i + 1}`,
+      speaker: '发言人甲',
+    }))
+    const alphaLatest = Array.from({ length: 120 }, (_, i) => ({
+      id: `a-lat-${i + 121}`,
+      segment_id: `a-lat-${i + 121}`,
+      seq: i + 121,
+      source: 'system',
+      text: `甲会最新发言-${i + 121}`,
+      speaker: '发言人甲',
+    }))
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.includes('/live/v2/home')) {
+        return json({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: [
+            { id: 'm-alpha', title: '甲会：架构讨论', state: 'ended', created_at: 1_765_000_000 },
+            { id: 'm-beta', title: '乙会：发版复盘', state: 'ended', created_at: 1_765_000_100 },
+          ],
+          materials: [
+            {
+              id: 'doc-beta-1',
+              kind: 'research',
+              meeting_id: 'm-beta',
+              meeting_title: '乙会：发版复盘',
+              question_id: 'q-beta-1',
+              title: '乙会专属查证结论',
+              updated_at: 1_765_000_120,
+            },
+          ],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return json({ revision: 1, editable: true, speech: { live_provider: 'apple_local' } })
+      }
+      if (url.includes('/live/v2/meetings/m-alpha/snapshot')) {
+        return json({
+          server_time: 1_765_000_001,
+          meeting: { id: 'm-alpha', title: '甲会：架构讨论', state: 'ended' },
+          segments: alphaLatest,
+          transcript_page: { has_more: true, next_before: 121 },
+          questions: [],
+          documents: [],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-alpha/segments?before=121')) {
+        return json({ segments: alphaOlder, has_more: false, next_before: null })
+      }
+      if (url.includes('/live/v2/meetings/m-beta/snapshot')) {
+        return json({
+          server_time: 1_765_000_002,
+          meeting: {
+            id: 'm-beta',
+            title: '乙会：发版复盘',
+            state: 'ended',
+            summary: { state: 'completed', generation: 1 },
+            base_files: { summary: { hash: 'beta-sum-h1', path: '03-会议纪要.md' } },
+          },
+          segments: [
+            {
+              id: 'b-seg-1',
+              segment_id: 'b-seg-1',
+              seq: 1,
+              source: 'system',
+              text: '乙会唯一一条发言',
+              speaker: '发言人乙',
+            },
+          ],
+          transcript_page: { has_more: false, next_before: null },
+          questions: [
+            {
+              id: 'q-beta-1',
+              version: 2,
+              title: '乙会专属查证问题',
+              state: 'answered',
+              short_answer: '乙会查证短结论已确认',
+            },
+          ],
+          documents: [],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-beta/files/summary')) {
+        return json({ content: '乙会独有纪要正文内容' })
+      }
+      if (url.includes('/live/v2/artifacts/doc-beta-1')) {
+        return json({ content: '# 乙会专属查证文档', state: 'ready' })
+      }
+      return json({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+
+      await waitFor(() => expect(screen.getByText('甲会最新发言-121')).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      await waitFor(() => expect(screen.getByText('甲会历史发言-1')).toBeInTheDocument())
+
+      // Navigate to Meeting B and switch to Summary tab
+      window.location.hash = '#meeting/m-beta'
+      fireEvent(window, new HashChangeEvent('hashchange'))
+      await waitFor(() => expect(screen.getByText('乙会唯一一条发言')).toBeInTheDocument())
+      expect(screen.queryByText('甲会历史发言-1')).not.toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('tab', { name: /会议纪要/ }))
+      await waitFor(() => expect(screen.getByText(/乙会独有纪要正文内容/)).toBeInTheDocument())
+      expect(window.location.hash).toContain('view=summary')
+
+      // Simulate Browser Back to #meeting/m-alpha -> must restore transcript tab & zero Meeting B summary bleed
+      window.location.hash = '#meeting/m-alpha'
+      fireEvent(window, new HashChangeEvent('hashchange'))
+      await waitFor(() => expect(screen.getByText('甲会最新发言-121')).toBeInTheDocument())
+      expect(screen.queryByText(/乙会独有纪要正文内容/)).not.toBeInTheDocument()
+
+      // Navigate via MaterialsView to Meeting B's specific question -> question selection persists across hash sync
+      window.location.hash = '#materials'
+      fireEvent(window, new HashChangeEvent('hashchange'))
+      await waitFor(() =>
+        expect(screen.getAllByText('乙会专属查证结论').length).toBeGreaterThan(0),
+      )
+      const openInMeetingBtn = await screen.findByRole('button', { name: /在会议中打开/ })
+      fireEvent.click(openInMeetingBtn)
+      fireEvent(window, new HashChangeEvent('hashchange'))
+      await waitFor(() => expect(window.location.hash).toContain('question=q-beta-1'))
+      await waitFor(() =>
+        expect(screen.getAllByText(/乙会查证短结论已确认/).length).toBeGreaterThanOrEqual(2),
+      )
+
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+    }
+  })
+
+  it('auto-refreshes summary markdown when snapshot transitions from pending placeholder to completed and paginates 301 segments cleanly across polls', async () => {
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+
+    window.location.hash = '#meeting/m-long?view=summary'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'desktop-test-token-2'
+
+    let summaryReady = false
+    let refreshTranscript = false
+    const all301 = Array.from({ length: 301 }, (_, idx) => ({
+      id: `seg-${idx + 1}`,
+      segment_id: `seg-${idx + 1}`,
+      seq: idx + 1,
+      source: 'system',
+      text: `长会议第${idx + 1}条发言`,
+      speaker: '主讲人',
+    }))
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.includes('/live/v2/home')) {
+        return json({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: [{ id: 'm-long', title: '301条长会议', state: 'active', created_at: 1_765_000_000 }],
+          materials: [],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return json({ revision: 1, editable: true, speech: { live_provider: 'apple_local' } })
+      }
+      if (url.includes('/live/v2/meetings/m-long/snapshot')) {
+        return json({
+          server_time: 1_765_000_010,
+          meeting: {
+            id: 'm-long',
+            title: '301条长会议',
+            state: 'active',
+            summary: summaryReady
+              ? { state: 'completed', generation: 1 }
+              : { state: 'pending', generation: 0 },
+            base_files: {
+              summary: summaryReady
+                ? { hash: 'final-hash-99', path: '03-会议纪要.md' }
+                : { hash: 'placeholder-hash-00', path: '03-会议纪要-状态.md' },
+            },
+          },
+          segments: refreshTranscript
+            ? [...all301.slice(181, 300), { ...all301[300], text: '第301条已修订', revision: 2 }]
+            : all301.slice(181),
+          transcript_page: { has_more: true, next_before: 182 },
+          questions: [],
+          documents: [],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-long/files/summary')) {
+        return json({
+          content: summaryReady ? '正式纪要终稿：核心决议已落盘' : 'AI 总结正在等待生成。',
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-long/segments?before=182')) {
+        return json({
+          segments: all301.slice(61, 181), // 62..181 (120 items)
+          has_more: true,
+          next_before: 62,
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-long/segments?before=62')) {
+        return json({
+          segments: all301.slice(0, 61), // 1..61 (61 items)
+          has_more: false,
+          next_before: null,
+        })
+      }
+      return json({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+
+      await waitFor(() => expect(screen.getByText(/AI 总结正在等待生成。/)).toBeInTheDocument())
+
+      // Advance backend summary state -> next 1s active meeting snapshot poll automatically refreshes summary content
+      summaryReady = true
+      await waitFor(
+        () => expect(screen.getByText(/正式纪要终稿：核心决议已落盘/)).toBeInTheDocument(),
+        { timeout: 3500 },
+      )
+
+      // Switch to transcript tab -> paginate older page 1, wait across background snapshot poll, then paginate page 2 to seq 1
+      fireEvent.click(screen.getByRole('tab', { name: /实时转写/ }))
+      await waitFor(() => expect(screen.getByText('长会议第182条发言')).toBeInTheDocument())
+
+      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      await waitFor(() => expect(screen.getByText('长会议第62条发言')).toBeInTheDocument())
+
+      // Trigger dirty snapshot poll between page 1 and page 2 to verify cursor is NOT overwritten by snapshot tail next_before=182
+      refreshTranscript = true
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-long' } }))
+      expect(await screen.findByText('第301条已修订')).toBeInTheDocument()
+
+      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      await waitFor(() => expect(screen.getByText('长会议第1条发言')).toBeInTheDocument())
+      expect(screen.queryByRole('button', { name: /查看更早发言/ })).not.toBeInTheDocument()
+      expect(screen.getAllByText('长会议第62条发言')).toHaveLength(1)
+      expect(screen.getAllByText('长会议第182条发言')).toHaveLength(1)
+
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+    }
+  })
+})
+
+
+describe('Build 77 exception-path regressions', () => {
+  it('distinguishes no_audio, failed, saving, and multi-round system_sleep save states', () => {
+    const multiSleepSnapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'm-multi-sleep',
+        title: '多轮休眠验证',
+        state: 'active',
+        data_scope: 'real',
+        input_kind: 'live',
+        capture: {
+          state: 'stopped',
+          interrupted_code: 'system_sleep',
+          interrupted_epoch: 'sleep-r2',
+        },
+        capture_epochs: {
+          'sleep-r1': { state: 'with_gaps', started_at: 100 },
+          'sleep-r2': { state: 'no_audio', started_at: 200 },
+        },
+        recordings: [
+          { id: 'sleep-r1:microphone', epoch: 'sleep-r1', source: 'microphone', state: 'partial' },
+          { id: 'sleep-r2:microphone', epoch: 'sleep-r2', source: 'microphone', state: 'missing' },
+        ],
+      },
+      segments: [],
+      questions: [],
+      documents: [],
+      speech_gaps: [
+        {
+          id: 'g-r1',
+          capture_epoch: 'sleep-r1',
+          source: 'microphone',
+          code: 'system_sleep',
+          start_ms: 5000,
+          end_ms: 5200,
+          recording_id: 'sleep-r1:microphone',
+          epoch_state: 'with_gaps',
+          recording_state: 'partial',
+        },
+        {
+          id: 'g-r2',
+          capture_epoch: 'sleep-r2',
+          source: 'microphone',
+          code: 'system_sleep',
+          start_ms: 0,
+          end_ms: 100,
+          epoch_state: 'no_audio',
+          recording_state: 'missing',
+        },
+      ],
+    }
+
+    const otherFailedNative: NativeState = {
+      ready: true,
+      canStart: true,
+      captureState: 'stopped',
+      captureFinish: 'failed',
+      captureFinishMeetingId: 'm-other-unrelated',
+      audioSource: 'microphone',
+    }
+
+    const { rerender } = render(
+      <MeetingView {...buildMeetingViewProps(multiSleepSnapshot, otherFailedNative)} />,
+    )
+
+    const banner = document.getElementById('capture-interrupted-banner')
+    expect(banner?.textContent).toContain('本轮尚未录到有效音频')
+    expect(banner?.textContent).not.toContain('休眠前可用录音已保存')
+    expect(screen.getByText(/系统休眠导致本轮收听中断（休眠前录音已保存）/)).toBeInTheDocument()
+    expect(screen.getByText(/系统休眠导致本轮收听中断（本轮未录到有效音频）/)).toBeInTheDocument()
+
+    rerender(
+      <MeetingView
+        {...buildMeetingViewProps(multiSleepSnapshot, {
+          ready: true,
+          meetingId: 'm-multi-sleep',
+          captureState: 'stopping',
+          audioSource: 'microphone',
+        })}
+      />,
+    )
+    expect(document.getElementById('capture-interrupted-banner')?.textContent).toContain(
+      '正在确认录音保存状态',
+    )
+
+    const failedSnapshot: MeetingSnapshot = {
+      ...multiSleepSnapshot,
+      meeting: {
+        ...multiSleepSnapshot.meeting,
+        capture_epochs: {
+          ...multiSleepSnapshot.meeting.capture_epochs,
+          'sleep-r2': { state: 'failed', started_at: 200 },
+        },
+        recordings: [
+          { id: 'sleep-r1:microphone', epoch: 'sleep-r1', source: 'microphone', state: 'partial' },
+          { id: 'sleep-r2:microphone', epoch: 'sleep-r2', source: 'microphone', state: 'failed' },
+        ],
+      },
+      speech_gaps: [
+        multiSleepSnapshot.speech_gaps![0],
+        {
+          ...multiSleepSnapshot.speech_gaps![1],
+          epoch_state: 'failed',
+          recording_state: 'failed',
+        },
+      ],
+    }
+    rerender(
+      <MeetingView
+        {...buildMeetingViewProps(failedSnapshot, {
+          ready: true,
+          captureState: 'stopped',
+          captureFinish: 'failed',
+          captureFinishMeetingId: 'm-multi-sleep',
+          audioSource: 'microphone',
+        })}
+      />,
+    )
+    const failedBanner = document.getElementById('capture-interrupted-banner')
+    expect(failedBanner?.textContent).toContain('录音保存异常')
+    expect(failedBanner?.textContent).not.toContain('休眠前可用录音已保存')
+    expect(screen.getByText(/系统休眠导致本轮收听中断（录音保存异常）/)).toBeInTheDocument()
+
+    rerender(
+      <MeetingView
+        {...buildMeetingViewProps(failedSnapshot, {
+          ready: true,
+          captureState: 'error',
+          captureFinish: 'failed',
+          captureFinishMeetingId: 'm-multi-sleep',
+          captureProblem: '系统休眠已暂停本轮收听，录音保存尚未确认，请检查磁盘与会议目录。',
+          audioSource: 'microphone',
+        })}
+      />,
+    )
+    expect(screen.getByText(/录音保存尚未确认/)).toBeInTheDocument()
+    expect(document.getElementById('capture-interrupted-banner')).toBeNull()
+  })
+
+  it.each(['with_gaps', 'failed'])('reports each sleep audio source when the round is %s', (state) => {
+    const failed = state === 'failed'
+    const recordings = ['system', 'microphone'].map((source) => ({
+      id: `round:${source}`,
+      epoch: 'round',
+      source,
+      state: failed ? 'recording' : source === 'system' ? 'saved' : 'missing',
+    }))
+    const snapshot: MeetingSnapshot = {
+      meeting: {
+        id: 'm-both', title: '双音源休眠', state: 'active', input_kind: 'live',
+        capture: { interrupted_code: 'system_sleep', interrupted_epoch: 'round' },
+        capture_epochs: { round: { state } },
+        recordings,
+      },
+      speech_gaps: recordings.map((track) => ({
+        code: 'system_sleep', source: track.source, capture_epoch: 'round',
+        recording_state: track.state, epoch_state: state,
+      })),
+      segments: [], questions: [], documents: [],
+    }
+    render(<MeetingView {...buildMeetingViewProps(snapshot, {
+      ready: true, meetingId: 'm-both', captureState: 'stopped', audioSource: 'both',
+    })} />)
+    if (failed) {
+      expect(document.getElementById('capture-interrupted-banner')?.textContent).toContain('录音保存异常')
+      expect(screen.getAllByText(/系统休眠导致本轮收听中断（录音保存异常）/)).toHaveLength(2)
+    } else {
+      expect(screen.getByText(/\[电脑声音\].*休眠前录音已保存/)).toBeInTheDocument()
+      expect(screen.getByText(/\[麦克风\].*未录到有效音频/)).toBeInTheDocument()
+    }
+  })
+
+  it.each([
+    'normal', 'revised', 'transient failure', 'manual retry', 'multiple pages', 'first page pending',
+  ])('backfills disjoint transcript windows and prunes retractions: %s', async (scenario) => {
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+
+    window.location.hash = '#meeting/m-gap-test'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-gap-code'
+
+    const all431 = Array.from({ length: 431 }, (_, idx) => ({
+      id: `seg-${idx + 1}`,
+      segment_id: `seg-${idx + 1}`,
+      event_seq: idx + 1,
+      transcript_order: idx + 1,
+      source: 'system',
+      text: `断层验证第${idx + 1}句`,
+      speaker: '发言人',
+    }))
+    let jumped = false
+    let gapRequests = 0
+    let releaseFirstPage: () => void = () => {}
+    const requestedUrls: string[] = []
+
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      requestedUrls.push(url)
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.includes('/live/v2/home')) {
+        return json({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: [{ id: 'm-gap-test', title: '超长断层会议', state: 'active' }],
+          materials: [],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return json({ revision: 1, editable: true, speech: { live_provider: 'apple_local' } })
+      }
+      if (url.includes('/live/v2/meetings/m-gap-test/snapshot')) {
+        if (!jumped) {
+          return json({
+            server_time: 1_765_000_001,
+            meeting: { id: 'm-gap-test', title: '超长断层会议', state: 'active' },
+            segments: all431.slice(181, 301),
+            transcript_page: { has_more: true, next_before: 182, retracted_ids: [] },
+            questions: [],
+            documents: [],
+          })
+        }
+        return json({
+          server_time: 1_765_000_010,
+          meeting: { id: 'm-gap-test', title: '超长断层会议', state: 'active' },
+          segments: scenario === 'revised'
+            ? [...all431.slice(311, 430), { ...all431[249], revision: 2, event_seq: 432, text: '第250句修订' }]
+            : all431.slice(311, 431),
+          transcript_page: {
+            has_more: true,
+            next_before: 312,
+            retracted_ids: ['seg-100', 'seg-305'],
+          },
+          questions: [],
+          documents: [],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=182')) {
+        if (scenario === 'first page pending') {
+          await new Promise<void>((resolve) => { releaseFirstPage = resolve })
+        }
+        return json({
+          segments: all431.slice(61, 181),
+          has_more: true,
+          next_before: 62,
+        })
+      }
+      if (url.endsWith('/segments?before=62')) {
+        return json({ segments: all431.slice(0, 61), has_more: false, next_before: null })
+      }
+      if (url.includes('/live/v2/meetings/m-gap-test/segments?before=312&after=301')) {
+        gapRequests++
+        if ((scenario === 'transient failure' && gapRequests === 1) ||
+            (scenario === 'manual retry' && gapRequests <= 2)) {
+          return new Response(JSON.stringify({ error: '暂时不可用' }), { status: 503 })
+        }
+        if (scenario === 'multiple pages') {
+          return json({ segments: all431.slice(306, 311), has_more: true, next_before: 307 })
+        }
+        return json({ segments: all431.slice(301, 311), has_more: false, next_before: null })
+      }
+      if (url.includes('/segments?before=307&after=301')) {
+        return json({
+          segments: all431.slice(301, 306),
+          has_more: false,
+          next_before: null,
+        })
+      }
+      return json({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+
+      await waitFor(() => expect(screen.getByText('断层验证第182句')).toBeInTheDocument())
+      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      if (scenario !== 'first page pending') {
+        await waitFor(() => expect(screen.getByText('断层验证第100句')).toBeInTheDocument())
+      }
+
+      jumped = true
+      window.dispatchEvent(
+        new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-gap-test' } }),
+      )
+
+      await waitFor(() => expect(screen.getByText('断层验证第430句')).toBeInTheDocument())
+      if (scenario === 'first page pending') {
+        releaseFirstPage()
+        expect(await screen.findByText('断层验证第62句')).toBeInTheDocument()
+        expect(screen.getByText('断层验证第301句')).toBeInTheDocument()
+      }
+      if (scenario === 'revised') {
+        expect(screen.getByText('第250句修订')).toBeInTheDocument()
+        expect(screen.queryByText('断层验证第250句')).not.toBeInTheDocument()
+      }
+      if (scenario === 'manual retry') {
+        const retry = await screen.findByRole('button', { name: /重试补齐发言/ }, { timeout: 3500 })
+        fireEvent.click(retry)
+      }
+      if (scenario === 'transient failure') {
+        await waitFor(() => expect(gapRequests).toBe(2), { timeout: 3500 })
+      }
+      await waitFor(() => expect(screen.getByText('断层验证第302句')).toBeInTheDocument())
+      expect(screen.queryByText(/重试补齐发言/)).not.toBeInTheDocument()
+      expect(screen.getByText('断层验证第311句')).toBeInTheDocument()
+      expect(requestedUrls.some((u) => u.includes('/segments?before=312&after=301'))).toBe(true)
+      expect(screen.queryByText('断层验证第100句')).not.toBeInTheDocument()
+      expect(screen.queryByText('断层验证第305句')).not.toBeInTheDocument()
+      if (scenario === 'multiple pages') {
+        fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+        expect(await screen.findByText('断层验证第1句')).toBeInTheDocument()
+      }
+
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+    }
+  })
+
+  it('enforces SpeechConsentDialog checkbox, vocabulary URL, and both-to-single re-consent', async () => {
+    const settings: ServiceSettingsResponse = {
+      revision: 3,
+      editable: true,
+      speech: {
+        live_provider: 'dashscope',
+        file_provider: 'deepseek',
+        custom_hotwords: ['海若', 'Vera'],
+        providers: {
+          dashscope: {
+            base_url: 'https://dashscope.example',
+            destinations: {
+              live: 'wss://dashscope.example/api-ws/v1/inference',
+              vocabulary: 'https://dashscope.example/api/v1/services/audio/asr/customization',
+            },
+          },
+          deepseek: {
+            destinations: { file: 'https://deepseek.example/v1/tools/asr' },
+          },
+        },
+      },
+    }
+
+    const liveScope = computeSpeechUploadScope(settings, 'live', ['system'])
+    const { unmount: unmountDialog, rerender: rerenderDialog } = render(
+      <SpeechConsentDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        scope={liveScope}
+        onConfirm={vi.fn(async () => {})}
+      />,
+    )
+
+    expect(
+      screen.getByText('https://dashscope.example/api/v1/services/audio/asr/customization'),
+    ).toBeInTheDocument()
+    const liveConfirmBtn = screen.getByRole('button', { name: '允许并开始收听' })
+    expect(liveConfirmBtn).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    expect(liveConfirmBtn).toBeEnabled()
+
+    const fileScope = computeSpeechUploadScope(settings, 'file', ['file'])
+    rerenderDialog(
+      <SpeechConsentDialog
+        open={true}
+        onOpenChange={vi.fn()}
+        scope={fileScope}
+        onConfirm={vi.fn(async () => {})}
+      />,
+    )
+    const fileConfirmBtn = screen.getByRole('button', { name: '允许并继续转写' })
+    expect(fileConfirmBtn).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox'))
+    expect(fileConfirmBtn).toBeEnabled()
+    unmountDialog()
+
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+    const previousNative = window.__ZSJH_NATIVE__
+    const previousWebkit = window.webkit
+
+    window.location.hash = '#meeting/m-narrow'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-narrow-code'
+    window.__ZSJH_NATIVE__ = {
+      ready: true,
+      canStart: true,
+      canSelectSource: true,
+      captureState: 'idle',
+      audioSource: 'system',
+      speechLiveProvider: 'dashscope',
+    }
+    const nativeCalls: Array<Record<string, unknown>> = []
+    window.webkit = {
+      messageHandlers: {
+        workbench: {
+          postMessage: (msg: Record<string, unknown>) => {
+            nativeCalls.push(msg)
+          },
+        },
+      },
+    }
+
+    const authPutBodies: Array<Record<string, unknown>> = []
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.includes('/live/v2/home')) {
+        return json({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: [{ id: 'm-narrow', title: '双切单确认测试', state: 'active' }],
+          materials: [],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return json(settings)
+      }
+      if (url.includes('/live/v2/meetings/m-narrow/speech-authorization') && init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
+        authPutBodies.push(body)
+        return json({
+          state: 'authorized',
+          provider: 'dashscope',
+          sources: body.sources,
+          destination: 'wss://dashscope.example/api-ws/v1/inference',
+          vocabulary_destination:
+            'https://dashscope.example/api/v1/services/audio/asr/customization',
+          custom_hotwords: ['海若', 'Vera'],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-narrow/snapshot')) {
+        return json({
+          server_time: 1_765_000_002,
+          meeting: {
+            id: 'm-narrow',
+            title: '双切单确认测试',
+            state: 'active',
+            data_scope: 'real',
+            input_kind: 'live',
+            speech_authorization: {
+              state: 'authorized',
+              provider: 'dashscope',
+              destination: 'wss://dashscope.example/api-ws/v1/inference',
+              vocabulary_destination:
+                'https://dashscope.example/api/v1/services/audio/asr/customization',
+              sources: ['microphone', 'system'],
+              custom_hotwords: ['海若', 'Vera'],
+            },
+          },
+          segments: [],
+          questions: [],
+          documents: [],
+        })
+      }
+      return json({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+      const startBtn = await screen.findByRole('button', { name: '开始收听' })
+      fireEvent.click(startBtn)
+
+      expect(nativeCalls.some((c) => c.action === 'startCapture')).toBe(false)
+      expect(await screen.findByText('允许本场上传音频？')).toBeInTheDocument()
+
+      const dialogConfirm = screen.getByRole('button', { name: '允许并开始收听' })
+      expect(dialogConfirm).toBeDisabled()
+      fireEvent.click(screen.getByRole('checkbox', { name: '同意上传上述音源进行实时转写' }))
+      expect(dialogConfirm).toBeEnabled()
+      fireEvent.click(dialogConfirm)
+
+      await waitFor(() => expect(authPutBodies).toHaveLength(1))
+      expect(authPutBodies[0].sources).toEqual(['system'])
+      await waitFor(() =>
+        expect(nativeCalls).toContainEqual({
+          action: 'startCapture',
+          meetingId: 'm-narrow',
+          audioSource: 'system',
+        }),
+      )
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+      window.__ZSJH_NATIVE__ = previousNative
+      window.webkit = previousWebkit
+    }
+  })
+
+  it.each([false, true])('recovers summary 503 while background polling is %s', async (polling) => {
+    const originalFetch = globalThis.fetch
+    const previousHash = window.location.hash
+    const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+
+    window.location.hash = '#meeting/m-sum-503?view=summary'
+    window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-sum-code'
+
+    let snapshotCount = 0
+    let summaryAttempt = 0
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const json = (payload: unknown, status = 200) =>
+        new Response(JSON.stringify(payload), {
+          status,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      if (url.includes('/live/v2/home')) {
+        return json({
+          server_time: 1_765_000_000,
+          member: { id: 'owner-1', role: 'owner' },
+          meetings: [{ id: 'm-sum-503', title: '纪要 503 恢复测试', state: 'ended' }],
+          materials: [],
+        })
+      }
+      if (url.includes('/live/v2/settings')) {
+        return json({ revision: 1, editable: true, speech: { live_provider: 'apple_local' } })
+      }
+      if (url.includes('/live/v2/meetings/m-sum-503/snapshot')) {
+        snapshotCount++
+        return json({
+          server_time: 1_765_000_005,
+          meeting: {
+            id: 'm-sum-503',
+            title: '纪要 503 恢复测试',
+            state: 'ended',
+            summary: { state: 'completed', generation: 1 },
+            base_files: { summary: { hash: 'sum-h1', path: '03-会议纪要.md' } },
+          },
+          segments: [],
+          questions: polling ? [{ id: 'q-busy', title: '后台任务', state: 'running', version: snapshotCount }] : [],
+          documents: [],
+        })
+      }
+      if (url.includes('/live/v2/meetings/m-sum-503/files/summary')) {
+        summaryAttempt += 1
+        if (summaryAttempt <= (polling ? 1 : 2)) {
+          return json({ error: '纪要文件暂时被占用 (503)' }, 503)
+        }
+        return json({ content: '# 恢复成功后的正式会议纪要' })
+      }
+      return json({})
+    }) as typeof fetch
+
+    try {
+      const { unmount } = render(<App />)
+
+      await waitFor(() => {
+        expect(document.getElementById('summary-load-error')).not.toBeNull()
+      })
+      expect(screen.getByText('会议纪要读取失败')).toBeInTheDocument()
+      expect(screen.queryByText('会议纪要尚未生成')).not.toBeInTheDocument()
+
+      await waitFor(() => expect(summaryAttempt).toBe(2), { timeout: 3000 })
+      if (polling) expect(snapshotCount).toBeGreaterThan(1)
+      else fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+
+      await waitFor(() =>
+        expect(screen.getByText(/恢复成功后的正式会议纪要/)).toBeInTheDocument(),
+      )
+      expect(document.getElementById('summary-load-error')).toBeNull()
+
+      unmount()
+    } finally {
+      globalThis.fetch = originalFetch
+      window.location.hash = previousHash
+      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+    }
+  })
+
+  it('hides no-op 继续 button when learning job is auto-paused and guides user to enable auto-learning', async () => {
+    const putPayloads: Array<Record<string, unknown>> = []
+    let learningPaused = true
+
+    const api = vi.fn(async (path: string, opts?: { method?: string; body?: Record<string, unknown> }) => {
+      if (path === '/live/v2/settings/business-memory' && opts?.method === 'PUT') {
+        putPayloads.push(opts.body ?? {})
+        learningPaused = Boolean(opts.body?.learning_paused)
+        return {
+          enabled: Boolean(opts.body?.enabled),
+          learning_paused: learningPaused,
+          entries: [],
+          sources: [
+            {
+              meeting_id: 'm-auto-paused',
+              title: '系统自动暂停会议',
+              status: learningPaused ? 'paused' : 'queued',
+              paused_by_user: false,
+            },
+          ],
+        }
+      }
+      if (path === '/live/v2/settings/business-memory') {
+        return {
+          enabled: true,
+          learning_paused: learningPaused,
+          entries: [],
+          sources: [
+            {
+              meeting_id: 'm-auto-paused',
+              title: '系统自动暂停会议',
+              status: learningPaused ? 'paused' : 'queued',
+              paused_by_user: false,
+            },
+          ],
+        }
+      }
+      return { meetings: [] }
+    })
+
+    render(
+      <MemorySettingsTab
+        api={api as never}
+        customHotwords={[]}
+        onPromoteCustomHotwords={vi.fn(async () => ({ addedCount: 0, totalCount: 0 }))}
+        onOpenCustomHotwords={vi.fn()}
+        onOpenTranscriptSource={vi.fn()}
+        onOpenSummaryRevision={vi.fn()}
+      />,
+    )
+
+    await waitFor(() =>
+      expect(
+        screen.getByText('自动学习已关闭，任务已暂停：系统自动暂停会议'),
+      ).toBeInTheDocument(),
+    )
+    expect(screen.queryByRole('button', { name: '继续' })).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '立即停止' })).toBeInTheDocument()
+
+    const enableAutoBtn = screen.getByRole('button', { name: '开启自动学习' })
+    fireEvent.click(enableAutoBtn)
+    expect(await screen.findByText('开启业务记忆授权')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(putPayloads).toHaveLength(1))
+    expect(putPayloads[0]).toMatchObject({ enabled: true, learn_future: true })
+  })
+
+  it.each([
+    ['empty sources', [], 'https://deepseek.example/v1/tools/asr', true],
+    ['changed destination', ['file'], 'https://old.example/v1/tools/asr', true],
+    ['exact file scope', ['file'], 'https://deepseek.example/v1/tools/asr', false],
+  ] as const)(
+    'validates cloud file breakpoint resume consent scope (%s)',
+    async (_label, authSources, authDest, requiresReconsent) => {
+      const originalFetch = globalThis.fetch
+      const previousHash = window.location.hash
+      const previousAccess = window.__ZSJH_WORKBENCH_ACCESS__
+      const previousNative = window.__ZSJH_NATIVE__
+      const previousWebkit = window.webkit
+
+      window.location.hash = '#meeting/m-file-resume'
+      window.__ZSJH_WORKBENCH_ACCESS__ = 'fixture-file-resume'
+      window.__ZSJH_NATIVE__ = {
+        ready: true,
+        captureState: 'idle',
+        speechFileProvider: 'deepseek',
+        audioFile: {
+          id: 'file-local-1',
+          name: 'recorded.m4a',
+          durationMS: 180_000,
+          bytes: 4096,
+          digest: 'digest-abc',
+        },
+      }
+      const nativeCalls: Array<Record<string, unknown>> = []
+      window.webkit = {
+        messageHandlers: {
+          workbench: {
+            postMessage: (msg: Record<string, unknown>) => {
+              nativeCalls.push(msg)
+            },
+          },
+        },
+      }
+      const authPuts: Array<Record<string, unknown>> = []
+
+      globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input.toString()
+        const json = (payload: unknown) =>
+          new Response(JSON.stringify(payload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          })
+        if (url.includes('/live/v2/home')) {
+          return json({
+            server_time: 1_765_000_000,
+            member: { id: 'owner-1', role: 'owner' },
+            meetings: [{ id: 'm-file-resume', title: '断点续传校验', state: 'active', input_kind: 'audio_file' }],
+            materials: [],
+          })
+        }
+        if (url.includes('/live/v2/settings')) {
+          return json({
+            revision: 4,
+            editable: true,
+            speech: {
+              live_provider: 'apple_local',
+              file_provider: 'deepseek',
+              providers: {
+                deepseek: { destinations: { file: 'https://deepseek.example/v1/tools/asr' } },
+              },
+            },
+          })
+        }
+        if (url.includes('/live/v2/meetings/m-file-resume/speech-authorization') && init?.method === 'PUT') {
+          const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
+          authPuts.push(body)
+          return json({
+            state: 'authorized',
+            provider: 'deepseek',
+            kind: 'file',
+            destination: 'https://deepseek.example/v1/tools/asr',
+            sources: body.sources,
+          })
+        }
+        if (url.includes('/live/v2/meetings/m-file-resume/snapshot')) {
+          return json({
+            server_time: 1_765_000_005,
+            meeting: {
+              id: 'm-file-resume',
+              title: '断点续传校验',
+              state: 'active',
+              data_scope: 'real',
+              input_kind: 'audio_file',
+              speech_authorization: {
+                state: 'authorized',
+                provider: 'deepseek',
+                kind: 'file',
+                destination: authDest,
+                sources: [...authSources],
+              },
+              recordings: [
+                { id: 'imp-1:file', epoch: 'imp-1', source: 'file', state: 'saved', duration_ms: 180_000 },
+              ],
+              audio_import: {
+                import_id: 'imp-1',
+                file_name: 'recorded.m4a',
+                state: 'failed',
+                provider: 'deepseek',
+                processed_ms: 60_000,
+                failed_at_ms: 60_000,
+                duration_ms: 180_000,
+                audio_digest: 'digest-abc',
+                error: '网络抖动',
+              },
+            },
+            segments: [],
+            questions: [],
+            documents: [],
+          })
+        }
+        return json({})
+      }) as typeof fetch
+
+      try {
+        const { unmount } = render(<App />)
+        const resumeBtn = await screen.findByRole('button', { name: '继续导入（从 01:00）' })
+        fireEvent.click(resumeBtn)
+
+        if (requiresReconsent) {
+          expect(nativeCalls.some((c) => c.action === 'resumeAudioImport')).toBe(false)
+          expect(await screen.findByText('允许上传音频继续转写？')).toBeInTheDocument()
+          const confirmBtn = screen.getByRole('button', { name: '允许并继续转写' })
+          expect(confirmBtn).toBeDisabled()
+          fireEvent.click(screen.getByRole('checkbox', { name: '同意上传选定文件进行转写' }))
+          expect(confirmBtn).toBeEnabled()
+          fireEvent.click(confirmBtn)
+          await waitFor(() => expect(authPuts).toHaveLength(1))
+          expect(authPuts[0]).toMatchObject({ provider: 'deepseek', kind: 'file', sources: ['file'] })
+        } else {
+          expect(screen.queryByText('允许上传音频继续转写？')).not.toBeInTheDocument()
+          expect(authPuts).toHaveLength(0)
+        }
+
+        await waitFor(() =>
+          expect(nativeCalls).toContainEqual({
+            action: 'resumeAudioImport',
+            meetingId: 'm-file-resume',
+            fileId: 'file-local-1',
+          }),
+        )
+        unmount()
+      } finally {
+        globalThis.fetch = originalFetch
+        window.location.hash = previousHash
+        window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+        window.__ZSJH_NATIVE__ = previousNative
+        window.webkit = previousWebkit
+      }
+    },
+  )
 })

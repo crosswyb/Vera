@@ -184,12 +184,12 @@ class TranscriptRefinementBatch(Contract):
     edits: list[TranscriptRefinementEdit] = Field(default_factory=list, max_length=8)
 
 
-def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
-    """Compile active, non-trial hotwords prioritized for on-device & cloud ASR biasing.
+def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require_realtime_memory=False):
+    """Compile active, non-trial hotwords for on-device ASR biasing and realtime-gated LLM refinement.
 
-    Priority: (1) explicit user term/alias preferences -> (2) meeting title proper tokens
-    -> (3) active non-trial BusinessMemory entries (status=='active' and not quality_only)
-    -> (4) common tech hotword fallback.
+    Priority: (1) local custom_hotwords -> (2) explicit user term/alias preferences
+    -> (3) meeting title proper tokens -> (4) active non-trial BusinessMemory entries
+    (requires `realtime=True` when `require_realtime_memory=True`) -> (5) common tech hotwords.
     """
     terms = []
     seen = set()
@@ -247,7 +247,7 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
         try:
             project_id = meeting["project_id"]
             config = wb.business_memory._config(db, project_id)
-            if config.get("enabled"):
+            if config.get("enabled") and (not require_realtime_memory or config.get("realtime")):
                 today = datetime.now().date().isoformat()
                 seen_entry_ids = set()
                 entries = []
@@ -310,8 +310,8 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400):
 
 
 def extract_glossary_terms(wb, db, meeting):
-    """Collect safe domain glossary terms from active business_memory, preferences, meeting title, and common tech terms."""
-    return collect_speech_hotwords(wb, db, meeting, limit=80, max_bytes=None)
+    """Collect safe domain glossary terms from realtime-authorized business_memory, preferences, title, and common tech terms."""
+    return collect_speech_hotwords(wb, db, meeting, limit=80, max_bytes=None, require_realtime_memory=True)
 
 
 def is_substantive_refinement(raw_text, refined_text):

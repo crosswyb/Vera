@@ -76,6 +76,7 @@ export interface AudioImportInfo {
 
 export interface SummaryStatusInfo {
   state?: string
+  generation?: number
   path?: string
   error?: string
   error_code?: string
@@ -86,13 +87,17 @@ export interface SummaryStatusInfo {
 }
 
 export interface SpeechAuthorizationInfo {
+  state?: 'authorized' | 'revoked' | string
   authorized?: boolean
   provider?: string
   kind?: string
   sources?: string[]
+  custom_hotwords?: string[]
+  vocabulary_destination?: string
   revision?: number
   destination?: string
   revoked?: boolean
+  version?: number
   [key: string]: unknown
 }
 
@@ -100,6 +105,40 @@ export interface MeetingPermissions {
   model: boolean
   search: boolean
   auto_search: boolean
+}
+
+export interface BaseFileRecord {
+  path?: string
+  state?: string
+  hash?: string
+  updated_at?: number
+  error?: string
+}
+
+export interface CaptureStatusInfo {
+  state?: string
+  status?: string
+  source?: string
+  code?: string
+  interrupted_code?: string
+  interrupted_epoch?: string
+  level?: number
+  updated_at?: number
+}
+
+export interface CaptureEpochInfo {
+  state?: 'recording' | 'complete' | 'with_gaps' | 'no_audio' | 'failed' | string
+  sources?: string[]
+  provider?: string
+  started_at?: number
+  finished_at?: number
+  gaps?: Array<{
+    source?: string
+    start_ms?: number | null
+    end_ms?: number | null
+    code?: string
+  }>
+  [key: string]: unknown
 }
 
 export interface MeetingRecord {
@@ -115,11 +154,14 @@ export interface MeetingRecord {
   research_paused?: boolean
   permissions?: MeetingPermissions
   recordings?: RecordingInfo[]
+  capture_epochs?: Record<string, CaptureEpochInfo>
   merged_audio?: MergedAudioInfo
   audio_import?: AudioImportInfo
   audio_retranscription?: AudioImportInfo
   summary?: SummaryStatusInfo
   summary_state?: string
+  base_files?: Record<string, BaseFileRecord>
+  capture?: CaptureStatusInfo
   speech_authorization?: SpeechAuthorizationInfo
   coordinator_error?: string
   coordinator_state?: string
@@ -170,7 +212,10 @@ export interface HomeResponse {
 export interface TranscriptSegment {
   id?: string
   segment_id?: string
+  type?: string
   revision?: number
+  event_seq?: number
+  transcript_order?: number
   source: 'system' | 'microphone' | 'manual' | 'file' | string
   provider?: 'apple_local' | 'qwen_local' | 'dashscope' | 'deepseek' | string
   text: string
@@ -368,6 +413,8 @@ export interface SpeechGapCause {
 export interface SpeechGapRecord {
   id?: string
   capture_epoch?: string
+  epoch_state?: string
+  recording_state?: string
   source?: string
   provider?: string
   reason?: string
@@ -403,6 +450,7 @@ export interface MeetingSnapshot {
     next_before?: number | null
     revision_epoch?: number
     changes?: TranscriptSegment[]
+    retracted_ids?: string[]
   }
   segment_count?: number
   questions: QuestionRecord[]
@@ -623,6 +671,7 @@ export interface ServiceSettingsResponse {
       base_url?: string
       live_model?: string
       file_model?: string
+      vocabulary_id?: string
       api_key_configured?: boolean
       destinations?: Record<string, string>
     }>
@@ -807,6 +856,7 @@ export interface BusinessMemorySnapshot {
     transcript_chars?: number
     status?: string
     state?: string
+    paused_by_user?: boolean
     error?: string | null
     partial?: boolean
     review_pending?: number
@@ -814,7 +864,7 @@ export interface BusinessMemorySnapshot {
     created_at?: number
   }>
   meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; status?: string; created_at?: number; words?: number; transcript_chars?: number }>
-  jobs?: Array<{ id: string; meeting_id?: string; meeting_title?: string; status?: string; state?: string; error?: string; created_at?: number; retryable?: boolean; partial?: boolean }>
+  jobs?: Array<{ id: string; meeting_id?: string; meeting_title?: string; status?: string; state?: string; paused_by_user?: boolean; error?: string; created_at?: number; retryable?: boolean; partial?: boolean }>
   progress?: {
     active?: boolean
     paused?: boolean

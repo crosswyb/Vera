@@ -105,6 +105,18 @@ function CloudUploadConsentBox({
         ) : (
           speechScope.summary
         )}
+        {speechScope.hotwordDisclosure && (
+          <div className="mt-1.5 space-y-1">
+            <p className="text-[12px] text-[var(--body-ink)]">
+              {speechScope.hotwordDisclosure}
+            </p>
+            {speechScope.hotwordDestination && (
+              <div className="px-2.5 py-1.5 rounded-[8px] bg-black/[0.045] dark:bg-white/[0.06] font-mono text-[11px] leading-[1.5] text-[var(--muted)] [overflow-wrap:anywhere]">
+                {speechScope.hotwordDestination}
+              </div>
+            )}
+          </div>
+        )}
       </div>
       <label className="flex items-center gap-2.5 text-[12.5px] font-medium text-[var(--text)] cursor-pointer select-none">
         <input
@@ -618,11 +630,21 @@ export function SpeechConsentDialog({
   scope: SpeechUploadScope | null
   onConfirm: () => Promise<void>
 }) {
+  const [agreed, setAgreed] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
+  const isFileScope = scope?.kind === 'file'
+
+  useEffect(() => {
+    if (open) {
+      setAgreed(false)
+      setError('')
+    }
+  }, [open, scope?.signature])
 
   const handleConfirm = async () => {
+    if (!agreed || busy) return
     setBusy(true)
     setError('')
     try {
@@ -649,20 +671,25 @@ export function SpeechConsentDialog({
             <SheetHeader
               icon={<UploadCloud className="w-5 h-5" strokeWidth={1.75} />}
               tone="warning"
-              title="允许本场上传音频？"
-              description="当前已启用云端实时语音转写，确认后开始上传收听音频"
+              title={isFileScope ? '允许上传音频继续转写？' : '允许本场上传音频？'}
+              description={
+                isFileScope
+                  ? '当前已启用云端文件语音转写，勾选确认后继续上传音频文件进行转写'
+                  : '当前已启用云端实时语音转写，勾选确认后开始上传收听音频'
+              }
               onClose={() => onOpenChange(false)}
             />
 
             {scope && (
-              <div className="rounded-[12px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-3 text-[12.5px] leading-[1.6] text-[var(--body-ink)]">
-                {scope.summary}
-                {scope.destination && (
-                  <div className="mt-1.5 px-2.5 py-1.5 rounded-[8px] bg-black/[0.045] dark:bg-white/[0.06] font-mono text-[11px] leading-[1.5] text-[var(--muted)] [overflow-wrap:anywhere]">
-                    {scope.destination}
-                  </div>
-                )}
-              </div>
+              <CloudUploadConsentBox
+                speechScope={scope}
+                checkboxId="speech-consent-dialog-agree"
+                checked={agreed}
+                onChange={setAgreed}
+                checkboxLabel={
+                  isFileScope ? '同意上传选定文件进行转写' : '同意上传上述音源进行实时转写'
+                }
+              />
             )}
 
             {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
@@ -677,11 +704,11 @@ export function SpeechConsentDialog({
               </button>
               <button
                 type="button"
-                disabled={busy}
+                disabled={busy || !agreed}
                 onClick={() => void handleConfirm()}
                 className="mac-btn-primary !px-4"
               >
-                {busy ? '提交中…' : '允许并开始收听'}
+                {busy ? '提交中…' : isFileScope ? '允许并继续转写' : '允许并开始收听'}
               </button>
             </div>
           </div>

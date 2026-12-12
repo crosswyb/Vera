@@ -2727,11 +2727,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             let code = event["code"] as? String ?? type
             let messages = ["microphone_denied": "麦克风权限未开启。请打开系统设置，允许真实交互使用麦克风后重试。",
                             "system_audio_denied": "系统音频权限未开启。请在系统设置允许真实交互录制系统音频后重试。",
+                            "system_sleep": "系统休眠已暂停本轮收听，唤醒后可点击「继续收听」开启新一轮记录。",
                             "device_changed": "音频设备已切换，收听已停止。请确认系统输入设备后重新开始。",
+                            "capture_overflow": "音频采集缓冲积压导致收听中断，请重新开始收听。",
+                            "recording_failed": "本机录音写入失败，收听已停止，请检查磁盘空间与目录权限。",
                             "outbox_seal_failed": "录音已停止，但收尾记录写入失败。请检查磁盘空间和会议目录权限；本机文件已保留。",
                             "capture_failed": "音源启动失败。请检查麦克风是否可用、系统输入设备及录音权限后重试。"]
             captureProblemCode = code
-            captureProblem = messages[code] ?? "收听未完成（\(code)），请检查音源和系统权限后重试。"
+            captureProblem = messages[code] ?? "收听意外中断，请检查音源和系统权限后重试。"
             if code == "outbox_seal_failed" {
                 // The inputs have already stopped. Sending Stop here would
                 // reset the helper's bounded seal attempts after a watchdog
@@ -2762,6 +2765,46 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private func resolvedInterruptionProblem(code: String?, finishState: String) -> String? {
+        switch code {
+        case "system_sleep":
+            switch finishState {
+            case "complete", "with_gaps":
+                return "系统休眠已暂停本轮收听，休眠前可用录音已保存。唤醒后可点击「继续收听」开启新一轮记录。"
+            case "no_audio":
+                return "系统休眠已暂停本轮收听，本轮尚未录到有效音频。唤醒后可点击「继续收听」开启新一轮记录。"
+            case "failed":
+                return "系统休眠已暂停本轮收听，录音保存尚未确认，请检查磁盘与会议目录。"
+            default:
+                return nil
+            }
+        case "device_changed":
+            switch finishState {
+            case "complete", "with_gaps":
+                return "音频设备已切换，收听已停止，前段可用录音已保存。请确认系统输入设备后重新开始。"
+            case "no_audio":
+                return "音频设备已切换，收听已停止，本轮尚未录到有效音频。请确认系统输入设备后重新开始。"
+            case "failed":
+                return "音频设备已切换，收听已停止，录音保存尚未确认，请检查磁盘与会议目录。"
+            default:
+                return nil
+            }
+        case "capture_overflow":
+            switch finishState {
+            case "complete", "with_gaps":
+                return "音频采集缓冲积压导致收听中断，前段可用录音已保存，请重新开始收听。"
+            case "no_audio":
+                return "音频采集缓冲积压导致收听中断，本轮尚未录到有效音频，请重新开始收听。"
+            case "failed":
+                return "音频采集缓冲积压导致收听中断，录音保存尚未确认，请检查磁盘与会议目录。"
+            default:
+                return nil
+            }
+        default:
+            return nil
+        }
+    }
+
     private func drainOutbox(_ manifest: CaptureEventOutbox.Manifest, directory: URL) async throws -> String? {
         for record in try CaptureEventOutbox.pending(in: directory) {
             let data = try Data(contentsOf: record)
@@ -2779,7 +2822,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             throw DesktopError(message: "会议服务未确认收尾结果。")
         }
         if result != "failed" { try? FileManager.default.removeItem(at: directory) }
-        return result == "no_audio" ? "complete" : result
+        return result
     }
 
     private func wakeOutbox() {
@@ -2862,6 +2905,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     if let result = try await drainOutbox(manifest, directory: directory) {
                         guard activeEpoch == manifest.epoch else { return }
                         stopWatchdog?.cancel(); healthTask?.cancel(); revokeSpeech()
+                        if let updatedProblem = resolvedInterruptionProblem(code: captureProblemCode, finishState: result) {
+                            captureProblem = updatedProblem
+                        }
                         captureFinish = result; captureFinishMeetingId = manifest.meetingID
                         if result == "failed" {
                             captureState = "error"
@@ -2872,7 +2918,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         captureState = result == "failed" ? "error" : "stopped"
                         switch result {
                         case "complete": status = captureProblem.map { "收听已停止 · " + $0 } ?? "录音和转写已保存"
-                        case "with_gaps": status = "已保存可用录音。请查看各音源的录音和转写状态。"
+                        case "with_gaps": status = captureProblem.map { "收听已停止 · " + $0 } ?? "已保存可用录音。请查看各音源的录音和转写状态。"
+                        case "no_audio": status = captureProblem.map { "收听已停止 · " + $0 } ?? "本轮未录到有效音频"
                         default: status = "收尾保存失败。已保留本机记录，会议仍在进行中。"
                         }
                         return
@@ -2954,7 +3001,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 try? await Task.sleep(for: .milliseconds(100))
             }
             if let meeting, activeMeeting == nil, activeInput == "live", captureFinishMeetingId == meeting,
-               ["complete", "with_gaps"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
+               ["complete", "with_gaps", "no_audio"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
                 let data = try? JSONSerialization.data(withJSONObject: ["action": "end"])
                 if let data { _ = try? await request("/live/v2/meetings/\(meeting)/controls", body: data) }
             }

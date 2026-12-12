@@ -274,7 +274,32 @@ extension DesktopController {
         try require(!transientStop, "transient snapshot failure while browsing killed active capture")
         let otherActiveStop = await browsing.shouldStopCaptureForSelection(capturing: "live-meeting", selected: "other-active", stateProvider: mockState)
         try require(otherActiveStop, "switching to another active meeting failed to stop previous capture")
-        print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, and startup DOM race fences hold.")
+
+        // Pre-seal system_sleep must NOT prematurely claim audio is saved, and post-seal problem copy reflects true finish state
+        let sleepHost = try fixture()
+        defer {
+            sleepHost.0.closing = true
+            sleepHost.0.stopWatchdog?.cancel()
+            try? sleepHost.0.helperInput?.close()
+            if sleepHost.1.isRunning { sleepHost.1.terminate() }
+            try? FileManager.default.removeItem(at: sleepHost.2)
+        }
+        sleepHost.0.audioLine(try JSONSerialization.data(withJSONObject: [
+            "type": "audio.gap", "code": "system_sleep",
+            "meeting_id": "meeting", "capture_epoch": "epoch-1",
+        ]))
+        try require(sleepHost.0.captureProblemCode == "system_sleep" &&
+                    !(sleepHost.0.captureProblem?.contains("已保存") ?? true),
+                    "pre-seal system_sleep prematurely claimed recording was saved")
+        try require(sleepHost.0.resolvedInterruptionProblem(code: "system_sleep", finishState: "no_audio")?.contains("尚未录到有效音频") == true &&
+                    sleepHost.0.resolvedInterruptionProblem(code: "system_sleep", finishState: "no_audio")?.contains("已保存") == false,
+                    "no_audio system_sleep problem copy claimed recording was saved")
+        try require(sleepHost.0.resolvedInterruptionProblem(code: "system_sleep", finishState: "with_gaps")?.contains("休眠前可用录音已保存") == true,
+                    "with_gaps system_sleep problem copy did not confirm saved recording")
+        try require(sleepHost.0.resolvedInterruptionProblem(code: "system_sleep", finishState: "failed")?.contains("保存尚未确认") == true,
+                    "failed system_sleep problem copy did not warn about unconfirmed save")
+
+        print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, startup DOM race fences hold, and sleep save status copy is truthful.")
     }
 }
 
