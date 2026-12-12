@@ -1,84 +1,86 @@
-# 真实交互 · Vera
+# Vera · 真实交互
 
-开会时，有人问：“这项要求是国标里写的，还是我们自己定的？”大家记得看过，却说不准是哪一条。于是有人说“这个回头查一下”，会议接着往下开。可这条要求究竟怎么写，恰好决定了眼前的方案要不要改。
+English | [简体中文](README.zh-CN.md)
 
-我做 Vera，是希望在大家还讨论这件事的时候，就能把那段原文摆到桌面上。再往远一点说，我想做的是**一个能跟你一起开会的贾维斯**。Vera（薇拉）这个名字取意于拉丁语 *veritas*，意为“真实”。
+In the middle of a meeting, someone asks: "Is this requirement from the national standard, or did we make it up ourselves?" Everyone remembers seeing it somewhere, nobody can name the clause, someone says "let's check that later," and the meeting moves on. Yet what that clause actually says determines whether the proposal on the table has to change.
 
-今天的 Vera 是一个 macOS 应用。它可以在开会时收听并转写，也可以读入已有录音。它结合前后文找出值得查证的问题，搜索资料，把简短的回答和依据放回对应的讨论旁边。你可以在 Mac 上看，也可以在手机飞书上看。让它自己申请发言、开口参与讨论，是我想做的下一步。
+I built Vera so the exact source text can land on the table while the discussion is still happening. Longer term, the goal is **a Jarvis that sits in meetings with you**. The name *Vera* comes from the Latin *veritas* — truth.
 
-## 开会或听课时，怎么用？
+Today, Vera is a macOS app. It listens and transcribes live meetings, or imports existing recordings. Using surrounding context, it identifies questions worth verifying, searches for supporting material, and places a concise answer with citations next to the relevant part of the discussion. You can read results on your Mac or on your phone via Feishu / Lark. Having it request the floor and speak up in the meeting is what I want to build next.
 
-**开方案评审会。** 点「开始会议」，选麦克风、电脑声音或两者。如果讨论中出现了刚才那个国标问题，Vera 会结合前面提到的对象和要求来识别问题。识别出来后，你可以从转写旁的便签打开查证结果。先看一句话结论，再按需要展开完整分析、来源和原文佐证。遇到标准或政策，尤其值得看「原文核验」：找到了哪份文件、能否定位到相关段落、还有什么没核实。找到一篇提到该标准的文章，和找到标准条文本身，证据分量不同。
+## How It Works in a Meeting or Class
 
-**听一堂课。** 听网课时选电脑声音，坐在教室里可以选麦克风。如果老师讲到“工作流”和“智能体”的区别，你想知道这个区分最早是怎么定义的，可以手动添加这个问题，让 Vera 去找出处，自己继续听课。课后再打开这份查证文档，就能对照老师当时的讲法和查到的资料。已经录好的课也可以直接导入，无需从头播放一遍。
+**In a design review.** Click **Start Meeting** (`开始会议`) and choose your microphone, system audio, or both. When that national-standard question comes up, Vera uses the preceding context—what system and requirement were being discussed—to frame the question. Once detected, open the verification result from the note beside the transcript: start with the one-line conclusion, then expand the full analysis, sources, and verbatim evidence as needed. For standards or policies, pay special attention to **Original Text Verification** (`原文核验`): which document was found, whether the exact clause was located, and what remains unverified. An article mentioning a standard does not carry the same evidentiary weight as the standard text itself.
 
-## 安装，试一次完整查证
+**In a lecture or course.** Use system audio for online classes, or the microphone in a classroom. If the instructor contrasts "workflows" and "agents" and you want to know where that distinction originated, add the question manually so Vera tracks down the source while you keep listening. After class, open the verification document to compare the lecture with the retrieved references. Recorded classes can also be imported directly without replaying them from start to finish.
 
-安装包适用于 **Apple Silicon Mac，macOS 26 或更新版本**。在仓库的 **Releases** 中下载以 `Vera-` 开头的 DMG，把「真实交互.app」拖入「应用程序」，然后打开。安装包自带所需运行环境，无需另外安装 Python、Node.js 或知了 App。[安装与首次使用](native/DISTRIBUTION.md)
+## Install and Run Your First Verification
 
-1. **选转写方式。** 打开「设置 → 语音转写」。第一次建议用默认的 Apple 中文识别，点「检查模型」，需要时点「安装模型」，等文件转写就绪。只想试录音和本地转写，做到这一步就可以导入了。
-2. **打开查证能力。** 在「设置 → 模型与搜索」选择文字模型服务，填服务地址（Base URL）、模型名和 API Key。要查网页，再选择搜索服务并配置密钥。分别测试连接，点「保存模型与搜索设置」。
-3. **导入一段有明确问题的短录音。** 点「导入音频」，例如选一段含有“请查一下这个术语最初是怎么定义的”的录音，最好在前一句说清术语名称。确认本场允许转写发给文字模型，并允许检索公开资料。可导入 WAV、M4A、MP3、AIFF、CAF、FLAC，单个文件上限为 2 GB、6 小时。
-4. **看第一份结果。** 转写出现后，打开「查证问题」，选中问题看回答，再打开来源核对。短录音没有触发自动识别时，可以点「添加查证问题」试同一个问题。文件转写完成后可以继续查证；「结束会议」会暂停尚未完成的查证，会后仍可恢复或重试。
+The installer supports **Apple Silicon Macs running macOS 26 or later**. Download the `Vera-` DMG from the repository **Releases**, drag `真实交互.app` into **Applications**, and open it. The app bundles its runtime—no separate Python, Node.js, or Cicada installation is required. See [Installation & First-Time Setup](native/DISTRIBUTION.md).
 
-换成实时会议时，点「开始会议」，选好音源后点「创建并开始收听」。按 macOS 提示授权，在页面上看到实际转写，就说明收音到转写这一步跑通了。
+1. **Choose a transcription engine.** Open **Settings → Speech Transcription** (`设置 → 语音转写`). For your first run, stick with the default **Apple Chinese Recognition**, click **Check Model** (`检查模型`), install the model if needed, and wait until file transcription is ready. If you only want to test recording and local transcription, you can start importing right after this step.
+2. **Enable verification.** Open **Settings → Models & Search** (`设置 → 模型与搜索`), select a text model provider, and enter the Base URL, model name, and API key. To search the web, choose a search provider and enter its key. Test each connection, then click **Save Model & Search Settings** (`保存模型与搜索设置`).
+3. **Import a short recording with a clear question.** Click **Import Audio** (`导入音频`) and pick a clip that includes a concrete question (for example, "Please check how this term was originally defined," ideally naming the term in the preceding sentence). Confirm permission to send the transcript to the text model and to search public sources. Supported formats: WAV, M4A, MP3, AIFF, CAF, FLAC (up to 2 GB and 6 hours per file).
+4. **Inspect the first result.** Once the transcript appears, open **Verification Questions** (`查证问题`), select a question to read the answer, and open the sources to verify them. If a short clip does not trigger automatic detection, click **Add Verification Question** (`添加查证问题`) to test the same question manually. You can continue verifying after file transcription finishes; clicking **End Meeting** (`结束会议`) pauses unfinished verifications, which can be resumed or retried afterward.
 
-## 更新应用
+For a live meeting, click **Start Meeting** (`开始会议`), select your audio source, and click **Create & Start Listening** (`创建并开始收听`). Grant the macOS permissions when prompted—once live transcription appears on screen, the audio-to-transcript pipeline is working.
 
-当前源码版在启动后自动检查更新，运行期间每 6 小时检查一次；发现新版会自动下载并校验，下载完成后提示「安装并重新打开」或「稍后」。也可在「设置 → 通用 → 软件更新」查看下载进度、重试失败的下载、阅读发布说明，或继续安装已下载的更新。会议、查证和文档保存尚未完成时会暂缓安装。macOS 菜单栏的更新入口继续保留。
+## Updating the App
 
-已发布的 build 57 可从菜单栏手动检查；build 56 及更早版本可直接从仓库的 Releases 下载。等会议、导入和查证任务完成后，退出 Vera，把新版拖进「应用程序」并选择「替换」。已有会议和设置保存在应用之外。
+Source builds check for updates automatically on launch and every 6 hours while running. When a new version is found, it downloads and verifies in the background, then prompts you to **Install & Relaunch** or **Later**. You can also check download progress, retry failed downloads, read release notes, or resume installing a downloaded update under **Settings → General → Software Update** (`设置 → 通用 → 软件更新`). Installation is deferred while a meeting, verification, or document save is in progress. The macOS menu bar update entry remains available as well.
 
-## 转写、文字模型与搜索，用哪些服务？
+Published build 57 supports manual update checks from the menu bar; build 56 and earlier can be updated directly from GitHub Releases. Once all meetings, imports, and verifications finish, quit Vera, drag the new version into **Applications**, and choose **Replace**. Existing meetings and settings are stored outside the app bundle.
 
-实时会议和导入音频可以分别选择转写方式。比如现场会议用 Apple 在本机识别，课后导入录音时再选云端。
+## Supported Services: Speech, Text Models, and Search
 
-| 语音识别方式 | 实时会议 | 导入文件 | 怎样启用 |
+Live meetings and imported audio can use different transcription engines—for example, on-device Apple recognition during live meetings and a cloud engine for post-meeting recordings.
+
+| Speech Recognition | Live Meetings | Audio Import | How to Enable |
 | --- | --- | --- | --- |
-| Apple 中文识别 | 支持 | 支持 | 使用 macOS 的 `SpeechTranscriber`。在 App 内检查并安装中文模型，音频在本机处理，无需 Key。 |
-| 阿里云百炼（DashScope） | 支持 | 支持 | 填百炼服务地址和语音 API Key。实时默认 `fun-asr-realtime`，文件默认 `qwen-audio-3.1-asr-flash`。分别用内置样本测试，通过后可选为对应用途的默认服务。 |
-| DeepSeek 官方语音识别（ASR） | 不支持 | 支持 | 在语音转写设置中填写 DeepSeek API Key，文件转写测试通过后即可选用。 |
+| Apple Chinese Recognition | Supported | Supported | Uses macOS `SpeechTranscriber`. Check and install the Chinese model inside the app. Audio stays on-device; no API key required. |
+| Alibaba Cloud Bailian (DashScope) | Supported | Supported | Enter your Bailian Base URL and speech API key. Defaults: `fun-asr-realtime` (live) and `qwen-audio-3.1-asr-flash` (files). Test each with the built-in sample before setting it as default. |
+| DeepSeek Official ASR | Not supported | Supported | Enter your DeepSeek API key in Speech Transcription settings; available for file transcription once the test passes. |
 
-**文字模型**用来识别问题、分析资料和生成 AI 会议纪要。当前支持 DeepSeek 和兼容 OpenAI Chat Completions 协议的服务。**网页搜索**用来找外部来源，可选 DeepSeek Search 或 Tavily。Tavily 使用自己的 Key，同地址的 DeepSeek 搜索可复用 DeepSeek 文字模型的 Key。语音、文字和搜索是三个独立设置，第三方服务的用量计入你自己的账户。
+**Text models** detect questions, analyze evidence, and generate AI meeting minutes. Vera currently supports DeepSeek and OpenAI Chat Completions–compatible endpoints. **Web search** retrieves external sources via DeepSeek Search or Tavily. Tavily uses its own key; DeepSeek Search at the same endpoint can reuse your DeepSeek text model key. Speech, text, and search are configured independently, and third-party usage is billed to your own accounts.
 
-新建文字模型配置默认使用「自动」生成额度和输出上限参数，通常无需调整。应用为普通生成和快速识别预留 8192 token，为推理生成预留 32768 token，DeepSeek 官方思考模式使用 65536 token；推理生成的额度同时供思考和回答使用。未识别的兼容模型采用保守默认值，遇到接口限制可在高级设置中覆盖。已有配置的数值会保留，选择「自动」并保存后才启用新策略。
+New text model configurations default to **Auto** output limits and usually need no tuning: 8,192 tokens for standard generation and fast detection, 32,768 tokens for reasoning generation, and 65,536 tokens for DeepSeek official thinking mode (reasoning budgets cover both thinking and the final answer). Unrecognized compatible models fall back to conservative defaults and can be overridden in advanced settings if an endpoint imposes stricter limits. Existing custom values are preserved until you switch back to **Auto** and save.
 
-**每场会议都可以决定哪些数据离开 Mac。** 选云端转写时，需确认将哪些音源或文件发给哪家语音服务。转写文字发给模型、检索词发给搜索服务另行授权。若想先看检索词，可以关闭自动检索，逐条确认。
+**You control what leaves your Mac for every meeting.** When using cloud transcription, you explicitly confirm which audio sources or files are sent to which speech provider. Sending transcript text to a text model and sending search queries to a search provider are authorized separately. If you want to review search queries first, turn off automatic search and approve them one by one.
 
-## 在手机飞书上看结果
+## Viewing Results on Mobile Feishu / Lark
 
-如果开会时 Mac 正在投屏，可以让新生成的查证结果出现在手机上。只有启用这项功能才需要在 Mac 上安装并初始化飞书官方 `lark-cli`。
+If your Mac is screen-sharing during a meeting, you can push newly generated verification results to your phone. You only need to install and initialize the official Feishu `lark-cli` on your Mac if you enable this feature.
 
-1. 打开「设置 → 飞书同步」，连接账号，粘贴一个有写入权限的飞书云空间文件夹链接。
-2. 选择「仅同步云文档」，结果会出现在手机飞书的对应文件夹。想在消息里收到提醒，选「同步云文档并通知群聊」，再选择一个自己能发言的群，并给需要看文档的成员阅读权限。
-3. 勾选「自动同步新保存的查证结果」，保存后点「发送测试」，从手机打开测试文档。首次连接之前生成的文件不会自动补发。
+1. Open **Settings → Feishu Sync** (`设置 → 飞书同步`), connect your account, and paste a link to a Feishu Drive folder where you have write access.
+2. Choose **Sync Docs Only** (`仅同步云文档`) to save results to that folder in mobile Feishu. To receive chat notifications as well, choose **Sync Docs & Notify Group** (`同步云文档并通知群聊`), pick a group you can post to, and grant read access to members who need the docs.
+3. Enable **Auto-sync newly saved verification results** (`自动同步新保存的查证结果`), save, and click **Send Test** (`发送测试`) to verify on your phone. Documents created before the first connection are not backfilled automatically.
 
-## 会后能带走什么？
+## What You Keep After a Meeting
 
-每场会议有自己的文件夹，默认位于 `~/Documents/ZSJH/Meetings/`。可以在「设置 → 通用 → 会议文件保存位置」打开或更换目录，新位置从下一场会议开始使用。
+Each meeting has its own folder, stored by default under `~/Documents/ZSJH/Meetings/`. You can open or change this directory in **Settings → General → Meeting File Location** (`设置 → 通用 → 会议文件保存位置`); changes take effect starting with the next meeting.
 
-| 文件 | 内容 |
+| File | Contents |
 | --- | --- |
-| 会议音频 | 实时录音默认归档为 M4A，可选额外保留原始 CAF。导入的录音保留原格式，源文件不变。 |
-| `02-全量转录.md` | 整场会议已识别出的文字，可独立打开、搜索和引用。 |
-| `03-会议纪要.md` | 会后总结。AI 总结需要可用的文字模型，只有本地摘录时会标为草稿。 |
-| 按时间和问题命名的查证 `.md` 文件 | 每个问题单独成文，可带走回答、分析和来源。 |
+| Meeting audio | Live recordings are archived as M4A by default, with an option to also keep the raw CAF file. Imported recordings keep their original format without modifying the source file. |
+| `02-全量转录.md` | Full recognized transcript of the meeting—open, search, and quote independently. |
+| `03-会议纪要.md` | Post-meeting summary. AI summaries require an active text model; local-only excerpts are marked as drafts. |
+| Timestamp- and topic-named `.md` verification files | One standalone file per question, containing the answer, analysis, and sources. |
 
-会议资料长期保留。主动删除一场会议时，Vera 会列出将一并删除的本机文件并请你确认。已同步的文档和群消息在飞书中管理。
+Meeting files are kept locally long-term. When you delete a meeting, Vera lists the local files that will be removed and asks for confirmation. Synced documents and chat messages are managed in Feishu.
 
-## 接下来想做什么
+## Roadmap
 
-我希望有一天，团队在会上问“我们这个版本能做到吗”，Vera 能在议题结束前给出对这一版项目有用的回答。为此，我想往三个方向走：
+My goal is that one day, when a team asks in a meeting "can our current release actually do this?", Vera can deliver a grounded answer before the agenda item closes. Three directions guide this work:
 
-- **让它能查自己的项目。** 除了公开网页，还能在授权范围内查本地知识库、设计文档和代码库。讨论某个功能时，它能指出文档怎么写、当前代码又实现到了哪里。
-- **让它能动手验证。** 如果有人提议“改成这种方式就能跑通”，希望它能用一个小样例或已有测试试一下，把验证条件、实际结果和仍未覆盖的情况带回会议。
-- **让它能开口参与。** 当手里有了足以影响讨论的证据，它可以申请发言，由参会者决定是否让它说；大家也可以追问或打断它。
+- **Search your own project.** Beyond public web pages, search authorized local knowledge bases, design docs, and repositories—pointing out both what the spec says and what the code currently implements.
+- **Verify hands-on.** When someone suggests "switching to approach X should make it pass," run a small reproduction or existing test and bring back the test conditions, actual outcome, and uncovered edge cases while the meeting is still underway.
+- **Join the conversation.** When Vera has evidence that could change the decision, let it request the floor so participants can decide whether to hear it, ask follow-ups, or interrupt.
 
-会议纪要已经有了。从会上确认的决定生成待办，再交给对应的人或系统，也是以后可以接上的一步。我更想先做好的是前面这件事：当大家还坐在一起、还来得及改变决定时，就能把问题弄清楚一些。
+Meeting minutes are already here, and turning confirmed decisions into action items for the right people or systems is a natural next step. What I care about getting right first is the earlier moment: clarifying the facts while everyone is still in the room and there is still time to change course.
 
-## 从源码构建
+## Building from Source
 
-在 Apple Silicon Mac 上准备 Python 3.11+ 和支持 macOS 26 SDK 的 Xcode 命令行工具。运行完整验证时还需要 Node.js 检查 JavaScript 语法。在仓库根目录执行：
+On an Apple Silicon Mac, prepare Python 3.11+ and Xcode Command Line Tools with the macOS 26 SDK. Running the full verification suite also requires Node.js for JavaScript syntax checks. From the repository root:
 
 ```sh
 python3 -m venv .venv-live
@@ -89,10 +91,10 @@ python3 -m venv .venv-live
 /bin/zsh native/scripts/build-desktop.sh
 ```
 
-构建完成后可打开 `native/build/真实交互.app`。制作 DMG、ZIP 并进行正式签名和公证，请参阅[发布流程](native/RELEASING.md)。音频组件和本机后端见[原生开发说明](native/README.md)。
+Once built, launch `native/build/真实交互.app`. For DMG/ZIP packaging, code signing, and Apple notarization, see the [Release Guide](native/RELEASING.md). For audio components and the native backend, see the [Native Development Notes](native/README.md).
 
-感谢知了（Cicada）项目。Vera 的系统采音、本机识别和音频转换复用了其中的部分实现。[改编记录与上游出处](third_party/cicada/UPSTREAM.md) · [第三方许可](third_party/) · [Lucide 图标许可](static/LUCIDE-LICENSE.txt)
+Thanks to the Cicada (知了) project—Vera reuses parts of its system audio capture, on-device speech recognition, and audio conversion implementation. [Adaptation Notes & Upstream](third_party/cicada/UPSTREAM.md) · [Third-Party Licenses](third_party/) · [Lucide Icon License](static/LUCIDE-LICENSE.txt)
 
-## 许可证
+## License
 
-Vera 的原创代码采用 [Apache License 2.0](LICENSE)。第三方组件按各自的许可证分发。
+Vera's original code is licensed under the [Apache License 2.0](LICENSE). Third-party components are distributed under their respective licenses.
