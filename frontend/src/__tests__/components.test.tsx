@@ -3009,7 +3009,9 @@ describe('Build 77 exception-path regressions', () => {
       if (scenario === 'transient failure') {
         await waitFor(() => expect(gapRequests).toBe(2), { timeout: 3500 })
       }
-      await waitFor(() => expect(screen.getByText('断层验证第302句')).toBeInTheDocument())
+      // The multi-page case must yield to both fetches before checking the full transcript.
+      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-302"]')).toBeInTheDocument())
+      expect(screen.getByText('断层验证第302句')).toBeInTheDocument()
       expect(screen.queryByText(/重试补齐发言/)).not.toBeInTheDocument()
       expect(screen.getByText('断层验证第311句')).toBeInTheDocument()
       expect(requestedUrls.some((u) => u.includes('/segments?before=312&after=301'))).toBe(true)
