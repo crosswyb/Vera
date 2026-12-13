@@ -2999,7 +2999,11 @@ describe('Build 77 exception-path regressions', () => {
         expect(screen.queryByText('断层验证第250句')).not.toBeInTheDocument()
       }
       if (scenario === 'manual retry') {
-        const retry = await screen.findByRole('button', { name: /重试补齐发言/ }, { timeout: 3500 })
+        // Avoid repeatedly scanning hundreds of transcript rows while the retry timer is pending.
+        const retry = await waitFor(() => {
+          expect(gapRequests).toBe(2)
+          return screen.getByRole('button', { name: /重试补齐发言/ })
+        }, { timeout: 3500 })
         fireEvent.click(retry)
       }
       if (scenario === 'transient failure') {
