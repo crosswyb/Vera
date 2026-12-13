@@ -232,3 +232,36 @@ class LocalMaterialsTests(unittest.TestCase):
             stale = self.request("POST", self.url + "/search", 409, json={"query": "TARGET"})
             self.assertNotIn("hits", stale)
         self.assertEqual([hit["doc_id"] for hit in self.search("TARGET")], [keep["doc_id"]])
+
+    def test_duplicate_is_refused_before_parsing_and_racing_new_name_is_checked_again(self):
+        from live.reference_parser import parse_reference_document
+
+        doc = self.attach()
+        with patch("live.meeting_references.parse_reference_document") as parser:
+            self.attach(409)
+            parser.assert_not_called()
+        self.request("DELETE", self.url + "/" + doc["doc_id"], json={})
+        parsed = parse_reference_document("other.txt", b"FIRST")
+        with patch("live.meeting_references.parse_reference_document", return_value=parsed) as parser:
+            def add_other(name, raw):
+                parser.side_effect = None
+                self.request("POST", self.url, 201, data={"file": (io.BytesIO(b"FIRST"), name)})
+                return parse_reference_document(name, raw)
+            parser.side_effect = add_other
+            self.request("POST", self.url, 409, data={"file": (io.BytesIO(b"SECOND"), "other.txt")})
+        self.assertEqual(len(self.search("FIRST")), 1)
+        self.assertEqual(self.search("SECOND"), [])
+
+    def test_meeting_removed_during_parse_cannot_receive_a_late_attachment(self):
+        from live.reference_parser import parse_reference_document
+
+        def remove_meeting(name, raw):
+            parsed = parse_reference_document(name, raw)
+            self.request("DELETE", f"/live/v2/meetings/{self.mid}", json={"confirmation": self.mid})
+            return parsed
+
+        with patch("live.meeting_references.parse_reference_document", side_effect=remove_meeting):
+            self.request("POST", self.url, 404, data={"file": (io.BytesIO(b"<p>test</p>"), "late.html")})
+        with self.store.read_transaction() as db:
+            for table in ("wb_local_passage", "wb_local_material"):
+                self.assertFalse(db.execute(f"SELECT 1 FROM {table} WHERE meeting_id=?", (self.mid,)).fetchone())

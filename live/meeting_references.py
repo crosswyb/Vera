@@ -61,6 +61,11 @@ class MeetingReferences:
                 "请使用有效文件名", 400)
         with self.store.read_transaction() as db:
             self._owner(db, principal, mid)
+            # A concurrent removal must not turn a duplicate in flight into
+            # a new attachment. Check again on write for concurrent additions.
+            existing = db.execute("SELECT 1 FROM wb_local_material WHERE meeting_id=? AND file_name=?",
+                                  (mid, name)).fetchone()
+            require(existing is None, "本场已有同名资料，请先移除或改名", 409)
         try:
             parsed = parse_reference_document(name, raw)
         except LiveError:
