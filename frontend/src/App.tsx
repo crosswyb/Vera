@@ -2002,11 +2002,9 @@ export function App() {
                   setSourceDialogState({ open: true, meetingId: activeMeetingId, segmentId: sid })
                 }
               }}
-              onInspectSegmentById={(sid) => {
-                if (activeMeetingId) {
-                  setSourceDialogState({ open: true, meetingId: activeMeetingId, segmentId: sid })
-                }
-              }}
+              authGeneration={authGenRef.current}
+              evidenceCurrent={(mid, generation) => routeRef.current === 'meeting' &&
+                activeMeetingIdRef.current === mid && authGenRef.current === generation}
               onLocateSegment={(sid) => {
                 setFullSearchOpen(false)
                 setMeetingTab('transcript')

@@ -210,6 +210,7 @@ export interface HomeResponse {
 }
 
 export interface TranscriptSegment {
+  meeting_id?: string
   id?: string
   segment_id?: string
   type?: string
@@ -311,6 +312,13 @@ export interface UsedMemoryItem {
   [key: string]: unknown
 }
 
+export interface TranscriptReference {
+  segment_id: string
+  revision?: number
+  meeting_id?: string
+  quote?: string
+}
+
 export interface QuestionResultPayload {
   answer?: string
   short_answer?: string
@@ -327,6 +335,10 @@ export interface QuestionResultPayload {
 }
 
 export interface QuestionRecord {
+  meeting_id?: string
+  generation?: number
+  basis_stale?: boolean
+  anchor_ref?: TranscriptReference | null
   id: string
   version: number
   title: string
@@ -335,7 +347,7 @@ export interface QuestionRecord {
   evidence_status?: string
   trigger_text?: string
   trigger_quote?: string
-  source_refs?: Array<{ segment_id: string; revision?: number }>
+  source_refs?: TranscriptReference[]
   public_query?: string
   web_search_requested?: boolean
   created_at?: number

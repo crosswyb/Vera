@@ -1223,6 +1223,46 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             segments = final_segments(self, db, m, include_disputed=True)
             return {"content": render_transcript(m, segments), "filename": "会议转写-" + mid + ".md", "segment_count": len(segments)}
 
+    def question_evidence(self, principal, mid, qid, read):
+        """Verify a stored citation and its current utterance in one read snapshot."""
+        with self.store.read_transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            require(meeting["state"] in RESEARCH_MEETING_STATES, "会议原话不可用", 409)
+            question = self.store._get(db, "wb_question", qid)
+            require(question.get("meeting_id") == mid and question.get("id") == qid,
+                    "本场没有这条问题", 404)
+            require(type(question.get("version")) is int and question["version"] == read.version
+                    and type(question.get("generation")) is int and question["generation"] == read.generation
+                    and question.get("state") == read.state and read.state not in {"needs_review", "superseded"}
+                    and not question.get("basis_stale")
+                    and meeting.get("transcript_revision_epoch", 0) == read.transcript_epoch,
+                    "问题或转写已变化，请刷新后核对", 409)
+            if read.kind == "meeting_evidence":
+                require(read.state in {"completed", "insufficient"}, "本次查证尚无最终依据", 409)
+                result = question.get("result", question)
+                refs = result.get(read.kind) if isinstance(result, dict) else None
+            else:
+                refs = question.get(read.kind)
+            require(isinstance(refs, list) and read.index < len(refs), "没有这条引用记录", 404)
+            ref = refs[read.index]
+            require(isinstance(ref, dict) and ref.get("meeting_id", mid) == mid
+                    and ref.get("segment_id") == read.segment_id
+                    and type(ref.get("revision")) is int and ref["revision"] == read.revision,
+                    "引用已变化，不能定位", 409)
+            segment = self.store._get(db, "wb_segment", mid + ":" + read.segment_id)
+            require(segment.get("meeting_id") == mid and segment.get("segment_id") == read.segment_id
+                    and segment.get("type") == "transcript.final" and not segment.get("transcript_disputed")
+                    and not segment.get("retracted") and not segment.get("interim")
+                    and type(segment.get("revision")) is int and segment["revision"] == read.revision,
+                    "原话已变化、已撤回或有争议，不能定位", 409)
+            text, quote = segment.get("text"), ref.get("quote")
+            require(isinstance(text, str) and text.strip(), "没有可核对的原话", 409)
+            if read.kind == "meeting_evidence" or "quote" in ref:
+                require(isinstance(quote, str) and quote.strip() and quote in text,
+                        "引文与原话不一致，不能定位", 409)
+            return {**read.model_dump(), "meeting_id": mid, "question_id": qid,
+                    "text": text, "quote": quote}
+
     def transcript_source(self, principal, mid, sid):
         with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)

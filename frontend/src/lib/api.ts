@@ -46,6 +46,7 @@ export function createApiClient(config: ApiClientConfig) {
     if (localMaterial && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
+    const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
@@ -72,7 +73,7 @@ export function createApiClient(config: ApiClientConfig) {
       headers,
       signal: opts.signal,
       credentials: 'same-origin',
-      ...(localMaterial ? { redirect: 'error', cache: 'no-store' } : {}),
+      ...(localMaterial || evidenceRead ? { redirect: 'error', cache: 'no-store' } : {}),
     }
     if (method !== 'GET') {
       init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)

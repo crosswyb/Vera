@@ -1,0 +1,169 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { createApiClient } from '../lib/api'
+import { EvidenceNavigator, evidenceScope, type EvidenceContext } from '../components/meeting/EvidenceNavigator'
+import type { QuestionRecord } from '../lib/types'
+
+const q: QuestionRecord = {
+  id: 'q1', meeting_id: 'm1', version: 3, generation: 5, state: 'completed', title: '开放多少？',
+  source_refs: [{ segment_id: 'b', revision: 1 }], anchor_ref: { segment_id: 'b', revision: 1 },
+  result: { sources: [], meeting_evidence: [
+    { segment_id: 'a', revision: 2, quote: '64 个' },
+    { segment_id: 'b', revision: 1, quote: '两场' },
+  ] },
+  progress: { sources: [{ title: '不应显示的候选' }] },
+}
+function context(): EvidenceContext {
+  return {
+    api: createApiClient({ getToken: () => 'fixture', getAuthGeneration: () => 1 }),
+    meetingId: 'm1', available: true, authGeneration: 1, current: () => true,
+    page: { revision_epoch: 4 }, revealTranscript: vi.fn(),
+    segments: [
+      { meeting_id: 'm1', type: 'transcript.final', segment_id: 'a', revision: 2, text: '开放 64 个名额。', source: 'system' },
+      { meeting_id: 'm1', type: 'transcript.final', segment_id: 'b', revision: 1, text: '一共两场。', source: 'system' },
+    ],
+  }
+}
+function tree(ctx: EvidenceContext, question = q) {
+  return <>
+    <div id="transcript-list"><div data-segment-id="a" data-revision="2" tabIndex={-1}>可见段</div></div>
+    <div id="dossier-reader">
+      <h2 id="dossier-heading" tabIndex={-1}>{question.title}</h2>
+      <EvidenceNavigator key={evidenceScope(ctx, question)} context={ctx} question={question} initialGroup="meeting_evidence" />
+    </div>
+  </>
+}
+function response(options: RequestInit, override = {}) {
+  const body = JSON.parse(String(options.body))
+  return Response.json({
+    ...body, question_id: 'q1', meeting_id: 'm1',
+    quote: body.kind === 'source_refs' ? null : '64 个',
+    text: body.segment_id === 'a' ? '开放 64 个名额。' : '一共两场。', ...override,
+  })
+}
+beforeEach(() => {
+  HTMLDialogElement.prototype.showModal = function () { this.open = true }
+  HTMLDialogElement.prototype.close = function () { this.open = false }
+})
+afterEach(() => {
+  cleanup()
+  vi.unstubAllGlobals()
+})
+
+it('distinguishes 2/0/1, rechecks on navigation, then restores both scroll positions and the triggering control', async () => {
+  const ctx = context()
+  const fetch = vi.fn(async (url, options) => {
+    expect(url).toBe('/live/v2/meetings/m1/questions/q1/evidence')
+    expect(options).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'error' })
+    return response(options)
+  })
+  vi.stubGlobal('fetch', fetch)
+  render(tree(ctx))
+  expect(screen.getByText('本场证据')).toHaveTextContent('本场证据 2')
+  expect(screen.getByText('外部来源')).toHaveTextContent('外部来源 0')
+  expect(screen.getByText('提问出处')).toHaveTextContent('提问出处 1')
+  const trigger = screen.getAllByRole('button', { name: /查看原话/ })[0]
+  const stream = document.getElementById('transcript-list')!
+  const reader = document.getElementById('dossier-reader')!
+  stream.scrollTop = 123
+  reader.scrollTop = 35
+  fireEvent.click(trigger)
+  expect((await screen.findByText('64 个')).tagName).toBe('MARK')
+  fireEvent.keyDown(window, { key: 'Escape', isComposing: true })
+  expect(screen.getByText('64 个')).toBeInTheDocument()
+  fireEvent.click(screen.getByText('定位到转写'))
+  await screen.findByText('返回查证问题')
+  expect(ctx.revealTranscript).toHaveBeenCalledOnce()
+  expect(fetch).toHaveBeenCalledTimes(2)
+  expect(screen.getByText('可见段')).toHaveFocus()
+  stream.scrollTop = 0
+  reader.scrollTop = 55
+  fireEvent.keyDown(window, { key: 'Escape' })
+  expect(trigger).toHaveFocus()
+  expect(stream.scrollTop).toBe(123)
+  expect(reader.scrollTop).toBe(35)
+  expect(screen.getByText('可见段')).not.toHaveAttribute('data-evidence-focus')
+})
+
+it('separates unverified final sources, explicit second anchor and quote-free provenance', async () => {
+  const ctx = context()
+  vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))
+  render(tree(ctx, { ...q, result: { meeting_evidence: [], sources: [{ title: '说明', url: 'javascript:bad' }] },
+    source_refs: [{ segment_id: 'a', revision: 2 }, ...q.source_refs!] }))
+  fireEvent.click(screen.getByText('外部来源'))
+  expect(screen.getByText(/原文未核实/)).toBeInTheDocument()
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.queryByText(/不应显示的候选/)).toBeNull()
+  fireEvent.click(screen.getByText('提问出处'))
+  expect(screen.getByText('2 · 提问锚点')).toBeInTheDocument()
+  fireEvent.click(screen.getByText('2 · 提问锚点'))
+  await screen.findByText('一共两场。')
+  expect(document.querySelector('mark')).toBeNull()
+})
+
+it('does not treat pending candidates, retained previous results or missing fields as current or zero', () => {
+  const ctx = context()
+  const { rerender } = render(tree(ctx, { ...q, state: 'queued', source_refs: undefined }))
+  expect(screen.getAllByText('未知')).toHaveLength(3)
+  expect(screen.queryByText('查看原话')).toBeNull()
+  rerender(tree(ctx, { ...q, result: {}, source_refs: [] }))
+  expect(screen.getAllByText('未知')).toHaveLength(2)
+  expect(screen.getByText('提问出处')).toHaveTextContent('提问出处 0')
+})
+
+it('allows verified off-page preview only; it never pretends to jump', async () => {
+  const ctx = { ...context(), segments: [] }
+  vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))
+  render(tree(ctx))
+  fireEvent.click(screen.getAllByText('只读预览')[0])
+  await screen.findByText(/当前转写页未加载/)
+  expect(screen.queryByText('定位到转写')).toBeNull()
+  expect(ctx.revealTranscript).not.toHaveBeenCalled()
+})
+
+it('closes A before failed B and suppresses A even if fetch ignores abort', async () => {
+  let deliver!: () => void
+  vi.stubGlobal('fetch', vi.fn()
+    .mockImplementationOnce((_, options) => new Promise(resolve => { deliver = () => resolve(response(options)) }))
+    .mockResolvedValueOnce(Response.json({ error: 'sensitive' }, { status: 500 })))
+  render(tree(context()))
+  fireEvent.click(screen.getAllByText('查看原话')[0])
+  fireEvent.click(screen.getByLabelText('关闭预览'))
+  fireEvent.click(screen.getAllByText('查看原话')[1])
+  await screen.findByText(/读取原话失败/)
+  await act(async () => deliver())
+  expect(screen.queryByText(/64 个|sensitive|定位到转写/)).toBeNull()
+  expect(screen.getByText(/读取原话失败/)).toBeInTheDocument()
+})
+
+it.each([{ meeting_id: 'other' }, { question_id: 'other' }, { generation: 6 }, { version: 4 }, { revision: 1 },
+  { text: '开放64个名额。' }, { quote: '  ' }, { transcript_epoch: 5 }, { kind: 'source_refs' }])(
+  'rejects a mismatched read %j without exposing its quotation', async override => {
+    vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options, override)))
+    render(tree(context()))
+    fireEvent.click(screen.getAllByText('查看原话')[0])
+    await screen.findByText(/无法确认当前版本/)
+    expect(screen.queryByText(/64 个|定位到转写/)).toBeNull()
+  })
+
+it.each(['meeting', 'question', 'epoch', 'dispute', 'correction', 'withdrawal', 'session', 'anchor', 'generation'])(
+  'retires visible text on %s and focuses a safe heading', async reason => {
+    const ctx = context()
+    const question = { ...q }
+    vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))
+    const { rerender } = render(tree(ctx, question))
+    fireEvent.click(screen.getAllByText('查看原话')[0])
+    await screen.findByText('定位到转写')
+    if (reason === 'meeting') ctx.meetingId = 'other'
+    if (reason === 'question') question.id = 'other'
+    if (reason === 'epoch') ctx.page = { revision_epoch: 5 }
+    if (reason === 'dispute') ctx.segments[0].transcript_disputed = true
+    if (reason === 'correction') ctx.segments[0].revision = 3
+    if (reason === 'withdrawal') ctx.page = { revision_epoch: 4, retracted_ids: ['a'] }
+    if (reason === 'session') ctx.authGeneration++
+    if (reason === 'anchor') question.anchor_ref = null
+    if (reason === 'generation') question.generation = 7
+    rerender(tree(ctx, question))
+    expect(screen.queryByText(/64 个|定位到转写/)).toBeNull()
+    await waitFor(() => expect(screen.getByText(question.title)).toHaveFocus())
+  })

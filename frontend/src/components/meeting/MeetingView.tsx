@@ -253,7 +253,8 @@ export interface MeetingViewProps {
   onLoadOlderSegments: () => void
   onReturnToLatestSegments: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
-  onInspectSegmentById: (segmentId: string) => void
+  authGeneration?: number
+  evidenceCurrent?: (meetingId: string, generation: number) => boolean
   onLocateSegment: (segmentId: string) => void
   onAddUtterance: (text: string) => Promise<void>
   onOpenQuestionDialog: (prefill?: string, editQuestion?: QuestionRecord) => void
@@ -1533,6 +1534,7 @@ export function MeetingView(props: MeetingViewProps) {
           }`}
         >
           <DossierPane
+            key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
             document={selectedDoc}
             documentContent={selectedDocContent}
@@ -1547,8 +1549,16 @@ export function MeetingView(props: MeetingViewProps) {
               props.onMeetingTabChange('questions')
             }}
             onDetailTabChange={props.onDetailTabChange}
-            onLocateSegment={props.onLocateSegment}
-            onInspectTranscriptSource={props.onInspectSegmentById}
+            evidenceContext={props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
+              api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
+              authGeneration: props.authGeneration, current: props.evidenceCurrent,
+              available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
+              revealTranscript: () => {
+                props.onFollowLatestChange(false)
+                props.onClearFocusedSegment?.()
+                props.onMeetingTabChange('transcript')
+              },
+            } : undefined}
             onQuestionAction={props.onQuestionAction}
             onEditQuestion={(q) => props.onOpenQuestionDialog(undefined, q)}
             onSetPublicQuery={props.onOpenPublicQueryDialog}

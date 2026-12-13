@@ -23,6 +23,17 @@ from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish
     SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
 
 
+class EvidenceRead(Contract):
+    version: int = Field(ge=1)
+    generation: int = Field(ge=1)
+    state: str = Field(min_length=1, max_length=64)
+    kind: Literal["meeting_evidence", "source_refs"]
+    index: int = Field(ge=0)
+    segment_id: str = Field(min_length=1, max_length=240)
+    revision: int = Field(ge=1)
+    transcript_epoch: int = Field(ge=0)
+
+
 class AskSessionStart(Contract):
     meeting_id: str | None = Field(default=None, min_length=1, max_length=120)
 
@@ -653,6 +664,10 @@ def register_workbench(app, store):
     @app.post("/live/v2/meetings/<mid>/questions")
     def workbench_question(mid):
         return jsonify(wb.question(g.member, mid, body(NewQuestion))), 201
+
+    @app.post("/live/v2/meetings/<mid>/questions/<qid>/evidence")
+    def workbench_question_evidence(mid, qid):
+        return jsonify(wb.question_evidence(g.member, mid, qid, body(EvidenceRead)))
 
     @app.patch("/live/v2/questions/<qid>")
     def workbench_edit(qid):

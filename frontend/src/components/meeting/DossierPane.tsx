@@ -5,10 +5,10 @@ import {
   Download,
   ExternalLink,
   Loader2,
-  MapPin,
   MessageSquareQuote,
   MoreHorizontal,
 } from 'lucide-react'
+import { EvidenceNavigator, evidenceScope, invalidBasis, type EvidenceContext } from './EvidenceNavigator'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
 import { MarkdownView } from '../common/MarkdownView'
@@ -28,8 +28,7 @@ export interface DossierPaneProps {
   nowMs: number
   onBack: () => void
   onDetailTabChange: (tab: DetailTabKey) => void
-  onLocateSegment: (segmentId: string) => void
-  onInspectTranscriptSource: (segmentId: string) => void
+  evidenceContext?: EvidenceContext
   onQuestionAction: (
     q: QuestionRecord,
     action: 'approve' | 'retry' | 'prioritize' | 'cancel',
@@ -77,13 +76,13 @@ export function DossierPane({
   nowMs,
   onBack,
   onDetailTabChange,
-  onLocateSegment,
-  onInspectTranscriptSource,
+  evidenceContext,
   onQuestionAction,
   onEditQuestion,
   onSetPublicQuery,
   onMemoryEntryAction,
 }: DossierPaneProps) {
+  const [originGroup, setOriginGroup] = useState<'meeting_evidence' | 'source_refs'>('meeting_evidence')
   const [busyAction, setBusyAction] = useState<string | null>(null)
   const [menuOpen, setMenuOpen] = useState(false)
 
@@ -114,13 +113,12 @@ export function DossierPane({
   const answerText = result?.answer ?? question.answer
   const claims = result?.claims ?? question.claims ?? []
   const uncertainty = result?.uncertainty ?? question.uncertainty ?? []
-  const sources = result?.sources ?? question.sources ?? question.progress?.sources ?? []
+  const invalid = invalidBasis(evidenceContext, question)
   const failureInfo = question.error_details ?? question.failure ?? null
   const usedMemory = question.memory_used ?? question.used_memory ?? []
   const elapsedLabel = computeResearchElapsedLabel(question, serverOffsetMs, nowMs)
   const originalHref = safeURL(result?.original_evidence?.url ?? question.original_url)?.href
   const originalLabel = result?.original_evidence?.label ?? question.original_label ?? '查看原文'
-  const firstRefSegmentId = question.source_refs?.[0]?.segment_id
   const canApprove = ['candidate', 'needs_approval'].includes(question.state)
   const canSetQuery = ['candidate', 'needs_approval', 'needs_query', 'failed'].includes(question.state)
   const canPrioritize = ['queued', 'candidate', 'needs_approval'].includes(question.state)
@@ -169,32 +167,32 @@ export function DossierPane({
           aria-label="问题资料"
           size="sm"
           value={detailTab}
-          onValueChange={(v) => onDetailTabChange(v)}
+          onValueChange={(v) => { setOriginGroup('meeting_evidence'); onDetailTabChange(v) }}
           className="vera-glass-tabs"
           highlightClassName="bg-white dark:bg-[#364156] shadow-[0_1px_2px_rgba(15,23,42,0.08)]"
           options={[
             { value: 'answer', label: '参考回答' },
-            { value: 'sources', label: `来源 ${sources.length}` },
+            { value: 'sources', label: '证据来源' },
             { value: 'document', label: 'Markdown' },
           ]}
         />
       </header>
 
       {/* Independently scrollable reading body */}
-      <div className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">
+      <div id="dossier-reader" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">
         {/* Heading & badges */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
               <QuestionStateBadge state={question.state} />
-              <EvidenceStatusBadge status={evidenceStatus} />
+              {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
               {elapsedLabel && (
                 <span className="text-[11.5px] text-[var(--muted)] mono-num">
                   耗时 {elapsedLabel}
                 </span>
               )}
             </div>
-            {originalHref && (
+            {originalHref && !invalid && (
               <a
                 href={originalHref}
                 target="_blank"
@@ -207,7 +205,7 @@ export function DossierPane({
             )}
           </div>
 
-          <h2 className="text-[16px] font-semibold text-[var(--text)] leading-snug">
+          <h2 id="dossier-heading" tabIndex={-1} className="text-[16px] font-semibold text-[var(--text)] leading-snug">
             {question.title}
           </h2>
 
@@ -232,25 +230,12 @@ export function DossierPane({
                 设置检索词
               </button>
             )}
-            {firstRefSegmentId && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => onLocateSegment(firstRefSegmentId)}
-                  className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-                >
-                  <MapPin className="w-3 h-3" />
-                  在转写中定位
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onInspectTranscriptSource(firstRefSegmentId)}
-                  className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-                >
-                  <MessageSquareQuote className="w-3 h-3" />
-                  查看原话
-                </button>
-              </>
+            {detailTab !== 'sources' && Array.isArray(question.source_refs) && question.source_refs.length > 0 && (
+              <button type="button" className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+                onClick={() => { setOriginGroup('source_refs'); onDetailTabChange('sources') }}>
+                <MessageSquareQuote className="w-3 h-3" />
+                提问出处 {question.source_refs.length}
+              </button>
             )}
 
             <div className="relative ml-auto">
@@ -309,16 +294,7 @@ export function DossierPane({
             </div>
           </div>
 
-          {(question.trigger_text || question.trigger_quote) && (
-            <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/60 px-3 py-2 text-[12.5px]">
-              <summary className="cursor-pointer font-medium text-[var(--muted)] select-none">
-                问题从哪里来
-              </summary>
-              <p className="mt-1.5 text-[var(--body-ink)] leading-relaxed">
-                {question.trigger_quote || question.trigger_text}
-              </p>
-            </details>
-          )}
+          {invalid && <p role="status" className="text-[13px] text-[var(--muted)]">原回答依据已变化或无法确认，请重新核对。</p>}
         </div>
 
         {/* Structured Failure Panel (supports PR #43 local LiveError label/message + legacy heading/error) */}
@@ -359,7 +335,7 @@ export function DossierPane({
         )}
 
         {/* Answer Tab */}
-        {detailTab === 'answer' && (
+        {detailTab === 'answer' && !invalid && (
           <div id="answer-panel" className="space-y-4">
             {/* Short Answer Brief FIRST (answer before process invariant!) */}
             {shortAnswer && (
@@ -493,48 +469,8 @@ export function DossierPane({
         {/* Sources Tab */}
         {detailTab === 'sources' && (
           <div id="sources-panel" className="space-y-4">
-            {sources.length === 0 ? (
-              <p className="py-10 text-center text-[13px] text-[var(--muted)]">暂无外部引用来源。</p>
-            ) : (
-              <div className="space-y-2.5">
-                {sources.map((src, idx) => {
-                  const href = safeURL(src.url)?.href
-                  return (
-                    <div
-                      key={src.id || src.source_id || idx}
-                      className="rounded-2xl border border-[var(--line)] bg-[var(--panel)]/55 p-3.5 space-y-1.5"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="text-[13.5px] font-medium text-[var(--text)]">
-                          {src.title || src.domain || `来源 ${idx + 1}`}
-                        </div>
-                        {href && (
-                          <a
-                            href={href}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                          >
-                            打开
-                            <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )}
-                      </div>
-                      {(src.domain || src.published_at) && (
-                        <div className="text-[11.5px] text-[var(--muted)]">
-                          {[src.domain, src.published_at].filter(Boolean).join(' · ')}
-                        </div>
-                      )}
-                      {(src.quote || src.snippet || src.excerpt) && (
-                        <p className="text-[12.5px] text-[var(--body-ink)] leading-relaxed">
-                          {src.quote || src.snippet || src.excerpt}
-                        </p>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
+            <EvidenceNavigator key={evidenceScope(evidenceContext, question)}
+              context={evidenceContext} question={question} initialGroup={originGroup} />
 
             {/* Business memory used by this question */}
             {usedMemory.length > 0 && (
@@ -583,7 +519,7 @@ export function DossierPane({
         )}
 
         {/* Document Markdown Tab */}
-        {detailTab === 'document' && (
+        {detailTab === 'document' && !invalid && (
           <div id="document-panel" className="space-y-3">
             <div className="flex items-center justify-between gap-2">
               <span className="text-[12.5px] text-[var(--muted)]">

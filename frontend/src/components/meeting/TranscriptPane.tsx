@@ -102,12 +102,15 @@ export function TranscriptPane({
   // Map segment_id -> attached questions
   const questionsBySegment = new Map<string, QuestionRecord[]>()
   for (const q of questions) {
-    const firstRef = q.source_refs?.[0]?.segment_id
-    if (firstRef) {
-      const list = questionsBySegment.get(firstRef) ?? []
-      list.push(q)
-      questionsBySegment.set(firstRef, list)
-    }
+    const anchor = q.anchor_ref
+    if (!anchor || q.meeting_id !== meeting.id || q.basis_stale ||
+        (anchor.meeting_id !== undefined && anchor.meeting_id !== meeting.id) ||
+        !Number.isSafeInteger(anchor.revision) || !anchor.revision || anchor.revision < 1 ||
+        !q.source_refs?.some(r => r.segment_id === anchor.segment_id && r.revision === anchor.revision &&
+          (r.meeting_id === undefined || r.meeting_id === meeting.id))) continue
+    const list = questionsBySegment.get(anchor.segment_id) ?? []
+    list.push(q)
+    questionsBySegment.set(anchor.segment_id, list)
   }
 
   const handleSubmitUtterance = async (e?: React.FormEvent) => {
@@ -247,7 +250,8 @@ export function TranscriptPane({
           segments.map((seg, idx) => {
             const segId = seg.segment_id || seg.id || `seg-${idx}`
             const isFocused = focusedSegmentId === segId
-            const attached = questionsBySegment.get(segId) ?? []
+            const attached = seg.meeting_id === meeting.id && seg.type === 'transcript.final' && !seg.transcript_disputed
+              ? (questionsBySegment.get(segId) ?? []).filter(q => q.anchor_ref?.revision === seg.revision) : []
             const ts = formatShortClock(segmentTime(seg))
             const sourceLabel = seg.speaker || SPEECH_SOURCE_LABELS[seg.source] || seg.source
             const isRefining =
@@ -258,7 +262,9 @@ export function TranscriptPane({
               <div
                 key={`${segId}-${seg.revision ?? 1}-${idx}`}
                 data-segment-id={segId}
-                className={`group rounded-[14px] px-4 py-3 transition-colors duration-150 ${
+                data-revision={seg.revision}
+                tabIndex={-1}
+                className={`group data-[evidence-focus=true]:ring-2 data-[evidence-focus=true]:ring-[var(--accent)] rounded-[14px] px-4 py-3 transition-colors duration-150 ${
                   isFocused
                     ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
                     : 'hover:bg-[var(--panel)]'

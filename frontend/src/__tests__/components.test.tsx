@@ -151,7 +151,6 @@ function buildMeetingViewProps(
     onLoadOlderSegments: vi.fn(),
     onReturnToLatestSegments: vi.fn(),
     onInspectSegment: vi.fn(),
-    onInspectSegmentById: vi.fn(),
     onLocateSegment: vi.fn(),
     onAddUtterance: vi.fn().mockResolvedValue(undefined),
     onOpenQuestionDialog: vi.fn(),
@@ -355,8 +354,6 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
         nowMs={Date.now()}
         onBack={vi.fn()}
         onDetailTabChange={vi.fn()}
-        onLocateSegment={vi.fn()}
-        onInspectTranscriptSource={vi.fn()}
         onQuestionAction={vi.fn().mockResolvedValue(undefined)}
         onEditQuestion={vi.fn()}
         onSetPublicQuery={vi.fn()}
@@ -597,8 +594,6 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
         nowMs={Date.now()}
         onBack={vi.fn()}
         onDetailTabChange={vi.fn()}
-        onLocateSegment={vi.fn()}
-        onInspectTranscriptSource={vi.fn()}
         onQuestionAction={vi.fn().mockResolvedValue(undefined)}
         onEditQuestion={vi.fn()}
         onSetPublicQuery={vi.fn()}
@@ -1000,7 +995,6 @@ describe('Read-only browsing of ended meetings during active capture', () => {
         onLoadOlderSegments={vi.fn()}
         onReturnToLatestSegments={vi.fn()}
         onInspectSegment={vi.fn()}
-        onInspectSegmentById={vi.fn()}
         onLocateSegment={vi.fn()}
         onAddUtterance={vi.fn().mockResolvedValue(undefined)}
         onOpenQuestionDialog={vi.fn()}
@@ -1941,7 +1935,6 @@ describe('MeetingView inline audio source switching while paused', () => {
       onLoadOlderSegments: vi.fn(),
       onReturnToLatestSegments: vi.fn(),
       onInspectSegment: vi.fn(),
-      onInspectSegmentById: vi.fn(),
       onLocateSegment: vi.fn(),
       onAddUtterance: vi.fn(async () => {}),
       onOpenQuestionDialog: vi.fn(),
@@ -2130,7 +2123,6 @@ describe('MeetingView inline audio source switching while paused', () => {
         onLoadOlderSegments={vi.fn()}
         onReturnToLatestSegments={vi.fn()}
         onInspectSegment={vi.fn()}
-        onInspectSegmentById={vi.fn()}
         onLocateSegment={onLocateSegment}
         onAddUtterance={vi.fn(async () => {})}
         onOpenQuestionDialog={vi.fn()}
