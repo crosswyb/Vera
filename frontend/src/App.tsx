@@ -218,6 +218,21 @@ function computeSummaryRevisionKey(meeting: MeetingRecord | null | undefined): s
   return `${state}:${generation}:${hash}:${path}`
 }
 
+type FilePreview = {
+  meetingId: string
+  authGeneration: number
+  kind: 'summary' | 'transcript'
+  revisionKey: string
+  status: 'loading' | 'ready' | 'failed'
+  content: string | null
+}
+
+function previewRevisionKey(meeting: MeetingRecord, kind: FilePreview['kind']): string {
+  if (kind === 'summary') return computeSummaryRevisionKey(meeting)
+  const transcript = meeting.base_files?.transcript
+  return JSON.stringify([transcript?.state, transcript?.hash, transcript?.path])
+}
+
 function segmentKey(seg: TranscriptSegment): string {
   return seg.segment_id || seg.id || ''
 }
@@ -373,7 +388,7 @@ export function App() {
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
   snapshotRef.current = snapshot
   const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
-  const [snapshotLoading, setSnapshotLoading] = useState(false)
+  const [snapshotFailed, setSnapshotFailed] = useState(false)
   const [serverOffsetMs, setServerOffsetMs] = useState(0)
   const [lastSyncLabel, setLastSyncLabel] = useState('已连接')
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -382,8 +397,8 @@ export function App() {
   activeMeetingIdRef.current = activeMeetingId
   const routeRef = useRef(route)
   routeRef.current = route
-  const snapshotInFlightRef = useRef(false)
-  const snapshotQueuedRef = useRef(false)
+  // Keep the pending refresh on its owning request, never on a shared boolean.
+  const snapshotInFlightRef = useRef<{ queued: boolean } | null>(null)
   const lastSnapshotPollAtRef = useRef(0)
   const fastRefreshTimerRef = useRef<number | null>(null)
 
@@ -421,13 +436,13 @@ export function App() {
   const summaryInFlightRef = useRef<string | null>(null)
   const activeSummaryContent = summaryCache?.meetingId === activeMeetingId ? summaryCache.content : null
   const [summaryLoading, setSummaryLoading] = useState(false)
-  const [filePreview, setFilePreview] = useState<{
-    meetingId: string
-    kind: 'transcript' | 'summary'
-    content: string | null
-  } | null>(null)
+  const [filePreview, setFilePreview] = useState<FilePreview | null>(null)
+  const filePreviewRef = useRef<FilePreview | null>(null)
   const activeFilePreview = filePreview?.meetingId === activeMeetingId ? filePreview : null
-  const [filePreviewLoading, setFilePreviewLoading] = useState(false)
+  const updatePreview = useCallback((next: FilePreview | null) => {
+    filePreviewRef.current = next
+    setFilePreview(next)
+  }, [])
 
   // Search state (scoped by meetingId)
   const searchInputRef = useRef<HTMLInputElement | null>(null)
@@ -634,8 +649,6 @@ export function App() {
           setSummaryError(null)
           setOlderPage(null)
           setLoadingOlder(false)
-          setFilePreview(null)
-          setFilePreviewLoading(false)
           setMeetingSearch(null)
           setMeetingSearchLoading(false)
           setSummaryCache((prev) => (prev?.meetingId === idOrSub ? prev : null))
@@ -769,8 +782,6 @@ export function App() {
           setFocusedSegmentId(null)
           setOlderPage(null)
           setLoadingOlder(false)
-          setFilePreview(null)
-          setFilePreviewLoading(false)
           setMeetingSearch(null)
           setMeetingSearchLoading(false)
           setSummaryCache((prev) => (prev?.meetingId === parsed.meetingId ? prev : null))
@@ -868,19 +879,85 @@ export function App() {
     })
   }
 
+  // Navigation invalidates reads even when returning to the same meeting ID.
+  useLayoutEffect(() => {
+    setSnapshotFailed(false)
+    if (!authed) {
+      snapshotRef.current = null
+      setSnapshot(null)
+    }
+    return () => {
+      snapshotInFlightRef.current = null
+      if (fastRefreshTimerRef.current !== null) {
+        window.clearTimeout(fastRefreshTimerRef.current)
+        fastRefreshTimerRef.current = null
+      }
+    }
+  }, [activeMeetingId, authed, route])
+
+  useLayoutEffect(() => {
+    updatePreview(null)
+    return () => { filePreviewRef.current = null }
+  }, [activeMeetingId, authed, route, meetingTab, fullSearchOpen, updatePreview])
+
+  const openFilePreview = async (kind: FilePreview['kind']) => {
+    if (!activeSnapshot || routeRef.current !== 'meeting' || activeMeetingIdRef.current !== activeMeetingId) return
+    const existing = filePreviewRef.current
+    if (existing?.kind === kind && existing.status !== 'failed') return
+
+    // Object identity is a unique request token even on close → reopen of the same file.
+    const request: FilePreview = {
+      meetingId: activeMeetingId,
+      authGeneration: authGenRef.current,
+      kind,
+      revisionKey: previewRevisionKey(activeSnapshot.meeting, kind),
+      status: 'loading',
+      content: null,
+    }
+    updatePreview(request)
+    const isCurrent = () =>
+      filePreviewRef.current === request &&
+      activeMeetingIdRef.current === request.meetingId &&
+      routeRef.current === 'meeting' &&
+      authGenRef.current === request.authGeneration
+    try {
+      const res = await api<{ content?: string }>(
+        `/live/v2/meetings/${encodeURIComponent(request.meetingId)}/files/${kind}`,
+      )
+      if (isCurrent()) updatePreview({ ...request, status: 'ready', content: res.content ?? '' })
+    } catch {
+      if (isCurrent()) updatePreview({ ...request, status: 'failed' })
+    }
+  }
+
   const loadSnapshot = useCallback(
     async (mid: string, showSpinner = false) => {
-      if (!mid) return
-      if (snapshotInFlightRef.current && !showSpinner) {
-        snapshotQueuedRef.current = true
+      if (!mid || routeRef.current !== 'meeting' || activeMeetingIdRef.current !== mid || !authed) return
+      if (snapshotInFlightRef.current) {
+        // An explicit retry may join a poll that has already started.
+        if (showSpinner) setSnapshotFailed(false)
+        else snapshotInFlightRef.current.queued = true
         return
       }
-      snapshotInFlightRef.current = true
+      const request = { queued: false }
+      const authGeneration = authGenRef.current
+      const isCurrent = () =>
+        snapshotInFlightRef.current === request &&
+        authGeneration === authGenRef.current &&
+        routeRef.current === 'meeting' &&
+        activeMeetingIdRef.current === mid
+      snapshotInFlightRef.current = request
       lastSnapshotPollAtRef.current = Date.now()
-      if (showSpinner) setSnapshotLoading(true)
+      if (showSpinner) setSnapshotFailed(false)
       try {
         const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`)
-        if (activeMeetingIdRef.current && mid !== activeMeetingIdRef.current) return
+        if (!isCurrent()) return
+        if (data.meeting.id !== mid) throw new Error('会议不匹配')
+        const preview = filePreviewRef.current
+        if (preview && preview.revisionKey !== previewRevisionKey(data.meeting, preview.kind)) {
+          updatePreview(null)
+        }
+        setSnapshotFailed(false)
         const prevSnap = snapshotRef.current
         snapshotRef.current = data
         setSnapshot(data)
@@ -894,23 +971,26 @@ export function App() {
           setServerOffsetMs(Date.now() - data.server_time * 1000)
         }
         setLastSyncLabel(`已同步 · ${formatTime(Date.now(), false)}`)
+      } catch {
+        if (isCurrent()) {
+          setSnapshotFailed(true)
+          setLastSyncLabel('同步失败，正在重试…')
+        }
       } finally {
-        snapshotInFlightRef.current = false
-        if (showSpinner) setSnapshotLoading(false)
-        if (snapshotQueuedRef.current && activeMeetingIdRef.current === mid) {
-          snapshotQueuedRef.current = false
-          scheduleFastRefreshRef.current(35)
+        if (isCurrent()) {
+          snapshotInFlightRef.current = null
+          if (request.queued) scheduleFastRefreshRef.current(35)
         }
       }
     },
-    [api],
+    [api, authed, updatePreview],
   )
 
   const scheduleFastSnapshotRefresh = useCallback(
     (delayMs = 55) => {
       if (document.hidden || routeRef.current !== 'meeting' || !activeMeetingIdRef.current) return
       if (snapshotInFlightRef.current) {
-        snapshotQueuedRef.current = true
+        snapshotInFlightRef.current.queued = true
         return
       }
       if (fastRefreshTimerRef.current !== null) return
@@ -918,7 +998,7 @@ export function App() {
         fastRefreshTimerRef.current = null
         const target = activeMeetingIdRef.current
         if (target && routeRef.current === 'meeting') {
-          void loadSnapshot(target, false).catch(() => setLastSyncLabel('同步重试中…'))
+          void loadSnapshot(target, false)
         }
       }, delayMs)
     },
@@ -1092,7 +1172,7 @@ export function App() {
     const timer = window.setInterval(() => {
       if (document.hidden) return
       if (isRealtimeHotPipeline && Date.now() - lastSnapshotPollAtRef.current < 280) return
-      void loadSnapshot(activeMeetingId, false).catch(() => setLastSyncLabel('同步重试中…'))
+      void loadSnapshot(activeMeetingId, false)
     }, ms)
     return () => window.clearInterval(timer)
   }, [authed, route, activeMeetingId, isMeetingBusy, isRealtimeHotPipeline, loadSnapshot])
@@ -1796,7 +1876,9 @@ export function App() {
           {route === 'meeting' && (
             <MeetingView
               snapshot={activeSnapshot}
-              loading={snapshotLoading}
+              loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}
+              snapshotFailed={snapshotFailed}
+              onRetrySnapshot={() => void loadSnapshot(activeMeetingId, true)}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
               nativeState={nativeState}
@@ -1822,7 +1904,8 @@ export function App() {
               onRetrySummaryLoad={handleRetrySummaryLoad}
               filePreviewKind={activeFilePreview?.kind ?? null}
               filePreviewContent={activeFilePreview?.content ?? null}
-              filePreviewLoading={filePreviewLoading}
+              filePreviewLoading={activeFilePreview?.status === 'loading'}
+              filePreviewFailed={activeFilePreview?.status === 'failed'}
               segments={visibleSegments}
               hasMoreOlder={hasMoreOlder}
               showingOlderPage={showingOlderPage}
@@ -2070,26 +2153,8 @@ export function App() {
               onOpenMicrophoneSettings={() => postNative({ action: 'openMicrophoneSettings' })}
               onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
-              onOpenFilePreview={async (kind) => {
-                const targetMid = activeMeetingId
-                if (!targetMid) return
-                setFilePreview({ meetingId: targetMid, kind, content: null })
-                setFilePreviewLoading(true)
-                try {
-                  const res = await api<{ content?: string }>(
-                    `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/${kind}`,
-                  )
-                  if (activeMeetingIdRef.current !== targetMid) return
-                  setFilePreview({ meetingId: targetMid, kind, content: res.content || '' })
-                } catch (err) {
-                  if (activeMeetingIdRef.current !== targetMid) return
-                  notify(err instanceof Error ? err.message : '读取会议文件失败')
-                  setFilePreview({ meetingId: targetMid, kind, content: '' })
-                } finally {
-                  setFilePreviewLoading(false)
-                }
-              }}
-              onCloseFilePreview={() => setFilePreview(null)}
+              onOpenFilePreview={openFilePreview}
+              onCloseFilePreview={() => updatePreview(null)}
               onDownloadTranscript={async () => {
                 if (!activeMeetingId) return
                 try {

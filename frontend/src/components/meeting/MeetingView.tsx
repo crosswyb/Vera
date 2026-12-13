@@ -201,6 +201,8 @@ function resolveInterruptedCaptureSaveState(
 export interface MeetingViewProps {
   snapshot: MeetingSnapshot | null
   loading: boolean
+  snapshotFailed?: boolean
+  onRetrySnapshot?: () => void
   isOwner: boolean
   nativeAvailable: boolean
   nativeState: NativeState | null
@@ -225,6 +227,7 @@ export interface MeetingViewProps {
   filePreviewKind: 'transcript' | 'summary' | null
   filePreviewContent: string | null
   filePreviewLoading: boolean
+  filePreviewFailed?: boolean
   segments: TranscriptSegment[]
   hasMoreOlder: boolean
   showingOlderPage: boolean
@@ -339,6 +342,17 @@ export function MeetingView(props: MeetingViewProps) {
   const [automationBusy, setAutomationBusy] = useState(false)
 
   if (!snapshot) {
+    if (props.snapshotFailed) {
+      return (
+        <div role="alert" className="h-full flex flex-col items-center justify-center gap-3 text-[var(--text)]">
+          <h2 className="text-[15px] font-semibold">未能载入这场会议</h2>
+          <button type="button" className="mac-btn-secondary" onClick={props.onRetrySnapshot}>
+            <RefreshCw className="w-3.5 h-3.5" />
+            重试
+          </button>
+        </div>
+      )
+    }
     return (
       <div className="h-full flex items-center justify-center text-[13.5px] text-[var(--muted)]">
         {loading ? '正在加载会议数据…' : '请选择一场会议'}
@@ -1291,12 +1305,19 @@ export function MeetingView(props: MeetingViewProps) {
               )}
             </button>
           )}
+          {props.snapshotFailed && (
+            <span role="status" className="text-[12px] text-[var(--warning)]">
+              同步失败，正在显示上次内容
+            </span>
+          )}
           {props.onRetryTranscriptGap ? (
             <button type="button" className="text-xs text-[var(--accent-ink)] hover:underline" onClick={props.onRetryTranscriptGap}>
               {syncStatus}，重试补齐发言
             </button>
           ) : (
-            <span className="text-[11.5px] text-[var(--muted)] hidden md:inline">{syncStatus}</span>
+            !props.snapshotFailed && (
+              <span className="text-[11.5px] text-[var(--muted)] hidden md:inline">{syncStatus}</span>
+            )
           )}
         </div>
       </div>
@@ -1470,6 +1491,7 @@ export function MeetingView(props: MeetingViewProps) {
               previewTitle={filePreviewKind === 'summary' ? '会议纪要' : '完整转写'}
               previewContent={filePreviewContent}
               previewLoading={filePreviewLoading}
+              previewFailed={props.filePreviewFailed}
               onOpenFolder={props.onOpenMeetingFolder}
               onOpenPreview={props.onOpenFilePreview}
               onClosePreview={props.onCloseFilePreview}

@@ -211,6 +211,16 @@ vi.mock('../components/liquid-glass/controls/Switch', () => ({
   ),
 }))
 
+it('keeps the empty state distinct from a failed or pending meeting load', () => {
+  const props = buildMeetingViewProps({
+    meeting: { id: 'unused', title: '示例', state: 'ended', created_at: 1 },
+    segments: [], questions: [], documents: [],
+  }, null)
+  render(<MeetingView {...props} snapshot={null} />)
+  expect(screen.getByText('请选择一场会议')).toBeInTheDocument()
+  expect(screen.queryByText('未能载入这场会议')).toBeNull()
+})
+
 describe('MeetingFilesPane business invariants', () => {
   it('shows manual 合成完整音频 button for legacy dual-track meeting and triggers POST callback', async () => {
     const onMergeAudio = vi.fn().mockResolvedValue(undefined)

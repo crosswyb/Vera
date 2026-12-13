@@ -28,6 +28,7 @@ export interface MeetingFilesPaneProps {
   previewTitle: string
   previewContent: string | null
   previewLoading: boolean
+  previewFailed?: boolean
   onOpenFolder: () => void
   onOpenPreview: (kind: 'transcript' | 'summary') => Promise<void>
   onClosePreview: () => void
@@ -49,6 +50,7 @@ export function MeetingFilesPane({
   previewTitle,
   previewContent,
   previewLoading,
+  previewFailed,
   onOpenFolder,
   onOpenPreview,
   onClosePreview,
@@ -176,6 +178,8 @@ export function MeetingFilesPane({
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               type="button"
+              aria-pressed={previewKind === 'summary' && !previewFailed}
+              disabled={previewKind === 'summary' && !previewFailed}
               onClick={() => void onOpenPreview('summary')}
               className="mac-btn-primary !h-[28px] !px-3 text-[12px]"
             >
@@ -230,6 +234,8 @@ export function MeetingFilesPane({
           <div className="flex flex-wrap gap-2 pt-1">
             <button
               type="button"
+              aria-pressed={previewKind === 'transcript' && !previewFailed}
+              disabled={previewKind === 'transcript' && !previewFailed}
               onClick={() => void onOpenPreview('transcript')}
               className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
             >
@@ -408,6 +414,17 @@ export function MeetingFilesPane({
           <div className="p-5">
             {previewLoading ? (
               <p className="text-[13px] text-[var(--muted)]">正在加载内容…</p>
+            ) : previewFailed ? (
+              <div role="alert" className="flex items-center justify-between gap-3 text-[13px]">
+                <span className="text-[var(--danger)]">文件读取失败</span>
+                <button
+                  type="button"
+                  className="mac-btn-secondary"
+                  onClick={() => void onOpenPreview(previewKind)}
+                >
+                  重新读取
+                </button>
+              </div>
             ) : previewContent ? (
               <MarkdownView content={previewContent} />
             ) : (
