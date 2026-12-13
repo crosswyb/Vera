@@ -1470,7 +1470,7 @@ export function MeetingView(props: MeetingViewProps) {
               ) : (
                 <div className="py-12 text-center space-y-2">
                   <p className="text-[14px] font-medium text-[var(--text)]">会议纪要尚未生成</p>
-                  {!isEnded && !summary.message && (
+                  {!isEnded && !summary.message && (!isSynthetic || (meeting.permissions?.model && snapshot.capabilities?.model_enabled)) && (
                     <p className="text-[12.5px] text-[var(--muted)]">会议结束后会自动整理纪要。</p>
                   )}
                 </div>

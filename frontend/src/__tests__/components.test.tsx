@@ -284,6 +284,33 @@ describe('saved compatible profiles', () => {
     expect(url()).toHaveValue(a.base_url)
   })
 
+  it('shows inherited key only for a new compatible name at the same active endpoint', async () => {
+    const savedWithoutKey = { ...a, name: '已存空密钥', api_key_configured: false }
+    const api = vi.fn().mockResolvedValue(second)
+    const settings = { ...first, model_profiles: [...first.model_profiles, savedWithoutKey] }
+    render(<AiSettingsTab api={api} isOwner settings={settings} onSettingsUpdated={vi.fn()} onReload={vi.fn()} />)
+    const name = screen.getByLabelText('模型名称')
+    const keyLabel = () => document.querySelector('label[for="service-model-key"]')
+    fireEvent.change(name, { target: { value: '新名字' } })
+    expect(keyLabel()).toHaveTextContent('留空沿用当前接口密钥')
+    expect(key()).toHaveValue('')
+    fireEvent.change(url(), { target: { value: 'https://GATEWAY.invalid/a/chat/completions/' } })
+    expect(keyLabel()).toHaveTextContent('留空沿用当前接口密钥')
+    fireEvent.change(url(), { target: { value: 'https://gateway.invalid/A' } })
+    expect(keyLabel()).toHaveTextContent('未配置')
+    fireEvent.change(url(), { target: { value: b.base_url } })
+    expect(keyLabel()).toHaveTextContent('未配置')
+    fireEvent.change(url(), { target: { value: a.base_url } })
+    fireEvent.change(name, { target: { value: savedWithoutKey.name } })
+    expect(keyLabel()).toHaveTextContent('未配置')
+    fireEvent.change(name, { target: { value: '新名字' } })
+    fireEvent.click(screen.getAllByText('清除已存密钥')[0])
+    expect(keyLabel()).toHaveTextContent('将清除')
+    fireEvent.click(screen.getByText('保存模型与搜索设置'))
+    await waitFor(() => expect(api).toHaveBeenCalledOnce())
+    expect(api.mock.calls[0][1].body.model).toMatchObject({ clear_api_key: true, api_key: null })
+  })
+
   it('starts a distinct empty draft, matches edits by endpoint, and preserves explicit key removal on rename', async () => {
     const api = vi.fn().mockResolvedValue(second)
     render(<AiSettingsTab api={api} isOwner settings={first} onSettingsUpdated={vi.fn()} onReload={vi.fn()} />)
@@ -408,6 +435,24 @@ describe('meeting model consent', () => {
     fireEvent.click(screen.getByText('设置文字模型'))
     expect(props.onOpenSettings).toHaveBeenCalledOnce()
     expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+  })
+
+  it.each(['summary', 'files'] as const)('does not offer generation for a disabled or unconsented example on %s', (meetingTab) => {
+    const example = (model: boolean, enabled: boolean): MeetingSnapshot => ({
+      meeting: { id: 'demo', title: '示例体验会议', state: 'ended', data_scope: 'synthetic',
+        summary: { state: 'local_only' }, permissions: { model, search: false, auto_search: false } },
+      capabilities: { model_enabled: enabled }, segments: [], questions: [], documents: [],
+    })
+    const props = buildMeetingViewProps(example(false, true), null, { meetingTab })
+    const view = render(<MeetingView {...props} />)
+    expect(screen.getByText('示例会议未启用自动纪要')).toBeVisible()
+    expect(screen.queryByText('重新生成')).toBeNull()
+    view.rerender(<MeetingView {...props} snapshot={example(true, false)} />)
+    expect(screen.queryByText('重新生成')).toBeNull()
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    view.rerender(<MeetingView {...props} snapshot={example(true, true)} />)
+    fireEvent.click(screen.getByText('重新生成'))
+    expect(props.onRegenerateSummary).toHaveBeenCalledWith(true)
   })
 
   it('offers renewed approval from an ended meeting while preserving its files', () => {

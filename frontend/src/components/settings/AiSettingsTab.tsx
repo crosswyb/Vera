@@ -1,19 +1,24 @@
 import React, { useEffect, useState } from 'react'
 import type { ModelProfileOption, ServiceSettingsResponse } from '../../lib/types'
 
-// Match ModelService.profile_key for compatible endpoints. The service moves
-// the active profile to the first row after each save. Never use a row index,
-// credential or recipient grant as the identity of a settings option.
-function profileKey(profile: ModelProfileOption): string {
-  const name = (profile.name || profile.model || '').trim()
-  if (!name || (profile.provider && profile.provider !== 'openai_compatible')) return ''
-  const address = (profile.base_url || '').trim()
+function compatibleAddress(value?: string): string {
+  const address = value?.trim() || ''
   const parts = /^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?$/i.exec(address)
   if (!parts) return ''
   // Mirror normalize_base_url without resolving path segments, removing
   // explicit ports, or folding tenant path case as a browser URL might do.
   const path = (parts[2] || '').replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
-  return JSON.stringify(['openai_compatible', parts[1].toLowerCase() + path, name])
+  return parts[1].toLowerCase() + path
+}
+
+// Match ModelService.profile_key for compatible endpoints. The service moves
+// the active profile to the first row after each save. Never use a row index,
+// credential or recipient grant as the identity of a settings option.
+function profileKey(profile: ModelProfileOption): string {
+  const name = (profile.name || profile.model || '').trim()
+  const address = compatibleAddress(profile.base_url)
+  if (!address || !name || (profile.provider && profile.provider !== 'openai_compatible')) return ''
+  return JSON.stringify(['openai_compatible', address, name])
 }
 
 export interface AiSettingsTabProps {
@@ -63,9 +68,17 @@ export function AiSettingsTab({
 
   const profileId = profileKey({ provider: modelProvider, name: customModelName, base_url: modelUrl })
   const selectedProfile = profiles.get(profileId)
+  // The backend only falls back to the active account for a new model
+  // on the exact same compatible service. An existing profile wins, even
+  // when it deliberately has no key.
+  const reuseCurrentKey = !selectedProfile && modelProvider === 'openai_compatible' &&
+    model?.provider === modelProvider && model.api_key_configured && compatibleAddress(modelUrl) !== '' &&
+    compatibleAddress(modelUrl) === compatibleAddress(model.base_url)
   const modelKeySaved = modelProvider === 'openai_compatible'
-    ? selectedProfile?.api_key_configured
+    ? selectedProfile?.api_key_configured || reuseCurrentKey
     : model?.api_key_configured
+  const keyStatus = clearModelKey ? '将清除' : modelKey.trim() ? '已填入，待保存'
+    : reuseCurrentKey ? '留空沿用当前接口密钥' : modelKeySaved ? '已保存' : '未配置'
 
   // Search state
   const [searchEnabled, setSearchEnabled] = useState(Boolean(search?.enabled))
@@ -334,7 +347,7 @@ export function AiSettingsTab({
             <label htmlFor="service-model-key" className="text-[var(--body-ink)]">
               API Key{' '}
               <span className="text-[var(--muted)]">
-                ({clearModelKey ? '将清除' : modelKeySaved ? '已保存' : '未配置'})
+                ({keyStatus})
               </span>
             </label>
             <button
@@ -358,7 +371,7 @@ export function AiSettingsTab({
               setModelKey(e.target.value)
               setClearModelKey(false)
             }}
-            placeholder={modelKeySaved ? '留空保留密钥' : '填写密钥'}
+            placeholder={modelKeySaved && !clearModelKey ? '留空保留密钥' : '填写密钥'}
             className="vera-field"
           />
         </div>

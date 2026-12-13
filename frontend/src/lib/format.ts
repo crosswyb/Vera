@@ -401,7 +401,15 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
   const grant = meeting.permissions
   const recipient = capabilities?.model_consent?.recipient_id
   const needsSettings = !capabilities?.model_enabled || !recipient
-  const allowed = meeting.data_scope === 'synthetic' ||
+  const synthetic = meeting.data_scope === 'synthetic'
+  if (synthetic && (!grant?.model || !capabilities?.model_enabled)) {
+    return {
+      label: existing ? '已保留原纪要' : '示例会议未启用自动纪要',
+      message: failure,
+      action: null,
+    } as const
+  }
+  const allowed = synthetic ||
     (!needsSettings && grant?.model && !grant.model_recipient_changed && grant.model_recipient === recipient)
 
   if (!allowed) {
