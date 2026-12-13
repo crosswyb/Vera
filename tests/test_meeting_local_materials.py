@@ -107,7 +107,9 @@ class LocalMaterialsTests(unittest.TestCase):
             service.attach(principal, mid, doc["file_name"], "替换资料".encode())
             return original(principal, mid)
         with patch.object(service, "list_for_meeting", side_effect=replace):
-            self.assertEqual(self.search("星桥网关"), [])
+            stale = self.request("POST", self.url + "/search", 409, json={"query": "星桥网关"})
+            self.assertNotIn("hits", stale)
+            self.assertNotIn("FILE442", json.dumps(stale))
         self.assertEqual(self.search("星桥"), [])
         self.assertNotEqual(self.search("替换")[0]["doc_id"], doc["doc_id"])
         self.request("DELETE", self.url+"/"+doc["doc_id"], 404, json={})
@@ -167,3 +169,66 @@ class LocalMaterialsTests(unittest.TestCase):
                 self.assertEqual(record['file_name'], "sample.PDF")
                 self.assertIn("未记录逐页", record['extraction_note'])
             store.close()
+
+    def test_cjk_compatibility_pdf_has_searchable_normalized_page(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import DecodedStreamObject, NameObject
+        from tests.test_reference_parser import _make_text_pdf
+
+        writer = PdfWriter(clone_from=io.BytesIO(_make_text_pdf(["", "AB"])))
+        font = writer.pages[1]["/Resources"]["/Font"]["/F1"]
+        mapping = DecodedStreamObject()
+        mapping.set_data(b"1 begincodespacerange\n<00> <FF>\nendcodespacerange\n"
+                         b"2 beginbfchar\n<41> <2F00>\n<42> <F900>\nendbfchar\n")
+        font[NameObject("/ToUnicode")] = writer._add_object(mapping)
+        pdf = io.BytesIO()
+        writer.write(pdf)
+        pdf.seek(0)
+        doc = self.request("POST", self.url, 201, data={"file": (pdf, "compatibility.pdf")})
+        self.assertIn("第 1 页未提取到文字", doc["extraction_note"])
+        hit, = self.search("一豈")
+        self.assertEqual(hit["locator_label"], "第 2 页")
+        path = self.url + "/" + doc["doc_id"] + "/chunks/" + hit["chunk_id"]
+        self.assertEqual(self.request("GET", path)["chunks"][0]["text"], "一豈")
+
+    @patch("socket.socket.connect")
+    @patch("live.feishu_sync.FeishuSync.enqueue_saved")
+    @patch("live.source_reader.TavilySearch.search")
+    @patch("live.source_reader.DeepSeekSearch.search")
+    @patch("live.workbench_runtime.TextModel.call")
+    def test_html_static_passages_are_local_scoped_deletable_and_not_a_resource_loader(self, *sinks):
+        raw = (b'<h1>Scope</h1>\n<p onclick="secret()">ALPHA<a href="file:///secret"> scope</a></p>'
+               b'<img src="https://example.invalid/secret"><iframe>secret</iframe>'
+               b'<script src="https://example.invalid/secret">secret()</script>')
+        doc = self.request("POST", self.url, 201, data={"file": (io.BytesIO(raw), "sample.html")})
+        self.request("POST", self.url, 422, data={"file": (io.BytesIO(b"<script>secret()</script>"), "empty.htm")})
+        self.request("POST", self.url, 400, data={"file": (io.BytesIO(b"secret"), "other.exe")})
+        self.assertEqual(self.search("secret"), [])
+        result = self.request("POST", self.url + "/search", json={"query": "ALPHA"})
+        self.assertEqual(result["references"], [doc])
+        hit, = result["hits"]
+        self.assertIn("Scope · 第 2 段", hit["locator_label"])
+        path = self.url + "/" + doc["doc_id"] + "/chunks/" + hit["chunk_id"]
+        self.assertEqual(self.request("GET", path)["chunks"][1]["text"], "ALPHA scope")
+        self.assertEqual(self.search("ALPHA", f"/live/v2/meetings/{self.create_meeting()}/references"), [])
+        self.request("DELETE", self.url + "/" + doc["doc_id"], json={})
+        self.request("GET", path, 404)
+        self.assertEqual(self.search("ALPHA"), [])
+        for sink in sinks:
+            sink.assert_not_called()
+
+    def test_scope_change_after_first_thirty_hits_does_not_report_false_miss(self):
+        many = self.request("POST", self.url, 201,
+                            data={"file": (io.BytesIO(b"<p>TARGET</p>" * 35), "many.htm")})
+        keep = self.request("POST", self.url, 201, data={"file": (io.BytesIO(b"TARGET"), "keep.txt")})
+        service = self.wb.local_materials
+        original = service.list_for_meeting
+
+        def remove_first(principal, mid):
+            service.delete(principal, mid, many["doc_id"])
+            return original(principal, mid)
+
+        with patch.object(service, "list_for_meeting", side_effect=remove_first):
+            stale = self.request("POST", self.url + "/search", 409, json={"query": "TARGET"})
+            self.assertNotIn("hits", stale)
+        self.assertEqual([hit["doc_id"] for hit in self.search("TARGET")], [keep["doc_id"]])

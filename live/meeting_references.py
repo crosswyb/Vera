@@ -96,16 +96,19 @@ class MeetingReferences:
             match, term = "instr(lower(p.text),lower(?))>0", query
         with self.store.read_transaction() as db:
             self._owner(db, principal, mid)
+            searched = {row[0] for row in db.execute(
+                "SELECT doc_id FROM wb_local_material WHERE meeting_id=?", (mid,))}
             hits = [dict(r) for r in db.execute(f"""
                 SELECT p.doc_id, d.file_name, p.chunk_id, p.locator_label, p.text
                 FROM wb_local_passage p JOIN wb_local_material d
                   ON p.doc_id=d.doc_id AND p.meeting_id=d.meeting_id
                 WHERE p.meeting_id=? AND {match}
                 ORDER BY d.created_at, p.ordinal LIMIT 31""", (mid, term))]
-        # Recheck in a fresh transaction so an intervening deletion wins over a slow read.
-        current = {d["doc_id"] for d in self.list_for_meeting(principal, mid)}
-        hits = [hit for hit in hits if hit["doc_id"] in current]
-        return {"hits": hits[:30], "more": len(hits) > 30}
+        # Filtering after LIMIT can discard every hit while another document
+        # still matches. Reject the entire stale snapshot, including its count.
+        current = self.list_for_meeting(principal, mid)
+        require(searched == {d["doc_id"] for d in current}, "资料范围已变，请刷新后重新查找", 409)
+        return {"hits": hits[:30], "more": len(hits) > 30, "references": current}
 
     def locate(self, principal, mid, doc_id, chunk_id):
         with self.store.read_transaction() as db:

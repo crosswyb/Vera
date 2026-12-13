@@ -1292,7 +1292,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = ["pdf", "pptx", "docx", "md", "markdown", "txt"].compactMap {
+        panel.allowedContentTypes = ["pdf", "pptx", "docx", "md", "markdown", "txt", "html", "htm"].compactMap {
             UTType(filenameExtension: $0)
         }
         panel.beginSheetModal(for: window) { [weak self] response in

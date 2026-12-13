@@ -199,3 +199,34 @@ class MeetingReferencesTests(unittest.TestCase):
         short = parse_reference_document("short.pdf", _make_text_pdf(["OK"]))
         self.assertEqual(short.status, "ready")
         self.assertIn("1 页提取到文字", short.warning)
+
+    def test_static_html_rejects_ambiguous_markup_non_utf8_and_resource_exhaustion(self):
+        from live.reference_parser import MAX_HTML_BYTES
+        for data in (b"<script></script>", b"<iframe src='file:///fake'></iframe>",
+                     b"<div hidden><p>hidden</p>", b"<p>\xff</p>", b"<p>ok</p><script",
+                     b"<div hidden><span></div>hidden</span>", b"<script/>hidden<p>more</p>"):
+            doc = parse_reference_document("bad.htm", data)
+            self.assertNotEqual(doc.status, "ready")
+            self.assertTrue(doc.warning)
+            self.assertEqual(doc.chunks, [])
+        for data in (b"x" * (MAX_HTML_BYTES + 1), b"<p>\x00</p>",
+                     b"<div>" * 97, b"<p>one</p>" * 5001):
+            with self.assertRaises(LiveError):
+                parse_reference_document("bad.html", data)
+
+    def test_static_html_skips_hidden_subtrees_and_preserves_source_anchor(self):
+        source = """<!doctype html><html><head><title>skip</title><style>skip</style></head>
+<body><h2>部署 &amp; 运维</h2><script>skip</script><!-- skip -->
+<div hidden><section>skip</section></div><section aria-hidden="TRUE">skip</section>
+<template>skip</template><p style="display: none !important">skip</p>
+<span style="opacity:.0%">skip</span><p popover>skip</p><p class="d-none">skip</p>
+<svg><defs><linearGradient><stop offset="0%"/></linearGradient></defs><text>skip</text></svg>
+<p>
+  星桥<b>网关</b> &lt;示例&gt; <a href="https://example.invalid/">正文</a></p>
+</body></html>"""
+        for name in ("plan.HTML", "plan.htm"):
+            doc = parse_reference_document(name, source.replace("\n", "\r\n").encode())
+            self.assertEqual([c.text for c in doc.chunks], ["部署 & 运维", "星桥网关 <示例> 正文"])
+            self.assertEqual(doc.chunks[1].locator_label, "部署 & 运维 · 第 2 段（源码第 8 行起）")
+            self.assertEqual(doc.chunks[1].line_start, 8)
+            self.assertIn("静态正文", doc.warning)

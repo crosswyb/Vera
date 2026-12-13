@@ -3,16 +3,18 @@
 import io
 import posixpath
 import re
+import unicodedata
 import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
+from html.parser import HTMLParser
 from pathlib import Path
 
 from pypdf import PdfReader
 
 from live.store import LiveError
 
-SUPPORTED_EXTENSIONS = {".pdf", ".pptx", ".docx", ".md", ".markdown", ".txt"}
+SUPPORTED_EXTENSIONS = {".pdf", ".pptx", ".docx", ".md", ".markdown", ".txt", ".html", ".htm"}
 MAX_FILE_BYTES = 25 * 1024 * 1024
 MAX_DOCS_PER_MEETING = 12
 MAX_ZIP_UNCOMPRESSED_BYTES = 40 * 1024 * 1024
@@ -451,14 +453,162 @@ def parse_markdown(raw_bytes, doc_kind="md"):
     return ParsedDocument(doc_kind, max(1, len(sections)), chunks, status="ready", warning="")
 
 
+# This is an offline text reader, not a renderer. Do not resolve links, parse
+# resources or pass the original markup to a WebView. Reject ambiguous nesting
+# rather than guessing where a hidden subtree ends.
+MAX_HTML_BYTES = 2 * 1024 * 1024
+_HTML_IGNORED = set("""
+    head title script style template noscript iframe object svg math canvas
+    audio video textarea select button dialog datalist xmp
+""".split())
+_HTML_VOID = set("area base br col embed hr img input link meta param source track wbr".split())
+_HTML_HEADINGS = set("h1 h2 h3 h4 h5 h6".split())
+_HTML_BLOCKS = _HTML_HEADINGS | set("""
+    article aside blockquote br div dl dt dd figcaption figure footer header
+    hr li main nav ol p pre section table tr ul
+""".split())
+
+
+def _html_hidden(attrs):
+    for key, value in attrs:
+        value = (value or "").strip().lower()
+        if key in {"hidden", "inert", "popover"} or (key == "aria-hidden" and value == "true"):
+            return True
+        if key == "class" and {"hidden", "d-none", "invisible", "sr-only"}.intersection(value.split()):
+            return True
+        if key == "style":
+            css = re.sub(r"\s+", "", value)
+            if ("/*" in css or "\\" in css or "display:none" in css or "visibility:hidden" in css
+                    or "visibility:collapse" in css or "content-visibility:hidden" in css
+                    or re.search(r"(?:^|;)opacity:(?:0+(?:\.0*)?|\.0+)%?(?:!important)?(?:;|$)", css)):
+                return True
+    return False
+
+
+class _StaticHTML(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.stack = []
+        self.hidden_at = 0
+        self.parts = []
+        self.chunks = []
+        self.title = ""
+        self.heading = False
+        self.block = 0
+        self.tags = 0
+
+    def _flush(self):
+        text = " ".join("".join(self.parts).split())
+        self.parts.clear()
+        if not text:
+            return
+        if self.heading:
+            self.title = text[:80]
+        self.block += 1
+        label = f"第 {self.block} 段（源码第 {self.start_line} 行起）"
+        if self.title:
+            label = f"{self.title} · {label}"
+        for piece in _split_text_bounded(text):
+            index = len(self.chunks)
+            if index >= 5000:
+                raise LiveError("HTML 正文片段过多，请拆分导入", 413)
+            self.chunks.append(ParsedChunk(
+                chunk_index=index, chunk_id=f"c-{index:04d}", locator_kind="section",
+                locator_label=label, page_number=None, slide_number=None,
+                section_path=self.title, line_start=self.start_line, line_end=self.end_line, text=piece,
+            ))
+
+    def handle_starttag(self, tag, attrs):
+        self.tags += 1
+        if self.tags > 50000 or len(self.stack) >= 96 or len(attrs) > 256:
+            raise LiveError("HTML 结构过于复杂，请简化后重试", 413)
+        if tag not in _HTML_VOID:
+            self.stack.append(tag)
+        if self.hidden_at:
+            return
+        if tag in _HTML_IGNORED or _html_hidden(attrs) or (tag == "details" and "open" not in dict(attrs)):
+            if tag not in _HTML_VOID:
+                self._flush()
+                self.hidden_at = len(self.stack)
+            return
+        if tag in _HTML_BLOCKS:
+            self._flush()
+        if tag in _HTML_HEADINGS:
+            self.heading = True
+        if tag in {"td", "th"} and self.parts:
+            self.parts.append(" ")
+
+    def handle_startendtag(self, tag, attrs):
+        if tag not in _HTML_VOID and tag != "svg" and "svg" not in self.stack:
+            raise ValueError("ambiguous self-closing tag")
+        self.handle_starttag(tag, attrs)
+        if tag not in _HTML_VOID:
+            self.handle_endtag(tag)
+
+    def handle_endtag(self, tag):
+        if tag in _HTML_VOID:
+            return
+        if not self.stack or self.stack[-1] != tag:
+            raise ValueError("unbalanced tags")
+        if self.hidden_at:
+            if len(self.stack) == self.hidden_at:
+                self.hidden_at = 0
+        else:
+            if tag in _HTML_BLOCKS:
+                self._flush()
+            if tag in _HTML_HEADINGS:
+                self.heading = False
+        self.stack.pop()
+
+    def handle_data(self, data):
+        if self.hidden_at:
+            return
+        if not self.parts:
+            if not data.strip():
+                return
+            leading = data[:len(data) - len(data.lstrip())]
+            self.start_line = self.getpos()[0] + leading.count("\n")
+        self.end_line = self.getpos()[0] + data.count("\n")
+        self.parts.append(data)
+
+
+def parse_html(raw_bytes):
+    if len(raw_bytes) > MAX_HTML_BYTES:
+        raise LiveError("静态 HTML 不能超过 2 MB，请拆分导入", 413)
+    if b"\x00" in raw_bytes:
+        raise LiveError("HTML 含二进制内容，请使用 UTF-8 静态网页", 400)
+    try:
+        source = raw_bytes.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    except UnicodeDecodeError:
+        return ParsedDocument("html", 0, [], status="failed", warning="HTML 不是有效的 UTF-8 编码")
+    parser = _StaticHTML()
+    try:
+        parser.feed(source)
+        if "<" in parser.rawdata:
+            raise ValueError("unfinished markup")
+        parser.close()
+        if parser.stack or not parser.tags:
+            raise ValueError("not a balanced HTML document")
+        parser._flush()
+    except (ValueError, AssertionError):
+        return ParsedDocument("html", 0, [], status="failed", warning="只支持标签完整闭合的静态 HTML，请检查文件或导出为纯文本")
+    if not parser.chunks:
+        return ParsedDocument("html", 0, [], status="empty_text",
+                              warning="未提取到静态 HTML 正文，无法检索图片或脚本生成的内容")
+    return ParsedDocument("html", parser.block, parser.chunks,
+                          warning=f"提取 {parser.block} 段静态正文；不加载外部资源，不执行脚本，未按样式表判断可见性。")
+
+
 def parse_reference_document(file_name, raw_bytes):
     suffix = Path(file_name).suffix.lower()
     if suffix not in SUPPORTED_EXTENSIONS:
-        raise LiveError("仅支持 PDF、PPTX、DOCX、Markdown 与 TXT 文档", 400)
+        raise LiveError("仅支持 PDF、PPTX、DOCX、Markdown、TXT 与静态 HTML 文档", 400)
     if not raw_bytes:
         raise LiveError("文档内容为空，请选择有效文件", 400)
     if len(raw_bytes) > MAX_FILE_BYTES:
         raise LiveError("单个文档不能超过 25 MB", 400)
+    if suffix in {".html", ".htm"}:
+        return parse_html(raw_bytes)
     if suffix == ".pdf":
         return parse_pdf(raw_bytes)
     if suffix == ".pptx":

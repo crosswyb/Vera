@@ -6,7 +6,8 @@ export type LocalApi = ReturnType<typeof createApiClient>
 type Document = { doc_id: string; file_name: string; chunk_count: number; extraction_note?: string }
 type Passage = { chunk_id: string; locator_label: string; text: string }
 type Hit = Passage & Pick<Document, 'doc_id' | 'file_name'>
-type SearchResults = { hits: Hit[]; more: boolean }
+type SearchResults = { hits: Hit[]; more: boolean; references: Document[] }
+const extensions = ['.pdf', '.pptx', '.docx', '.md', '.markdown', '.txt', '.html', '.htm']
 type Preview = { hit: Hit; chunks: Passage[] }
 
 function highlight(text: string, query: string) {
@@ -27,8 +28,9 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
   const pending = useRef<AbortController | null>(null)
   const channel = useRef<BroadcastChannel | null>(null)
   const mutating = useRef(false)
-  const recheckAfterWrite = useRef(false)
   const [documents, setDocuments] = useState<Document[]>([])
+  const [scopeKnown, setScopeKnown] = useState(false)
+  const [feedback, setFeedback] = useState('')
   const [query, setQuery] = useState('')
   const [results, setResults] = useState<SearchResults | null>(null)
   const [preview, setPreview] = useState<Preview | null>(null)
@@ -57,7 +59,10 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
       if (!controller.signal.aborted) apply(data)
     } catch (e) {
       if (!controller.signal.aborted) {
-        if (e instanceof ApiError && e.status === 404) {
+        if (e instanceof ApiError && [401, 403, 404, 409].includes(e.status)) {
+          setDocuments([])
+          setScopeKnown(false)
+          setFeedback('')
           setResults(null)
           setPreview(null)
         }
@@ -71,20 +76,24 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
     }
   }
 
-  function refresh() {
-    // Clear visible material before the round trip. Never abort a write on file-picker focus.
-    setPreview(null)
-    setResults(null)
-    setRemoveId('')
-    setQuery('')
+  function readScope() {
+    setScopeKnown(false)
     setDocuments([])
-    if (mutating.current) {
-      recheckAfterWrite.current = true
-      return
-    }
+    void run('读取中', signal => api<{ references: Document[] }>(base, { signal }), data => {
+      if (!Array.isArray(data.references)) throw new Error('Missing reference list')
+      setDocuments(data.references)
+      setScopeKnown(true)
+    })
+  }
+
+  function refresh() {
+    // A write always reloads the authoritative list. Never abort it on picker focus.
+    if (mutating.current) return
     invalidate()
-    void run('读取中', signal => api<{ references: Document[] }>(base, { signal }),
-      data => setDocuments(data.references ?? []))
+    setRemoveId('')
+    setFeedback('')
+    setQuery('')
+    readScope()
   }
 
   useEffect(() => {
@@ -102,7 +111,6 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
     document.addEventListener('visibilitychange', resume)
     return () => {
       pending.current?.abort()
-      recheckAfterWrite.current = false
       channel.current?.close()
       channel.current = null
       window.removeEventListener('focus', resume)
@@ -111,41 +119,54 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
     }
   }, [api, base])
 
-  async function write<T>(label: string, task: (signal: AbortSignal) => Promise<T>, apply: (data: T) => void) {
+  async function write(label: '添加中' | '移除中', task: (signal: AbortSignal) => Promise<unknown>) {
+    invalidate()
+    setQuery('')
+    setRemoveId('')
+    setFeedback('')
+    setScopeKnown(false)
+    setDocuments([])
+    const controller = new AbortController()
+    pending.current = controller
     mutating.current = true
+    setBusy(label)
     try {
-      await run(label, task, data => {
-        apply(data)
-        channel.current?.postMessage('changed')
-      })
+      await task(controller.signal)
+      if (controller.signal.aborted) return
+      if (label === '添加中') setFeedback('本次加入 1 份，未加入 0 份。')
+      channel.current?.postMessage('changed')
+    } catch (e) {
+      if (controller.signal.aborted) return
+      if (e instanceof ApiError && e.status >= 400 && e.status < 500) {
+        setFeedback((label === '添加中' ? '本次加入 0 份，未加入 1 份：' : '未移除：') + e.message)
+      } else {
+        setFeedback('操作结果未确认，请核对本场资料列表后再试。')
+      }
     } finally {
       mutating.current = false
-      if (recheckAfterWrite.current && !pending.current?.signal.aborted) {
-        recheckAfterWrite.current = false
-        refresh()
-      }
+      if (!controller.signal.aborted) readScope()
     }
   }
 
   function attach(item: File) {
-    invalidate()
-    setRemoveId('')
-    if (item.size > 25 * 1024 * 1024) {
-      setError('单份资料不能超过 25 MB。')
+    const name = item.name.toLowerCase()
+    const html = name.endsWith('.html') || name.endsWith('.htm')
+    let reason = ''
+    if (!extensions.some(ext => name.endsWith(ext))) reason = '不支持此格式。'
+    else if (html && item.size > 2 * 1024 * 1024) reason = '静态 HTML 不能超过 2 MB。'
+    else if (item.size > 25 * 1024 * 1024) reason = '单份资料不能超过 25 MB。'
+    if (reason) {
+      refresh()
+      setFeedback('本次加入 0 份，未加入 1 份：' + reason)
       return
     }
     const body = new FormData()
     body.append('file', item)
-    void write('添加中', signal => api<Document>(base, { method: 'POST', body, signal }),
-      doc => setDocuments(previous => [...previous, doc]))
+    void write('添加中', signal => api(base, { method: 'POST', body, signal }))
   }
 
   function remove(doc: Document) {
-    invalidate()
-    setQuery('')
-    setRemoveId('')
-    void write('移除中', signal => api(base + '/' + doc.doc_id, { method: 'DELETE', signal }),
-      () => setDocuments(previous => previous.filter(d => d.doc_id !== doc.doc_id)))
+    void write('移除中', signal => api(base + '/' + doc.doc_id, { method: 'DELETE', signal }))
   }
 
   function locate(hit: Hit) {
@@ -162,7 +183,7 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
           <h3 className="font-semibold text-[14px]">本场资料</h3>
           <p className="text-[12px] text-[var(--muted)]">仅在本机提取和查找原文，不参与联网问答或同步。</p>
         </div>
-        <input hidden ref={file} type="file" aria-label="选择本机资料" accept=".pdf,.pptx,.docx,.md,.markdown,.txt"
+        <input hidden ref={file} type="file" aria-label="选择本机资料" accept={extensions.join(',')}
           onChange={e => {
             const item = e.target.files?.[0]
             e.target.value = ''
@@ -173,7 +194,13 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
           <Plus size={14} />添加资料
         </button>
       </div>
-      {!documents.length && !busy && <p className="text-xs text-[var(--muted)]">支持 PDF、PPTX、DOCX、Markdown 和 TXT，每份不超过 25 MB。</p>}
+      <p className="text-xs text-[var(--muted)]">PDF、PPTX、DOCX、Markdown、TXT 每份不超过 25 MB；静态 HTML / HTM 仅支持 UTF-8、每份不超过 2 MB。</p>
+      {feedback && <p role="status" className="text-[13px]">{feedback}</p>}
+      {scopeKnown ? (
+        <p className="text-[13px]">{documents.length ? '本场可检索 ' + documents.length + ' 份资料的已提取文字，不含图片、动态内容和未提取部分。' : '本场尚无可检索的资料。'}</p>
+      ) : !busy && (
+        <p className="text-[13px]">暂时无法确认检索范围。<button type="button" className="underline" onClick={refresh}>刷新本场资料</button></p>
+      )}
       {documents.map(doc => (
         <div key={doc.doc_id} className="flex items-center gap-2 text-[13px]">
           <FileText size={15} className="shrink-0 text-[var(--muted)]" />
@@ -196,7 +223,11 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
         if (!query.trim() || writing) return
         invalidate()
         void run('查找中', signal => api<SearchResults>(base + '/search',
-          { method: 'POST', body: { query: query.trim() }, signal }), setResults)
+          { method: 'POST', body: { query: query.trim() }, signal }), data => {
+            if (!Array.isArray(data.references)) throw new ApiError('检索范围未确认，请刷新后重新查找。', 409)
+            setDocuments(data.references)
+            setResults(data)
+          })
       }}>
         <input type="search" aria-label="在本场资料中查找" autoComplete="off" spellCheck={false}
           className="min-w-0 flex-1 rounded-lg border border-[var(--border)] bg-transparent px-3 text-[13px]"
@@ -222,7 +253,10 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
           ))}
         </div>
       </div> : results && <div className="max-h-80 overflow-auto vera-scroll space-y-2">
-        {!results.hits.length && <p role="status" className="text-[13px]">本场资料未命中。仅查找已提取的文字，不含图片或未能提取的内容。</p>}
+        <p role="status" className="text-[13px]">
+          本次仅查找已提取的文字，范围为 {results.references.length} 份资料。
+          {results.hits.length ? '显示 ' + results.hits.length + ' 个匹配片段。' : '未命中，不代表原件中没有相关内容。'}
+        </p>
         {results.hits.map(hit => (
           <button type="button" key={hit.doc_id + hit.chunk_id} onClick={() => locate(hit)}
             className="block w-full text-left rounded-lg p-2 text-[13px] hover:bg-[var(--surface)] break-words">
@@ -230,7 +264,7 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
             {highlight(excerpt(hit.text, query.trim()), query.trim())}
           </button>
         ))}
-        {results.more && <p className="text-xs text-[var(--muted)]">仅展示前 30 处，请缩小查找范围。</p>}
+        {results.more && <p className="text-xs text-[var(--muted)]">仅展示前 30 个片段，请缩小查找范围。</p>}
       </div>}
     </section>
   )
