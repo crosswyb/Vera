@@ -1875,6 +1875,7 @@ export function App() {
 
           {route === 'meeting' && (
             <MeetingView
+              localApi={api}
               snapshot={activeSnapshot}
               loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}
               snapshotFailed={snapshotFailed}

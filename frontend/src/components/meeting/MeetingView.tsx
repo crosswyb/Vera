@@ -1,3 +1,4 @@
+import type { LocalApi } from './LocalMeetingMaterials'
 import { useState } from 'react'
 import {
   Activity,
@@ -199,6 +200,7 @@ function resolveInterruptedCaptureSaveState(
 }
 
 export interface MeetingViewProps {
+  localApi?: LocalApi
   snapshot: MeetingSnapshot | null
   loading: boolean
   snapshotFailed?: boolean
@@ -1484,6 +1486,7 @@ export function MeetingView(props: MeetingViewProps) {
             />
           ) : (
             <MeetingFilesPane
+              localApi={props.localApi}
               meeting={meeting}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}

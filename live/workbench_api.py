@@ -9,6 +9,7 @@ from typing import Literal
 from flask import g, jsonify, render_template, request
 from pydantic import Field
 
+from live.reference_parser import MAX_FILE_BYTES
 from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
 from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
@@ -585,6 +586,33 @@ def register_workbench(app, store):
         if request.method == "PUT":
             return jsonify(wb.correct_transcript(g.member, mid, sid, body(TranscriptCorrection)))
         return jsonify(wb.transcript_source(g.member, mid, sid))
+
+    @app.get("/live/v2/meetings/<mid>/references")
+    def workbench_list_references(mid):
+        return jsonify(references=wb.local_materials.list_for_meeting(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/references")
+    def workbench_attach_reference(mid):
+        require(g.member["role"] == "owner")
+        uploaded = request.files.get("file")
+        require(uploaded is not None and uploaded.filename, "请选择要添加的文件", 400)
+        return jsonify(wb.local_materials.attach(g.member, mid, uploaded.filename,
+                                                 uploaded.stream.read(MAX_FILE_BYTES + 1))), 201
+
+    @app.post("/live/v2/meetings/<mid>/references/search")
+    def workbench_search_references(mid):
+        payload = request.get_json(silent=True)
+        require(isinstance(payload, dict) and set(payload) == {"query"}, "请只提供检索词", 400)
+        return jsonify(wb.local_materials.search(g.member, mid, payload["query"]))
+
+    @app.get("/live/v2/meetings/<mid>/references/<doc_id>/chunks/<chunk_id>")
+    def workbench_locate_reference(mid, doc_id, chunk_id):
+        return jsonify(wb.local_materials.locate(g.member, mid, doc_id, chunk_id))
+
+    @app.delete("/live/v2/meetings/<mid>/references/<doc_id>")
+    def workbench_delete_reference(mid, doc_id):
+        require(request.get_json(silent=True) == {}, "移除资料不接受额外参数", 400)
+        return jsonify(wb.local_materials.delete(g.member, mid, doc_id))
 
     @app.get("/live/v2/meetings/<mid>/files/<kind>")
     def workbench_meeting_file(mid, kind):

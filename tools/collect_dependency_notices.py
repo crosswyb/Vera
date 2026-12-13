@@ -60,7 +60,7 @@ def main():
     from packaging.requirements import Requirement
 
     # PyInstaller's setuptools hooks also bundle these distribution helpers.
-    pending = ["Flask", "pydantic", "filelock", "requests", "python-dotenv", "pyinstaller",
+    pending = ["Flask", "pydantic", "filelock", "requests", "python-dotenv", "pypdf", "pyinstaller",
                "attrs", "importlib_metadata", "zipp"]
     distributions = {}
     while pending:

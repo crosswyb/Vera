@@ -22,6 +22,7 @@ from live.business_memory import (
     LearnedMemory, LearnedNomination, LearningDraft, LearningEnvelope,
     LearningNomination, LearningPaused, LearningQuote, LearningResult, learning_spans,
 )
+from live.meeting_references import has_local_material
 from live.model_budget import ModelBudget
 from live.model_transport import ModelSessions, model_headers, model_http_error, retry_after_seconds
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
@@ -538,6 +539,8 @@ class TextModel:
 
     def call(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
              before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None):
+        if has_local_material(content):
+            raise ValueError("本机资料不可用于模型请求")
         endpoint = self.config.base_url
         if progress:
             progress("model_queued", {})

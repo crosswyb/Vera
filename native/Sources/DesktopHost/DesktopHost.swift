@@ -1279,6 +1279,32 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return nil
     }
 
+    func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
+        guard !closing, !updates.installing, pageLoaded, isWorkbench(webView.url),
+              isWorkbenchFrame(frame), let window else {
+            completionHandler(nil)
+            return
+        }
+        let panel = NSOpenPanel()
+        panel.title = "选择参考文档"
+        panel.prompt = "添加文档"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = ["pdf", "pptx", "docx", "md", "markdown", "txt"].compactMap {
+            UTType(filenameExtension: $0)
+        }
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self, !self.closing, !self.updates.installing, self.pageLoaded,
+                  self.isWorkbench(webView.url), self.isWorkbenchFrame(frame), response == .OK else {
+                completionHandler(nil)
+                return
+            }
+            completionHandler(panel.urls)
+        }
+    }
+
     private func openExternal(_ url: URL) {
         guard ["http", "https"].contains(url.scheme), !isLocal(url), url.user == nil, url.password == nil else { return }
         NSWorkspace.shared.open(url)

@@ -1,3 +1,4 @@
+import { LocalMeetingMaterials, type LocalApi } from './LocalMeetingMaterials'
 import { useState } from 'react'
 import {
   AudioLines,
@@ -21,6 +22,7 @@ import {
 } from '../../lib/format'
 
 export interface MeetingFilesPaneProps {
+  localApi?: LocalApi
   meeting: MeetingRecord
   isOwner: boolean
   nativeAvailable: boolean
@@ -43,6 +45,7 @@ export interface MeetingFilesPaneProps {
 }
 
 export function MeetingFilesPane({
+  localApi,
   meeting,
   isOwner,
   nativeAvailable,
@@ -155,6 +158,10 @@ export function MeetingFilesPane({
         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
           {meeting.archive_error}
         </div>
+      )}
+
+      {localApi && isOwner && (
+        <LocalMeetingMaterials key={meeting.id} api={localApi} meetingId={meeting.id} />
       )}
 
       {/* Primary document cards: Summary & Full Transcript */}

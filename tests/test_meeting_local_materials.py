@@ -1,0 +1,169 @@
+"""Synthetic, in-process, no transport. Check the isolated local-material API and its lifetime."""
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from live_api import create_app
+from live.store import LiveStore
+from live.feishu_sync import FeishuSync
+from live.source_reader import Researcher
+from live.workbench_runtime import TextModel
+
+
+class LocalMaterialsTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.path = self.root / "synthetic.sqlite"
+        self.app = create_app(self.path, {
+            "TESTING": True,
+            "WORKBENCH_ROOT": self.root / "meetings",
+            "WORKBENCH_SETTINGS_PATH": self.root / "settings.json",
+            "WORKBENCH_CAPABILITIES": {"model_enabled": True, "search_enabled": True},
+        })
+        self.wb = self.app.extensions["workbench"]
+        self.store = self.wb.store
+        self.addCleanup(self.store.close)
+        self.store.seed(fixture=True)
+        self.owner = self.store.authenticate("fixture-owner-0")
+        self.client = self.app.test_client()
+        self.mid = self.create_meeting()
+        self.url = f"/live/v2/meetings/{self.mid}/references"
+
+    def request(self, method, path, status=200, *, token="fixture-owner-0", **opts):
+        res = self.client.open(path, method=method, headers={"Authorization": "Bearer " + token}, **opts)
+        self.assertEqual(res.status_code, status, res.get_json())
+        return res.get_json()
+
+    def create_meeting(self, enabled=True):
+        return self.request("POST", "/live/v2/meetings", 201, json={
+            "title": "合成资料测试", "data_scope": "synthetic",
+            "permissions": {"model": enabled, "search": enabled, "auto_search": enabled},
+        })["id"]
+
+    def attach(self, status=201, token="fixture-owner-0", url=None):
+        text = "# 指标 LOC117\n星桥网关 BODY418 的指标。\n# 维保\n星桥维保期 QUOTE319。"
+        return self.request("POST", url or self.url, status, token=token,
+                            data={"file": (io.BytesIO(text.encode()), "资料FILE442.md")})
+
+    def search(self, query, url=None):
+        return self.request("POST", (url or self.url)+"/search", json={"query": query})["hits"]
+
+    @patch("live.feishu_sync.FeishuSync.enqueue_saved")
+    @patch("live.source_reader.TavilySearch.search")
+    @patch("live.source_reader.DeepSeekSearch.search")
+    @patch("live.workbench_runtime.TextModel.call")
+    def test_local_lookup_never_submits_external_work_or_populates_general_history(self, *sinks):
+        for enabled in (True, False):
+            mid = self.mid if enabled else self.create_meeting(False)
+            url = f"/live/v2/meetings/{mid}/references"
+            doc = self.attach(url=url)
+            self.assertEqual(len(self.search("星桥", url)), 2)
+            hit, = self.search("星桥网关", url)
+            self.assertIn("LOC117", hit["locator_label"])
+            self.assertIn("BODY418", hit["text"])
+            self.assertEqual(self.search("没有找到", url), [])
+            self.assertEqual(self.search("QUERY652", url), [])
+            self.assertEqual(self.search("星桥网关", url), [hit])
+            chunk_path = url + "/" + doc["doc_id"] + "/chunks/" + hit["chunk_id"]
+            self.assertEqual(len(self.request("GET", chunk_path)["chunks"]), 2)
+            snap = self.request("GET", f"/live/v2/meetings/{mid}/snapshot")
+            with self.store.read_transaction() as db:
+                public = [snap] + [row[0] for row in db.execute("SELECT data FROM events UNION ALL SELECT data FROM records")]
+                for tag in ("FILE442", "BODY418", "LOC117", "QUOTE319", "QUERY652"):
+                    self.assertNotIn(tag, json.dumps(public))
+            self.request("DELETE", url + "/" + doc["doc_id"], json={})
+            self.request("GET", chunk_path, 404)
+            self.assertEqual(self.search("星桥", url), [])
+        for sink in sinks:
+            sink.assert_not_called()
+
+    def test_cross_meeting_role_and_request_boundaries(self):
+        doc = self.attach()
+        self.attach(409)
+        self.attach(403, "fixture-member-1")
+        self.request("GET", self.url, 403, token="fixture-agent-3")
+        self.request("GET", self.url, 403, environ_overrides={"REMOTE_ADDR": "192.0.2.1"})
+        self.request("POST", self.url, 415, json={})
+        self.request("POST", self.url+"/search", 400, json={"query": "", "model": True})
+        self.request("POST", self.url+"/search", 413, json={"query": "x"*70000})
+        other = f"/live/v2/meetings/{self.create_meeting()}/references"
+        self.assertEqual(self.search("星桥", other), [])
+        self.request("DELETE", other+"/"+doc["doc_id"], 404, json={})
+        self.request("GET", other+"/"+doc["doc_id"]+"/chunks/c-0000", 404)
+        self.assertEqual(len(self.search("星桥")), 2)
+        self.assertFalse(list((self.root/"meetings").rglob("*FILE442*")))
+
+    def test_removal_during_read_and_reimport_do_not_revive_old_passage(self):
+        doc = self.attach()
+        service = self.wb.local_materials
+        original = service.list_for_meeting
+        def replace(principal, mid):
+            service.delete(principal, mid, doc["doc_id"])
+            service.attach(principal, mid, doc["file_name"], "替换资料".encode())
+            return original(principal, mid)
+        with patch.object(service, "list_for_meeting", side_effect=replace):
+            self.assertEqual(self.search("星桥网关"), [])
+        self.assertEqual(self.search("星桥"), [])
+        self.assertNotEqual(self.search("替换")[0]["doc_id"], doc["doc_id"])
+        self.request("DELETE", self.url+"/"+doc["doc_id"], 404, json={})
+        self.assertEqual(len(self.search("替换")), 1)
+        self.request("DELETE", f"/live/v2/meetings/{self.mid}", json={"confirmation": self.mid})
+        self.store.close()
+        reopened = LiveStore(self.path)
+        self.addCleanup(reopened.close)
+        with reopened.read_transaction() as db:
+            for table in ("wb_local_passage", "wb_local_material"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table).fetchone()[0], 0)
+
+    def test_restored_marked_jobs_fail_before_model_search_or_sync_on_every_attempt(self):
+        model, search = Mock(), Mock()
+        researcher = Researcher(search, model)
+        self.addCleanup(researcher.close)
+        meeting = {"data_scope": "synthetic"}
+        for marker in (
+            {"reference_documents": ["FILE442.md"]},
+            {"reference_chunks": [{"text": "BODY418"}]},
+            {"previous_turns": [{"citations": [{"anchor_kind": "document"}]}]},
+            {"result": {"sources": [{"kind": "reference_doc"}]}},
+            {"local_material_only": True, "public_query": "QUERY652"},
+            {"hits": [{"doc_id": "local-123"}]},
+        ):
+            for _ in range(2):
+                with self.assertRaisesRegex(ValueError, "本机资料"):
+                    TextModel.call(model, "fixture", marker)
+                with self.assertRaisesRegex(ValueError, "本机资料"):
+                    researcher.run(meeting, marker, lambda _: None)
+                self.assertFalse(FeishuSync._shareable(None, None, meeting, marker))
+        self.assertFalse(model.mock_calls)
+        self.assertFalse(search.mock_calls)
+        self.assertTrue(FeishuSync._shareable(None, None, meeting, {"title": "独立公开问题"}))
+
+    def test_pdf_coverage_persists_and_deleted_material_has_no_note(self):
+        from tests.test_reference_parser import _make_text_pdf
+        pdf = _make_text_pdf(["Trackable sentence", ""])
+        item = self.request("POST", self.url, 201, data={"file": (io.BytesIO(pdf), "partial.pdf")})
+        self.assertIn("第 2 页未提取到文字", item["extraction_note"])
+        self.assertEqual(self.request("GET", self.url)["references"], [item])
+        self.assertEqual(self.search("Trackable")[0]["locator_label"], "第 1 页")
+        self.request("DELETE", self.url + "/" + item["doc_id"], json={})
+        self.assertEqual(self.request("GET", self.url)["references"], [])
+
+    def test_early_schema_keeps_its_data_and_marks_unknown_pdf_coverage(self):
+        import sqlite3
+        legacy = self.root / "legacy.sqlite"
+        with sqlite3.connect(legacy) as db:
+            db.execute("""CREATE TABLE wb_local_material(doc_id TEXT PRIMARY KEY, meeting_id TEXT,
+                        file_name TEXT, chunk_count INTEGER, created_at REAL)""")
+            db.execute("INSERT INTO wb_local_material VALUES('local-test','meeting','sample.PDF',1,0)")
+        for _ in range(2):
+            store = LiveStore(legacy)
+            with store.read_transaction() as db:
+                record = db.execute("SELECT * FROM wb_local_material").fetchone()
+                self.assertEqual(record['file_name'], "sample.PDF")
+                self.assertIn("未记录逐页", record['extraction_note'])
+            store.close()

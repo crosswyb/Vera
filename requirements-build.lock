@@ -20,6 +20,7 @@ pydantic==2.14.3
 pydantic_core==2.50.4
 pyinstaller==6.17.0
 pyinstaller-hooks-contrib==2026.10
+pypdf==6.21.4
 python-dotenv==1.2.4
 requests==2.34.2
 setuptools==80.9.0

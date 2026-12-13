@@ -122,9 +122,25 @@ class LiveStore:
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
+                self.init_local_materials(db)
                 if not expected_indexes <= existing_indexes:
                     db.execute("ANALYZE")
         self._chmod_files()
+
+    @staticmethod
+    def init_local_materials(db):
+        # Additive tables, intentionally not the experimental v3 "wb_reference_*" schema.
+        db.execute("""CREATE TABLE IF NOT EXISTS wb_local_material(
+            doc_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, file_name TEXT NOT NULL,
+            chunk_count INTEGER NOT NULL, created_at REAL NOT NULL, extraction_note TEXT NOT NULL DEFAULT '',
+            UNIQUE(meeting_id, file_name))""")
+        if "extraction_note" not in {row[1] for row in db.execute("PRAGMA table_info(wb_local_material)")}:
+            db.execute("ALTER TABLE wb_local_material ADD COLUMN extraction_note TEXT NOT NULL DEFAULT ''")
+            db.execute("""UPDATE wb_local_material SET extraction_note='旧版资料未记录逐页提取情况，仅检索已提取的文字。'
+                          WHERE lower(file_name) LIKE '%.pdf'""")
+        db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS wb_local_passage USING fts5(
+            meeting_id UNINDEXED, doc_id UNINDEXED, chunk_id UNINDEXED, ordinal UNINDEXED,
+            locator_label UNINDEXED, text, tokenize='trigram')""")
 
     @staticmethod
     def _init_derived_schema(db):

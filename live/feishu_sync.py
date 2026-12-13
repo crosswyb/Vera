@@ -14,6 +14,7 @@ import sqlite3
 import time
 from contextlib import closing
 
+from live.meeting_references import has_local_material
 from live.store import LiveError, require, uid
 from live.source_reader import needs_internal_records, restricted_meeting_context, restrict_public_query
 
@@ -48,7 +49,7 @@ def _result_signature(question):
 
 class FeishuSync:
     def _shareable(self, db, meeting, question):
-        if question.get('memory_used'):
+        if question.get('memory_used') or has_local_material(question):
             return False
         if meeting.get('data_scope') != 'real':
             return True

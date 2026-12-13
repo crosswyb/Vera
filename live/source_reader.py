@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import requests
 
+from live.meeting_references import has_local_material
 from live.provider_settings import loopback_url, normalize_base_url
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
@@ -680,6 +681,8 @@ class Researcher:
             pass
 
     def run(self, meeting, question, stage):
+        if has_local_material(question):
+            raise ValueError("本机资料不可用于联网查证")
         need = question.get('evidence_need')
         internal = needs_internal_records(question)
         progress = getattr(stage, "progress", None)

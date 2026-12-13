@@ -20,6 +20,7 @@ from pathlib import Path
 from live.artifact_writer import digest, render_document
 from live.business_memory import BusinessMemory
 from live.meeting_archive import MeetingArchive, SUMMARY_REVISION_RECORD, distinct_utterances
+from live.meeting_references import MeetingReferences, remove_materials
 from live.meeting_storage import MeetingStorage
 from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
@@ -209,6 +210,7 @@ def _asr_entity_changed(old_text, new_text, question):
 class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkbench):
     def __init__(self, store, root, capabilities=None):
         self.store = store
+        self.local_materials = MeetingReferences(self)
         self.memory_preferences = MemoryPreferences(store)
         self.business_memory = BusinessMemory(self)
         self._init_storage(root)
@@ -674,6 +676,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # let recovery or a late model result recreate the meeting's files.
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
+            remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
             if ask := getattr(self, "meeting_ask", None):

@@ -42,6 +42,11 @@ export function clearApiEtagCache() {
 
 export function createApiClient(config: ApiClientConfig) {
   return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
+    const localMaterial = /^\/live\/v2\/meetings\/[^/]+\/references(?:\/|$)/.test(path)
+    if (localMaterial && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
+      throw new ApiError('资料只能在本机应用中使用', 403)
+    }
+    const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
     const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
@@ -50,7 +55,9 @@ export function createApiClient(config: ApiClientConfig) {
       headers.Authorization = `Bearer ${token}`
     }
     if (method !== 'GET') {
-      headers['Content-Type'] = 'application/json'
+      if (!fileForm) headers['Content-Type'] = 'application/json'
+    } else if (localMaterial) {
+      headers['Cache-Control'] = 'no-store'
     } else if (opts.etag) {
       headers['If-None-Match'] = opts.etag
     } else {
@@ -65,13 +72,14 @@ export function createApiClient(config: ApiClientConfig) {
       headers,
       signal: opts.signal,
       credentials: 'same-origin',
+      ...(localMaterial ? { redirect: 'error', cache: 'no-store' } : {}),
     }
     if (method !== 'GET') {
-      init.body = JSON.stringify(opts.body === undefined ? {} : opts.body)
+      init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)
     }
 
     const res = await fetch(path, init)
-    if (res.status === 304) {
+    if (!localMaterial && res.status === 304) {
       const cached = etagCache.get(`${token}:${path}`)
       if (cached) return cached.data as T
     }
@@ -107,7 +115,7 @@ export function createApiClient(config: ApiClientConfig) {
     }
 
     const resEtag = res.headers.get('ETag')
-    if (method === 'GET' && resEtag && token) {
+    if (!localMaterial && method === 'GET' && resEtag && token) {
       setEtagEntry(`${token}:${path}`, { etag: resEtag, data: payload })
     }
     return payload as T

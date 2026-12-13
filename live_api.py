@@ -38,7 +38,16 @@ def create_app(database=None, config=None):
             require(request.headers.get("Sec-Fetch-Site") != "cross-site", "拒绝跨站修改", 403)
             origin = request.headers.get("Origin")
             require(not origin or origin == request.host_url.rstrip("/"), "拒绝跨站修改", 403)
-            require(request.is_json, "修改请求必须使用 JSON", 415)
+            if request.endpoint == "workbench_attach_reference":
+                from live.reference_parser import MAX_FILE_BYTES
+                request.max_content_length = MAX_FILE_BYTES + 1024 * 1024
+                require(request.mimetype == "multipart/form-data", "请使用文件表单添加资料", 415)
+            else:
+                require(request.is_json, "修改请求必须使用 JSON", 415)
+        if request.endpoint in {"workbench_attach_reference", "workbench_list_references",
+                                "workbench_search_references", "workbench_locate_reference",
+                                "workbench_delete_reference"}:
+            require(request.remote_addr in {"127.0.0.1", "::1"}, "本机资料仅允许在本机访问", 403)
         if request.path.startswith(("/live/", "/internal/live/")):
             token = request.headers.get("Authorization", "")
             g.member = store.authenticate(token[7:] if token.startswith("Bearer ") else "")
