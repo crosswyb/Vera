@@ -130,7 +130,7 @@ body {
 }
 
 .mono-num {
-  font-family: var(--font-mono);
+  font-family: inherit;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0;
 }

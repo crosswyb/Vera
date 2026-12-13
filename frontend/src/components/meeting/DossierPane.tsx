@@ -349,7 +349,7 @@ export function DossierPane({
                   {Object.entries(failureInfo.facts).map(([k, v]) => (
                     <div key={k} className="contents">
                       <dt className="text-[var(--muted)]">{k}</dt>
-                      <dd className="mono-num break-all">{String(v)}</dd>
+                      <dd className="font-mono break-all">{String(v)}</dd>
                     </div>
                   ))}
                 </dl>
@@ -611,7 +611,7 @@ export function DossierPane({
             {(document?.path || question.document_path) && (
               <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px]">
                 <summary className="cursor-pointer text-[var(--muted)]">查看保存位置</summary>
-                <p className="mt-1 mono-num text-[var(--body-ink)] break-all">
+                <p className="mt-1 font-mono text-[var(--body-ink)] break-all">
                   {document?.path || question.document_path}
                 </p>
               </details>
