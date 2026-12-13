@@ -86,12 +86,12 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
     })
   }
 
-  function refresh() {
+  function refresh(keepFeedback = false) {
     // A write always reloads the authoritative list. Never abort it on picker focus.
     if (mutating.current) return
     invalidate()
     setRemoveId('')
-    setFeedback('')
+    if (!keepFeedback) setFeedback('')
     setQuery('')
     readScope()
   }
@@ -101,11 +101,13 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
     // A same-origin invalidation only. No file name, excerpt, query or durable browser storage.
     try {
       channel.current = new BroadcastChannel('vera:materials:' + meetingId)
-      channel.current.onmessage = refresh
+      channel.current.onmessage = () => refresh()
     } catch {
       channel.current = null
     }
-    const resume = () => { if (!document.hidden) refresh() }
+    // Native panels may restore focus after change. Refresh private content,
+    // but keep the last selection's non-content feedback in this meeting.
+    const resume = () => { if (!document.hidden) refresh(true) }
     window.addEventListener('focus', resume)
     window.addEventListener('pageshow', resume)
     document.addEventListener('visibilitychange', resume)
@@ -190,7 +192,7 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
             if (item) attach(item)
           }} />
         <button type="button" className="mac-btn-secondary !h-[30px] shrink-0" disabled={!!busy}
-          onClick={() => file.current?.click()}>
+          onClick={() => { setFeedback(''); file.current?.click() }}>
           <Plus size={14} />添加资料
         </button>
       </div>
@@ -199,7 +201,7 @@ export function LocalMeetingMaterials({ api, meetingId }: { api: LocalApi; meeti
       {scopeKnown ? (
         <p className="text-[13px]">{documents.length ? '本场可检索 ' + documents.length + ' 份资料的已提取文字，不含图片、动态内容和未提取部分。' : '本场尚无可检索的资料。'}</p>
       ) : !busy && (
-        <p className="text-[13px]">暂时无法确认检索范围。<button type="button" className="underline" onClick={refresh}>刷新本场资料</button></p>
+        <p className="text-[13px]">暂时无法确认检索范围。<button type="button" className="underline" onClick={() => refresh()}>刷新本场资料</button></p>
       )}
       {documents.map(doc => (
         <div key={doc.doc_id} className="flex items-center gap-2 text-[13px]">
