@@ -26,6 +26,7 @@ import { TranscriptPane } from './TranscriptPane'
 import { MeetingSearchPane, type SearchFilterKind } from './MeetingSearchPane'
 import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
+import { SummaryAction } from './SummaryAction'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
 import type { BackgroundLiveMeetingInfo } from '../../lib/navigation'
@@ -52,8 +53,7 @@ import {
   SPEECH_GAP_REASONS,
   SPEECH_PROVIDER_LABELS,
   SPEECH_SOURCE_LABELS,
-  summaryFailureReason,
-  summaryStateLabel,
+  summaryPresentation,
 } from '../../lib/format'
 
 const AUDIO_IMPORT_STATE_LABELS: Record<string, string> = {
@@ -547,7 +547,7 @@ export function MeetingView(props: MeetingViewProps) {
     !isSynthetic && (meeting.permissions?.model_recipient_changed ||
       (!isEnded && (meeting.permissions?.model === false || snapshot.capabilities?.model_enabled === false))),
   )
-  const summaryFailure = summaryFailureReason(meeting.summary)
+  const summary = summaryPresentation(meeting, snapshot.capabilities)
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
 
@@ -1380,7 +1380,7 @@ export function MeetingView(props: MeetingViewProps) {
                 <div>
                   <h2 className="text-[15.5px] font-semibold text-[var(--text)]">会议纪要</h2>
                   <p className="text-[12px] text-[var(--muted)] mt-0.5">
-                    {summaryStateLabel(meeting.summary?.state || meeting.summary_state)}
+                    {summary.label}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">
@@ -1402,18 +1402,19 @@ export function MeetingView(props: MeetingViewProps) {
                       </button>
                     </>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => void props.onRegenerateSummary(true)}
-                    className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
-                  >
-                    重新生成
-                  </button>
+                  {isOwner && (
+                    <SummaryAction
+                      action={summary.action}
+                      onOpenSettings={props.onOpenSettings}
+                      onOpenPermissions={props.onOpenPermissionsDialog}
+                      onGenerate={props.onRegenerateSummary}
+                    />
+                  )}
                 </div>
               </div>
-              {summaryFailure && (
+              {summary.message && (
                 <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
-                  {summaryFailure}
+                  {summary.message}
                 </div>
               )}
               {props.summaryLoadError && summaryContent && (
@@ -1469,9 +1470,9 @@ export function MeetingView(props: MeetingViewProps) {
               ) : (
                 <div className="py-12 text-center space-y-2">
                   <p className="text-[14px] font-medium text-[var(--text)]">会议纪要尚未生成</p>
-                  <p className="text-[12.5px] text-[var(--muted)]">
-                    会议结束后会自动整理纪要，也可点击右上角手动生成。
-                  </p>
+                  {!isEnded && !summary.message && (
+                    <p className="text-[12.5px] text-[var(--muted)]">会议结束后会自动整理纪要。</p>
+                  )}
                 </div>
               )}
             </div>
@@ -1490,6 +1491,9 @@ export function MeetingView(props: MeetingViewProps) {
             <MeetingFilesPane
               localApi={props.localApi}
               meeting={meeting}
+              capabilities={snapshot.capabilities}
+              onOpenSettings={props.onOpenSettings}
+              onOpenPermissions={props.onOpenPermissionsDialog}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
               previewKind={filePreviewKind}

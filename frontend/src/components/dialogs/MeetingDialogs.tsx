@@ -200,6 +200,10 @@ export function StartMeetingDialog({
     }
   }, [open, defaultAudioSource])
 
+  useEffect(() => {
+    setApproved(undefined)
+  }, [recipient?.recipient_id])
+
   // Clear consent whenever speech destination or source changes
   useEffect(() => {
     if (hasSpeechScopeChanged(prevScopeRef.current, speechScope)) {
@@ -339,7 +343,7 @@ export function StartMeetingDialog({
                     : setApproved(e.target.checked ? recipient?.recipient_id : undefined)}
                   className="mac-checkbox"
                 />
-                <span>允许本场转写发送到文字模型，自动查证公开资料</span>
+                <span>允许本场转写发送到文字模型，自动查证公开资料，会后自动生成纪要</span>
               </label>
               {scope === 'real' && <ModelDestination recipient={recipient} />}
 
@@ -597,7 +601,7 @@ export function ImportAudioDialog({
                     }}
                     className="mac-checkbox"
                   />
-                  <span>允许本场转写发送到文字模型，识别待查证问题</span>
+                  <span>允许本场转写发送到文字模型，识别待查证问题并自动生成纪要</span>
                 </label>
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input
@@ -770,7 +774,7 @@ export function PermissionsDialog({
   onSave: (perms: MeetingPermissions) => Promise<void>
 }) {
   const token = synthetic ? 'synthetic' : recipient?.recipient_id
-  const prior = initial.model && (synthetic || (token && initial.model_recipient === token)) ? token : undefined
+  const prior = initial.model && !initial.model_recipient_changed && (synthetic || (token && initial.model_recipient === token)) ? token : undefined
   const [approved, setApproved] = useState(prior)
   const model = Boolean(approved && approved === token)
   const [search, setSearch] = useState(Boolean(prior && initial.search))
@@ -817,7 +821,7 @@ export function PermissionsDialog({
             <SheetHeader
               icon={<SlidersHorizontal className="w-5 h-5" strokeWidth={1.75} />}
               title="本场联网查证授权"
-              description="此处只授权转写文字的发送与查证。关闭自动检索时可逐条确认公开检索词。"
+              description="文字模型用于识别问题、查证和会后自动生成纪要。已停止的纪要需手动重试。"
               onClose={() => onOpenChange(false)}
             />
 

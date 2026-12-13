@@ -8,6 +8,8 @@ import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
 import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
+import { GeneralSettingsTab } from '../components/settings/GeneralSettingsTab'
+import { AiSettingsTab } from '../components/settings/AiSettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
@@ -210,6 +212,99 @@ vi.mock('../components/liquid-glass/controls/Switch', () => ({
   ),
 }))
 
+it('shows an owner-only offline maintenance notice only while storage reports pending', async () => {
+  const api = vi.fn()
+    .mockResolvedValueOnce({ attachment_index_maintenance_pending: true })
+    .mockResolvedValueOnce({ attachment_index_maintenance_pending: false, output_root: '示例会议目录' })
+  const props = {
+    api, isOwner: true, nativeAvailable: false, nativeState: null, settings: null,
+    themePreference: 'system' as const, layoutPreference: 'a' as const, densityPreference: 'comfortable' as const,
+    storageRefreshSeq: 1, onThemePreferenceChange: vi.fn(), onLayoutPreferenceChange: vi.fn(),
+    onDensityPreferenceChange: vi.fn(), onSettingsUpdated: vi.fn(),
+  }
+  const view = render(<GeneralSettingsTab {...props} />)
+  expect(await screen.findByText('本机资料全文索引待维护')).toBeVisible()
+  expect(screen.getByText(/原始文件、系统快照和备份不会自动删除/)).toBeVisible()
+  expect(screen.queryByRole('button', { name: /维护索引/ })).toBeNull()
+  view.rerender(<GeneralSettingsTab {...props} isOwner={false} />)
+  expect(screen.queryByText('本机资料全文索引待维护')).toBeNull()
+  view.rerender(<GeneralSettingsTab {...props} storageRefreshSeq={2} />)
+  expect(await screen.findByText('示例会议目录')).toBeVisible()
+  expect(screen.queryByText('本机资料全文索引待维护')).toBeNull()
+  expect(api.mock.calls).toEqual([['/live/v2/storage'], ['/live/v2/storage']])
+})
+
+describe('saved compatible profiles', () => {
+  const a = { provider: 'openai_compatible', name: '同名', base_url: 'https://gateway.invalid/a', api_key_configured: true }
+  const b = { provider: 'openai_compatible', model: '同名', base_url: 'https://gateway.invalid/b', api_key_configured: false }
+  const first = {
+    model: a, model_profiles: [a, { ...a, provider: 'deepseek' }, b],
+    search: { provider: 'deepseek', base_url: 'https://search.invalid', use_model_key: false },
+    editable: true, revision: 1,
+  }
+  const second = { ...first, model: b, model_profiles: [b, a], revision: 2 }
+  const pick = () => screen.getByLabelText('已保存的兼容接口') as HTMLSelectElement
+  const url = () => document.getElementById('service-model-url') as HTMLInputElement
+  const key = () => document.getElementById('service-model-key') as HTMLInputElement
+
+  it('follows the selected tenant through save, reordered rows, reopen, and switch back', async () => {
+    const api = vi.fn().mockResolvedValueOnce(second).mockResolvedValueOnce({ ...first, revision: 3 })
+    const props = { api, isOwner: true, onSettingsUpdated: vi.fn(), onReload: vi.fn() }
+    const view = render(<AiSettingsTab {...props} settings={first} />)
+    expect(pick().options).toHaveLength(3)
+    const idA = pick().value
+    const idB = pick().options[2].value
+    expect(pick().selectedOptions[0]).toHaveTextContent(a.base_url)
+    expect(idA).not.toBe(idB)
+    fireEvent.change(key(), { target: { value: 'unsaved-fixture' } })
+    fireEvent.change(pick(), { target: { value: idB } })
+    expect(key()).toHaveValue('')
+    expect(url()).toHaveValue(b.base_url)
+    expect(pick().outerHTML).not.toContain('unsaved-fixture')
+    fireEvent.click(screen.getByText('保存模型与搜索设置'))
+    await waitFor(() => expect(props.onSettingsUpdated).toHaveBeenCalledWith(second))
+    expect(api.mock.calls[0][1].body.model).toMatchObject({ api_key: null, name: b.model, base_url: b.base_url })
+    expect(api.mock.calls[0][1].body.search.use_model_key).toBe(false)
+    view.rerender(<AiSettingsTab {...props} settings={second} />)
+    expect(pick()).toHaveValue(idB)
+    expect(pick().selectedOptions[0]).toHaveTextContent(b.base_url)
+    view.unmount()
+    const reopened = render(<AiSettingsTab {...props} settings={second} />)
+    expect(pick()).toHaveValue(idB)
+    fireEvent.change(pick(), { target: { value: idA } })
+    fireEvent.click(screen.getByText('保存模型与搜索设置'))
+    await waitFor(() => expect(props.onSettingsUpdated).toHaveBeenCalledTimes(2))
+    reopened.rerender(<AiSettingsTab {...props} settings={{ ...first, revision: 3 }} />)
+    expect(pick()).toHaveValue(idA)
+    expect(url()).toHaveValue(a.base_url)
+    fireEvent.change(pick(), { target: { value: '' } })
+    reopened.rerender(<AiSettingsTab {...props} settings={{ ...first, revision: 3 }} />)
+    expect(pick()).toHaveValue(idA)
+    expect(url()).toHaveValue(a.base_url)
+  })
+
+  it('starts a distinct empty draft, matches edits by endpoint, and preserves explicit key removal on rename', async () => {
+    const api = vi.fn().mockResolvedValue(second)
+    render(<AiSettingsTab api={api} isOwner settings={first} onSettingsUpdated={vi.fn()} onReload={vi.fn()} />)
+    const id = pick().value
+    fireEvent.change(pick(), { target: { value: '' } })
+    expect(pick()).toHaveValue('')
+    expect(screen.getByLabelText('模型名称')).toHaveValue('')
+    expect(url()).toHaveValue('')
+    fireEvent.change(screen.getByLabelText('模型名称'), { target: { value: a.name } })
+    fireEvent.change(url(), { target: { value: 'https://GATEWAY.invalid/A/chat/completions/' } })
+    expect(pick()).toHaveValue('')
+    fireEvent.change(url(), { target: { value: 'https://GATEWAY.invalid/a/chat/completions/' } })
+    expect(pick()).toHaveValue(id)
+    fireEvent.click(screen.getAllByText('清除已存密钥')[0])
+    fireEvent.change(screen.getByLabelText('模型名称'), { target: { value: '新名字' } })
+    expect(pick()).toHaveValue('')
+    fireEvent.click(screen.getByText('保存模型与搜索设置'))
+    await waitFor(() => expect(api).toHaveBeenCalledOnce())
+    expect(api.mock.calls[0][1].body.model.clear_api_key).toBe(true)
+  })
+})
+
 describe('meeting model consent', () => {
   const a = { recipient_id: 'a'.repeat(64), name: '示例模型', base_url: 'https://model.invalid/v1' }
   const b = { ...a, recipient_id: 'b'.repeat(64) }
@@ -221,6 +316,7 @@ describe('meeting model consent', () => {
     const view = render(<PermissionsDialog {...props} recipient={a} />)
     const model = screen.getByLabelText('允许转写发送到文字模型')
     expect(model).toBeChecked()
+    expect(screen.getByText(/会后自动生成纪要/)).toBeVisible()
     view.rerender(<PermissionsDialog {...props} recipient={b} />)
     expect(model).not.toBeChecked()
     expect(screen.getByLabelText('允许使用搜索服务')).toBeDisabled()
@@ -239,9 +335,13 @@ describe('meeting model consent', () => {
     const view = render(<StartMeetingDialog {...props} recipient={a} />)
     const checkbox = screen.getByLabelText(/允许本场转写发送到文字模型/)
     expect(checkbox).not.toBeChecked()
+    expect(screen.getByText(/会后自动生成纪要/)).toBeVisible()
     fireEvent.click(checkbox)
     view.rerender(<StartMeetingDialog {...props} recipient={b} />)
     expect(checkbox).not.toBeChecked()
+    view.rerender(<StartMeetingDialog {...props} recipient={a} />)
+    expect(checkbox).not.toBeChecked()
+    view.rerender(<StartMeetingDialog {...props} recipient={b} />)
     fireEvent.click(checkbox)
     fireEvent.click(screen.getByText('创建会议'))
     await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
@@ -256,6 +356,7 @@ describe('meeting model consent', () => {
     const view = render(<ImportAudioDialog {...props} recipient={a} />)
     const checkbox = screen.getByLabelText(/允许本场转写发送到文字模型/)
     const search = screen.getByLabelText(/允许自动检索公开资料/)
+    expect(screen.getByText(/并自动生成纪要/)).toBeVisible()
     expect(search).toBeDisabled()
     fireEvent.click(checkbox)
     fireEvent.click(search)
@@ -267,6 +368,45 @@ describe('meeting model consent', () => {
     await waitFor(() => expect(onImport).toHaveBeenCalledWith(expect.objectContaining({
       modelRecipient: b.recipient_id, allowModel: true, allowSearch: false,
     })))
+  })
+
+  it.each(['summary', 'files'] as const)('requires a current grant and a separate retry on the %s tab', (meetingTab) => {
+    const snapshot: MeetingSnapshot = {
+      meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real',
+        summary: { state: 'permission_revoked', error: 'permission_revoked' },
+        permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+      capabilities: { model_consent: b, model_enabled: true }, segments: [], questions: [], documents: [],
+    }
+    const props = buildMeetingViewProps(snapshot, null, { meetingTab })
+    const view = render(<MeetingView {...props} />)
+    expect(screen.queryByText(/permission_revoked|等待生成|会自动整理纪要/)).toBeNull()
+    expect(screen.queryByText('重新生成')).toBeNull()
+    fireEvent.click(screen.getByText('确认本场授权'))
+    expect(props.onOpenPermissionsDialog).toHaveBeenCalledOnce()
+    const fresh = { ...snapshot, capabilities: { model_consent: a, model_enabled: true } }
+    view.rerender(<MeetingView {...props} snapshot={fresh} />)
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    expect(screen.getByText(/请手动重试/)).toBeVisible()
+    fireEvent.click(screen.getByText('重试生成纪要'))
+    expect(props.onRegenerateSummary).toHaveBeenCalledWith(false)
+    view.rerender(<MeetingView {...props} snapshot={fresh} isOwner={false} />)
+    expect(screen.queryByText('重试生成纪要')).toBeNull()
+  })
+
+  it('keeps an existing summary readable after an interrupted update and never assumes a missing receipt', () => {
+    const props = buildMeetingViewProps({
+      meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real',
+        summary: { state: 'completed', error: 'permission_revoked' },
+        permissions: { model: true, search: false, auto_search: false } },
+      capabilities: { model_enabled: false }, segments: [], questions: [], documents: [],
+    }, null, { meetingTab: 'summary', summaryContent: '合成纪要正文' })
+    render(<MeetingView {...props} />)
+    expect(screen.getByText(/上次更新因授权变更而停止/)).toBeVisible()
+    expect(screen.getByText('合成纪要正文')).toBeVisible()
+    expect(screen.queryByText('重试生成纪要')).toBeNull()
+    fireEvent.click(screen.getByText('设置文字模型'))
+    expect(props.onOpenSettings).toHaveBeenCalledOnce()
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
   })
 
   it('offers renewed approval from an ended meeting while preserving its files', () => {

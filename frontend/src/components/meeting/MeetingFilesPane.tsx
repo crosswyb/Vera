@@ -10,20 +10,23 @@ import {
   Pencil,
   Play,
   RefreshCw,
-  RotateCcw,
 } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
-import type { MeetingRecord } from '../../lib/types'
+import { SummaryAction } from './SummaryAction'
+import type { CapabilitiesInfo, MeetingRecord } from '../../lib/types'
 import {
   formatBytes,
   meetingDurationText,
   SPEECH_SOURCE_LABELS,
-  summaryFailureReason,
+  summaryPresentation,
 } from '../../lib/format'
 
 export interface MeetingFilesPaneProps {
   localApi?: LocalApi
   meeting: MeetingRecord
+  capabilities?: CapabilitiesInfo
+  onOpenPermissions?: () => void
+  onOpenSettings?: () => void
   isOwner: boolean
   nativeAvailable: boolean
   previewKind: 'transcript' | 'summary' | null
@@ -47,6 +50,9 @@ export interface MeetingFilesPaneProps {
 export function MeetingFilesPane({
   localApi,
   meeting,
+  capabilities,
+  onOpenPermissions,
+  onOpenSettings,
   isOwner,
   nativeAvailable,
   previewKind,
@@ -67,7 +73,6 @@ export function MeetingFilesPane({
   onOpenSummaryFeedback,
 }: MeetingFilesPaneProps) {
   const [merging, setMerging] = useState(false)
-  const [regenerating, setRegenerating] = useState(false)
   const [retryingArchive, setRetryingArchive] = useState(false)
 
   const recordings = meeting.recordings ?? []
@@ -78,7 +83,7 @@ export function MeetingFilesPane({
     merged?.state !== 'saved' &&
     merged?.state !== 'merging' &&
     (merged?.can_merge || savedRecordings.length >= 2)
-  const summaryFailure = summaryFailureReason(meeting.summary)
+  const summary = summaryPresentation(meeting, capabilities)
 
   const handleMerge = async () => {
     setMerging(true)
@@ -88,17 +93,6 @@ export function MeetingFilesPane({
       // Parent displays toast feedback
     } finally {
       setMerging(false)
-    }
-  }
-
-  const handleRegenerate = async (regen: boolean) => {
-    setRegenerating(true)
-    try {
-      await onRegenerateSummary(regen)
-    } catch {
-      // Parent displays toast feedback
-    } finally {
-      setRegenerating(false)
     }
   }
 
@@ -174,12 +168,12 @@ export function MeetingFilesPane({
               <span className="text-[14px] font-semibold text-[var(--text)]">会议纪要</span>
             </div>
             <span className="text-[11.5px] text-[var(--muted)]">
-              {meeting.summary?.state || meeting.summary_state || '待生成'}
+              {summary.label}
             </span>
           </div>
-          {summaryFailure && (
+          {summary.message && (
             <p className="text-[12px] text-[var(--danger)] bg-[var(--danger-bg)] rounded-lg px-2.5 py-1.5">
-              {summaryFailure}
+              {summary.message}
             </p>
           )}
           <div className="flex flex-wrap gap-2 pt-1">
@@ -214,15 +208,14 @@ export function MeetingFilesPane({
                 反馈写法
               </button>
             )}
-            <button
-              type="button"
-              disabled={regenerating}
-              onClick={() => void handleRegenerate(true)}
-              className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
-            >
-              <RotateCcw className="w-3 h-3" />
-              {regenerating ? '生成中…' : '重新生成'}
-            </button>
+            {isOwner && (
+              <SummaryAction
+                action={summary.action}
+                onOpenSettings={onOpenSettings}
+                onOpenPermissions={onOpenPermissions}
+                onGenerate={onRegenerateSummary}
+              />
+            )}
           </div>
         </div>
 

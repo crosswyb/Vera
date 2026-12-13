@@ -1,5 +1,20 @@
 import React, { useEffect, useState } from 'react'
-import type { ServiceSettingsResponse } from '../../lib/types'
+import type { ModelProfileOption, ServiceSettingsResponse } from '../../lib/types'
+
+// Match ModelService.profile_key for compatible endpoints. The service moves
+// the active profile to the first row after each save. Never use a row index,
+// credential or recipient grant as the identity of a settings option.
+function profileKey(profile: ModelProfileOption): string {
+  const name = (profile.name || profile.model || '').trim()
+  if (!name || (profile.provider && profile.provider !== 'openai_compatible')) return ''
+  const address = (profile.base_url || '').trim()
+  const parts = /^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?$/i.exec(address)
+  if (!parts) return ''
+  // Mirror normalize_base_url without resolving path segments, removing
+  // explicit ports, or folding tenant path case as a browser URL might do.
+  const path = (parts[2] || '').replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
+  return JSON.stringify(['openai_compatible', parts[1].toLowerCase() + path, name])
+}
 
 export interface AiSettingsTabProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
@@ -19,14 +34,19 @@ export function AiSettingsTab({
   const editable = Boolean(isOwner && settings?.editable)
   const model = settings?.model
   const search = settings?.search
-  const profiles = settings?.model_profiles ?? []
+  const profiles = new Map<string, ModelProfileOption>()
+  const saved = settings?.model_profiles ?? []
+  const compatible = model?.provider === 'openai_compatible' ? [model, ...saved] : saved
+  for (const profile of compatible) {
+    const id = profileKey(profile)
+    if (id && !profiles.has(id)) profiles.set(id, profile)
+  }
 
   // Model state
   const [modelEnabled, setModelEnabled] = useState(Boolean(model?.enabled))
   const [modelProvider, setModelProvider] = useState(model?.provider || 'deepseek')
   const [deepseekModel, setDeepseekModel] = useState(model?.name || model?.model || 'deepseek-flash')
   const [customModelName, setCustomModelName] = useState(model?.name || model?.model || '')
-  const [selectedProfileIdx, setSelectedProfileIdx] = useState('')
   const [modelUrl, setModelUrl] = useState(model?.base_url || 'https://api.deepseek.com')
   const [modelKey, setModelKey] = useState('')
   const [clearModelKey, setClearModelKey] = useState(false)
@@ -41,6 +61,12 @@ export function AiSettingsTab({
   const [jsonMode, setJsonMode] = useState(model?.json_mode ?? true)
   const [thinking, setThinking] = useState(model?.thinking === 'enabled')
 
+  const profileId = profileKey({ provider: modelProvider, name: customModelName, base_url: modelUrl })
+  const selectedProfile = profiles.get(profileId)
+  const modelKeySaved = modelProvider === 'openai_compatible'
+    ? selectedProfile?.api_key_configured
+    : model?.api_key_configured
+
   // Search state
   const [searchEnabled, setSearchEnabled] = useState(Boolean(search?.enabled))
   const [searchProvider, setSearchProvider] = useState(search?.provider || 'deepseek')
@@ -48,6 +74,8 @@ export function AiSettingsTab({
   const [searchSharedKey, setSearchSharedKey] = useState(
     search?.use_model_key ?? search?.shared_key ?? true,
   )
+  const canShareKey = modelProvider === 'deepseek' && searchProvider === 'deepseek'
+  const useSharedKey = canShareKey && searchSharedKey
   const [searchKey, setSearchKey] = useState('')
   const [clearSearchKey, setClearSearchKey] = useState(false)
 
@@ -84,24 +112,20 @@ export function AiSettingsTab({
     setSearchSharedKey(s?.use_model_key ?? s?.shared_key ?? true)
     setSearchKey('')
     setClearSearchKey(false)
-  }, [settings?.revision])
+  }, [settings])
 
-  // Preserve clearModelKey when editing custom model name (explicit invariant from legacy tests!)
-  const handleCustomModelNameChange = (value: string) => {
-    setCustomModelName(value)
-    const matchIdx = profiles.findIndex((p) => (p.name || p.model) === value && p.base_url === modelUrl)
-    setSelectedProfileIdx(matchIdx >= 0 ? String(matchIdx) : '')
+  const resetKeyDraft = () => {
+    setModelKey('')
+    setClearModelKey(false)
+    setModelTestMsg('')
   }
 
-  const handleProfileChange = (idxStr: string) => {
-    setSelectedProfileIdx(idxStr)
-    if (!idxStr) return
-    const prof = profiles[Number(idxStr)]
-    if (!prof) return
-    const profName = prof.name || prof.model
-    if (profName) setCustomModelName(profName)
-    if (prof.base_url) setModelUrl(prof.base_url)
-    setClearModelKey(false)
+  const handleProfileChange = (id: string) => {
+    const profile = profiles.get(id)
+    if (id && !profile) return
+    setCustomModelName(profile?.name || profile?.model || '')
+    setModelUrl(profile?.base_url || '')
+    resetKeyDraft()
   }
 
   const buildPayload = () => ({
@@ -126,7 +150,7 @@ export function AiSettingsTab({
       enabled: searchEnabled,
       provider: searchProvider,
       base_url: searchUrl.trim(),
-      use_model_key: searchSharedKey,
+      use_model_key: useSharedKey,
       api_key: searchKey.trim() || null,
       clear_api_key: clearSearchKey,
     },
@@ -218,7 +242,11 @@ export function AiSettingsTab({
               id="service-model-provider"
               disabled={!editable}
               value={modelProvider}
-              onChange={(e) => setModelProvider(e.target.value)}
+              onChange={(e) => {
+                setModelProvider(e.target.value)
+                resetKeyDraft()
+                setSearchSharedKey(false)
+              }}
               className="vera-select w-full"
             >
               <option value="deepseek">DeepSeek（推荐）</option>
@@ -244,7 +272,7 @@ export function AiSettingsTab({
             </div>
           ) : (
             <>
-              {profiles.length > 0 && (
+              {profiles.size > 0 && (
                 <div className="space-y-1">
                   <label htmlFor="service-model-profile" className="text-[12.5px] text-[var(--body-ink)]">
                     已保存的兼容接口
@@ -252,14 +280,14 @@ export function AiSettingsTab({
                   <select
                     id="service-model-profile"
                     disabled={!editable}
-                    value={selectedProfileIdx}
+                    value={selectedProfile ? profileId : ''}
                     onChange={(e) => handleProfileChange(e.target.value)}
                     className="vera-select w-full"
                   >
                     <option value="">新建配置</option>
-                    {profiles.map((p, idx) => (
-                      <option key={idx} value={String(idx)}>
-                        {p.name || p.model || `配置 ${idx + 1}`}
+                    {Array.from(profiles, ([id, profile]) => (
+                      <option key={id} value={id}>
+                        {profile.name || profile.model} · {profile.base_url}
                       </option>
                     ))}
                   </select>
@@ -273,7 +301,7 @@ export function AiSettingsTab({
                   id="service-model-name"
                   disabled={!editable}
                   value={customModelName}
-                  onChange={(e) => handleCustomModelNameChange(e.target.value)}
+                  onChange={(e) => setCustomModelName(e.target.value)}
                   placeholder="填写服务商提供的模型 ID"
                   className="vera-field"
                 />
@@ -291,7 +319,10 @@ export function AiSettingsTab({
               required
               disabled={!editable}
               value={modelUrl}
-              onChange={(e) => setModelUrl(e.target.value)}
+              onChange={(e) => {
+                setModelUrl(e.target.value)
+                resetKeyDraft()
+              }}
               placeholder="https://api.deepseek.com/v1"
               className="vera-field"
             />
@@ -303,12 +334,12 @@ export function AiSettingsTab({
             <label htmlFor="service-model-key" className="text-[var(--body-ink)]">
               API Key{' '}
               <span className="text-[var(--muted)]">
-                ({clearModelKey ? '将清除' : model?.api_key_configured ? '已保存' : '未配置'})
+                ({clearModelKey ? '将清除' : modelKeySaved ? '已保存' : '未配置'})
               </span>
             </label>
             <button
               type="button"
-              disabled={!editable || !model?.api_key_configured || clearModelKey}
+              disabled={!editable || !modelKeySaved || clearModelKey}
               onClick={() => {
                 setClearModelKey(true)
                 setModelKey('')
@@ -327,7 +358,7 @@ export function AiSettingsTab({
               setModelKey(e.target.value)
               setClearModelKey(false)
             }}
-            placeholder={model?.api_key_configured ? '留空保留密钥' : '填写密钥'}
+            placeholder={modelKeySaved ? '留空保留密钥' : '填写密钥'}
             className="vera-field"
           />
         </div>
@@ -493,7 +524,12 @@ export function AiSettingsTab({
               id="service-search-provider"
               disabled={!editable}
               value={searchProvider}
-              onChange={(e) => setSearchProvider(e.target.value)}
+              onChange={(e) => {
+                setSearchProvider(e.target.value)
+                setSearchSharedKey(false)
+                setSearchKey('')
+                setClearSearchKey(false)
+              }}
               className="vera-select w-full"
             >
               <option value="deepseek">DeepSeek Search</option>
@@ -522,15 +558,15 @@ export function AiSettingsTab({
             <input
               type="checkbox"
               className="mac-checkbox"
-              disabled={!editable}
-              checked={searchSharedKey}
+              disabled={!editable || !canShareKey}
+              checked={useSharedKey}
               onChange={(e) => setSearchSharedKey(e.target.checked)}
             />
             复用文字模型的 DeepSeek 密钥
           </label>
         )}
 
-        {!(searchProvider === 'deepseek' && searchSharedKey) && (
+        {!useSharedKey && (
           <div className="space-y-1">
             <div className="flex items-center justify-between text-[12.5px]">
               <label htmlFor="service-search-key" className="text-[var(--body-ink)]">

@@ -60,17 +60,24 @@ export function GeneralSettingsTab({
 }: GeneralSettingsTabProps) {
   const [outputRoot, setOutputRoot] = useState('正在读取保存位置…')
   const [retentionNote, setRetentionNote] = useState('')
+  const [indexPending, setIndexPending] = useState(false)
   const [archiveBusy, setArchiveBusy] = useState(false)
   const [archiveResult, setArchiveResult] = useState('')
   const loadGenRef = useRef(0)
 
   useEffect(() => {
     const gen = ++loadGenRef.current
+    setIndexPending(false)
     void (async () => {
       try {
-        const res = await api<{ output_root?: string; retention_days?: number }>('/live/v2/storage')
+        const res = await api<{
+          output_root?: string
+          retention_days?: number
+          attachment_index_maintenance_pending?: boolean
+        }>('/live/v2/storage')
         if (loadGenRef.current !== gen) return
         setOutputRoot(res.output_root || '默认会议目录')
+        setIndexPending(res.attachment_index_maintenance_pending === true)
         if (res.retention_days) {
           setRetentionNote(`本地会议记录默认长期保留（归档周期参考：${res.retention_days} 天）。`)
         }
@@ -285,6 +292,12 @@ export function GeneralSettingsTab({
         <p className="text-[12px] text-[var(--muted)]">
           修改后仅新建会议使用此位置，已有会议资料不移动。{retentionNote}
         </p>
+        {isOwner && indexPending && (
+          <div role="status" className="rounded-xl bg-[var(--warning-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--body-ink)]">
+            <p className="font-medium text-[var(--warning)]">本机资料全文索引待维护</p>
+            <p>已移除的资料不会再出现在本场检索结果中。请先结束会议并退出 Vera，再手动维护索引。原始文件、系统快照和备份不会自动删除。</p>
+          </div>
+        )}
       </section>
 
       {/* Recording Archive */}

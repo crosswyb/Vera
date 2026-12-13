@@ -1,4 +1,5 @@
 import type {
+  CapabilitiesInfo,
   DetectionTaskIssue,
   MeetingRecord,
   RecordingInfo,
@@ -345,11 +346,19 @@ export function computeTextDiff(original: string, revised: string): DiffToken[] 
   return merged
 }
 
+function hasStoppedSummary(summary?: MeetingRecord['summary']): boolean {
+  return [summary?.state, summary?.error, summary?.error_code, summary?.failure_reason].includes('permission_revoked')
+}
+
 export function summaryFailureReason(summary?: MeetingRecord['summary']): string {
   if (!summary) return ''
+  if (hasStoppedSummary(summary)) {
+    return summary.state === 'completed' || summary.has_result
+      ? '上次更新因授权变更而停止，已保留原纪要。'
+      : '上次生成因授权变更而停止。'
+  }
   if (summary.failure_reason) return summary.failure_reason
-  if (summary.error) return summary.error
-  const code = summary.error_code
+  const code = summary.error_code || summary.error
   const map: Record<string, string> = {
     model_disabled: '文字模型未启用，无法生成纪要。',
     permission_denied: '本场会议未授权发送转写到文字模型。',
@@ -357,7 +366,7 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
     timeout: '生成纪要等待模型超时，可重试。',
     invalid_output: '模型返回的纪要格式不符合契约，可重试生成。',
   }
-  return (code && map[code]) || ''
+  return (code && map[code]) || (summary.error && !/^[a-z_]+$/i.test(summary.error) ? summary.error : '')
 }
 
 export function summaryStateLabel(state?: string): string {
@@ -373,9 +382,43 @@ export function summaryStateLabel(state?: string): string {
     error: '纪要整理异常，可重试生成',
     empty: '随会议进展整理，支持逐段修订',
     idle: '随会议进展整理，支持逐段修订',
-    pending: '随会议进展整理，支持逐段修订',
+    pending: '等待生成会议纪要…',
+    permission_revoked: '纪要生成已停止',
+    outcome_unknown: '上次生成结果未知，未自动重试',
+    local_only: '仅保留本地记录',
   }
   return (state && map[state]) || '随会议进展整理，支持逐段修订'
+}
+
+// The archived error describes the previous attempt, not the current grant.
+// Both the summary tab and the file card must use the live, scoped receipt.
+export function summaryPresentation(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
+  const state = meeting.summary?.state || meeting.summary_state
+  const failure = summaryFailureReason(meeting.summary)
+  const existing = state === 'completed' || state === 'ready' || state === 'done' || meeting.summary?.has_result
+  const stopped = state === 'permission_revoked' || hasStoppedSummary(meeting.summary)
+  const pending = ['queued', 'pending', 'running', 'generating', 'updating'].includes(state ?? '')
+  const grant = meeting.permissions
+  const recipient = capabilities?.model_consent?.recipient_id
+  const needsSettings = !capabilities?.model_enabled || !recipient
+  const allowed = meeting.data_scope === 'synthetic' ||
+    (!needsSettings && grant?.model && !grant.model_recipient_changed && grant.model_recipient === recipient)
+
+  if (!allowed) {
+    const instruction = needsSettings
+      ? '请先在设置中确认文字模型。'
+      : '请先确认本场文字模型授权。'
+    return {
+      label: existing ? '已保留原纪要' : stopped || pending ? '纪要生成已停止' : '尚未启用自动纪要',
+      message: failure + instruction,
+      action: needsSettings ? 'settings' : 'authorize',
+    } as const
+  }
+  return {
+    label: stopped && existing ? '已保留原纪要' : summaryStateLabel(state),
+    message: stopped ? (failure || '上次生成已停止。') + '请手动重试，系统不会自动重新发送。' : failure,
+    action: meeting.state !== 'ended' || pending ? null : stopped ? 'retry' : 'generate',
+  } as const
 }
 
 export function questionStateLabel(state?: string): string {
