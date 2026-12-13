@@ -13,6 +13,8 @@ from pathlib import Path
 from pypdf import PdfReader
 
 from live.store import LiveError
+from live.reference_pdf_worker import (MAX_PDF_CHARS, MAX_PDF_CHUNKS, MAX_PDF_PAGE_CHARS,
+                                       MAX_PDF_PAGES, parse_pdf_isolated)
 
 SUPPORTED_EXTENSIONS = {".pdf", ".pptx", ".docx", ".md", ".markdown", ".txt", ".html", ".htm"}
 MAX_FILE_BYTES = 25 * 1024 * 1024
@@ -138,31 +140,48 @@ def _normalize_cjk_pdf_text(text):
 
 
 def parse_pdf(raw_bytes):
+    """Extract within the private reference subprocess. Public callers use parse_pdf_isolated."""
+    from pypdf.errors import LimitReachedError
+
     # Avoid logging the beginning of an unrelated file through PDF-reader warnings.
     if not raw_bytes.startswith(b"%PDF-"):
         return ParsedDocument("pdf", 0, [], status="failed", warning="文件不是有效的 PDF")
     try:
         reader = PdfReader(io.BytesIO(raw_bytes))
+    except (LimitReachedError, MemoryError):
+        raise
     except Exception:
         return ParsedDocument("pdf", 0, [], status="failed", warning="PDF 文件损坏或格式不受支持，无法提取文字")
     if reader.is_encrypted:
         try:
             decrypted = reader.decrypt("")
             if not decrypted:
-                return ParsedDocument("pdf", len(reader.pages), [], status="failed", warning="PDF 已加密，暂不支持直接提取文字")
+                return ParsedDocument("pdf", 0, [], status="failed", warning="PDF 已加密，暂不支持直接提取文字")
+        except (LimitReachedError, MemoryError):
+            raise
         except Exception:
             return ParsedDocument("pdf", 0, [], status="failed", warning="PDF 已加密，暂不支持直接提取文字")
     try:
         page_count = len(reader.pages)
+    except (LimitReachedError, MemoryError):
+        raise
     except Exception:
         return ParsedDocument("pdf", 0, [], status="failed", warning="PDF 页表损坏，无法提取文字")
+    if page_count > MAX_PDF_PAGES:
+        raise LiveError("PDF 页数超出安全限制，请拆分导入。", 413)
     chunks = []
+    extracted_chars = 0
     unreadable, suspect = [], []
     for page_no, page in enumerate(reader.pages, start=1):
         try:
             text = page.extract_text() or ""
+        except (LimitReachedError, MemoryError):
+            raise
         except Exception:
             text = ""
+        extracted_chars += len(text)
+        if len(text) > MAX_PDF_PAGE_CHARS or extracted_chars > MAX_PDF_CHARS:
+            raise LiveError("PDF 提取文字超出安全限制，请拆分导入。", 413)
         cleaned = _normalize_cjk_pdf_text(text)
         if not cleaned:
             unreadable.append(page_no)
@@ -171,6 +190,8 @@ def parse_pdf(raw_bytes):
             suspect.append(page_no)
             cleaned = cleaned.replace("\x00", "\ufffd")
         for piece in _split_text_bounded(cleaned):
+            if len(chunks) >= MAX_PDF_CHUNKS:
+                raise LiveError("PDF 片段数超出安全限制，请拆分导入。", 413)
             chunks.append(ParsedChunk(
                 chunk_index=len(chunks),
                 chunk_id=f"c-{len(chunks):04d}",
@@ -610,7 +631,7 @@ def parse_reference_document(file_name, raw_bytes):
     if suffix in {".html", ".htm"}:
         return parse_html(raw_bytes)
     if suffix == ".pdf":
-        return parse_pdf(raw_bytes)
+        return parse_pdf_isolated(raw_bytes)
     if suffix == ".pptx":
         return parse_pptx(raw_bytes)
     if suffix == ".docx":

@@ -138,9 +138,29 @@ class LiveStore:
             db.execute("ALTER TABLE wb_local_material ADD COLUMN extraction_note TEXT NOT NULL DEFAULT ''")
             db.execute("""UPDATE wb_local_material SET extraction_note='旧版资料未记录逐页提取情况，仅检索已提取的文字。'
                           WHERE lower(file_name) LIKE '%.pdf'""")
+        LiveStore.init_local_material_maintenance(db)
         db.execute("""CREATE VIRTUAL TABLE IF NOT EXISTS wb_local_passage USING fts5(
             meeting_id UNINDEXED, doc_id UNINDEXED, chunk_id UNINDEXED, ordinal UNINDEXED,
             locator_label UNINDEXED, text, tokenize='trigram')""")
+
+    @staticmethod
+    def init_local_material_maintenance(db):
+        # The marker contains only generations, not names or reference content.
+        # An existing FTS table may have historical deleted postings even when
+        # there are no logical attachment rows left; mark it on first upgrade.
+        had_index = bool(db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
+        ).fetchone())
+        db.execute("""CREATE TABLE IF NOT EXISTS wb_local_material_maintenance(
+            id INTEGER PRIMARY KEY CHECK(id=1), generation INTEGER NOT NULL,
+            maintained_generation INTEGER NOT NULL)""")
+        db.execute("INSERT OR IGNORE INTO wb_local_material_maintenance VALUES(1,?,0)", (int(had_index),))
+
+    @staticmethod
+    def local_material_maintenance_pending(db):
+        row = db.execute("""SELECT generation,maintained_generation
+                            FROM wb_local_material_maintenance WHERE id=1""").fetchone()
+        return bool(row and row[0] > row[1])
 
     @staticmethod
     def _init_derived_schema(db):

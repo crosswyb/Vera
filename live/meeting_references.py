@@ -34,6 +34,8 @@ def remove_materials(db, mid, doc_id=None):
         where, params = "meeting_id=? AND doc_id=?", (mid, doc_id)
     db.execute("DELETE FROM wb_local_passage WHERE " + where, params)
     deleted = db.execute("DELETE FROM wb_local_material WHERE " + where, params)
+    if deleted.rowcount:
+        db.execute("UPDATE wb_local_material_maintenance SET generation=generation+1 WHERE id=1")
     if doc_id is not None:
         require(deleted.rowcount == 1, "资料已移除或不属于本场会议", 404)
 
@@ -131,4 +133,5 @@ class MeetingReferences:
         with self.store.transaction() as db:
             self._owner(db, principal, mid)
             remove_materials(db, mid, doc_id)
-        return {"deleted": True}
+        # Logical removal is immediate; derived-index maintenance is separate.
+        return {"deleted": True, "attachment_index_maintenance_pending": True}

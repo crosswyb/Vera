@@ -46,7 +46,8 @@ class MeetingStorage:
     def storage(self, principal):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"owner"})
-            return self.store._get(db, "wb_storage", "default")
+            return {**self.store._get(db, "wb_storage", "default"),
+                    "attachment_index_maintenance_pending": self.store.local_material_maintenance_pending(db)}
 
     def set_storage(self, principal, value):
         require(isinstance(value, dict) and set(value) == {"output_root"}, "请提供会议保存目录 output_root", 400)

@@ -82,6 +82,33 @@ class LocalMaterialsTests(unittest.TestCase):
         for sink in sinks:
             sink.assert_not_called()
 
+    def test_attachment_index_maintenance_keeps_live_passages_and_pending_is_durable(self):
+        from filelock import FileLock
+
+        from live.workbench_cli import maintain_local_material_index
+
+        removed = self.attach()
+        kept = self.request("POST", self.url, 201,
+                            data={"file": (io.BytesIO(b"Retained passage."), "retained.txt")})
+        self.assertFalse(self.request("GET", "/live/v2/storage")["attachment_index_maintenance_pending"])
+        deleted = self.request("DELETE", self.url + "/" + removed["doc_id"], json={})
+        self.assertTrue(deleted["attachment_index_maintenance_pending"])
+        self.assertEqual(maintain_local_material_index(self.path, dry_run=True)["state"], "pending")
+        with FileLock(str(self.path) + ".workbench-runtime.lock", timeout=0):
+            with self.assertRaises(SystemExit):
+                maintain_local_material_index(self.path)
+        self.assertEqual(maintain_local_material_index(self.path)["state"], "active_meeting")
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", self.mid)
+            self.store._put(db, "wb_meeting", self.mid, {**meeting, "state": "ended"})
+        self.store.close()
+        self.assertEqual(maintain_local_material_index(self.path)["state"], "maintained")
+        self.assertEqual(maintain_local_material_index(self.path, dry_run=True)["state"], "not_needed")
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("SELECT doc_id FROM wb_local_material").fetchone()[0], kept["doc_id"])
+            matches = db.execute("SELECT doc_id FROM wb_local_passage WHERE text MATCH ?", ('"Retained"',)).fetchall()
+        self.assertEqual([row[0] for row in matches], [kept["doc_id"]])
+
     def test_cross_meeting_role_and_request_boundaries(self):
         doc = self.attach()
         self.attach(409)

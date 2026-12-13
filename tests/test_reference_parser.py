@@ -3,6 +3,7 @@
 import io
 import unittest
 import zipfile
+from unittest.mock import patch
 
 from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
@@ -127,6 +128,26 @@ def _make_text_pdf(pages):
 
 
 class MeetingReferencesTests(unittest.TestCase):
+    def test_isolated_pdf_time_limit_releases_worker_slot(self):
+        doc = _make_text_pdf(["Reference test."])
+        with patch("live.reference_pdf_worker.PDF_WALL_SECONDS", 0):
+            with self.assertRaises(LiveError) as caught:
+                parse_reference_document("sample.pdf", doc)
+        self.assertEqual(caught.exception.status, 413)
+        self.assertEqual(parse_reference_document("sample.pdf", doc).chunks[0].text, "Reference test.")
+
+    def test_isolated_pdf_page_cap_rejects_ordinary_overlong_document(self):
+        from live.reference_pdf_worker import MAX_PDF_PAGES
+
+        writer = PdfWriter()
+        for _ in range(MAX_PDF_PAGES + 1):
+            writer.add_blank_page(width=200, height=200)
+        buffer = io.BytesIO()
+        writer.write(buffer)
+        with self.assertRaises(LiveError) as caught:
+            parse_reference_document("sample.pdf", buffer.getvalue())
+        self.assertEqual(caught.exception.status, 413)
+
     def test_parsers_cover_pdf_pptx_docx_markdown_and_failed_three_states(self):
         pdf_doc = parse_reference_document("plan.pdf", _make_text_pdf([
             "Alpha deployment budget is 1200 USD.",
