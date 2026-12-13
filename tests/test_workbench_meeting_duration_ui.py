@@ -19,7 +19,7 @@ class WorkbenchMeetingDurationUITests(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(ROOT / "frontend"), "test", "--", "-t", "Meeting duration helpers"],
+                [pnpm, "--dir", str(ROOT / "frontend"), "test", "-t", "Meeting duration helpers"],
                 capture_output=True,
                 text=True,
                 timeout=60,

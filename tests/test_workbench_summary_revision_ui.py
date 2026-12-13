@@ -19,7 +19,7 @@ class SummaryRevisionUITests(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(ROOT / "frontend"), "test", "--", "-t", "SummaryRevisionDialog"],
+                [pnpm, "--dir", str(ROOT / "frontend"), "test", "-t", "SummaryRevisionDialog"],
                 capture_output=True,
                 text=True,
                 timeout=60,

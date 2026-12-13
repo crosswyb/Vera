@@ -377,7 +377,7 @@ class MergedMeetingAudioTest(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(root / "frontend"), "test", "--", "-t", "MeetingFilesPane"],
+                [pnpm, "--dir", str(root / "frontend"), "test", "-t", "MeetingFilesPane"],
                 capture_output=True,
                 text=True,
                 timeout=60,

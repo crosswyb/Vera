@@ -26,7 +26,7 @@ class AskUIRegressionTests(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(ROOT / "frontend"), "test", "--", "-t", "fences late 401 responses"],
+                [pnpm, "--dir", str(ROOT / "frontend"), "test", "-t", "fences late 401 responses"],
                 capture_output=True,
                 text=True,
                 timeout=60,

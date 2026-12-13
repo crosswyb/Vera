@@ -18,7 +18,7 @@ class WorkbenchUpdatesUITests(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(ROOT / "frontend"), "test", "--", "-t", "describes all native update states"],
+                [pnpm, "--dir", str(ROOT / "frontend"), "test", "-t", "describes all native update states"],
                 capture_output=True,
                 text=True,
                 timeout=60,

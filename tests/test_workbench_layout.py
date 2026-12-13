@@ -21,7 +21,7 @@ class WorkbenchLayoutTests(unittest.TestCase):
         pnpm = shutil.which("pnpm")
         if pnpm:
             proc = subprocess.run(
-                [pnpm, "--dir", str(ROOT / "frontend"), "test", "--", "-t", "respects native preference defaults"],
+                [pnpm, "--dir", str(ROOT / "frontend"), "test", "-t", "respects native preference defaults"],
                 capture_output=True,
                 text=True,
                 timeout=60,
