@@ -128,10 +128,13 @@ class M3DetectionPrecisionTest(unittest.TestCase):
             }).extensions["workbench"]
             members = wb.store.seed(fixture=True)["members"]
             owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            config = ModelService(provider="deepseek", api_key="synthetic-triage")
+            wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": config})
+            wb.meeting_ask.sync_recipient()
             mid = wb.create(owner, NewMeeting(title="门控验证", data_scope="real", permissions=MeetingPermissions(model=True)))["id"]
             wb.utterance(owner, mid, Utterance(segment_id="s1", text="好的好的，那我们继续看下一页。"))
             work = wb.coordinator_work(agent, lane="realtime")
-            model = TextModel(ModelBudget(root / "u.sqlite3", limit="unlimited"), ModelService(provider="deepseek", api_key="k"))
+            model = TextModel(ModelBudget(root / "u.sqlite3", limit="unlimited"), config)
             model.call = Mock(return_value={"has_signal": False, "has_in_meeting_answer": False, "candidate_quote_ids": []})
             model.decisions = Mock(side_effect=AssertionError("decisions should not be called when triage rejects chatter"))
             runtime = WorkbenchRuntime(wb, model=model)

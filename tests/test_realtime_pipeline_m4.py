@@ -1,5 +1,6 @@
 """Tests for M4 answer quality: multi-query search, authority ranking, 2nd-hop recovery, and follow_up_questions."""
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -52,8 +53,8 @@ class M4AnswerQualityTest(unittest.TestCase):
             self.addCleanup(model.close)
 
             calls = []
-            def fake_post(_url, **kwargs):
-                q = kwargs["json"]["query"]
+            def fake_send(prepared, **kwargs):
+                q = json.loads(prepared.body)["query"]
                 calls.append(q)
                 if q == "冷门长尾词 A B C D":
                     return _JSONResponse({"results": []})
@@ -75,7 +76,7 @@ class M4AnswerQualityTest(unittest.TestCase):
                 "uncertainty": [],
                 "evidence_status": "supported",
             }
-            with patch("requests.Session.post", side_effect=fake_post):
+            with patch("requests.Session.send", side_effect=fake_send):
                 result = Researcher(search, model).run(
                     {"id": "m1", "data_scope": "real", "state": "active"},
                     {"title": "冷门长尾词 A B C D", "public_query": "冷门长尾词 A B C D", "evidence_need": "public"},

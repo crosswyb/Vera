@@ -192,7 +192,7 @@ class FailureDiagnosticsTest(unittest.TestCase):
         self.wb.capabilities["debounce_seconds"] = 0
         self.wb.utterance(self.owner, self.mid, Utterance(text="请调研合成方案"))
         work = self.wb.coordinator_work(self.agent)
-        with patch("requests.Session.post", side_effect=requests.ReadTimeout("fixture-secret")):
+        with patch("requests.Session.send", side_effect=requests.ReadTimeout("fixture-secret")):
             self.runtime._coordinate(self.agent, work)
         m = self.wb.snapshot(self.owner, self.mid)["meeting"]
         self.assertEqual(m["coordinator_error_details"]["code"], "read_timeout")

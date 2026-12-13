@@ -218,7 +218,7 @@ class CoordinatorRecoveryTest(unittest.TestCase):
     def test_runtime_timeout_schedules_retry_and_keeps_unread_cursor(self):
         self.say(1)
         work = self.wb.coordinator_work(self.agent)
-        with patch("requests.Session.post", side_effect=requests.ReadTimeout("fixture-secret")) as post:
+        with patch("requests.Session.send", side_effect=requests.ReadTimeout("fixture-secret")) as post:
             self.runtime._coordinate(self.agent, work)
         meeting = self.meeting()
         self.assertEqual(meeting["coordinator_state"], "retry_wait")

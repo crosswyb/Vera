@@ -957,6 +957,9 @@ class Build70EvalFixesTest(unittest.TestCase):
             wb = app.extensions["workbench"]
             members = wb.store.seed(fixture=True)["members"]
             owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            # The retry stub has the same explicit receiver as the granted meeting.
+            wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": model.config})
+            wb.meeting_ask.sync_recipient()
             mid = wb.create(owner, NewMeeting(
                 title="V13 测试", data_scope="real", permissions=MeetingPermissions(model=True)
             ))["id"]
@@ -972,7 +975,7 @@ class Build70EvalFixesTest(unittest.TestCase):
                 "open_questions": [],
             }
             disconnect = OutcomeUnknown(diagnostic={"code": "connection_error", "transport_phase": "waiting_response", "http_status": None})
-            stub_model = Mock()
+            stub_model = Mock(spec=TextModel, config=model.config)
             stub_model.summarize.side_effect = [disconnect, summary_ok]
             runtime = WorkbenchRuntime(wb, model=stub_model)
             runtime.SUMMARY_NETWORK_RETRY_DELAY = 0.0
@@ -991,7 +994,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             wb.control(owner, wb2_mid, "end")
             work2 = wb.summary_work(agent)
             receiving_err = OutcomeUnknown(diagnostic={"code": "connection_interrupted", "transport_phase": "receiving", "http_status": 200})
-            stub_model2 = Mock()
+            stub_model2 = Mock(spec=TextModel, config=model.config)
             stub_model2.summarize.side_effect = receiving_err
             runtime2 = WorkbenchRuntime(wb, model=stub_model2)
             runtime2.SUMMARY_NETWORK_RETRY_DELAY = 0.0
