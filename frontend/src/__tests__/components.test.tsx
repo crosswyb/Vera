@@ -224,6 +224,7 @@ it('shows an owner-only offline maintenance notice only while storage reports pe
   }
   const view = render(<GeneralSettingsTab {...props} />)
   expect(await screen.findByText('本机资料全文索引待维护')).toBeVisible()
+  expect(screen.getByText(/默认工作区会在下次空闲启动时尝试整理小型索引/)).toBeVisible()
   expect(screen.getByText(/原始文件、系统快照和备份不会自动删除/)).toBeVisible()
   expect(screen.queryByRole('button', { name: /维护索引/ })).toBeNull()
   view.rerender(<GeneralSettingsTab {...props} isOwner={false} />)

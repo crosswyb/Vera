@@ -295,7 +295,7 @@ export function GeneralSettingsTab({
         {isOwner && indexPending && (
           <div role="status" className="rounded-xl bg-[var(--warning-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--body-ink)]">
             <p className="font-medium text-[var(--warning)]">本机资料全文索引待维护</p>
-            <p>已移除的资料不会再出现在本场检索结果中。请先结束会议并退出 Vera，再手动维护索引。原始文件、系统快照和备份不会自动删除。</p>
+            <p>已移除的资料不会再出现在本场检索结果中。默认工作区会在下次空闲启动时尝试整理小型索引。大型索引或自定义工作区需退出 Vera 后手动维护。原始文件、系统快照和备份不会自动删除。</p>
           </div>
         )}
       </section>
