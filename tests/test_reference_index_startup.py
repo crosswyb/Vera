@@ -36,6 +36,10 @@ class LocalReferenceIndexStartupTests(unittest.TestCase):
     def test_locked_startup_cleans_ordinary_small_index_before_recovery(self):
         self.assertEqual(maintain_reference_index_at_startup(self.path, self.lock)["state"], "startup_deferred")
         self.assertTrue(self.pending())
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_meeting", "ordinary",
+                            {"state": "ended", "coordinator_state": "idle", "research_paused": True})
+            self.store._put(db, "wb_question", "ordinary", {"state": "paused", "meeting_id": "ordinary"})
         fake_workbench = SimpleNamespace(store=self.store, recover=Mock(side_effect=lambda **unused: self.assertFalse(self.pending())))
         runtime = WorkbenchRuntime(fake_workbench)
         with patch.object(runtime, "_run"):
@@ -49,16 +53,57 @@ class LocalReferenceIndexStartupTests(unittest.TestCase):
             self.assertEqual(db.execute(
                 "SELECT doc_id FROM wb_local_passage WHERE text MATCH ?", ('"Retained"',)).fetchone()[0], "doc")
 
-    def test_active_and_import_recovery_stay_pending(self):
-        for row in ({"state": "active"},
-                    {"state": "ended", "audio_import": {"state": "processing"}},
-                    {"state": "ended", "recordings": [{"state": "recording"}]}):
-            with self.subTest(row=row):
+    def test_known_recovery_or_malformed_state_stays_pending(self):
+        closed = {"state": "ended", "coordinator_state": "idle"}
+        fixtures = [
+            ("wb_meeting", {"state": "active"}),
+            ("wb_meeting", {"state": "ended"}),  # Missing required coordinator state.
+            ("wb_meeting", {**closed, "summary": {}}),
+            ("wb_meeting", {**closed, "audio_import": {"state": "processing"}}),
+            ("wb_meeting", {**closed, "audio_retranscription": {"state": "processing"}}),
+            ("wb_meeting", {**closed, "merged_audio": {"state": "merging"}}),
+            ("wb_meeting", {**closed, "recordings": [{"state": "recording"}]}),
+            ("wb_meeting", {**closed, "summary": {"state": "running"}}),
+            ("wb_document", {"state": "save_failed"}),
+            ("wb_question", {"state": "queued"}),
+            ("wb_question", {"state": "backlog"}),
+            ("wb_question", {"state": "paused", "meeting_id": "not-restored"}),
+            ("wb_question", {"state": "outcome_unknown", "meeting_id": "not-restored"}),
+            ("wb_question", {}),
+            ("wb_detection_task", {"state": "pending"}),
+            ("wb_business_memory_job", {"status": "running"}),
+        ]
+        fixtures += [("wb_meeting", {**closed, "coordinator_state": state})
+                     for state in ("pending", "retry_wait", "running", "unknown_state")]
+        fixtures += [("wb_meeting", {**closed, "recordings": [{"state": "saved", "archive_state": state}]})
+                     for state in ("pending", "converting", "cleanup")]
+        fixtures.append(("wb_meeting", {**closed, "recordings": [{"state": "saved", "deferred_caf": {}}]}))
+        for kind, row in fixtures:
+            with self.subTest(kind=kind, row=row):
                 with self.store.transaction() as db:
-                    self.store._put(db, "wb_meeting", "synthetic", row)
+                    self.store._put(db, kind, "synthetic", row)
                 with self.lock:
                     out = maintain_reference_index_at_startup(self.path, self.lock)
                 self.assertEqual(out["state"], "startup_deferred")
+                self.assertTrue(self.pending())
+                with self.store.transaction() as db:
+                    db.execute("DELETE FROM records WHERE kind=? AND id='synthetic'", (kind,))
+
+    def test_startup_checks_main_and_sidecar_links_before_sqlite_open(self):
+        # Check the actual startup guard under the runtime lock. Never run
+        # SQLite maintenance while a synthetic database file has extra links.
+        for suffix in ("", "-wal", "-shm"):
+            with self.subTest(suffix=suffix):
+                original = Path(str(self.path) + suffix)
+                link = self.root / "extra-link"
+                os.link(original, link)
+                try:
+                    with self.lock, patch("live.reference_index_maintenance.sqlite3.connect") as connect:
+                        self.assertEqual(maintain_reference_index_at_startup(self.path, self.lock)["state"],
+                                         "startup_deferred")
+                        connect.assert_not_called()
+                finally:
+                    link.unlink()
                 self.assertTrue(self.pending())
 
     def test_busy_deadline_and_scale_leave_pending(self):

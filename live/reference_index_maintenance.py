@@ -1,5 +1,7 @@
 """Format-preserving, private maintenance of local attachment FTS only."""
+import os
 import sqlite3
+import stat
 import time
 from contextlib import closing
 from pathlib import Path
@@ -18,21 +20,75 @@ def _result(state, pending=True):
     return {"state": state, "attachment_index_maintenance_pending": pending}
 
 
+def _startup_files(database):
+    database = Path(database).absolute()
+    if database.parent.resolve() != database.parent:
+        return None
+    identities = []
+    for suffix in ("", "-wal", "-shm"):
+        try:
+            info = Path(str(database) + suffix).lstat()
+        except FileNotFoundError:
+            if not suffix:
+                return None
+            identities.append(None)  # SQLite can create absent sidecars when opening.
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+            return None
+        identities.append((info.st_dev, info.st_ino))
+    return identities
+
+
+def _startup_files_match(database, earlier):
+    current = _startup_files(database)
+    return current is not None and all(old is None or old == new for old, new in zip(earlier, current))
+
+
 def _startup_scope_safe(db, database):
-    # Avoid doing any index work before unfinished capture/import recovery.
+    # Mirror Workbench.recover's meetings/summary/coordinator/question/document
+    # recovery, plus its detection, memory and audio subpaths. Required state
+    # values cannot be absent. Optional objects may be absent on a valid record,
+    # but when present must have their own usable state.
     db_pending = db.execute("""
-        SELECT 1 FROM records WHERE
+        SELECT 1 FROM records AS task WHERE
         (kind='wb_meeting' AND (
-            json_extract(data,'$.state') IN ('active','analyzing','deleting','delete_failed')
+            COALESCE(json_extract(data,'$.state'),'') NOT IN ('ended','expired')
+            OR COALESCE(json_extract(data,'$.coordinator_state'),'') NOT IN ('idle','failed','outcome_unknown')
             OR json_extract(data,'$.transcript_archive_pending')
-            OR json_extract(data,'$.audio_import.state')='processing'
-            OR json_extract(data,'$.audio_retranscription.state')='processing'
-            OR json_extract(data,'$.merged_audio.state')='merging'
-            OR EXISTS (SELECT 1 FROM json_each(data,'$.recordings')
-                       WHERE json_extract(value,'$.state') IN ('recording','copying','unavailable'))
+            OR (json_type(data,'$.summary') IS NOT NULL AND (
+                json_type(data,'$.summary.state') IS NOT 'text'
+                OR json_extract(data,'$.summary.state')='running'))
+            OR (json_type(data,'$.audio_import') IS NOT NULL AND (
+                json_type(data,'$.audio_import.state') IS NOT 'text'
+                OR json_extract(data,'$.audio_import.state')='processing'))
+            OR (json_type(data,'$.audio_retranscription') IS NOT NULL AND (
+                json_type(data,'$.audio_retranscription.state') IS NOT 'text'
+                OR json_extract(data,'$.audio_retranscription.state')='processing'))
+            OR (json_type(data,'$.merged_audio') IS NOT NULL AND (
+                json_type(data,'$.merged_audio.state') IS NOT 'text'
+                OR json_extract(data,'$.merged_audio.state')='merging'))
+            OR COALESCE(json_type(data,'$.recordings'),'array')!='array'
+            OR EXISTS (SELECT 1 FROM json_each(data,'$.recordings') AS recording
+                       WHERE recording.type IS NOT 'object'
+                          OR json_type(recording.value,'$.state') IS NOT 'text'
+                          OR json_extract(recording.value,'$.state') IN ('recording','copying','unavailable')
+                          OR json_extract(recording.value,'$.archive_state') IN ('pending','converting','cleanup')
+                          OR json_type(recording.value,'$.deferred_caf') IS NOT NULL)
         ))
-        OR (kind='wb_document' AND json_extract(data,'$.state') IN ('pending','save_failed'))
-        OR (kind IN ('wb_question','wb_detection_task') AND json_extract(data,'$.state')='running')
+        OR (kind='wb_document' AND (
+            json_type(data,'$.state') IS NOT 'text' OR json_extract(data,'$.state') IN ('pending','save_failed')))
+        OR (kind='wb_question' AND (
+            json_type(data,'$.state') IS NOT 'text'
+            OR json_extract(data,'$.state') IN ('running','queued','backlog')
+            OR (json_extract(data,'$.state') IN ('paused','outcome_unknown') AND NOT EXISTS (
+                SELECT 1 FROM records AS meeting
+                WHERE meeting.kind='wb_meeting' AND meeting.id=json_extract(task.data,'$.meeting_id')
+                  AND json_extract(meeting.data,'$.research_paused')=1
+            ))))
+        OR (kind='wb_detection_task' AND (
+            json_type(data,'$.state') IS NOT 'text' OR json_extract(data,'$.state') IN ('running','pending')))
+        OR (kind='wb_business_memory_job' AND (
+            json_type(data,'$.status') IS NOT 'text' OR json_extract(data,'$.status')='running'))
         LIMIT 1
     """).fetchone()
     if db_pending:
@@ -56,9 +112,12 @@ def _startup_wal_within_limit(database):
         return True
 
 
-def maintain_locked(database, *, dry_run=False, startup=False):
+def maintain_locked(database, *, dry_run=False, startup_files=None):
     """The caller must already own the same DB's runtime lock."""
-    database = Path(database).resolve()
+    startup = startup_files is not None
+    database = Path(database).absolute() if startup else Path(database).resolve()
+    if startup and not _startup_files_match(database, startup_files):
+        return _result("startup_deferred")
     uri = database.as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
     timeout = _STARTUP_BUSY_SECONDS if startup else 0.25
     deadline = time.monotonic() + (_STARTUP_SECONDS if startup else 20)
@@ -84,7 +143,8 @@ def maintain_locked(database, *, dry_run=False, startup=False):
             # Decide safety within the acquired writer snapshot so no competing
             # SQLite writer can make a meeting active between check and rebuild.
             if startup:
-                if not _startup_scope_safe(db, database) or time.monotonic() >= deadline:
+                if (not _startup_files_match(database, startup_files)
+                        or not _startup_scope_safe(db, database) or time.monotonic() >= deadline):
                     return _result("startup_deferred")
             elif "records" in tables and db.execute(
                 """SELECT 1 FROM records WHERE kind='wb_meeting'
@@ -99,10 +159,11 @@ def maintain_locked(database, *, dry_run=False, startup=False):
                 return _result("not_needed", False)
             # Rebuild from remaining content, preserving the table's FTS format.
             db.execute("INSERT INTO wb_local_passage(wb_local_passage) VALUES('rebuild')")
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or (startup and not _startup_files_match(database, startup_files)):
                 return _result("rebuild_pending")
             db.commit()
-            if startup and (not _startup_wal_within_limit(database) or time.monotonic() >= deadline):
+            if startup and (not _startup_files_match(database, startup_files)
+                            or not _startup_wal_within_limit(database) or time.monotonic() >= deadline):
                 return _result("checkpoint_pending")
             busy, frames, written = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if busy or frames != written or time.monotonic() >= deadline:
@@ -129,7 +190,10 @@ def maintain_reference_index_at_startup(database, runtime_lock):
     if not runtime_lock.is_locked or runtime_lock.lock_file != str(database) + ".workbench-runtime.lock":
         return _result("startup_deferred")
     try:
-        return maintain_locked(database, startup=True)
+        files = _startup_files(database)
+        if files is None:
+            return _result("startup_deferred")
+        return maintain_locked(database, startup_files=files)
     except (OSError, sqlite3.Error):
         # Disk, permissions, or reader contention cannot prevent app startup.
         return _result("startup_deferred")
