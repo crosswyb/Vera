@@ -589,7 +589,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             reason = "还有文档未保存，请保存后再安装更新。"
         return {'can_install': not reason, 'reason': reason}
 
-    def create(self, principal, value):
+    def create(self, principal, value, *, require_recipient=False):
         ask = getattr(self, 'meeting_ask', None)
         with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"owner", "member"})
@@ -608,8 +608,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  "created_at": time.time(), "seq": 0, "semantic_seq": 0, "coordinator_cursor": 0,
                  "coordinator_state": "idle", "capture": {"status": "disconnected"}, "generation": 1,
                  "permissions": {**permissions.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}}
-            if permissions.model and ask:
-                m["permissions"]["model_recipient"] = ask._recipient(db)["recipient_id"]
+            self._bind_model(db, m, permissions, require_recipient)
             m["output_root"] = self.store._get(db, "wb_storage", "default")["output_root"]
             writer = self.writer_for(m)
             m["directory"] = writer.meeting_dir(m)
@@ -875,6 +874,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 (mid,),
             ).fetchall()
             retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
+            permissions = m.get("permissions") or {}
+            if (m["data_scope"] == "real" and permissions.get("model")
+                    and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
+                m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
             return {"server_time": time.time(), "meeting": m, "segments": segments,
                     "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
                                         "revision_epoch": m.get('transcript_revision_epoch', 0),
@@ -1441,21 +1444,74 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         require(not value.search or value.model, "查证需要同时允许文字模型", 400)
         require(not value.auto_search or value.search, "自动检索需要同时允许搜索服务", 400)
 
-    def permissions(self, principal, mid, value):
+    def _bind_model(self, db, meeting, value, require_recipient):
+        if not value.model:
+            return
+        ask = getattr(self, "meeting_ask", None)
+        if not ask and meeting["data_scope"] == "synthetic":
+            return
+        recipient = ask._recipient(db, allow_write=False) if ask else None
+        require(recipient and (meeting["data_scope"] == "synthetic"
+                or (not require_recipient and value.model_recipient is None)
+                or value.model_recipient == recipient["recipient_id"]),
+                "模型接收方已变化，请刷新后重新确认本场授权", 409)
+        meeting["permissions"]["model_recipient"] = recipient["recipient_id"]
+
+    def meeting_model_allowed(self, db, meeting, claimed=None):
+        """Check within the caller's existing transaction. Never mint a grant on read."""
+        if not self.capabilities.get("model_enabled"):
+            return False
+        if meeting["data_scope"] == "synthetic":
+            return True
+        ask = getattr(self, "meeting_ask", None)
+        if not ask:
+            return False
+        if db is None:
+            with self.store.read_transaction() as reader:
+                return self.meeting_model_allowed(reader, meeting, claimed)
+        recipient = ask._recipient(db, allow_write=False)
+        if not recipient or not ask._meeting_allowed(meeting, recipient["recipient_id"]):
+            return False
+        if claimed is None:
+            return True
+        # Search-only edits update the general permission timestamp, not the
+        # continuous model grant. Legacy bound rows start at their recorded time.
+        live = meeting["permissions"]
+        original = claimed.get("permissions") or {}
+        grant = live.get("model_granted_at", live.get("updated_at"))
+        return bool(grant and meeting["id"] == claimed["id"] and claimed.get("data_scope") == "real"
+                    and ask._meeting_allowed(claimed, recipient["recipient_id"])
+                    and grant == original.get("model_granted_at", original.get("updated_at")))
+
+    def permissions(self, principal, mid, value, *, require_recipient=False):
         ask = getattr(self, 'meeting_ask', None)
         with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             self._validate_permissions(value)
+            previous = m.get("permissions") or {}
             m["permissions"] = {**value.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}
-            if value.model and ask:
-                m["permissions"]["model_recipient"] = ask._recipient(db)["recipient_id"]
+            self._bind_model(db, m, value, require_recipient)
+            changed = m["data_scope"] == "real" and previous.get("model") and (
+                not value.model or previous.get("model_recipient") != m["permissions"].get("model_recipient"))
+            if m["data_scope"] == "real" and previous.get("model") and previous.get("updated_at") and not changed:
+                if all(previous.get(key) == flag for key, flag in value.model_dump().items()):
+                    m["permissions"] = previous
+                    return m
+                m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
+            if changed:
+                self._stop_pending_summary(db, m)
+                for task in self._detection_tasks(db, mid):
+                    if task["state"] in {"pending", "running"}:
+                        task.update(state="needs_review", lease=None, updated_at=time.time())
+                        self.store._put(db, "wb_detection_task", task["id"], task)
             for q in self._items(db, "wb_question", mid):
                 automatic_query_revoked = not value.auto_search and q.get("public_query_origin") == "model"
                 if automatic_query_revoked:
                     q.update(public_query="", public_query_origin="")
-                if q["state"] == "running" and (not value.model or not value.search or automatic_query_revoked):
+                if ((q["state"] == "running" and (not value.model or not value.search or automatic_query_revoked))
+                        or (changed and q["state"] in {"running", "queued", "backlog", "candidate", "waiting_dependency"})):
                     self._apply_ephemeral_question(q)
                     self._clear_ephemeral_question(q["id"], mid)
                     q.update(state="paused", generation=q["generation"] + 1,
@@ -2133,7 +2189,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 oldest = min(background_aged, key=lambda q: q["created_at"])
                 qs = [q for q in qs if research_priority(q) == 0] + [oldest] + [q for q in qs if research_priority(q) != 0 and q["id"] != oldest["id"]]
             realtime_open = any(coordinator_lane(m) == "realtime" and not m["research_paused"]
-                                and not self.blocked_reason(m) for m in meetings.values())
+                                and not self.blocked_reason(m, db=db) for m in meetings.values())
             background_running = sum(coordinator_lane(meetings[q["meeting_id"]]) == "background" for q in running)
             for q in qs:
                 m = meetings[q["meeting_id"]]
@@ -2141,7 +2197,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 # occupy only one slot. Manual requests remain explicit overrides.
                 if realtime_open and coordinator_lane(m) == "background" and background_running >= 1 and research_priority(q) != 0:
                     continue
-                reason = self.blocked_reason(m, q)
+                reason = self.blocked_reason(m, q, db=db)
                 if reason:
                     if (m["data_scope"] == "real" and not q.get("public_query")
                             and reason in {"未生成公开检索词，请补充后查证", "请先确认可公开发送的检索词"}):
@@ -2188,17 +2244,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                                     "restricted_context": restricted}}
             return None
 
-    def blocked_reason(self, meeting, question=None):
+    def blocked_reason(self, meeting, question=None, *, db=None):
         if meeting["mode"] == "demo":
             return ""
         caps = self.capabilities
         if not caps.get("model_enabled"):
             return "模型未启用；可继续本地记录"
         permissions = meeting.get("permissions")
-        model_allowed = permissions.get("model", False) if permissions is not None else meeting["id"] in caps.get("model_meeting_ids", [])
         search_allowed = permissions.get("search", False) if permissions is not None else meeting["id"] in caps.get("search_meeting_ids", [])
-        if meeting["data_scope"] != "synthetic" and not model_allowed:
-            return "本会议转写尚未批准发送到模型"
+        if not self.meeting_model_allowed(db, meeting):
+            return "本会议转写尚未批准发送到当前模型，请重新确认本场授权"
         if question is None or (not question.get("web_search_requested") and
                                 (needs_internal_records(question) or is_grounded_explanation(question))):
             return ""
@@ -2235,8 +2290,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if kind in {'model_dispatch_check', 'model_delta'}:
             with self.store.read_transaction() as db:
                 q, m = self._valid_work(db, principal, work)
+                if m["data_scope"] == "real":
+                    require(self.meeting_model_allowed(db, m, work["meeting"]), "查证授权已变更", 403)
                 if kind == 'model_dispatch_check':
-                    require(not self.blocked_reason(m, q), "查证授权已变更", 403)
+                    require(not self.blocked_reason(m, q, db=db), "查证授权已变更", 403)
                     if needs_internal_records(q) and not q.get('web_search_requested'):
                         refs = work['question'].get('discussion_context', []) + work['question'].get('related_context', [])
                         self._refs(db, m, refs)
@@ -2258,11 +2315,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return
         with self.store.transaction() as db:
             q, m = self._valid_work(db, principal, work)
-            if kind == 'model_dispatch_check':
-                require(not self.blocked_reason(m, q), "查证授权已变更", 403)
-                if needs_internal_records(q) and not q.get('web_search_requested'):
-                    self._refs(db, m, q["source_refs"] + q.get("transcript_dependencies", []))
-                return
+            if m["data_scope"] == "real":
+                require(self.meeting_model_allowed(db, m, work["meeting"]), "查证授权已变更", 403)
             self._apply_ephemeral_question(q, consume=True)
             p = q.setdefault("progress", {"events": [], "sources": []})
             now = time.time()
@@ -2346,9 +2400,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             q, m = self._valid_work(db, principal, work)
             self._apply_ephemeral_question(q, consume=True)
+            if m["data_scope"] == "real":
+                require(self.meeting_model_allowed(db, m, work["meeting"]), "本场查证授权已变更", 409)
             if verify_memory := work.get("verify_memory"):
                 verify_memory(db, m)
-                require(not self.blocked_reason(m, q), "本场查证尚未授权", 403)
+                require(not self.blocked_reason(m, q, db=db), "本场查证尚未授权", 403)
                 self._refs(db, m, q["source_refs"] + q.get("transcript_dependencies", []))
             if work.get("memory_entries"):
                 q["memory_used"] = work["memory_entries"]
@@ -2613,6 +2669,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 else:
                     raise
             if not handled_in_except:
+                if m["data_scope"] == "real" and not self.meeting_model_allowed(db, m, work["meeting"]):
+                    self._clear_ephemeral_question(q["id"], m["id"])
+                    q.pop("lease_id", None)
+                    q.pop("progress", None)
+                    q.update(state="paused", stage="本场模型授权已变更，请确认后重试",
+                             generation=q["generation"] + 1, updated_at=time.time())
+                    self.store._put(db, "wb_question", q["id"], q)
+                    self._event(db, m, "research.paused", {"question_id": q["id"]})
+                    self._save(db, m)
+                    return
                 if code == "context_invalid":
                     requeued = self._release_stale_running_lease(
                         db,
@@ -2909,7 +2975,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             for m in meetings:
                 if (lane is not None and coordinator_lane(m) != lane) or m["project_id"] != principal["project_id"] or m["state"] not in RESEARCH_MEETING_STATES or m["research_paused"] or m["coordinator_state"] not in {"pending", "retry_wait"}:
                     continue
-                if self.blocked_reason(m):
+                if self.blocked_reason(m, db=db):
                     continue
                 if not self.detection_service_ready(m):
                     continue
@@ -3101,7 +3167,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  and m.get("mode") != "demo"
                  and not m.get("research_paused")
                  and m.get("coordinator_state") != "running"
-                 and not self.blocked_reason(m)),
+                 and not self.blocked_reason(m, db=db)),
                 key=lambda m: (m.get("last_refiner_at", 0), m["created_at"], m["id"]),
             )
             for m in meetings:
@@ -3166,7 +3232,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
-            if m["state"] != "active" or m["generation"] != work["meeting"]["generation"]:
+            if (m["state"] != "active" or m["generation"] != work["meeting"]["generation"]
+                    or not self.meeting_model_allowed(db, m, work["meeting"])):
                 return []
             if m.get("coordinator_state") == "running":
                 # Coordinator holds an in-flight detection batch; defer without advancing refiner_cursor
@@ -3221,7 +3288,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 return
             m = self._meeting(db, principal, work["meeting"]["id"])
             require(m["state"] in RESEARCH_MEETING_STATES and m["generation"] == work["meeting"]["generation"], "协调上下文已失效", 409)
-            require(not self.blocked_reason(m), "本场问题识别尚未授权", 403)
+            require(self.meeting_model_allowed(db, m, work["meeting"]), "本场问题识别尚未授权", 403)
             self._refs(db, m, [{"segment_id": s["id"], "revision": s["revision"]} for s in work["segments"]])
             if verify_memory := work.get("verify_memory"):
                 verify_memory(db, m)
@@ -3229,7 +3296,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def validate_memory_research_request(self, principal, work):
         with self.store.transaction() as db:
             q, m = self._valid_work(db, principal, work)
-            require(not self.blocked_reason(m, q), "本场查证尚未授权", 403)
+            require(not self.blocked_reason(m, q, db=db) and self.meeting_model_allowed(db, m, work["meeting"]),
+                    "本场查证尚未授权", 403)
             work["verify_memory"](db, m)
             self._refs(db, m, q["source_refs"] + q.get("transcript_dependencies", []))
 
@@ -3240,6 +3308,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._acl(db, principal, m["project_id"], {"agent"})
             require(m["state"] in RESEARCH_MEETING_STATES
                     and m["generation"] == work["meeting"]["generation"], "协调上下文已失效", 409)
+            if m["mode"] != "demo":
+                require(self.meeting_model_allowed(db, m, work["meeting"]), "本场问题识别授权已变更", 409)
             if m["coordinator_cursor"] >= work["cursor"]:
                 return  # This exact input was already committed.
             action_limit = work.get("action_limit", 4)

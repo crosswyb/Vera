@@ -247,7 +247,8 @@ class WorkbenchTest(unittest.TestCase):
         real.pop("permissions")
         self.wb.capabilities["model_meeting_ids"] = [real["id"]]
         self.wb.capabilities["search_meeting_ids"] = [real["id"]]
-        self.assertIn("公开", self.wb.blocked_reason(real, {"title": "内部项目"}))
+        # Old ID allowlists cannot identify an account or endpoint.
+        self.assertIn("尚未批准", self.wb.blocked_reason(real, {"title": "内部项目"}))
 
     def test_demo_can_only_be_explicit_and_synthetic(self):
         self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["mode"], "live")

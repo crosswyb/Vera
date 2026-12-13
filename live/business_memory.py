@@ -488,11 +488,18 @@ class BusinessMemory:
     def _permission(meeting):
         return (meeting.get("permissions") or {}).get("updated_at")
 
-    @staticmethod
-    def _current_model_allowed(meeting):
-        return bool(meeting.get("permissions", {}).get("model"))
+    def _current_model_allowed(self, db, meeting):
+        return bool((meeting.get("permissions") or {}).get("model")
+                    and (meeting.get("data_scope") == "synthetic" or self.wb.meeting_model_allowed(db, meeting)))
 
     def _source_allowed(self, source, config, meeting):
+        # Older automatic jobs relied on this meeting's model permission.
+        # Explicit history and future-learning grants are separate authorities.
+        if (source and meeting and meeting.get("data_scope") != "synthetic" and source.get("automatic", True)
+                and "learn_future" not in config and not config.get("learn_completed")):
+            permission = meeting.get("permissions") or {}
+            if not permission.get("model") or permission.get("model_recipient") != config["recipient_id"]:
+                return False
         return bool(source and not source.get("excluded") and meeting
                     and meeting["state"] == "ended" and meeting.get("mode") != "demo"
                     and source["recipient_id"] == config["recipient_id"]
@@ -933,7 +940,7 @@ class BusinessMemory:
                               and (meeting.get("ended_at") or 0) >= config["enabled_since"])
             legacy_consent = (not source and "learn_future" not in config
                               and (meeting.get("ended_at") or 0) >= config["enabled_since"]
-                              and self._current_model_allowed(meeting))
+                              and self._current_model_allowed(db, meeting))
             if not (broad_consent or future_consent or legacy_consent):
                 return
             self._authorize_source(db, key, meeting, config, automatic=True,
@@ -3454,7 +3461,7 @@ class BusinessMemory:
         fresh = self._meeting(db, project, meeting["id"])
         if (not self._active(config, recipient_id, realtime=True) or not fresh
                 or fresh["state"] not in {"active", "ended", "analyzing"}
-                or fresh.get("mode") == "demo" or not self._current_model_allowed(fresh)):
+                or fresh.get("mode") == "demo" or not self._current_model_allowed(db, fresh)):
             return None
         return config, fresh, _today(fresh["created_at"])
 

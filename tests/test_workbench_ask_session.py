@@ -652,7 +652,8 @@ class AskIntegration(unittest.TestCase):
         for workspace in (sid, self.open_workspace_from_meeting(mid)):
             self.assertEqual(self.global_send(workspace, question=question)["status"], "approve")
         self.assertEqual(len(self.provider.calls), 1)
-        self.api("POST", f"meetings/{mid}/permissions", {"model": True})
+        recipient = self.api("GET", "home")["capabilities"]["model_consent"]
+        self.api("POST", f"meetings/{mid}/permissions", {"model": True, "model_recipient": recipient["recipient_id"]})
         new_sid = self.open_workspace_from_meeting(mid)
         self.global_show(new_sid, self.global_send(new_sid, question=question))
         self.assertEqual(len(self.provider.calls), 2)

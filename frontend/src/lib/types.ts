@@ -13,7 +13,14 @@ export interface MemberInfo {
   role: 'owner' | 'member' | 'agent' | string
 }
 
+export interface ModelConsent {
+  recipient_id: string
+  name: string
+  base_url: string
+}
+
 export interface CapabilitiesInfo {
+  model_consent?: ModelConsent
   reasoning?: boolean
   search?: boolean
   model_enabled?: boolean
@@ -102,6 +109,8 @@ export interface SpeechAuthorizationInfo {
 }
 
 export interface MeetingPermissions {
+  model_recipient?: string
+  model_recipient_changed?: boolean
   model: boolean
   search: boolean
   auto_search: boolean

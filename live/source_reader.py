@@ -68,7 +68,7 @@ class SearchHTTP:
         if hasattr(self, "sessions"):
             self.sessions.close()
 
-    def request(self, query, payload):
+    def request(self, query, payload, *, before_dispatch=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 128:
             raise ValueError("search query requires 1 to 128 Unicode characters")
         self._init_transport()
@@ -92,8 +92,19 @@ class SearchHTTP:
         started = time.monotonic()
         with self.sessions.acquire() as session:
             try:
-                with session.post(self.endpoint, headers={"Authorization": "Bearer " + self.key},
-                                  json=payload, timeout=(5, 25), stream=True, allow_redirects=False) as response:
+                headers = {"Authorization": "Bearer " + self.key}
+                options = {"timeout": (5, 25), "stream": True, "allow_redirects": False}
+                if before_dispatch:
+                    try:
+                        request = session.prepare_request(requests.Request("POST", self.endpoint, headers=headers, json=payload))
+                        before_dispatch()
+                    except Exception:
+                        self.budget.release_unused(reservation)
+                        raise
+                    response = session.send(request, **options)
+                else:
+                    response = session.post(self.endpoint, headers=headers, json=payload, **options)
+                with response:
                     if response.status_code != 200:
                         error = model_http_error(response)
                         error.diagnostic = {**describe_failure(error, "searching", "search"), "request_id": reservation,
@@ -133,8 +144,9 @@ class DeepSeekSearch(SearchHTTP):
         self.key, self.budget = key, budget
         self._init_transport()
 
-    def search(self, query):
-        result = self.request(query, {"query": query, "need_content": True, "count": 6})
+    def search(self, query, *, before_dispatch=None):
+        result = self.request(query, {"query": query, "need_content": True, "count": 6},
+                              before_dispatch=before_dispatch)
         # Actual API: {results}; published example: {code:0,data:{results}}.
         data = result if isinstance(result.get("results"), list) else result.get("data") if result.get("code") == 0 else None
         if not isinstance(data, dict) or not isinstance(data.get("results"), list):
@@ -149,10 +161,10 @@ class TavilySearch(SearchHTTP):
         self.key, self.budget = key, budget
         self._init_transport()
 
-    def search(self, query, *, fast=False):
+    def search(self, query, *, fast=False, before_dispatch=None):
         depth = "basic" if fast else "advanced"
         result = self.request(query, {"query": query, "search_depth": depth, "max_results": 4,
-            "include_answer": False, "include_raw_content": "text", "auto_parameters": False})
+            "include_answer": False, "include_raw_content": "text", "auto_parameters": False}, before_dispatch=before_dispatch)
         if not isinstance(result, dict) or not isinstance(result.get("results"), list):
             raise RuntimeError("search response contract rejected")
         # Tavily's content is a relevance snippet. Only raw_content can serve as
@@ -686,10 +698,12 @@ class Researcher:
         need = question.get('evidence_need')
         internal = needs_internal_records(question)
         progress = getattr(stage, "progress", None)
+        guard = getattr(stage, "before_dispatch", None)
+        dispatch = {"before_dispatch": guard} if guard else {}
         if internal and not question.get('web_search_requested'):
             if question.get('discussion_context') and callable(getattr(type(self.model), 'answer_from_meeting', None)):
                 stage("synthesizing")
-                return self.model.answer_from_meeting(meeting, question, progress=progress)
+                return self.model.answer_from_meeting(meeting, question, progress=progress, **dispatch)
             note = '本场转写暂无可用于回答的上下文。请核对问题所指的内部记录。'
             return validate_result({'answer': note, 'claims': [], 'sources': [], 'uncertainty': [note],
                                     'evidence_status': 'insufficient', 'meeting_resolution': 'missing'})
@@ -712,6 +726,7 @@ class Researcher:
             return call(*args, **kwargs)
 
         model_progress = {'progress': progress} if progress and getattr(self.model, 'supports_research_progress', False) is True else {}
+        model_progress.update(dispatch)
         if is_grounded_explanation(question):
             return _explanation_result(model_step(self.model.explain, meeting, question, **model_progress))
         must_search = requires_web_evidence(question) or (
@@ -752,9 +767,12 @@ class Researcher:
                         and (isinstance(self.search, SearchHTTP) or getattr(self.search, "supports_multi_query", False) is True))
 
         def call_search(q_str):
+            if guard:
+                guard()  # Check each worker, including fallback queries.
+            options = dict(dispatch) if isinstance(self.search, SearchHTTP) else {}
             if isinstance(self.search, TavilySearch):
-                return self.search.search(q_str, fast=fast_search)
-            return self.search.search(q_str)
+                options["fast"] = fast_search
+            return self.search.search(q_str, **options)
 
         if multi_search:
             queries = build_search_queries(question, target, query)

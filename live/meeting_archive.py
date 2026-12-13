@@ -528,6 +528,24 @@ class MeetingArchive(RecordingArchive):
         except (OSError, LiveError):
             return False
 
+    def _stop_pending_summary(self, db, meeting):
+        summary = meeting.get("summary") or {}
+        if summary.get("state") not in {"pending", "running"}:
+            return
+        self._hydrate_meeting_summary(db, meeting)
+        summary.update(state="completed" if summary.get("result") else "permission_revoked",
+                       error="permission_revoked", error_details=None, finished_at=time.time())
+        summary.pop("regenerate", None)
+        summary.pop("lease_id", None)
+        if not summary.get("result"):
+            status = render_summary(meeting, final_segments(self, db, meeting), status=summary["state"])
+            self._archive_file(db, meeting, "summary", status, "03-会议纪要-状态")
+
+    def _summary_allowed(self, db, meeting, claimed=None):
+        # Synthetic summaries also require the original explicit permission.
+        return bool((meeting.get("permissions") or {}).get("model")
+                    and self.meeting_model_allowed(db, meeting, claimed))
+
     def archive_meeting(self, mid):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
@@ -539,7 +557,7 @@ class MeetingArchive(RecordingArchive):
             old = m.get("summary", {})
             transcript = m.get("base_files", {}).get("transcript", {})
             summary_file = m.get("base_files", {}).get("summary", {})
-            can_start = m["state"] == "ended" and old.get("state") == "local_only" and bool(segments) and m.get("permissions", {}).get("model") and self.capabilities.get("model_enabled")
+            can_start = m["state"] == "ended" and old.get("state") == "local_only" and bool(segments) and self._summary_allowed(db, m)
             if old.get("fingerprint") == fingerprint and not can_start:
                 if not self._saved_file_exists(m, transcript):
                     self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
@@ -552,7 +570,7 @@ class MeetingArchive(RecordingArchive):
                 self._save(db, m)
             else:
                 self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
-                permitted = bool(m.get("permissions", {}).get("model") and self.capabilities.get("model_enabled"))
+                permitted = self._summary_allowed(db, m)
                 state = "pending" if permitted and segments and m["state"] == "ended" else "local_only"
                 m["summary"] = {"state": state, "fingerprint": fingerprint, "generation": old.get("generation", 0) + 1}
                 self._archive_file(db, m, "summary", render_summary(m, segments, status=state), "03-会议纪要-状态")
@@ -589,8 +607,8 @@ class MeetingArchive(RecordingArchive):
                     continue
                 self._hydrate_meeting_summary(db, m)
                 summary = m.get("summary", {})
-                if not m.get("permissions", {}).get("model") or not self.capabilities.get("model_enabled"):
-                    summary["state"] = "completed" if summary.get("result") else "local_only"
+                if not self._summary_allowed(db, m):
+                    self._stop_pending_summary(db, m)
                     self._save(db, m)
                     continue
                 segments = final_segments(self, db, m)
@@ -639,7 +657,7 @@ class MeetingArchive(RecordingArchive):
             m = self._meeting(db, principal, work["meeting"]["id"], True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
             summary = m.get("summary", {})
-            require(m.get("permissions", {}).get("model") and self.capabilities.get("model_enabled"),
+            require(self._summary_allowed(db, m, work["meeting"]),
                     "本场模型授权已关闭，已停止后续总结请求", 409, code="summary_permission_revoked")
             require(m["state"] == "ended" and summary.get("state") == "running"
                     and summary.get("lease_id") == work["lease_id"]
@@ -657,7 +675,7 @@ class MeetingArchive(RecordingArchive):
             require(m["state"] == "ended" and summary.get("state") == "running" and summary.get("lease_id") == work["lease_id"]
                     and summary["fingerprint"] == work["fingerprint"]
                     and transcript_fingerprint(final_segments(self, db, m)) == work["fingerprint"], "纪要上下文已变化，忽略旧结果", 409)
-            if not m.get("permissions", {}).get("model") or not self.capabilities.get("model_enabled"):
+            if not self._summary_allowed(db, m, work["meeting"]):
                 result, error, error_details = None, "permission_revoked", None
             kept_draft = result is None and bool(summary.get("result"))
             summary.pop("regenerate", None)
@@ -687,7 +705,7 @@ class MeetingArchive(RecordingArchive):
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
-            require(m.get("permissions", {}).get("model") and self.capabilities.get("model_enabled"), "本场未启用模型总结", 409)
+            require(self._summary_allowed(db, m), "本场未启用模型总结", 409)
             require(m.get("summary", {}).get("state") not in {"pending", "running"}, "纪要正在生成", 409)
             segments = final_segments(self, db, m)
             require(bool(segments), "没有可总结的转录内容", 409)

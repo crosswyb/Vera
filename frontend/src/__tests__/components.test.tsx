@@ -11,7 +11,7 @@ import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
-import { DeleteMeetingDialog, SpeechConsentDialog } from '../components/dialogs/MeetingDialogs'
+import { DeleteMeetingDialog, SpeechConsentDialog, StartMeetingDialog, ImportAudioDialog, PermissionsDialog } from '../components/dialogs/MeetingDialogs'
 import { computeSpeechUploadScope } from '../lib/speechConsent'
 import {
   resolveBackgroundLiveMeeting,
@@ -209,6 +209,77 @@ vi.mock('../components/liquid-glass/controls/Switch', () => ({
     />
   ),
 }))
+
+describe('meeting model consent', () => {
+  const a = { recipient_id: 'a'.repeat(64), name: '示例模型', base_url: 'https://model.invalid/v1' }
+  const b = { ...a, recipient_id: 'b'.repeat(64) }
+
+  it('requires a new opt-in on account changes even when name and address stay the same', async () => {
+    const initial = { model: true, model_recipient: a.recipient_id, search: true, auto_search: true }
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    const props = { open: true, initial, onSave, onOpenChange: vi.fn() }
+    const view = render(<PermissionsDialog {...props} recipient={a} />)
+    const model = screen.getByLabelText('允许转写发送到文字模型')
+    expect(model).toBeChecked()
+    view.rerender(<PermissionsDialog {...props} recipient={b} />)
+    expect(model).not.toBeChecked()
+    expect(screen.getByLabelText('允许使用搜索服务')).toBeDisabled()
+    expect(screen.getByText(/示例模型 · https:/)).toBeVisible()
+    fireEvent.click(model)
+    fireEvent.click(screen.getByText('保存授权'))
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({
+      model: true, search: false, auto_search: false, model_recipient: b.recipient_id,
+    }))
+  })
+
+  it('does not transfer opt-in across targets in a new meeting', async () => {
+    const onCreate = vi.fn().mockResolvedValue(undefined)
+    const props = { open: true, onOpenChange: vi.fn(), onCreate, settings: null, nativeAvailable: false,
+      defaultAudioSource: 'system' as const }
+    const view = render(<StartMeetingDialog {...props} recipient={a} />)
+    const checkbox = screen.getByLabelText(/允许本场转写发送到文字模型/)
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    view.rerender(<StartMeetingDialog {...props} recipient={b} />)
+    expect(checkbox).not.toBeChecked()
+    fireEvent.click(checkbox)
+    fireEvent.click(screen.getByText('创建会议'))
+    await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
+      modelRecipient: b.recipient_id, allowResearch: true,
+    })))
+  })
+
+  it('binds audio import to the observed recipient; search cannot grant the model', async () => {
+    const onImport = vi.fn().mockResolvedValue(undefined)
+    const props = { open: true, onOpenChange: vi.fn(), onImport, settings: null, nativeAvailable: true,
+      nativeState: { audioFile: { id: 'file-A', name: 'fixture.wav' }, fileModelState: 'installed' } as NativeState }
+    const view = render(<ImportAudioDialog {...props} recipient={a} />)
+    const checkbox = screen.getByLabelText(/允许本场转写发送到文字模型/)
+    const search = screen.getByLabelText(/允许自动检索公开资料/)
+    expect(search).toBeDisabled()
+    fireEvent.click(checkbox)
+    fireEvent.click(search)
+    view.rerender(<ImportAudioDialog {...props} recipient={b} />)
+    expect(checkbox).not.toBeChecked()
+    expect(search).not.toBeChecked()
+    fireEvent.click(checkbox)
+    fireEvent.click(screen.getByText('导入并转写'))
+    await waitFor(() => expect(onImport).toHaveBeenCalledWith(expect.objectContaining({
+      modelRecipient: b.recipient_id, allowModel: true, allowSearch: false,
+    })))
+  })
+
+  it('offers renewed approval from an ended meeting while preserving its files', () => {
+    const props = buildMeetingViewProps({
+      meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real', created_at: 1,
+        permissions: { model: false, model_recipient_changed: true, search: true, auto_search: true } },
+      capabilities: { model_consent: b, model_enabled: true }, segments: [], questions: [], documents: [],
+    }, null)
+    render(<MeetingView {...props} />)
+    fireEvent.click(screen.getByText('重新确认本场授权'))
+    expect(props.onOpenPermissionsDialog).toHaveBeenCalledOnce()
+  })
+})
 
 it('keeps the empty state distinct from a failed or pending meeting load', () => {
   const props = buildMeetingViewProps({

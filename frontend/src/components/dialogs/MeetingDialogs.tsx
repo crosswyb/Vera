@@ -21,6 +21,7 @@ import {
 import type {
   AudioSourceKind,
   MeetingPermissions,
+  ModelConsent,
   MeetingRecord,
   NativeState,
   ServiceSettingsResponse,
@@ -132,12 +133,19 @@ function CloudUploadConsentBox({
   )
 }
 
+function ModelDestination({ recipient }: { recipient?: ModelConsent }) {
+  return <p className="break-all text-xs text-[var(--muted)]">
+    {recipient ? `文字接收方：${recipient.name} · ${recipient.base_url}` : '文字模型未启用或接收方尚未确认。'}
+  </p>
+}
+
 /* 1. Start Meeting Dialog */
 export function StartMeetingDialog({
   open,
   effectiveTheme = 'light',
   onOpenChange,
   settings,
+  recipient,
   nativeAvailable,
   nativeState,
   defaultAudioSource,
@@ -147,6 +155,7 @@ export function StartMeetingDialog({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
+  recipient?: ModelConsent
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
@@ -154,6 +163,7 @@ export function StartMeetingDialog({
     title: string
     dataScope: 'real' | 'synthetic'
     audioSource: AudioSourceKind
+    modelRecipient?: string
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => Promise<void>
@@ -161,7 +171,9 @@ export function StartMeetingDialog({
   const [title, setTitle] = useState('')
   const [scope, setScope] = useState<'real' | 'synthetic'>('real')
   const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
-  const [allowResearch, setAllowResearch] = useState(true)
+  const [approved, setApproved] = useState<string>()
+  const [exampleResearch, setExampleResearch] = useState(true)
+  const allowResearch = scope === 'synthetic' ? exampleResearch : Boolean(approved && approved === recipient?.recipient_id)
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -181,7 +193,8 @@ export function StartMeetingDialog({
       )
       setScope('real')
       setAudioSource(defaultAudioSource)
-      setAllowResearch(true)
+      setApproved(undefined)
+      setExampleResearch(true)
       setUploadAgreed(false)
       setError('')
     }
@@ -210,6 +223,7 @@ export function StartMeetingDialog({
         dataScope: scope,
         audioSource,
         allowResearch,
+        modelRecipient: scope === 'real' && allowResearch ? approved : undefined,
         speechScope: needsConsent ? speechScope : null,
       })
       onOpenChange(false)
@@ -261,7 +275,7 @@ export function StartMeetingDialog({
                   <select
                     id="meeting-scope"
                     value={scope}
-                    onChange={(e) => setScope(e.target.value as 'real' | 'synthetic')}
+                    onChange={(e) => { setApproved(undefined); setScope(e.target.value as 'real' | 'synthetic') }}
                     className="mac-select w-full"
                   >
                     <option value="real">正式会议</option>
@@ -320,11 +334,14 @@ export function StartMeetingDialog({
                 <input
                   type="checkbox"
                   checked={allowResearch}
-                  onChange={(e) => setAllowResearch(e.target.checked)}
+                  disabled={scope === 'real' && !recipient}
+                  onChange={(e) => scope === 'synthetic' ? setExampleResearch(e.target.checked)
+                    : setApproved(e.target.checked ? recipient?.recipient_id : undefined)}
                   className="mac-checkbox"
                 />
                 <span>允许本场转写发送到文字模型，自动查证公开资料</span>
               </label>
+              {scope === 'real' && <ModelDestination recipient={recipient} />}
 
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
@@ -362,6 +379,7 @@ export function ImportAudioDialog({
   effectiveTheme = 'light',
   onOpenChange,
   settings,
+  recipient,
   nativeAvailable,
   nativeState,
   retranscribeMeetingId,
@@ -372,6 +390,7 @@ export function ImportAudioDialog({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
+  recipient?: ModelConsent
   nativeAvailable: boolean
   nativeState: NativeState | null
   retranscribeMeetingId?: string | null
@@ -379,6 +398,7 @@ export function ImportAudioDialog({
   onImport: (opts: {
     title: string
     fileId: string
+    modelRecipient?: string
     allowModel: boolean
     allowSearch: boolean
     speechScope: SpeechUploadScope | null
@@ -387,8 +407,9 @@ export function ImportAudioDialog({
 }) {
   const isRetranscribe = Boolean(retranscribeMeetingId)
   const [title, setTitle] = useState('')
-  const [allowModel, setAllowModel] = useState(true)
-  const [allowSearch, setAllowSearch] = useState(true)
+  const [approved, setApproved] = useState<string>()
+  const allowModel = Boolean(approved && approved === recipient?.recipient_id)
+  const [allowSearch, setAllowSearch] = useState(false)
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -439,6 +460,11 @@ export function ImportAudioDialog({
   }, [audioFile?.id, isRetranscribe, retranscribeMeetingTitle])
 
   useEffect(() => {
+    setApproved(undefined)
+    setAllowSearch(false)
+  }, [open, audioFile?.id, recipient?.recipient_id, retranscribeMeetingId])
+
+  useEffect(() => {
     if (!open) {
       setError('')
       setUploadAgreed(false)
@@ -458,8 +484,9 @@ export function ImportAudioDialog({
       await onImport({
         title: title.trim() || retranscribeMeetingTitle || audioFile.name,
         fileId: audioFile.id,
+        modelRecipient: allowModel ? approved : undefined,
         allowModel,
-        allowSearch,
+        allowSearch: allowModel && allowSearch,
         speechScope: speechScope.requiresConsent ? speechScope : null,
         retranscribeMeetingId: retranscribeMeetingId ?? null,
       })
@@ -558,12 +585,16 @@ export function ImportAudioDialog({
                 </div>
               )}
 
-              <div className="space-y-2.5 pt-0.5 text-[12.5px] text-[var(--body-ink)]">
+              {!isRetranscribe && <div className="space-y-2.5 pt-0.5 text-[12.5px] text-[var(--body-ink)]">
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
                     checked={allowModel}
-                    onChange={(e) => setAllowModel(e.target.checked)}
+                    disabled={!recipient}
+                    onChange={(e) => {
+                      setApproved(e.target.checked ? recipient?.recipient_id : undefined)
+                      if (!e.target.checked) setAllowSearch(false)
+                    }}
                     className="mac-checkbox"
                   />
                   <span>允许本场转写发送到文字模型，识别待查证问题</span>
@@ -571,13 +602,15 @@ export function ImportAudioDialog({
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    checked={allowSearch}
+                    disabled={!allowModel}
+                    checked={allowModel && allowSearch}
                     onChange={(e) => setAllowSearch(e.target.checked)}
                     className="mac-checkbox"
                   />
                   <span>允许自动检索公开资料并生成参考回答</span>
                 </label>
-              </div>
+                <ModelDestination recipient={recipient} />
+              </div>}
 
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
@@ -724,36 +757,44 @@ export function PermissionsDialog({
   effectiveTheme = 'light',
   onOpenChange,
   initial,
+  recipient,
+  synthetic = false,
   onSave,
 }: {
+  recipient?: ModelConsent
+  synthetic?: boolean
   open: boolean
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   initial: MeetingPermissions
   onSave: (perms: MeetingPermissions) => Promise<void>
 }) {
-  const [model, setModel] = useState(initial.model)
-  const [search, setSearch] = useState(initial.search)
-  const [autoSearch, setAutoSearch] = useState(initial.auto_search)
+  const token = synthetic ? 'synthetic' : recipient?.recipient_id
+  const prior = initial.model && (synthetic || (token && initial.model_recipient === token)) ? token : undefined
+  const [approved, setApproved] = useState(prior)
+  const model = Boolean(approved && approved === token)
+  const [search, setSearch] = useState(Boolean(prior && initial.search))
+  const [autoSearch, setAutoSearch] = useState(Boolean(prior && initial.auto_search))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
 
   useEffect(() => {
     if (open) {
-      setModel(initial.model)
-      setSearch(initial.search)
-      setAutoSearch(initial.auto_search)
+      setApproved(prior)
+      setSearch(Boolean(prior && initial.search))
+      setAutoSearch(Boolean(prior && initial.auto_search))
       setError('')
     }
-  }, [open, initial.model, initial.search, initial.auto_search])
+  }, [open, token, prior, initial.search, initial.auto_search])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     setBusy(true)
     setError('')
     try {
-      await onSave({ model, search, auto_search: autoSearch })
+      await onSave({ model, model_recipient: model && !synthetic ? approved : undefined,
+        search: model && search, auto_search: model && search && autoSearch })
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存授权失败')
@@ -785,16 +826,23 @@ export function PermissionsDialog({
                 <input
                   type="checkbox"
                   checked={model}
-                  onChange={(e) => setModel(e.target.checked)}
+                  disabled={!token}
+                  onChange={(e) => {
+                    setApproved(e.target.checked ? token : undefined)
+                    if (!e.target.checked) { setSearch(false); setAutoSearch(false) }
+                  }}
                   className="mac-checkbox"
                 />
                 <span>允许转写发送到文字模型</span>
               </label>
+              {!synthetic && <ModelDestination recipient={recipient} />}
+              {initial.model_recipient_changed && <p className="text-xs text-[var(--warning)]">原授权不适用于当前接收方，请核对后重新勾选。</p>}
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={search}
-                  onChange={(e) => setSearch(e.target.checked)}
+                  disabled={!model}
+                  checked={model && search}
+                  onChange={(e) => { setSearch(e.target.checked); if (!e.target.checked) setAutoSearch(false) }}
                   className="mac-checkbox"
                 />
                 <span>允许使用搜索服务</span>
@@ -802,7 +850,8 @@ export function PermissionsDialog({
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  checked={autoSearch}
+                  disabled={!model || !search}
+                  checked={model && search && autoSearch}
                   onChange={(e) => setAutoSearch(e.target.checked)}
                   className="mac-checkbox"
                 />

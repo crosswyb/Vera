@@ -469,7 +469,7 @@ export function App() {
     scope: SpeechUploadScope | null
     pendingAction: (() => Promise<void>) | null
   }>({ open: false, scope: null, pendingAction: null })
-  const [permissionsOpen, setPermissionsOpen] = useState(false)
+  const [permissionTarget, setPermissionTarget] = useState<string | null>(null)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
   const [switchPendingId, setSwitchPendingId] = useState<string | null>(null)
   const [renameTarget, setRenameTarget] = useState<MeetingRecord | null>(null)
@@ -1415,6 +1415,7 @@ export function App() {
     title: string
     dataScope: 'real' | 'synthetic'
     audioSource: AudioSourceKind
+    modelRecipient?: string
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => {
@@ -1425,6 +1426,7 @@ export function App() {
         data_scope: opts.dataScope,
         input_kind: 'live',
         permissions: {
+          model_recipient: opts.modelRecipient,
           model: opts.allowResearch,
           search: opts.allowResearch,
           auto_search: opts.allowResearch,
@@ -1454,6 +1456,7 @@ export function App() {
   const handleImportAudio = async (opts: {
     title: string
     fileId: string
+    modelRecipient?: string
     allowModel: boolean
     allowSearch: boolean
     speechScope: SpeechUploadScope | null
@@ -1495,6 +1498,7 @@ export function App() {
       await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/permissions`, {
         method: 'POST',
         body: {
+          model_recipient: opts.modelRecipient,
           model: opts.allowModel,
           search: opts.allowSearch,
           auto_search: opts.allowSearch,
@@ -1530,6 +1534,7 @@ export function App() {
         data_scope: 'real',
         input_kind: 'audio_file',
         permissions: {
+          model_recipient: opts.modelRecipient,
           model: opts.allowModel,
           search: opts.allowSearch,
           auto_search: opts.allowSearch,
@@ -2135,7 +2140,7 @@ export function App() {
                   notify(err instanceof Error ? err.message : '撤回音频授权失败')
                 }
               }}
-              onOpenPermissionsDialog={() => setPermissionsOpen(true)}
+              onOpenPermissionsDialog={() => setPermissionTarget(activeMeetingId)}
               onOpenMeetingInfoDialog={() => setMeetingInfoOpen(true)}
               onOpenActivityDialog={() => setActivityOpen(true)}
               onOpenEndMeetingDialog={() => setEndDialogOpen(true)}
@@ -2316,6 +2321,7 @@ export function App() {
       {/* All 16 Dialogs */}
       <StartMeetingDialog
         open={newMeetingOpen}
+        recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
         effectiveTheme={effectiveTheme}
         onOpenChange={setNewMeetingOpen}
         settings={serviceSettings}
@@ -2327,6 +2333,7 @@ export function App() {
 
       <ImportAudioDialog
         open={importOpen}
+        recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => {
           setImportOpen(open)
@@ -2354,14 +2361,17 @@ export function App() {
       />
 
       <PermissionsDialog
-        open={permissionsOpen}
+        key={activeMeetingId}
+        open={!!activeSnapshot && permissionTarget === activeMeetingId}
+        recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
+        synthetic={activeSnapshot?.meeting.data_scope === 'synthetic'}
         effectiveTheme={effectiveTheme}
-        onOpenChange={setPermissionsOpen}
+        onOpenChange={(open) => setPermissionTarget(open ? activeMeetingId : null)}
         initial={
           activeSnapshot?.meeting.permissions ?? { model: false, search: false, auto_search: false }
         }
         onSave={async (perms) => {
-          if (!activeMeetingId) return
+          if (!activeMeetingId || permissionTarget !== activeMeetingIdRef.current) return
           await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/permissions`, {
             method: 'POST',
             body: perms,

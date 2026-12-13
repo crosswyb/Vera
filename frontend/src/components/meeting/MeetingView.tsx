@@ -544,9 +544,8 @@ export function MeetingView(props: MeetingViewProps) {
     '音频收听未能正常启动或已中断，请检查音源与系统权限后重试。'
 
   const showResearchWarning = Boolean(
-    !isEnded &&
-      !isSynthetic &&
-      (meeting.permissions?.model === false || snapshot.capabilities?.model_enabled === false),
+    !isSynthetic && (meeting.permissions?.model_recipient_changed ||
+      (!isEnded && (meeting.permissions?.model === false || snapshot.capabilities?.model_enabled === false))),
   )
   const summaryFailure = summaryFailureReason(meeting.summary)
   const effectiveTab: MeetingTabKey =
@@ -774,7 +773,7 @@ export function MeetingView(props: MeetingViewProps) {
                   打开会议文件夹
                 </GlassDropdownMenuItem>
               )}
-              {isOwner && !isEnded && (
+              {isOwner && (!isEnded || !isSynthetic) && (
                 <GlassDropdownMenuItem onSelect={props.onOpenPermissionsDialog}>
                   <ShieldCheck className="w-4 h-4 mr-2" />
                   本场联网查证授权
@@ -1127,7 +1126,9 @@ export function MeetingView(props: MeetingViewProps) {
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
               {snapshot.capabilities?.model_enabled === false
                 ? '文字模型尚未启用，当前仅进行语音转写。'
-                : '本场会议未启用联网查证授权。'}
+                : meeting.permissions?.model_recipient_changed
+                  ? '当前文字模型接收方尚未获得本场授权，查证和纪要已暂停。'
+                  : '本场会议未启用联网查证授权。'}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               {isOwner && snapshot.capabilities?.model_enabled !== false && (
@@ -1136,7 +1137,7 @@ export function MeetingView(props: MeetingViewProps) {
                   onClick={props.onOpenPermissionsDialog}
                   className="font-medium text-[var(--accent-ink)] hover:underline"
                 >
-                  启用本场查证
+                  {meeting.permissions?.model_recipient_changed ? '重新确认本场授权' : '启用本场查证'}
                 </button>
               )}
               <button

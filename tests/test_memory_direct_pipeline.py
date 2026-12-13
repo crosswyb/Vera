@@ -57,6 +57,7 @@ class MemoryDirectPipelineTest(unittest.TestCase):
         ))
         self.wb.provider_settings = settings
         self.wb.meeting_ask = self._attach_ask(settings)
+        self.wb.meeting_ask.sync_recipient()
 
     def _attach_ask(self, settings):
         from live.meeting_ask import MeetingAsk

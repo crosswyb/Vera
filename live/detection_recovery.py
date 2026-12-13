@@ -420,7 +420,7 @@ class DetectionRecovery:
                 if task['state'] != 'pending' or task.get('next_at', 0) > time.time():
                     continue
                 m = self.store._get(db, 'wb_meeting', task['meeting_id'])
-                if m['project_id'] != principal['project_id'] or m['state'] not in {'active', 'ended'} or m['research_paused'] or self.blocked_reason(m):
+                if m['project_id'] != principal['project_id'] or m['state'] not in {'active', 'ended'} or m['research_paused'] or self.blocked_reason(m, db=db):
                     continue
                 # A service incident must not be amplified by this meeting's gaps.
                 if m.get('coordinator_error') or not self.detection_service_ready(m):
@@ -461,7 +461,7 @@ class DetectionRecovery:
         m = self._meeting(db, principal, work['meeting']['id'], True)
         self.store._acl(db, principal, m['project_id'], {'agent'})
         require(m['state'] in {'active', 'ended'} and m['generation'] == work['meeting']['generation'], '识别上下文已失效', 409)
-        require(not self.blocked_reason(m), '本场问题识别尚未授权', 403)
+        require(self.meeting_model_allowed(db, m, work['meeting']), '本场问题识别尚未授权', 403)
         if work.get('detection_task'):
             require(not m['research_paused'], '问题补偿已暂停', 409)
             task = self.store._get(db, 'wb_detection_task', work['detection_task']['id'])
@@ -474,6 +474,9 @@ class DetectionRecovery:
             # Completed leases and duplicate main responses are no-ops.
             task = self.store._get(db, 'wb_detection_task', work['detection_task']['id']) if work.get('detection_task') else None
             if task and (task['state'] != 'running' or task['lease'] != work['detection_task']['lease']):
+                if task['state'] == 'needs_review' and work['meeting']['data_scope'] == 'real':
+                    current = self._meeting(db, principal, work['meeting']['id'])
+                    require(self.meeting_model_allowed(db, current, work['meeting']), '本场问题识别授权已变更', 409)
                 return
             m = self._detection_authority(db, principal, work)
             if not task and m['coordinator_cursor'] >= work['cursor']:
@@ -654,7 +657,7 @@ class DetectionRecovery:
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             require(m['state'] in {'active', 'ended'}, '会议数据已清理，无法补充识别', 409)
-            require(not m['research_paused'] and not self.blocked_reason(m), '请先恢复本场自动查证并检查授权', 409)
+            require(not m['research_paused'] and not self.blocked_reason(m, db=db), '请先恢复本场自动查证并检查授权', 409)
             task = self.store._get(db, 'wb_detection_task', tid)
             require(task['meeting_id'] == mid and task['state'] == 'needs_review', '该补偿项无需重试', 409)
             proposals = [task['proposal']] if task.get('proposal') else [

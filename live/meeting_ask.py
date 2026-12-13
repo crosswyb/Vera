@@ -208,12 +208,17 @@ class MeetingAsk:
                 key = json.loads(row[0])["key"]
         self.recipient_key = bytes.fromhex(key)
 
+    @staticmethod
+    def _same_recipient(model, active):
+        return (model.profile_key(), model.base_url, model.api_key) == (
+            active.profile_key(), active.base_url, active.api_key)
+
     def _recipient(self, db, model=None, *, allow_write=True):
         active = self.settings.current.model
         model = active if model is None else model
         identity = json.dumps([*model.profile_key(), model.base_url, model.api_key])
         fingerprint = hmac.new(self.recipient_key, identity.encode(), hashlib.sha256).hexdigest()
-        if (model.profile_key(), model.base_url, model.api_key) != (active.profile_key(), active.base_url, active.api_key):
+        if not self._same_recipient(model, active):
             recipient_id = hmac.new(self.recipient_key, ("ask-profile:" + fingerprint).encode(), hashlib.sha256).hexdigest()
             return {"recipient_id": recipient_id, "name": model.name, "base_url": model.base_url}
         row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='active_recipient'").fetchone()
@@ -236,8 +241,11 @@ class MeetingAsk:
     def sync_recipient(self):
         # Persist transitions without changing the provider file schema. A
         # restart after an interrupted save still detects any changed recipient.
-        with self.settings.lock, self.store.transaction() as db:
-            self._recipient(db)
+        with self.settings.lock:
+            with self.store.transaction() as db:
+                recipient = self._recipient(db)
+            # Publish this as one immutable unit: never pair the old token with a new address.
+            self.wb.capabilities["model_consent"] = recipient
 
     def _owned_meeting(self, db, principal, mid):
         m = self.evidence.check_meeting(db, principal, mid)

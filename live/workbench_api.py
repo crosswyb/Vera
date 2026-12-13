@@ -470,7 +470,10 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings")
     def workbench_create():
-        return jsonify(wb.create(g.member, body(NewMeeting))), 201
+        value = body(NewMeeting)
+        if value.data_scope == "real" and value.permissions is None:
+            value.permissions = MeetingPermissions()  # No implicit consent from older clients.
+        return jsonify(wb.create(g.member, value, require_recipient=True)), 201
 
     @app.patch("/live/v2/meetings/<mid>")
     def workbench_rename(mid):
@@ -659,7 +662,7 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/permissions")
     def workbench_permissions(mid):
-        return jsonify(wb.permissions(g.member, mid, body(MeetingPermissions)))
+        return jsonify(wb.permissions(g.member, mid, body(MeetingPermissions), require_recipient=True))
 
     @app.post("/live/v2/meetings/<mid>/questions")
     def workbench_question(mid):

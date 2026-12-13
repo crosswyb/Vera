@@ -366,6 +366,11 @@ class DetectionRecoveryTest(unittest.TestCase):
         self.assertIsNotNone(reopened.detection_recovery_work(self.agent))
 
     def test_pause_end_and_revocation_fence_recovery_results(self):
+        # The injected fake, like a real worker, must identify its frozen recipient.
+        self.model.config = self.wb.provider_settings.current.model.model_copy(
+            update={"api_key": "synthetic-fixture", "enabled": True})
+        self.wb.provider_settings.current = self.wb.provider_settings.current.model_copy(update={"model": self.model.config})
+        self.wb.meeting_ask.sync_recipient()
         for operation in ['pause_research', 'end', 'revoke']:
             with self.subTest(operation=operation):
                 self.mid = self.wb.create(self.owner, NewMeeting(title=operation, data_scope='real'))['id']

@@ -37,7 +37,7 @@ class BusinessMemoryTest(unittest.TestCase):
         self.memory.configure(self.owner, RECIPIENT, True, realtime=True, history=True)
 
     def meeting(self, mid, day, *segments, state="ended", allowed=True):
-        meeting = {"id": mid, "project_id": self.project, "title": mid, "state": state,
+        meeting = {"id": mid, "project_id": self.project, "title": mid, "state": state, "data_scope": "synthetic",
                    "created_at": when(day), "ended_at": when(day) + 120 if state == "ended" else None,
                    "permissions": {"model": allowed, "updated_at": 1}}
         with self.store.transaction() as db:
