@@ -7,7 +7,6 @@ import secrets
 import shutil
 import signal
 import sqlite3
-import time
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -94,67 +93,43 @@ def check_provider(config=None):
 
 
 def maintain_local_material_index(database, *, dry_run=False):
-    """Rebuild only the current local-reference index, without changing the FTS format."""
+    """Take the runtime lock before the explicit, offline CLI maintenance."""
+    from live.reference_index_maintenance import maintain_locked
+
     database = Path(database)
     if not database.is_file():
         raise SystemExit("找不到工作区数据库。")
     lock = FileLock(str(database) + ".workbench-runtime.lock", timeout=0)
     try:
         with lock:
-            # Match the runtime lock before opening the DB. Never run this
-            # automatically from the capture process or its HTTP handlers.
-            read_uri = database.resolve().as_uri() + ("?mode=ro" if dry_run else "?mode=rw")
-            db = sqlite3.connect(read_uri, uri=True, timeout=0.25, isolation_level=None)
-            try:
-                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if "wb_local_passage" not in tables:
-                    return {"state": "not_needed", "attachment_index_maintenance_pending": False}
-                existing = "wb_local_material_maintenance" in tables
-                if dry_run:
-                    pending = not existing or LiveStore.local_material_maintenance_pending(db)
-                    return {"state": "pending" if pending else "not_needed",
-                            "attachment_index_maintenance_pending": pending}
-                if "records" in tables and db.execute(
-                    """SELECT 1 FROM records WHERE kind='wb_meeting'
-                       AND json_extract(data,'$.state')='active' LIMIT 1"""
-                ).fetchone():
-                    return {"state": "active_meeting", "attachment_index_maintenance_pending": True}
-                db.execute("PRAGMA secure_delete=ON")
-                db.execute("BEGIN IMMEDIATE")
-                LiveStore.init_local_material_maintenance(db)
-                generation, maintained = db.execute("""SELECT generation,maintained_generation
-                    FROM wb_local_material_maintenance WHERE id=1""").fetchone()
-                if generation <= maintained:
-                    db.commit()
-                    return {"state": "not_needed", "attachment_index_maintenance_pending": False}
-                # A rebuild from the remaining rows resets old postings. It
-                # preserves the table's readable FTS5 format; no full VACUUM.
-                deadline = time.monotonic() + 20
-                db.set_progress_handler(lambda: int(time.monotonic() > deadline), 1000)
-                try:
-                    db.execute("INSERT INTO wb_local_passage(wb_local_passage) VALUES('rebuild')")
-                except sqlite3.OperationalError as exc:
-                    if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_INTERRUPT:
-                        raise
-                    db.rollback()
-                    return {"state": "rebuild_pending", "attachment_index_maintenance_pending": True}
-                finally:
-                    db.set_progress_handler(None, 0)
-                db.commit()
-                busy, frames, written = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
-                if busy or frames != written:
-                    return {"state": "checkpoint_pending", "attachment_index_maintenance_pending": True}
-                # Clear only the generation rebuilt above. If another writer
-                # deleted anything after our commit, that work remains pending.
-                db.execute("""UPDATE wb_local_material_maintenance SET maintained_generation=?
-                              WHERE id=1 AND generation=?""", (generation, generation))
-                pending = LiveStore.local_material_maintenance_pending(db)
-                return {"state": "pending" if pending else "maintained",
-                        "attachment_index_maintenance_pending": pending}
-            finally:
-                db.close()
+            return maintain_locked(database, dry_run=dry_run)
     except Timeout:
         raise SystemExit("Vera 正在运行，请退出应用后再清理资料索引。") from None
+
+
+def attachment_index_maintenance_enabled(state_dir, *, desktop, synthetic_network):
+    # Ask the OS account, not the overridable HOME of an isolated App or CLI.
+    # Nonstandard workspaces remain manual, including the disconnected QA app.
+    import sys
+
+    if (sys.platform != "darwin" or not desktop or synthetic_network
+            or any(os.environ.get(key) for key in ("VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"))):
+        return False
+    try:
+        import pwd
+        import stat
+
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).resolve()
+        normal_state = account_home / "Library/Application Support/ZSJH/Workbench"
+        if Path(state_dir) != normal_state or normal_state.resolve() != normal_state:
+            return False
+        database = normal_state / "workbench.sqlite3"
+        info = database.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_nlink == 1
+                and not any((normal_state / ("workbench.sqlite3" + suffix)).is_symlink()
+                            for suffix in ("-wal", "-shm")))
+    except (KeyError, OSError, RuntimeError):
+        return False
 
 
 def compact_database(database, *, dry_run=False):
@@ -294,7 +269,8 @@ def main():
         print(json.dumps(maintain_local_material_index(database, dry_run=args.dry_run), ensure_ascii=False))
         return
     load_dotenv(args.env_file, override=False)
-    args.state_dir = args.state_dir.expanduser().resolve()
+    selected_state_dir = args.state_dir.expanduser()
+    args.state_dir = selected_state_dir.resolve()
     args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.environ["ZSJH_LIVE_MODEL_USAGE_DB"] = str(args.state_dir / "model-usage.sqlite3")
     os.environ["ZSJH_WB_SEARCH_USAGE_DB"] = str(args.state_dir / "search-usage.sqlite3")
@@ -340,7 +316,10 @@ def main():
         print(json.dumps(result, ensure_ascii=False))
         return
     from live.workbench_runtime import WorkbenchRuntime
-    runtime = WorkbenchRuntime.configured(wb).start()
+    startup_index_maintenance = attachment_index_maintenance_enabled(
+        selected_state_dir, desktop=args.desktop, synthetic_network=args.synthetic_network,
+    )
+    runtime = WorkbenchRuntime.configured(wb).start(maintain_attachment_index=startup_index_maintenance)
     server = make_server("127.0.0.1", args.port, app, threaded=True)
     feishu_worker = app.extensions["feishu_worker"]
     feishu_worker.start()

@@ -1389,8 +1389,12 @@ class WorkbenchRuntime:
             if previous_search is not getattr(self.researcher, "search", None) and callable(getattr(previous_search, "close", None)):
                 previous_search.close()
 
-    def start(self):
+    def start(self, *, maintain_attachment_index=False):
         self.lock.acquire(timeout=0)
+        if maintain_attachment_index:
+            from live.reference_index_maintenance import maintain_reference_index_at_startup
+
+            maintain_reference_index_at_startup(self.wb.store.path, self.lock)
         self.wb.recover()
         self.thread = threading.Thread(target=self._run, daemon=True, name="wb-runtime")
         self.thread.start()

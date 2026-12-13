@@ -53,7 +53,8 @@ class MeetingStorageTest(unittest.TestCase):
         return self.wb.finish(self.agent, work, result)
 
     def test_api_is_owner_only_and_invalid_setting_keeps_previous_value(self):
-        expected = {"output_root": str(self.original), "default_output_root": str(self.original)}
+        expected = {"output_root": str(self.original), "default_output_root": str(self.original),
+                    "attachment_index_maintenance_pending": False}
         self.assertEqual(self.client.get("/live/v2/storage", headers=self.headers).json, expected)
         self.assertEqual(self.client.get("/live/v2/storage").status_code, 401)
         for verb in ("get", "put"):
@@ -96,7 +97,10 @@ class MeetingStorageTest(unittest.TestCase):
         self.assertFalse((self.destination / old["directory"]).exists())
         self.assertFalse((self.original / new["directory"]).exists())
         self.open_app(configured=self.root / "different-cli-default")
-        self.assertEqual(self.wb.storage(self.owner), {"output_root": str(self.destination), "default_output_root": str(self.original)})
+        self.assertEqual(self.wb.storage(self.owner), {
+            "output_root": str(self.destination), "default_output_root": str(self.original),
+            "attachment_index_maintenance_pending": False,
+        })
         self.assertTrue(self.wb.artifact(self.owner, q["artifact_id"])["document"]["on_disk"])
         self.assertEqual(self.wb.meeting_file(self.owner, old["id"], "transcript"), transcript)
         self.assertEqual(self.create("重开后的会议")["output_root"], str(self.destination))
