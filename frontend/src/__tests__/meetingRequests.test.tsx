@@ -500,6 +500,37 @@ it('retires a denied priority write, without demanding an artificial new generat
 })
 
 
+it('keeps the latest search results when an older first page arrives last', async () => {
+  const oldPage = deferred()
+  const newPage = deferred()
+  mount()
+  await screen.findByText('阅读纪要')
+  const fetcher = vi.mocked(fetch)
+  const original = fetcher.getMockImplementation()!
+  const searchUrl = (query: string) =>
+    '/live/v2/meetings/a/search?q=' + encodeURIComponent(query) + '&segment_offset=0&question_offset=0'
+  fetcher.mockImplementation((path, opts) => {
+    if (String(path).endsWith(searchUrl('旧请求'))) return oldPage.response
+    if (String(path).endsWith(searchUrl('新请求'))) return newPage.response
+    return original(path, opts)
+  })
+  const input = screen.getByLabelText('搜索本场转写或查证问题')
+  const hasRequested = (query: string) => fetcher.mock.calls.some(([path]) => String(path).endsWith(searchUrl(query)))
+  fireEvent.input(input, { target: { value: '旧请求' } })
+  await waitFor(() => expect(hasRequested('旧请求')).toBe(true))
+  fireEvent.input(input, { target: { value: '新请求' } })
+  await waitFor(() => expect(hasRequested('新请求')).toBe(true))
+  const page = (id: string, text: string) => ({
+    segments: [{ segment_id: id, source: 'microphone', text }],
+    segment_total: 1, questions: [], question_total: 0,
+  })
+  await newPage.send(page('new', '最新搜索命中'))
+  expect(await screen.findByText('最新搜索命中')).toBeInTheDocument()
+  await oldPage.send(page('old', '过期搜索命中'))
+  expect(screen.getByText('最新搜索命中')).toBeInTheDocument()
+  expect(screen.queryByText('过期搜索命中')).toBeNull()
+})
+
 it('preserves raw search pagination and ignores append during a new query debounce', async () => {
   const card = { id: 'test-card', title: '合成现题', state: 'paused', meeting_id: 'a', version: 2, generation: 3 }
   const first = { ...snapshot(), questions: [card, { ...card, id: 'second', title: '合成次题' }] }

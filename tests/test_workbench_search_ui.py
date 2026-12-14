@@ -1,4 +1,4 @@
-"""In-meeting search accessibility, focus restoration, and race-condition fencing checks."""
+"""In-meeting search accessibility and transcript focus restoration checks."""
 
 from pathlib import Path
 import unittest
@@ -18,9 +18,7 @@ class SearchUIRegressionTests(unittest.TestCase):
         self.assertIn("ArrowUp", topbar)
         self.assertIn("Escape", topbar)
 
-    def test_late_search_response_fence_and_panel_switch_cancel(self):
+    def test_return_to_latest_segments_restores_follow_mode(self):
         app_src = (ROOT / "frontend/src/App.tsx").read_text()
-        self.assertIn("searchSeqRef", app_src)
-        self.assertIn("if (searchSeqRef.current !== seq) return", app_src)
         self.assertIn("onReturnToLatestSegments", app_src)
         self.assertIn("setFollowLatest(true)", app_src)
