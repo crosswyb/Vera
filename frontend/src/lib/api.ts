@@ -15,6 +15,8 @@ export interface ApiRequestOptions {
   body?: unknown
   etag?: string
   fresh?: boolean
+  isCurrent?: () => boolean
+  onAccessDenied?: () => void
   signal?: AbortSignal
   token?: string
 }
@@ -26,6 +28,7 @@ export interface ApiClientConfig {
 }
 
 const MAX_ETAG_ENTRIES = 160
+const latestRead = new Map<string, symbol>()
 const etagCache = new Map<string, { etag: string; data: unknown }>()
 
 function setEtagEntry(key: string, value: { etag: string; data: unknown }) {
@@ -39,6 +42,7 @@ function setEtagEntry(key: string, value: { etag: string; data: unknown }) {
 
 export function clearApiEtagCache() {
   etagCache.clear()
+  latestRead.clear()
 }
 
 export function createApiClient(config: ApiClientConfig) {
@@ -53,6 +57,10 @@ export function createApiClient(config: ApiClientConfig) {
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
     const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
+    const key = !skipCache && method === 'GET' && token ? `${token}:${path}` : null
+    // A 304 validates the payload paired with the outgoing If-None-Match,
+    // not whatever a concurrent response has since placed under this path.
+    const cached = key ? etagCache.get(key) : undefined
     const headers: Record<string, string> = {}
     if (token) {
       headers.Authorization = `Bearer ${token}`
@@ -63,11 +71,8 @@ export function createApiClient(config: ApiClientConfig) {
       headers['Cache-Control'] = 'no-store'
     } else if (opts.etag) {
       headers['If-None-Match'] = opts.etag
-    } else {
-      const cached = etagCache.get(`${token}:${path}`)
-      if (cached) {
-        headers['If-None-Match'] = cached.etag
-      }
+    } else if (cached) {
+      headers['If-None-Match'] = cached.etag
     }
 
     const init: RequestInit = {
@@ -81,46 +86,54 @@ export function createApiClient(config: ApiClientConfig) {
       init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)
     }
 
-    const res = await fetch(path, init)
-    if (!skipCache && res.status === 304) {
-      const cached = etagCache.get(`${token}:${path}`)
-      if (cached) return cached.data as T
-    }
-    if (res.status === 401) {
-      config.onUnauthorized?.(generation)
-      let message = '访问凭证无效或已过期'
-      try {
-        const err = (await res.json()) as { error?: string }
-        if (err?.error) message = err.error
-      } catch {
-        // ignore JSON parse failure
+    const request = Symbol()
+    if (key) latestRead.set(key, request)
+    try {
+      const res = await fetch(path, init)
+      if (res.status === 304 && cached && cached.etag === headers['If-None-Match']) return cached.data as T
+      if ((res.status === 401 || res.status === 403) && !opts.signal?.aborted &&
+          config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
+        opts.onAccessDenied?.()
+        if (res.status === 401) config.onUnauthorized?.(generation)
       }
-      throw new ApiError(message, 401)
-    }
-
-    let payload: unknown = null
-    const text = await res.text()
-    if (text) {
-      try {
-        payload = JSON.parse(text)
-      } catch {
-        payload = { error: text }
+      if (res.status === 401) {
+        let message = '访问凭证无效或已过期'
+        try {
+          const err = (await res.json()) as { error?: string }
+          if (err?.error) message = err.error
+        } catch {
+          // ignore JSON parse failure
+        }
+        throw new ApiError(message, 401)
       }
-    }
 
-    if (!res.ok) {
-      const obj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
-      const message =
-        typeof obj.error === 'string' && obj.error.trim()
-          ? obj.error
-          : `请求失败（${res.status}）`
-      throw new ApiError(message, res.status, obj)
-    }
+      let payload: unknown = null
+      const text = await res.text()
+      if (text) {
+        try {
+          payload = JSON.parse(text)
+        } catch {
+          payload = { error: text }
+        }
+      }
 
-    const resEtag = res.headers.get('ETag')
-    if (!skipCache && method === 'GET' && resEtag && token) {
-      setEtagEntry(`${token}:${path}`, { etag: resEtag, data: payload })
+      if (!res.ok) {
+        const obj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
+        const message =
+          typeof obj.error === 'string' && obj.error.trim()
+            ? obj.error
+            : `请求失败（${res.status}）`
+        throw new ApiError(message, res.status, obj)
+      }
+
+      const resEtag = res.headers.get('ETag')
+      if (key && resEtag && latestRead.get(key) === request && !opts.signal?.aborted &&
+          config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
+        setEtagEntry(key, { etag: resEtag, data: payload })
+      }
+      return payload as T
+    } finally {
+      if (key && latestRead.get(key) === request) latestRead.delete(key)
     }
-    return payload as T
   }
 }

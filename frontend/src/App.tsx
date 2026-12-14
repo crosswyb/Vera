@@ -378,6 +378,8 @@ export function App() {
   const [detailTab, setDetailTab] = useState<DetailTabKey>(initialHash.detailTab)
   const [queueFilter, setQueueFilter] = useState<QueueFilterKind>('all')
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(initialHash.questionId)
+  const selectedQuestionIdRef = useRef(selectedQuestionId)
+  selectedQuestionIdRef.current = selectedQuestionId
   const [recentIds, setRecentIds] = useState<string[]>([])
 
   // Server data
@@ -428,13 +430,21 @@ export function App() {
   const evidenceReadyRef = useRef(false)
   evidenceReadyRef.current = evidenceReady
   const authGeneration = authGenRef.current
+  function denyEvidenceAccess() {
+    // A snapshot that began before this local read was denied cannot restore
+    // access. The next authorized poll may reopen it; do not retry the action.
+    snapshotInFlightRef.current = null
+    evidenceReadyRef.current = false
+    setEvidenceReady(false)
+    setSnapshotFailed(true)
+  }
   function canActOnQuestion(mid: string, q: QuestionRecord) {
     const snap = snapshotRef.current
     const current = snap?.questions.find(item => item.id === q.id)
     return evidenceReadyRef.current && routeRef.current === 'meeting' &&
       authGenRef.current === authGeneration && activeMeetingIdRef.current === mid &&
       snap?.meeting.id === mid && ['active', 'ended'].includes(snap.meeting.state) &&
-      q.meeting_id === mid && current?.meeting_id === mid && current.version === q.version &&
+      selectedQuestionIdRef.current === q.id && q.meeting_id === mid && current?.meeting_id === mid && current.version === q.version &&
       current.generation === q.generation && current.state === q.state &&
       Number.isSafeInteger(q.version) && q.version > 0 &&
       Number.isSafeInteger(q.generation) && q.generation! > 0 &&
@@ -466,6 +476,18 @@ export function App() {
         token.settled = true
         await loadSnapshot(mid, false)
       }
+    }
+  }
+
+  async function updateFromDialog(mid: string, q: QuestionRecord, send: () => Promise<QuestionRecord>) {
+    try {
+      await updateAttempt(mid, q, send)
+    } catch (error) {
+      if (routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGeneration === authGenRef.current &&
+          selectedQuestionIdRef.current === q.id && error instanceof ApiError && error.status === 409) {
+        notify('问题已有变化，未提交修改，请重新打开后确认。')
+      }
+      throw error
     }
   }
 
@@ -561,7 +583,7 @@ export function App() {
         getAuthGeneration: () => authGenRef.current,
         onUnauthorized: (gen) => {
           if (gen !== authGenRef.current) return
-          setEvidenceReady(false)
+          denyEvidenceAccess()
           if (bootstrapRef.current?.isDesktopBootstrap) {
             postNative({ action: 'workbenchConnectionFailed' })
             return
@@ -935,7 +957,7 @@ export function App() {
       setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null })
     }
     if (publicQueryTarget && !canActOnQuestion(activeMeetingId || '', publicQueryTarget)) setPublicQueryTarget(null)
-  }, [activeMeetingId, route, evidenceReady, pendingQuestions, snapshot, authGeneration, questionDialogState.editing, publicQueryTarget])
+  }, [activeMeetingId, selectedQuestionId, route, evidenceReady, pendingQuestions, snapshot, authGeneration, questionDialogState.editing, publicQueryTarget])
 
   // Navigation invalidates reads even when returning to the same meeting ID.
   useLayoutEffect(() => {
@@ -1012,7 +1034,7 @@ export function App() {
       lastSnapshotPollAtRef.current = Date.now()
       if (showSpinner) setSnapshotFailed(false)
       try {
-        const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`)
+        const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`, { isCurrent })
         if (!isCurrent()) return
         if (data.meeting.id !== mid) throw new Error('会议不匹配')
         const preview = filePreviewRef.current
@@ -2052,7 +2074,8 @@ export function App() {
               }}
               authGeneration={authGenRef.current}
               awaitingRefresh={id => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))}
-              evidenceCurrent={(mid, generation) => evidenceReady && routeRef.current === 'meeting' &&
+              onEvidenceDenied={denyEvidenceAccess}
+              evidenceCurrent={(mid, generation) => evidenceReadyRef.current && routeRef.current === 'meeting' &&
                 activeMeetingIdRef.current === mid && authGenRef.current === generation}
               onLocateSegment={(sid) => {
                 setFullSearchOpen(false)
@@ -2578,7 +2601,7 @@ export function App() {
           if (!mid) return
           if (questionDialogState.editing) {
             const q = questionDialogState.editing
-            await updateAttempt(mid, q, () => api<QuestionRecord>(
+            await updateFromDialog(mid, q, () => api<QuestionRecord>(
               `/live/v2/questions/${encodeURIComponent(q.id)}`,
               {
                 method: 'PATCH',
@@ -2618,7 +2641,7 @@ export function App() {
         question={publicQueryTarget}
         onSubmit={async (q, publicQuery) => {
           if (!activeMeetingId) return
-          await updateAttempt(activeMeetingId, q, () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
+          await updateFromDialog(activeMeetingId, q, () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
             method: 'POST',
             body: {
               expected_version: q.version,

@@ -50,14 +50,14 @@ function navigate(hash: string) {
   fireEvent(window, new HashChangeEvent('hashchange'))
 }
 
-function mount(firstSnapshot = Promise.resolve(Response.json(snapshot())), action?: ReturnType<typeof deferred>) {
+function mount(firstSnapshot = Promise.resolve(Response.json(snapshot())), action?: ReturnType<typeof deferred>, endpoint = '/questions/test-card/actions') {
   window.history.replaceState(null, '', '#meeting/a?view=files')
   window.sessionStorage.setItem('wb_access', 'synthetic')
   const files: ReturnType<typeof deferred>[] = []
   const refreshes: ReturnType<typeof deferred>[] = []
   let first = true
   vi.stubGlobal('fetch', vi.fn((path: string) => {
-    if (action && path.endsWith('/questions/test-card/actions')) return action.response
+    if (action && path.endsWith(endpoint)) return action.response
     if (path.endsWith('/home')) {
       return Promise.resolve(Response.json({ member: { role: 'owner' }, meetings: [alpha, beta], materials: [] }))
     }
@@ -299,4 +299,55 @@ it.each(['meeting', 'generation', 'permission', 'public-query'])('retires stale 
   expect(screen.queryByDisplayValue(draft)).toBeNull()
   expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/actions'))).toHaveLength(0)
   expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(0)
+})
+
+it.each(['evidence', 'document'])('retires the pre-denial poll on a local %s 403 and waits for a new authorized snapshot', async kind => {
+  const card = { id: 'test-card', title: '待核对问题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, artifact_id: 'doc', result: {
+      answer: '合成答复', brief: { short_answer: '有效短答' }, evidence_status: 'meeting_context',
+      meeting_evidence: [{ segment_id: 'unloaded', revision: 3, quote: '合成引文' }],
+    } }
+  const first = { ...snapshot(), transcript_page: { revision_epoch: 0 }, questions: [card],
+    documents: [{ id: 'doc', state: 'saved', hash: 'hash', meeting_id: 'a', question_id: card.id,
+      question_version: card.version, basis_stale: false }] }
+  const read = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), read,
+    kind === 'evidence' ? '/questions/test-card/evidence' : '/artifacts/doc')
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  await screen.findByText('修改与操作')
+  dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  fireEvent.click(screen.getByText(kind === 'evidence' ? '证据来源' : 'Markdown'))
+  if (kind === 'evidence') fireEvent.click(await screen.findByText('只读预览'))
+  expect(screen.getByText('有效短答')).toBeInTheDocument()
+  await read.send({ error: '成员已失效' }, 403)
+  expect(screen.queryByText(/有效短答|修改与操作|只读预览|另存/)).toBeNull()
+  await refreshes[0].send(first)
+  expect(screen.queryByText(/有效短答|修改与操作|只读预览|另存/)).toBeNull()
+  fireEvent.click(screen.getByText('参考回答'))
+  dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(2))
+  await refreshes[1].send(first)
+  expect(screen.getByText('修改与操作')).toBeInTheDocument()
+  expect(screen.getByText('合成答复')).toBeInTheDocument()
+})
+
+it('explains a confirmed edit conflict after the dialog has retired', async () => {
+  const card = { id: 'test-card', title: '合成题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '合成答复' } }
+  const first = { ...snapshot(), questions: [card] }
+  const edit = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), edit, '/questions/test-card')
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  fireEvent.click(await screen.findByText('修改与操作'))
+  fireEvent.click(screen.getByText('修改问题'))
+  fireEvent.click(await screen.findByText('保存修改'))
+  expect(screen.queryByText('合成答复')).toBeNull()
+  await edit.send({}, 409)
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await refreshes[0].send(first)
+  expect(toast).toHaveBeenCalledWith(expect.stringContaining('未提交修改'))
+  expect(screen.getByText('合成答复')).toBeInTheDocument()
 })

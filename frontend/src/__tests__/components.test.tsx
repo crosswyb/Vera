@@ -3815,6 +3815,28 @@ describe('one current answer across transcript, list, dossier and document', () 
     }
   })
 
+  it('shows the finished post-meeting edit even when the previous pause left resume_queued set', () => {
+    const paused = { ...card, state: 'paused', generation: 5, resume_queued: true }
+    const { rerender } = render(view(paused))
+    expect(screen.queryByText('青穹短答')).toBeNull()
+    const edit = { ...paused, version: 3, generation: 6, manual_requested: true, state: 'queued', result: null }
+    rerender(view(edit))
+    expect(screen.queryByText('青穹短答')).toBeNull()
+    const progress = { version: 3, generation: 6, started_at: 10 }
+    rerender(view({ ...edit, state: 'running', lease_id: 'active', progress }))
+    expect(screen.getAllByText('查证中')).toHaveLength(3)
+    const finished = { ...edit, state: 'completed', stage: '已保存', progress: { ...progress, finished_at: 14 },
+      result: { answer: '手动修订后确认的答案', brief: { short_answer: '青穹新答' }, evidence_status: 'model_explanation' } }
+    for (const conflict of [{ lease_id: 'active' }, { progress }, { progress: { ...progress, generation: 4, finished_at: 14 } }]) {
+      rerender(view({ ...finished, ...conflict }))
+      expect(screen.queryByText(/青穹新答|手动修订后确认/)).toBeNull()
+    }
+    rerender(view(finished))
+    expect(screen.getAllByText('青穹新答')).toHaveLength(3)
+    expect(screen.getByText('手动修订后确认的答案')).toBeInTheDocument()
+    expect(screen.queryByText(/青穹短答|结果待确认/)).toBeNull()
+  })
+
   it('checks the current snapshot rather than a cached search badge', () => {
     render(view({ ...card, generation: 5, state: 'failed' }, {
       fullSearchOpen: true, searchQuery: '合成', searchResult: {

@@ -10,6 +10,7 @@ export type EvidenceContext = {
   authGeneration: number
   current: (meetingId: string, authGeneration: number) => boolean
   available: boolean
+  accessDenied?: () => void
   awaitingRefresh?: (id: string) => boolean
   revealTranscript: () => void
 }
@@ -68,8 +69,10 @@ export function questionPresentation(ctx: EvidenceContext | undefined, q: Questi
     q.progress?.generation === q.generation && q.progress?.version === q.version && matchesAttempt(q, q.progress)
     ? q.progress : undefined
   const terminal = ['completed', 'insufficient'].includes(q.state)
+  // resume_queued records a pause at meeting end. A later manual edit and
+  // finish may retain it, unlike the active lease and automatic-query marker.
   const active = ['failed', 'outcome_unknown', 'cancelled', 'paused', 'needs_review', 'superseded'].includes(q.stage ?? '') ||
-    q.lease_id || q.auto_query_pending || q.resume_queued ||
+    q.lease_id || q.auto_query_pending ||
     isWorkingQuestion(q.stage) || q.stage === '等待研究' ||
     (q.progress && (!matchesAttempt(q, q.progress) || (q.progress.started_at && !q.progress.finished_at)))
   const eligible = !pending && !failure && !stale && !active

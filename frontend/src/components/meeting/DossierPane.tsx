@@ -134,7 +134,6 @@ export function DossierPane({
     }
   }
 
-
   return (
     <section
       id="results-panel"
@@ -549,7 +548,7 @@ function CurrentDocument({ context, document, question }: {
     async function read() {
       const path = '/live/v2/artifacts/' + encodeURIComponent(document.id)
       const data = await context.api<{ document?: DocumentRecord; content?: string }>(
-        path, { signal: controller.signal, fresh: true })
+        path, { signal: controller.signal, fresh: true, isCurrent: active, onAccessDenied: context.accessDenied })
       if (!active()) return
       const doc = data?.document
       if (!doc || !matchesDocument(doc, question, context) || doc.question_generation !== question.generation ||

@@ -253,6 +253,7 @@ export interface MeetingViewProps {
   onReturnToLatestSegments: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
   authGeneration?: number
+  onEvidenceDenied?: () => void
   awaitingRefresh?: (id: string) => boolean
   evidenceCurrent?: (meetingId: string, generation: number) => boolean
   onLocateSegment: (segmentId: string) => void
@@ -423,7 +424,7 @@ export function MeetingView(props: MeetingViewProps) {
   const evidenceContext = props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
     api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
     authGeneration: props.authGeneration, current: props.evidenceCurrent,
-    awaitingRefresh: props.awaitingRefresh,
+    accessDenied: props.onEvidenceDenied, awaitingRefresh: props.awaitingRefresh,
     available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
     revealTranscript: () => {
       props.onFollowLatestChange(false)

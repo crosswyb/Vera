@@ -128,7 +128,9 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
     setPreview({ kind, index, ref })
     try {
       const path = '/live/v2/meetings/' + encodeURIComponent(ctx.meetingId) + '/questions/' + encodeURIComponent(q.id)
-      const data = await ctx.api<Record<string, unknown>>(path + '/evidence', { method: 'POST', body, signal: controller.signal })
+      const data = await ctx.api<Record<string, unknown>>(path + '/evidence', {
+        method: 'POST', body, signal: controller.signal, isCurrent, onAccessDenied: ctx.accessDenied,
+      })
       if (!isCurrent()) return
       const expected = { ...body, meeting_id: ctx.meetingId, question_id: q.id, quote: ref.quote ?? null }
       const segment = loaded(ctx, ref)

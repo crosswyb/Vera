@@ -231,3 +231,44 @@ it('a fresh dossier read neither reuses nor populates the history view ETag cach
   await expect(api(route, { fresh: true })).rejects.toMatchObject({ status: 304 })
   expect(await api(route)).toEqual({ content: '历史' })
 })
+
+it.each(['older-304', 'older-200', 'retired'])('binds each snapshot ETag to the payload it validated (%s)', async scenario => {
+  const api = context().api
+  const path = '/live/v2/meetings/' + scenario + '/snapshot'
+  const result = (generation: number) => Response.json({ generation }, { headers: { ETag: '"' + generation + '"' } })
+  let finish!: (response: Response) => void
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(result(1))
+    .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+    .mockResolvedValueOnce(scenario === 'retired' ? new Response(null, { status: 304 }) : result(3))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+  vi.stubGlobal('fetch', fetcher)
+  await api(path)
+  let active = true
+  const older = api(path, { isCurrent: () => active })
+  expect(fetcher.mock.calls[1][1].headers['If-None-Match']).toBe('"1"')
+  if (scenario === 'retired') {
+    active = false
+    finish(result(2))
+    await older
+    expect(await api(path)).toEqual({ generation: 1 })
+    return
+  }
+  expect(await api(path)).toEqual({ generation: 3 })
+  finish(scenario === 'older-304' ? new Response(null, { status: 304 }) : result(2))
+  expect(await older).toEqual({ generation: scenario === 'older-304' ? 1 : 2 })
+  expect(await api(path)).toEqual({ generation: 3 })
+  expect(fetcher.mock.calls[3][1].headers['If-None-Match']).toBe('"3"')
+})
+
+it.each([401, 403, 404, 500])('only retires the current local read on explicit access denial (%i)', async status => {
+  const { api } = context()
+  const denied = vi.fn()
+  vi.stubGlobal('fetch', vi.fn(async () => Response.json({}, { status })))
+  for (const active of [false, true]) {
+    await expect(api('/live/v2/artifacts/synthetic', {
+      fresh: true, isCurrent: () => active, onAccessDenied: denied,
+    })).rejects.toMatchObject({ status })
+    expect(denied).toHaveBeenCalledTimes(active && (status === 401 || status === 403) ? 1 : 0)
+  }
+})
