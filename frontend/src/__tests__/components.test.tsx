@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
@@ -2910,13 +2910,25 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       return json({})
     }) as typeof fetch
 
+    const clickOlderTranscript = () => {
+      const button = document.getElementById('older-transcript')
+      expect(button).toBeInstanceOf(HTMLButtonElement)
+      expect(button).toHaveAccessibleName('查看更早发言')
+      fireEvent.click(button!)
+    }
+
+    let unmount: ReturnType<typeof render>['unmount'] | undefined
+    // Drive the App's real polling callback without waiting on the CI wall clock.
+    // Keep timeouts real for the dirty-event refresh and Testing Library waits.
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
     try {
-      const { unmount } = render(<App />)
+      unmount = render(<App />).unmount
 
       await waitFor(() => expect(screen.getByText(/AI 总结正在等待生成。/)).toBeInTheDocument())
 
       // Advance backend summary state -> next 1s active meeting snapshot poll automatically refreshes summary content
       summaryReady = true
+      await act(async () => { await vi.advanceTimersByTimeAsync(1000) })
       await waitFor(
         () => expect(screen.getByText(/正式纪要终稿：核心决议已落盘/)).toBeInTheDocument(),
         { timeout: 3500 },
@@ -2926,7 +2938,7 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       fireEvent.click(screen.getByRole('tab', { name: /实时转写/ }))
       await waitFor(() => expect(screen.getByText('长会议第182条发言')).toBeInTheDocument())
 
-      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      clickOlderTranscript()
       await waitFor(() => expect(screen.getByText('长会议第62条发言')).toBeInTheDocument())
 
       // Trigger dirty snapshot poll between page 1 and page 2 to verify cursor is NOT overwritten by snapshot tail next_before=182
@@ -2934,14 +2946,15 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
       window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-long' } }))
       expect(await screen.findByText('第301条已修订')).toBeInTheDocument()
 
-      fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
+      clickOlderTranscript()
       await waitFor(() => expect(screen.getByText('长会议第1条发言')).toBeInTheDocument())
-      expect(screen.queryByRole('button', { name: /查看更早发言/ })).not.toBeInTheDocument()
+      expect(document.getElementById('older-transcript')).toBeNull()
       expect(screen.getAllByText('长会议第62条发言')).toHaveLength(1)
       expect(screen.getAllByText('长会议第182条发言')).toHaveLength(1)
 
-      unmount()
     } finally {
+      unmount?.()
+      vi.useRealTimers()
       globalThis.fetch = originalFetch
       window.location.hash = previousHash
       window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
