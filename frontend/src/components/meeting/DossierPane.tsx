@@ -28,6 +28,7 @@ export interface DossierPaneProps {
   onBack: () => void
   onDetailTabChange: (tab: DetailTabKey) => void
   evidenceContext?: EvidenceContext
+  questionFeedback?: string
   onQuestionAction: (
     q: QuestionRecord,
     action: 'approve' | 'retry' | 'prioritize' | 'cancel',
@@ -74,6 +75,7 @@ export function DossierPane({
   onBack,
   onDetailTabChange,
   evidenceContext,
+  questionFeedback,
   onQuestionAction,
   onEditQuestion,
   onSetPublicQuery,
@@ -128,7 +130,7 @@ export function DossierPane({
       await onQuestionAction(question, action)
       setMenuOpen(false)
     } catch {
-      // Parent displays toast feedback
+      // Parent displays scoped feedback in the dossier.
     } finally {
       setBusyAction(null)
     }
@@ -170,6 +172,13 @@ export function DossierPane({
           ]}
         />
       </header>
+
+      {readable && questionFeedback && (
+        <div role="alert" className="shrink-0 flex items-start gap-2 px-4 py-2 text-[13px] font-medium text-[var(--warning)] bg-[var(--warning-bg)] border-b border-[var(--warning-line)]">
+          <AlertTriangle aria-hidden="true" className="w-4 h-4 shrink-0 mt-0.5" />
+          <span>{questionFeedback}</span>
+        </div>
+      )}
 
       {/* Independently scrollable reading body */}
       <div id="dossier-reader" className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 py-4 space-y-4">

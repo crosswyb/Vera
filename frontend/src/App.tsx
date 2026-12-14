@@ -334,6 +334,10 @@ function advanceTranscriptWindow(
   return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted) }
 }
 
+type QuestionAttempt = {
+  meetingId: string; id: string; minVersion: number; minGeneration: number; settled: boolean
+}
+
 type QuestionWrite = {
   action: 'approve' | 'retry' | 'prioritize' | 'cancel'
   public_query?: string
@@ -438,13 +442,24 @@ export function App() {
   // A poll started before an action finished cannot confirm its outcome.
   // Keep pending IDs across card/meeting switches until a later snapshot wins.
   const [evidenceReady, setEvidenceReady] = useState(false)
-  const questionRefresh = useRef(new Map<string, {
-    meetingId: string; id: string; minVersion: number; minGeneration: number; settled: boolean
-  }>())
+  const questionRefresh = useRef(new Map<string, QuestionAttempt>())
   const [pendingQuestions, setPendingQuestions] = useState(new Set<string>())
   const evidenceReadyRef = useRef(false)
   evidenceReadyRef.current = evidenceReady
   const authGeneration = authGenRef.current
+  // A toast may disappear behind the closing editor. Keep sanitized feedback
+  // in the dossier, but never carry it across a navigation (even A → B → A).
+  const feedbackSeq = useRef(0)
+  const [questionFeedback, setQuestionFeedback] = useState<{
+    message: string; awaiting?: QuestionAttempt
+  } | null>(null)
+  const clearQuestionFeedback = useCallback(() => {
+    feedbackSeq.current += 1
+    setQuestionFeedback(null)
+  }, [])
+  const cardPresent = !!activeSnapshot?.questions.some(q => q.id === selectedQuestionId && q.meeting_id === activeMeetingId)
+  useLayoutEffect(clearQuestionFeedback, [clearQuestionFeedback, route, authed, authGeneration, activeMeetingId, selectedQuestionId, cardPresent])
+
   function denyEvidenceAccess() {
     // A snapshot that began before this local read was denied cannot restore
     // access. The next authorized poll may reopen it; do not retry the action.
@@ -477,6 +492,8 @@ export function App() {
       if (inCard()) notify(message)
       throw new Error(message)
     }
+    clearQuestionFeedback()
+    const seq = feedbackSeq.current
     const key = JSON.stringify([mid, q.id])
     const action = 'action' in change
     const priorityOnly = action && change.action === 'prioritize'
@@ -500,19 +517,23 @@ export function App() {
     } catch (error) {
       const rejected = confirmedQuestionRejection(error)
       if (rejected) token.minGeneration = q.generation!
-      if (inCard()) {
+      if (inCard() && seq === feedbackSeq.current) {
         const status = error instanceof ApiError ? error.status : 0
         let message = '操作结果未确认，正在核对状态，未自动重试。'
         if (rejected) {
           if (status === 409) message = '问题状态已变化，未提交修改，请重新打开后确认。'
           else if (status === 403) message = '请求来源校验失败，未提交修改。'
           else if (status === 413) message = '提交内容过长，未提交修改。'
-          else message = '请求内容或格式不符合要求，未提交修改。'
+          else if (status === 400 && change.web_search_requested && !change.public_query?.trim()) {
+            message = '未提交修改。必须联网查证时，请填写公开检索词。'
+          } else message = '请求内容或格式不符合要求，未提交修改。'
         } else if (status === 403) message = '当前权限不可用，操作结果未确认。'
         else if (status === 404) message = '问题或会议已不可用，操作结果未确认。'
+        setQuestionFeedback({ message, awaiting: rejected || priorityOnly ? undefined : token })
         notify(message)
+        throw new Error(message)
       }
-      throw error
+      throw new Error('操作结果未确认。')
     } finally {
       token.settled = true
       if (inMeeting() && (priorityOnly || questionRefresh.current.get(key) === token)) {
@@ -1104,6 +1125,7 @@ export function App() {
                 Number.isSafeInteger(question.version) && question.version >= token.minVersion &&
                 Number.isSafeInteger(question.generation) && question.generation! >= token.minGeneration) {
               questionRefresh.current.delete(key)
+              setQuestionFeedback(feedback => feedback?.awaiting === token ? null : feedback)
             }
           }
           setPendingQuestions(new Set(questionRefresh.current.keys()))
@@ -2150,6 +2172,7 @@ export function App() {
               }}
               authGeneration={authGenRef.current}
               awaitingRefresh={awaitingRefresh}
+              questionFeedback={questionFeedback?.message}
               onEvidenceDenied={denyEvidenceAccess}
               evidenceCurrent={evidenceCurrent}
               onLocateSegment={(sid) => {
@@ -2169,6 +2192,7 @@ export function App() {
               }}
               onOpenQuestionDialog={(prefill = '', editQuestion) => {
                 if (!activeMeetingId) return
+                if (editQuestion) clearQuestionFeedback()
                 setQuestionDialogState({
                   open: true,
                   meetingId: activeMeetingId,
@@ -2176,7 +2200,10 @@ export function App() {
                   editing: editQuestion ?? null,
                 })
               }}
-              onOpenPublicQueryDialog={(q) => setPublicQueryTarget(q)}
+              onOpenPublicQueryDialog={(q) => {
+                clearQuestionFeedback()
+                setPublicQueryTarget(q)
+              }}
               onQuestionAction={async (q, action) => {
                 await updateAttempt(activeMeetingId, q, { action })
               }}

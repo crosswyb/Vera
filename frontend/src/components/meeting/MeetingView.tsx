@@ -255,6 +255,7 @@ export interface MeetingViewProps {
   authGeneration?: number
   onEvidenceDenied?: () => void
   awaitingRefresh?: (id: string) => boolean
+  questionFeedback?: string
   evidenceCurrent?: (meetingId: string, generation: number) => boolean
   onLocateSegment: (segmentId: string) => void
   onAddUtterance: (text: string) => Promise<void>
@@ -1564,6 +1565,7 @@ export function MeetingView(props: MeetingViewProps) {
             }}
             onDetailTabChange={props.onDetailTabChange}
             evidenceContext={evidenceContext}
+            questionFeedback={props.questionFeedback}
             onQuestionAction={props.onQuestionAction}
             onEditQuestion={(q) => props.onOpenQuestionDialog(undefined, q)}
             onSetPublicQuery={props.onOpenPublicQueryDialog}

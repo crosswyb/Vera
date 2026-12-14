@@ -258,6 +258,7 @@ it.each([200, 409, 503, 0])('holds retry pending across a pre-action poll, even 
   if (status === 409) expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
   else {
     expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+    if (status === 503 || status === 0) expect(document.getElementById('results-panel')).toHaveTextContent('操作结果未确认')
     if (status === 200) {
       for (const fields of [{ version: 3, generation: 4 }, { version: 2, generation: 6 }]) {
         const next = refreshes.length
@@ -274,6 +275,7 @@ it.each([200, 409, 503, 0])('holds retry pending across a pre-action poll, even 
       ...previous, version: 3, generation: 6, state: 'outcome_unknown', error: '连接提前结束',
     }] })
     expect(screen.getByText('连接提前结束')).toBeInTheDocument()
+    expect(document.getElementById('results-panel')).not.toHaveTextContent('操作结果未确认')
     expect(screen.queryByText(/旧轮结论|有来源支持|依据已变化/)).toBeNull()
   }
 })
@@ -351,6 +353,45 @@ it('explains a confirmed edit conflict after the dialog has retired', async () =
   await refreshes[0].send(first)
   expect(toast).toHaveBeenCalledWith(expect.stringContaining('未提交修改'))
   expect(screen.getByText('合成答复')).toBeInTheDocument()
+})
+
+it.each(['same', 'switch', 'late'])('keeps actionable edit feedback only in the originating dossier (%s)', async scenario => {
+  const card = { id: 'test-card', title: '合成题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '原始答复' } }
+  const first = { ...snapshot(), questions: [card, { ...card, id: 'second', title: '其他题' }] }
+  const edit = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), edit, '/questions/test-card')
+  await screen.findByText('阅读纪要')
+  const select = (id: string) => navigate('#meeting/a?view=questions&question=' + id)
+  const alert = () => document.querySelector('#results-panel > [role="alert"]')
+  select('test-card')
+  fireEvent.click(await screen.findByText('修改与操作'))
+  fireEvent.click(screen.getByText('修改问题'))
+  fireEvent.click(await screen.findByLabelText('本次必须联网查证'))
+  fireEvent.click(screen.getByText('保存修改'))
+  if (scenario === 'late') {
+    select('second')
+    select('test-card')
+  }
+  await edit.send({ write_status: 'not_applied', error: '不展示原始详情' }, 400)
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await refreshes[0].send(first)
+  expect(screen.getByText('原始答复')).toBeInTheDocument()
+  expect(document.body).not.toHaveTextContent('不展示原始详情')
+  if (scenario !== 'late') {
+    expect(alert()).toBeVisible()
+    expect(alert()).toHaveTextContent(/未提交修改.*公开检索词/)
+    if (scenario === 'switch') {
+      select('second')
+      expect(alert()).toBeNull()
+      select('test-card')
+    } else {
+      fireEvent.click(screen.getByText('修改与操作'))
+      fireEvent.click(screen.getByText('修改问题'))
+    }
+  }
+  expect(alert()).toBeNull()
+  expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(1)
 })
 
 it('retires the desktop session once on 401 and waits for a fresh document handshake', async () => {
@@ -435,6 +476,9 @@ it.each([
   await refreshes[0].send(status === 404 ? snapshot() : first)
   expect(Boolean(screen.queryByText('尚未核对的原答'))).toBe(confirmed)
   expect(Boolean(screen.queryByText('修改与操作'))).toBe(confirmed)
+  const panel = document.getElementById('results-panel')
+  expect(panel).not.toHaveTextContent('原始内部细节')
+  if (status !== 404) expect(panel).toHaveTextContent(confirmed ? '未提交' : '未确认')
   expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(1)
 })
 
