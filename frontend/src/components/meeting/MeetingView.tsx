@@ -26,6 +26,7 @@ import { TranscriptPane } from './TranscriptPane'
 import { MeetingSearchPane, type SearchFilterKind } from './MeetingSearchPane'
 import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
+import { questionPresentation } from './questionPresentation'
 import { SummaryAction } from './SummaryAction'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
@@ -220,8 +221,6 @@ export interface MeetingViewProps {
   detailTab: DetailTabKey
   queueFilter: QueueFilterKind
   selectedQuestionId: string | null
-  selectedDocContent: string | null
-  selectedDocLoading: boolean
   summaryContent: string | null
   summaryLoading: boolean
   summaryLoadError?: string | null
@@ -254,6 +253,7 @@ export interface MeetingViewProps {
   onReturnToLatestSegments: () => void
   onInspectSegment: (seg: TranscriptSegment) => void
   authGeneration?: number
+  awaitingRefresh?: (id: string) => boolean
   evidenceCurrent?: (meetingId: string, generation: number) => boolean
   onLocateSegment: (segmentId: string) => void
   onAddUtterance: (text: string) => Promise<void>
@@ -319,8 +319,6 @@ export function MeetingView(props: MeetingViewProps) {
     detailTab,
     queueFilter,
     selectedQuestionId,
-    selectedDocContent,
-    selectedDocLoading,
     summaryContent,
     summaryLoading,
     filePreviewKind,
@@ -418,14 +416,21 @@ export function MeetingView(props: MeetingViewProps) {
           : '开始收听'
   const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
   const selectedQuestion = questions.find((q) => q.id === selectedQuestionId) ?? null
-  const selectedDoc: DocumentRecord | null = selectedQuestion
-    ? documents.find(
-        (d) =>
-          d.id === selectedQuestion.artifact_id ||
-          d.id === selectedQuestion.document_id ||
-          d.question_id === selectedQuestion.id,
-      ) ?? null
+  const selectedDoc: DocumentRecord | null = selectedQuestion?.artifact_id
+    ? documents.find(d => d.id === selectedQuestion.artifact_id && d.meeting_id === meeting.id &&
+        d.question_id === selectedQuestion.id && d.question_version === selectedQuestion.version) ?? null
     : null
+  const evidenceContext = props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
+    api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
+    authGeneration: props.authGeneration, current: props.evidenceCurrent,
+    awaitingRefresh: props.awaitingRefresh,
+    available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
+    revealTranscript: () => {
+      props.onFollowLatestChange(false)
+      props.onClearFocusedSegment?.()
+      props.onMeetingTabChange('transcript')
+    },
+  } : undefined
 
   const speechAuth = meeting.speech_authorization
   const isCloudSpeechAuthorized = Boolean(
@@ -1338,7 +1343,16 @@ export function MeetingView(props: MeetingViewProps) {
             <MeetingSearchPane
               query={searchQuery}
               filter={searchFilter}
-              result={searchResult}
+              result={searchResult && {
+                ...searchResult,
+                // Search returns a title and point-in-time state, not the current
+                // attempt. Never let a stale hit restore a completed badge.
+                questions: searchResult.questions.map(hit => {
+                  const current = questions.find(q => q.id === hit.id && q.meeting_id === meeting.id)
+                  return current ? { ...hit, title: current.title, state: questionPresentation(evidenceContext, current).state }
+                    : { ...hit, state: 'outcome_unknown' }
+                }),
+              }}
               loading={searchLoading}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onSearchFilterChange}
@@ -1356,6 +1370,7 @@ export function MeetingView(props: MeetingViewProps) {
               effectiveTheme={effectiveTheme}
               segments={segments}
               questions={questions}
+              evidenceContext={evidenceContext}
               hasMoreOlder={hasMoreOlder}
               showingOlderPage={showingOlderPage}
               loadingOlder={loadingOlder}
@@ -1479,6 +1494,7 @@ export function MeetingView(props: MeetingViewProps) {
           ) : effectiveTab === 'questions' ? (
             <QuestionsPane
               questions={questions}
+              evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
               filter={queueFilter}
               isEnded={isEnded}
@@ -1521,6 +1537,7 @@ export function MeetingView(props: MeetingViewProps) {
           <div className="w-[26%] min-w-[296px] min-h-0 border-r border-[var(--line)]">
             <QuestionsPane
               questions={questions}
+              evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
               filter={queueFilter}
               isEnded={isEnded}
@@ -1542,8 +1559,6 @@ export function MeetingView(props: MeetingViewProps) {
             key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
             document={selectedDoc}
-            documentContent={selectedDocContent}
-            documentLoading={selectedDocLoading}
             detailTab={detailTab}
             showBackButton={layout === 'a' && Boolean(selectedQuestion)}
             effectiveTheme={effectiveTheme}
@@ -1554,16 +1569,7 @@ export function MeetingView(props: MeetingViewProps) {
               props.onMeetingTabChange('questions')
             }}
             onDetailTabChange={props.onDetailTabChange}
-            evidenceContext={props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
-              api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
-              authGeneration: props.authGeneration, current: props.evidenceCurrent,
-              available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
-              revealTranscript: () => {
-                props.onFollowLatestChange(false)
-                props.onClearFocusedSegment?.()
-                props.onMeetingTabChange('transcript')
-              },
-            } : undefined}
+            evidenceContext={evidenceContext}
             onQuestionAction={props.onQuestionAction}
             onEditQuestion={(q) => props.onOpenQuestionDialog(undefined, q)}
             onSetPublicQuery={props.onOpenPublicQueryDialog}

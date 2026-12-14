@@ -1,21 +1,12 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, X } from 'lucide-react'
-import { ApiError, type createApiClient } from '../../lib/api'
+import { ApiError } from '../../lib/api'
 import { formatShortClock, safeURL, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
-import type { MeetingSnapshot, QuestionRecord, SourceItem, TranscriptReference, TranscriptSegment } from '../../lib/types'
+import type { QuestionResultPayload, QuestionRecord, SourceItem, TranscriptReference } from '../../lib/types'
 
-export type EvidenceContext = {
-  api: ReturnType<typeof createApiClient>
-  meetingId: string
-  page: MeetingSnapshot['transcript_page']
-  segments: TranscriptSegment[]
-  authGeneration: number
-  current: (meetingId: string, authGeneration: number) => boolean
-  available: boolean
-  revealTranscript: () => void
-}
+import { issue, loaded, questionPresentation, type Kind, type EvidenceContext } from './questionPresentation'
+export { evidenceScope, type EvidenceContext } from './questionPresentation'
 
-type Kind = 'meeting_evidence' | 'source_refs'
 type Group = Kind | 'sources'
 type Selection = { kind: Kind; index: number; ref: TranscriptReference }
 type Preview = Selection & { text?: string; error?: string; located?: boolean }
@@ -25,58 +16,7 @@ const groups = [
   ['source_refs', '提问出处', '未关联提问片段。'],
 ] as const
 
-function positive(value: unknown) {
-  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
-}
-
-function finalAnswer(q: QuestionRecord) {
-  if (q.basis_stale || !['completed', 'insufficient'].includes(q.state)) return null
-  return q.result === undefined ? q : q.result
-}
-
-function loaded(ctx: EvidenceContext, ref: TranscriptReference) {
-  return ctx.segments.find(s => s.segment_id === ref.segment_id)
-}
-
-function issue(ctx: EvidenceContext | undefined, q: QuestionRecord, kind: Kind, ref: TranscriptReference) {
-  if (!ctx || !ctx.available || q.meeting_id !== ctx.meetingId || !q.id ||
-      (ref?.meeting_id !== undefined && ref.meeting_id !== ctx.meetingId)) return '无法确认本场归属'
-  if (q.basis_stale || ['superseded', 'needs_review'].includes(q.state)) return '依据已失效'
-  if (!positive(q.version) || !positive(q.generation) || !positive(ref?.revision) ||
-      typeof ref?.segment_id !== 'string' || !ref.segment_id.trim() ||
-      !Number.isSafeInteger(ctx.page?.revision_epoch)) return '缺少可靠版本'
-  if ((kind === 'meeting_evidence' || 'quote' in ref) &&
-      (typeof ref.quote !== 'string' || !ref.quote.trim())) return '缺少有效引文'
-  if (ctx.page?.retracted_ids?.includes(ref.segment_id)) return '原话已撤回'
-  const segment = loaded(ctx, ref)
-  if (!segment) return ''
-  if (segment.meeting_id !== ctx.meetingId || segment.type !== 'transcript.final' ||
-      segment.interim || segment.retracted || segment.revision !== ref.revision) return '原话已变化或无法确认'
-  if (segment.transcript_disputed) return '原话存在争议'
-  if (typeof segment.text !== 'string' || !segment.text.trim() || (ref.quote && !segment.text.includes(ref.quote))) return '引文与原话不符'
-  return ''
-}
-
-// Scope the whole reader, including pending responses and focus handles. Revisions
-// can change independently of question.version, even on an automatic correction.
-export function evidenceScope(ctx: EvidenceContext | undefined, q: QuestionRecord) {
-  const answer = finalAnswer(q)
-  const pins = [answer?.meeting_evidence, q.source_refs].flatMap(list =>
-    Array.isArray(list) ? list.map(ref => ref && ctx ? loaded(ctx, ref) : null) : [])
-  return JSON.stringify([ctx?.meetingId, ctx?.authGeneration, ctx?.available, ctx?.page?.revision_epoch,
-    ctx?.page?.retracted_ids, q.meeting_id, q.id, q.version, q.generation, q.state, q.basis_stale,
-    answer?.meeting_evidence, q.source_refs, q.anchor_ref, pins])
-}
-
-export function invalidBasis(ctx: EvidenceContext | undefined, q: QuestionRecord) {
-  const refs = finalAnswer(q)?.meeting_evidence
-  return q.basis_stale || ['needs_review', 'superseded'].includes(q.state) ||
-    Boolean(q.result && !finalAnswer(q)) ||
-    (Array.isArray(refs) && refs.some(ref => issue(ctx, q, 'meeting_evidence', ref)))
-}
-
-function SourceCards({ records, question }: { records: SourceItem[]; question: QuestionRecord }) {
-  const original = question.result?.original_evidence
+function SourceCards({ records, original }: { records: SourceItem[]; original?: QuestionResultPayload['original_evidence'] }) {
   return records.map((source, index) => {
     const href = safeURL(source?.url)
     const id = source?.id || source?.source_id
@@ -104,7 +44,7 @@ function SourceCards({ records, question }: { records: SourceItem[]; question: Q
 export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
   question: QuestionRecord; context?: EvidenceContext; initialGroup: Group
 }) {
-  const answer = finalAnswer(q)
+  const { answer } = questionPresentation(ctx, q)
   const lists = { meeting_evidence: answer?.meeting_evidence, sources: answer?.sources, source_refs: q.source_refs }
   const [group, setGroup] = useState<Group>(initialGroup)
   const [preview, setPreview] = useState<Preview | null>(null)
@@ -231,7 +171,7 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
       ) : list.length === 0 ? (
         <p className="text-[var(--muted)]">{groups.find(([key]) => key === group)?.[2]}</p>
       ) : group === 'sources' ? (
-        <SourceCards records={lists.sources!} question={q} />
+        <SourceCards records={lists.sources!} original={answer?.original_evidence} />
       ) : (
         <>
           <p className="text-xs text-[var(--muted)]">{group === 'source_refs' ? '提问关联的发言，不计入回答证据。' : '回答采用的本场引文，点开核对当前原话。'}</p>

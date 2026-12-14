@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -8,7 +8,8 @@ import {
   MessageSquareQuote,
   MoreHorizontal,
 } from 'lucide-react'
-import { EvidenceNavigator, evidenceScope, invalidBasis, type EvidenceContext } from './EvidenceNavigator'
+import { EvidenceNavigator } from './EvidenceNavigator'
+import { evidenceScope, questionPresentation, type EvidenceContext } from './questionPresentation'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
 import { MarkdownView } from '../common/MarkdownView'
@@ -19,8 +20,6 @@ import { downloadMarkdownFile } from '../../lib/nativeBridge'
 export interface DossierPaneProps {
   question: QuestionRecord | null
   document: DocumentRecord | null
-  documentContent: string | null
-  documentLoading: boolean
   detailTab: DetailTabKey
   showBackButton: boolean
   effectiveTheme: 'light' | 'dark'
@@ -67,8 +66,6 @@ export function computeResearchElapsedLabel(
 export function DossierPane({
   question,
   document,
-  documentContent,
-  documentLoading,
   detailTab,
   showBackButton,
   effectiveTheme,
@@ -88,7 +85,7 @@ export function DossierPane({
 
   useEffect(() => {
     setMenuOpen(false)
-  }, [question?.id])
+  }, [question?.id, question?.generation, evidenceContext?.authGeneration, evidenceContext?.available])
 
   if (!question) {
     return (
@@ -105,20 +102,18 @@ export function DossierPane({
     )
   }
 
-  const working = isWorkingQuestion(question.state)
-  const result = question.result ?? null
-  const evidenceStatus = result?.evidence_status ?? question.evidence_status
-  const brief = result?.brief ?? question.brief
-  const shortAnswer = brief?.short_answer ?? result?.short_answer ?? question.short_answer
-  const answerText = result?.answer ?? question.answer
-  const claims = result?.claims ?? question.claims ?? []
-  const uncertainty = result?.uncertainty ?? question.uncertainty ?? []
-  const invalid = invalidBasis(evidenceContext, question)
+  const { state, answer: result, evidenceStatus, shortAnswer, invalid, pending, progress, readable } =
+    questionPresentation(evidenceContext, question)
+  const working = isWorkingQuestion(state)
+  const brief = result?.brief
+  const answerText = result?.answer
+  const claims = result?.claims ?? []
+  const uncertainty = result?.uncertainty ?? []
   const failureInfo = question.error_details ?? question.failure ?? null
-  const usedMemory = question.memory_used ?? question.used_memory ?? []
-  const elapsedLabel = computeResearchElapsedLabel(question, serverOffsetMs, nowMs)
-  const originalHref = safeURL(result?.original_evidence?.url ?? question.original_url)?.href
-  const originalLabel = result?.original_evidence?.label ?? question.original_label ?? '查看原文'
+  const usedMemory = result ? question.memory_used ?? [] : []
+  const elapsedLabel = progress || result ? computeResearchElapsedLabel(question, serverOffsetMs, nowMs) : ''
+  const originalHref = safeURL(result?.original_evidence?.url)?.href
+  const originalLabel = result?.original_evidence?.label ?? '查看原文'
   const canApprove = ['candidate', 'needs_approval'].includes(question.state)
   const canSetQuery = ['candidate', 'needs_approval', 'needs_query', 'failed'].includes(question.state)
   const canPrioritize = ['queued', 'candidate', 'needs_approval'].includes(question.state)
@@ -139,7 +134,6 @@ export function DossierPane({
     }
   }
 
-  const markdownBody = documentContent ?? document?.content ?? ''
 
   return (
     <section
@@ -184,7 +178,7 @@ export function DossierPane({
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2 flex-wrap">
             <div className="flex items-center gap-1.5 flex-wrap">
-              <QuestionStateBadge state={question.state} />
+              <QuestionStateBadge state={state} />
               {!invalid && <EvidenceStatusBadge status={evidenceStatus} />}
               {elapsedLabel && (
                 <span className="text-[11.5px] text-[var(--muted)] mono-num">
@@ -210,7 +204,7 @@ export function DossierPane({
           </h2>
 
           {/* Trigger origin & question action controls */}
-          <div className="flex flex-wrap items-center gap-2 pt-0.5">
+          {readable && !pending && <div className="flex flex-wrap items-center gap-2 pt-0.5">
             {canApprove && (
               <button
                 type="button"
@@ -292,13 +286,14 @@ export function DossierPane({
                 </div>
               )}
             </div>
-          </div>
+          </div>}
 
+          {pending && <p role="status" className="text-[13px] text-[var(--muted)]">等待确认本轮查证状态，未自动重试。</p>}
           {invalid && <p role="status" className="text-[13px] text-[var(--muted)]">原回答依据已变化或无法确认，请重新核对。</p>}
         </div>
 
         {/* Structured Failure Panel (supports PR #43 local LiveError label/message + legacy heading/error) */}
-        {(failureInfo || question.error) && (
+        {!pending && (failureInfo || question.error) && (
           <section
             id="question-failure"
             role="status"
@@ -402,7 +397,7 @@ export function DossierPane({
             )}
 
             {/* Research Progress (placed AFTER short-answer!) */}
-            {(working || question.progress) && (
+            {(working || progress) && (
               <section
                 id="research-progress"
                 aria-label="查证进度"
@@ -412,8 +407,8 @@ export function DossierPane({
                   <div className="flex items-center gap-2 font-medium text-[var(--text)]">
                     {working && <Loader2 className="w-3.5 h-3.5 text-[var(--accent)] animate-spin" />}
                     <span>
-                      {question.progress?.status_title ||
-                        question.progress?.title ||
+                      {progress?.status_title ||
+                        progress?.title ||
                         (working ? '正在查证中…' : '查证过程记录')}
                     </span>
                   </div>
@@ -422,40 +417,40 @@ export function DossierPane({
                   )}
                 </div>
 
-                {question.progress?.query && (
+                {progress?.query && (
                   <p className="text-[var(--muted)]">
-                    检索词：<span className="text-[var(--body-ink)]">{question.progress.query}</span>
+                    检索词：<span className="text-[var(--body-ink)]">{progress.query}</span>
                   </p>
                 )}
-                {question.progress?.wait_reason && (
-                  <p className="text-[var(--warning)]">{question.progress.wait_reason}</p>
+                {progress?.wait_reason && (
+                  <p className="text-[var(--warning)]">{progress.wait_reason}</p>
                 )}
-                {question.progress?.draft_text && (
+                {progress?.draft_text && (
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 space-y-1">
                     <div className="text-[11.5px] font-medium text-[var(--muted)]">
-                      {question.progress.draft_label || '回答草稿 · 待核验'}
+                      {progress.draft_label || '回答草稿 · 待核验'}
                     </div>
                     <p className="text-[var(--body-ink)] whitespace-pre-wrap">
-                      {question.progress.draft_text}
+                      {progress.draft_text}
                     </p>
                   </div>
                 )}
 
-                {((question.progress?.events?.length ?? 0) > 0 || question.progress?.thinking) && (
+                {((progress?.events?.length ?? 0) > 0 || progress?.thinking) && (
                   <details className="pt-1">
                     <summary className="cursor-pointer text-[var(--muted)] select-none">
-                      查证步骤 ({question.progress?.events?.length ?? 0})
+                      查证步骤 ({progress?.events?.length ?? 0})
                     </summary>
                     <ol className="mt-2 space-y-1 pl-4 list-decimal text-[var(--body-ink)]">
-                      {question.progress?.events?.map((ev, idx) => (
+                      {progress?.events?.map((ev, idx) => (
                         <li key={idx}>{ev.text || ev.message || ev.stage}</li>
                       ))}
                     </ol>
-                    {question.progress?.thinking && (
+                    {progress?.thinking && (
                       <details className="mt-2">
                         <summary className="cursor-pointer text-[var(--muted)]">模型处理过程</summary>
                         <p className="mt-1 whitespace-pre-wrap text-[12px] text-[var(--muted)]">
-                          {question.progress.thinking}
+                          {progress.thinking}
                         </p>
                       </details>
                     )}
@@ -520,45 +515,98 @@ export function DossierPane({
 
         {/* Document Markdown Tab */}
         {detailTab === 'document' && !invalid && (
-          <div id="document-panel" className="space-y-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12.5px] text-[var(--muted)]">
-                {documentLoading
-                  ? '正在读取文档…'
-                  : document?.state || question.document_state || '查证资料 Markdown'}
-              </span>
-              <button
-                id="download-document"
-                type="button"
-                disabled={!markdownBody}
-                onClick={() =>
-                  downloadMarkdownFile(
-                    `${question.title.slice(0, 40) || 'vera-research'}.md`,
-                    markdownBody,
-                  )
-                }
-                className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
-              >
-                <Download className="w-3.5 h-3.5" />
-                另存 .md
-              </button>
-            </div>
-
-            {(document?.path || question.document_path) && (
-              <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px]">
-                <summary className="cursor-pointer text-[var(--muted)]">查看保存位置</summary>
-                <p className="mt-1 font-mono text-[var(--body-ink)] break-all">
-                  {document?.path || question.document_path}
-                </p>
-              </details>
-            )}
-
-            <pre className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 text-[12.5px] font-mono text-[var(--body-ink)] whitespace-pre-wrap overflow-x-auto leading-relaxed">
-              {markdownBody || (documentLoading ? '正在加载…' : '暂无已生成的 Markdown 文档。')}
-            </pre>
-          </div>
+          result && document && evidenceContext && matchesDocument(document, question, evidenceContext)
+            ? <CurrentDocument key={JSON.stringify([evidenceScope(evidenceContext, question), document.id, document.hash])}
+                question={question} document={document} context={evidenceContext} />
+            : <p role="status" className="text-[13px] text-[var(--muted)]">本轮暂无可核对的 Markdown 文档。</p>
         )}
       </div>
     </section>
+  )
+}
+
+function matchesDocument(doc: DocumentRecord, question: QuestionRecord, context: EvidenceContext) {
+  return doc.state === 'saved' && doc.basis_stale === false &&
+    typeof doc.id === 'string' && !!doc.id && doc.id === question.artifact_id &&
+    doc.meeting_id === context.meetingId && doc.question_id === question.id &&
+    doc.question_version === question.version && typeof doc.hash === 'string' && !!doc.hash &&
+    (doc.question_generation === undefined || doc.question_generation === question.generation)
+}
+
+// No shared ID cache: a successful retry reuses both artifact ID and question
+// version. The slim snapshot lacks generation; only the full artifact proves it.
+function CurrentDocument({ context, document, question }: {
+  context: EvidenceContext; document: DocumentRecord; question: QuestionRecord
+}) {
+  const [content, setContent] = useState<string | null>(null)
+  const serial = useRef(0)
+  const current = () => context.current(context.meetingId, context.authGeneration) &&
+    !!questionPresentation(context, question).answer && matchesDocument(document, question, context)
+  useLayoutEffect(() => {
+    const seq = ++serial.current
+    const controller = new AbortController()
+    const active = () => serial.current === seq && current()
+    async function read() {
+      const path = '/live/v2/artifacts/' + encodeURIComponent(document.id)
+      const data = await context.api<{ document?: DocumentRecord; content?: string }>(
+        path, { signal: controller.signal, fresh: true })
+      if (!active()) return
+      const doc = data?.document
+      if (!doc || !matchesDocument(doc, question, context) || doc.question_generation !== question.generation ||
+          doc.on_disk !== true || doc.externally_modified !== false || doc.hash !== document.hash ||
+          typeof data.content !== 'string' || !data.content || doc.content !== data.content) {
+        setContent('')
+        return
+      }
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(data.content))
+      const hash = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+      if (active()) setContent(hash === doc.hash ? data.content : '')
+    }
+    if (active()) void read().catch(() => { if (active()) setContent('') })
+    return () => {
+      ++serial.current
+      controller.abort()
+    }
+  }, []) // Parent remounts this reader on every scope, revision or hash change.
+  if (!current() || !content) {
+    return <p role="status" className="text-[13px] text-[var(--muted)]">
+      {content === null ? '正在核对本轮文档…' : '无法核对本轮 Markdown 文档，请确认文件已保存且未被改写。'}
+    </p>
+  }
+  return (
+    <div id="document-panel" className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[12.5px] text-[var(--muted)]">
+          查证资料 Markdown
+        </span>
+        <button
+          id="download-document"
+          type="button"
+          onClick={() =>
+            current() && downloadMarkdownFile(
+              `${question.title.slice(0, 40) || 'vera-research'}.md`,
+              content,
+            )
+          }
+          className="mac-btn-secondary !h-[28px] !px-3 text-[12px]"
+        >
+          <Download className="w-3.5 h-3.5" />
+          另存 .md
+        </button>
+      </div>
+
+      {document.path && (
+        <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2 text-[12px]">
+          <summary className="cursor-pointer text-[var(--muted)]">查看保存位置</summary>
+          <p className="mt-1 font-mono text-[var(--body-ink)] break-all">
+            {document.path}
+          </p>
+        </details>
+      )}
+
+      <pre className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 text-[12.5px] font-mono text-[var(--body-ink)] whitespace-pre-wrap overflow-x-auto leading-relaxed">
+        {content}
+      </pre>
+    </div>
   )
 }

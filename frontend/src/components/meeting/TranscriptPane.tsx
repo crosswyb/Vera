@@ -1,3 +1,4 @@
+import { questionPresentation, type EvidenceContext } from './questionPresentation'
 import React, { useEffect, useRef, useState } from 'react'
 import {
   ArrowDown,
@@ -20,6 +21,7 @@ export interface TranscriptPaneProps {
   effectiveTheme: 'light' | 'dark'
   segments: TranscriptSegment[]
   questions: QuestionRecord[]
+  evidenceContext?: EvidenceContext
   hasMoreOlder: boolean
   showingOlderPage: boolean
   loadingOlder: boolean
@@ -44,6 +46,7 @@ export function TranscriptPane({
   effectiveTheme,
   segments,
   questions,
+  evidenceContext,
   hasMoreOlder,
   showingOlderPage,
   loadingOlder,
@@ -317,6 +320,7 @@ export function TranscriptPane({
                 {attached.length > 0 && (
                   <div className="mt-3 space-y-2">
                     {attached.map((q) => {
+                      const { state, shortAnswer } = questionPresentation(evidenceContext, q)
                       const active = selectedQuestionId === q.id
                       return (
                         <button
@@ -330,15 +334,15 @@ export function TranscriptPane({
                           }`}
                         >
                           <div className="flex items-center justify-between gap-2 mb-1">
-                            <QuestionStateBadge state={q.state} />
+                            <QuestionStateBadge state={state} />
                             <span className="text-[12px] text-[var(--accent-ink)]">
                               {active ? '右侧已展开案卷' : '查看案卷 →'}
                             </span>
                           </div>
                           <div className="text-[13px] font-medium text-[var(--text)]">{q.title}</div>
-                          {(q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer) && (
+                          {shortAnswer && (
                             <p className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-1">
-                              {q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer}
+                              {shortAnswer}
                             </p>
                           )}
                         </button>

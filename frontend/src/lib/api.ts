@@ -14,6 +14,7 @@ export interface ApiRequestOptions {
   method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
   body?: unknown
   etag?: string
+  fresh?: boolean
   signal?: AbortSignal
   token?: string
 }
@@ -47,6 +48,7 @@ export function createApiClient(config: ApiClientConfig) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
+    const skipCache = localMaterial || opts.fresh === true
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
@@ -57,7 +59,7 @@ export function createApiClient(config: ApiClientConfig) {
     }
     if (method !== 'GET') {
       if (!fileForm) headers['Content-Type'] = 'application/json'
-    } else if (localMaterial) {
+    } else if (skipCache) {
       headers['Cache-Control'] = 'no-store'
     } else if (opts.etag) {
       headers['If-None-Match'] = opts.etag
@@ -73,14 +75,14 @@ export function createApiClient(config: ApiClientConfig) {
       headers,
       signal: opts.signal,
       credentials: 'same-origin',
-      ...(localMaterial || evidenceRead ? { redirect: 'error', cache: 'no-store' } : {}),
+      ...(skipCache || evidenceRead ? { redirect: 'error', cache: 'no-store' } : {}),
     }
     if (method !== 'GET') {
       init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)
     }
 
     const res = await fetch(path, init)
-    if (!localMaterial && res.status === 304) {
+    if (!skipCache && res.status === 304) {
       const cached = etagCache.get(`${token}:${path}`)
       if (cached) return cached.data as T
     }
@@ -116,7 +118,7 @@ export function createApiClient(config: ApiClientConfig) {
     }
 
     const resEtag = res.headers.get('ETag')
-    if (!localMaterial && method === 'GET' && resEtag && token) {
+    if (!skipCache && method === 'GET' && resEtag && token) {
       setEtagEntry(`${token}:${path}`, { etag: resEtag, data: payload })
     }
     return payload as T

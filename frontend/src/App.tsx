@@ -418,9 +418,58 @@ export function App() {
   const [focusedSegmentId, setFocusedSegmentId] = useState<string | null>(null)
   const [focusRequestSeq, setFocusRequestSeq] = useState(0)
 
-  // Documents & summary preview cache (scoped by meetingId + revisionKey)
-  const [docContentCache, setDocContentCache] = useState<Record<string, string>>({})
-  const [docLoading, setDocLoading] = useState(false)
+  // A poll started before an action finished cannot confirm its outcome.
+  // Keep pending IDs across card/meeting switches until a later snapshot wins.
+  const [evidenceReady, setEvidenceReady] = useState(false)
+  const questionRefresh = useRef(new Map<string, {
+    meetingId: string; id: string; minVersion: number; minGeneration: number; settled: boolean
+  }>())
+  const [pendingQuestions, setPendingQuestions] = useState(new Set<string>())
+  const evidenceReadyRef = useRef(false)
+  evidenceReadyRef.current = evidenceReady
+  const authGeneration = authGenRef.current
+  function canActOnQuestion(mid: string, q: QuestionRecord) {
+    const snap = snapshotRef.current
+    const current = snap?.questions.find(item => item.id === q.id)
+    return evidenceReadyRef.current && routeRef.current === 'meeting' &&
+      authGenRef.current === authGeneration && activeMeetingIdRef.current === mid &&
+      snap?.meeting.id === mid && ['active', 'ended'].includes(snap.meeting.state) &&
+      q.meeting_id === mid && current?.meeting_id === mid && current.version === q.version &&
+      current.generation === q.generation && current.state === q.state &&
+      Number.isSafeInteger(q.version) && q.version > 0 &&
+      Number.isSafeInteger(q.generation) && q.generation! > 0 &&
+      !questionRefresh.current.has(JSON.stringify([mid, q.id]))
+  }
+  async function updateAttempt(mid: string, q: QuestionRecord, send: () => Promise<QuestionRecord>) {
+    if (!canActOnQuestion(mid, q)) throw new Error('问题状态已变化，请重新打开后操作。')
+    const key = JSON.stringify([mid, q.id])
+    // Lost responses may still commit. Only a confirmed request rejection can
+    // restore this generation, and only through a subsequent snapshot.
+    const token = { meetingId: mid, id: q.id, settled: false,
+      minVersion: q.version, minGeneration: q.generation! + 1 }
+    questionRefresh.current.set(key, token)
+    setPendingQuestions(new Set(questionRefresh.current.keys()))
+    try {
+      const receipt = await send()
+      if (receipt?.meeting_id === mid && receipt.id === q.id && Number.isSafeInteger(receipt.generation) &&
+          Number.isSafeInteger(receipt.version)) {
+        token.minVersion = Math.max(token.minVersion, receipt.version)
+        token.minGeneration = Math.max(token.minGeneration, receipt.generation!)
+      }
+    } catch (error) {
+      if (error instanceof ApiError && [400, 409, 422].includes(error.status)) {
+        token.minGeneration = q.generation!
+      }
+      throw error
+    } finally {
+      if (questionRefresh.current.get(key) === token) {
+        token.settled = true
+        await loadSnapshot(mid, false)
+      }
+    }
+  }
+
+  // Summary preview cache (scoped by meetingId + revisionKey)
   const [summaryCache, setSummaryCache] = useState<{
     meetingId: string
     revisionKey: string
@@ -512,6 +561,7 @@ export function App() {
         getAuthGeneration: () => authGenRef.current,
         onUnauthorized: (gen) => {
           if (gen !== authGenRef.current) return
+          setEvidenceReady(false)
           if (bootstrapRef.current?.isDesktopBootstrap) {
             postNative({ action: 'workbenchConnectionFailed' })
             return
@@ -879,10 +929,21 @@ export function App() {
     })
   }
 
+  // A stale dialog may never submit against a different card/session.
+  useLayoutEffect(() => {
+    if (questionDialogState.editing && !canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) {
+      setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null })
+    }
+    if (publicQueryTarget && !canActOnQuestion(activeMeetingId || '', publicQueryTarget)) setPublicQueryTarget(null)
+  }, [activeMeetingId, route, evidenceReady, pendingQuestions, snapshot, authGeneration, questionDialogState.editing, publicQueryTarget])
+
   // Navigation invalidates reads even when returning to the same meeting ID.
   useLayoutEffect(() => {
     setSnapshotFailed(false)
+    setEvidenceReady(false)
     if (!authed) {
+      questionRefresh.current.clear()
+      setPendingQuestions(new Set())
       snapshotRef.current = null
       setSnapshot(null)
     }
@@ -946,6 +1007,7 @@ export function App() {
         authGeneration === authGenRef.current &&
         routeRef.current === 'meeting' &&
         activeMeetingIdRef.current === mid
+      const settled = [...questionRefresh.current].filter(([, token]) => token.meetingId === mid && token.settled)
       snapshotInFlightRef.current = request
       lastSnapshotPollAtRef.current = Date.now()
       if (showSpinner) setSnapshotFailed(false)
@@ -961,6 +1023,18 @@ export function App() {
         const prevSnap = snapshotRef.current
         snapshotRef.current = data
         setSnapshot(data)
+        setEvidenceReady(true)
+        if (settled.length) {
+          for (const [key, token] of settled) {
+            const question = data.questions.find(q => q.id === token.id && q.meeting_id === mid)
+            if (questionRefresh.current.get(key) === token && question &&
+                Number.isSafeInteger(question.version) && question.version >= token.minVersion &&
+                Number.isSafeInteger(question.generation) && question.generation! >= token.minGeneration) {
+              questionRefresh.current.delete(key)
+            }
+          }
+          setPendingQuestions(new Set(questionRefresh.current.keys()))
+        }
         if (prevSnap && prevSnap !== data && prevSnap.meeting.id === mid) {
           setOlderPage((history) => history?.meetingId === mid
             ? advanceTranscriptWindow(history, prevSnap, data)
@@ -973,6 +1047,7 @@ export function App() {
         setLastSyncLabel(`已同步 · ${formatTime(Date.now(), false)}`)
       } catch {
         if (isCurrent()) {
+          setEvidenceReady(false)
           setSnapshotFailed(true)
           setLastSyncLabel('同步失败，正在重试…')
         }
@@ -1295,36 +1370,6 @@ export function App() {
     currentSummaryRevisionKey,
     loadSummaryMarkdown,
   ])
-
-  // Auto-load selected question markdown document
-  const selectedQuestion = useMemo(
-    () => activeSnapshot?.questions.find((q) => q.id === selectedQuestionId) ?? null,
-    [activeSnapshot?.questions, selectedQuestionId],
-  )
-  const selectedDocId = useMemo(() => {
-    if (!selectedQuestion || !activeSnapshot) return null
-    return (
-      selectedQuestion.artifact_id ||
-      selectedQuestion.document_id ||
-      activeSnapshot.documents.find((d) => d.question_id === selectedQuestion.id)?.id ||
-      null
-    )
-  }, [selectedQuestion, activeSnapshot])
-
-  useEffect(() => {
-    if (detailTab !== 'document' || !selectedDocId || docContentCache[selectedDocId] !== undefined) return
-    setDocLoading(true)
-    void (async () => {
-      try {
-        const res = await api<{ content?: string }>(`/live/v2/artifacts/${encodeURIComponent(selectedDocId)}`)
-        setDocContentCache((prev) => ({ ...prev, [selectedDocId]: res.content || '' }))
-      } catch (err) {
-        notify(err instanceof Error ? err.message : '读取 Markdown 文档失败')
-      } finally {
-        setDocLoading(false)
-      }
-    })()
-  }, [detailTab, selectedDocId, docContentCache, api, notify])
 
   // In-meeting search query execution with race-condition fence
   const runMeetingSearch = useCallback(
@@ -1902,8 +1947,6 @@ export function App() {
               detailTab={detailTab}
               queueFilter={queueFilter}
               selectedQuestionId={selectedQuestionId}
-              selectedDocContent={selectedDocId ? docContentCache[selectedDocId] ?? null : null}
-              selectedDocLoading={docLoading}
               summaryContent={activeSummaryContent}
               summaryLoading={summaryLoading}
               summaryLoadError={activeSummaryError?.message ?? null}
@@ -2008,7 +2051,8 @@ export function App() {
                 }
               }}
               authGeneration={authGenRef.current}
-              evidenceCurrent={(mid, generation) => routeRef.current === 'meeting' &&
+              awaitingRefresh={id => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))}
+              evidenceCurrent={(mid, generation) => evidenceReady && routeRef.current === 'meeting' &&
                 activeMeetingIdRef.current === mid && authGenRef.current === generation}
               onLocateSegment={(sid) => {
                 setFullSearchOpen(false)
@@ -2037,11 +2081,15 @@ export function App() {
               onOpenPublicQueryDialog={(q) => setPublicQueryTarget(q)}
               onQuestionAction={async (q, action) => {
                 try {
-                  await api(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
+                  const send = () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
                     method: 'POST',
                     body: { expected_version: q.version, action },
                   })
-                  await loadSnapshot(activeMeetingId, false)
+                  if (action === 'prioritize') {
+                    if (!canActOnQuestion(activeMeetingId, q)) throw new Error('问题状态已变化，请重新打开后操作。')
+                    await send()
+                    await loadSnapshot(activeMeetingId, false)
+                  } else await updateAttempt(activeMeetingId, q, send)
                 } catch (err) {
                   notify(err instanceof Error ? err.message : '问题操作失败')
                   throw err
@@ -2519,7 +2567,8 @@ export function App() {
       />
 
       <QuestionDialog
-        open={questionDialogState.open}
+        open={questionDialogState.open && (!questionDialogState.editing ||
+          canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing))}
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => setQuestionDialogState((s) => ({ ...s, open }))}
         prefill={questionDialogState.prefill}
@@ -2528,19 +2577,21 @@ export function App() {
           const mid = questionDialogState.meetingId || activeMeetingId
           if (!mid) return
           if (questionDialogState.editing) {
-            await api(
-              `/live/v2/questions/${encodeURIComponent(questionDialogState.editing.id)}`,
+            const q = questionDialogState.editing
+            await updateAttempt(mid, q, () => api<QuestionRecord>(
+              `/live/v2/questions/${encodeURIComponent(q.id)}`,
               {
                 method: 'PATCH',
                 body: {
-                  expected_version: questionDialogState.editing.version,
+                  expected_version: q.version,
                   title,
                   public_query: publicQuery,
                   web_search_requested: forceWeb,
                 },
               },
-            )
+            ))
             notify('查证问题已更新')
+            return
           } else {
             const created = await api<QuestionRecord>(
               `/live/v2/meetings/${encodeURIComponent(mid)}/questions`,
@@ -2561,12 +2612,13 @@ export function App() {
       />
 
       <SearchQueryDialog
-        open={publicQueryTarget !== null}
+        open={!!publicQueryTarget && canActOnQuestion(activeMeetingId || '', publicQueryTarget)}
         effectiveTheme={effectiveTheme}
         onOpenChange={(o) => !o && setPublicQueryTarget(null)}
         question={publicQueryTarget}
         onSubmit={async (q, publicQuery) => {
-          await api(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
+          if (!activeMeetingId) return
+          await updateAttempt(activeMeetingId, q, () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
             method: 'POST',
             body: {
               expected_version: q.version,
@@ -2574,9 +2626,8 @@ export function App() {
               public_query: publicQuery,
               web_search_requested: true,
             },
-          })
+          }))
           notify('已提交公开检索词并开始查证')
-          if (activeMeetingId) await loadSnapshot(activeMeetingId, false)
         }}
       />
 

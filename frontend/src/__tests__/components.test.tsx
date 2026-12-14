@@ -126,8 +126,6 @@ function buildMeetingViewProps(
     detailTab: 'answer',
     queueFilter: 'all',
     selectedQuestionId: null,
-    selectedDocContent: null,
-    selectedDocLoading: false,
     summaryContent: null,
     summaryLoading: false,
     filePreviewKind: null,
@@ -580,7 +578,7 @@ describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw'
 describe('P0 backend contract regressions (nested result, delete confirmation, revised summary withdraw)', () => {
   it('renders nested question.result brief, answer, claims, sources, and error_details in DossierPane', () => {
     const q: QuestionRecord = {
-      id: 'q-nested',
+      id: 'q-nested', meeting_id: 'm-nested', generation: 2,
       version: 2,
       title: '验收口径按工单还是请求数？',
       state: 'completed',
@@ -601,9 +599,9 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
     render(
       <DossierPane
         question={q}
+        evidenceContext={{ meetingId: 'm-nested', segments: [], api: vi.fn(), page: { revision_epoch: 0 },
+          authGeneration: 1, available: true, current: () => true, revealTranscript: vi.fn() }}
         document={null}
-        documentContent={null}
-        documentLoading={false}
         detailTab="answer"
         showBackButton={false}
         effectiveTheme="light"
@@ -842,8 +840,6 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
           },
         }}
         document={null}
-        documentContent={null}
-        documentLoading={false}
         detailTab="answer"
         showBackButton={false}
         effectiveTheme="light"
@@ -1225,8 +1221,6 @@ describe('Read-only browsing of ended meetings during active capture', () => {
         detailTab="answer"
         queueFilter="all"
         selectedQuestionId={null}
-        selectedDocContent={null}
-        selectedDocLoading={false}
         summaryContent="# 历史纪要正文"
         summaryLoading={false}
         filePreviewKind={null}
@@ -2165,8 +2159,6 @@ describe('MeetingView inline audio source switching while paused', () => {
       detailTab: 'answer' as const,
       queueFilter: 'all' as const,
       selectedQuestionId: null,
-      selectedDocContent: null,
-      selectedDocLoading: false,
       summaryContent: null,
       summaryLoading: false,
       filePreviewKind: null,
@@ -2353,8 +2345,6 @@ describe('MeetingView inline audio source switching while paused', () => {
         detailTab="answer"
         queueFilter="all"
         selectedQuestionId={null}
-        selectedDocContent={null}
-        selectedDocLoading={false}
         summaryContent={null}
         summaryLoading={false}
         filePreviewKind={null}
@@ -2775,8 +2765,9 @@ describe('Build 77 stability, hotword consent disclosure, and sleep interruption
               id: 'q-beta-1',
               version: 2,
               title: '乙会专属查证问题',
-              state: 'answered',
-              short_answer: '乙会查证短结论已确认',
+              state: 'completed',
+              generation: 1, meeting_id: 'm-beta',
+              result: { answer: '乙会结论正文', brief: { short_answer: '乙会查证短结论已确认' } },
             },
           ],
           documents: [],
@@ -3765,4 +3756,152 @@ describe('Build 77 exception-path regressions', () => {
       }
     },
   )
+})
+
+describe('one current answer across transcript, list, dossier and document', () => {
+  const origin = { segment_id: 'ask', revision: 1 }
+  const card: QuestionRecord = {
+    id: 'q', version: 2, generation: 4, meeting_id: 'm', title: '合成问题', state: 'completed',
+    artifact_id: 'doc', anchor_ref: origin, source_refs: [origin],
+    result: {
+      brief: { short_answer: '青穹短答' }, evidence_status: 'supported', answer: '青穹正文',
+      original_evidence: { url: 'https://example.com/old', label: '青穹原链' },
+      sources: [{ title: '青穹来源', url: 'https://example.com/old' }],
+      meeting_evidence: [{ segment_id: 'proof', revision: 2, quote: '蓝色' }],
+    },
+    short_answer: '扁平旧答', answer: '扁平旧文', claims: [{ text: '扁平旧引', source_id: 'flat', quote: '扁平旧摘' }],
+    original_url: 'https://example.com/flat', evidence_status: 'mixed',
+  }
+  const snapshot: MeetingSnapshot = {
+    meeting: { id: 'm', state: 'ended', title: '合成验收', permissions: { model: false, search: false, auto_search: false } },
+    questions: [card], documents: [], transcript_page: { revision_epoch: 1 },
+    segments: [{ meeting_id: 'm', type: 'transcript.final', source: 'system', ...origin, text: '请查颜色。' }],
+  }
+  const view = (q = card, extra: Partial<React.ComponentProps<typeof MeetingView>> = {}) =>
+    <MeetingView {...buildMeetingViewProps({ ...snapshot, questions: [q] }, null, {
+      layout: 'b', selectedQuestionId: 'q', authGeneration: 3, evidenceCurrent: () => true, localApi: vi.fn(), ...extra,
+    })} />
+
+  it('shows the current short answer in all three places, hides it during retry, recovers a new answer only', () => {
+    const { rerender } = render(view())
+    expect(screen.getAllByText('青穹短答')).toHaveLength(3)
+    expect(screen.getByText('青穹原链')).toBeInTheDocument()
+    expect(screen.queryByText(/扁平/)).toBeNull()
+    for (const state of ['queued', 'running', 'paused', 'cancelled', 'failed', 'outcome_unknown']) {
+      rerender(view({ ...card, generation: 5, state }))
+      expect(screen.queryByText(/青穹|有来源支持|扁平|依据已变化/)).toBeNull()
+      expect(document.querySelector('a[href*="example.com"]')).toBeNull()
+    }
+    rerender(view({ ...card, state: 'outcome_unknown', error: '连接中断' }))
+    expect(screen.getByText('连接中断')).toBeInTheDocument()
+    expect(screen.getAllByText('结果待确认')).toHaveLength(3)
+    rerender(view({ ...card, generation: 6, result: { answer: '合成新答正文', short_answer: '绿芽新答' } }))
+    expect(screen.getAllByText('绿芽新答')).toHaveLength(3)
+    expect(screen.queryByText(/青穹|扁平|多方观点并存/)).toBeNull()
+  })
+
+  it('distinguishes unloaded evidence from a known revision conflict, withdrawal, snapshot failure and logout', () => {
+    const { rerender } = render(view())
+    expect(screen.getAllByText('青穹短答')).toHaveLength(3)
+    for (const transcript_page of [{ revision_epoch: 2, retracted_ids: ['proof'] },
+      { revision_epoch: 2, changes: [{ segment_id: 'proof', revision: 3, source: 'system', text: '' }] }]) {
+      rerender(view(card, { snapshot: { ...snapshot, transcript_page } }))
+      expect(screen.queryByText(/青穹|有来源支持/)).toBeNull()
+      expect(screen.getByText(/原回答依据已变化/)).toBeInTheDocument()
+    }
+    for (const extra of [{ evidenceCurrent: () => false }, { snapshotFailed: true }, { awaitingRefresh: () => true }]) {
+      rerender(view(card, extra))
+      expect(screen.queryByText(/青穹|有来源支持|修改与操作|重新查证/)).toBeNull()
+    }
+  })
+
+  it('checks the current snapshot rather than a cached search badge', () => {
+    render(view({ ...card, generation: 5, state: 'failed' }, {
+      fullSearchOpen: true, searchQuery: '合成', searchResult: {
+        questions: [card], segments: [], more_questions: false, more_segments: false,
+        segment_offset: 0, question_offset: 0, question_total: 1, segment_total: 0,
+      },
+    }))
+    const pane = document.getElementById('meeting-search-panel')
+    expect(pane).toHaveTextContent('查证失败')
+    expect(pane).not.toHaveTextContent('已完成')
+  })
+
+  it('rejects empty results and weak legacy identities even if they carry an old link or memory', () => {
+    const { rerender } = render(view())
+    for (const change of [{ state: 'done' }, { state: 'answered', generation: undefined, meeting_id: undefined },
+      { result: {} }, { result: null }, { result: { original_evidence: { url: 'https://example.com/old' } } }]) {
+      const q = { ...card, memory_used: [{ id: 'x', text: '旧记忆' }], ...change }
+      rerender(view(q))
+      expect(screen.queryByText(/青穹|有来源支持|扁平|已完成/)).toBeNull()
+      rerender(view(q, { detailTab: 'sources' }))
+      expect(screen.queryByText(/旧记忆/)).toBeNull()
+      expect(document.querySelector('a[href*="example.com"]')).toBeNull()
+    }
+  })
+
+  it('never repeats an insufficient badge within one card', () => {
+    render(view({ ...card, state: 'insufficient', result: { answer: '合成不足正文', short_answer: '信息不足', evidence_status: 'insufficient' } }))
+    expect(screen.getAllByText('证据不足')).toHaveLength(3)
+    expect(screen.getAllByText('信息不足')).toHaveLength(3)
+  })
+
+  const doc = { id: 'doc', meeting_id: 'm', question_id: 'q', question_version: 2, state: 'saved',
+    hash: '69daf87e1d784ec8329dad0add6a3a51acd56fbe753a3355d816e6b118050ab0', basis_stale: false }
+  const response = (generation: number) => ({ content: '当前正文', document: {
+    ...doc, content: '当前正文', question_generation: generation, on_disk: true, externally_modified: false,
+  } })
+  function reader(api: ReturnType<typeof vi.fn>, generation = 4, available = true, question = card) {
+    const q = { ...question, generation }
+    return view(q, { detailTab: 'document', localApi: api, evidenceCurrent: () => available,
+      snapshot: { ...snapshot, questions: [q], documents: [{ ...doc, content: '快照旧文' }] } })
+  }
+
+  it('rejects late, aborted reads even when IDs/version/hash are reused; never falls back to inline content', async () => {
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>('node:crypto')
+    vi.stubGlobal('crypto', webcrypto)
+    const api = vi.fn()
+    let resolve!: (value: unknown) => void
+    api.mockImplementationOnce(() => new Promise(done => { resolve = done })).mockResolvedValueOnce(response(5))
+    try {
+      const { rerender } = render(reader(api))
+      expect(screen.queryByText(/快照旧文|另存/)).toBeNull()
+      rerender(reader(api, 5))
+      expect(api.mock.calls[0][1].signal.aborted).toBe(true)
+      expect(api.mock.calls[1][1].fresh).toBe(true)
+      expect(await screen.findByText('当前正文')).toBeInTheDocument()
+      resolve({ ...response(4), content: '过期首轮' })
+      await waitFor(() => expect(screen.getByText('另存 .md')).toBeInTheDocument())
+      rerender(reader(api, 5, false))
+      expect(screen.queryByText(/当前正文|快照旧文|另存/)).toBeNull()
+      rerender(reader(api, 6, true, { ...card, state: 'outcome_unknown' }))
+      expect(api).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('verifies actual body bytes against the registered hash and never exports a mismatch', async () => {
+    const { webcrypto } = await vi.importActual<{ webcrypto: Crypto }>('node:crypto')
+    vi.stubGlobal('crypto', webcrypto)
+    try {
+      const data = response(4)
+      const api = vi.fn().mockResolvedValue({ content: '旧版正文', document: { ...data.document, content: '旧版正文' } })
+      render(reader(api))
+      expect(await screen.findByText(/无法核对本轮 Markdown/)).toBeInTheDocument()
+      expect(screen.queryByText(/旧版正文|另存/)).toBeNull()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it.each([{ question_generation: 3 }, { question_generation: undefined }, { question_version: 1 }, { meeting_id: 'other' },
+    { question_id: 'other' }, { id: 'other' }, { state: 'save_failed' }, { on_disk: false }, { externally_modified: true },
+    { basis_stale: true }, { hash: 'different' }, { content: '登记旧文' }])('refuses unsafe artifact %o', async fields => {
+    const data = response(4)
+    const api = vi.fn().mockResolvedValue({ ...data, document: { ...data.document, ...fields } })
+    render(reader(api))
+    expect(await screen.findByText(/无法核对本轮 Markdown/)).toBeInTheDocument()
+    expect(screen.queryByText(/当前正文|快照旧文|登记旧文|另存/)).toBeNull()
+  })
 })

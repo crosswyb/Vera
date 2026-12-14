@@ -1,3 +1,4 @@
+import { questionPresentation, type EvidenceContext } from './questionPresentation'
 import { Plus } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
@@ -13,6 +14,7 @@ export type QueueFilterKind = 'all' | 'action' | 'working' | 'done'
 
 export interface QuestionsPaneProps {
   questions: QuestionRecord[]
+  evidenceContext?: EvidenceContext
   selectedQuestionId: string | null
   filter: QueueFilterKind
   isEnded: boolean
@@ -24,6 +26,7 @@ export interface QuestionsPaneProps {
 
 export function QuestionsPane({
   questions,
+  evidenceContext,
   selectedQuestionId,
   filter,
   isEnded,
@@ -32,11 +35,12 @@ export function QuestionsPane({
   onSelectQuestion,
   onAddQuestion,
 }: QuestionsPaneProps) {
-  const actionCount = questions.filter((q) => isActionableQuestion(q.state)).length
-  const workingCount = questions.filter((q) => isWorkingQuestion(q.state)).length
-  const doneCount = questions.filter((q) => isDoneQuestion(q.state)).length
+  const rows = questions.map(q => ({ q, ...questionPresentation(evidenceContext, q) }))
+  const actionCount = rows.filter((q) => isActionableQuestion(q.state)).length
+  const workingCount = rows.filter((q) => isWorkingQuestion(q.state)).length
+  const doneCount = rows.filter((q) => isDoneQuestion(q.state)).length
 
-  const filtered = questions.filter((q) => {
+  const filtered = rows.filter((q) => {
     if (filter === 'action') return isActionableQuestion(q.state)
     if (filter === 'working') return isWorkingQuestion(q.state)
     if (filter === 'done') return isDoneQuestion(q.state)
@@ -94,7 +98,7 @@ export function QuestionsPane({
             </p>
           </div>
         ) : (
-          filtered.map((q) => {
+          filtered.map(({ q, state, shortAnswer, evidenceStatus }) => {
             const active = selectedQuestionId === q.id
             return (
               <button
@@ -109,8 +113,8 @@ export function QuestionsPane({
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
                   <div className="flex items-center gap-1.5 flex-wrap">
-                    <QuestionStateBadge state={q.state} />
-                    <EvidenceStatusBadge status={q.result?.evidence_status ?? q.evidence_status} />
+                    <QuestionStateBadge state={state} />
+                    <EvidenceStatusBadge status={evidenceStatus} />
                   </div>
                   <span className="text-[12px] text-[var(--muted)] mono-num shrink-0">
                     {formatShortClock(q.created_at)}
@@ -119,9 +123,9 @@ export function QuestionsPane({
                 <div className="text-[13px] font-medium text-[var(--text)] leading-snug text-balance">
                   {q.title}
                 </div>
-                {(q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer) && (
+                {shortAnswer && (
                   <p className="text-[12px] text-[var(--body-ink)] line-clamp-2 mt-1">
-                    {q.result?.brief?.short_answer || q.brief?.short_answer || q.short_answer}
+                    {shortAnswer}
                   </p>
                 )}
               </button>

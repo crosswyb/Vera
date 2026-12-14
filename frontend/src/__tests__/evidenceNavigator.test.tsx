@@ -1,3 +1,4 @@
+import { questionPresentation } from '../components/meeting/questionPresentation'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { createApiClient } from '../lib/api'
@@ -7,7 +8,7 @@ import type { QuestionRecord } from '../lib/types'
 const q: QuestionRecord = {
   id: 'q1', meeting_id: 'm1', version: 3, generation: 5, state: 'completed', title: '开放多少？',
   source_refs: [{ segment_id: 'b', revision: 1 }], anchor_ref: { segment_id: 'b', revision: 1 },
-  result: { sources: [], meeting_evidence: [
+  result: { answer: '见合成记录', sources: [], meeting_evidence: [
     { segment_id: 'a', revision: 2, quote: '64 个' },
     { segment_id: 'b', revision: 1, quote: '两场' },
   ] },
@@ -88,7 +89,7 @@ it('distinguishes 2/0/1, rechecks on navigation, then restores both scroll posit
 it('separates unverified final sources, explicit second anchor and quote-free provenance', async () => {
   const ctx = context()
   vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))
-  render(tree(ctx, { ...q, result: { meeting_evidence: [], sources: [{ title: '说明', url: 'javascript:bad' }] },
+  render(tree(ctx, { ...q, result: { answer: '合成外部记录', meeting_evidence: [], sources: [{ title: '说明', url: 'javascript:bad' }] },
     source_refs: [{ segment_id: 'a', revision: 2 }, ...q.source_refs!] }))
   fireEvent.click(screen.getByText('外部来源'))
   expect(screen.getByText(/原文未核实/)).toBeInTheDocument()
@@ -167,3 +168,66 @@ it.each(['meeting', 'question', 'epoch', 'dispute', 'correction', 'withdrawal', 
     expect(screen.queryByText(/64 个|定位到转写/)).toBeNull()
     await waitFor(() => expect(screen.getByText(question.title)).toHaveFocus())
   })
+
+
+it('accepts truly absent fields only on finished, unambiguous legacy records', () => {
+  const ctx = context()
+  const { result, progress, ...legacy } = q
+  const flat = { ...legacy, answer: '旧式正文', short_answer: '旧式简答', meeting_evidence: result!.meeting_evidence }
+  expect(questionPresentation(ctx, flat).shortAnswer).toBe('旧式简答')
+  for (const record of [
+    { ...flat, result: null }, { ...flat, result: undefined }, { ...flat, result: {} },
+    { ...flat, generation: undefined }, { ...flat, progress: { generation: 6, version: 3 } },
+    { ...flat, state: 'queued' }, { ...flat, meeting_id: 'm2' }, { ...flat, error: '连接中断' },
+    { ...flat, basis_stale: true }, { ...flat, lease_id: 'new' }, { ...flat, stage: 'running' },
+  ]) expect(questionPresentation(ctx, record).shortAnswer).toBeUndefined()
+  expect(questionPresentation(ctx, { ...flat, result: { answer: '结构化答复' } }).answer?.answer).toBe('结构化答复')
+})
+
+it('only shows progress bound to the current running attempt; stale progress never authorizes an answer', () => {
+  const current = { ...q, progress: { generation: 5, version: 3, started_at: 1, draft_text: '新草稿' } }
+  const ctx = context()
+  expect(questionPresentation(ctx, current).answer).toBeNull()
+  expect(questionPresentation(ctx, { ...current, state: 'running' }).progress?.draft_text).toBe('新草稿')
+  expect(questionPresentation(ctx, { ...current, generation: 6, state: 'running' }).progress).toBeUndefined()
+  expect(questionPresentation(ctx, { ...current, state: 'cancelled' }).progress).toBeUndefined()
+  expect(questionPresentation(ctx, { ...current, state: 'outcome_unknown' }).invalid).toBe(false)
+})
+
+it('rejects explicit provenance mismatches even if the question is marked completed', () => {
+  for (const fields of [{ question_id: 'other' }, { question_version: 1 }, { meeting_id: 'other' },
+    { generation: 4 }, { question_generation: 4 }, { state: 'failed' }, { basis_stale: true }]) {
+    expect(questionPresentation(context(), { ...q, result: { ...q.result, ...fields } }).answer).toBeNull()
+  }
+})
+
+it('keeps legitimate question provenance available without presenting failed answers as evidence', async () => {
+  const ctx = context()
+  vi.stubGlobal('fetch', vi.fn(async (_, options) => response(options)))
+  render(tree(ctx, { ...q, state: 'outcome_unknown', error: '断开', result: {
+    ...q.result, sources: [{ title: '旧来源', url: 'https://example.com/old' }],
+  } }))
+  expect(screen.queryByText('查看原话')).toBeNull()
+  fireEvent.click(screen.getByText('外部来源'))
+  expect(screen.queryByText('旧来源')).toBeNull()
+  fireEvent.click(screen.getByText('提问出处'))
+  fireEvent.click(screen.getByText('1 · 提问锚点'))
+  expect(await screen.findByText('一共两场。')).toBeInTheDocument()
+})
+
+it('a fresh dossier read neither reuses nor populates the history view ETag cache', async () => {
+  const api = context().api
+  const route = '/live/v2/artifacts/synthetic-doc'
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ content: '历史' }, { headers: { ETag: '"old"' } }))
+    .mockResolvedValueOnce(Response.json({ content: '新代' }, { headers: { ETag: '"new"' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+  vi.stubGlobal('fetch', fetcher)
+  await api(route)
+  expect(await api(route, { fresh: true })).toEqual({ content: '新代' })
+  expect(fetcher.mock.calls[1][1].headers['If-None-Match']).toBeUndefined()
+  expect(fetcher.mock.calls[1][1].cache).toBe('no-store')
+  await expect(api(route, { fresh: true })).rejects.toMatchObject({ status: 304 })
+  expect(await api(route)).toEqual({ content: '历史' })
+})

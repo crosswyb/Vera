@@ -14,6 +14,15 @@ vi.mock('../components/liquid-glass/glass-toast', () => ({
   toast: vi.fn(),
 }))
 
+vi.mock('../components/liquid-glass/glass-dialog', () => ({
+  GlassDialog: ({ open, children }: { open: boolean; children: React.ReactNode }) =>
+    open ? <div role="dialog">{children}</div> : null,
+  GlassDialogContent: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  GlassDialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
+  GlassDialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
+  GlassDialogFooter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+}))
+
 const alpha = { id: 'a', title: '示例甲', state: 'ended' }
 const beta = { id: 'b', title: '示例乙', state: 'ended' }
 const snapshot = (meeting = alpha, generation = 1) => ({
@@ -25,8 +34,10 @@ const snapshot = (meeting = alpha, generation = 1) => ({
 
 function deferred() {
   let resolve!: (res: Response) => void
-  const response = new Promise<Response>((done) => { resolve = done })
+  let reject!: (err: Error) => void
+  const response = new Promise<Response>((done, fail) => { resolve = done; reject = fail })
   return {
+    disconnect: () => act(async () => reject(new TypeError('connection lost'))),
     response,
     send: async (data: unknown, status = 200) => {
       await act(async () => resolve(Response.json(data, { status })))
@@ -39,13 +50,14 @@ function navigate(hash: string) {
   fireEvent(window, new HashChangeEvent('hashchange'))
 }
 
-function mount(firstSnapshot = Promise.resolve(Response.json(snapshot()))) {
+function mount(firstSnapshot = Promise.resolve(Response.json(snapshot())), action?: ReturnType<typeof deferred>) {
   window.history.replaceState(null, '', '#meeting/a?view=files')
   window.sessionStorage.setItem('wb_access', 'synthetic')
   const files: ReturnType<typeof deferred>[] = []
   const refreshes: ReturnType<typeof deferred>[] = []
   let first = true
   vi.stubGlobal('fetch', vi.fn((path: string) => {
+    if (action && path.endsWith('/questions/test-card/actions')) return action.response
     if (path.endsWith('/home')) {
       return Promise.resolve(Response.json({ member: { role: 'owner' }, meetings: [alpha, beta], materials: [] }))
     }
@@ -219,4 +231,72 @@ describe('meeting snapshot reads', () => {
     await refreshes[1].send(snapshot(beta))
     expect(document.getElementById('session-title')).toHaveTextContent('示例乙')
   })
+})
+
+it.each([200, 409, 503, 0])('holds retry pending across a pre-action poll, even on action status %s', async status => {
+  const previous = { id: 'test-card', title: '合成题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '合成正文', brief: { short_answer: '旧轮结论' }, evidence_status: 'supported' } }
+  const original = { ...snapshot(), questions: [previous] }
+  const action = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(original)), action)
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  await screen.findByText('修改与操作')
+  expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
+  dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  fireEvent.click(screen.getByText('修改与操作'))
+  fireEvent.click(screen.getByText('重新查证'))
+  expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+  if (status === 0) await action.disconnect()
+  else await action.send({ ...previous, generation: 6, version: 3, state: 'queued' }, status)
+  await refreshes[0].send(original)
+  await waitFor(() => expect(refreshes).toHaveLength(2))
+  expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+  await refreshes[1].send(original)
+  if (status === 409) expect(screen.getAllByText('旧轮结论').length).toBeGreaterThan(0)
+  else {
+    expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+    if (status === 200) {
+      for (const fields of [{ version: 3, generation: 4 }, { version: 2, generation: 6 }]) {
+        const next = refreshes.length
+        dirty()
+        await waitFor(() => expect(refreshes).toHaveLength(next + 1))
+        await refreshes[next].send({ ...original, questions: [{ ...previous, ...fields }] })
+        expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
+      }
+    }
+    const next = refreshes.length
+    dirty()
+    await waitFor(() => expect(refreshes).toHaveLength(next + 1))
+    await refreshes[next].send({ ...original, questions: [{
+      ...previous, version: 3, generation: 6, state: 'outcome_unknown', error: '连接提前结束',
+    }] })
+    expect(screen.getByText('连接提前结束')).toBeInTheDocument()
+    expect(screen.queryByText(/旧轮结论|有来源支持|依据已变化/)).toBeNull()
+  }
+})
+
+it.each(['meeting', 'generation', 'permission', 'public-query'])('retires stale edit dialogs on a %s change', async cause => {
+  const card = { id: 'test-card', title: '合成编辑问题', public_query: '合成公开词', state: cause === 'public-query' ? 'failed' : 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '合成答复' } }
+  const { refreshes } = mount(Promise.resolve(Response.json({ ...snapshot(), questions: [card] })))
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  const draft = cause === 'public-query' ? card.public_query : card.title
+  if (cause === 'public-query') fireEvent.click(await screen.findByText('设置检索词'))
+  else {
+    fireEvent.click(await screen.findByText('修改与操作'))
+    fireEvent.click(screen.getByText('修改问题'))
+  }
+  expect(await screen.findByDisplayValue(draft)).toBeInTheDocument()
+  if (cause === 'meeting') navigate('#meeting/b?view=files')
+  else dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  if (cause === 'meeting') await refreshes[0].send(snapshot(beta))
+  else if (cause === 'permission') await refreshes[0].send({}, 403)
+  else await refreshes[0].send({ ...snapshot(), questions: [{ ...card, generation: 4 }] })
+  expect(screen.queryByDisplayValue(draft)).toBeNull()
+  expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/actions'))).toHaveLength(0)
+  expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(0)
 })
