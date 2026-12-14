@@ -249,6 +249,7 @@ it.each([200, 409, 503, 0])('holds retry pending across a pre-action poll, even 
   fireEvent.click(screen.getByText('重新查证'))
   expect(screen.queryByText(/旧轮结论|有来源支持/)).toBeNull()
   if (status === 0) await action.disconnect()
+  else if (status === 409) await action.send({ write_status: 'not_applied', error: '问题已有新版本，请刷新' }, status)
   else await action.send({ ...previous, generation: 6, version: 3, state: 'queued' }, status)
   await refreshes[0].send(original)
   await waitFor(() => expect(refreshes).toHaveLength(2))
@@ -345,9 +346,154 @@ it('explains a confirmed edit conflict after the dialog has retired', async () =
   fireEvent.click(screen.getByText('修改问题'))
   fireEvent.click(await screen.findByText('保存修改'))
   expect(screen.queryByText('合成答复')).toBeNull()
-  await edit.send({}, 409)
+  await edit.send({ write_status: 'not_applied', error: '问题已有新版本，请刷新' }, 409)
   await waitFor(() => expect(refreshes).toHaveLength(1))
   await refreshes[0].send(first)
   expect(toast).toHaveBeenCalledWith(expect.stringContaining('未提交修改'))
   expect(screen.getByText('合成答复')).toBeInTheDocument()
+})
+
+it('retires the desktop session once on 401 and waits for a fresh document handshake', async () => {
+  const postMessage = vi.fn()
+  vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
+  vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
+  const { files, refreshes } = mount()
+  fireEvent.click(await screen.findByText('阅读纪要'))
+  dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await files[0].send({}, 401)
+  expect(screen.queryByText('在线预览')).toBeNull()
+  expect(screen.queryByLabelText('工作区访问码')).toBeNull()
+  const calls = vi.mocked(fetch).mock.calls.length
+  await refreshes[0].send(snapshot({ ...alpha, title: '失效页面' }))
+  dirty()
+  await act(async () => { await new Promise(r => setTimeout(r, 130)) })
+  expect(fetch).toHaveBeenCalledTimes(calls)
+  expect(document.body).not.toHaveTextContent('失效页面')
+  expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnectionFailed')).toHaveLength(1)
+  cleanup()
+  vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
+  mount()
+  expect(await screen.findByText('在线预览')).toBeInTheDocument()
+  expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnected')).toHaveLength(2)
+})
+
+it('projects search hits through the current authorized meeting, including pending, changed and missing cards', async () => {
+  const card = { id: 'test-card', title: '示例现题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '本轮文本' } }
+  const first = { ...snapshot(), questions: [card] }
+  const query = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), query,
+    '/search?q=' + encodeURIComponent('示例') + '&segment_offset=0&question_offset=0')
+  await screen.findByText('阅读纪要')
+  const input = screen.getByLabelText('搜索本场转写或查证问题')
+  fireEvent.input(input, { target: { value: '示例' } })
+  const hits = { segments: [], segment_total: 0, question_total: 2, questions: [
+    { id: 'test-card', state: 'failed', title: '示例过期' }, { id: 'missing', state: 'completed', title: '示例误中' },
+  ] }
+  await query.send(hits)
+  await waitFor(() => expect(document.getElementById('meeting-search-popover')).toHaveTextContent('示例现题'))
+  const popover = document.getElementById('meeting-search-popover')!
+  expect(popover).toHaveTextContent('已完成')
+  expect(popover).not.toHaveTextContent(/过期|误中|completed|failed/)
+  dirty()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await refreshes[0].send({ ...first, questions: [{ ...card, state: 'outcome_unknown', generation: 4 }] })
+  expect(popover).toHaveTextContent('结果待确认')
+  fireEvent.click(popover.querySelector('[data-search-hit="question"]')!)
+  expect(await screen.findByText('修改与操作')).toBeInTheDocument()
+  expect(screen.queryByText('本轮文本')).toBeNull()
+  fireEvent.focus(input)
+  fireEvent.input(input, { target: { value: '其他' } })
+  expect(document.getElementById('meeting-search-popover')).not.toHaveTextContent('示例现题')
+})
+
+
+it.each([
+  { status: 400, marked: true }, { status: 403, marked: true },
+  { status: 413, marked: true }, { status: 415, marked: true },
+  { status: 403, marked: false }, { status: 400, marked: false },
+  { status: 409, marked: false }, { status: 503, marked: true },
+  { status: 404, marked: false },
+])('requires proof before restoring a rejected edit ($status, marked: $marked)', async ({ status, marked }) => {
+  const card = { id: 'test-card', title: '合成题', state: 'completed', meeting_id: 'a',
+    version: 2, generation: 3, result: { answer: '尚未核对的原答' } }
+  const first = { ...snapshot(), questions: [card] }
+  const edit = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), edit, '/questions/test-card')
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  fireEvent.click(await screen.findByText('修改与操作'))
+  fireEvent.click(screen.getByText('修改问题'))
+  fireEvent.click(await screen.findByText('保存修改'))
+  await edit.send({ error: '原始内部细节', write_status: marked ? 'not_applied' : undefined }, status)
+  const confirmed = marked && status < 500
+  expect(toast).toHaveBeenCalledWith(expect.stringContaining(confirmed ? '未提交' : '未确认'))
+  expect(toast).not.toHaveBeenCalledWith(expect.stringContaining('原始内部细节'))
+  expect(screen.queryByText('尚未核对的原答')).toBeNull()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await refreshes[0].send(status === 404 ? snapshot() : first)
+  expect(Boolean(screen.queryByText('尚未核对的原答'))).toBe(confirmed)
+  expect(Boolean(screen.queryByText('修改与操作'))).toBe(confirmed)
+  expect(vi.mocked(fetch).mock.calls.filter(([, options]) => options?.method === 'PATCH')).toHaveLength(1)
+})
+
+it('retires a denied priority write, without demanding an artificial new generation', async () => {
+  const card = { id: 'test-card', title: '合成排队', state: 'queued', meeting_id: 'a', version: 2, generation: 3 }
+  const first = { ...snapshot(), questions: [card] }
+  const action = deferred()
+  const { refreshes } = mount(Promise.resolve(Response.json(first)), action)
+  await screen.findByText('阅读纪要')
+  navigate('#meeting/a?view=questions&question=test-card')
+  fireEvent.click(await screen.findByText('修改与操作'))
+  fireEvent.click(screen.getByText('优先处理'))
+  await action.send({}, 403)
+  expect(screen.queryByText('修改与操作')).toBeNull()
+  await waitFor(() => expect(refreshes).toHaveLength(1))
+  await refreshes[0].send(first)
+  expect(screen.getByText('修改与操作')).toBeInTheDocument()
+  expect(vi.mocked(fetch).mock.calls.filter(([path]) => String(path).endsWith('/actions'))).toHaveLength(1)
+})
+
+
+it('preserves raw search pagination and ignores append during a new query debounce', async () => {
+  const card = { id: 'test-card', title: '合成现题', state: 'paused', meeting_id: 'a', version: 2, generation: 3 }
+  const first = { ...snapshot(), questions: [card, { ...card, id: 'second', title: '合成次题' }] }
+  const page = { segments: [], segment_total: 0, question_total: 3, more_questions: true,
+    questions: [{ id: 'test-card', title: '合成旧题', version: 1 }, { id: 'second', version: 3, title: '合成未同步' }] }
+  const append = deferred()
+  mount(Promise.resolve(Response.json(first)))
+  await screen.findByText('阅读纪要')
+  const fetcher = vi.mocked(fetch)
+  const original = fetcher.getMockImplementation()!
+  fetcher.mockImplementation((path, opts) => {
+    if (!String(path).includes('/search?')) return original(path, opts)
+    return String(path).endsWith('question_offset=2') ? append.response : Promise.resolve(Response.json(page))
+  })
+  const input = screen.getByLabelText('搜索本场转写或查证问题')
+  fireEvent.input(input, { target: { value: '合成' } })
+  await screen.findByText('合成现题')
+  fireEvent.click(screen.getByText('查看本场全部结果'))
+  const more = await screen.findByText('加载更多')
+  expect(document.getElementById('meeting-search-panel')).toHaveTextContent('已暂停')
+  expect(document.getElementById('meeting-search-panel')).not.toHaveTextContent(/旧题|次题|未同步/)
+  fireEvent.click(more)
+  expect(fetcher.mock.calls.some(([path]) => String(path).endsWith('question_offset=2'))).toBe(true)
+  fireEvent.input(input, { target: { value: '换词' } })
+  await append.send({ ...page, questions: [{ id: 'second', version: 2, title: '合成延迟' }] })
+  expect(document.getElementById('meeting-search-panel')).not.toHaveTextContent(/现题|次题|延迟/)
+  expect(document.getElementById('meeting-search-popover')).not.toHaveTextContent(/现题|次题|延迟/)
+})
+
+it('reports a failed native bootstrap only once and never falls through to a browser login', async () => {
+  const postMessage = vi.fn()
+  vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
+  vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'rejected-desktop')
+  const home = deferred()
+  mount(undefined, home, '/home')
+  await home.send({}, 401)
+  expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnectionFailed')).toHaveLength(1)
+  expect(postMessage.mock.calls.some(([v]) => v.action === 'workbenchConnected')).toBe(false)
+  expect(screen.queryByLabelText('工作区访问码')).toBeNull()
+  expect(fetch).toHaveBeenCalledTimes(1)
 })

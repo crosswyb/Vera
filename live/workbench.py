@@ -1944,11 +1944,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             q = self.store._get(db, "wb_question", qid)
             m = self._meeting(db, principal, q["meeting_id"], True)
-            require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
-            require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
-            require(bool(value.title.strip()), "问题不能为空", 400)
+            require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409, write_status="not_applied")
+            require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409, write_status="not_applied")
+            require(bool(value.title.strip()), "问题不能为空", 400, write_status="not_applied")
             query = value.public_query.strip()
-            require(not value.web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400)
+            require(not value.web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400, write_status="not_applied")
             stored_meeting_evidence = (q.get("result") or {}).get("meeting_evidence")
             q["history"].append({"version": q["version"], "title": q["title"], "state": q["state"], "result": q["result"]})
             q.update(title=value.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
@@ -2001,19 +2001,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             q = self.store._get(db, "wb_question", qid)
             m = self._meeting(db, principal, q["meeting_id"], True)
-            require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409)
-            require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
+            require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409, write_status="not_applied")
+            require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409, write_status="not_applied")
             was_completed = q["state"] == "completed"
             if value.web_search_requested:
-                require(value.action == "approve" and value.public_query.strip(), "请确认允许外发的检索词后再联网查证", 400)
+                require(value.action == "approve" and value.public_query.strip(), "请确认允许外发的检索词后再联网查证", 400, write_status="not_applied")
             if value.action == "prioritize":
                 q["priority"] = 1
             elif value.action == "cancel":
                 q.update(state="cancelled", stage="已取消", generation=q["generation"] + 1)
                 q.pop("auto_query_pending", None)
             else:
-                require(not q["basis_stale"], "先修改问题并确认更正后的依据", 409)
-                require(q["state"] != "running", "问题正在执行", 409)
+                require(not q["basis_stale"], "先修改问题并确认更正后的依据", 409, write_status="not_applied")
+                require(q["state"] != "running", "问题正在执行", 409, write_status="not_applied")
                 q.update(state="queued", stage="等待研究", generation=q["generation"] + 1, error=None, error_details=None,
                          manual_requested=True)
                 q.pop("resume_queued", None)

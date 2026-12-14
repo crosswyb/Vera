@@ -35,15 +35,19 @@ def create_app(database=None, config=None):
     def boundary():
         require(app.config["LIVE_ENABLED"], "实时试点已关闭", 503)
         if request.method in {"POST", "PUT", "DELETE", "PATCH"}:
-            require(request.headers.get("Sec-Fetch-Site") != "cross-site", "拒绝跨站修改", 403)
+            # Only the two question writes use this pre-dispatch confirmation.
+            # Never infer an uncommitted write in the generic error handler.
+            rejected = ({"write_status": "not_applied"}
+                        if request.endpoint in {"workbench_edit", "workbench_action"} else {})
+            require(request.headers.get("Sec-Fetch-Site") != "cross-site", "拒绝跨站修改", 403, **rejected)
             origin = request.headers.get("Origin")
-            require(not origin or origin == request.host_url.rstrip("/"), "拒绝跨站修改", 403)
+            require(not origin or origin == request.host_url.rstrip("/"), "拒绝跨站修改", 403, **rejected)
             if request.endpoint == "workbench_attach_reference":
                 from live.reference_parser import MAX_FILE_BYTES
                 request.max_content_length = MAX_FILE_BYTES + 1024 * 1024
                 require(request.mimetype == "multipart/form-data", "请使用文件表单添加资料", 415)
             else:
-                require(request.is_json, "修改请求必须使用 JSON", 415)
+                require(request.is_json, "修改请求必须使用 JSON", 415, **rejected)
         if request.endpoint in {"workbench_attach_reference", "workbench_list_references",
                                 "workbench_search_references", "workbench_locate_reference",
                                 "workbench_delete_reference"}:

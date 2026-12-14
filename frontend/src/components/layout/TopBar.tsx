@@ -21,7 +21,7 @@ import type {
   RouteKind,
   ThemePreference,
 } from '../../lib/types'
-import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { formatShortClock, questionStateLabel, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import { postNative } from '../../lib/nativeBridge'
 import { POPOVER_GLASS_OPTICS, TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
 
@@ -292,7 +292,7 @@ export function TopBar({
                 >
                   <div className="flex items-center justify-between gap-2 text-[12px] text-[var(--accent-ink)] font-medium">
                     <span>查证问题</span>
-                    <span className="text-[var(--muted)]">{q.state}</span>
+                    <span className="text-[var(--muted)]">{questionStateLabel(q.state)}</span>
                   </div>
                   <div className="text-[13px] text-[var(--text)] truncate mt-0.5">{q.title}</div>
                 </button>

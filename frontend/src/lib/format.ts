@@ -434,6 +434,7 @@ export function questionStateLabel(state?: string): string {
     candidate: '待确认',
     needs_approval: '待确认查证',
     needs_query: '待填检索词',
+    waiting_dependency: '等待前置任务',
     needs_review: '待核查',
     backlog: '排队中',
     queued: '排队中',
@@ -450,7 +451,7 @@ export function questionStateLabel(state?: string): string {
     cancelled: '已取消',
     paused: '已暂停',
   }
-  return (state && map[state]) || state || '未知状态'
+  return (state && Object.hasOwn(map, state) && map[state]) || '未知状态'
 }
 
 export function evidenceStateLabel(status?: string): string {

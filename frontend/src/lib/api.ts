@@ -17,12 +17,14 @@ export interface ApiRequestOptions {
   fresh?: boolean
   isCurrent?: () => boolean
   onAccessDenied?: () => void
+  onServerTime?: (seconds: number) => void
   signal?: AbortSignal
   token?: string
 }
 
 export interface ApiClientConfig {
   getToken: () => string
+  isSessionRetired?: () => boolean
   getAuthGeneration: () => number
   onUnauthorized?: (generation: number) => void
 }
@@ -47,6 +49,7 @@ export function clearApiEtagCache() {
 
 export function createApiClient(config: ApiClientConfig) {
   return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
+    if (config.isSessionRetired?.()) throw new DOMException('工作区连接已失效', 'AbortError')
     const localMaterial = /^\/live\/v2\/meetings\/[^/]+\/references(?:\/|$)/.test(path)
     if (localMaterial && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
@@ -69,9 +72,7 @@ export function createApiClient(config: ApiClientConfig) {
       if (!fileForm) headers['Content-Type'] = 'application/json'
     } else if (skipCache) {
       headers['Cache-Control'] = 'no-store'
-    } else if (opts.etag) {
-      headers['If-None-Match'] = opts.etag
-    } else if (cached) {
+    } else if (cached && (!opts.etag || opts.etag === cached.etag)) {
       headers['If-None-Match'] = cached.etag
     }
 
@@ -90,7 +91,14 @@ export function createApiClient(config: ApiClientConfig) {
     if (key) latestRead.set(key, request)
     try {
       const res = await fetch(path, init)
-      if (res.status === 304 && cached && cached.etag === headers['If-None-Match']) return cached.data as T
+      if (res.status === 304) {
+        if (config.getAuthGeneration() !== generation) throw new DOMException('登录已变化', 'AbortError')
+        const tag = res.headers.get('ETag')
+        if (cached && cached.etag === headers['If-None-Match'] && (tag === null || tag === cached.etag)) {
+          return cached.data as T
+        }
+        throw new ApiError('缺少匹配的本机缓存，请刷新后再试。', 304)
+      }
       if ((res.status === 401 || res.status === 403) && !opts.signal?.aborted &&
           config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
         opts.onAccessDenied?.()
@@ -117,6 +125,7 @@ export function createApiClient(config: ApiClientConfig) {
         }
       }
 
+      if (config.getAuthGeneration() !== generation) throw new DOMException('登录已变化', 'AbortError')
       if (!res.ok) {
         const obj = (payload && typeof payload === 'object' ? payload : {}) as Record<string, unknown>
         const message =
@@ -126,10 +135,15 @@ export function createApiClient(config: ApiClientConfig) {
         throw new ApiError(message, res.status, obj)
       }
 
-      const resEtag = res.headers.get('ETag')
-      if (key && resEtag && latestRead.get(key) === request && !opts.signal?.aborted &&
-          config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
-        setEtagEntry(key, { etag: resEtag, data: payload })
+      if (!opts.signal?.aborted && (!opts.isCurrent || opts.isCurrent()) && (!key || latestRead.get(key) === request)) {
+        const resEtag = res.headers.get('ETag')
+        if (key && resEtag && payload != null) setEtagEntry(key, { etag: resEtag, data: payload })
+        else if (key) etagCache.delete(key)
+        // A 304 reuses the original body, not a fresh sample of server time.
+        const seconds = (payload as { server_time?: unknown } | null)?.server_time
+        if (res.status === 200 && typeof seconds === 'number' && Number.isFinite(seconds)) {
+          opts.onServerTime?.(seconds)
+        }
       }
       return payload as T
     } finally {

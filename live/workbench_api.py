@@ -7,7 +7,8 @@ import time
 from typing import Literal
 
 from flask import g, jsonify, render_template, request
-from pydantic import Field
+from pydantic import Field, ValidationError
+from werkzeug.exceptions import RequestEntityTooLarge
 
 from live.reference_parser import MAX_FILE_BYTES
 from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
@@ -266,11 +267,21 @@ def register_workbench(app, store):
         finally:
             probe_slot.release()
 
-    def body(contract):
+    def body(contract, **invalid_body_details):
         data = request.get_json(silent=True)
         if not isinstance(data, dict):
-            raise LiveError("请求必须是 JSON 对象")
+            raise LiveError("请求必须是 JSON 对象", **invalid_body_details)
         return contract.model_validate(data)
+
+    def question_write_body(contract):
+        # Keep this strictly outside wb.edit/action. A later index export may
+        # fail even when the question change itself has already committed.
+        try:
+            return body(contract, write_status="not_applied")
+        except RequestEntityTooLarge as exc:
+            raise LiveError(exc.description, 413, write_status="not_applied") from exc
+        except ValidationError as exc:
+            raise LiveError("字段或动作不符合实时契约", 400, write_status="not_applied") from exc
 
     @app.get("/live/v2/settings/memory")
     def workbench_memory():
@@ -674,11 +685,11 @@ def register_workbench(app, store):
 
     @app.patch("/live/v2/questions/<qid>")
     def workbench_edit(qid):
-        return jsonify(wb.edit(g.member, qid, body(EditQuestion)))
+        return jsonify(wb.edit(g.member, qid, question_write_body(EditQuestion)))
 
     @app.post("/live/v2/questions/<qid>/actions")
     def workbench_action(qid):
-        return jsonify(wb.action(g.member, qid, body(QuestionAction)))
+        return jsonify(wb.action(g.member, qid, question_write_body(QuestionAction)))
 
     @app.post("/live/v2/meetings/<mid>/controls")
     def workbench_controls(mid):

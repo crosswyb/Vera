@@ -272,3 +272,45 @@ it.each([401, 403, 404, 500])('only retires the current local read on explicit a
     expect(denied).toHaveBeenCalledTimes(active && (status === 401 || status === 403) ? 1 : 0)
   }
 })
+
+it('only samples a fresh server clock and never sends an unpaired explicit ETag', async () => {
+  const { api } = context()
+  const path = '/live/v2/meetings/clock/snapshot'
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ server_time: 101 }, { headers: { ETag: '"a"' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+    .mockResolvedValueOnce(Response.json({ server_time: 108 }, { headers: { ETag: '"b"' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+    .mockResolvedValueOnce(new Response(null, { status: 304, headers: { ETag: '"not-b"' } }))
+  vi.stubGlobal('fetch', fetcher)
+  const onServerTime = vi.fn()
+  await api(path, { etag: '"a"', onServerTime })
+  expect(fetcher.mock.calls[0][1].headers['If-None-Match']).toBeUndefined()
+  expect(await api(path, { etag: '"a"', onServerTime })).toEqual({ server_time: 101 })
+  expect(fetcher.mock.calls[1][1].headers['If-None-Match']).toBe('"a"')
+  expect(onServerTime.mock.calls).toEqual([[101]])
+  await api(path, { etag: '"b"', onServerTime })
+  expect(fetcher.mock.calls[2][1].headers['If-None-Match']).toBeUndefined()
+  await expect(api(path, { etag: '"orphan"', onServerTime })).rejects.toMatchObject({ status: 304 })
+  await expect(api(path, { onServerTime })).rejects.toMatchObject({ status: 304 })
+  expect(onServerTime.mock.calls).toEqual([[101], [108]])
+  expect(fetcher).toHaveBeenCalledTimes(5)
+})
+
+it('rejects late 200 and 304 reads after the authenticated generation retires', async () => {
+  let generation = 1
+  const api = createApiClient({ getToken: () => 'synthetic', getAuthGeneration: () => generation })
+  const path = '/live/v2/meetings/auth-change/snapshot'
+  const onServerTime = vi.fn()
+  const fetcher = vi.fn()
+    .mockResolvedValueOnce(Response.json({ server_time: 100 }, { headers: { ETag: '"a"' } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+    .mockResolvedValueOnce(Response.json({ server_time: 200 }))
+  vi.stubGlobal('fetch', fetcher)
+  await api(path, { onServerTime })
+  const cached = api(path, { onServerTime })
+  const fresh = api(path, { onServerTime })
+  generation++
+  await Promise.all([cached, fresh].map(p => expect(p).rejects.toMatchObject({ name: 'AbortError' })))
+  expect(onServerTime.mock.calls).toEqual([[100]])
+})

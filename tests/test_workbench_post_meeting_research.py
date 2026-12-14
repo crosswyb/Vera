@@ -2,6 +2,7 @@
 
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 from live.source_reader import DemoResearcher
@@ -38,6 +39,42 @@ class PostMeetingResearchTest(unittest.TestCase):
 
     def finish(self, work):
         return self.wb.finish(self.agent, work, self.result(work))
+
+    def test_unsent_marker_is_only_for_known_question_prechecks(self):
+        client = self.app.test_client()
+        q = self.question()
+        path = f"/live/v2/questions/{q['id']}"
+        for method, target, value in (
+            (client.patch, path, {"title": "合成校验", "expected_version": q["version"]}),
+            (client.post, path + "/actions", {"action": "retry", "expected_version": q["version"]}),
+        ):
+            for response, status in (
+                (method(target, json=value, headers={**self.headers, "Origin": "https://example.invalid"}), 403),
+                (method(target, data="text", headers=self.headers), 415),
+                (method(target, json={}, headers=self.headers), 400),
+                (method(target, json=["synthetic"], headers=self.headers), 400),
+                (method(target, json={"title": "a" * 66000}, headers=self.headers), 413),
+                (method(target, json={**value, "expected_version": q["version"] + 1}, headers=self.headers), 409),
+            ):
+                self.assertEqual(response.status_code, status)
+                self.assertEqual(response.json.get("write_status"), "not_applied")
+            with patch.object(self.wb.store, "_acl", side_effect=LiveError("没有此操作的权限", 403)):
+                response = method(target, json=value, headers=self.headers)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn("write_status", response.json)
+        self.assertEqual(self.snapshot()["questions"][0]["generation"], q["generation"])
+        response = client.post(f"/live/v2/meetings/{self.mid}/controls", headers=self.headers, data="text")
+        self.assertEqual(response.status_code, 415)
+        self.assertNotIn("write_status", response.json)
+
+    def test_post_commit_error_is_not_marked_as_rejected(self):
+        q = self.question()
+        with patch.object(self.wb, "publish_index", side_effect=ValueError("synthetic")):
+            response = self.app.test_client().patch(f"/live/v2/questions/{q['id']}", headers=self.headers,
+                json={"expected_version": q["version"], "title": "合成更新"})
+        self.assertEqual(response.status_code, 400)
+        self.assertNotIn("write_status", response.json)
+        self.assertEqual(self.snapshot()["questions"][0]["version"], q["version"] + 1)
 
     def test_retry_after_end_executes_and_publishes_without_reopening_meeting(self):
         for kind in ("live", "audio_file"):

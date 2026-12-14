@@ -23,10 +23,10 @@ import {
   GlassDropdownMenuTrigger,
 } from '../liquid-glass/glass-dropdown-menu'
 import { TranscriptPane } from './TranscriptPane'
+import { projectMeetingSearch } from './questionPresentation'
 import { MeetingSearchPane, type SearchFilterKind } from './MeetingSearchPane'
 import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
-import { questionPresentation } from './questionPresentation'
 import { SummaryAction } from './SummaryAction'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
@@ -1344,16 +1344,9 @@ export function MeetingView(props: MeetingViewProps) {
             <MeetingSearchPane
               query={searchQuery}
               filter={searchFilter}
-              result={searchResult && {
-                ...searchResult,
-                // Search returns a title and point-in-time state, not the current
-                // attempt. Never let a stale hit restore a completed badge.
-                questions: searchResult.questions.map(hit => {
-                  const current = questions.find(q => q.id === hit.id && q.meeting_id === meeting.id)
-                  return current ? { ...hit, title: current.title, state: questionPresentation(evidenceContext, current).state }
-                    : { ...hit, state: 'outcome_unknown' }
-                }),
-              }}
+              result={searchResult && evidenceContext
+                ? projectMeetingSearch(evidenceContext, searchResult, searchQuery, questions)
+                : null}
               loading={searchLoading}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onSearchFilterChange}

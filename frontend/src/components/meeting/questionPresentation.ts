@@ -1,5 +1,5 @@
 import type { createApiClient } from '../../lib/api'
-import type { MeetingSnapshot, QuestionRecord, QuestionResultPayload, TranscriptReference, TranscriptSegment } from '../../lib/types'
+import type { MeetingSearchResult, MeetingSnapshot, QuestionRecord, QuestionResultPayload, TranscriptReference, TranscriptSegment } from '../../lib/types'
 import { isWorkingQuestion } from '../../lib/format'
 
 export type EvidenceContext = {
@@ -15,16 +15,18 @@ export type EvidenceContext = {
   revealTranscript: () => void
 }
 
+type ReadScope = Omit<EvidenceContext, 'api' | 'revealTranscript' | 'accessDenied'>
+
 export type Kind = 'meeting_evidence' | 'source_refs'
 function positive(value: unknown) {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 }
 
-export function loaded(ctx: EvidenceContext, ref: TranscriptReference) {
+export function loaded(ctx: ReadScope, ref: TranscriptReference) {
   return ctx.segments.find(s => s.segment_id === ref.segment_id)
 }
 
-export function issue(ctx: EvidenceContext | undefined, q: QuestionRecord, kind: Kind, ref: TranscriptReference) {
+export function issue(ctx: ReadScope | undefined, q: QuestionRecord, kind: Kind, ref: TranscriptReference) {
   if (!ctx || !ctx.available || !ctx.current(ctx.meetingId, ctx.authGeneration) || q.meeting_id !== ctx.meetingId || !q.id ||
       (ref?.meeting_id !== undefined && ref.meeting_id !== ctx.meetingId)) return '无法确认本场归属'
   if (q.basis_stale || ['superseded', 'needs_review'].includes(q.state)) return '依据已失效'
@@ -57,7 +59,7 @@ function matchesAttempt(q: QuestionRecord, data: Record<string, unknown>) {
 
 // A retry advances generation but retains both result and artifact_id. Never
 // authorize individual fields independently, or mix payloads from two attempts.
-export function questionPresentation(ctx: EvidenceContext | undefined, q: QuestionRecord) {
+export function questionPresentation(ctx: ReadScope | undefined, q: QuestionRecord) {
   const pending = !!ctx?.awaitingRefresh?.(q.id)
   const readable = !!ctx?.available && ctx.current(ctx.meetingId, ctx.authGeneration)
   const sameMeeting = readable && !!ctx.meetingId && q.meeting_id === ctx.meetingId && !!q.id &&
@@ -104,6 +106,27 @@ export function questionPresentation(ctx: EvidenceContext | undefined, q: Questi
     shortAnswer: answer?.brief?.short_answer ?? answer?.short_answer,
     evidenceStatus: q.state === 'insufficient' ? undefined : answer?.evidence_status,
   }
+}
+
+// Search pages identify candidate IDs only: titles and badges can change
+// independently while the popover or the full search panel is open.
+export function projectMeetingSearch(ctx: ReadScope, page: MeetingSearchResult, query: string, cards: QuestionRecord[]) {
+  const candidates = new Map(cards.map(card => [card.id, card]))
+  const questions: QuestionRecord[] = []
+  const needle = query.trim().toLowerCase()
+  for (const hit of page.questions) {
+    const card = candidates.get(hit.id)
+    if (!card || (hit.meeting_id !== undefined && hit.meeting_id !== ctx.meetingId) ||
+        (hit.version !== undefined && (!positive(hit.version) || hit.version > card.version)) ||
+        (hit.generation !== undefined && (!positive(hit.generation) || hit.generation > card.generation!)) ||
+        card.state === 'superseded' || !card.title?.toLowerCase().includes(needle)) continue
+    const current = questionPresentation(ctx, card)
+    if (!current.readable) continue
+    candidates.delete(hit.id)
+    questions.push({ id: card.id, version: card.version, title: card.title, state: current.state })
+  }
+  const remaining = Math.max(0, page.question_total - page.questions.length)
+  return { ...page, questions, question_total: questions.length + remaining }
 }
 
 // Scope the whole reader, including pending responses and focus handles. Revisions

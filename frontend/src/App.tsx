@@ -8,6 +8,7 @@ import { NativeRecoveryBanner } from './components/common/NativeRecoveryBanner'
 import { LoginView } from './components/views/LoginView'
 import { MeetingsView } from './components/views/MeetingsView'
 import { MaterialsView } from './components/views/MaterialsView'
+import { projectMeetingSearch } from './components/meeting/questionPresentation'
 import { MeetingView } from './components/meeting/MeetingView'
 import { VeraChatView } from './components/views/VeraChatView'
 import { GuideView } from './components/views/GuideView'
@@ -333,6 +334,19 @@ function advanceTranscriptWindow(
   return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted) }
 }
 
+type QuestionWrite = {
+  action: 'approve' | 'retry' | 'prioritize' | 'cancel'
+  public_query?: string
+  web_search_requested?: boolean
+} | { title: string; public_query: string; web_search_requested: boolean }
+
+function confirmedQuestionRejection(error: unknown): error is ApiError {
+  // A generic 400 may be raised while publishing the index *after* a commit.
+  if (!(error instanceof ApiError) || ![400, 403, 409, 413, 415].includes(error.status)) return false
+  return error.details.write_status === 'not_applied' && typeof error.details.error === 'string' && !!error.details.error.trim() &&
+    Object.keys(error.details).every(key => key === 'error' || key === 'write_status')
+}
+
 export function App() {
   const nativeAvailable = isNativeAvailable()
 
@@ -361,6 +375,7 @@ export function App() {
     }
   })
   const authGenRef = useRef(1)
+  const desktopRetired = useRef(false)
   const tokenRef = useRef(token)
   tokenRef.current = token
 
@@ -436,6 +451,9 @@ export function App() {
     snapshotInFlightRef.current = null
     evidenceReadyRef.current = false
     setEvidenceReady(false)
+    searchSeqRef.current += 1
+    setMeetingSearch(null)
+    setMeetingSearchLoading(false)
     setSnapshotFailed(true)
   }
   function canActOnQuestion(mid: string, q: QuestionRecord) {
@@ -450,45 +468,58 @@ export function App() {
       Number.isSafeInteger(q.generation) && q.generation! > 0 &&
       !questionRefresh.current.has(JSON.stringify([mid, q.id]))
   }
-  async function updateAttempt(mid: string, q: QuestionRecord, send: () => Promise<QuestionRecord>) {
-    if (!canActOnQuestion(mid, q)) throw new Error('问题状态已变化，请重新打开后操作。')
+  async function updateAttempt(mid: string, q: QuestionRecord, change: QuestionWrite) {
+    const inMeeting = () => routeRef.current === 'meeting' && activeMeetingIdRef.current === mid &&
+      authGenRef.current === authGeneration
+    const inCard = () => inMeeting() && selectedQuestionIdRef.current === q.id
+    if (!canActOnQuestion(mid, q)) {
+      const message = '问题状态已变化，请重新打开后操作。'
+      if (inCard()) notify(message)
+      throw new Error(message)
+    }
     const key = JSON.stringify([mid, q.id])
-    // Lost responses may still commit. Only a confirmed request rejection can
-    // restore this generation, and only through a subsequent snapshot.
+    const action = 'action' in change
+    const priorityOnly = action && change.action === 'prioritize'
     const token = { meetingId: mid, id: q.id, settled: false,
       minVersion: q.version, minGeneration: q.generation! + 1 }
-    questionRefresh.current.set(key, token)
-    setPendingQuestions(new Set(questionRefresh.current.keys()))
+    if (!priorityOnly) {
+      questionRefresh.current.set(key, token)
+      setPendingQuestions(new Set(questionRefresh.current.keys()))
+    }
     try {
-      const receipt = await send()
+      const receipt = await api<QuestionRecord>('/live/v2/questions/' + encodeURIComponent(q.id) + (action ? '/actions' : ''), {
+        method: action ? 'POST' : 'PATCH',
+        body: { expected_version: q.version, ...change },
+        onAccessDenied: () => { if (inMeeting()) denyEvidenceAccess() },
+      })
       if (receipt?.meeting_id === mid && receipt.id === q.id && Number.isSafeInteger(receipt.generation) &&
           Number.isSafeInteger(receipt.version)) {
         token.minVersion = Math.max(token.minVersion, receipt.version)
         token.minGeneration = Math.max(token.minGeneration, receipt.generation!)
       }
     } catch (error) {
-      if (error instanceof ApiError && [400, 409, 422].includes(error.status)) {
-        token.minGeneration = q.generation!
+      const rejected = confirmedQuestionRejection(error)
+      if (rejected) token.minGeneration = q.generation!
+      if (inCard()) {
+        const status = error instanceof ApiError ? error.status : 0
+        let message = '操作结果未确认，正在核对状态，未自动重试。'
+        if (rejected) {
+          if (status === 409) message = '问题状态已变化，未提交修改，请重新打开后确认。'
+          else if (status === 403) message = '请求来源校验失败，未提交修改。'
+          else if (status === 413) message = '提交内容过长，未提交修改。'
+          else message = '请求内容或格式不符合要求，未提交修改。'
+        } else if (status === 403) message = '当前权限不可用，操作结果未确认。'
+        else if (status === 404) message = '问题或会议已不可用，操作结果未确认。'
+        notify(message)
       }
       throw error
     } finally {
-      if (questionRefresh.current.get(key) === token) {
-        token.settled = true
+      token.settled = true
+      if (inMeeting() && (priorityOnly || questionRefresh.current.get(key) === token)) {
         await loadSnapshot(mid, false)
       }
     }
-  }
-
-  async function updateFromDialog(mid: string, q: QuestionRecord, send: () => Promise<QuestionRecord>) {
-    try {
-      await updateAttempt(mid, q, send)
-    } catch (error) {
-      if (routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGeneration === authGenRef.current &&
-          selectedQuestionIdRef.current === q.id && error instanceof ApiError && error.status === 409) {
-        notify('问题已有变化，未提交修改，请重新打开后确认。')
-      }
-      throw error
-    }
+    return inCard()
   }
 
   // Summary preview cache (scoped by meetingId + revisionKey)
@@ -524,10 +555,10 @@ export function App() {
   const [searchFilter, setSearchFilter] = useState<SearchFilterKind>('all')
   const [meetingSearch, setMeetingSearch] = useState<{
     meetingId: string
+    query: string
+    authGeneration: number
     result: MeetingSearchResult
   } | null>(null)
-  const activeMeetingSearchResult =
-    meetingSearch?.meetingId === activeMeetingId ? meetingSearch.result : null
   const [meetingSearchLoading, setMeetingSearchLoading] = useState(false)
 
   // Dialog states
@@ -580,18 +611,27 @@ export function App() {
     () =>
       createApiClient({
         getToken: () => tokenRef.current,
+        isSessionRetired: () => desktopRetired.current,
         getAuthGeneration: () => authGenRef.current,
         onUnauthorized: (gen) => {
           if (gen !== authGenRef.current) return
+          // A desktop credential can only be bootstrapped by a new document.
+          // Retire this generation before notifying the host or awaiting React.
+          authGenRef.current += 1
+          tokenRef.current = ''
+          clearApiEtagCache()
           denyEvidenceAccess()
+          setAuthed(false)
+          setToken('')
+          setHome(null)
+          setServiceSettings(null)
+          setServerOffsetMs(0)
           if (bootstrapRef.current?.isDesktopBootstrap) {
+            desktopRetired.current = true
+            bootstrapRef.current.token = ''
             postNative({ action: 'workbenchConnectionFailed' })
             return
           }
-          authGenRef.current += 1
-          clearApiEtagCache()
-          setAuthed(false)
-          setToken('')
           try {
             window.sessionStorage.removeItem('wb_access')
           } catch {
@@ -887,16 +927,15 @@ export function App() {
     return () => window.removeEventListener('keydown', onKeyDown)
   }, [])
 
+  const syncServerClock = useCallback((seconds: number) => setServerOffsetMs(Date.now() - seconds * 1000), [])
+
   // Data loaders
   const loadHome = useCallback(async () => {
-    const data = await api<HomeResponse>('/live/v2/home')
+    const data = await api<HomeResponse>('/live/v2/home', { onServerTime: syncServerClock })
     setHome(data)
     setHomeRefreshFailed(false)
-    if (typeof data.server_time === 'number') {
-      setServerOffsetMs(Date.now() - data.server_time * 1000)
-    }
     return data
-  }, [api])
+  }, [api, syncServerClock])
 
   const loadSettings = useCallback(async () => {
     const data = await api<ServiceSettingsResponse>('/live/v2/settings')
@@ -964,6 +1003,16 @@ export function App() {
     setSnapshotFailed(false)
     setEvidenceReady(false)
     if (!authed) {
+      searchSeqRef.current += 1
+      summaryReqSeqRef.current += 1
+      summaryInFlightRef.current = null
+      olderRequestRef.current += 1
+      setMeetingSearch(null)
+      setMeetingSearchLoading(false)
+      setSummaryCache(null)
+      setSummaryError(null)
+      setOlderPage(null)
+      setLoadingOlder(false)
       questionRefresh.current.clear()
       setPendingQuestions(new Set())
       snapshotRef.current = null
@@ -1034,7 +1083,9 @@ export function App() {
       lastSnapshotPollAtRef.current = Date.now()
       if (showSpinner) setSnapshotFailed(false)
       try {
-        const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`, { isCurrent })
+        const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`, {
+          isCurrent, onServerTime: syncServerClock,
+        })
         if (!isCurrent()) return
         if (data.meeting.id !== mid) throw new Error('会议不匹配')
         const preview = filePreviewRef.current
@@ -1063,9 +1114,6 @@ export function App() {
             : history,
           )
         }
-        if (typeof data.server_time === 'number') {
-          setServerOffsetMs(Date.now() - data.server_time * 1000)
-        }
         setLastSyncLabel(`已同步 · ${formatTime(Date.now(), false)}`)
       } catch {
         if (isCurrent()) {
@@ -1080,7 +1128,7 @@ export function App() {
         }
       }
     },
-    [api, authed, updatePreview],
+    [api, authed, updatePreview, syncServerClock],
   )
 
   const scheduleFastSnapshotRefresh = useCallback(
@@ -1174,7 +1222,9 @@ export function App() {
   // Initial auth bootstrap
   useEffect(() => {
     let cancelled = false
+    const generation = authGenRef.current
     const runAuth = async () => {
+      if (desktopRetired.current) return
       if (!token) {
         setAuthLoading(false)
         if (bootstrapRef.current?.isDesktopBootstrap) {
@@ -1186,7 +1236,7 @@ export function App() {
       setLoginError('')
       try {
         const homeData = await loadHome()
-        if (cancelled) return
+        if (cancelled || generation !== authGenRef.current) return
         setAuthed(true)
         if (homeData.member?.role === 'owner') {
           void loadSettings().catch(() => {})
@@ -1195,7 +1245,7 @@ export function App() {
           postNative({ action: 'workbenchConnected' })
         }
       } catch (err) {
-        if (cancelled) return
+        if (cancelled || generation !== authGenRef.current) return
         if (bootstrapRef.current?.isDesktopBootstrap) {
           postNative({ action: 'workbenchConnectionFailed' })
         } else {
@@ -1397,22 +1447,28 @@ export function App() {
   const runMeetingSearch = useCallback(
     async (q: string, segOffset = 0, qOffset = 0, append = false) => {
       const targetMid = activeMeetingId
-      if (!targetMid || !q.trim()) {
+      const query = q.trim()
+      if (!authed || !targetMid || !query) {
         setMeetingSearch(null)
         return
       }
       const seq = ++searchSeqRef.current
+      const generation = authGenRef.current
+      const isCurrent = () => searchSeqRef.current === seq && authGenRef.current === generation &&
+        routeRef.current === 'meeting' && activeMeetingIdRef.current === targetMid
       setMeetingSearchLoading(true)
       try {
         const res = await api<MeetingSearchResult>(
           `/live/v2/meetings/${encodeURIComponent(targetMid)}/search?q=${encodeURIComponent(q.trim())}&segment_offset=${segOffset}&question_offset=${qOffset}`,
+          { isCurrent, onAccessDenied: denyEvidenceAccess },
         )
-        if (searchSeqRef.current !== seq) return
-        if (activeMeetingIdRef.current !== targetMid) return
+        if (!isCurrent()) return
         setMeetingSearch((prev) => ({
           meetingId: targetMid,
+          query,
+          authGeneration: generation,
           result:
-            append && prev && prev.meetingId === targetMid
+            append && prev?.meetingId === targetMid && prev.query === query && prev.authGeneration === generation
               ? {
                   ...res,
                   segments: [...prev.result.segments, ...res.segments],
@@ -1421,24 +1477,28 @@ export function App() {
               : res,
         }))
       } catch (err) {
-        if (searchSeqRef.current === seq && activeMeetingIdRef.current === targetMid) {
+        if (isCurrent()) {
           notify(err instanceof Error ? err.message : '搜索本场会议失败')
         }
       } finally {
         if (searchSeqRef.current === seq) setMeetingSearchLoading(false)
       }
     },
-    [api, activeMeetingId, notify],
+    [api, activeMeetingId, notify, authed],
   )
 
+  // Retire in-flight requests, including append, before the debounce starts.
+  useLayoutEffect(() => {
+    searchSeqRef.current += 1
+    setMeetingSearch(null)
+    setMeetingSearchLoading(false)
+  }, [route, activeMeetingId, searchQuery, authGeneration])
+
   useEffect(() => {
-    if (route !== 'meeting' || !searchQuery.trim()) {
-      setMeetingSearch(null)
-      return
-    }
+    if (!authed || route !== 'meeting' || !searchQuery.trim()) return
     const t = window.setTimeout(() => void runMeetingSearch(searchQuery), 180)
     return () => window.clearTimeout(t)
-  }, [route, searchQuery, runMeetingSearch])
+  }, [authed, route, searchQuery, runMeetingSearch])
 
   // Handlers
   const handleManualLogin = async (code: string) => {
@@ -1805,12 +1865,26 @@ export function App() {
     if (authLoading || bootstrapRef.current?.isDesktopBootstrap) {
       return (
         <div className="h-full flex items-center justify-center bg-[var(--surface)] text-[13.5px] text-[var(--muted)]">
-          正在连接本机工作区…
+          {desktopRetired.current ? '本机工作区连接已失效，请重新连接。' : '正在连接本机工作区…'}
         </div>
       )
     }
     return <LoginView error={loginError} loading={authLoading} onSubmit={handleManualLogin} />
   }
+
+  const searchPage = route === 'meeting' && meetingSearch?.meetingId === activeMeetingId &&
+    meetingSearch.authGeneration === authGeneration && meetingSearch.query === searchQuery.trim() &&
+    activeSnapshot && ['active', 'ended'].includes(activeSnapshot.meeting.state) && evidenceReady && !snapshotFailed
+    ? meetingSearch.result : null
+  const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&
+    routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGenRef.current === generation
+  const awaitingRefresh = (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))
+  const activeMeetingSearchResult = searchPage && activeSnapshot ? projectMeetingSearch({
+    meetingId: activeMeetingId, page: activeSnapshot.transcript_page, segments: visibleSegments,
+    available: true, authGeneration, current: evidenceCurrent, awaitingRefresh,
+  }, searchPage, searchQuery, activeSnapshot.questions) : null
+  const canSelectHit = (id: string) => evidenceCurrent(activeMeetingId, authGeneration) &&
+    snapshotRef.current === activeSnapshot && activeMeetingSearchResult?.questions.some(hit => hit.id === id)
 
   const knownMeetings = home?.meetings ?? []
   const needsFallbackSelectedOption =
@@ -1887,6 +1961,7 @@ export function App() {
             setFocusRequestSeq((n) => n + 1)
           }}
           onSelectSearchQuestion={(qid) => {
+            if (!canSelectHit(qid)) return
             setFullSearchOpen(false)
             setSelectedQuestionId(qid)
             setDetailTab('answer')
@@ -1987,7 +2062,7 @@ export function App() {
               fullSearchOpen={fullSearchOpen}
               searchQuery={searchQuery}
               searchFilter={searchFilter}
-              searchResult={activeMeetingSearchResult}
+              searchResult={searchPage}
               searchLoading={meetingSearchLoading}
               syncStatus={syncStatus}
               onRetryTranscriptGap={gapNeedsRetry ? retryTranscriptGap : undefined}
@@ -2009,6 +2084,7 @@ export function App() {
               onDetailTabChange={setDetailTab}
               onQueueFilterChange={setQueueFilter}
               onSelectQuestion={(qid) => {
+                if (fullSearchOpen && qid && !canSelectHit(qid)) return
                 setSelectedQuestionId(qid)
                 if (qid) setDetailTab('answer')
               }}
@@ -2073,10 +2149,9 @@ export function App() {
                 }
               }}
               authGeneration={authGenRef.current}
-              awaitingRefresh={id => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))}
+              awaitingRefresh={awaitingRefresh}
               onEvidenceDenied={denyEvidenceAccess}
-              evidenceCurrent={(mid, generation) => evidenceReadyRef.current && routeRef.current === 'meeting' &&
-                activeMeetingIdRef.current === mid && authGenRef.current === generation}
+              evidenceCurrent={evidenceCurrent}
               onLocateSegment={(sid) => {
                 setFullSearchOpen(false)
                 setMeetingTab('transcript')
@@ -2103,20 +2178,7 @@ export function App() {
               }}
               onOpenPublicQueryDialog={(q) => setPublicQueryTarget(q)}
               onQuestionAction={async (q, action) => {
-                try {
-                  const send = () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
-                    method: 'POST',
-                    body: { expected_version: q.version, action },
-                  })
-                  if (action === 'prioritize') {
-                    if (!canActOnQuestion(activeMeetingId, q)) throw new Error('问题状态已变化，请重新打开后操作。')
-                    await send()
-                    await loadSnapshot(activeMeetingId, false)
-                  } else await updateAttempt(activeMeetingId, q, send)
-                } catch (err) {
-                  notify(err instanceof Error ? err.message : '问题操作失败')
-                  throw err
-                }
+                await updateAttempt(activeMeetingId, q, { action })
               }}
               onMemoryEntryAction={async (entryId, action, questionId) => {
                 try {
@@ -2308,11 +2370,11 @@ export function App() {
               onRestartImport={handleRestartImportFromMeeting}
               onSearchFilterChange={setSearchFilter}
               onLoadMoreSearch={() => {
-                if (!activeMeetingSearchResult) return
+                if (!searchPage) return
                 void runMeetingSearch(
                   searchQuery,
-                  activeMeetingSearchResult.segments.length,
-                  activeMeetingSearchResult.questions.length,
+                  searchPage.segments.length,
+                  searchPage.questions.length,
                   true,
                 )
               }}
@@ -2601,19 +2663,10 @@ export function App() {
           if (!mid) return
           if (questionDialogState.editing) {
             const q = questionDialogState.editing
-            await updateFromDialog(mid, q, () => api<QuestionRecord>(
-              `/live/v2/questions/${encodeURIComponent(q.id)}`,
-              {
-                method: 'PATCH',
-                body: {
-                  expected_version: q.version,
-                  title,
-                  public_query: publicQuery,
-                  web_search_requested: forceWeb,
-                },
-              },
-            ))
-            notify('查证问题已更新')
+            const current = await updateAttempt(mid, q, {
+              title, public_query: publicQuery, web_search_requested: forceWeb,
+            })
+            if (current) notify('查证问题已更新')
             return
           } else {
             const created = await api<QuestionRecord>(
@@ -2641,16 +2694,10 @@ export function App() {
         question={publicQueryTarget}
         onSubmit={async (q, publicQuery) => {
           if (!activeMeetingId) return
-          await updateFromDialog(activeMeetingId, q, () => api<QuestionRecord>(`/live/v2/questions/${encodeURIComponent(q.id)}/actions`, {
-            method: 'POST',
-            body: {
-              expected_version: q.version,
-              action: 'approve',
-              public_query: publicQuery,
-              web_search_requested: true,
-            },
-          }))
-          notify('已提交公开检索词并开始查证')
+          const current = await updateAttempt(activeMeetingId, q, {
+            action: 'approve', public_query: publicQuery, web_search_requested: true,
+          })
+          if (current) notify('已提交公开检索词并开始查证')
         }}
       />
 
