@@ -360,6 +360,11 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
   if (summary.failure_reason) return summary.failure_reason
   const code = summary.error_code || summary.error
   const map: Record<string, string> = {
+    context_changed: '生成期间会议材料有变，未采用本次结果。',
+    draft_changed: '生成期间纪要已修订，未采用本次结果。',
+    save_failed: '新稿未通过本地保存核验，未切换版本。',
+    outcome_unknown: '上次生成或保存结果未确认，未自动重试。',
+    model_contract_invalid: '新稿格式或依据未通过核验。',
     model_disabled: '文字模型未启用，无法生成纪要。',
     permission_denied: '本场会议未授权发送转写到文字模型。',
     empty_transcript: '尚无足够转写内容用于生成纪要。',
@@ -394,7 +399,13 @@ export function summaryStateLabel(state?: string): string {
 // Both the summary tab and the file card must use the live, scoped receipt.
 export function summaryPresentation(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
   const state = meeting.summary?.state || meeting.summary_state
-  const failure = summaryFailureReason(meeting.summary)
+  const stale = meeting.summary?.basis_stale === true
+  const incomplete = meeting.summary?.incomplete === true
+  const failure = [
+    incomplete ? '无法确认原稿完整，请核对已保存文件。' : '',
+    stale ? '转写已更正，原纪要依据待复核，不代表当前结论。' : '',
+    summaryFailureReason(meeting.summary),
+  ].join('')
   const existing = state === 'completed' || state === 'ready' || state === 'done' || meeting.summary?.has_result
   const stopped = state === 'permission_revoked' || hasStoppedSummary(meeting.summary)
   const pending = ['queued', 'pending', 'running', 'generating', 'updating'].includes(state ?? '')
@@ -421,6 +432,15 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
       message: failure + instruction,
       action: needsSettings ? 'settings' : 'authorize',
     } as const
+  }
+  if (incomplete) return { label: '原稿待核对', message: failure, action: null } as const
+  if (existing && meeting.summary?.has_result) {
+    const label = pending ? '正在更新，显示上一版'
+      : stopped ? '已停止，保留原纪要'
+      : state === 'outcome_unknown' ? '更新结果未知，保留原纪要'
+      : state === 'failed' ? '更新失败，保留原纪要'
+      : stale ? '已保留原纪要 · 依据待复核' : summaryStateLabel(state)
+    return { label, message: failure, action: pending || meeting.state !== 'ended' ? null : 'regenerate' } as const
   }
   return {
     label: stopped && existing ? '已保留原纪要' : summaryStateLabel(state),

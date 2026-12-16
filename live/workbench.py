@@ -400,7 +400,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 "SELECT data FROM records WHERE kind='wb_meeting_summary' AND id=?",
                 (m["id"],),
             ).fetchone()
-            summary["result"] = json.loads(row[0]).get("result") if row else None
+            if row and (result := json.loads(row[0]).get("result")):
+                summary["result"] = result
+            else:
+                # Preserve the missing-record sentinel across unrelated saves.
+                summary["incomplete"] = True
         else:
             summary["result"] = None
         return m
@@ -613,7 +617,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             writer = self.writer_for(m)
             m["directory"] = writer.meeting_dir(m)
             writer.path(m["directory"]).mkdir(mode=0o700)
-            self._event(db, m, "meeting.created", {"data_scope": m["data_scope"]})
+            from live.meeting_archive import runtime_identity
+            created = {"data_scope": m["data_scope"]}
+            if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") != "1":
+                created["runtime"] = runtime_identity()
+            self._event(db, m, "meeting.created", created)
             self._save(db, m)
         self.publish_index(m["id"])
         return m
@@ -626,6 +634,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] != "expired", "会议内容已清理，仅可删除记录", 409)
+            if m.get("summary", {}).get("state") in {"pending", "running"}:
+                self._end_attempt(db, m, "failed", "context_changed")
             m.update(title=title, renamed_at=time.time())
             self._event(db, m, "meeting.renamed", {})
             self._save(db, m)
@@ -1341,11 +1351,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         }
         meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
         meeting["transcript_archive_pending"] = True
-        old_summary = meeting.get("summary", {})
-        if not (automatic and meeting["state"] == "active" and old_summary.get("state") in {None, "local_only"}):
-            meeting["summary"] = {"state": "local_only", "generation": old_summary.get("generation", 0) + 1}
-        for record in meeting.get("base_files", {}).values():
-            record["state"] = "stale"
+        self._invalidate_summary(db, meeting)
+        if transcript := meeting.get("base_files", {}).get("transcript"):
+            transcript["state"] = "stale"
         if meeting.get("audio_import", {}).get("transcript_path"):
             meeting["audio_import"]["transcript_state"] = "stale"
         if replacement := meeting.get("audio_retranscription"):
@@ -1374,6 +1382,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         docs_staled = False
         for question in affected_questions:
             if automatic:
+                # Preserve research progress, but only the owner can approve the revised evidence.
+                question["feishu_review_required"] = True
                 question["source_refs"] = [
                     {**ref, "revision": target_revisions[ref["segment_id"]]} if ref["segment_id"] in target_revisions else ref
                     for ref in question["source_refs"]
@@ -1500,8 +1510,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     m["permissions"] = previous
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
-            if changed:
+            if changed or (previous.get("model") and not value.model):
                 self._stop_pending_summary(db, m)
+            if changed:
                 for task in self._detection_tasks(db, mid):
                     if task["state"] in {"pending", "running"}:
                         task.update(state="needs_review", lease=None, updated_at=time.time())
@@ -2899,12 +2910,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             recording.update(state="unavailable", storage_error="原保存目录不可用，录音是否完整尚未核实；请连接原磁盘后重开应用。")
                 if m.get("summary", {}).get("state") == "running":
                     summary = m["summary"]
-                    summary.pop("regenerate", None)
-                    if summary.get("result") or summary.get("has_result"):
-                        summary.update(state="completed", error="outcome_unknown")
-                    else:
+                    # Disk publication and SQLite registration are not atomic. Do not
+                    # adopt an orphan or replay work after an interrupted registration.
+                    summary.setdefault("attempt", {})["file_state"] = "unknown"
+                    self._end_attempt(db, m, "outcome_unknown", "outcome_unknown")
+                    if not (summary.get("result") or summary.get("has_result")):
                         from live.meeting_archive import final_segments, render_summary
-                        summary.update(state="outcome_unknown", error="outcome_unknown")
                         self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status="outcome_unknown"), "03-会议纪要-状态")
                 if m.get("audio_import", {}).get("state") == "processing":
                     m["audio_import"].update(state="interrupted", failed_at_ms=m["audio_import"]["processed_ms"], error="应用退出中断了导入；已有转写保留，可重新导入为一场新会议。")
@@ -3605,6 +3616,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         Only unstarted questions absorb new basis. Completed/running answers
         retain exactly the basis actually used; later mentions are audit data.
         """
+        # Unstarted jobs can absorb new material without a version bump.
+        # A mention alone is audit metadata, not a change to the authorized basis.
+        scope = ("source_refs", "public_query", "evidence_need", "grounding_quote", "external_fact")
+        before = tuple(question.get(field) for field in scope)
         changed = refs != question.get("last_mention_refs", question["source_refs"])
         if question['state'] in UNSTARTED and evidence_need:
             previous = question.get('evidence_need')
@@ -3635,6 +3650,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             question["updated_at"] = time.time()
             self._event(db, meeting, "question.mentioned", {"question_id": question["id"], "source_refs": refs,
                                                           "version": question["version"]})
+        if before != tuple(question.get(field) for field in scope):
+            question["feishu_review_required"] = True
         self.store._put(db, "wb_question", question["id"], question)
         return int(changed)
 

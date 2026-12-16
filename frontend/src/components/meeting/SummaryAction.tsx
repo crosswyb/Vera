@@ -35,7 +35,7 @@ export function SummaryAction({ action, onOpenSettings, onOpenPermissions, onGen
   return (
     <button type="button" disabled={busy} onClick={() => void generate()} className={style}>
       <RotateCcw className="w-3 h-3" />
-      {busy ? '提交中…' : retry ? '重试生成纪要' : '重新生成'}
+      {busy ? '提交中…' : retry ? '重试生成纪要' : action === 'regenerate' ? '按最新转写重新生成' : '重新生成'}
     </button>
   )
 }

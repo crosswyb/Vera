@@ -296,7 +296,49 @@ class ExecutionTest(unittest.TestCase):
         self.assertEqual(q["version"], 1)
         self.assertEqual(q["source_refs"], inflight["question"]["source_refs"])
         self.assertTrue(q.get("last_mention_refs"))
+        self.assertFalse(q.get("feishu_review_required"))
         self.assertIsNone(self.wb.claim(self.agent), "same-scope mention should not trigger a second paid run")
+
+    def test_automatic_transcript_repair_fences_only_dependent_outbound_cards(self):
+        self.discover(1, "create_question", "合成工作流问题")
+        inflight = self.wb.claim(self.agent)
+        self.say(2)
+        from live.meeting_archive import final_segments
+        with self.wb.store.transaction() as db:
+            ids = [seg["id"] for seg in final_segments(self.wb, db, self.wb._meeting(db, self.owner, self.mid))]
+        for sid, expected in ((ids[1], False), (ids[0], True)):
+            with self.wb.store.transaction() as db:
+                meeting = self.wb._meeting(db, self.owner, self.mid)
+                previous = self.wb.store._get(db, "wb_segment", self.mid + ":" + sid)
+                self.wb._replace_utterance(db, meeting, previous, self.agent["id"], text="合成校对 " + sid)
+                self.wb._refresh_transcript_dependents(db, meeting, [previous], automatic=True)
+                self.wb._save(db, meeting)
+            question = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+            self.assertEqual(question["state"], "running")
+            self.assertEqual(bool(question.get("feishu_review_required")), expected)
+        self.complete(inflight)
+        self.assertTrue(self.wb.snapshot(self.owner, self.mid)["questions"][0]["feishu_review_required"])
+
+    def test_unstarted_scope_changes_require_review_even_at_version_one(self):
+        from live.feishu_sync import _automatic
+        initial = self.discover(1, "create_question", "合成工作流问题")
+        initial.update(public_query="", evidence_need="explanation", initial_request_kind="explicit",
+                       request_kind="explicit", state="queued")
+        self.assertTrue(_automatic(initial))
+        with self.wb.store.transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid)
+            for need, query, grounding in [
+                    ("public", "", None),
+                    ("public", "合成公开检索词", None),
+                    ("explanation", "", {"grounding_quote": "合成依据"})]:
+                with self.subTest(need=need, query=query, grounding=grounding):
+                    question = dict(initial)
+                    if query:
+                        question["evidence_need"] = "public"
+                    question.pop("grounding_quote", None)
+                    self.wb._mention_question(db, meeting, question, question["source_refs"], need, grounding, query)
+                    self.assertEqual(question["version"], 1)
+                    self.assertFalse(_automatic(question))
 
     def test_waiting_supplement_is_merged_but_changed_scope_fences_running_result(self):
         q = self.discover(1, "create_question", "合成工作流问题")
@@ -306,6 +348,7 @@ class ExecutionTest(unittest.TestCase):
             question_id=q["id"], expected_version=1, scope_changed=False))
         inflight = self.wb.claim(self.agent)
         self.assertEqual(len(inflight["question"]["source_refs"]), 2)
+        self.assertTrue(inflight["question"]["feishu_review_required"])
         self.say(3, "增加一个条件，只看离线多智能体框架。")
         work = self.wb.coordinator_work(self.agent)
         self.wb.commit_decisions(self.agent, work, self.decision(work, "revise_question", "离线多智能体框架",

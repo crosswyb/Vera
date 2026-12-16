@@ -538,7 +538,8 @@ class TextModel:
         self.sessions.close()
 
     def call(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
-             before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None):
+             before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None,
+             on_response=None):
         if has_local_material(content):
             raise ValueError("本机资料不可用于模型请求")
         endpoint = self.config.base_url
@@ -588,6 +589,8 @@ class TextModel:
                                 session.post(endpoint, headers=headers, json=payload, **transport))
                     with response:
                         response_received = True
+                        if on_response:
+                            on_response()
                         if response.status_code != 200:
                             error = model_http_error(response)
                             error.diagnostic = {**describe_failure(error, "request"), "request_id": reservation,
@@ -656,7 +659,7 @@ class TextModel:
 
     def _structured(self, system, content, contract, validate=None, *, parse=None, conversation_id=None, progress=None,
                     detection=False, routing=False, before_request=None, before_dispatch=None, realtime=False,
-                    observe_dispatch=None, on_correction=None, memory_phase=None):
+                    observe_dispatch=None, on_correction=None, memory_phase=None, on_response=None):
         system += "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n" + json.dumps(contract.model_json_schema(), ensure_ascii=False)
         prompt = content
         for attempt in range(2):
@@ -671,6 +674,7 @@ class TextModel:
                                 **({"realtime": True} if realtime else {}),
                                 **({"before_dispatch": before_dispatch} if before_dispatch else {}),
                                 **({"observe_dispatch": observe_dispatch} if observe_dispatch else {}),
+                                **({"on_response": on_response} if on_response else {}),
                                 **({"before_request": before_request} if before_request else {}))
                 if progress:
                     progress("model_validating", {})
@@ -1189,6 +1193,9 @@ class TextModel:
 
     def summarize(self, work):
         guard = work.get("before_request")
+        callbacks = {"before_request": guard, "before_dispatch": work.get("before_dispatch", guard)}
+        if work.get("on_response"):
+            callbacks["on_response"] = work["on_response"]
 
         def with_preferences(system, content, texts):
             preferences = MemoryPreferences.scoped_model_preferences(
@@ -1209,7 +1216,7 @@ class TextModel:
             system, content = with_preferences(SUMMARY_OVERVIEW_SYSTEM, overview_content, texts)
             overview = self._structured(system, content, MeetingOverview,
                 lambda value: validate_overview(value.overview, work["segments"]),
-                conversation_id=work["meeting"].get("id"), before_request=guard, before_dispatch=guard)
+                conversation_id=work["meeting"].get("id"), **callbacks)
             return {**draft, "overview": overview}
 
         # Long meetings are mapped in bounded batches, then reduced. The archive
@@ -1252,7 +1259,7 @@ class TextModel:
                 content = {**content, "verified_entity_references": verified_refs[:12]}
             system, content = with_preferences(system, content, texts)
             return self._structured(system, content, MeetingSummaryDraft, validate,
-                                    conversation_id=work["meeting"].get("id"), before_request=guard, before_dispatch=guard)
+                                    conversation_id=work["meeting"].get("id"), **callbacks)
 
         def review(group):
             cited = {ref for note in group for section in SUMMARY_SECTIONS
@@ -2008,15 +2015,25 @@ class WorkbenchRuntime:
             return
         try:
             service = model or self.model
-            def authorize():
+            def authorize(dispatch=None):
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)
-                    self.wb.check_summary_work(actor, work)
+                    if dispatch:
+                        self.wb.check_summary_work(actor, work, dispatch=dispatch,
+                                                   model=getattr(getattr(service, "config", None), "provider", None))
+                    else:
+                        self.wb.check_summary_work(actor, work)
+
+            # Handoff can terminate before send; only a response proves disclosure.
+            # It does not prove a complete, valid or saved summary.
+            guarded = {**work, "before_request": authorize,
+                       "before_dispatch": lambda: authorize("unknown"),
+                       "on_response": lambda: authorize("dispatched")}
             result = None
             for attempt in range(2):
                 authorize()
                 try:
-                    result = service.summarize({**work, "before_request": authorize})
+                    result = service.summarize(guarded)
                     break
                 except OutcomeUnknown as exc:
                     if attempt == 0 and self._is_retryable_summary_disconnect(exc) and not self.stop_event.is_set():

@@ -453,6 +453,31 @@ describe('meeting model consent', () => {
     expect(screen.queryByText('重试生成纪要')).toBeNull()
   })
 
+  it.each(['summary', 'files'] as const)('distinguishes retained content, stale basis and failed save on %s', (meetingTab) => {
+    const snapshot: MeetingSnapshot = {
+      meeting: { id: 'sample', title: '合成测试', state: 'ended', data_scope: 'synthetic',
+        summary: { state: 'failed', has_result: true, basis_stale: true, error: 'save_failed' },
+        permissions: { model: true, search: false, auto_search: false } },
+      capabilities: { model_enabled: true }, segments: [], questions: [], documents: [],
+    }
+    const props = buildMeetingViewProps(snapshot, null, { meetingTab, summaryContent: '保留人工修订' })
+    const view = render(<MeetingView {...props} />)
+    expect(screen.getByText('更新失败，保留原纪要')).toBeVisible()
+    expect(screen.getByText(/依据待复核.*未通过本地保存核验/)).toBeVisible()
+    if (meetingTab === 'summary') expect(screen.getByText('保留人工修订')).toBeVisible()
+    fireEvent.click(screen.getByText('按最新转写重新生成'))
+    expect(props.onRegenerateSummary).toHaveBeenCalledWith(true)
+    const pending = { ...snapshot, meeting: { ...snapshot.meeting, summary: {
+      state: 'running', has_result: true, basis_stale: true,
+    } } }
+    view.rerender(<MeetingView {...props} snapshot={pending} />)
+    expect(screen.queryByText('按最新转写重新生成')).toBeNull()
+    expect(screen.getByText('正在更新，显示上一版')).toBeVisible()
+    if (meetingTab === 'summary') expect(screen.getByText('保留人工修订')).toBeVisible()
+    view.rerender(<MeetingView {...props} isOwner={false} />)
+    expect(screen.queryByText('按最新转写重新生成')).toBeNull()
+  })
+
   it('keeps an existing summary readable after an interrupted update and never assumes a missing receipt', () => {
     const props = buildMeetingViewProps({
       meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real',

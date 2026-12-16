@@ -216,7 +216,7 @@ function computeSummaryRevisionKey(meeting: MeetingRecord | null | undefined): s
   const generation = meeting.summary?.generation ?? ''
   const hash = meeting.base_files?.summary?.hash || ''
   const path = meeting.base_files?.summary?.path || ''
-  return `${state}:${generation}:${hash}:${path}`
+  return JSON.stringify([state, generation, hash, path, meeting.summary?.basis_stale, meeting.summary?.incomplete])
 }
 
 type FilePreview = {
@@ -1074,10 +1074,12 @@ export function App() {
       routeRef.current === 'meeting' &&
       authGenRef.current === request.authGeneration
     try {
-      const res = await api<{ content?: string }>(
+      const res = await api<{ content?: string; state?: string }>(
         `/live/v2/meetings/${encodeURIComponent(request.meetingId)}/files/${kind}`,
       )
-      if (isCurrent()) updatePreview({ ...request, status: 'ready', content: res.content ?? '' })
+      const note = res.state === 'external_edit' ? '> 此文件已在应用外修改，并非应用内保存稿。\n\n'
+        : res.state === 'unavailable' ? '> 原文件不可用，以下为应用内保存稿。\n\n' : ''
+      if (isCurrent()) updatePreview({ ...request, status: 'ready', content: note + (res.content ?? '') })
     } catch {
       if (isCurrent()) updatePreview({ ...request, status: 'failed' })
     }
@@ -1375,14 +1377,16 @@ export function App() {
       const seq = ++summaryReqSeqRef.current
       setSummaryLoading(true)
       try {
-        const res = await api<{ content?: string }>(
+        const res = await api<{ content?: string; saved_content?: string; state?: string }>(
           `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`,
         )
         if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        const note = res.state === 'external_edit' ? '> 磁盘文件已另行修改，以下显示应用内保存稿。可在「会议文件」中对照。\n\n'
+          : res.state === 'unavailable' ? '> 原文件不可用，以下为应用内保存稿。\n\n' : ''
         setSummaryCache({
           meetingId: targetMid,
           revisionKey,
-          content: res.content || '',
+          content: note + (res.saved_content ?? res.content ?? ''),
         })
         setSummaryError((prev) => (prev?.meetingId === targetMid ? null : prev))
       } catch (err) {
@@ -2356,7 +2360,7 @@ export function App() {
                   summaryReqSeqRef.current += 1
                   summaryInFlightRef.current = null
                   setSummaryError(null)
-                  setSummaryCache(null)
+                  // Keep the delivered draft visible until its replacement has been verified.
                   await loadSnapshot(activeMeetingId, false)
                 } catch (err) {
                   notify(err instanceof Error ? err.message : '触发纪要生成失败')

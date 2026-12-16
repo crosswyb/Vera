@@ -841,7 +841,8 @@ class MeetingAskEvidence:
     def _select_overview(self, meeting, ordered_segments, index_by_id, pos_by_id, mem_by_anchor, limit):
         chosen = {}
         seg_by_id = {seg["segment_id"]: (idx, seg) for idx, (_, seg) in enumerate(ordered_segments)}
-        summary_result = (meeting.get("summary") or {}).get("result") or {}
+        summary = meeting.get("summary") or {}
+        summary_result = {} if summary.get("basis_stale") else (summary.get("result") or {})
         summary_cap = min(limit, max(6, limit // 2))
         for section in ("topics", "decisions", "actions", "open_questions"):
             for item in summary_result.get(section) or ():

@@ -568,3 +568,131 @@ class MeetingArchiveTest(unittest.TestCase):
         self.assertEqual(Path(restored_file["path"]), initial_path)
         self.assertIn("## 明确决定\n\n- " + original_text, restored_file["content"])
         self.assertNotIn(revised_text, restored_file["content"])
+
+    def saved_revision(self):
+        self.wb.audio(self.agent, self.mid, self.event())
+        self.wb.control(self.owner, self.mid, "end")
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, self.result(work))
+        listing = self.wb.summary_revisions(self.owner, self.mid)
+        point = listing["points"][0]
+        url = f"/live/v2/meetings/{self.mid}/summary-revisions/{point['anchor']}"
+        edit = {"expected_revision": 0, "summary_version": listing["summary_version"], "text": "人工核订的范围。"}
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=edit).status_code, 200)
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertIn(edit["text"], saved["content"])
+        return saved, url, edit
+
+    def summary_snapshot(self):
+        return self.wb.snapshot(self.owner, self.mid)["meeting"]["summary"]
+
+    def test_corrections_never_replay_or_reactivate_an_old_source(self):
+        saved, url, edit = self.saved_revision()
+        files = set(Path(saved["path"]).parent.glob("03-*.md"))
+        old_fingerprint = self.summary_snapshot()["fingerprint"]
+        ref = self.summary_snapshot()["result"]["topics"][0]["source_refs"][0]
+        self.wb.correct_transcript(self.owner, self.mid, ref["segment_id"], TranscriptCorrection(
+            expected_revision=ref["revision"], text="材料已修订。"))
+        self.wb.archive_meeting(self.mid)
+        self.wb.recover()
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertEqual(set(Path(saved["path"]).parent.glob("03-*.md")), files)
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), saved)
+        self.assertNotIn(edit["text"], str(self.wb.meeting_file(self.member, self.mid, "summary")))
+        self.assertNotIn(edit["text"], str(self.learning_sources()))
+        self.assertEqual(self.learning_sources()["summary_hints"], [])
+        summary = self.summary_snapshot()
+        self.assertTrue(summary["basis_stale"])
+        self.assertEqual(summary["fingerprint"], old_fingerprint)
+        self.assertNotEqual(summary["latest_fingerprint"], old_fingerprint)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json={
+            **edit, "text": "旧窗口的修改。", "expected_revision": 1}).status_code, 409)
+        with self.assertRaises(LiveError):
+            self.wb.retry_summary(self.owner, self.mid)
+        with self.assertRaises(LiveError):
+            self.wb.retry_summary(self.member, self.mid, regenerate=True)
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        work = self.wb.summary_work(self.agent)
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), saved)
+        self.wb.finish_summary(self.agent, work, result={**self.result(work), "overview": "新范围。"})
+        current = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertNotEqual(current["path"], saved["path"])
+        self.assertEqual(Path(saved["path"]).read_text(), saved["content"])
+        self.assertEqual(Path(current["path"]).read_text(), current["content"])
+        self.assertNotIn(edit["text"], current["content"])
+        self.assertFalse(self.summary_snapshot()["basis_stale"])
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_late_audio_and_superseded_lease_cannot_replace_visible_correction(self):
+        saved, _, _ = self.saved_revision()
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        old = self.wb.summary_work(self.agent)
+        self.wb.audio(self.agent, self.mid, self.event(seq=2, revision=2, text="更正：本场尚未确认结论。"))
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        new = self.wb.summary_work(self.agent)
+        with self.assertRaises(LiveError):
+            self.wb.finish_summary(self.agent, old, self.result(old))
+        self.wb.finish_summary(self.agent, new, error="outcome_unknown")
+        self.assertEqual(self.summary_snapshot()["state"], "outcome_unknown")
+        self.assertFalse(self.summary_snapshot()["attempt"]["accepted"])
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), saved)
+
+    def test_failure_to_verify_file_and_interrupted_registration_keep_both_versions(self):
+        saved, _, edit = self.saved_revision()
+        path = Path(saved["path"])
+        path.write_text("磁盘上的外部改稿。")
+        self.wb.archive_meeting(self.mid)
+        visible = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(visible["state"], "external_edit")
+        self.assertIn(edit["text"], visible["saved_content"])
+        self.assertNotIn("磁盘上的外部改稿", str(self.learning_sources()))
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        first = self.wb.summary_work(self.agent)
+        with patch.object(self.wb.writer, "write", return_value="not-saved"):
+            self.wb.finish_summary(self.agent, first, self.result(first))
+        self.assertEqual(self.summary_snapshot()["state"], "failed")
+        self.assertEqual(self.summary_snapshot()["attempt"]["file_state"], "save_failed")
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), visible)
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        second = self.wb.summary_work(self.agent)
+        files = set(path.parent.glob("03-*.md"))
+        self.wb.check_summary_work(self.agent, second, dispatch="unknown")
+        with patch.object(self.wb, "_save", side_effect=RuntimeError("interrupted")), self.assertRaises(RuntimeError):
+            self.wb.finish_summary(self.agent, second, self.result(second))
+        self.assertEqual(len(set(path.parent.glob("03-*.md")) - files), 1)
+        self.wb.recover()
+        self.assertEqual(self.summary_snapshot()["attempt"]["dispatch"], "unknown")
+        self.assertEqual(self.summary_snapshot()["attempt"]["file_state"], "unknown")
+        self.assertEqual(self.summary_snapshot()["state"], "outcome_unknown")
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), visible)
+        self.assertEqual(path.read_text(), "磁盘上的外部改稿。")
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_owner_role_change_rejects_queued_or_inflight_regeneration(self):
+        saved, _, _ = self.saved_revision()
+        self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        work = self.wb.summary_work(self.agent)
+        with self.wb.store.transaction() as db:
+            owner = self.wb.store._get(db, "member", self.owner["id"])
+            self.wb.store._put(db, "member", owner["id"], {**owner, "role": "member"})
+        with self.assertRaises(LiveError):
+            self.wb.check_summary_work(self.agent, work)
+        self.wb.finish_summary(self.agent, work, self.result(work))
+        self.assertEqual(self.summary_snapshot()["state"], "permission_revoked")
+        self.assertEqual(self.summary_snapshot()["attempt"]["dispatch"], "not_dispatched")
+        self.assertEqual(Path(saved["path"]).read_text(), saved["content"])
+        self.assertNotIn("人工核订", str(self.wb.meeting_file(self.owner, self.mid, "summary")))
+
+    def test_incomplete_summary_is_not_replaced_by_model_or_automatic_replay(self):
+        saved, _, _ = self.saved_revision()
+        with self.wb.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_meeting_summary' AND id=?", (self.mid,))
+        self.wb.archive_meeting(self.mid)
+        self.assertTrue(self.summary_snapshot()["incomplete"])
+        with self.assertRaisesRegex(LiveError, "无法确认完整"):
+            self.wb.meeting_file(self.owner, self.mid, "summary")
+        with self.assertRaises(LiveError):
+            self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        self.assertEqual(Path(saved["path"]).read_text(), saved["content"])

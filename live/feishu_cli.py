@@ -381,7 +381,8 @@ class FeishuCLI:
             raise FeishuError("请选择飞书群。")
         res = self._run(["im", "chats", "get", "--as", "user", "--chat-id", chat_id])
         data = res.get("data") or {}
-        if not data.get("name") or data.get("chat_status") in ("dissolved", "dissolved_save"):
+        if ("chat_id" in data and data["chat_id"] != chat_id) or not data.get("name") or data.get("chat_status") in (
+                "dissolved", "dissolved_save"):
             raise FeishuError("群聊不可用，请重新选择。", "permission")
         return {"id": chat_id, "name": _safe_text(data["name"], 180)}
 

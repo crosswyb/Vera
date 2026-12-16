@@ -776,7 +776,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let output = Pipe()
         let diagnostic = Pipe()
         process.executableURL = executable
-        process.environment = childEnvironment
+        var backendEnvironment = childEnvironment
+        for key in ["CFBundleShortVersionString", "CFBundleVersion", "ZSJHSourceRevision"] {
+            backendEnvironment["VERA_RUNTIME_" + key] = (Bundle.main.object(forInfoDictionaryKey: key) as? String) ?? "unknown"
+        }
+        process.environment = backendEnvironment
         process.arguments = ["serve"] + arguments() + ["--port", "0", "--desktop", "--audio"]
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output

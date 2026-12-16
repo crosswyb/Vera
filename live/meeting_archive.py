@@ -1,6 +1,7 @@
 """Local meeting deliverables, independent of question detection and search."""
 
 import json
+import os
 import re
 import time
 from datetime import datetime
@@ -242,12 +243,81 @@ def _summary_refs_current(refs, segments):
 def _current_summary(meeting, segments):
     summary = meeting.get("summary", {})
     result = summary.get("result")
-    if not result or summary.get("fingerprint") != transcript_fingerprint(segments):
+    if not result or summary.get("basis_stale") or summary.get("fingerprint") != transcript_fingerprint(segments):
         return None, {}
     return digest(encode([summary["fingerprint"], result])), result
 
 
+def runtime_identity():
+    # DesktopHost supplies only fields from the running bundle, never the checkout.
+    def field(key, pattern):
+        value = os.environ.get("VERA_RUNTIME_" + key, "")
+        return value if re.fullmatch(pattern, value) else "unknown"
+
+    return {"version": field("CFBundleShortVersionString", r"[0-9]{1,5}(?:\.[0-9]{1,5}){1,3}"),
+            "build": field("CFBundleVersion", r"[0-9]{1,10}"),
+            "source": field("ZSJHSourceRevision", r"[0-9a-f]{40}")}
+
+
+def _grant_version(meeting):
+    permissions = meeting.get("permissions", {})
+    return digest(encode([meeting["id"], meeting["project_id"], meeting["data_scope"],
+                          meeting.get("output_root"), meeting.get("directory"),
+                          permissions.get("model"), permissions.get("model_recipient"),
+                          permissions.get("model_granted_at", permissions.get("updated_at"))]))
+
+
 class MeetingArchive(RecordingArchive):
+    def _summary_event(self, db, meeting, stage):
+        if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") == "1":
+            return
+        summary = meeting["summary"]
+        attempt = summary.get("attempt", {})
+        # Allowlist only. Do not copy request IDs, exception messages, inputs or grants.
+        payload = {key: attempt.get(key, "unknown") for key in (
+            "trigger", "input_epoch", "dispatch", "file_state", "accepted", "model", "sources", "request_no")}
+        payload.update(stage=stage, generation=summary.get("generation"),
+                       visible_generation=summary.get("visible_generation"), runtime=runtime_identity())
+        self._event(db, meeting, "summary.attempt", payload)
+
+    def _queue_summary(self, db, meeting, fingerprint, owner=None):
+        summary = meeting["summary"]
+        summary.update(state="pending", error=None, error_details=None, target=fingerprint,
+                       grant_version=_grant_version(meeting),
+                       requested_by=owner or meeting.get("permissions", {}).get("actor_id"), attempt={
+                           "trigger": "manual" if owner else "automatic",
+                           "input_epoch": meeting.get("transcript_revision_epoch", 0),
+                           "dispatch": "not_dispatched", "file_state": "not_saved",
+                           "accepted": False, "request_no": 0})
+        summary.pop("finished_at", None)
+        self._summary_event(db, meeting, "queued")
+
+    def _grant_current(self, db, meeting, claimed=None):
+        summary = meeting["summary"]
+        if summary.get("grant_version") and summary["grant_version"] != _grant_version(meeting):
+            return False
+        if requester := summary.get("requested_by"):
+            try:
+                self.store._acl(db, {"id": requester}, meeting["project_id"], {"owner"})
+            except LiveError:
+                return False
+        return self._summary_allowed(db, meeting, claimed)
+
+    def _end_attempt(self, db, meeting, state, error=None, details=None):
+        summary = meeting["summary"]
+        summary.update(state=state, error=error, error_details=details, finished_at=time.time())
+        for key in ("regenerate", "lease_id", "target", "grant_version", "requested_by"):
+            summary.pop(key, None)
+        self._summary_event(db, meeting, state)
+        self._event(db, meeting, "summary." + state, {})
+
+    def _invalidate_summary(self, db, meeting):
+        summary = meeting.get("summary", {})
+        if summary.get("state") in {"pending", "running"}:
+            self._end_attempt(db, meeting, "failed", "context_changed")
+        if summary.get("has_result") or summary.get("result"):
+            summary["basis_stale"] = True
+
     def _summary_revisions(self, db, mid):
         rows = db.execute("SELECT data FROM records WHERE kind=? AND id>=? AND id<? ORDER BY id",
                           (SUMMARY_REVISION_RECORD, mid + ":", mid + ";"))
@@ -281,23 +351,50 @@ class MeetingArchive(RecordingArchive):
             if _summary_refs_current(row["source_refs"], current)
         }
 
-    def _sync_summary_file_with_revisions(self, db, meeting, segments=None):
+    def _publish_summary(self, meeting, content, *, restore=False):
+        # A new attempt (even an identical result) must never adopt another
+        # attempt's file, including a file left after a crash before registration.
+        writer = self.writer_for(meeting)
+        stem = meeting["directory"] + "/03-会议纪要"
+        path = stem + ".md"
+        if restore and path in meeting.get("base_file_paths", []) and writer.path(path).is_file():
+            if writer.path(path).read_bytes() == content.encode("utf-8"):
+                meeting["base_files"]["summary"] = {"path": path, "state": "saved",
+                                                     "hash": digest(content), "updated_at": time.time()}
+                meeting["summary"]["visible_hash"] = digest(content)
+                return
+        version = 1
+        while writer.path(path).exists() or path in meeting.get("base_file_paths", []):
+            version += 1
+            path = stem + f"-v{version}.md"
+        writer.write(path, content)
+        require(writer.path(path).read_bytes() == content.encode("utf-8"), "纪要落盘核对失败", 409)
+        record = {"path": path, "state": "saved", "hash": digest(content), "updated_at": time.time()}
+        meeting.setdefault("base_files", {})["summary"] = record
+        meeting.setdefault("base_file_paths", []).append(path)
+        meeting["summary"]["visible_hash"] = record["hash"]
+
+    def _visible_summary(self, db, meeting):
+        # Rendering is not authorization to learn. Point anchors include the
+        # original segment revisions; never substitute a newer revision here.
+        summary = meeting["summary"]
+        revisions = {row["anchor"]: row["text"] for row in self._summary_revisions(db, meeting["id"])
+                     if row.get("text") and not row.get("withdrawn")}
+        return render_summary(meeting, [], summary["result"],
+                              overview_needs_review=summary.get("overview_needs_review", False),
+                              presentation=summary.get("presentation"), revisions=revisions)
+
+    def _sync_summary_file_with_revisions(self, db, meeting, *, withdraw):
         summary = meeting.get("summary", {})
         result = summary.get("result")
         if result is None:
             return
-        segs = segments if segments is not None else final_segments(self, db, meeting)
-        revisions = self._active_summary_revisions(db, meeting, segs)
-        content = render_summary(
-            meeting,
-            segs,
-            result,
-            summary.get("state", "completed"),
-            overview_needs_review=summary.get("overview_needs_review", False),
-            presentation=summary.get("presentation"),
-            revisions=revisions,
-        )
-        self._archive_file(db, meeting, "summary", content, "03-会议纪要")
+        try:
+            self._publish_summary(meeting, self._visible_summary(db, meeting), restore=withdraw)
+        except (OSError, UnicodeError, LiveError):
+            raise LiveError("无法核验纪要保存结果，原稿未切换", 409) from None
+        if summary.get("state") in {"pending", "running"}:
+            self._end_attempt(db, meeting, "failed", "draft_changed")
         self._save(db, meeting)
 
     def summary_revision_source(self, db, meeting, anchor, revision):
@@ -397,6 +494,9 @@ class MeetingArchive(RecordingArchive):
                 db.execute("PRAGMA secure_delete=ON")
                 record = {**previous, "text": "", "withdrawn": True}
             else:
+                if value.summary_version or meeting.get("summary", {}).get("basis_stale"):
+                    version, _ = _current_summary(meeting, final_segments(self, db, meeting))
+                    require(version and version == value.summary_version, "纪要依据已变化，请核对后重新打开", 409)
                 text = value.text.strip()
                 require(text and not re.search(r"[\x00-\x1f\x7f]", text), "请填写一段修订内容", 400)
                 if previous and not previous.get("withdrawn"):
@@ -421,7 +521,7 @@ class MeetingArchive(RecordingArchive):
                               "created_at": time.time(), "text": text, "withdrawn": False}
             record.update(author_id=owner["id"], revision=revision + 1, updated_at=time.time())
             self.store._put(db, SUMMARY_REVISION_RECORD, mid + ":" + anchor, record)
-            self._sync_summary_file_with_revisions(db, meeting)
+            self._sync_summary_file_with_revisions(db, meeting, withdraw=withdraw)
             self.business_memory.refresh_learning_sources(
                 db, meeting, invalidated_revisions={(anchor, revision)} if revision else ())
             result = {"anchor": anchor, "revision": record["revision"], "withdrawn": withdraw}
@@ -532,12 +632,9 @@ class MeetingArchive(RecordingArchive):
         summary = meeting.get("summary") or {}
         if summary.get("state") not in {"pending", "running"}:
             return
-        self._hydrate_meeting_summary(db, meeting)
-        summary.update(state="completed" if summary.get("result") else "permission_revoked",
-                       error="permission_revoked", error_details=None, finished_at=time.time())
-        summary.pop("regenerate", None)
-        summary.pop("lease_id", None)
-        if not summary.get("result"):
+        self._end_attempt(db, meeting, "permission_revoked", "permission_revoked")
+        if not (summary.get("result") or summary.get("has_result")):
+            summary["result"] = None
             status = render_summary(meeting, final_segments(self, db, meeting), status=summary["state"])
             self._archive_file(db, meeting, "summary", status, "03-会议纪要-状态")
 
@@ -557,25 +654,35 @@ class MeetingArchive(RecordingArchive):
             old = m.get("summary", {})
             transcript = m.get("base_files", {}).get("transcript", {})
             summary_file = m.get("base_files", {}).get("summary", {})
-            can_start = m["state"] == "ended" and old.get("state") == "local_only" and bool(segments) and self._summary_allowed(db, m)
-            if old.get("fingerprint") == fingerprint and not can_start:
-                if not self._saved_file_exists(m, transcript):
-                    self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
-                if not self._saved_file_exists(m, summary_file):
-                    revisions = self._active_summary_revisions(db, m, segments) if old.get("result") else None
-                    self._archive_file(db, m, "summary", render_summary(m, segments, old.get("result"), old["state"],
-                        overview_needs_review=old.get("overview_needs_review", False), presentation=old.get("presentation"),
-                        revisions=revisions),
-                        "03-会议纪要" if old.get("result") else "03-会议纪要-状态")
-                self._save(db, m)
-            else:
+            if (refresh or old.get("latest_fingerprint", old.get("fingerprint")) != fingerprint
+                    or not self._saved_file_exists(m, transcript)):
                 self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
-                permitted = self._summary_allowed(db, m)
-                state = "pending" if permitted and segments and m["state"] == "ended" else "local_only"
-                m["summary"] = {"state": state, "fingerprint": fingerprint, "generation": old.get("generation", 0) + 1}
-                self._archive_file(db, m, "summary", render_summary(m, segments, status=state), "03-会议纪要-状态")
-                self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
-                self._save(db, m)
+
+            # A passive archive is not consent to regenerate a delivered or attempted summary.
+            if old.get("state") in {"pending", "running"} and old.get("target", old.get("fingerprint")) != fingerprint:
+                self._invalidate_summary(db, m)
+            if old.get("result") or old.get("has_result"):
+                if old.get("fingerprint") != fingerprint:
+                    old["basis_stale"] = True
+                if not old.get("result"):
+                    old["incomplete"] = True
+                old["latest_fingerprint"] = fingerprint
+            elif old.get("state") not in {None, "local_only"}:
+                old["latest_fingerprint"] = fingerprint
+                if not self._saved_file_exists(m, summary_file) or old.get("error") == "context_changed":
+                    self._archive_file(db, m, "summary", render_summary(m, segments, status=old["state"]),
+                                       "03-会议纪要-状态")
+            else:
+                can_start = m["state"] == "ended" and segments and self._summary_allowed(db, m)
+                if can_start or old.get("fingerprint") != fingerprint or not self._saved_file_exists(m, summary_file):
+                    m["summary"] = {"state": "local_only", "fingerprint": fingerprint,
+                                    "generation": old.get("generation", 0) + 1}
+                    if can_start:
+                        self._queue_summary(db, m, fingerprint)
+                    status = render_summary(m, segments, status=m["summary"]["state"])
+                    self._archive_file(db, m, "summary", status, "03-会议纪要-状态")
+                    self._event(db, m, "meeting.archived", {"segment_count": len(segments)})
+            self._save(db, m)
             if refresh:
                 transcript = m["base_files"]["transcript"]
                 if job := m.get("audio_import"):
@@ -607,19 +714,27 @@ class MeetingArchive(RecordingArchive):
                     continue
                 self._hydrate_meeting_summary(db, m)
                 summary = m.get("summary", {})
-                if not self._summary_allowed(db, m):
+                if not self._grant_current(db, m):
                     self._stop_pending_summary(db, m)
                     self._save(db, m)
                     continue
                 segments = final_segments(self, db, m)
+                target = summary.get("target", summary.get("fingerprint"))
+                if target != transcript_fingerprint(segments):
+                    self._invalidate_summary(db, m)
+                    self._save(db, m)
+                    continue
                 summary.update(state="running", lease_id=uid("summary"))
+                attempt = summary.setdefault("attempt", {})
+                attempt["sources"] = sorted({s["source"] for s in segments if s.get("source") in SOURCE_LABELS})
+                self._summary_event(db, m, "started")
                 rules, presentation = self.memory_preferences.summary_settings(db, m["project_id"])
                 custom_hotwords = (
                     list(self.provider_settings.current.speech.custom_hotwords)
                     if m.get("data_scope", "real") == "real" and getattr(self, "provider_settings", None) is not None
                     else []
                 )
-                work = {"meeting": m, "segments": segments, "fingerprint": summary["fingerprint"],
+                work = {"meeting": m, "segments": segments, "fingerprint": target,
                         "lease_id": summary["lease_id"], "preference_rules": rules,
                         "summary_presentation": presentation, "custom_hotwords": custom_hotwords}
                 if summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
@@ -651,19 +766,28 @@ class MeetingArchive(RecordingArchive):
                 return work
         return None
 
-    def check_summary_work(self, principal, work):
+    def check_summary_work(self, principal, work, *, dispatch=None, model=None):
         """Recheck immediately before every outbound summary request."""
         with self.store.transaction() as db:
             m = self._meeting(db, principal, work["meeting"]["id"], True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
             summary = m.get("summary", {})
-            require(self._summary_allowed(db, m, work["meeting"]),
+            require(self._grant_current(db, m, work["meeting"]),
                     "本场模型授权已关闭，已停止后续总结请求", 409, code="summary_permission_revoked")
             require(m["state"] == "ended" and summary.get("state") == "running"
                     and summary.get("lease_id") == work["lease_id"]
-                    and summary.get("fingerprint") == work["fingerprint"]
+                    and summary.get("target", summary.get("fingerprint")) == work["fingerprint"]
                     and transcript_fingerprint(final_segments(self, db, m)) == work["fingerprint"],
                     "纪要上下文已变化，已停止后续总结请求", 409)
+
+            if dispatch:
+                attempt = summary.setdefault("attempt", {})
+                if dispatch == "unknown":
+                    attempt["request_no"] = attempt.get("request_no", 0) + 1
+                    attempt["model"] = model if model in {"deepseek", "openai_compatible"} else "unknown"
+                attempt["dispatch"] = dispatch
+                self._summary_event(db, m, "request")
+                self._save(db, m)
 
     def finish_summary(self, principal, work, result=None, error=None, error_details=None):
         if result is not None:
@@ -672,29 +796,40 @@ class MeetingArchive(RecordingArchive):
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, work["meeting"]["id"], True))
             self.store._acl(db, principal, m["project_id"], {"agent"})
             summary = m.get("summary", {})
+            if summary.get("state") == "permission_revoked":
+                return  # The revocation already recorded a terminal outcome.
             require(m["state"] == "ended" and summary.get("state") == "running" and summary.get("lease_id") == work["lease_id"]
-                    and summary["fingerprint"] == work["fingerprint"]
+                    and summary.get("target", summary.get("fingerprint")) == work["fingerprint"]
                     and transcript_fingerprint(final_segments(self, db, m)) == work["fingerprint"], "纪要上下文已变化，忽略旧结果", 409)
-            if not self._summary_allowed(db, m, work["meeting"]):
+            if not self._grant_current(db, m, work["meeting"]):
                 result, error, error_details = None, "permission_revoked", None
-            kept_draft = result is None and bool(summary.get("result"))
-            summary.pop("regenerate", None)
-            if not kept_draft:
-                summary["result"] = result
-                summary["overview_needs_review"] = result is not None and overview_needs_review(result["overview"], work["segments"])
-                if result is not None and work.get("summary_presentation"):
-                    summary["presentation"] = work["summary_presentation"]
+            attempt = summary.setdefault("attempt", {})
+            if result is not None:
+                needs_review = overview_needs_review(result["overview"], work["segments"])
+                presentation = work.get("summary_presentation", {})
+                revisions = self._active_summary_revisions(db, m, work["segments"])
+                content = render_summary(m, work["segments"], result, "completed",
+                                         overview_needs_review=needs_review, presentation=presentation,
+                                         revisions=revisions)
+                try:
+                    self._publish_summary(m, content)
+                except (OSError, UnicodeError, LiveError):
+                    attempt["file_state"] = "save_failed"
+                    result, error, error_details = None, "save_failed", None
                 else:
-                    summary.pop("presentation", None)
-            summary.update(state="completed" if summary["result"] is not None else "permission_revoked" if error == "permission_revoked" else "outcome_unknown" if error == "outcome_unknown" else "failed",
-                           error=error, error_details=error_details, finished_at=time.time())
-            if not kept_draft:
-                revisions = self._active_summary_revisions(db, m, work["segments"]) if result is not None else None
-                self._archive_file(db, m, "summary", render_summary(m, work["segments"], result, summary["state"],
-                    overview_needs_review=summary["overview_needs_review"], presentation=summary.get("presentation"),
-                    revisions=revisions),
-                    "03-会议纪要" if result is not None else "03-会议纪要-状态")
-            self._event(db, m, "summary." + summary["state"], {})
+                    attempt.update(file_state="verified_saved", accepted=True)
+                    summary.update(result=result, fingerprint=work["fingerprint"],
+                                   latest_fingerprint=work["fingerprint"], basis_stale=False,
+                                   visible_generation=summary["generation"], incomplete=False,
+                                   overview_needs_review=needs_review, presentation=presentation)
+            if result is not None:
+                state = "completed"
+            else:
+                state = error if error in {"permission_revoked", "outcome_unknown"} else "failed"
+                if not (summary.get("result") or summary.get("has_result")):
+                    self._archive_file(db, m, "summary", render_summary(m, work["segments"], status=state),
+                                       "03-会议纪要-状态")
+            self._end_attempt(db, m, state, error, error_details)
             self._save(db, m)
             if result is not None:
                 self.business_memory.refresh_learning_sources(db, m)
@@ -706,22 +841,29 @@ class MeetingArchive(RecordingArchive):
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
             require(self._summary_allowed(db, m), "本场未启用模型总结", 409)
+            require(os.environ.get("VERA_DISABLE_SUMMARY_REGENERATION") != "1",
+                    "已暂停重新生成，请保留原纪要并手动核对", 409)
             require(m.get("summary", {}).get("state") not in {"pending", "running"}, "纪要正在生成", 409)
             segments = final_segments(self, db, m)
             require(bool(segments), "没有可总结的转录内容", 409)
             old = m.get("summary", {})
             fingerprint = transcript_fingerprint(segments)
-            m["summary"] = {"state": "pending", "fingerprint": fingerprint, "generation": old.get("generation", 0) + 1}
-            if old.get("result") and old.get("fingerprint") == fingerprint:
-                m["summary"].update(result=old["result"], overview_needs_review=old.get("overview_needs_review", False))
-                if old.get("presentation"):
-                    m["summary"]["presentation"] = old["presentation"]
-                if regenerate:
-                    m["summary"]["regenerate"] = True
+            if old.get("result") or old.get("has_result"):
+                require(old.get("result"), "无法确认完整纪要，请手动核对", 409)
+                require(regenerate or (old.get("overview_needs_review") and not old.get("basis_stale")
+                                       and old.get("fingerprint") == fingerprint),
+                        "请明确选择按最新转写重新生成", 409)
+                old.setdefault("visible_generation", old.get("generation"))
+                old["regenerate"] = regenerate
             else:
+                old["fingerprint"] = fingerprint
                 transcript_segments = final_segments(self, db, m, include_disputed=True)
                 self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
                 self._archive_file(db, m, "summary", render_summary(m, segments, status="pending"), "03-会议纪要-状态")
+            old["generation"] = old.get("generation", 0) + 1
+            old["latest_fingerprint"] = fingerprint
+            m["summary"] = old
+            self._queue_summary(db, m, fingerprint, principal["id"])
             self._event(db, m, "summary.requested", {})
             self._save(db, m)
         self.publish_index(mid)
@@ -772,16 +914,45 @@ class MeetingArchive(RecordingArchive):
             record = m.get("base_files", {}).get(kind)
             require(record is not None, "结束会议后自动生成会议文件", 404)
             require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
+            member = self.store._acl(db, principal, m["project_id"])
             path = self.writer_for(m).path(record["path"])
-            require(path.is_file(), "文件未成功保存，请检查目录权限后重试", 409)
-            content = path.read_text(encoding="utf-8")
+            if kind == "summary":
+                self._hydrate_meeting_summary(db, m)
+                summary = m.get("summary", {})
+                if summary.get("has_result") and not summary.get("result"):
+                    raise LiveError("无法确认完整纪要，请核对已保存文件", 409)
+            try:
+                content = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError):
+                if kind != "summary" or not summary.get("result") or member["role"] != "owner":
+                    raise LiveError("文件未成功保存，请检查目录权限后重试", 409) from None
+                content = None
             filename = path.name
+            if kind == "summary" and summary.get("result"):
+                if member["role"] != "owner":
+                    # Never expose the owner's corrections (including old or
+                    # externally edited files) through the document preview.
+                    content = render_summary(m, [], summary["result"],
+                                             overview_needs_review=summary.get("overview_needs_review", False),
+                                             presentation=summary.get("presentation"))
+                    return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + content,
+                            "filename": filename, "state": "model_only"}
+                if content is None or digest(content) != record.get("hash"):
+                    saved = self._visible_summary(db, m)
+                    expected = summary.get("visible_hash") or record.get("hash")
+                    require(digest(saved) == expected, "无法确认完整纪要，已保留原文件，请手动核对", 409)
+                    return {"content": content if content is not None else saved, "saved_content": saved,
+                            "filename": filename, "path": str(path),
+                            "state": "external_edit" if content is not None else "unavailable"}
+                if summary.get("visible_hash") == record.get("hash"):
+                    return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}
             # Older generated minutes recorded a segment count in the header, or
             # persisted before summary revisions were rendered into the markdown.
             # Render from the saved result only when the file still matches the archive.
             if kind == "summary" and record.get("hash") == digest(content):
                 legacy_header = "\n- 转录片段：" in content
-                revisions = self._active_summary_revisions(db, m) if principal.get("role") == "owner" else {}
+                revisions = {row["anchor"]: row["text"] for row in self._summary_revisions(db, mid)
+                             if row.get("text") and not row.get("withdrawn")} if member["role"] == "owner" else {}
                 if legacy_header or revisions:
                     self._hydrate_meeting_summary(db, m)
                     summary = m.get("summary", {})

@@ -1,4 +1,5 @@
 """Offline consent regressions. Fictional inputs with real-scope policy, never a live provider."""
+import os
 import sqlite3
 import threading
 import unittest
@@ -102,6 +103,39 @@ class MeetingModelConsent(unittest.TestCase):
             self.wb.retry_summary(self.owner, self.mid)
         self.assertIn("合成讨论", self.wb.meeting_file(self.owner, self.mid, "transcript")["content"])
         self.send.assert_not_called()
+
+    def test_runtime_stamp_and_attempt_events_are_local_minimal_and_distinct(self):
+        self.send.side_effect = lambda *_a, **_k: self.completion()
+        stamp = {"VERA_RUNTIME_CFBundleShortVersionString": "0.2.3",
+                 "VERA_RUNTIME_CFBundleVersion": "0", "VERA_RUNTIME_ZSJHSourceRevision": "a" * 40}
+        with patch.dict(os.environ, stamp):
+            self.runtime._summarize(self.agent, self.summary())
+        first = self.snapshot()["summary"]
+        self.assertTrue(first["attempt"]["accepted"])
+        self.assertEqual(first["attempt"]["file_state"], "verified_saved")
+        self.assertEqual(first["attempt"]["dispatch"], "dispatched")
+        self.assertEqual(first["attempt"]["request_no"], self.send.call_count)
+        self.assertEqual(self.send.call_count, 2)
+        with patch.dict(os.environ, {key: "unverified" for key in stamp}):
+            self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+            work = self.wb.summary_work(self.agent)
+            self.wb.finish_summary(self.agent, work, error="context_invalid")
+        self.assertEqual(self.send.call_count, 2)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        events = [event["payload"] for event in self.wb.snapshot(self.owner, self.mid)["activity"]
+                  if event["type"] == "summary.attempt"]
+        self.assertEqual([event["stage"] for event in events if event["stage"] != "request"],
+                         ["queued", "started", "completed", "queued", "started", "failed"])
+        self.assertEqual(events[0]["runtime"], {"version": "0.2.3", "build": "0", "source": "a" * 40})
+        self.assertEqual(events[-1]["runtime"], dict.fromkeys(("version", "build", "source"), "unknown"))
+        self.assertEqual(events[-1]["visible_generation"], first["generation"])
+        self.assertGreater(events[-1]["generation"], first["generation"])
+        self.assertEqual(events[0]["trigger"], "automatic")
+        self.assertEqual(events[-1]["trigger"], "manual")
+        self.assertEqual(events[-1]["dispatch"], "not_dispatched")
+        self.assertFalse(events[-1]["accepted"])
+        for sensitive in ("合成", "request_id", self.original, self.owner["id"], self.mid, "http", "token"):
+            self.assertNotIn(sensitive, str(events))
 
     def test_harmless_changes_keep_same_client_authority_and_saved_result(self):
         work, client = self.summary(), self.runtime.model

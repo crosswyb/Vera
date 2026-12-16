@@ -50,6 +50,11 @@ class FeishuAdapterTests(unittest.TestCase):
             self.assertIn("--as", call.args[0])
             self.assertIn("user", call.args[0])
 
+    def test_chat_rejects_conflicting_target_even_if_display_name_matches(self):
+        with patch.object(self.cli, "_run", return_value={"data": {"name": "试用", "chat_id": "oc_other11"}}):
+            with self.assertRaises(FeishuError):
+                self.cli.validate_chat("oc_sync11")
+
     def test_verified_user_account_binding(self):
         def check(brand, app, oid, verified):
             response = {
