@@ -363,7 +363,9 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
     context_changed: '生成期间会议材料有变，未采用本次结果。',
     draft_changed: '生成期间纪要已修订，未采用本次结果。',
     save_failed: '新稿未通过本地保存核验，未切换版本。',
-    outcome_unknown: '上次生成或保存结果未确认，未自动重试。',
+    outcome_unknown: summary.has_result
+      ? '本次更新结果未确认，已停止继续尝试。'
+      : '本次生成结果未确认，已停止继续尝试。',
     model_contract_invalid: '新稿格式或依据未通过核验。',
     model_disabled: '文字模型未启用，无法生成纪要。',
     permission_denied: '本场会议未授权发送转写到文字模型。',
@@ -389,7 +391,7 @@ export function summaryStateLabel(state?: string): string {
     idle: '随会议进展整理，支持逐段修订',
     pending: '等待生成会议纪要…',
     permission_revoked: '纪要生成已停止',
-    outcome_unknown: '上次生成结果未知，未自动重试',
+    outcome_unknown: '生成结果未知',
     local_only: '仅保留本地记录',
   }
   return (state && map[state]) || '随会议进展整理，支持逐段修订'

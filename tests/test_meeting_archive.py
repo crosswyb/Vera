@@ -102,7 +102,9 @@ class MeetingArchiveTest(unittest.TestCase):
         self.wb.control(self.owner, self.mid, "end")
         work = self.wb.summary_work(self.agent)
         self.wb.finish_summary(self.agent, work, error="outcome_unknown")
-        self.assertIn("结果未知", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+        content = self.wb.meeting_file(self.owner, self.mid, "summary")["content"]
+        self.assertIn("本次生成结果未确认，已停止继续尝试。可在应用中手动重试。", content)
+        self.assertNotIn("未自动重复调用", content)
         self.assertIsNone(self.wb.summary_work(self.agent))
         self.wb.retry_summary(self.owner, self.mid)
         self.assertIsNotNone(self.wb.summary_work(self.agent))
@@ -176,7 +178,7 @@ class MeetingArchiveTest(unittest.TestCase):
         self.wb.control(self.owner, self.mid, "end")
         self.wb.summary_work(self.agent); self.wb.recover()
         self.assertIsNone(self.wb.summary_work(self.agent))
-        self.assertIn("未自动重复调用", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+        self.assertIn("已停止继续尝试", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
 
     def test_late_correction_regenerates_transcript_and_fences_old_summary(self):
         self.wb.audio(self.agent, self.mid, self.event())

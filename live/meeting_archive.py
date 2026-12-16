@@ -194,7 +194,7 @@ def render_summary(meeting, segments, result=None, status="local_only", *, overv
         statuses = {"pending": "AI 总结正在等待生成。",
                     "running": "AI 总结正在生成。",
                     "failed": "AI 总结生成失败，可在应用中重试。",
-                    "outcome_unknown": "AI 总结请求被中断，结果未知；未自动重复调用，可在应用中重试。",
+                    "outcome_unknown": "本次生成结果未确认，已停止继续尝试。可在应用中手动重试。",
                     "local_only": "本场未启用 AI 总结。",
                     "permission_revoked": "本场模型授权已关闭，已停止后续总结请求。"}
         if meeting["state"] == "active" and meeting.get("permissions", {}).get("model"):
