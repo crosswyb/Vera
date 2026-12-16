@@ -13,9 +13,10 @@ import json
 import secrets
 import time
 from contextlib import nullcontext
+from urllib.parse import urlsplit
 
 from live.artifact_writer import digest
-from live.feishu_cli import FeishuCLI, _plain_markdown, _safe_text, official_url
+from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
 from live.store import LiveError, encode, require, uid
 from live.source_reader import needs_internal_records, restricted_meeting_context, restrict_public_query
@@ -23,6 +24,7 @@ from live.source_reader import needs_internal_records, restricted_meeting_contex
 
 SETTING = 'wb_feishu_settings'
 JOB = 'wb_feishu_job'
+DELIVERY_VERSION = 2  # Earlier jobs did not bind the evidence and the creation receipt.
 DEFAULT = dict(revision=0, enabled=False, folder_token='', folder_name='', chat_id='', chat_name='', account_key='', account_name='')
 # Keep the body solely in the existing saved document. A correction or deletion
 # invalidates the reference, and an old version cannot leak through the queue.
@@ -51,15 +53,59 @@ def _result_signature(question):
 
 def _automatic(question):
     # manual_requested also changes on edit/retry; request_kind also changes on deduplication.
-    return (not question.get('feishu_review_required')
-            and question.get('origin') in ('manual', 'coordinator')
-            and question.get('initial_request_kind') == question.get('request_kind') == 'explicit')
+    if (question.get('feishu_review_required') or question.get('initial_request_kind') != 'explicit'
+            or question.get('request_kind') != 'explicit'):
+        return False
+    if question.get('origin') == 'manual':
+        return True
+    # A detected question must be anchored in the transcript. Don't infer that
+    # a new version of it was authorized merely because the first one was explicit.
+    return (question.get('origin') == 'coordinator' and question.get('version') == 1
+            and bool(question.get('source_refs')))
+
+
+def _basis_hash(db, meeting, question):
+    """Bind the evidence actually used, not later mentions or unrelated minutes."""
+    fields = ('origin', 'initial_request_kind', 'request_kind', 'feishu_review_required',
+              'state', 'original_target', 'evidence_need', 'public_query', 'public_query_origin',
+              'web_search_requested', 'anchor_ref', 'source_refs', 'transcript_dependencies',
+              'grounding_quote', 'external_fact', 'result')
+    basis = {field: question.get(field) for field in fields}
+    basis['data_scope'] = meeting.get('data_scope')
+    refs = [*question.get('source_refs', []), *question.get('transcript_dependencies', []),
+            *(question.get('result') or {}).get('meeting_evidence', [])]
+    if question.get('anchor_ref'):
+        refs.append(question['anchor_ref'])
+    texts = {}
+    for ref in refs:
+        sid = ref.get('segment_id')
+        if not sid or not ref.get('revision'):
+            return None
+        segment = _row(db, 'wb_segment', f"{meeting['id']}:{sid}")
+        if (not segment or segment.get('meeting_id') != meeting['id'] or segment.get('id') != sid
+                or segment.get('type') != 'transcript.final' or segment.get('transcript_disputed')
+                or segment.get('revision') != ref['revision'] or not segment.get('text')):
+            return None
+        texts[sid] = segment['text']
+    return digest(encode([basis, texts]))
+
+
+def _valid_document(remote_id, url):
+    return (isinstance(remote_id, str) and DOC.fullmatch(remote_id) and official_url(url)
+            and urlsplit(url).path.rstrip('/') == f'/docx/{remote_id}')
+
+
+def _receipt_hash(job, payload, remote_id, url):
+    # The notification must still refer to the same authorized creation, including
+    # the exact body (with any prior revision link) and the selected group.
+    return digest(encode([job['id'], job.get('confirmation'), payload, remote_id, url]))
 
 
 def _authorized(db, settings, pid):
     owner = _row(db, 'member', settings.get('authorized_by'))
     return (settings.get('enabled') is True and settings.get('account_key') and settings.get('folder_token')
-            and owner and owner.get('enabled') is True and owner.get('role') == 'owner'
+            and owner and owner.get('id') == settings['authorized_by']
+            and owner.get('enabled') is True and owner.get('role') == 'owner'
             and owner.get('project_id') == pid)
 
 
@@ -133,6 +179,7 @@ class FeishuSync:
     def _insert(self, db, settings, pid, job_id, title, *, state="queued", **refs):
         now = time.time()
         job = dict(id=job_id, project_id=pid, title=title, state=state, stage='document', error='', url='',
+                   delivery_version=DELIVERY_VERSION,
                    revision=settings['revision'], target_hash=digest(encode(settings)), created_at=now, updated_at=now, **refs)
         db.execute('INSERT OR IGNORE INTO records VALUES(?,?,?)', (JOB, job_id, json.dumps(job, ensure_ascii=False)))
         return job
@@ -145,17 +192,27 @@ class FeishuSync:
                 or document.get('basis_stale') or question.get('basis_stale')
                 or not self._shareable(db, meeting, question)):
             return
+        basis_hash = _basis_hash(db, meeting, question)
+        if not basis_hash:
+            return
         automatic = _automatic(question)
         signature = _result_signature(question)
         refs = dict(doc_id=document['id'], doc_hash=document['hash'], version=document['question_version'],
                     generation=document['question_generation'], meeting_generation=document['meeting_generation'])
+        # Re-saving a card is not approval to replay it after a target change,
+        # a local-only decision, an unknown outcome or an upgrade.
+        if db.execute("""SELECT 1 FROM records WHERE kind='wb_feishu_job'
+                         AND json_extract(data,'$.question_id')=? AND json_extract(data,'$.generation')=?
+                         AND json_extract(data,'$.version')=? AND json_extract(data,'$.doc_id')=? LIMIT 1""",
+                      (question['id'], refs['generation'], refs['version'], refs['doc_id'])).fetchone():
+            return
         row = db.execute("""SELECT data FROM records WHERE kind='wb_feishu_job' AND json_extract(data,'$.question_id')=?
                             AND json_extract(data,'$.revision')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 1""",
                          (question['id'], settings['revision'])).fetchone()
         last = json.loads(row[0]) if row else {}
         # Never retarget a receipt, resurrect a cancellation or transfer manual approval on a re-run.
         if last.get('signature') == signature:
-            if last['state'] in ('sent', 'unknown') or all(last.get(k) == v for k, v in refs.items()):
+            if last['state'] in ('sent', 'unknown'):
                 return
             if last['state'] == 'running' or last.get('url'):
                 # A write may already have started. Do not enqueue a duplicate or retarget its receipt.
@@ -164,7 +221,7 @@ class FeishuSync:
                       WHERE kind='wb_feishu_job' AND json_extract(data,'$.question_id')=?
                       AND json_extract(data,'$.state')='awaiting'""", ('已有新版，请核对新结果', question['id']))
         self._insert(db, settings, pid, uid('delivery'), question['title'], meeting_id=meeting['id'],
-                     question_id=question['id'], signature=signature, **refs,
+                     question_id=question['id'], signature=signature, basis_hash=basis_hash, **refs,
                      meeting_state=meeting['state'], meeting_title_hash=digest(meeting['title']),
                      permissions_hash=digest(encode(meeting['permissions'])),
                      mode='auto' if automatic else 'review',
@@ -202,16 +259,29 @@ class FeishuSync:
     def _payload(self, db, job, *, preview=False):
         pid = job['project_id']
         settings = _settings(db, pid)
-        if (not _authorized(db, settings, pid) or settings['revision'] != job['revision']
+        if (job.get('delivery_version') != DELIVERY_VERSION or not _authorized(db, settings, pid)
+                or settings['revision'] != job['revision']
                 or digest(encode(settings)) != job.get('target_hash')):
             return None
-        if job.get('stage') not in ('document', 'message'):
+        if job.get('stage') not in ('document', 'message') or job.get('message_id'):
             return None
-        if job['stage'] == 'message' and (not settings.get('chat_id') or not official_url(job.get('url'))
-                                          or not job.get('remote_id')):
+        if job['stage'] == 'document' and (job.get('remote_id') or job.get('url') or job.get('receipt_hash')):
             return None
         if job.get('test') is True:
-            return settings, TEST_TITLE, TEST_BODY, '合成查证结果已生成。'
+            payload = settings, TEST_TITLE, TEST_BODY, '合成查证结果已生成。'
+        else:
+            payload = self._card_payload(db, settings, job, preview)
+        if not payload:
+            return None
+        if job['stage'] == 'message':
+            remote_id, url = job.get('remote_id'), job.get('url')
+            if (not settings.get('chat_id') or not _valid_document(remote_id, url)
+                    or job.get('receipt_hash') != _receipt_hash(job, payload, remote_id, url)):
+                return None
+        return payload
+
+    def _card_payload(self, db, settings, job, preview):
+        pid = job['project_id']
         doc = _row(db, 'wb_document', job['doc_id'])
         question = _row(db, 'wb_question', job['question_id'])
         meeting = _row(db, 'wb_meeting', job['meeting_id'])
@@ -231,6 +301,7 @@ class FeishuSync:
                 or question.get('basis_stale') or doc.get('basis_stale') or doc['hash'] != job['doc_hash']
                 or digest(doc['content']) != doc['hash'] or not question.get('result')
                 or question['title'] != job['title'] or _result_signature(question) != job['signature']
+                or not job.get('basis_hash') or _basis_hash(db, meeting, question) != job['basis_hash']
                 or not self._shareable(db, meeting, question)):
             return None
         if job.get('mode') == 'auto':
@@ -242,12 +313,14 @@ class FeishuSync:
         if question['state'] == 'insufficient':
             answer = '依据不足。' + answer
         title, body = f"{meeting['title']} · {job['title']}", doc['content']
-        previous = db.execute("""SELECT json_extract(data,'$.url') FROM records WHERE kind='wb_feishu_job'
+        previous = db.execute("""SELECT json_extract(data,'$.url'), json_extract(data,'$.remote_id')
+                    FROM records WHERE kind='wb_feishu_job'
                     AND json_extract(data,'$.question_id')=? AND json_extract(data,'$.revision')=?
+                    AND json_extract(data,'$.target_hash')=?
                     AND json_extract(data,'$.created_at')<? AND json_extract(data,'$.url')!=''
                     ORDER BY json_extract(data,'$.created_at') DESC LIMIT 1""",
-                    (job['question_id'], job['revision'], job['created_at'])).fetchone()
-        if previous and official_url(previous[0]):
+                    (job['question_id'], job['revision'], job['target_hash'], job['created_at'])).fetchone()
+        if previous and _valid_document(previous[1], previous[0]):
             title = '修订版 · ' + title
             body += f"\n\n[查看上一版飞书文档]({previous[0]})\n"
         payload = settings, title, body, answer[:300]
@@ -261,7 +334,8 @@ class FeishuSync:
     def _fingerprint(job, payload, meeting):
         # Include the actual title, notification and prior revision link, not just the result signature.
         binding = {k: job[k] for k in ('id', 'project_id', 'meeting_id', 'question_id', 'version',
-                                        'generation', 'doc_id', 'doc_hash', 'signature', 'permissions_hash')}
+                                        'generation', 'doc_id', 'doc_hash', 'signature', 'permissions_hash',
+                                        'delivery_version', 'basis_hash')}
         return digest(encode([binding, job.get('challenge'), job['meeting_generation'], meeting.get('renamed_at'), payload]))
 
     def review(self, principal, job_id, *, confirmation=None, dismiss=False):
@@ -299,6 +373,8 @@ class FeishuSync:
             require(job['project_id'] == principal['project_id'], '找不到此任务', 404)
             require(job['state'] in {'failed', 'unknown'}, '该任务无需重试', 409)
             require(job['state'] != 'unknown' or confirm_unknown is True, '上次发送结果未知，请先到飞书核对并确认重试', 409)
+            require(_settings(db, principal['project_id']).get('authorized_by') == principal['id'],
+                    '请由保存飞书设置的主持人确认', 403)
             require(self._payload(db, job), '设置或文档已变更，此任务不能重新发送', 409)
             job.update(state='queued', error='', updated_at=time.time())
             self.store._put(db, JOB, job['id'], job)
@@ -329,6 +405,29 @@ class FeishuSync:
             self.store._put(db, JOB, job['id'], job)
             return job
 
+    def _checked_payload(self, job):
+        # Neither CLI calls nor account changes controlled by other processes
+        # are atomic with SQLite. Re-read authorization *after* target checks.
+        with self.store.read_transaction() as db:
+            settings = _settings(db, job['project_id'])
+        if digest(encode(settings)) != job['target_hash']:
+            return None
+        account = self.cli.status(verify=True)
+        require(account.get('connected') and account.get('account_key') == settings['account_key'],
+                '飞书账号未授权或账号已变更，请重新连接原账号', 409)
+        folder = self.cli.validate_folder(settings['folder_token'])
+        if folder.get('token') != settings['folder_token'] or folder.get('name') != settings['folder_name']:
+            return None
+        if settings['chat_id']:
+            chat = self.cli.validate_chat(settings['chat_id'])
+            if chat.get('id') != settings['chat_id'] or chat.get('name') != settings['chat_name']:
+                return None
+        with self.store.read_transaction() as db:
+            current = _row(db, JOB, job['id'])
+            if current != job:
+                return None
+            return self._payload(db, current)
+
     def process_one(self):
         job = self._claim()
         if not job:
@@ -339,26 +438,27 @@ class FeishuSync:
         update = {}
         try:
             with self._pin_account():
-                # Account selection may change outside this process, including between the two writes.
-                account = self.cli.status(verify=True)
-                with self.store.read_transaction() as db:
-                    current = _row(db, JOB, job['id'])
-                    payload = self._payload(db, current) if current and current.get('lease') == job['lease'] and current['state'] == 'running' else None
+                payload = self._checked_payload(job)
                 if not payload:
-                    update = dict(state='cancelled', error='发送前文档或同步设置已变更')
+                    update = dict(state='cancelled', error='发送前授权、目标或文档已变更')
                 else:
                     settings, title, body, answer = payload
-                    require(account.get('connected') and account.get('account_key') == settings['account_key'],
-                            '飞书账号未授权或账号已变更，请重新连接原账号', 409)
                     if job['stage'] == 'document':
                         dispatched = True
                         receipt = self.cli.create_document(settings['folder_token'], title, body)
-                        update = dict(state='queued' if settings['chat_id'] else 'sent', stage='message' if settings['chat_id'] else 'document',
-                                      url=receipt['url'], remote_id=receipt['document_id'])
+                        remote_id, url = receipt.get('document_id'), receipt.get('url')
+                        require(_valid_document(remote_id, url), '文档回执无法核实，请先到飞书核对', 409)
+                        update = dict(state='queued' if settings['chat_id'] else 'sent',
+                                      stage='message' if settings['chat_id'] else 'document',
+                                      url=url, remote_id=remote_id,
+                                      receipt_hash=_receipt_hash(job, payload, remote_id, url))
                     else:
                         dispatched = True
                         receipt = self.cli.send_message(settings['chat_id'], f"{title}\n{answer}\n{job['url']}", job['id'])
-                        update = dict(state='sent', message_id=receipt['message_id'])
+                        mid = receipt.get('message_id')
+                        require(isinstance(mid, str) and mid.startswith('om_') and len(mid) > 3,
+                                '群通知回执无法核实，请先到飞书核对', 409)
+                        update = dict(state='sent', message_id=mid)
         except LiveError as exc:
             unknown = dispatched and getattr(exc, 'uncertain', True)
             update = dict(state='unknown' if unknown else 'failed', error=str(exc)[:500])

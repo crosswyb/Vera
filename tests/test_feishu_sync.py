@@ -343,12 +343,12 @@ class DeliveryQueueTests(unittest.TestCase):
                              source_refs=[{'segment_id': 'basis', 'revision': 1}])
         self.question['result'].update(evidence_status='supported', claims=[{'text': '合成公开资料'}])
         with self.store.transaction() as db:
-            self.store._put(db, 'wb_segment', 'basis', dict(id='basis', meeting_id='M', type='transcript.final',
+            self.store._put(db, 'wb_segment', 'M:basis', dict(id='basis', meeting_id='M', type='transcript.final',
                             revision=1, event_seq=2, text='请核对这项技术的公开文档。'))
         self.publish()
         self.assertEqual(self.latest()['state'], 'queued')
         with self.store.transaction() as db:
-            self.store._put(db, 'wb_segment', 'limit', dict(id='limit', meeting_id='M', type='transcript.final',
+            self.store._put(db, 'wb_segment', 'M:limit', dict(id='limit', meeting_id='M', type='transcript.final',
                             revision=1, event_seq=3, text='这个事项不要对外传播。'))
         self.assertTrue(self.sync.process_one())
         self.assertEqual(self.latest()['state'], 'cancelled')
@@ -363,6 +363,160 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertTrue(self.sync.process_one())
         self.assertEqual(self.latest()['state'], 'unknown')
         self.cli.create_document.assert_not_called()
+
+    def test_evidence_or_authority_drift_blocks_each_remaining_write(self):
+        # Independent jobs: no confirmation, one approval awaiting dispatch, then
+        # a document already created. Never count a prior document as a notification.
+        for phase in ('preview', 'document', 'message'):
+            for field in ('title', 'query', 'sources', 'ref', 'revision', 'dispute', 'text',
+                          'body', 'permission', 'target', 'scope', 'review_rule'):
+                with self.subTest(phase=phase, field=field):
+                    qid = f'{phase}-{field}'
+                    self.cli.reset_mock()
+                    self.question.update(id=qid, source_refs=[{'segment_id': 's', 'revision': 1}])
+                    self.doc.update(question_id=qid)
+                    with self.store.transaction() as db:
+                        self.store._put(db, 'wb_segment', 'M:s', dict(id='s', meeting_id='M',
+                            type='transcript.final', revision=1, event_seq=1, text='合成提问'))
+                    jid = self.pending_card()
+                    preview = self.sync.review(self.owner, jid)
+                    if phase != 'preview':
+                        self.sync.review(self.owner, jid, confirmation=preview['fingerprint'])
+                    if phase == 'message':
+                        self.assertTrue(self.sync.process_one())
+                        self.assertEqual(self.latest()['stage'], 'message')
+                    changes = {
+                        'title': ('wb_question', qid, dict(title='修订')),
+                        'query': ('wb_question', qid, dict(public_query='另一个范围')),
+                        'sources': ('wb_question', qid, dict(result={**self.question['result'],
+                                                                     'sources': [{'id': 'new'}]})),
+                        'ref': ('wb_question', qid, dict(source_refs=[])),
+                        'revision': ('wb_segment', 'M:s', dict(revision=2)),
+                        'dispute': ('wb_segment', 'M:s', dict(transcript_disputed=True)),
+                        'text': ('wb_segment', 'M:s', dict(text='校对后的依据')),
+                        'body': ('wb_document', 'D', dict(content='更新正文', hash=digest('更新正文'))),
+                        'permission': ('wb_meeting', 'M', dict(permissions={'updated_at': 456})),
+                        'scope': ('wb_meeting', 'M', dict(data_scope='real')),
+                        'target': ('wb_feishu_settings', self.owner['project_id'], dict(chat_id='oc_new')),
+                        'review_rule': ('wb_question', qid, dict(feishu_review_required=True)),
+                    }
+                    kind, key, delta = changes[field]
+                    self.change(kind, key, **delta)
+                    if phase == 'preview':
+                        with self.assertRaises(LiveError):
+                            self.sync.review(self.owner, jid, confirmation=preview['fingerprint'])
+                        self.sync.review(self.owner, jid, dismiss=True)
+                    else:
+                        self.assertTrue(self.sync.process_one())
+                    self.assertEqual(self.latest()['state'], 'cancelled')
+                    self.assertFalse(self.sync.process_one())
+                    self.assertEqual(self.cli.create_document.call_count, int(phase == 'message'))
+                    self.cli.send_message.assert_not_called()
+
+    def test_target_mismatch_or_revocation_during_preflight_stops_dispatch(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.cli.validate_folder.side_effect = lambda token: dict(token='another', name='测试文件夹')
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.create_document.assert_not_called()
+        self.cli.validate_folder.side_effect = lambda token: dict(token=token, name='测试文件夹')
+        self.rerun()
+        self.confirm(self.latest()['id'])
+        self.sync.process_one()
+        self.assertEqual(self.latest()['stage'], 'message')
+        def revoke(chat_id):
+            self.change('member', self.owner['id'], enabled=False)
+            return dict(id=chat_id, name='测试群')
+        self.cli.validate_chat.side_effect = revoke
+        self.sync.process_one()
+        self.cli.create_document.assert_called_once()
+        self.cli.send_message.assert_not_called()
+
+    def test_confirmation_does_not_follow_a_replaced_creation_receipt(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.sync.process_one()
+        self.change(JOB, jid, remote_id='OtherDoc', url='https://example.feishu.cn/docx/OtherDoc')
+        self.sync = FeishuSync(self.store, self.cli)
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.send_message.assert_not_called()
+
+    def test_unverifiable_document_is_never_reported_as_sent_or_notified(self):
+        self.configure()
+        self.publish()
+        self.cli.create_document.return_value['document_id'] = 'Different'
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'unknown')
+        self.assertFalse(self.sync.process_one())
+        self.cli.send_message.assert_not_called()
+
+    def test_unknown_notification_preserves_document_without_auto_retry(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.sync.process_one()
+        self.cli.send_message.return_value = {}
+        self.sync.process_one()
+        self.sync = FeishuSync(self.store, self.cli)
+        self.assertFalse(self.sync.process_one())
+        job = self.latest()
+        self.assertEqual((job['state'], job['stage']), ('unknown', 'message'))
+        self.assertEqual(job['url'], self.cli.create_document.return_value['url'])
+        with self.assertRaises(LiveError):
+            self.sync.retry(self.owner, jid)
+        self.cli.create_document.assert_called_once()
+        self.cli.send_message.assert_called_once()
+
+    def test_old_authorization_does_not_replay_when_target_changes(self):
+        self.configure()
+        self.publish()
+        self.change(JOB, self.latest()['id'], delivery_version=1)
+        self.sync = FeishuSync(self.store, self.cli)
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.configure(folder='new')
+        self.publish()
+        self.assertFalse(self.sync.process_one())
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
+
+    def test_detected_explicit_card_needs_original_version_and_valid_basis_for_auto(self):
+        self.configure()
+        self.question.update(origin='coordinator')
+        self.publish()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        with self.store.transaction() as db:
+            self.store._put(db, 'wb_segment', 'M:s', dict(id='s', meeting_id='M',
+                type='transcript.final', revision=1, event_seq=1, text='请帮我查证合成问题'))
+        self.question.update(source_refs=[{'segment_id': 's', 'revision': 1}], version=2)
+        self.doc.update(question_version=2)
+        self.rerun()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        self.assertFalse(self.sync.process_one())
+        self.question.update(id='explicit', version=1)
+        self.doc.update(question_id='explicit', question_version=1)
+        self.publish()
+        self.assertEqual(self.latest()['state'], 'queued')
+        self.sync.process_one()
+        self.cli.validate_chat.side_effect = lambda cid: dict(id='oc_other', name='测试群')
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.assertEqual(self.latest()['url'], self.cli.create_document.return_value['url'])
+        self.cli.create_document.assert_called_once()
+        self.cli.send_message.assert_not_called()
+
+    def test_unrelated_minutes_do_not_invalidate_a_doc_only_approval(self):
+        self.configure(chat='')
+        self.question.update(origin='coordinator', initial_request_kind='inferred')
+        self.publish()
+        preview = self.confirm(self.latest()['id'])
+        self.assertEqual(preview['message'], '')
+        self.change('wb_meeting', 'M', summary={'revision': 22})
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'sent')
+        self.cli.create_document.assert_called_once_with(preview['folder_token'], preview['title'], preview['body'])
+        self.cli.send_message.assert_not_called()
 
     def test_identity_change_and_member_actions_fail_closed(self):
         self.configure(); self.publish()
