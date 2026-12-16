@@ -283,7 +283,7 @@ class MeetingArchive(RecordingArchive):
     def _queue_summary(self, db, meeting, fingerprint, owner=None):
         summary = meeting["summary"]
         summary.update(state="pending", error=None, error_details=None, target=fingerprint,
-                       grant_version=_grant_version(meeting),
+                       latest_fingerprint=fingerprint, grant_version=_grant_version(meeting),
                        requested_by=owner or meeting.get("permissions", {}).get("actor_id"), attempt={
                            "trigger": "manual" if owner else "automatic",
                            "input_epoch": meeting.get("transcript_revision_epoch", 0),

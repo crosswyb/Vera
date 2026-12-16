@@ -777,6 +777,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let diagnostic = Pipe()
         process.executableURL = executable
         var backendEnvironment = childEnvironment
+        // Only recognized opt-outs go to the local backend, never to the audio helper.
+        for key in ["VERA_DISABLE_SUMMARY_REGENERATION", "VERA_DISABLE_SUMMARY_DIAGNOSTICS"]
+            where ProcessInfo.processInfo.environment[key] == "1" {
+            backendEnvironment[key] = "1"
+        }
         for key in ["CFBundleShortVersionString", "CFBundleVersion", "ZSJHSourceRevision"] {
             backendEnvironment["VERA_RUNTIME_" + key] = (Bundle.main.object(forInfoDictionaryKey: key) as? String) ?? "unknown"
         }

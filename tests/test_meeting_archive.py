@@ -684,6 +684,29 @@ class MeetingArchiveTest(unittest.TestCase):
         self.assertEqual(Path(saved["path"]).read_text(), saved["content"])
         self.assertNotIn("人工核订", str(self.wb.meeting_file(self.owner, self.mid, "summary")))
 
+    def test_output_directory_drift_never_commits_and_rollback_keeps_delivered_minutes(self):
+        import os
+        saved, _, _ = self.saved_revision()
+        with patch.dict(os.environ, {"VERA_DISABLE_SUMMARY_REGENERATION": "1"}):
+            with self.assertRaisesRegex(LiveError, "已暂停"):
+                self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+            self.assertIsNone(self.wb.summary_work(self.agent))
+        with patch.dict(os.environ, {"VERA_DISABLE_SUMMARY_DIAGNOSTICS": "1"}):
+            before = self.wb.snapshot(self.owner, self.mid)["activity"]
+            self.wb.retry_summary(self.owner, self.mid, regenerate=True)
+            work = self.wb.summary_work(self.agent)
+            with self.wb.store.transaction() as db:
+                meeting = self.wb._meeting(db, self.owner, self.mid)
+                meeting["directory"] += "-relocated"
+                self.wb._save(db, meeting)
+            with self.assertRaises(LiveError):
+                self.wb.check_summary_work(self.agent, work)
+            self.wb.finish_summary(self.agent, work, self.result(work))
+            after = self.wb.snapshot(self.owner, self.mid)["activity"]
+            self.assertFalse(any(ev["type"] == "summary.attempt" for ev in after if ev not in before))
+            self.assertEqual(self.summary_snapshot()["state"], "permission_revoked")
+            self.assertEqual(Path(saved["path"]).read_text(), saved["content"])
+
     def test_incomplete_summary_is_not_replaced_by_model_or_automatic_replay(self):
         saved, _, _ = self.saved_revision()
         with self.wb.store.transaction() as db:
