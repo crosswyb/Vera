@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'
-import type { FeishuSettingsPayload, FeishuStatusPayload } from '../../lib/types'
+import type { FeishuPending, FeishuPreview, FeishuSettingsPayload, FeishuStatusPayload } from '../../lib/types'
 import { safeURL } from '../../lib/format'
 
 function safeFeishuUrl(value?: string | null): string | null {
@@ -29,7 +29,57 @@ export function FeishuSettingsTab({
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
 
+  const [preview, setPreview] = useState<(FeishuPreview & { id: string }) | null>(null)
+  const [approved, setApproved] = useState(false)
+  const [offset, setOffset] = useState(0)
+  const [notice, setNotice] = useState('')
+  const resetReview = () => {
+    setPreview(null)
+    setApproved(false)
+    setNotice('')
+  }
+
+  const review = async (id: string, action: 'preview' | 'dismiss' | 'confirm') => {
+    if (action === 'confirm' && (!approved || preview?.id !== id)) return
+    setBusy(true)
+    resetReview()
+    try {
+      const path = '/live/v2/feishu/jobs/' + encodeURIComponent(id) + '/' + action
+      if (action === 'preview') {
+        const result = await api<FeishuPreview>(path, { method: 'POST', body: {} })
+        setPreview({ ...result, id })
+      } else {
+        const body = action === 'confirm' ? { fingerprint: preview!.fingerprint } : {}
+        const result = await api<FeishuSettingsPayload>(path, { method: 'POST', body })
+        setPayload(result)
+        setOffset(0)
+        setNotice(action === 'confirm' ? '已加入发送队列，可刷新状态查看回执。' : '已保留在本机，不再发送这一版。')
+      }
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '无法确认结果，请刷新状态核对。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const page = async (next: number) => {
+    if (!payload) return
+    setBusy(true)
+    resetReview()
+    try {
+      const pending = await api<FeishuPending>('/live/v2/feishu/pending?offset=' + next)
+      setPayload({ ...payload, pending })
+      setOffset(next)
+    } catch {
+      setNotice('无法读取待确认列表，请刷新状态。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const load = async () => {
+    resetReview()
+    setOffset(0)
     setBusy(true)
     try {
       const [cfgRes, stRes] = await Promise.allSettled([
@@ -68,6 +118,7 @@ export function FeishuSettingsTab({
   const folderValue = folder.trim() || payload?.settings.folder_token || ''
 
   const handleConnect = async () => {
+    resetReview()
     setBusy(true)
     setFeedback('正在准备飞书授权…')
     try {
@@ -87,6 +138,7 @@ export function FeishuSettingsTab({
   }
 
   const handlePollAuth = async () => {
+    resetReview()
     setBusy(true)
     try {
       const res = await api<{ authorized?: boolean; message?: string }>('/live/v2/feishu/auth/poll', {
@@ -159,6 +211,8 @@ export function FeishuSettingsTab({
         },
       })
       setPayload(res)
+      resetReview()
+      setOffset(0)
       setDirty(false)
       setFeedback('飞书同步设置已保存。')
     } catch (err) {
@@ -189,6 +243,8 @@ export function FeishuSettingsTab({
         { method: 'POST', body: confirmUnknown ? { confirm_unknown: true } : {} },
       )
       setPayload(res)
+      resetReview()
+      setOffset(0)
       setFeedback('已重新提交同步任务。')
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '重试失败')
@@ -196,6 +252,9 @@ export function FeishuSettingsTab({
       setBusy(false)
     }
   }
+
+  const needsConfirmation = payload?.settings.needs_confirmation
+  const pending = payload?.pending
 
   return (
     <section
@@ -205,16 +264,16 @@ export function FeishuSettingsTab({
       <div className="flex items-center justify-between gap-2">
         <div>
           <h2 className="text-[15px] font-semibold text-[var(--text)]">飞书同步</h2>
-          <p className="text-[12.5px] text-[var(--muted)]">将会议中保存的查证结果同步为飞书云文档。</p>
+          <p className="text-[12.5px] text-[var(--muted)]">推断、来源不明或系统改过范围的查证结果，需逐条核对后才能发送。</p>
         </div>
         <span
           className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
-            payload?.settings.enabled
+            payload?.settings.enabled && !needsConfirmation
               ? 'bg-[var(--success-bg)] text-[var(--success)]'
               : 'bg-[var(--panel)] text-[var(--muted)]'
           }`}
         >
-          {payload?.settings.enabled ? (dirty ? '已开启 · 未保存' : '已开启') : '未开启'}
+          {needsConfirmation ? '待重新授权' : payload?.settings.enabled ? (dirty ? '已开启 · 未保存' : '已开启') : '未开启'}
         </span>
       </div>
 
@@ -270,8 +329,14 @@ export function FeishuSettingsTab({
         </div>
       </div>
 
+      {needsConfirmation && (
+        <p role="status" className="text-[13px] text-[var(--warning)]">
+          旧设置未绑定当前主持人，自动同步已暂停。请核对账号、文件夹和群聊后重新保存，旧任务不会补发。
+        </p>
+      )}
+
       {/* Sync form */}
-      <form id="feishu-form" onSubmit={handleSave} className="space-y-4">
+      <form onChange={resetReview} id="feishu-form" onSubmit={handleSave} className="space-y-4">
         <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
           <input
             type="checkbox"
@@ -283,9 +348,12 @@ export function FeishuSettingsTab({
               setDirty(true)
             }}
           />
-          自动同步新保存的查证结果
+          启用飞书同步，自动发送明确提出的公开查证结果
         </label>
 
+        <p className="text-[12px] text-[var(--muted)]">
+          包括系统识别为明确提问的结果，判断可能有误。关闭后不创建待确认任务，也不补发。飞书文档含会议名和查证正文；如选群聊，还会发送标题、摘要与链接。
+        </p>
         <div className="space-y-1.5">
           <label htmlFor="feishu-folder" className="text-[12.5px] text-[var(--body-ink)]">
             云文档保存位置
@@ -384,14 +452,14 @@ export function FeishuSettingsTab({
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="submit"
-            disabled={busy || !dirty}
+            disabled={busy || !payload || (!dirty && !needsConfirmation)}
             className="mac-btn-primary"
           >
             保存飞书设置
           </button>
           <button
             type="button"
-            disabled={busy || dirty || !payload?.settings.enabled || !status?.authorized}
+            disabled={busy || dirty || needsConfirmation || !payload?.settings.enabled || !status?.authorized}
             onClick={() => void handleTest()}
             className="mac-btn-secondary"
           >
@@ -404,6 +472,63 @@ export function FeishuSettingsTab({
           )}
         </div>
       </form>
+
+      {notice && <p role="status" className="text-[13px] text-[var(--body-ink)]">{notice}</p>}
+      {pending && (pending.items.length > 0 || offset > 0) && (
+        <section aria-label="待确认" className="space-y-3 text-[13px]">
+          <h3 className="font-semibold text-[var(--text)]">待确认 · 尚未外发</h3>
+          <p className="text-[12.5px] text-[var(--muted)]">
+            {dirty ? '请先保存或刷新设置。' : '修改、重查或设为优先都不会代替发送确认。'}
+          </p>
+          {pending.items.map((item) => (
+            <div key={item.id} className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/65 p-4 space-y-3">
+              <p className="font-medium break-words">{item.title}</p>
+              {preview?.id === item.id ? (
+                <>
+                  <div className="space-y-1 text-[var(--body-ink)] break-all">
+                    <p>发送账号：{preview.account}</p>
+                    <p>文件夹：{preview.folder}（{preview.folder_token}）</p>
+                    <p>通知群：{preview.chat_id ? preview.chat + '（' + preview.chat_id + '）' : '不发群消息'}</p>
+                  </div>
+                  <p className="font-medium break-all">文档：{preview.title}</p>
+                  <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-all text-[12px]">{preview.body}</pre>
+                  {preview.message && (
+                    <>
+                      <p className="font-medium">群消息预览</p>
+                      <pre className="whitespace-pre-wrap break-all text-[12px]">{preview.message}</pre>
+                    </>
+                  )}
+                  <label className="flex items-start gap-2">
+                    <input type="checkbox" className="mac-checkbox" checked={approved} disabled={busy}
+                      onChange={(event) => setApproved(event.target.checked)} />
+                    我已核对接收范围，同意将本版内容发送到以上飞书目标
+                  </label>
+                  <div className="flex flex-wrap gap-2">
+                    <button type="button" className="mac-btn-primary" disabled={busy || dirty || !approved}
+                      onClick={() => void review(item.id, 'confirm')}>确认发送这一版</button>
+                    <button type="button" className="mac-btn-secondary" disabled={busy} onClick={resetReview}>收起预览</button>
+                  </div>
+                </>
+              ) : (
+                <div className="flex flex-wrap gap-2">
+                  <button type="button" className="mac-btn-secondary" disabled={busy || dirty || needsConfirmation}
+                    onClick={() => void review(item.id, 'preview')}>核对内容与接收方</button>
+                  <button type="button" className="mac-btn-secondary" disabled={busy || dirty}
+                    onClick={() => void review(item.id, 'dismiss')}>仅留本机</button>
+                </div>
+              )}
+            </div>
+          ))}
+          {(offset > 0 || pending.more) && (
+            <div className="flex gap-2">
+              <button type="button" className="mac-btn-secondary" disabled={busy || offset === 0}
+                onClick={() => void page(offset - 20)}>上一页</button>
+              <button type="button" className="mac-btn-secondary" disabled={busy || !pending.more}
+                onClick={() => void page(offset + 20)}>下一页</button>
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Recent jobs */}
       <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]">

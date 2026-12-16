@@ -902,10 +902,29 @@ export interface BusinessMemorySnapshot {
   }
 }
 
+export interface FeishuPreview {
+  fingerprint: string
+  title: string
+  body: string
+  message: string
+  account: string
+  folder: string
+  folder_token: string
+  chat: string
+  chat_id: string
+}
+
+export interface FeishuPending {
+  items: Array<{ id: string; title: string }>
+  more: boolean
+}
+
 export interface FeishuSettingsPayload {
+  pending: FeishuPending
   settings: {
     revision: number
     enabled: boolean
+    needs_confirmation?: boolean
     folder_token?: string
     folder_name?: string
     chat_id?: string

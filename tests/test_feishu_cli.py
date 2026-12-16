@@ -108,12 +108,21 @@ class FeishuAdapterTests(unittest.TestCase):
         ):
             for state in [self.cli.auth_start(), self.cli.auth_start(), self.cli.auth_poll()]:
                 self.assertNotIn("sensitive-device-code", str(state))
+            with self.assertRaises(FeishuError), self.cli.pin_account():
+                self.fail("账号切换中不能开始发送")
             self.assertEqual(scopes.count("docx:document:create"), 1)
             self.assertIn("im:message", scopes)
             self.assertIn("im:message.send_as_user", scopes)
             gate.set()
             self.assertTrue(finished.wait(2))
             self.assertEqual(self.cli.auth_poll()["state"], "authorized")
+
+    def test_login_cannot_change_account_during_dispatch(self):
+        with patch.object(self.cli, "_run") as run:
+            with self.cli.pin_account():
+                with self.assertRaises(FeishuError):
+                    self.cli.auth_start()
+            run.assert_not_called()
 
     def test_process_runs_in_empty_directory_without_credentials_and_reads_stdin(self):
         with tempfile.TemporaryDirectory() as tmp:

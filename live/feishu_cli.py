@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -178,7 +179,8 @@ class FeishuCLI:
     def __init__(self):
         self._auth_lock = threading.Lock()
         self._auth = None
-        self._auth_epoch = 0
+        self._login_thread = None
+        self._account_users = 0
         self._version_cache = None
 
     def _run(self, args, *, content=None, timeout=25, ambiguous=False, plain=False):
@@ -283,11 +285,27 @@ class FeishuCLI:
         )
         return state
 
+    @contextmanager
+    def pin_account(self):
+        # Fence this adapter's device login across account verification and one outbound
+        # operation. No database or authentication mutex stays locked over a network call.
+        with self._auth_lock:
+            if self._login_thread and self._login_thread.is_alive():
+                raise FeishuError("飞书正在切换账号，请完成授权后重试。", "authorization")
+            self._account_users += 1
+        try:
+            yield
+        finally:
+            with self._auth_lock:
+                self._account_users -= 1
+
     def auth_start(self):
         with self._auth_lock:
             existing = self._auth or {}
             if existing.get("state") == "pending" and existing["deadline"] > time.monotonic():
                 return {"verification_url": existing["url"], "expires_in": int(existing["deadline"] - time.monotonic())}
+            if self._account_users or (self._login_thread and self._login_thread.is_alive()):
+                raise FeishuError("飞书正在核对账号或发送，请稍后重新授权。", "authorization")
             self._version()
             res = self._run(["auth", "login", "--scope", SCOPES, "--no-wait", "--json"])
             url, code = res.get("verification_url"), res.get("device_code")
@@ -297,12 +315,12 @@ class FeishuCLI:
                 seconds = max(1, min(int(res.get("expires_in", 300)), 3600))
             except (ValueError, TypeError):
                 raise FeishuError("飞书授权有效期无效，请重新连接。", "authorization") from None
-            self._auth_epoch += 1
             flow = dict(state="pending", message="请在飞书页面完成授权。", url=url, deadline=time.monotonic() + seconds)
             self._auth = flow
-            threading.Thread(
+            self._login_thread = threading.Thread(
                 target=self._finish_auth, args=(flow, code, seconds), daemon=True, name="feishu-login"
-            ).start()
+            )
+            self._login_thread.start()
             return {"verification_url": url, "expires_in": seconds}
 
     def _finish_auth(self, flow, code, seconds):
@@ -314,7 +332,6 @@ class FeishuCLI:
         except FeishuError as exc:
             state, message = "failed", str(exc)
         with self._auth_lock:
-            self._auth_epoch += 1
             if self._auth is flow:
                 self._auth = {"state": state, "message": message}
 

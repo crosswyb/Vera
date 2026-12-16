@@ -4,18 +4,20 @@ FeishuSync(store, cli): settings(principal), save(principal, value), recent(prin
 retry(principal, job_id, *, confirm_unknown=False), process_one() -> bool.
 save input: {revision,enabled,folder,chat_id}; folder accepts a Feishu URL or token.
 settings output: {revision,enabled,folder_token,folder_name,chat_id,chat_name,account_name,account_key}.
-recent returns a list of {id,title,state,stage,error,url,...}; state queued/running/sent/failed/unknown/cancelled.
+recent returns a list of {id,title,state,stage,error,url,...}; state awaiting/queued/running/sent/failed/unknown/cancelled.
 """
 # enqueue_test(principal) -> one queued job, using only a fixed synthetic document and saved target.
 
 import hashlib
 import json
-import sqlite3
+import secrets
 import time
-from contextlib import closing
+from contextlib import nullcontext
 
+from live.artifact_writer import digest
+from live.feishu_cli import FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
-from live.store import LiveError, require, uid
+from live.store import LiveError, encode, require, uid
 from live.source_reader import needs_internal_records, restricted_meeting_context, restrict_public_query
 
 
@@ -47,12 +49,28 @@ def _result_signature(question):
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
+def _automatic(question):
+    # manual_requested also changes on edit/retry; request_kind also changes on deduplication.
+    return (not question.get('feishu_review_required')
+            and question.get('origin') in ('manual', 'coordinator')
+            and question.get('initial_request_kind') == question.get('request_kind') == 'explicit')
+
+
+def _authorized(db, settings, pid):
+    owner = _row(db, 'member', settings.get('authorized_by'))
+    return (settings.get('enabled') is True and settings.get('account_key') and settings.get('folder_token')
+            and owner and owner.get('enabled') is True and owner.get('role') == 'owner'
+            and owner.get('project_id') == pid)
+
+
 class FeishuSync:
     def _shareable(self, db, meeting, question):
         if question.get('memory_used') or has_local_material(question):
             return False
-        if meeting.get('data_scope') != 'real':
+        if meeting.get('data_scope') == 'synthetic':
             return True
+        if meeting.get('data_scope') != 'real':
+            return False
         result = question.get('result') or {}
         if (question.get('evidence_need') != 'public' or result.get('evidence_status') not in {'supported', 'mixed'}
                 or not result.get('claims') or result.get('meeting_evidence')
@@ -70,10 +88,12 @@ class FeishuSync:
 
     def __init__(self, store, cli):
         self.store, self.cli = store, cli
-        self._verified_account_cache = None
         with self.store.transaction() as db:
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+
+    def _pin_account(self):
+        return self.cli.pin_account() if isinstance(self.cli, FeishuCLI) else nullcontext()
 
     def settings(self, principal):
         with self.store.read_transaction() as db:
@@ -87,85 +107,136 @@ class FeishuSync:
         require(value['revision'] == original['revision'], '设置已更新，请刷新后重试', 409)
         settings = dict(original, enabled=value['enabled'])
         if value['enabled']:
-            account = self.cli.status(verify=True)
-            require(account.get('connected') and account.get('account_key'), '请先授权飞书用户账号', 409)
-            folder_input = value.get('folder', original['folder_token'])
-            chat_input = value.get('chat_id', original['chat_id'])
-            require(isinstance(folder_input, str) and 0 < len(folder_input) <= 2048 and
-                    isinstance(chat_input, str) and len(chat_input) <= 128, '请检查飞书目录和通知群', 400)
-            folder = self.cli.validate_folder(folder_input)
-            chat = self.cli.validate_chat(chat_input) if chat_input else {'name': '', 'id': ''}
-            settings.update(account_key=account['account_key'], account_name=account.get('account_name') or '',
-                            folder_token=folder['token'], folder_name=folder['name'], chat_id=chat['id'], chat_name=chat['name'])
+            with self._pin_account():
+                account = self.cli.status(verify=True)
+                require(account.get('connected') and account.get('account_key'), '请先授权飞书用户账号', 409)
+                folder_input = value.get('folder', original['folder_token'])
+                chat_input = value.get('chat_id', original['chat_id'])
+                require(isinstance(folder_input, str) and 0 < len(folder_input) <= 2048 and
+                        isinstance(chat_input, str) and len(chat_input) <= 128, '请检查飞书目录和通知群', 400)
+                folder = self.cli.validate_folder(folder_input)
+                chat = self.cli.validate_chat(chat_input) if chat_input else {'name': '', 'id': ''}
+                settings.update(authorized_by=principal['id'], account_key=account['account_key'], account_name=account.get('account_name') or '',
+                                folder_token=folder['token'], folder_name=folder['name'], chat_id=chat['id'], chat_name=chat['name'])
         pid = principal['project_id']
         with self.store.transaction() as db:
             self.store._acl(db, principal, pid, {'owner'})
             require(_settings(db, pid)['revision'] == original['revision'], '设置已更新，请刷新后重试', 409)
             if settings != original:
-                self._verified_account_cache = None
                 settings['revision'] += 1
                 self.store._put(db, SETTING, pid, settings)
                 db.execute("""UPDATE records SET data=json_set(data,'$.state','cancelled','$.error',?, '$.updated_at',?)
-                              WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state') IN ('queued','failed','unknown')""",
+                              WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state') IN ('awaiting','queued','failed')""",
                            ('飞书同步已关闭或目标已变更', time.time(), JOB, pid))
             return settings
 
-    def _insert(self, db, settings, pid, job_id, title, **refs):
+    def _insert(self, db, settings, pid, job_id, title, *, state="queued", **refs):
         now = time.time()
-        job = dict(id=job_id, project_id=pid, title=title, state='queued', stage='document', error='', url='',
-                   revision=settings['revision'], created_at=now, updated_at=now, **refs)
+        job = dict(id=job_id, project_id=pid, title=title, state=state, stage='document', error='', url='',
+                   revision=settings['revision'], target_hash=digest(encode(settings)), created_at=now, updated_at=now, **refs)
         db.execute('INSERT OR IGNORE INTO records VALUES(?,?,?)', (JOB, job_id, json.dumps(job, ensure_ascii=False)))
         return job
 
     def enqueue_saved(self, db, meeting, question, document):
         pid = meeting['project_id']
         settings = _settings(db, pid)
-        if (not settings['enabled'] or document['state'] != 'saved' or document.get('basis_stale')
-                or question.get('basis_stale') or not self._shareable(db, meeting, question)):
+        if (not _authorized(db, settings, pid) or document.get('state') != 'saved'
+                or document.get('meeting_generation') != meeting.get('generation')
+                or document.get('basis_stale') or question.get('basis_stale')
+                or not self._shareable(db, meeting, question)):
             return
+        automatic = _automatic(question)
         signature = _result_signature(question)
         refs = dict(doc_id=document['id'], doc_hash=document['hash'], version=document['question_version'],
-                    generation=document['question_generation'])
+                    generation=document['question_generation'], meeting_generation=document['meeting_generation'])
         row = db.execute("""SELECT data FROM records WHERE kind='wb_feishu_job' AND json_extract(data,'$.question_id')=?
                             AND json_extract(data,'$.revision')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 1""",
                          (question['id'], settings['revision'])).fetchone()
         last = json.loads(row[0]) if row else {}
+        # Never retarget a receipt, resurrect a cancellation or transfer manual approval on a re-run.
         if last.get('signature') == signature:
-            last.update(refs)
-            if last['state'] == 'cancelled':
-                last.update(state='queued', error='', updated_at=time.time())
-            self.store._put(db, JOB, last['id'], last)
-            return
+            if last['state'] in ('sent', 'unknown') or all(last.get(k) == v for k, v in refs.items()):
+                return
+            if last['state'] == 'running' or last.get('url'):
+                # A write may already have started. Do not enqueue a duplicate or retarget its receipt.
+                return
+        db.execute("""UPDATE records SET data=json_set(data,'$.state','cancelled','$.error',?)
+                      WHERE kind='wb_feishu_job' AND json_extract(data,'$.question_id')=?
+                      AND json_extract(data,'$.state')='awaiting'""", ('已有新版，请核对新结果', question['id']))
         self._insert(db, settings, pid, uid('delivery'), question['title'], meeting_id=meeting['id'],
-                     question_id=question['id'], signature=signature, **refs)
+                     question_id=question['id'], signature=signature, **refs,
+                     meeting_state=meeting['state'], meeting_title_hash=digest(meeting['title']),
+                     permissions_hash=digest(encode(meeting['permissions'])),
+                     mode='auto' if automatic else 'review',
+                     state='queued' if automatic else 'awaiting')
 
     def enqueue_test(self, principal):
         pid = principal['project_id']
         with self.store.transaction() as db:
             self.store._acl(db, principal, pid, {'owner'})
             settings = _settings(db, pid)
-            require(settings['enabled'], '请先启用并保存飞书同步设置', 409)
+            require(_authorized(db, settings, pid), '请先启用并保存飞书同步设置', 409)
             return self._insert(db, settings, pid, uid('test'), TEST_TITLE, test=True)
 
-    def recent(self, principal):
+    def recent(self, principal, *, for_display=False):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
-            return [json.loads(row[0]) for row in db.execute("SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50", (JOB, principal['project_id']))]
+            jobs = [json.loads(row[0]) for row in db.execute("""SELECT data FROM records WHERE kind=?
+                    AND json_extract(data,'$.project_id')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50""",
+                    (JOB, principal['project_id']))]
+            if for_display:
+                for job in jobs:
+                    if job['state'] in {'failed', 'unknown'}:
+                        job['retryable'] = bool(self._payload(db, job))
+            return jobs
 
-    def _payload(self, db, job):
-        settings = _settings(db, job['project_id'])
-        if not settings['enabled'] or settings['revision'] != job['revision']:
+    def pending(self, principal, offset):
+        with self.store.read_transaction() as db:
+            self.store._acl(db, principal, principal['project_id'], {'owner'})
+            rows = db.execute("""SELECT id, json_extract(data,'$.title') FROM records WHERE kind='wb_feishu_job'
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='awaiting'
+                    ORDER BY json_extract(data,'$.created_at') DESC,id LIMIT 21 OFFSET ?""",
+                    (principal['project_id'], offset)).fetchall()
+            return dict(items=[dict(id=row[0], title=row[1]) for row in rows[:20]], more=len(rows) > 20)
+
+    def _payload(self, db, job, *, preview=False):
+        pid = job['project_id']
+        settings = _settings(db, pid)
+        if (not _authorized(db, settings, pid) or settings['revision'] != job['revision']
+                or digest(encode(settings)) != job.get('target_hash')):
             return None
-        if job.get('test'):
+        if job.get('stage') not in ('document', 'message'):
+            return None
+        if job['stage'] == 'message' and (not settings.get('chat_id') or not official_url(job.get('url'))
+                                          or not job.get('remote_id')):
+            return None
+        if job.get('test') is True:
             return settings, TEST_TITLE, TEST_BODY, '合成查证结果已生成。'
         doc = _row(db, 'wb_document', job['doc_id'])
         question = _row(db, 'wb_question', job['question_id'])
         meeting = _row(db, 'wb_meeting', job['meeting_id'])
         if (not doc or not meeting or not question or meeting['state'] not in {'active', 'ended'}
+                or (meeting['id'], question['id'], doc['id']) != (job['meeting_id'], job['question_id'], job['doc_id'])
+                or meeting['project_id'] != pid or question.get('project_id') != pid
+                or question.get('meeting_id') != meeting['id'] or doc.get('meeting_id') != meeting['id']
+                or doc.get('question_id') != question['id'] or question.get('artifact_id') != doc['id']
                 or question['state'] not in {'completed', 'insufficient'} or doc['state'] != 'saved'
-                or question['version'] != job['version'] or question['generation'] != job['generation']
+                or question['version'] != job['version'] or doc.get('question_version') != job['version']
+                or question['generation'] != job['generation'] or doc.get('question_generation') != job['generation']
+                or doc.get('meeting_generation') != job.get('meeting_generation')
+                # Normal meeting end bumps generation once, without changing existing saved answers.
+                or meeting.get('generation') != job['meeting_generation'] + int(
+                    job.get('meeting_state') == 'active' and meeting['state'] == 'ended')
+                or digest(encode(meeting.get('permissions'))) != job.get('permissions_hash')
                 or question.get('basis_stale') or doc.get('basis_stale') or doc['hash'] != job['doc_hash']
+                or digest(doc['content']) != doc['hash'] or not question.get('result')
+                or question['title'] != job['title'] or _result_signature(question) != job['signature']
                 or not self._shareable(db, meeting, question)):
+            return None
+        if job.get('mode') == 'auto':
+            if not _automatic(question) or digest(meeting['title']) != job.get('meeting_title_hash'):
+                return None
+        elif job.get('mode') != 'review':
             return None
         answer = ((question.get('result') or {}).get('brief') or {}).get('short_answer', '')
         if question['state'] == 'insufficient':
@@ -176,10 +247,50 @@ class FeishuSync:
                     AND json_extract(data,'$.created_at')<? AND json_extract(data,'$.url')!=''
                     ORDER BY json_extract(data,'$.created_at') DESC LIMIT 1""",
                     (job['question_id'], job['revision'], job['created_at'])).fetchone()
-        if previous:
+        if previous and official_url(previous[0]):
             title = '修订版 · ' + title
             body += f"\n\n[查看上一版飞书文档]({previous[0]})\n"
-        return settings, title, body, answer[:300]
+        payload = settings, title, body, answer[:300]
+        if job['mode'] == 'review' and not preview:
+            if (not job.get('challenge') or job.get('confirmed_by') != settings['authorized_by']
+                    or job.get('confirmation') != self._fingerprint(job, payload, meeting)):
+                return None
+        return payload
+
+    @staticmethod
+    def _fingerprint(job, payload, meeting):
+        # Include the actual title, notification and prior revision link, not just the result signature.
+        binding = {k: job[k] for k in ('id', 'project_id', 'meeting_id', 'question_id', 'version',
+                                        'generation', 'doc_id', 'doc_hash', 'signature', 'permissions_hash')}
+        return digest(encode([binding, job.get('challenge'), job['meeting_generation'], meeting.get('renamed_at'), payload]))
+
+    def review(self, principal, job_id, *, confirmation=None, dismiss=False):
+        with self.store.transaction() as db:
+            pid = principal['project_id']
+            self.store._acl(db, principal, pid, {'owner'})
+            job = self.store._get(db, JOB, job_id)
+            require(job['project_id'] == pid, '找不到此任务', 404)
+            require(job.get('mode') == 'review' and job['state'] == 'awaiting', '此任务已处理，请刷新', 409)
+            if dismiss:
+                job.update(state='cancelled', updated_at=time.time(), error='仅保留在本机')
+            else:
+                payload = self._payload(db, job, preview=True)
+                require(payload, '文档、权限或目标已变更，不能发送。可选择仅留本机。', 409)
+                settings, title, body, answer = payload
+                require(settings['authorized_by'] == principal['id'], '请由保存飞书设置的主持人确认', 403)
+                meeting = _row(db, 'wb_meeting', job['meeting_id'])
+                if confirmation is None:
+                    job['challenge'] = secrets.token_hex(16)
+                    self.store._put(db, JOB, job_id, job)
+                    return dict(fingerprint=self._fingerprint(job, payload, meeting), title=_safe_text(title, 230), body=_plain_markdown(body),
+                                message=f"{title}\n{answer}\n【新建文档链接】" if settings['chat_id'] else '',
+                                account=settings['account_name'], folder=settings['folder_name'],
+                                folder_token=settings['folder_token'], chat=settings['chat_name'], chat_id=settings['chat_id'])
+                fingerprint = self._fingerprint(job, payload, meeting)
+                require(job.get('challenge') and confirmation == fingerprint, '预览已过期，请重新核对', 409)
+                job.update(state='queued', confirmed_by=principal['id'], confirmation=fingerprint,
+                           confirmed_at=time.time(), updated_at=time.time())
+            self.store._put(db, JOB, job_id, job)
 
     def retry(self, principal, job_id, *, confirm_unknown=False):
         with self.store.transaction() as db:
@@ -209,9 +320,9 @@ class FeishuSync:
                 return None
             job = self.store._get(db, JOB, row[0])
             if job['state'] == 'running':
-                job.update(state='unknown', error='上次发送中断，请在飞书核对后重试')
+                job.update(state='unknown', error='上次发送中断，请先到飞书核对')
             elif not self._payload(db, job):
-                job.update(state='cancelled', error='同步已关闭、目标变更或文档版本已失效')
+                job.update(state='cancelled', error='外发授权、目标或文档版本已失效')
             else:
                 job.update(state='running', lease=uid('send'))
             job['updated_at'] = time.time()
@@ -227,50 +338,31 @@ class FeishuSync:
         dispatched = False
         update = {}
         try:
-            from live.feishu_cli import FeishuCLI
-            can_cache_auth = (
-                job['stage'] == 'message'
-                and isinstance(self.cli, FeishuCLI)
-                and getattr(self.cli.status, '__func__', None) is FeishuCLI.status
-                and getattr(self.cli._run, '__func__', None) is FeishuCLI._run
-            )
-            now_mono = time.monotonic()
-            auth_epoch = getattr(self.cli, '_auth_epoch', 0)
-            if (can_cache_auth and self._verified_account_cache
-                    and self._verified_account_cache[0] > now_mono
-                    and self._verified_account_cache[1] == auth_epoch):
-                account = self._verified_account_cache[2]
-            else:
+            with self._pin_account():
+                # Account selection may change outside this process, including between the two writes.
                 account = self.cli.status(verify=True)
-                if (isinstance(self.cli, FeishuCLI)
-                        and getattr(self.cli.status, '__func__', None) is FeishuCLI.status
-                        and getattr(self.cli._run, '__func__', None) is FeishuCLI._run
-                        and account.get('connected')):
-                    self._verified_account_cache = (now_mono + 15.0, getattr(self.cli, '_auth_epoch', 0), dict(account))
-            with self.store.read_transaction() as db:
-                current = _row(db, JOB, job['id'])
-                payload = self._payload(db, current) if current and current.get('lease') == job['lease'] and current['state'] == 'running' else None
-            if not payload:
-                update = dict(state='cancelled', error='发送前文档或同步设置已变更')
-            else:
-                settings, title, body, answer = payload
-                require(account.get('connected') and account.get('account_key') == settings['account_key'],
-                        '飞书账号未授权或账号已变更，请重新连接原账号', 409)
-                if job['stage'] == 'document':
-                    dispatched = True
-                    receipt = self.cli.create_document(settings['folder_token'], title, body)
-                    update = dict(state='queued' if settings['chat_id'] else 'sent', stage='message' if settings['chat_id'] else 'document',
-                                  url=receipt['url'], remote_id=receipt['document_id'])
+                with self.store.read_transaction() as db:
+                    current = _row(db, JOB, job['id'])
+                    payload = self._payload(db, current) if current and current.get('lease') == job['lease'] and current['state'] == 'running' else None
+                if not payload:
+                    update = dict(state='cancelled', error='发送前文档或同步设置已变更')
                 else:
-                    dispatched = True
-                    receipt = self.cli.send_message(settings['chat_id'], f"{title}\n{answer}\n{job['url']}", job['id'])
-                    update = dict(state='sent', message_id=receipt['message_id'])
+                    settings, title, body, answer = payload
+                    require(account.get('connected') and account.get('account_key') == settings['account_key'],
+                            '飞书账号未授权或账号已变更，请重新连接原账号', 409)
+                    if job['stage'] == 'document':
+                        dispatched = True
+                        receipt = self.cli.create_document(settings['folder_token'], title, body)
+                        update = dict(state='queued' if settings['chat_id'] else 'sent', stage='message' if settings['chat_id'] else 'document',
+                                      url=receipt['url'], remote_id=receipt['document_id'])
+                    else:
+                        dispatched = True
+                        receipt = self.cli.send_message(settings['chat_id'], f"{title}\n{answer}\n{job['url']}", job['id'])
+                        update = dict(state='sent', message_id=receipt['message_id'])
         except LiveError as exc:
-            self._verified_account_cache = None
             unknown = dispatched and getattr(exc, 'uncertain', True)
             update = dict(state='unknown' if unknown else 'failed', error=str(exc)[:500])
         except Exception:
-            self._verified_account_cache = None
             update = dict(state='unknown' if dispatched else 'failed', error='未收到可核验的飞书回执，请检查连接和目标')
         with self.store.transaction() as db:
             current = _row(db, JOB, job['id'])

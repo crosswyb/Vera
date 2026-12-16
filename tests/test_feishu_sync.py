@@ -7,6 +7,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock
 
+from live.artifact_writer import digest
 from live.feishu_cli import FeishuError
 from live.feishu_sync import FeishuSync, JOB
 from live.store import LiveError, LiveStore
@@ -27,10 +28,14 @@ class DeliveryQueueTests(unittest.TestCase):
         self.cli.create_document.return_value = {'document_id':'synthetic', 'url':'https://example.feishu.cn/docx/synthetic'}
         self.cli.send_message.return_value = {'message_id':'om_synthetic'}
         self.sync = FeishuSync(self.store, self.cli)
-        self.meeting = dict(id='M', project_id=self.owner['project_id'], state='active', title='合成会议')
+        self.meeting = dict(id='M', project_id=self.owner['project_id'], state='active', title='合成会议',
+                            data_scope='synthetic', generation=1, permissions={'updated_at': 123})
         self.question = dict(id='Q', title='合成问题', state='insufficient', version=1, generation=1,
+                             initial_request_kind='explicit', request_kind='explicit', origin='manual',
+                             artifact_id='D', project_id=self.owner['project_id'], meeting_id='M',
                              result={'brief': {'short_answer':'需要原文才能确定'}})
-        self.doc = dict(id='D', state='saved', hash='fixture', question_version=1, question_generation=1, content='合成查证正文。')
+        self.doc = dict(id='D', state='saved', hash=digest('合成查证正文。'), meeting_id='M',
+                        question_id='Q', meeting_generation=1, question_version=1, question_generation=1, content='合成查证正文。')
 
     def configure(self, enabled=True, folder='original', chat='oc_synthetic'):
         settings = self.sync.settings(self.owner)
@@ -44,6 +49,174 @@ class DeliveryQueueTests(unittest.TestCase):
 
     def latest(self):
         return self.sync.recent(self.owner)[0]
+
+    def pending_card(self):
+        self.configure()
+        self.question.update(origin='coordinator', initial_request_kind='inferred', request_kind='inferred')
+        self.publish()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        return self.latest()['id']
+
+    def confirm(self, jid):
+        preview = self.sync.review(self.owner, jid)
+        self.sync.review(self.owner, jid, confirmation=preview['fingerprint'])
+        return preview
+
+    def change(self, kind, key, **changes):
+        with self.store.transaction() as db:
+            item = self.store._get(db, kind, key)
+            self.store._put(db, kind, key, {**item, **changes})
+
+    def test_legacy_and_promoted_cards_do_not_gain_auto_permission_through_research(self):
+        self.configure()
+        for i, marker in enumerate((None, 'inferred', 'unknown')):
+            self.question.update(id='Q' + str(i), request_kind='explicit', origin='coordinator',
+                                 manual_requested=True, priority=1)
+            self.doc.update(question_id=self.question['id'])
+            if marker:
+                self.question['initial_request_kind'] = marker
+            else:
+                self.question.pop('initial_request_kind')
+            self.publish()
+            self.assertEqual(self.latest()['state'], 'awaiting')
+            with self.assertRaises(LiveError):
+                self.sync.retry(self.owner, self.latest()['id'], confirm_unknown=True)
+        self.assertFalse(self.sync.process_one())
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
+
+    def test_old_queue_and_indeterminate_receipts_cannot_gain_permission_from_retry(self):
+        self.configure()
+        self.publish()
+        jid = self.latest()['id']
+        with self.store.transaction() as db:
+            db.execute("UPDATE records SET data=json_remove(data,'$.mode','$.target_hash') WHERE kind=?", (JOB,))
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        for state in ('failed', 'unknown'):
+            self.change(JOB, jid, state=state)
+            with self.assertRaises(LiveError):
+                self.sync.retry(self.owner, jid, confirm_unknown=True)
+        self.configure(False)
+        self.assertEqual(self.latest()['state'], 'unknown')
+        self.cli.create_document.assert_not_called()
+
+    def test_awaiting_dismissal_cannot_be_revived_by_repeat_save_or_ordinary_retry(self):
+        jid = self.pending_card()
+        self.sync.review(self.owner, jid, dismiss=True)
+        self.publish()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.assertFalse(self.sync.process_one())
+        with self.assertRaises(LiveError):
+            self.sync.retry(self.owner, jid)
+        self.rerun()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        self.assertNotEqual(self.latest()['id'], jid)
+
+    def test_confirmation_only_applies_to_the_reviewed_snapshot(self):
+        jid = self.pending_card()
+        first = self.sync.review(self.owner, jid)
+        second = self.sync.review(self.owner, jid)
+        self.assertNotEqual(first['fingerprint'], second['fingerprint'])
+        with self.assertRaises(LiveError):
+            self.sync.review(self.owner, jid, confirmation=first['fingerprint'])
+        self.change('wb_meeting', 'M', title='更名后的合成会议')
+        with self.assertRaises(LiveError):
+            self.sync.review(self.owner, jid, confirmation=second['fingerprint'])
+        self.confirm(jid)
+        self.rerun()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        self.sync.process_one()
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
+
+    def test_auth_preflight_document_change_prevents_creation(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        def change_body(**kwargs):
+            self.change('wb_document', 'D', content='校对后的新内容')
+            return self.cli.status.return_value
+        self.cli.status.side_effect = change_body
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.create_document.assert_not_called()
+
+    def test_normal_end_between_creation_and_notification_preserves_exact_confirmation(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.sync.process_one()
+        self.change('wb_meeting', 'M', state='ended', generation=2)
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'sent')
+        self.cli.create_document.assert_called_once()
+        self.cli.send_message.assert_called_once()
+
+    def test_ordinary_meeting_end_allows_review_but_permission_change_does_not(self):
+        jid = self.pending_card()
+        self.change('wb_meeting', 'M', state='ended', generation=2)
+        self.confirm(jid)
+        self.change('wb_meeting', 'M', permissions={'updated_at': 124})
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.create_document.assert_not_called()
+
+    def test_revoke_owner_after_document_preserves_receipt_but_stops_group(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.sync.process_one()
+        self.change('member', self.owner['id'], enabled=False)
+        self.sync.process_one()
+        with self.store.read_transaction() as db:
+            record = self.store._get(db, JOB, jid)
+            self.assertEqual(record['state'], 'cancelled')
+            self.assertEqual(record['url'], self.cli.create_document.return_value['url'])
+        self.cli.send_message.assert_not_called()
+
+    def test_retarget_after_preview_cannot_send_to_either_folder(self):
+        jid = self.pending_card()
+        preview = self.sync.review(self.owner, jid)
+        self.configure(folder='new')
+        with self.assertRaises(LiveError):
+            self.sync.review(self.owner, jid, confirmation=preview['fingerprint'])
+        self.assertFalse(self.sync.process_one())
+        self.cli.create_document.assert_not_called()
+
+    def test_approved_result_unknown_still_requires_separate_receipt_check(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.cli.create_document.side_effect = FeishuError('需核对', 'timeout', True)
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'unknown')
+        with self.assertRaises(LiveError):
+            self.sync.retry(self.owner, jid)
+        self.change('wb_question', 'Q', generation=2)
+        with self.assertRaises(LiveError):
+            self.sync.retry(self.owner, jid, confirm_unknown=True)
+        self.assertFalse(self.sync.process_one())
+        self.cli.create_document.assert_called_once()
+
+    def test_settings_without_saved_owner_stop_delivery_and_no_backfill(self):
+        self.configure()
+        self.change('wb_feishu_settings', self.owner['project_id'], authorized_by=None)
+        self.publish()
+        self.assertEqual(self.sync.recent(self.owner), [])
+        self.configure()
+        self.assertFalse(self.sync.process_one())
+
+    def test_approval_does_not_follow_same_signature_across_changed_target_or_rename(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.change('wb_meeting', 'M', title='不能复用之前确认')
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.create_document.assert_not_called()
+
+    def test_pending_list_independent_of_recent_limit(self):
+        jid = self.pending_card()
+        for _ in range(51):
+            self.sync.enqueue_test(self.owner)
+        self.assertNotIn(jid, [job['id'] for job in self.sync.recent(self.owner)])
+        self.assertEqual([item['id'] for item in self.sync.pending(self.owner, 0)['items']], [jid])
 
     def test_disabled_history_and_local_conflicts_never_send(self):
         self.publish()
@@ -87,7 +260,8 @@ class DeliveryQueueTests(unittest.TestCase):
     def rerun(self):
         self.question['generation'] += 1
         self.doc['question_generation'] = self.question['generation']
-        self.doc['hash'] = 'new-' + str(self.question['generation'])
+        self.doc['content'] += '\n新一轮保存'
+        self.doc['hash'] = digest(self.doc['content'])
         self.publish()
 
     def test_repeated_answer_and_sources_ignore_new_retrieval_time(self):
@@ -119,7 +293,7 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertNotIn(first['url'], content)
         self.assertNotIn('修订版', title)
 
-    def test_same_answer_during_auth_preflight_preserves_inflight_delivery(self):
+    def test_same_answer_during_auth_preflight_cannot_retarget_inflight_delivery(self):
         self.configure(); self.publish()
         def rerun_while_authenticating(**kwargs):
             self.rerun()
@@ -127,10 +301,11 @@ class DeliveryQueueTests(unittest.TestCase):
         self.cli.status.side_effect = rerun_while_authenticating
         self.sync.process_one()
         self.cli.status.side_effect = None
-        self.sync.process_one()
-        self.assertEqual(self.latest()['state'], 'sent')
-        self.assertEqual(self.cli.create_document.call_count, 1)
-        self.assertEqual(self.cli.send_message.call_count, 1)
+        self.assertFalse(self.sync.process_one())
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.assertEqual(self.latest()['generation'], 1)
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
 
     def test_revised_and_deleted_documents_do_not_leave_machine(self):
         self.configure(); self.publish()

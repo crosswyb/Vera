@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from live.source_reader import DemoResearcher
-from live.workbench_contracts import NewMeeting, NewQuestion
+from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, Utterance
 from live_api import create_app
 
 
@@ -48,7 +48,7 @@ class FeishuMeetingIntegration(unittest.TestCase):
         self.cli = SyntheticFeishu()
         self.app = create_app(root / 'workspace.sqlite3', {'TESTING': True, 'WORKBENCH_ROOT': root / 'meetings',
                               'WORKBENCH_FEISHU_CLIENT': self.cli,
-                              'WORKBENCH_CAPABILITIES': {'model_enabled': True, 'search_enabled': True}})
+                              'WORKBENCH_CAPABILITIES': {'model_enabled': True, 'search_enabled': True, 'debounce_seconds': 0}})
         self.client = self.app.test_client()
         self.wb = self.app.extensions['workbench']
         users = self.wb.store.seed(fixture=True)['members']
@@ -93,11 +93,78 @@ class FeishuMeetingIntegration(unittest.TestCase):
         self.assertIn(jobs[0]['url'], self.cli.sent[0][1])
         self.assertNotEqual(self.wb.snapshot(self.owner, meeting['id'])['meeting']['state'], 'ended')
 
+    def test_repeated_detection_never_promotes_delivery_authority(self):
+        self.configure()
+        for second in ('查证公开文档的更新策略', '查证公开文档的更新策略和具体步骤'):
+            mid = self.wb.create(self.owner, NewMeeting(title='合成复核', data_scope='synthetic'))['id']
+            self.wb.utterance(self.owner, mid, Utterance(text='请介绍公开文档的更新策略'))
+            self.wb.utterance(self.owner, mid, Utterance(text='也查一下公开文档的更新策略'))
+            work = self.wb.coordinator_work(self.agent, lane='realtime')
+            actions = [dict(kind=kind, title=title, evidence_need='public', public_query='synthetic workflow',
+                            source_refs=[dict(segment_id=seg['id'], revision=seg['revision'])])
+                       for (kind, title), seg in zip([('candidate', '查证公开文档的更新策略'),
+                                                       ('create_question', second)], work['segments'][-2:])]
+            self.wb.commit_decisions(self.agent, work, Decisions(actions=actions))
+            work = self.wb.claim(self.agent)
+            self.assertEqual(work['question']['initial_request_kind'], 'inferred')
+            self.assertEqual(work['question']['request_kind'], 'explicit')
+            result = DemoResearcher().run(dict(work['meeting'], mode='demo'), work['question'], lambda _: None)
+            q = self.wb.finish(self.agent, work, result)
+            self.assertTrue(q['artifact_id'])
+            self.assertFalse(self.wb.feishu_sync.process_one())
+            self.assertEqual(self.cli.created, [])
+        cfg = self.client.get(self.base + 'settings', headers=self.headers).json
+        self.assertEqual(len(cfg['pending']['items']), 2)
+        jid = cfg['pending']['items'][0]['id']
+        path = self.base + 'jobs/' + jid
+        preview = self.client.post(path + '/preview', headers=self.headers, json={}).json
+        self.assertIn('合成复核', preview['title'])
+        self.assertEqual(preview['folder'], '合成资料')
+        self.assertEqual(preview['chat'], '合成通知群')
+        self.assertIn(result['brief']['short_answer'], preview['body'])
+        self.assertEqual(self.cli.created, [])
+        confirm = {'fingerprint': preview['fingerprint']}
+        for extra in ({'chat_id': 'other'}, {'content': 'other'}):
+            self.assertEqual(self.client.post(path+'/confirm', headers=self.headers, json={**confirm, **extra}).status_code, 400)
+        for status in (200, 409):
+            self.assertEqual(self.client.post(path+'/confirm', headers=self.headers, json=confirm).status_code, status)
+        self.wb.feishu_sync.process_one()
+        self.wb.feishu_sync.process_one()
+        self.assertEqual(len(self.cli.created), 1)
+        self.assertEqual(self.cli.created[0], (preview['folder_token'], preview['title'], preview['body']))
+        self.assertEqual(len(self.cli.sent), 1)
+        self.assertEqual(self.cli.sent[0][0], preview['chat_id'])
+        self.assertEqual(self.cli.sent[0][1], preview['message'].replace('【新建文档链接】', 'https://example.feishu.cn/docx/SyntheticDoc'))
+
+    def test_model_scope_change_needs_new_review_even_on_an_explicit_question(self):
+        self.configure()
+        mid = self.wb.create(self.owner, NewMeeting(title='合成改题', data_scope='synthetic'))['id']
+        self.wb.utterance(self.owner, mid, Utterance(text='请查一下公开版文档的更新时间。'))
+        first = self.wb.coordinator_work(self.agent, lane='realtime')
+        self.wb.commit_decisions(self.agent, first, Decisions(actions=[
+            dict(kind='create_question', title='公开版文档的更新时间', evidence_need='public',
+                 public_query='workflow public', source_refs=[dict(segment_id=first['segments'][-1]['id'], revision=1)])]))
+        self.wb.utterance(self.owner, mid, Utterance(text='另一个问题是发行版的更新周期。'))
+        second = self.wb.coordinator_work(self.agent, lane='realtime')
+        self.wb.commit_decisions(self.agent, second, Decisions(actions=[
+            dict(kind='revise_question', question_id=second['questions'][0]['id'], scope_changed=True,
+                 title='发行版的更新周期', evidence_need='public', public_query='workflow release',
+                 source_refs=[dict(segment_id=second['segments'][-1]['id'], revision=1)])]))
+        work = self.wb.claim(self.agent)
+        self.assertEqual(work['question']['initial_request_kind'], 'explicit')
+        self.assertTrue(work['question']['feishu_review_required'])
+        result = DemoResearcher().run(dict(work['meeting'], mode='demo'), work['question'], lambda _: None)
+        self.wb.finish(self.agent, work, result)
+        self.assertFalse(self.wb.feishu_sync.process_one())
+        self.assertEqual(len(self.wb.feishu_sync.pending(self.owner, 0)['items']), 1)
+        self.assertEqual(self.cli.created, [])
+
     def test_routes_require_owner_and_valid_origin(self):
-        for route in ('settings', 'status'):
+        for route in ('settings', 'status', 'pending'):
             self.assertEqual(self.client.get(self.base + route).status_code, 401)
             self.assertEqual(self.client.get(self.base + route, headers=self.member_headers).status_code, 403)
-        for route in ('test', 'folder', 'auth/start', 'auth/poll', 'chats', 'jobs/abc/retry'):
+        for route in ('test', 'folder', 'auth/start', 'auth/poll', 'chats', 'jobs/abc/retry',
+                      'jobs/abc/preview', 'jobs/abc/confirm', 'jobs/abc/dismiss'):
             self.assertEqual(self.client.post(self.base + route, headers=self.member_headers, json={}).status_code, 403)
         self.assertEqual(self.client.post(self.base + 'test', headers={**self.headers, 'Origin': 'https://example.org'}, json={}).status_code, 403)
         self.assertEqual(self.cli.created, [])

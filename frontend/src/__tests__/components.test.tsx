@@ -8,6 +8,7 @@ import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
 import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
+import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
 import { GeneralSettingsTab } from '../components/settings/GeneralSettingsTab'
 import { AiSettingsTab } from '../components/settings/AiSettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
@@ -231,6 +232,39 @@ it('shows an owner-only offline maintenance notice only while storage reports pe
   expect(await screen.findByText('示例会议目录')).toBeVisible()
   expect(screen.queryByText('本机资料全文索引待维护')).toBeNull()
   expect(api.mock.calls).toEqual([['/live/v2/storage'], ['/live/v2/storage']])
+})
+
+it('requires fresh Feishu preview and explicit consent for exactly one pending card', async () => {
+  const snapshot = {
+    settings: { enabled: true, revision: 2 }, jobs: [],
+    pending: { items: [{ id: 'item', title: '合成推断卡' }], more: false },
+  }
+  const preview = {
+    title: '合成会议 · 合成推断卡', body: '本版正文', message: '本版通知与链接',
+    account: '合成账号', folder: '合成资料', folder_token: 'folder111',
+    chat: '合成群聊', chat_id: 'oc_test', fingerprint: 'first',
+  }
+  const api = vi.fn().mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ authorized: true })
+    .mockResolvedValueOnce(preview).mockResolvedValueOnce({ ...preview, fingerprint: 'latest' })
+    .mockResolvedValueOnce({ ...snapshot, pending: { items: [], more: false } })
+  render(<FeishuSettingsTab api={api} />)
+  fireEvent.click(await screen.findByText('核对内容与接收方'))
+  const send = await screen.findByText('确认发送这一版')
+  expect(send).toBeDisabled()
+  expect(screen.getByText(/合成群聊/)).toHaveTextContent('oc_test')
+  expect(screen.getByText('本版正文')).toBeVisible()
+  expect(screen.getByText('本版通知与链接')).toBeVisible()
+  fireEvent.click(screen.getByLabelText(/我已核对接收范围/))
+  expect(send).toBeEnabled()
+  fireEvent.click(screen.getByText('收起预览'))
+  fireEvent.click(screen.getByText('核对内容与接收方'))
+  expect(await screen.findByText('确认发送这一版')).toBeDisabled()
+  fireEvent.click(screen.getByLabelText(/我已核对接收范围/))
+  fireEvent.click(screen.getByText('确认发送这一版'))
+  expect(await screen.findByText(/已加入发送队列/)).toBeVisible()
+  expect(api).toHaveBeenLastCalledWith('/live/v2/feishu/jobs/item/confirm',
+    { method: 'POST', body: { fingerprint: 'latest' } })
+  expect(screen.queryByText('合成推断卡')).toBeNull()
 })
 
 describe('saved compatible profiles', () => {

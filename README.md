@@ -53,7 +53,9 @@ If your Mac is screen-sharing during a meeting, you can push newly generated ver
 
 1. Open **Settings → Feishu Sync** (`设置 → 飞书同步`), connect your account, and paste a link to a Feishu Drive folder where you have write access.
 2. Choose **Sync Docs Only** (`仅同步云文档`) to save results to that folder in mobile Feishu. To receive chat notifications as well, choose **Sync Docs & Notify Group** (`同步云文档并通知群聊`), pick a group you can post to, and grant read access to members who need the docs.
-3. Enable **Auto-sync newly saved verification results** (`自动同步新保存的查证结果`), save, and click **Send Test** (`发送测试`) to verify on your phone. Documents created before the first connection are not backfilled automatically.
+3. Verify the account and destination, enable Feishu sync and save. Use **Send Test** (`发送测试`) for a synthetic document. Owners must save legacy settings again. Old jobs are not replayed.
+4. Only shareable, initially explicit requests can sync automatically. This includes requests the system classifies as explicit, which can be wrong. Inferred, unclassified and model-rescoped results wait under **Pending confirmation** (`待确认`). Review the account, folder, document and optional group message, check the consent box and confirm that version, or keep it local. Edits, priority changes and research retries are not approval.
+5. Disabling sync or changing recipients does not redirect old jobs or recall documents. Avoid changing CLI accounts elsewhere during delivery. Vera verifies identity before each write but cannot lock other programs.
 
 ## What You Keep After a Meeting
 

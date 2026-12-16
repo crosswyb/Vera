@@ -54,15 +54,21 @@ def register_feishu(app, wb):
 
     def snapshot():
         settings = sync.settings(g.member)
-        labels = {'queued': '等待同步', 'running': '正在同步', 'sent': '已同步', 'failed': '同步失败',
+        labels = {'awaiting': '待确认', 'queued': '等待同步', 'running': '正在同步', 'sent': '已同步', 'failed': '同步失败',
                   'unknown': '结果待核对', 'cancelled': '已取消'}
+        notification = {'queued': '通知待发', 'running': '通知发送中', 'failed': '通知失败',
+                        'unknown': '通知待核对', 'cancelled': '通知已停止'}
         jobs = []
-        for item in sync.recent(g.member):
+        for item in sync.recent(g.member, for_display=True):
             public = {k: item.get(k) for k in ('id', 'title', 'state', 'stage', 'error', 'url')}
             public['state_label'] = labels.get(item['state'], item['state'])
-            public['retryable'] = item['state'] in {'failed', 'unknown'}
+            if item.get('stage') == 'message' and item.get('url') and item['state'] in notification:
+                public['state_label'] = '文档已建 · ' + notification[item['state']]
+            public['retryable'] = item.get('retryable', False)
             jobs.append(public)
-        return jsonify(settings={k: v for k, v in settings.items() if k != 'account_key'}, jobs=jobs)
+        public_settings = {k: v for k, v in settings.items() if k not in {'account_key', 'authorized_by'}}
+        public_settings['needs_confirmation'] = settings['enabled'] and settings.get('authorized_by') != g.member['id']
+        return jsonify(settings=public_settings, jobs=jobs, pending=sync.pending(g.member, 0))
 
     @api.get('/settings')
     def get_settings():
@@ -102,6 +108,32 @@ def register_feishu(app, wb):
     def chats():
         value = fields('query', required=('query',))
         return jsonify(items=cli.search_chats(value['query']))
+
+    @api.get('/pending')
+    def pending():
+        offset = request.args.get('offset', 0, type=int)
+        require(0 <= offset <= 2**31 - 1, '页码无效', 400)
+        return jsonify(sync.pending(g.member, offset))
+
+    @api.post('/jobs/<job_id>/preview')
+    def preview(job_id):
+        fields()
+        response = jsonify(sync.review(g.member, job_id))
+        response.headers['Cache-Control'] = 'no-store'
+        return response
+
+    @api.post('/jobs/<job_id>/confirm')
+    def confirm(job_id):
+        data = fields('fingerprint', required=('fingerprint',))
+        require(isinstance(data['fingerprint'], str) and len(data['fingerprint']) == 64, '请先核对待发送内容', 400)
+        sync.review(g.member, job_id, confirmation=data['fingerprint'])
+        return snapshot()
+
+    @api.post('/jobs/<job_id>/dismiss')
+    def dismiss(job_id):
+        fields()
+        sync.review(g.member, job_id, dismiss=True)
+        return snapshot()
 
     @api.post('/jobs/<job_id>/retry')
     def retry(job_id):

@@ -1924,6 +1924,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q["evidence_need"] = evidence_need
         if grounding:
             q.update(grounding)
+        # Scheduling may promote a repeated inference to explicit, but that is not a new request.
+        q["initial_request_kind"] = "inferred" if candidate else "explicit"
         wait_for_public_query(m, q)
         if refs:
             q["anchor_ref"] = anchor_ref or refs[0]
@@ -3481,7 +3483,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                              source_refs=refs, anchor_ref=anchor, original_target=target, evidence_need=decision.evidence_need,
                              state="candidate" if q["state"] == "candidate" and not m.get("permissions", {}).get("auto_search") else "queued",
                              basis_stale=False, result=None, error=None, error_details=None,
-                             manual_requested=False,
+                             manual_requested=False, feishu_review_required=True,
                              updated_at=time.time(),
                              public_query=decision.public_query if m["data_scope"] == "synthetic" or m.get("permissions", {}).get("auto_search") else "")
                     self._clear_ephemeral_question(q["id"], m["id"])
