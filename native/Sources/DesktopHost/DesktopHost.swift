@@ -3117,13 +3117,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             if activeCaptureHasConfirmedFailure { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        if beginningCapture || (activeInput == "live" && activeMeeting != nil &&
-                               (activeCaptureHasConfirmedFailure || !hasReplayableActiveCapture)) {
+        if beginningCapture {
             cancelUnconfirmedQuit()
             return false
         }
-        // Valid local recordings plus a replayable journal allow the next launch
-        // to deliver them. This is not a backend confirmation or permission to End.
+        if activeInput == "live", activeMeeting != nil {
+            guard !activeCaptureHasConfirmedFailure, let result = replayableActiveRecordings else {
+                cancelUnconfirmedQuit()
+                return false
+            }
+            // Keep delivery unconfirmed. Replay on next launch still has to
+            // register the actual sources and any gaps before End is allowed.
+            switch result {
+            case .allSourcesRecorded:
+                status = "本机录音已保留。未确认的收尾记录将在重开后尝试补交。"
+            case .availableAudioOnly:
+                status = "仅保留本机可用录音，本轮录音不完整。未确认的收尾记录将在重开后尝试补交。"
+            case .noAudio:
+                status = "本轮没有录到音频。未确认的收尾记录将在重开后尝试补交。"
+            }
+        }
         if let meeting, activeMeeting == nil, activeInput == "live", captureFinishMeetingId == meeting,
            ["complete", "with_gaps", "no_audio"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
             let data = try? JSONSerialization.data(withJSONObject: ["action": "end"])
@@ -3153,9 +3166,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return seal.reportsRecordingFailure(for: manifest)
     }
 
-    private var hasReplayableActiveCapture: Bool {
-        guard let directory = activeRecordingDirectory, let (manifest, seal) = activeCaptureJournal else { return false }
-        return seal.hasReplayableRecordings(for: manifest, in: directory)
+    private var replayableActiveRecordings: CaptureEventOutbox.Seal.LocalRecordingResult? {
+        guard let directory = activeRecordingDirectory, let (manifest, seal) = activeCaptureJournal else { return nil }
+        return seal.replayableRecordings(for: manifest, in: directory)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

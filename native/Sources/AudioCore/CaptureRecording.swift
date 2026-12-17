@@ -73,6 +73,13 @@ final class CaptureRecording {
         closed && Self.hasReadableFrames(at: url, frames: frames, sampleRate: sampleRate)
     }
 
+    /// Do not treat a permission error, inaccessible parent or dangling link
+    /// as proof that a zero-frame source never produced a recording file.
+    static func isAbsent(at url: URL) -> Bool {
+        var entry = stat()
+        return lstat(url.path, &entry) == -1 && errno == ENOENT
+    }
+
     static func hasReadableFrames(at url: URL, frames: UInt64, sampleRate: Double) -> Bool {
         guard frames > 0, sampleRate.isFinite, sampleRate > 0,
               let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),

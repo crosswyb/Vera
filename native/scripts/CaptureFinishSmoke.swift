@@ -31,6 +31,14 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
     override func stopLoading() {}
 }
 
+private final class FixtureQuitAudioSource: CapturedAudioSource {
+    var onAudio: ((AVAudioPCMBuffer) -> Void)?
+    var onRateChange: (() -> Void)?
+    var onFailure: ((String) -> Void)?
+    func start() throws {}
+    func stop() {}
+}
+
 extension DesktopController {
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
         let host = DesktopController()
@@ -106,6 +114,83 @@ extension DesktopController {
         let refusedBeforeSeal = await quitIsAllowed(deadline: failureBeforeSealRequested.advanced(by: .seconds(5)))
         precondition(!refusedBeforeSeal && !host.quitting && failureBeforeSealRequested.duration(to: .now) < .seconds(2))
 
+        func closeWithCore(audio: AudioSourceKind?, graceful: Bool) async throws -> (CaptureEventOutbox.Manifest, URL, [AudioEvent]) {
+            let (manifest, directory, journal) = try begin()
+            let system = FixtureQuitAudioSource(), microphone = FixtureQuitAudioSource()
+            let core = AudioCore(makeSource: { kind, _ in kind == .system ? system : microphone },
+                                 requestMicrophoneAccess: { true })
+            var receipts = [AudioEvent]()
+            core.onEvent = { event in
+                if event.type == "audio.recording" { receipts.append(event) }
+                journal.submit(event)
+            }
+            try await core.start(.init(meetingID: manifest.meetingID, sources: manifest.sources, transcribe: false,
+                                       recordingDirectory: root, captureEpoch: manifest.epoch))
+            if let audio {
+                let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+                let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+                samples.frameLength = 1600
+                samples.floatChannelData?[0].initialize(repeating: 0.1, count: 1600)
+                (audio == .system ? system : microphone).onAudio?(samples)
+                let path = try CaptureRecording.fileURL(directory: root, epoch: manifest.epoch, source: audio)
+                let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+                while !FileManager.default.fileExists(atPath: path.path) && ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(5))
+                }
+                precondition(FileManager.default.fileExists(atPath: path.path))
+            }
+            await core.stop(graceful: graceful)
+            journal.seal(); try await journal.flush()
+            return (manifest, directory, receipts)
+        }
+
+        let (silent, silentDir, silentReceipts) = try await closeWithCore(audio: nil, graceful: true)
+        precondition(silentReceipts.count == 2 &&
+                     silentReceipts.allSatisfy { $0.state == "missing" && $0.framesReceived == 0 && $0.sampleRate == 0 })
+        let silentQuit = await quitIsAllowed()
+        precondition(silentQuit && host.replayableActiveRecordings == .noAudio &&
+                     host.status.contains("没有录到音频") && host.captureFinish == nil &&
+                     host.activeMeeting == silent.meetingID && FileManager.default.fileExists(atPath: silentDir.path))
+        // A missing receipt cannot excuse an unexpected file at its registered
+        // source path, even when the sealed journal says no audio.
+        let unexpected = try CaptureRecording.fileURL(directory: root, epoch: silent.epoch, source: .system)
+        try Data("not an empty source".utf8).write(to: unexpected)
+        let unexpectedFile = await quitIsAllowed()
+        precondition(!unexpectedFile && !host.quitting)
+        try FileManager.default.removeItem(at: unexpected)
+
+        let (onlyMicrophone, mixedDir, mixedReceipts) = try await closeWithCore(audio: .microphone, graceful: true)
+        precondition(mixedReceipts.count == 2 &&
+                     mixedReceipts.contains { $0.source == .system && $0.state == "missing" && $0.framesReceived == 0 } &&
+                     mixedReceipts.contains { $0.source == .microphone && $0.state == "saved" })
+        let mixedQuit = await quitIsAllowed()
+        precondition(mixedQuit && host.replayableActiveRecordings == .availableAudioOnly &&
+                     host.status.contains("录音不完整") && host.captureFinish == nil &&
+                     host.activeMeeting == onlyMicrophone.meetingID && FileManager.default.fileExists(atPath: mixedDir.path))
+
+        let (partial, partialDir, partialReceipts) = try await closeWithCore(audio: .system, graceful: false)
+        precondition(partialReceipts.count == 2 &&
+                     partialReceipts.contains { $0.source == .system && $0.state == "partial" } &&
+                     partialReceipts.contains { $0.source == .microphone && $0.state == "missing" })
+        let partialQuit = await quitIsAllowed()
+        precondition(partialQuit && host.replayableActiveRecordings == .availableAudioOnly &&
+                     host.status.contains("录音不完整") && host.captureFinish == nil &&
+                     host.activeMeeting == partial.meetingID && FileManager.default.fileExists(atPath: partialDir.path))
+        let partialPath = try CaptureRecording.fileURL(directory: root, epoch: partial.epoch, source: .system)
+        // A different frame count cannot satisfy that receipt, even if the
+        // new file at the same path is a valid CAF.
+        try FileManager.default.removeItem(at: partialPath)
+        let unavailablePartial = await quitIsAllowed()
+        precondition(!unavailablePartial && !host.quitting)
+        let other = try CaptureRecording(directory: root, epoch: partial.epoch, source: .system)
+        let otherFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+        try other.appendSilence(frames: 1601, format: otherFormat)
+        other.close()
+        precondition(other.hasReadableFrames())
+        let differentFrames = await quitIsAllowed()
+        precondition(!differentFrames && !host.quitting)
+        print("Quit boundary passed for actual AudioCore receipts: all empty, saved + closed-empty, readable partial + closed-empty. No premature acknowledgement; missing/mismatched partial and unexpected empty-source file refused.")
+
         let (complete, directory, journal) = try begin()
         _ = try readyTrack(.system, for: complete, to: journal)
         let microphoneFile = try readyTrack(.microphone, for: complete, to: journal)
@@ -136,7 +221,7 @@ extension DesktopController {
         host.port = 12345; host.agentToken = "fixture-agent"; host.speechToken = "fixture-speech"
         host.processActiveOutbox(complete, directory: directory)
         await host.outboxTask?.value
-        precondition(host.activeCaptureFinishRejected && host.hasReplayableActiveCapture)
+        precondition(host.activeCaptureFinishRejected && host.replayableActiveRecordings == .allSourcesRecorded)
         let knownRejection = await quitIsAllowed()
         precondition(!knownRejection && !host.quitting)
         precondition(host.applicationShouldTerminate(NSApp) == .terminateCancel &&
@@ -177,7 +262,7 @@ extension DesktopController {
         try refusal.run(); refusal.waitUntilExit(); host.backendExited(refusal)
         host.failBridge("合成组件的后续退出")
         precondition(host.privateStateRejected && host.recoveryMessage == DesktopController.privateStateError && host.canReconnectBackend)
-        precondition(!host.hasReplayableActiveCapture && !host.hostReady)
+        precondition(host.replayableActiveRecordings == nil && !host.hostReady)
         do {
             _ = try await host.drainOutbox(manifest, directory: directory)
             preconditionFailure("configuration refusal must leave the receipt unread and undelivered")

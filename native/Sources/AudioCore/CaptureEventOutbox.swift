@@ -41,19 +41,47 @@ public enum CaptureEventOutbox {
             return proof.failed
         }
 
-        public func hasReplayableRecordings(for manifest: Manifest, in directory: URL) -> Bool {
-            guard saved, hadAudio, let proof = recordingProof, !proof.failed,
-                  proof.meetingID == manifest.meetingID, proof.epoch == manifest.epoch else { return false }
+        public enum LocalRecordingResult {
+            case allSourcesRecorded, availableAudioOnly, noAudio
+        }
+
+        /// Classifies locally sealed audio only. The backend still needs to
+        /// acknowledge delivery before the meeting can be ended.
+        public func replayableRecordings(for manifest: Manifest, in directory: URL) -> LocalRecordingResult? {
+            guard saved, let proof = recordingProof, !proof.failed,
+                  proof.meetingID == manifest.meetingID, proof.epoch == manifest.epoch else { return nil }
             let sources = Set(manifest.sources)
             guard !sources.isEmpty, sources.count == manifest.sources.count, !sources.contains(.file),
                   Set(proof.tracks.keys) == Set(sources.map(\.rawValue)),
-                  directory.resolvingSymlinksInPath().path == directory.path else { return false }
-            return sources.allSatisfy { source in
-                guard let receipt = proof.tracks[source.rawValue], receipt.state == "saved",
-                      let frames = receipt.frames, let rate = receipt.sampleRate,
-                      let path = try? CaptureRecording.fileURL(directory: directory, epoch: manifest.epoch, source: source) else { return false }
-                return CaptureRecording.hasReadableFrames(at: path, frames: frames, sampleRate: rate)
+                  directory.resolvingSymlinksInPath().path == directory.path,
+                  (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true else { return nil }
+            var hasRecording = false
+            var allSourcesRecorded = true
+            for source in sources {
+                guard let receipt = proof.tracks[source.rawValue],
+                      let path = try? CaptureRecording.fileURL(directory: directory, epoch: manifest.epoch, source: source)
+                else { return nil }
+                switch receipt.state {
+                case "missing":
+                    // A recorder that cleanly closed with zero frames did not
+                    // create a CAF. Absence alone never proves that outcome.
+                    guard receipt.frames == 0, receipt.sampleRate == 0,
+                          CaptureRecording.isAbsent(at: path) else { return nil }
+                    allSourcesRecorded = false
+                case "saved", "partial":
+                    guard let frames = receipt.frames, let rate = receipt.sampleRate,
+                          CaptureRecording.hasReadableFrames(at: path, frames: frames, sampleRate: rate) else { return nil }
+                    hasRecording = true
+                    if receipt.state == "partial" { allSourcesRecorded = false }
+                default:
+                    return nil
+                }
             }
+            // Independent event observation must not contradict the local
+            // receipts (e.g. transcript delivered, but both tracks claim empty).
+            guard hasRecording == hadAudio else { return nil }
+            if !hasRecording { return .noAudio }
+            return allSourcesRecorded ? .allSourcesRecorded : .availableAudioOnly
         }
     }
 
