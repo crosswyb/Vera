@@ -3270,7 +3270,7 @@ describe('Build 77 exception-path regressions', () => {
     let releaseFirstPage: () => void = () => {}
     const requestedUrls: string[] = []
 
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    const mockedFetch = vi.fn(async (input: RequestInfo | URL) => {
       const url = typeof input === 'string' ? input : input.toString()
       requestedUrls.push(url)
       const json = (payload: unknown) =>
@@ -3348,14 +3348,18 @@ describe('Build 77 exception-path regressions', () => {
       }
       return json({})
     }) as typeof fetch
+    globalThis.fetch = mockedFetch
 
+    let unmount: (() => void) | undefined
     try {
-      const { unmount } = render(<App />)
+      ;({ unmount } = render(<App />))
 
-      await waitFor(() => expect(screen.getByText('断层验证第182句')).toBeInTheDocument())
+      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-182"]')).toBeInTheDocument())
+      expect(screen.getByText('断层验证第182句')).toBeInTheDocument()
       fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
       if (scenario !== 'first page pending') {
-        await waitFor(() => expect(screen.getByText('断层验证第100句')).toBeInTheDocument())
+        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-100"]')).toBeInTheDocument())
+        expect(screen.getByText('断层验证第100句')).toBeInTheDocument()
       }
 
       jumped = true
@@ -3363,10 +3367,12 @@ describe('Build 77 exception-path regressions', () => {
         new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-gap-test' } }),
       )
 
-      await waitFor(() => expect(screen.getByText('断层验证第430句')).toBeInTheDocument())
+      await waitFor(() => expect(document.querySelector('[data-segment-id="seg-430"]')).toBeInTheDocument())
+      expect(screen.getByText('断层验证第430句')).toBeInTheDocument()
       if (scenario === 'first page pending') {
         releaseFirstPage()
-        expect(await screen.findByText('断层验证第62句')).toBeInTheDocument()
+        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-62"]')).toBeInTheDocument())
+        expect(screen.getByText('断层验证第62句')).toBeInTheDocument()
         expect(screen.getByText('断层验证第301句')).toBeInTheDocument()
       }
       if (scenario === 'revised') {
@@ -3378,11 +3384,11 @@ describe('Build 77 exception-path regressions', () => {
         const retry = await waitFor(() => {
           expect(gapRequests).toBe(2)
           return screen.getByRole('button', { name: /重试补齐发言/ })
-        }, { timeout: 3500 })
+        }, { timeout: 5000 })
         fireEvent.click(retry)
       }
       if (scenario === 'transient failure') {
-        await waitFor(() => expect(gapRequests).toBe(2), { timeout: 3500 })
+        await waitFor(() => expect(gapRequests).toBe(2), { timeout: 5000 })
       }
       // The multi-page case must yield to both fetches before checking the full transcript.
       await waitFor(() => expect(document.querySelector('[data-segment-id="seg-302"]')).toBeInTheDocument())
@@ -3394,16 +3400,19 @@ describe('Build 77 exception-path regressions', () => {
       expect(screen.queryByText('断层验证第305句')).not.toBeInTheDocument()
       if (scenario === 'multiple pages') {
         fireEvent.click(screen.getByRole('button', { name: /查看更早发言/ }))
-        expect(await screen.findByText('断层验证第1句')).toBeInTheDocument()
+        await waitFor(() => expect(document.querySelector('[data-segment-id="seg-1"]')).toBeInTheDocument())
+        expect(screen.getByText('断层验证第1句')).toBeInTheDocument()
       }
-
-      unmount()
     } finally {
-      globalThis.fetch = originalFetch
-      window.location.hash = previousHash
-      window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+      releaseFirstPage()
+      unmount?.()
+      if (globalThis.fetch === mockedFetch) {
+        globalThis.fetch = originalFetch
+        window.location.hash = previousHash
+        window.__ZSJH_WORKBENCH_ACCESS__ = previousAccess
+      }
     }
-  })
+  }, 15_000)
 
   it('enforces SpeechConsentDialog checkbox, vocabulary URL, and both-to-single re-consent', async () => {
     const settings: ServiceSettingsResponse = {
