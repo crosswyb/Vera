@@ -14,6 +14,8 @@ import type {
   AskCitation,
   AskCoverageMeeting,
   AskModelProfile,
+  AskPendingAnswer,
+  AskSessionDetail,
   AskSessionSummary,
   AskTurn,
   MeetingRecord,
@@ -125,6 +127,7 @@ export function VeraChatView({
 
   const [draft, setDraft] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
+  const [recoveredAnswer, setRecoveredAnswer] = useState<(AskPendingAnswer & { sessionId: string }) | null>(null)
   const [busy, setBusy] = useState(false)
   const [statusMsg, setStatusMsg] = useState('')
   const [statusIsError, setStatusIsError] = useState(false)
@@ -170,7 +173,7 @@ export function VeraChatView({
 
   const syncSessionAndList = async (sid: string, seq: number, fallbackTurn?: AskTurn) => {
     const [sess, listRes] = await Promise.all([
-      apiRef.current<{ turns?: AskTurn[]; meeting_id?: string | null }>(
+      apiRef.current<AskSessionDetail>(
         `/live/v2/ask/session/${encodeURIComponent(sid)}`,
       ),
       apiRef.current<{ sessions?: AskSessionSummary[] }>('/live/v2/ask/sessions'),
@@ -196,6 +199,7 @@ export function VeraChatView({
     })
     if (!mountedRef.current || requestSeqRef.current !== seq) return
     awaitingDisplayRef.current = null
+    setRecoveredAnswer(null)
     const normalized: AskTurn = {
       ...displayed,
       turn_id: displayed.turn_id || turnId,
@@ -211,13 +215,14 @@ export function VeraChatView({
   }
 
   const loadSessionWithSeq = async (sid: string, seq: number) => {
-    const data = await apiRef.current<{ session_id: string; meeting_id?: string | null; turns?: AskTurn[] }>(
+    const data = await apiRef.current<AskSessionDetail>(
       `/live/v2/ask/session/${encodeURIComponent(sid)}`,
     )
     if (!mountedRef.current || requestSeqRef.current !== seq) return
     setCurrentSessionId(data.session_id)
     setSessionOriginMeetingId(data.meeting_id ?? null)
     setTurns(data.turns ?? [])
+    setRecoveredAnswer(data.pending_answer ? { ...data.pending_answer, sessionId: sid } : null)
     setScopeMeetingId(data.meeting_id || '')
   }
 
@@ -238,6 +243,28 @@ export function VeraChatView({
       if (mountedRef.current && requestSeqRef.current === seq) {
         setBusyState(false)
       }
+    }
+  }
+
+  const recoverAnswer = async () => {
+    const pending = recoveredAnswer
+    if (!pending || pending.sessionId !== currentSessionId || document.hidden ||
+        !mountedRef.current || busyRef.current) return
+    if (pending.status === 'working') {
+      await openSession(pending.sessionId)
+      return
+    }
+    const seq = ++requestSeqRef.current
+    setBusyState(true)
+    setStatus('')
+    try {
+      await confirmDisplay(pending.sessionId, pending.turn_id, seq)
+    } catch (err) {
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setStatus(err instanceof Error ? err.message : '无法显示这条回答，请检查当前授权后再试。', true)
+      }
+    } finally {
+      if (mountedRef.current && requestSeqRef.current === seq) setBusyState(false)
     }
   }
 
@@ -362,6 +389,7 @@ export function VeraChatView({
     })
     if (!mountedRef.current || requestSeqRef.current !== seq) return null
     setCurrentSessionId(created.session_id)
+    setRecoveredAnswer(null)
     setSessionOriginMeetingId(scopeMeetingId || null)
     return created.session_id
   }
@@ -401,6 +429,7 @@ export function VeraChatView({
       })
       if (!mountedRef.current || requestSeqRef.current !== seq) return
       setCurrentSessionId(null)
+      setRecoveredAnswer(null)
       setSessionOriginMeetingId(null)
       setTurns([])
       const listRes = await apiRef.current<{ sessions?: AskSessionSummary[] }>('/live/v2/ask/sessions')
@@ -459,6 +488,7 @@ export function VeraChatView({
       }
       const res = await apiRef.current<AskTurn>('/live/v2/ask', { method: 'POST', body })
       if (!mountedRef.current || requestSeqRef.current !== seq) return
+      setRecoveredAnswer(null)
       const turnId = res.turn_id || res.id || String(Date.now())
       const normalizedTurn: AskTurn = {
         ...res,
@@ -578,7 +608,14 @@ export function VeraChatView({
                         : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
                     }`}
                   >
-                    <div className="truncate">{s.title || '新对话'}</div>
+                    <div className="truncate">
+                      {s.title || '新对话'}
+                      {s.pending_answer && (
+                        <span className="ml-1 text-[11px] text-[var(--muted)]">
+                          · {s.pending_answer === 'ready' ? '有待查看回答' : '回答生成中'}
+                        </span>
+                      )}
+                    </div>
                     {s.updated_at && (
                       <div className="text-[11px] text-[var(--muted)] mono-num mt-0.5">
                         {formatTime(s.updated_at)}
@@ -649,7 +686,19 @@ export function VeraChatView({
           aria-label="当前会话"
           className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-5"
         >
-          {turns.length === 0 && !pendingQuestion ? (
+          {recoveredAnswer?.sessionId === currentSessionId && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5">
+              <span className="text-[12.5px] text-[var(--muted)]">
+                {recoveredAnswer.status === 'ready'
+                  ? '这条回答已生成。查看时会再次核对会议授权。'
+                  : '这场会话有一条回答正在生成。'}
+              </span>
+              <button type="button" disabled={busy} onClick={() => void recoverAnswer()} className="mac-btn-secondary">
+                {recoveredAnswer.status === 'ready' ? '查看已生成的回答' : '检查回答进度'}
+              </button>
+            </div>
+          )}
+          {turns.length === 0 && !pendingQuestion && !recoveredAnswer ? (
             <div className="max-w-[540px] mx-auto py-16 text-center space-y-2">
               <p className="text-[15px] font-semibold text-[var(--text)]">
                 向 Vera 追问会议结论、历史口径与依据

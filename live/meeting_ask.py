@@ -335,8 +335,24 @@ class MeetingAsk:
         )
         return [json.loads(row[0]) for row in rows]
 
+    def _pending_answer(self, db, principal, saved):
+        # List only process-local receipts, never answer/question content.
+        # No GET can persist an answer or bypass the existing display recheck.
+        session = self.sessions.get(saved["session_id"])
+        if (not session or not session.durable or session.owner != principal["id"]
+                or time.monotonic() - session.touched >= SESSION_TTL):
+            return None
+        turn = next(reversed(session.turns.values()), None)
+        if not turn or turn.shown or turn.state not in {"working", "answered"}:
+            return None
+        sources = {session.origin, turn.scope, turn.source, *turn.source_ids,
+                   *(ref["meeting_id"] for ref in turn.provenance.values())}
+        if any(not self._available_meeting(db, principal, mid) for mid in sources if mid):
+            return None
+        return {"turn_id": turn.id, "status": "ready" if turn.state == "answered" else "working"}
+
     def list_sessions(self, principal):
-        with self.store.read_transaction() as db:
+        with self.lock, self.store.read_transaction() as db:
             project = principal["project_id"]
             self.store._acl(db, principal, project, {"owner"})
             rows = db.execute(
@@ -347,22 +363,28 @@ class MeetingAsk:
             sessions = []
             for row in rows:
                 saved = json.loads(row[0])
-                if not saved.get("sequence"):
+                pending = self._pending_answer(db, principal, saved)
+                if not saved.get("sequence") and not pending:
                     continue
                 title = saved.get("title") or "问 Vera"
-                sessions.append({key: saved[key] for key in ("session_id", "meeting_id", "updated_at")} |
-                                {"title": title})
+                item = {key: saved[key] for key in ("session_id", "meeting_id", "updated_at")} | {"title": title}
+                if pending:
+                    item["pending_answer"] = pending["status"]
+                sessions.append(item)
             return {"sessions": sessions}
 
     def get_session(self, principal, sid):
-        with self.store.read_transaction() as db:
+        with self.lock, self.store.read_transaction() as db:
             saved = self._saved_session(db, principal, sid)
             turns = []
             for record in reversed(self._saved_turns(db, sid)):
                 turn = self._restore_turn(db, principal, record)
                 turns.append({"question": turn.question, "meeting_id": turn.scope,
                               **self._response(turn, include_answer=True)})
-            return {"session_id": sid, "meeting_id": saved["meeting_id"], "turns": turns}
+            response = {"session_id": sid, "meeting_id": saved["meeting_id"], "turns": turns}
+            if pending := self._pending_answer(db, principal, saved):
+                response["pending_answer"] = pending
+            return response
 
     def _restore_turn(self, db, principal, saved):
         turn = AskTurn(saved["question"], id=saved["turn_id"], state=saved["status"], scope=saved["meeting_id"],

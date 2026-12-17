@@ -180,8 +180,21 @@ class AskIntegration(unittest.TestCase):
         sid = self.open_global()
         question = "梧桐验收口径怎么定的？"
         result = self.global_send(sid, question=question)
-        self.assertEqual(self.api("GET", "ask/sessions")["sessions"], [])
+        sessions = self.api("GET", "ask/sessions")["sessions"]
+        self.assertEqual([s["session_id"] for s in sessions], [sid])
+        self.assertEqual(sessions[0]["pending_answer"], "ready")
+        self.assertNotIn(question, json.dumps(sessions, ensure_ascii=False))
+        pending = self.api("GET", f"ask/session/{sid}")
+        self.assertEqual(pending["pending_answer"], {"turn_id": result["turn_id"], "status": "ready"})
+        self.assertEqual(pending["turns"], [])
+        self.assertNotIn(self.old_quote, json.dumps(pending, ensure_ascii=False))
+        self.assertNotIn(self.new_quote, json.dumps(pending, ensure_ascii=False))
+        with self.store.read_transaction() as db:
+            self.assertEqual(self.store._all(db, "wb_ask_turn"), [])
+        self.assertEqual(len(self.provider.calls), 1)
         shown = self.global_show(sid, result)
+        self.assertNotIn("pending_answer", self.api("GET", f"ask/session/{sid}"))
+        self.assertEqual(len(self.provider.calls), 1)
         self.assertEqual({meeting["meeting_id"] for meeting in shown["coverage"]}, {self.old, self.current})
         self.assertIsNone(shown["meeting_id"])
         restarted = create_app(self.root / "state.sqlite", self.config)

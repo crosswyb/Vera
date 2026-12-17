@@ -742,12 +742,25 @@ export interface AskModelProfile {
   default_effort?: string
 }
 
+export interface AskPendingAnswer {
+  turn_id: string
+  status: 'working' | 'ready'
+}
+
+export interface AskSessionDetail {
+  session_id: string
+  meeting_id?: string | null
+  turns?: AskTurn[]
+  pending_answer?: AskPendingAnswer
+}
+
 export interface AskSessionSummary {
   session_id: string
   meeting_id?: string | null
   title?: string
   updated_at?: number
   created_at?: number
+  pending_answer?: AskPendingAnswer['status']
 }
 
 export interface AskCitation {
