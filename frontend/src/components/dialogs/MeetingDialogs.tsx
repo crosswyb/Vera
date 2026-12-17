@@ -139,6 +139,12 @@ function ModelDestination({ recipient }: { recipient?: ModelConsent }) {
   </p>
 }
 
+function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
+  return <p className="break-all text-xs text-[var(--muted)]">
+    {recipient ? `公开检索词接收方：${recipient.name} · ${recipient.base_url}` : '搜索服务未启用或接收方尚未确认。'}
+  </p>
+}
+
 /* 1. Start Meeting Dialog */
 export function StartMeetingDialog({
   open,
@@ -146,6 +152,7 @@ export function StartMeetingDialog({
   onOpenChange,
   settings,
   recipient,
+  searchRecipient,
   nativeAvailable,
   nativeState,
   defaultAudioSource,
@@ -156,6 +163,7 @@ export function StartMeetingDialog({
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
   recipient?: ModelConsent
+  searchRecipient?: ModelConsent
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
@@ -164,6 +172,8 @@ export function StartMeetingDialog({
     dataScope: 'real' | 'synthetic'
     audioSource: AudioSourceKind
     modelRecipient?: string
+    searchRecipient?: string
+    allowSearch: boolean
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => Promise<void>
@@ -173,6 +183,9 @@ export function StartMeetingDialog({
   const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
   const [approved, setApproved] = useState<string>()
   const [exampleResearch, setExampleResearch] = useState(true)
+  const [approvedSearch, setApprovedSearch] = useState<string>()
+  const allowSearch = scope === 'synthetic' ? exampleResearch :
+    Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
   const allowResearch = scope === 'synthetic' ? exampleResearch : Boolean(approved && approved === recipient?.recipient_id)
   const [uploadAgreed, setUploadAgreed] = useState(false)
   const [error, setError] = useState('')
@@ -194,6 +207,7 @@ export function StartMeetingDialog({
       setScope('real')
       setAudioSource(defaultAudioSource)
       setApproved(undefined)
+      setApprovedSearch(undefined)
       setExampleResearch(true)
       setUploadAgreed(false)
       setError('')
@@ -202,6 +216,7 @@ export function StartMeetingDialog({
 
   useEffect(() => {
     setApproved(undefined)
+    setApprovedSearch(undefined)
   }, [recipient?.recipient_id])
 
   // Clear consent whenever speech destination or source changes
@@ -228,6 +243,8 @@ export function StartMeetingDialog({
         audioSource,
         allowResearch,
         modelRecipient: scope === 'real' && allowResearch ? approved : undefined,
+        searchRecipient: scope === 'real' && allowResearch && allowSearch ? approvedSearch : undefined,
+        allowSearch: allowResearch && allowSearch,
         speechScope: needsConsent ? speechScope : null,
       })
       onOpenChange(false)
@@ -279,7 +296,7 @@ export function StartMeetingDialog({
                   <select
                     id="meeting-scope"
                     value={scope}
-                    onChange={(e) => { setApproved(undefined); setScope(e.target.value as 'real' | 'synthetic') }}
+                    onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setScope(e.target.value as 'real' | 'synthetic') }}
                     className="mac-select w-full"
                   >
                     <option value="real">正式会议</option>
@@ -339,13 +356,27 @@ export function StartMeetingDialog({
                   type="checkbox"
                   checked={allowResearch}
                   disabled={scope === 'real' && !recipient}
-                  onChange={(e) => scope === 'synthetic' ? setExampleResearch(e.target.checked)
-                    : setApproved(e.target.checked ? recipient?.recipient_id : undefined)}
+                  onChange={(e) => {
+                    if (scope === 'synthetic') setExampleResearch(e.target.checked)
+                    else {
+                      setApproved(e.target.checked ? recipient?.recipient_id : undefined)
+                      if (!e.target.checked) setApprovedSearch(undefined)
+                    }
+                  }}
                   className="mac-checkbox"
                 />
-                <span>允许本场转写发送到文字模型，自动查证公开资料，会后自动生成纪要</span>
+                <span>允许本场转写发送到文字模型，查证并会后自动生成纪要</span>
               </label>
-              {scope === 'real' && <ModelDestination recipient={recipient} />}
+              {scope === 'real' && <>
+                <ModelDestination recipient={recipient} />
+                <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer">
+                  <input type="checkbox" className="mac-checkbox" checked={allowResearch && allowSearch}
+                    disabled={!allowResearch || !searchRecipient}
+                    onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)} />
+                  <span>允许向搜索服务发送公开检索词并自动查证</span>
+                </label>
+                <SearchDestination recipient={searchRecipient} />
+              </>}
 
               {error && (
                 <p role="alert" className="text-[12.5px] text-[var(--danger)]">
@@ -384,6 +415,7 @@ export function ImportAudioDialog({
   onOpenChange,
   settings,
   recipient,
+  searchRecipient,
   nativeAvailable,
   nativeState,
   retranscribeMeetingId,
@@ -395,6 +427,7 @@ export function ImportAudioDialog({
   onOpenChange: (open: boolean) => void
   settings: ServiceSettingsResponse | null
   recipient?: ModelConsent
+  searchRecipient?: ModelConsent
   nativeAvailable: boolean
   nativeState: NativeState | null
   retranscribeMeetingId?: string | null
@@ -404,6 +437,7 @@ export function ImportAudioDialog({
     fileId: string
     audioDigest: string
     modelRecipient?: string
+    searchRecipient?: string
     allowModel: boolean
     allowSearch: boolean
     speechScope: SpeechUploadScope | null
@@ -414,7 +448,8 @@ export function ImportAudioDialog({
   const [title, setTitle] = useState('')
   const [approved, setApproved] = useState<string>()
   const allowModel = Boolean(approved && approved === recipient?.recipient_id)
-  const [allowSearch, setAllowSearch] = useState(false)
+  const [approvedSearch, setApprovedSearch] = useState<string>()
+  const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
   const [approvedUpload, setApprovedUpload] = useState<string>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -476,7 +511,7 @@ export function ImportAudioDialog({
 
   useEffect(() => {
     setApproved(undefined)
-    setAllowSearch(false)
+    setApprovedSearch(undefined)
   }, [open, audioFile?.id, recipient?.recipient_id, retranscribeMeetingId])
 
   useEffect(() => {
@@ -501,6 +536,7 @@ export function ImportAudioDialog({
         fileId: audioFile.id,
         audioDigest: audioFile.digest,
         modelRecipient: allowModel ? approved : undefined,
+        searchRecipient: allowModel && allowSearch ? approvedSearch : undefined,
         allowModel,
         allowSearch: allowModel && allowSearch,
         speechScope: speechScope.requiresConsent ? speechScope : null,
@@ -612,7 +648,7 @@ export function ImportAudioDialog({
                     disabled={!recipient}
                     onChange={(e) => {
                       setApproved(e.target.checked ? recipient?.recipient_id : undefined)
-                      if (!e.target.checked) setAllowSearch(false)
+                      if (!e.target.checked) setApprovedSearch(undefined)
                     }}
                     className="mac-checkbox"
                   />
@@ -621,14 +657,15 @@ export function ImportAudioDialog({
                 <label className="flex items-center gap-2.5 cursor-pointer select-none">
                   <input
                     type="checkbox"
-                    disabled={!allowModel}
+                    disabled={!allowModel || !searchRecipient}
                     checked={allowModel && allowSearch}
-                    onChange={(e) => setAllowSearch(e.target.checked)}
+                    onChange={(e) => setApprovedSearch(e.target.checked ? searchRecipient?.recipient_id : undefined)}
                     className="mac-checkbox"
                   />
                   <span>允许自动检索公开资料并生成参考回答</span>
                 </label>
                 <ModelDestination recipient={recipient} />
+                <SearchDestination recipient={searchRecipient} />
               </div>}
 
               {error && (
@@ -777,10 +814,12 @@ export function PermissionsDialog({
   onOpenChange,
   initial,
   recipient,
+  searchRecipient,
   synthetic = false,
   onSave,
 }: {
   recipient?: ModelConsent
+  searchRecipient?: ModelConsent
   synthetic?: boolean
   open: boolean
   effectiveTheme?: 'light' | 'dark'
@@ -792,8 +831,11 @@ export function PermissionsDialog({
   const prior = initial.model && !initial.model_recipient_changed && (synthetic || (token && initial.model_recipient === token)) ? token : undefined
   const [approved, setApproved] = useState(prior)
   const model = Boolean(approved && approved === token)
-  const [search, setSearch] = useState(Boolean(prior && initial.search))
-  const [autoSearch, setAutoSearch] = useState(Boolean(prior && initial.auto_search))
+  const searchToken = synthetic ? 'synthetic' : searchRecipient?.recipient_id
+  const priorSearch = prior && initial.search && (synthetic || (searchToken && initial.search_recipient === searchToken)) ? searchToken : undefined
+  const [approvedSearch, setApprovedSearch] = useState(priorSearch)
+  const search = Boolean(approvedSearch && approvedSearch === searchToken)
+  const [autoSearch, setAutoSearch] = useState(Boolean(priorSearch && initial.auto_search))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
@@ -801,11 +843,11 @@ export function PermissionsDialog({
   useEffect(() => {
     if (open) {
       setApproved(prior)
-      setSearch(Boolean(prior && initial.search))
-      setAutoSearch(Boolean(prior && initial.auto_search))
+      setApprovedSearch(priorSearch)
+      setAutoSearch(Boolean(priorSearch && initial.auto_search))
       setError('')
     }
-  }, [open, token, prior, initial.search, initial.auto_search])
+  }, [open, token, prior, searchToken, priorSearch, initial.auto_search])
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -813,7 +855,8 @@ export function PermissionsDialog({
     setError('')
     try {
       await onSave({ model, model_recipient: model && !synthetic ? approved : undefined,
-        search: model && search, auto_search: model && search && autoSearch })
+        search: model && search, search_recipient: model && search && !synthetic ? approvedSearch : undefined,
+        auto_search: model && search && autoSearch })
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : '保存授权失败')
@@ -848,7 +891,7 @@ export function PermissionsDialog({
                   disabled={!token}
                   onChange={(e) => {
                     setApproved(e.target.checked ? token : undefined)
-                    if (!e.target.checked) { setSearch(false); setAutoSearch(false) }
+                    if (!e.target.checked) { setApprovedSearch(undefined); setAutoSearch(false) }
                   }}
                   className="mac-checkbox"
                 />
@@ -859,13 +902,15 @@ export function PermissionsDialog({
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
-                  disabled={!model}
+                  disabled={!model || !searchToken}
                   checked={model && search}
-                  onChange={(e) => { setSearch(e.target.checked); if (!e.target.checked) setAutoSearch(false) }}
+                  onChange={(e) => { setApprovedSearch(e.target.checked ? searchToken : undefined); if (!e.target.checked) setAutoSearch(false) }}
                   className="mac-checkbox"
                 />
                 <span>允许使用搜索服务</span>
               </label>
+              {!synthetic && <SearchDestination recipient={searchRecipient} />}
+              {initial.search_recipient_changed && <p className="text-xs text-[var(--warning)]">旧搜索授权不适用于当前接收方；可保留文字模型授权，搜索需重新勾选。</p>}
               <label className="flex items-center gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"

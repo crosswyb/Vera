@@ -11,7 +11,7 @@ from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, Utterance
 from live.workbench_runtime import TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class M3DetectionPrecisionTest(unittest.TestCase):

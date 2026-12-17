@@ -10,7 +10,7 @@ from unittest.mock import patch
 from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, NewMeeting, NewQuestion, RecordingStart, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class MeetingStorageTest(unittest.TestCase):

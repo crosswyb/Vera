@@ -19,7 +19,7 @@ from live.store import LiveError
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, NewQuestion, Utterance
 from live.workbench_retention import purge
 from live.workbench_runtime import TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class AuditFixTest(unittest.TestCase):

@@ -21,7 +21,7 @@ from live.workbench_contracts import (
     Utterance,
 )
 from live.workbench_runtime import TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class _HttpResponse:

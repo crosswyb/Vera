@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from live.output_validation import OutputValidationError
 from live.source_reader import Researcher
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 GB_TITLE = "GB/T 98765-2024 合成归档规范"

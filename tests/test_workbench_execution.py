@@ -12,7 +12,7 @@ from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import ANSWER_SYSTEM, SUMMARY_SYSTEM, TextModel
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class Response:

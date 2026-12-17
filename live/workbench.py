@@ -502,6 +502,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 base_count = sum(f["state"] == "saved" for f in m.get("base_files", {}).values())
                 audio_count = sum(r["state"] in {"saved", "partial"} for r in m.get("recordings", []))
                 row = dict(m)
+                if principal["role"] != "owner":
+                    row["permissions"] = {k: v for k, v in (m.get("permissions") or {}).items()
+                                          if k not in {"search_recipient", "search_grant_id"}}
                 if isinstance(row.get("summary"), dict) and ("result" in row["summary"] or "result_hash" in row["summary"]):
                     row["summary"] = {k: v for k, v in row["summary"].items() if k not in {"result", "result_hash"}}
                 row["question_count"] = len(qs)
@@ -514,7 +517,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return {"member": principal, "project": self.store._get(db, "project", principal["project_id"]),
                     "meetings": sorted(rows, key=lambda m: m["updated_at"], reverse=True),
                     "materials": sorted(materials, key=lambda d: d["created_at"], reverse=True),
-                    "capabilities": self.capabilities,
+                    "capabilities": self._public_capabilities(principal),
                     "update_readiness": self._update_readiness(meetings, questions.values(), documents)}
 
     def update_readiness(self, principal):
@@ -578,6 +581,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             f'{caps.get("speech_file_provider", "")}:{principal["id"]}:{principal["role"]}"'
         )
 
+    def _public_capabilities(self, principal):
+        # Search target paths and approval tokens are useful only to the owner.
+        return (self.capabilities if principal["role"] == "owner"
+                else {k: v for k, v in self.capabilities.items() if k not in {"search_consent", "search_destination"}})
+
     def _update_readiness(self, meetings, questions, documents):
         reason = ""
         by_id = {m['id']: m for m in meetings}
@@ -614,6 +622,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                  "coordinator_state": "idle", "capture": {"status": "disconnected"}, "generation": 1,
                  "permissions": {**permissions.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}}
             self._bind_model(db, m, permissions, require_recipient)
+            self._bind_search(db, m, permissions, require_recipient)
             m["output_root"] = self.store._get(db, "wb_storage", "default")["output_root"]
             writer = self.writer_for(m)
             m["directory"] = writer.meeting_dir(m)
@@ -897,9 +906,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ).fetchall()
             retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
             permissions = m.get("permissions") or {}
+            if (m["data_scope"] == "real" and permissions.get("search")
+                    and not self.meeting_search_allowed(db, m)):
+                m["permissions"] = permissions = {**permissions, "search": False, "auto_search": False,
+                                                  "search_recipient_changed": True}
             if (m["data_scope"] == "real" and permissions.get("model")
                     and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
                 m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
+            if principal["role"] != "owner":
+                m["permissions"] = {k: v for k, v in (m.get("permissions") or {}).items()
+                                    if k not in {"search_recipient", "search_grant_id"}}
             return {"server_time": time.time(), "meeting": m, "segments": segments,
                     "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
                                         "revision_epoch": m.get('transcript_revision_epoch', 0),
@@ -917,7 +933,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                             "complete": processed == final_total and not recovery and not dismissed,
                                             "held_questions": sum(self._automation_held(m, q) for q in questions)},
                     "activity": activity, "speech_gaps": self._speech_gaps(db, m),
-                    "counts": counts, "capabilities": self.capabilities,
+                    "counts": counts, "capabilities": self._public_capabilities(principal),
                     "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
 
     @staticmethod
@@ -1531,6 +1547,47 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and ask._meeting_allowed(claimed, recipient["recipient_id"])
                     and grant == original.get("model_granted_at", original.get("updated_at")))
 
+    def _bind_search(self, db, meeting, value, require_recipient):
+        if not value.search or meeting["data_scope"] == "synthetic":
+            return
+        ask = getattr(self, "meeting_ask", None)
+        recipient = ask._search_recipient(db) if ask else None
+        require(recipient and (value.search_recipient == recipient["recipient_id"]
+                or (not require_recipient and value.search_recipient is None)),
+                "搜索接收方已变化或未获确认，请刷新后重新确认", 409)
+        meeting["permissions"].update(search_recipient=recipient["recipient_id"], search_grant_id=uid("search-grant"))
+
+    def meeting_search_allowed(self, db, meeting, claimed=None):
+        if not self.capabilities.get("search_enabled"):
+            return False
+        if meeting["data_scope"] == "synthetic":
+            return True
+        ask = getattr(self, "meeting_ask", None)
+        if not ask:
+            return False
+        if db is None:
+            with self.store.read_transaction() as reader:
+                return self.meeting_search_allowed(reader, meeting, claimed)
+        recipient = ask._search_recipient(db)
+        current = meeting.get("permissions") or {}
+        if not (recipient and current.get("search") and current.get("search_recipient") == recipient["recipient_id"]):
+            return False
+        if claimed is None:
+            return True
+        original = claimed.get("permissions") or {}
+        return bool(claimed["id"] == meeting["id"] and original.get("search")
+                    and original.get("search_recipient") == current["search_recipient"]
+                    and original.get("search_grant_id") == current.get("search_grant_id")
+                    and current.get("search_grant_id"))
+
+    def validate_search_request(self, principal, work):
+        with self.store.read_transaction() as db:
+            q, meeting = self._valid_work(db, principal, work)
+            require(self.meeting_model_allowed(db, meeting, work["meeting"])
+                    and self.meeting_search_allowed(db, meeting, work["meeting"])
+                    and not self.blocked_reason(meeting, q, db=db),
+                    "搜索接收方或本场授权已变更，请重新确认", 403)
+
     def permissions(self, principal, mid, value, *, require_recipient=False):
         ask = getattr(self, 'meeting_ask', None)
         with (ask.settings.lock if ask else nullcontext()), self.store.transaction() as db:
@@ -1541,10 +1598,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             previous = m.get("permissions") or {}
             m["permissions"] = {**value.model_dump(), "updated_at": time.time(), "actor_id": principal["id"]}
             self._bind_model(db, m, value, require_recipient)
+            self._bind_search(db, m, value, require_recipient)
+            new_search = m["permissions"].get("search_recipient")
+            changed_search = bool(previous.get("search_recipient") != new_search or previous.get("search") != value.search
+                                  or (new_search and not previous.get("search_grant_id")))
+            if new_search and not changed_search and previous.get("search_grant_id"):
+                m["permissions"]["search_grant_id"] = previous["search_grant_id"]
             changed = m["data_scope"] == "real" and previous.get("model") and (
                 not value.model or previous.get("model_recipient") != m["permissions"].get("model_recipient"))
             if m["data_scope"] == "real" and previous.get("model") and previous.get("updated_at") and not changed:
-                if all(previous.get(key) == flag for key, flag in value.model_dump().items()):
+                if not changed_search and all(previous.get(key) == flag for key, flag in value.model_dump().items()):
                     m["permissions"] = previous
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
@@ -1559,7 +1622,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 automatic_query_revoked = not value.auto_search and q.get("public_query_origin") == "model"
                 if automatic_query_revoked:
                     q.update(public_query="", public_query_origin="")
-                if ((q["state"] == "running" and (not value.model or not value.search or automatic_query_revoked))
+                if ((q["state"] == "running" and (not value.model or automatic_query_revoked
+                        or ((not value.search or changed_search) and (q.get("web_search_requested")
+                             or not (needs_internal_records(q) or is_grounded_explanation(q))))))
                         or (changed and q["state"] in {"running", "queued", "backlog", "candidate", "waiting_dependency"})):
                     self._apply_ephemeral_question(q)
                     self._clear_ephemeral_question(q["id"], mid)
@@ -2306,7 +2371,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if not caps.get("model_enabled"):
             return "模型未启用；可继续本地记录"
         permissions = meeting.get("permissions")
-        search_allowed = permissions.get("search", False) if permissions is not None else meeting["id"] in caps.get("search_meeting_ids", [])
         if not self.meeting_model_allowed(db, meeting):
             return "本会议转写尚未批准发送到当前模型，请重新确认本场授权"
         if (meeting.get("data_scope") == "real" and question and question.get("id")
@@ -2326,8 +2390,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if not caps.get("search_enabled"):
             return "搜索服务尚未配置或批准"
         if meeting["data_scope"] != "synthetic":
-            if not search_allowed:
-                return "本会议尚未批准外部搜索"
+            if not self.meeting_search_allowed(db, meeting):
+                return "本会议尚未批准外部搜索的当前接收方，请重新确认"
             if not question.get("public_query"):
                 if question.get("auto_query_pending") and permissions and permissions.get("auto_search"):
                     return ""
@@ -2468,6 +2532,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._apply_ephemeral_question(q, consume=True)
             if m["data_scope"] == "real":
                 require(self.meeting_model_allowed(db, m, work["meeting"]), "本场查证授权已变更", 409)
+            if m["data_scope"] == "real" and work.get("search_used"):
+                require(self.meeting_search_allowed(db, m, work["meeting"]), "本场搜索授权已变更，未采用结果", 403)
             if verify_memory := work.get("verify_memory"):
                 verify_memory(db, m)
                 require(not self.blocked_reason(m, q, db=db), "本场查证尚未授权", 403)
@@ -3358,6 +3424,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] in RESEARCH_MEETING_STATES and m["generation"] == work["meeting"]["generation"], "协调上下文已失效", 409)
             require(self.meeting_model_allowed(db, m, work["meeting"]), "本场问题识别尚未授权", 403)
             self._refs(db, m, [{"segment_id": s["id"], "revision": s["revision"]} for s in work["segments"]])
+            if m["data_scope"] == "real" and work.get("search_used"):
+                require(self.meeting_search_allowed(db, m, work["meeting"]), "本场搜索授权已变更，未采用结果", 403)
             if verify_memory := work.get("verify_memory"):
                 verify_memory(db, m)
 

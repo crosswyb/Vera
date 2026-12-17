@@ -440,7 +440,29 @@ describe('meeting model consent', () => {
     fireEvent.click(model)
     fireEvent.click(screen.getByText('保存授权'))
     await waitFor(() => expect(onSave).toHaveBeenCalledWith({
-      model: true, search: false, auto_search: false, model_recipient: b.recipient_id,
+      model: true, search: false, auto_search: false, model_recipient: b.recipient_id, search_recipient: undefined,
+    }))
+  })
+
+  it('keeps the approved text model while requiring a new search recipient check', async () => {
+    const search1 = { recipient_id: 'c'.repeat(64), name: '合成搜索', base_url: 'https://search.invalid/a' }
+    const search2 = { ...search1, recipient_id: 'd'.repeat(64), base_url: 'https://search.invalid/b' }
+    const initial = { model: true, model_recipient: a.recipient_id, search: true,
+      search_recipient: search1.recipient_id, auto_search: true }
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    const props = { open: true, onOpenChange: vi.fn(), onSave, initial, recipient: a }
+    const view = render(<PermissionsDialog {...props} searchRecipient={search1} />)
+    const search = screen.getByLabelText('允许使用搜索服务')
+    expect(search).toBeChecked()
+    view.rerender(<PermissionsDialog {...props} searchRecipient={search2} />)
+    expect(screen.getByLabelText('允许转写发送到文字模型')).toBeChecked()
+    expect(search).not.toBeChecked()
+    expect(screen.getByText(/公开检索词接收方：合成搜索.*search.invalid\/b/)).toBeVisible()
+    fireEvent.click(search)
+    fireEvent.click(screen.getByText('保存授权'))
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith({
+      model: true, model_recipient: a.recipient_id, search: true,
+      search_recipient: search2.recipient_id, auto_search: false,
     }))
   })
 

@@ -63,6 +63,16 @@ def credential_endpoint(provider, base_url):
     return [provider, scheme, host, str(port), path]
 
 
+def search_request_endpoint(provider, base_url):
+    """The exact normalized POST target of the production search client."""
+    base_url = normalize_base_url(base_url)
+    if provider == "tavily":
+        return base_url if base_url.endswith("/search") else base_url + "/search"
+    if base_url.endswith("/v1/tools/search"):
+        return base_url
+    return base_url + ("/tools/search" if base_url.endswith("/v1") else "/v1/tools/search")
+
+
 class ModelService(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     provider: Literal["deepseek", "openai_compatible"] = "deepseek"

@@ -15,7 +15,7 @@ from live.model_budget import ModelBudget
 from live.store import GHOST_REFERENCE_TABLES, SCHEMA_USER_VERSION, LiveStore, encode
 from live.workbench_cli import _resolve_env_path, compact_database
 from live.workbench_contracts import NewMeeting, NewQuestion, QuestionAction, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class StorageHygieneTest(unittest.TestCase):

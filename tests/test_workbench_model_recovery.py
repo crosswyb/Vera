@@ -19,7 +19,7 @@ from live.model_transport import retry_after_seconds
 from live.provider_settings import ModelService
 from live.workbench_contracts import Decisions, NewMeeting, Utterance
 from live.workbench_runtime import TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class Response:

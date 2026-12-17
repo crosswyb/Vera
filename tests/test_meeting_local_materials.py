@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 from live.store import LiveStore
 from live.feishu_sync import FeishuSync
 from live.source_reader import Researcher

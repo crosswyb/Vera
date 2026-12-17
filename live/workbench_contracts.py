@@ -14,6 +14,7 @@ class MeetingPermissions(Contract):
     model: bool = False
     model_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
     search: bool = False
+    search_recipient: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
     auto_search: bool = False
 
 

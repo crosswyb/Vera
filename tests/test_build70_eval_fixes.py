@@ -26,7 +26,7 @@ from live.transcript_refiner import (
 )
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, ResearchAnswer, Utterance
 from live.workbench_runtime import COORDINATOR_SYSTEM, SUMMARY_REVIEW_SYSTEM, SUMMARY_SYSTEM, TextModel
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class Build70EvalFixesTest(unittest.TestCase):

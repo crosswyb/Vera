@@ -16,7 +16,7 @@ from live.source_reader import Researcher, read_sources
 from live.store import LiveError
 from live.workbench_contracts import EditQuestion, NewMeeting, NewQuestion, QuestionAction
 from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 QUOTE = "这段合成原文说明工作流按步骤与条件组织任务，部署条件需要另行核对。"

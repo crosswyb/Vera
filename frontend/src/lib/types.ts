@@ -21,6 +21,7 @@ export interface ModelConsent {
 
 export interface CapabilitiesInfo {
   model_consent?: ModelConsent
+  search_consent?: ModelConsent
   reasoning?: boolean
   search?: boolean
   model_enabled?: boolean
@@ -113,6 +114,8 @@ export interface SpeechAuthorizationInfo {
 export interface MeetingPermissions {
   model_recipient?: string
   model_recipient_changed?: boolean
+  search_recipient?: string
+  search_recipient_changed?: boolean
   model: boolean
   search: boolean
   auto_search: boolean

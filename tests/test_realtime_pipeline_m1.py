@@ -12,7 +12,7 @@ from live.provider_settings import ModelService
 from live.source_reader import DeepSeekSearch, Researcher, clean_source_text, quote_catalog, read_sources, select_relevant_quotes
 from live.workbench_contracts import NewMeeting, NewQuestion
 from live.workbench_runtime import TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class _JSONResponse:

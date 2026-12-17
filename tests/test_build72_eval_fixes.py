@@ -23,7 +23,7 @@ from live.workbench_contracts import (
     Utterance,
 )
 from live.workbench_runtime import COORDINATOR_SYSTEM, SUMMARY_REVIEW_SYSTEM
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class Build72EvalFixesTest(unittest.TestCase):

@@ -14,7 +14,7 @@ from live.store import LiveError
 from live.workbench_cli import compact_database
 from live.workbench_contracts import AudioEvent, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class PerformanceOptimizationTest(unittest.TestCase):

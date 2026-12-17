@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 import requests
 
 from live.meeting_references import has_local_material
-from live.provider_settings import loopback_url, normalize_base_url
+from live.provider_settings import loopback_url, search_request_endpoint
 from live.output_validation import OutputValidationError
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.model_transport import ModelSessions, model_http_error
@@ -67,6 +67,9 @@ class SearchHTTP:
     def close(self):
         if hasattr(self, "sessions"):
             self.sessions.close()
+
+    def matches_credential(self, endpoint, key):
+        return bool(key) and self.endpoint == endpoint and self._credential == (endpoint, key)
 
     def request(self, query, payload, *, before_dispatch=None):
         if not isinstance(query, str) or not query.strip() or len(query) > 128:
@@ -144,8 +147,7 @@ class SearchHTTP:
 
 class DeepSeekSearch(SearchHTTP):
     def __init__(self, key, budget, endpoint="https://api.deepseek.com"):
-        endpoint = normalize_base_url(endpoint)
-        self.endpoint = endpoint if endpoint.endswith("/v1/tools/search") else endpoint + ("/tools/search" if endpoint.endswith("/v1") else "/v1/tools/search")
+        self.endpoint = search_request_endpoint("deepseek", endpoint)
         self._credential = (self.endpoint, key)
         self.budget = budget
         self._init_transport()
@@ -162,8 +164,7 @@ class DeepSeekSearch(SearchHTTP):
 
 class TavilySearch(SearchHTTP):
     def __init__(self, key, budget, endpoint="https://api.tavily.com"):
-        endpoint = normalize_base_url(endpoint)
-        self.endpoint = endpoint if endpoint.endswith("/search") else endpoint + "/search"
+        self.endpoint = search_request_endpoint("tavily", endpoint)
         self._credential = (self.endpoint, key)
         self.budget = budget
         self._init_transport()
@@ -699,7 +700,7 @@ class Researcher:
         except Exception:
             pass
 
-    def run(self, meeting, question, stage, *, synthesis_memory=None):
+    def run(self, meeting, question, stage, *, synthesis_memory=None, search_dispatch=None):
         if has_local_material(question):
             raise ValueError("本机资料不可用于联网查证")
         need = question.get('evidence_need')
@@ -774,9 +775,12 @@ class Researcher:
                         and (isinstance(self.search, SearchHTTP) or getattr(self.search, "supports_multi_query", False) is True))
 
         def call_search(q_str):
-            if guard:
-                guard()  # Check each worker, including fallback queries.
-            options = dict(dispatch) if isinstance(self.search, SearchHTTP) else {}
+            # Validate before cache access, then again at the actual prepared POST.
+            # Search authorization is not a side effect of checking the model.
+            search_guard = search_dispatch or guard
+            if search_guard:
+                search_guard()
+            options = {"before_dispatch": search_guard} if search_guard and isinstance(self.search, SearchHTTP) else {}
             if isinstance(self.search, TavilySearch):
                 options["fast"] = fast_search
             return self.search.search(q_str, **options)

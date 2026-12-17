@@ -7,7 +7,7 @@ from pathlib import Path
 from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import Decisions, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class AutomationControlsTest(unittest.TestCase):

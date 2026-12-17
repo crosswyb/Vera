@@ -12,7 +12,7 @@ from live.source_reader import Researcher
 from live.store import LiveError
 from live.workbench_contracts import AudioEvent, Decisions, EditQuestion, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, Utterance
 from live.workbench_runtime import WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class DailyUseTest(unittest.TestCase):

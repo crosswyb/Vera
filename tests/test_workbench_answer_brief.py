@@ -14,7 +14,7 @@ from live.provider_settings import ModelService
 from live.source_reader import Researcher, read_sources, validate_result
 from live.workbench_contracts import AnswerBrief, NewMeeting, NewQuestion, ResearchDraft, SourceRef, Utterance
 from live.workbench_runtime import TextModel
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 QUOTE = "合成原文说明步骤和条件可以组织任务执行，具体部署能力需要另行验证。"

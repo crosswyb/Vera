@@ -36,13 +36,19 @@ class MeetingModelConsent(unittest.TestCase):
     def recipient(self):
         return self.client.get("/live/v2/home", headers=self.headers).get_json()["capabilities"]["model_consent"]["recipient_id"]
 
+    def search_recipient(self):
+        caps = self.client.get("/live/v2/home", headers=self.headers).get_json()["capabilities"]
+        return caps["search_consent"]["recipient_id"]
+
     def create(self, token):
         value = {"title": "合成验证", "data_scope": "real", "permissions": {
-            "model": True, "model_recipient": token, "search": True, "auto_search": True}}
+            "model": True, "model_recipient": token, "search": True, "auto_search": True,
+            "search_recipient": self.search_recipient()}}
         return self.client.post("/live/v2/meetings", headers=self.headers, json=value)
 
     def grant(self, token, *, search=True):
-        value = {"model": True, "model_recipient": token, "search": search, "auto_search": search}
+        value = {"model": True, "model_recipient": token, "search": search, "auto_search": search,
+                 **({"search_recipient": self.search_recipient()} if search else {})}
         return self.client.post(f"/live/v2/meetings/{self.mid}/permissions", headers=self.headers, json=value)
 
     def snapshot(self):
@@ -77,6 +83,61 @@ class MeetingModelConsent(unittest.TestCase):
         self.change()
         self.assertNotEqual(self.recipient(), second)
         self.assertFalse(self.snapshot()["permissions"]["model"])
+        self.send.assert_not_called()
+
+    def test_search_consent_is_explicit_and_independent_of_the_model(self):
+        permissions = {"model": True, "model_recipient": self.original, "search": True, "auto_search": True}
+        kind = f"/live/v2/meetings/{self.mid}/permissions"
+        first = self.search_recipient()
+        self.assertEqual(self.client.post(kind, headers=self.headers, json=permissions).status_code, 409)
+        draft = self.draft()
+        draft["search"].update(provider="tavily", base_url="https://public-search.invalid/team", use_model_key=False,
+                               api_key="new-synthetic-search")
+        self.assertEqual(self.save(draft).status_code, 200)
+        second = self.search_recipient()
+        self.assertNotEqual(second, first)
+        self.assertEqual(self.recipient(), self.original)
+        projected = self.snapshot()["permissions"]
+        self.assertTrue(projected["model"])
+        self.assertTrue(projected["search_recipient_changed"])
+        self.assertFalse(projected["search"])
+        self.assertEqual(self.client.post(kind, headers=self.headers, json={
+            **permissions, "search_recipient": first}).status_code, 409)
+        self.assertEqual(self.wb.blocked_reason(self.snapshot(), {"evidence_need": "public", "public_query": "fixture"}),
+                         "本会议尚未批准外部搜索的当前接收方，请重新确认")
+        self.assertEqual(self.grant(self.original).status_code, 200)
+        self.assertTrue(self.snapshot()["permissions"]["search"])
+        self.assertTrue(self.wb.meeting_search_allowed(None, self.snapshot()))
+        self.send.assert_not_called()
+
+    def test_claimed_search_has_only_the_current_meeting_grant(self):
+        self.wb.question(self.owner, self.mid, NewQuestion(title="合成公开查证",
+            public_query="public fixture", web_search_requested=True))
+        valid = self.wb.claim(self.agent)
+        self.wb.validate_search_request(self.agent, valid)
+        self.assertEqual(self.client.post(f"/live/v2/meetings/{self.mid}/permissions", headers=self.headers,
+            json={"model": True, "model_recipient": self.original, "search": False}).status_code, 200)
+        self.assertTrue(self.snapshot()["permissions"]["model"])
+        self.assertEqual(self.grant(self.original).status_code, 200)
+        with self.assertRaises(LiveError):
+            self.wb.validate_search_request(self.agent, valid)
+        self.send.assert_not_called()
+
+    def test_search_setting_keeps_scope_for_same_target_but_not_disable_then_enable(self):
+        first = self.search_recipient()
+        initial_grant = self.snapshot()["permissions"]["search_grant_id"]
+        draft = self.draft()
+        draft["search"]["base_url"] = "https://api.deepseek.com/v1"
+        self.assertEqual(self.save(draft).status_code, 200)
+        self.assertEqual(self.search_recipient(), first)
+        self.assertEqual(self.grant(self.original).status_code, 200)
+        self.assertEqual(self.snapshot()["permissions"]["search_grant_id"], initial_grant)
+        for enabled in (False, True):
+            draft = self.draft()
+            draft["search"]["enabled"] = enabled
+            self.assertEqual(self.save(draft).status_code, 200)
+        self.assertNotEqual(self.search_recipient(), first)
+        self.assertFalse(self.snapshot()["permissions"]["search"])
         self.send.assert_not_called()
 
     def test_recipient_rotation_survives_restart_and_return_to_original(self):

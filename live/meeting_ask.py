@@ -244,8 +244,35 @@ class MeetingAsk:
         with self.settings.lock:
             with self.store.transaction() as db:
                 recipient = self._recipient(db)
+                search_recipient = self._search_recipient(db, allow_write=True)
             # Publish this as one immutable unit: never pair the old token with a new address.
             self.wb.capabilities["model_consent"] = recipient
+            self.wb.capabilities["search_consent"] = search_recipient
+
+    def _search_recipient(self, db, *, allow_write=False):
+        """Track the active search account without storing its credential in a meeting."""
+        from live.provider_settings import credential_endpoint, search_request_endpoint
+
+        config = self.settings.current
+        search = config.search
+        key = search.key(config.model)
+        endpoint = search_request_endpoint(search.provider, search.base_url)
+        enabled = bool(search.enabled and key)
+        # Key rotation, disable/enable and A→B→A are distinct approval epochs.
+        identity = json.dumps([credential_endpoint(search.provider, endpoint), key, enabled])
+        fingerprint = hmac.new(self.recipient_key, ("search:" + identity).encode(), hashlib.sha256).hexdigest()
+        row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='active_search_recipient'").fetchone()
+        binding = json.loads(row[0]) if row else {}
+        if binding.get("fingerprint") != fingerprint:
+            if not allow_write:
+                return None
+            binding = {"fingerprint": fingerprint, "recipient_id": secrets.token_hex(32)}
+            self.store._put(db, "wb_history_private", "active_search_recipient", binding)
+        if not enabled:
+            return None
+        return {"recipient_id": binding["recipient_id"],
+                "name": "Tavily" if search.provider == "tavily" else "DeepSeek Search",
+                "base_url": endpoint}
 
     def _owned_meeting(self, db, principal, mid):
         m = self.evidence.check_meeting(db, principal, mid)

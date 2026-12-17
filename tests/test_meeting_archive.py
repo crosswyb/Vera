@@ -15,7 +15,7 @@ from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish
     RecordingStart, TranscriptCorrection, Utterance)
 from live.workbench_retention import purge
 from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class MeetingArchiveTest(unittest.TestCase):

@@ -13,7 +13,7 @@ from live.provider_settings import ModelService
 from live.source_reader import Researcher, read_sources
 from live.workbench_contracts import NewMeeting, NewQuestion, ResearchAnswer
 from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 QUOTE = "A `SessionStart` hook reloads the saved instructions after compaction."

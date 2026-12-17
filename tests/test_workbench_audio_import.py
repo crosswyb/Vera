@@ -13,7 +13,7 @@ from live.store import LiveError
 from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, Decisions, MeetingPermissions, NewMeeting, NewQuestion, TranscriptCorrection
 from live.workbench_retention import purge
 from live.workbench_runtime import WorkbenchRuntime
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class AudioImportTest(unittest.TestCase):

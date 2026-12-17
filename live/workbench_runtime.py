@@ -37,9 +37,9 @@ from live.memory_learning_quality import (
     TOPIC_EVIDENCE_SYSTEM, TOPIC_REVIEW_SYSTEM, contains_credential_instruction,
 )
 from live.memory_preferences import MemoryPreferences, folded, mentions
-from live.provider_settings import from_environment
+from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
-from live.source_reader import DeepSeekSearch, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, TavilySearch, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
+from live.source_reader import DeepSeekSearch, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, TavilySearch, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
 from live.store import LiveError, require
 from live.workbench_contracts import (
     AnalysisItem, AnalysisSection, AnswerBrief, AnswerPoint, CitationChoice, Decisions,
@@ -2055,6 +2055,7 @@ class WorkbenchRuntime:
     def _research(self, actor, work, researcher=None):
         current_stage = "searching"
         memory_handed_off = False
+        search_authorized = threading.Event()
         synthesis_options = {}
         try:
             engine = self.demo_researcher if work["meeting"]["mode"] == "demo" else (researcher or self.researcher)
@@ -2075,7 +2076,14 @@ class WorkbenchRuntime:
                         return
                     if kind == "model_delta":
                         details = {**details, "draft": ""}
-                self.wb.progress(actor, work, kind, details)
+                if search_authorized.is_set():
+                    # Even incremental results must not publish once the
+                    # search destination or the meeting's grant has changed.
+                    with self.wb.provider_settings.lock:
+                        self.wb.validate_search_request(actor, work)
+                        self.wb.progress(actor, work, kind, details)
+                else:
+                    self.wb.progress(actor, work, kind, details)
             # Keep the existing three-argument researcher contract compatible.
             stage.progress = progress
             if (isinstance(engine, Researcher) and isinstance(engine.model, TextModel)
@@ -2084,8 +2092,26 @@ class WorkbenchRuntime:
                     with self.wb.provider_settings.lock:
                         self._check_meeting_client(engine.model, work)
                         self.wb.progress(actor, work, "model_dispatch_check", {})
+                        if search_authorized.is_set():
+                            self.wb.validate_search_request(actor, work)
                 check_research()
                 stage.before_dispatch = check_research
+
+                def authorize_search():
+                    with self.wb.provider_settings.lock:
+                        self._check_meeting_client(engine.model, work)
+                        config = self.wb.provider_settings.current
+                        current = config.search
+                        # Only the immutable client whose actual target/account is
+                        # still configured may use the meeting's live permission.
+                        if isinstance(engine.search, SearchHTTP):
+                            require(current.enabled and engine.search.matches_credential(
+                                search_request_endpoint(current.provider, current.base_url),
+                                current.key(config.model)),
+                                "搜索接收方已变更，请重新确认", 403)
+                        self.wb.validate_search_request(actor, work)
+                        search_authorized.set()
+                synthesis_options["search_dispatch"] = authorize_search
             if is_grounded_explanation(work['question']):
                 stage('synthesizing')
             else:
@@ -2143,10 +2169,15 @@ class WorkbenchRuntime:
                         synthesis_options["synthesis_memory"] = (hints, authorize_hints)
             result = engine.run(work["meeting"], work["question"], stage, **synthesis_options)
             if not self.stop_event.is_set():
-                if memory_handed_off:
+                if memory_handed_off or search_authorized.is_set():
                     with self.wb.provider_settings.lock:
-                        self._check_memory_recipient(engine.model, enriched)
-                        self.wb.finish(actor, enriched, result)
+                        final_work = enriched if memory_handed_off else work
+                        if memory_handed_off:
+                            self._check_memory_recipient(engine.model, enriched)
+                        if search_authorized.is_set():
+                            authorize_search()
+                            final_work = {**final_work, "search_used": True}
+                        self.wb.finish(actor, final_work, result)
                 else:
                     self.wb.finish(actor, work, result)
         except MemoryContextChanged:

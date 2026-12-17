@@ -1579,6 +1579,8 @@ export function App() {
     dataScope: 'real' | 'synthetic'
     audioSource: AudioSourceKind
     modelRecipient?: string
+    searchRecipient?: string
+    allowSearch?: boolean
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => {
@@ -1590,9 +1592,10 @@ export function App() {
         input_kind: 'live',
         permissions: {
           model_recipient: opts.modelRecipient,
+          search_recipient: opts.searchRecipient,
           model: opts.allowResearch,
-          search: opts.allowResearch,
-          auto_search: opts.allowResearch,
+          search: Boolean(opts.allowSearch),
+          auto_search: Boolean(opts.allowSearch),
         },
       },
     })
@@ -1621,6 +1624,7 @@ export function App() {
     fileId: string
     audioDigest: string
     modelRecipient?: string
+    searchRecipient?: string
     allowModel: boolean
     allowSearch: boolean
     speechScope: SpeechUploadScope | null
@@ -1664,6 +1668,7 @@ export function App() {
         method: 'POST',
         body: {
           model_recipient: opts.modelRecipient,
+          search_recipient: opts.searchRecipient,
           model: opts.allowModel,
           search: opts.allowSearch,
           auto_search: opts.allowSearch,
@@ -1701,6 +1706,7 @@ export function App() {
         input_kind: 'audio_file',
         permissions: {
           model_recipient: opts.modelRecipient,
+          search_recipient: opts.searchRecipient,
           model: opts.allowModel,
           search: opts.allowSearch,
           auto_search: opts.allowSearch,
@@ -2505,6 +2511,7 @@ export function App() {
       <StartMeetingDialog
         open={newMeetingOpen}
         recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
+        searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
         effectiveTheme={effectiveTheme}
         onOpenChange={setNewMeetingOpen}
         settings={serviceSettings}
@@ -2517,6 +2524,7 @@ export function App() {
       <ImportAudioDialog
         open={importOpen}
         recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
+        searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => {
           setImportOpen(open)
@@ -2547,6 +2555,7 @@ export function App() {
         key={activeMeetingId}
         open={!!activeSnapshot && permissionTarget === activeMeetingId}
         recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
+        searchRecipient={activeSnapshot?.capabilities?.search_enabled ? activeSnapshot.capabilities.search_consent : undefined}
         synthetic={activeSnapshot?.meeting.data_scope === 'synthetic'}
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => setPermissionTarget(open ? activeMeetingId : null)}
