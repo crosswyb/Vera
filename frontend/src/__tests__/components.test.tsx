@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
+import { MeetingLearning } from '../components/meeting/MeetingLearning'
 import { MeetingFilesPane } from '../components/meeting/MeetingFilesPane'
 import { Sidebar } from '../components/layout/Sidebar'
 import { DossierPane } from '../components/meeting/DossierPane'
@@ -3920,10 +3921,58 @@ describe('Build 77 exception-path regressions', () => {
     render(<BusinessMemoryConfirmDialog open mode={{ kind: 'backfill' }}
       snapshot={snapshot as never} api={api} onClose={vi.fn()} onUpdated={vi.fn()} />)
     expect(screen.getByRole('checkbox', { name: /追加纪要/ })).not.toBeChecked()
+    const meeting = screen.getByRole('checkbox', { name: '合成会议' })
+    expect(meeting).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    expect(api).not.toHaveBeenCalled()
+    fireEvent.click(meeting)
     fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
     await waitFor(() => expect(api).toHaveBeenCalledWith('/live/v2/settings/business-memory/backfill', {
       method: 'POST', body: { recipient_id: 'public-fixture', meeting_ids: ['synthetic-1'] },
     }))
+  })
+
+  it('does not use historical suggestions or a previous recipient selection as backfill consent', async () => {
+    const base = { enabled: true, reauth_candidate_ids: ['synthetic-old'],
+      meetings: [{ meeting_id: 'synthetic-old', title: '合成往期会议' }] }
+    const first = { ...base, recipient: { recipient_id: 'old-fixture', name: '旧模型' } }
+    const next = { ...base, recipient: { recipient_id: 'new-fixture', name: '新模型', base_url: 'https://current.invalid/v1' } }
+    const api = vi.fn().mockResolvedValue(next)
+    const props = { open: true, mode: { kind: 'enable' } as const, api, onClose: vi.fn(), onUpdated: vi.fn() }
+    const view = render(<BusinessMemoryConfirmDialog {...props} snapshot={first as never} />)
+    expect(screen.getByRole('checkbox', { name: '合成往期会议' })).not.toBeChecked()
+    fireEvent.click(screen.getByRole('checkbox', { name: '合成往期会议' }))
+    view.rerender(<BusinessMemoryConfirmDialog {...props} snapshot={next as never} />)
+    expect(screen.getByText('https://current.invalid/v1')).toBeVisible()
+    expect(screen.getByRole('checkbox', { name: /追加学习纪要/ })).not.toBeChecked()
+    expect(screen.getByRole('checkbox', { name: '合成往期会议' })).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(props.onUpdated).toHaveBeenCalledOnce())
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][1].body.recipient_id).toBe('new-fixture')
+  })
+
+  it.each([false, true])('shows current-scope restart without replaying anything before confirmation (new grant: %s)', async (newGrant) => {
+    const api = vi.fn().mockResolvedValueOnce({
+      state: 'outcome_unknown', source_changed: true, restart_required: true, requires_source_authorization: newGrant,
+      retry_token: 'b'.repeat(64), recipient_name: '合成当前服务', recipient_interface: 'https://current.invalid',
+      uses_archive: !newGrant,
+    }).mockResolvedValueOnce({ state: 'done', published: 1 })
+    render(<MeetingLearning api={api} meetingId="fixture" />)
+    fireEvent.click(await screen.findByRole('button', { name: '核对当前学习范围' }))
+    expect(screen.getByText(/从头学习，不使用上次未完成的内容/)).toBeVisible()
+    expect(screen.getByText(/current.invalid/)).toBeVisible()
+    expect(Boolean(screen.queryByText(/纪要线索、人工修订和查证引文/))).toBe(!newGrant)
+    const confirm = screen.getByRole('button', { name: '确认重新学习' })
+    expect(confirm).toBeDisabled()
+    expect(api).toHaveBeenCalledTimes(1)
+    if (newGrant) expect(screen.getByText(/取消排除没有授权发送/)).toBeVisible()
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意/ }))
+    fireEvent.click(confirm)
+    await screen.findByText(/本轮关联 1 条记忆/)
+    expect(api).toHaveBeenLastCalledWith('/live/v2/meetings/fixture/memory-learning/retry',
+      expect.objectContaining({ method: 'POST', body: { confirm_resend: true, retry_token: 'b'.repeat(64) } }))
+    expect(api).toHaveBeenCalledTimes(2)
   })
 
   it.each([

@@ -30,10 +30,13 @@ export function BusinessMemoryConfirmDialog({
   onUpdated: (next: BusinessMemorySnapshot, message?: string) => void
 }) {
   const [learnFuture, setLearnFuture] = useState(true)
-  const [allowArchive, setAllowArchive] = useState(true)
+  const [allowArchive, setAllowArchive] = useState(false)
   const [allowHistoryAsk, setAllowHistoryAsk] = useState(true)
   const [search, setSearch] = useState('')
-  const [selectedIds, setSelectedIds] = useState<string[]>([])
+  const recipientId = snapshot?.recipient?.recipient_id || snapshot?.recipient?.id || ''
+  const [selection, setSelection] = useState<{ recipientId: string; ids: string[] }>({ recipientId: '', ids: [] })
+  const selectedIds = selection.recipientId === recipientId ? selection.ids : []
+  const setSelectedIds = (ids: string[]) => setSelection({ recipientId, ids })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
@@ -43,19 +46,15 @@ export function BusinessMemoryConfirmDialog({
   useEffect(() => {
     if (open) {
       setLearnFuture(true)
-      setAllowArchive(mode?.kind === 'enable')
+      setAllowArchive(false)
       setAllowHistoryAsk(true)
       setSearch('')
-      const candidateSet = new Set(candidateMeetings.map((m) => m.meeting_id))
-      const reauthIds = (snapshot?.reauth_candidate_ids ?? []).filter((id) => candidateSet.has(id))
-      setSelectedIds(
-        mode?.kind === 'backfill'
-          ? candidateMeetings.slice(0, 5).map((m) => m.meeting_id)
-          : reauthIds,
-      )
+      // The main consent switch and choosing historical content are separate.
+      // Never send old meetings to a new recipient based on pre-selected rows.
+      setSelection({ recipientId, ids: [] })
       setError('')
     }
-  }, [open, mode?.kind])
+  }, [open, mode?.kind, recipientId])
 
   const filtered = candidateMeetings.filter(
     (m) => !search.trim() || m.title.toLowerCase().includes(search.trim().toLowerCase()),
@@ -66,13 +65,12 @@ export function BusinessMemoryConfirmDialog({
     .reduce((sum, m) => sum + (m.words ?? m.transcript_chars ?? 0), 0)
 
   const toggleId = (id: string) => {
-    setSelectedIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))
+    setSelectedIds(selectedIds.includes(id) ? selectedIds.filter((x) => x !== id) : [...selectedIds, id])
   }
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!snapshot || !mode || busy) return
-    const recipientId = snapshot.recipient?.recipient_id || snapshot.recipient?.id || ''
     setBusy(true)
     setError('')
     try {
@@ -152,6 +150,7 @@ export function BusinessMemoryConfirmDialog({
                 </GlassDialogTitle>
                 <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
                   接收模型服务：{snapshot?.recipient?.label || snapshot?.recipient?.name || '当前已配置文字模型'}
+                  {snapshot?.recipient?.base_url && <span className="block break-all">{snapshot.recipient.base_url}</span>}
                 </GlassDialogDescription>
               </div>
               <button
@@ -183,7 +182,7 @@ export function BusinessMemoryConfirmDialog({
                       onChange={(e) => setAllowArchive(e.target.checked)}
                       className="mac-checkbox"
                     />
-                    <span>同时学习纪要（含人工修订）和查证结果</span>
+                    <span>追加学习纪要（含人工修订）和查证结果；未勾选不撤销同一模型已有授权。</span>
                   </label>
                   <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
                     <input
@@ -207,6 +206,7 @@ export function BusinessMemoryConfirmDialog({
 
               {candidateMeetings.length > 0 && (
                 <div className="space-y-2">
+                  <p className="text-[12px] text-[var(--muted)]">只会向当前模型提交您主动选中的往期会议，未选择则不补学。</p>
                   <div className="flex items-center justify-between gap-2 text-[12px]">
                     <span className="font-medium text-[var(--text)]">选择往期会议</span>
                     <div className="flex items-center gap-2.5 text-[var(--accent-ink)]">

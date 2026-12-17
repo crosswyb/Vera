@@ -21,9 +21,13 @@ type Receipt = {
   state: keyof typeof labels
   published?: number
   initial_failure?: 'outcome_unknown' | 'failed'
+  previous_attempt_outcome?: 'outcome_unknown' | 'failed'
+  previous_recipient_outcome?: 'outcome_unknown' | 'failed'
   paused?: boolean
   source_changed?: boolean
   authorization_changed?: boolean
+  restart_required?: boolean
+  requires_source_authorization?: boolean
   retry_token?: string
   recipient_name?: string
   recipient_interface?: string
@@ -91,6 +95,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
   if (!receipt && !error) return null
   const retry = receipt?.recipient_interface && typeof receipt.uses_archive === 'boolean'
     ? receipt.retry_token : undefined
+  const restart = Boolean(retry && receipt?.restart_required)
   const warning = error || receipt?.state === 'failed' || receipt?.state === 'outcome_unknown'
   const button = 'mac-btn-secondary !h-7 !px-3 text-[12px] shrink-0'
   return (
@@ -101,26 +106,38 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
           : error || (receipt && labels[receipt.state])}
         {receipt?.state === 'done' && typeof receipt.published === 'number' && `，本轮关联 ${receipt.published} 条记忆`}
         {receipt?.initial_failure && (receipt.initial_failure === 'outcome_unknown' ? '（首次自动学习结果未确认）' : '（首次自动学习失败）')}
+        {receipt?.previous_attempt_outcome && (receipt.previous_attempt_outcome === 'outcome_unknown'
+          ? '（上一轮学习结果未确认）' : '（上一轮学习失败）')}
+        {receipt?.previous_recipient_outcome && (receipt.previous_recipient_outcome === 'outcome_unknown'
+          ? '（旧接收方结果未确认）' : '（旧接收方学习失败）')}
         {receipt?.paused && '，请先在设置中恢复学习队列'}
         {receipt?.authorization_changed && '，之前确认的重试已停止，请重新核对授权'}
-        {receipt?.source_changed && '，学习依据已变化，请在记忆设置中核对'}
+        {receipt?.source_changed && (restart
+          ? '，学习依据已变化，可核对当前范围后重新学习'
+          : '，学习依据已变化，请在记忆设置中核对')}
+        {receipt?.requires_source_authorization && '，取消排除没有授权发送本场资料'}
       </span>
       {retry && receipt && confirm ? (
         <>
           <span className="w-full text-[var(--text)] break-all">
-            {receipt.state === 'outcome_unknown' && '上次结果未确认，'}重试将重新向已授权的「{receipt.recipient_name}」接口 {receipt.recipient_interface} 发送本场日期、已授权的转写
+            {receipt.state === 'outcome_unknown' && '上次结果未确认。'}
+            {restart && '将按当前范围从头学习，不使用上次未完成的内容。'}
+            {receipt.requires_source_authorization
+              ? '本次确认才会向'
+              : '将重新向已授权的'}「{receipt.recipient_name}」接口 {receipt.recipient_interface} 发送本场日期、
+            {receipt.requires_source_authorization ? '当前范围内的转写' : '已授权的转写'}
             {receipt.uses_archive && '、纪要线索、人工修订和查证引文'}，不重新生成纪要。
           </span>
           <label className="inline-flex items-center gap-1.5 text-[var(--text)]">
             <input type="checkbox" checked={agreed} onChange={e => setAgreed(e.target.checked)} />
-            我同意向上述接口重新发送本场列明的内容
+            {receipt.requires_source_authorization ? '我同意授权上述接口接收本场列明的内容' : '我同意向上述接口重新发送本场列明的内容'}
           </label>
           <button type="button" className={button} onClick={() => { setConfirm(false); setAgreed(false) }}>取消</button>
-          <button type="button" className={button} disabled={busy || !agreed} onClick={() => agreed && void request(retry)}>确认重试</button>
+          <button type="button" className={button} disabled={busy || !agreed} onClick={() => agreed && void request(retry)}>{restart ? '确认重新学习' : '确认重试'}</button>
         </>
       ) : (
         <>
-          {retry && <button type="button" className={button} disabled={busy} onClick={() => setConfirm(true)}>重试本场学习</button>}
+          {retry && <button type="button" className={button} disabled={busy} onClick={() => setConfirm(true)}>{restart ? '核对当前学习范围' : '重试本场学习'}</button>}
           <button type="button" className="text-[var(--accent-ink)] text-xs" disabled={busy} onClick={() => void request()}>刷新学习状态</button>
         </>
       )}
