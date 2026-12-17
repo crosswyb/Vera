@@ -17,6 +17,11 @@ function safeFeishuUrl(value?: string | null): string | null {
   return url.href
 }
 
+function accountScope(status: FeishuStatusPayload | null) {
+  // This is only an observable UI scope, not a substitute for the server's pinned account validation.
+  return status ? JSON.stringify([Boolean(status.authorized), status.user_name || '']) : null
+}
+
 export function FeishuSettingsTab({
   api,
 }: {
@@ -32,7 +37,32 @@ export function FeishuSettingsTab({
   const [chats, setChats] = useState<Array<{ id: string; name: string }>>([])
   const [chatId, setChatId] = useState('')
   const [authUrl, setAuthUrl] = useState('')
-  const [dirty, setDirty] = useState(false)
+  const [draftBasis, setDraftBasis] = useState<{
+    settings: FeishuSettingsPayload['settings']; account: string | null
+  } | null>(null)
+  const [accountChanged, setAccountChanged] = useState(false)
+  const [refreshUnverified, setRefreshUnverified] = useState(false)
+  const dirty = draftBasis !== null
+  const draftConflict = dirty && (
+    accountChanged || refreshUnverified ||
+    draftBasis.settings.revision !== payload?.settings.revision ||
+    Boolean(draftBasis.settings.needs_confirmation) !== Boolean(payload?.settings.needs_confirmation) ||
+    draftBasis.account !== accountScope(status)
+  )
+  const markDirty = () => {
+    if (payload) setDraftBasis((basis) => basis ?? { settings: payload.settings, account: accountScope(status) })
+  }
+  const hydrateForm = (saved: FeishuSettingsPayload['settings']) => {
+    setEnabled(Boolean(saved.enabled))
+    setFolder('')
+    setFolderName(saved.folder_name || '')
+    setDelivery(saved.chat_id ? 'chat' : 'folder')
+    setChatQuery('')
+    setChatId(saved.chat_id || '')
+    setChats(saved.chat_id ? [{ id: saved.chat_id, name: saved.chat_name || saved.chat_id }] : [])
+    setDraftBasis(null)
+    setAccountChanged(false)
+  }
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
 
@@ -47,7 +77,7 @@ export function FeishuSettingsTab({
   }
 
   const review = async (id: string, action: 'preview' | 'dismiss' | 'confirm') => {
-    if (action === 'confirm' && (!approved || preview?.id !== id)) return
+    if (busy || dirty || (action === 'confirm' && (!approved || preview?.id !== id))) return
     setBusy(true)
     resetReview()
     try {
@@ -98,7 +128,7 @@ export function FeishuSettingsTab({
     }
   }
 
-  const load = async () => {
+  const load = async (discardDraft = false) => {
     resetReview()
     setOffset(0)
     setBusy(true)
@@ -107,20 +137,13 @@ export function FeishuSettingsTab({
         api<FeishuSettingsPayload>('/live/v2/feishu/settings'),
         api<FeishuStatusPayload>('/live/v2/feishu/status'),
       ])
+      setRefreshUnverified(cfgRes.status !== 'fulfilled' || stRes.status !== 'fulfilled')
       if (cfgRes.status === 'fulfilled') {
         setPayload(cfgRes.value)
-        const s = cfgRes.value.settings
-        setEnabled(Boolean(s.enabled))
-        setFolder('')
-        setFolderName(s.folder_name || '')
-        setDelivery(s.chat_id ? 'chat' : 'folder')
-        setChatId(s.chat_id || '')
-        if (s.chat_id) {
-          setChats([{ id: s.chat_id, name: s.chat_name || s.chat_id }])
-        }
-        setDirty(false)
+        if (!dirty || discardDraft) hydrateForm(cfgRes.value.settings)
       }
       if (stRes.status === 'fulfilled') {
+        if (draftBasis && !discardDraft && draftBasis.account !== accountScope(stRes.value)) setAccountChanged(true)
         setStatus(stRes.value)
         if (stRes.value.authorized) setAuthUrl('')
       }
@@ -136,9 +159,10 @@ export function FeishuSettingsTab({
     void load()
   }, [])
 
-  const folderValue = folder.trim() || payload?.settings.folder_token || ''
+  const folderValue = folder.trim() || (draftBasis ? draftBasis.settings.folder_token : payload?.settings.folder_token) || ''
 
   const handleConnect = async () => {
+    if (dirty) setAccountChanged(true)
     resetReview()
     setBusy(true)
     setFeedback('正在准备飞书授权…')
@@ -159,6 +183,7 @@ export function FeishuSettingsTab({
   }
 
   const handlePollAuth = async () => {
+    if (dirty) setAccountChanged(true)
     resetReview()
     setBusy(true)
     try {
@@ -182,7 +207,7 @@ export function FeishuSettingsTab({
   }
 
   const handleCheckFolder = async () => {
-    if (!folderValue) return
+    if (!folderValue || draftConflict || !status?.authorized) return
     setBusy(true)
     try {
       const res = await api<{ name?: string }>('/live/v2/feishu/folder', {
@@ -199,17 +224,19 @@ export function FeishuSettingsTab({
   }
 
   const handleSearchChats = async () => {
-    if (!chatQuery.trim()) return
+    if (!chatQuery.trim() || draftConflict || !status?.authorized) return
     setBusy(true)
     try {
       const res = await api<{ items?: Array<{ id: string; name: string }> }>('/live/v2/feishu/chats', {
         method: 'POST',
         body: { query: chatQuery.trim() },
       })
+      // A new explicit search still requires a visible recipient selection.
+      // Only a status refresh is non-destructive.
       setChats(res.items ?? [])
       if (chatId && !res.items?.some((chat) => chat.id === chatId)) {
         setChatId('')
-        setDirty(true)
+        markDirty()
       }
       setFeedback(res.items?.length ? '从下拉框选择接收通知的群聊。' : '未找到匹配的群聊。')
     } catch (err) {
@@ -221,7 +248,8 @@ export function FeishuSettingsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!payload) return
+    if (!payload || busy || draftConflict || (!dirty && !payload.settings.needs_confirmation) ||
+        (enabled && !status?.authorized)) return
     setBusy(true)
     try {
       const selectedChat = chats.find((c) => c.id === chatId)
@@ -232,7 +260,7 @@ export function FeishuSettingsTab({
       const res = await api<FeishuSettingsPayload>('/live/v2/feishu/settings', {
         method: 'PUT',
         body: {
-          revision: payload.settings.revision,
+          revision: draftBasis?.settings.revision ?? payload.settings.revision,
           enabled,
           folder: folderValue,
           chat_id: delivery === 'chat' ? chatId : '',
@@ -240,13 +268,9 @@ export function FeishuSettingsTab({
         },
       })
       setPayload(res)
-      setFolder('')
-      setFolderName(res.settings.folder_name || '')
-      setChatId(res.settings.chat_id || '')
-      setChats(res.settings.chat_id ? [{ id: res.settings.chat_id, name: res.settings.chat_name || res.settings.chat_id }] : [])
+      hydrateForm(res.settings)
       resetReview()
       setOffset(0)
-      setDirty(false)
       setFeedback('飞书同步设置已保存。')
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '保存飞书设置失败')
@@ -269,6 +293,7 @@ export function FeishuSettingsTab({
   }
 
   const handleRetryJob = async (jobId: string, confirmUnknown = false) => {
+    if (draftConflict || busy) return
     setBusy(true)
     try {
       const res = await api<FeishuSettingsPayload>(
@@ -368,6 +393,17 @@ export function FeishuSettingsTab({
         </p>
       )}
 
+      {dirty && (
+        <div className="flex flex-wrap items-center gap-2">
+          <p role="status" className="text-[13px] text-[var(--warning)]">
+            {draftConflict ? '飞书设置或账号状态已变化，草稿仍保留。请核对并重新填写后再保存。' : '未保存的飞书设置仍保留在本页。'}
+          </p>
+          <button type="button" disabled={busy} onClick={() => void load(true)} className="mac-btn-secondary">
+            放弃草稿并重新载入
+          </button>
+        </div>
+      )}
+
       {/* Sync form */}
       <form onChange={resetReview} id="feishu-form" onSubmit={handleSave} className="space-y-4">
         <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
@@ -378,7 +414,7 @@ export function FeishuSettingsTab({
             checked={enabled}
             onChange={(e) => {
               setEnabled(e.target.checked)
-              setDirty(true)
+              markDirty()
             }}
           />
           启用飞书同步，自动发送明确提出的公开查证结果
@@ -398,7 +434,7 @@ export function FeishuSettingsTab({
               value={folder}
               onChange={(e) => {
                 setFolder(e.target.value)
-                setDirty(true)
+                markDirty()
               }}
               placeholder={
                 payload?.settings.folder_token ? '粘贴新链接以更换文件夹' : '粘贴飞书云空间文件夹链接'
@@ -407,7 +443,7 @@ export function FeishuSettingsTab({
             />
             <button
               type="button"
-              disabled={busy || !enabled || !status?.authorized || !folderValue}
+              disabled={busy || draftConflict || !enabled || !status?.authorized || !folderValue}
               onClick={() => void handleCheckFolder()}
               className="mac-btn-secondary !h-[36px] shrink-0"
             >
@@ -429,7 +465,7 @@ export function FeishuSettingsTab({
             value={delivery}
             onChange={(e) => {
               setDelivery(e.target.value as 'folder' | 'chat')
-              setDirty(true)
+              markDirty()
             }}
             className="vera-select w-full max-w-xs"
           >
@@ -456,7 +492,7 @@ export function FeishuSettingsTab({
               />
               <button
                 type="button"
-                disabled={busy || !enabled || !status?.authorized || !chatQuery.trim()}
+                disabled={busy || draftConflict || !enabled || !status?.authorized || !chatQuery.trim()}
                 onClick={() => void handleSearchChats()}
                 className="mac-btn-secondary !h-[36px] shrink-0"
               >
@@ -468,7 +504,7 @@ export function FeishuSettingsTab({
               value={chatId}
               onChange={(e) => {
                 setChatId(e.target.value)
-                setDirty(true)
+                markDirty()
               }}
               className="vera-select w-full"
             >
@@ -485,7 +521,7 @@ export function FeishuSettingsTab({
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="submit"
-            disabled={busy || !payload || (!dirty && !needsConfirmation) || (enabled && delivery === 'chat' && !chatId)}
+            disabled={busy || draftConflict || !payload || (enabled && !status?.authorized) || (!dirty && !needsConfirmation) || (enabled && delivery === 'chat' && !chatId)}
             className="mac-btn-primary"
           >
             保存飞书设置
@@ -511,7 +547,7 @@ export function FeishuSettingsTab({
         <section aria-label="待确认" className="space-y-3 text-[13px]">
           <h3 className="font-semibold text-[var(--text)]">待确认 · 尚未外发</h3>
           <p className="text-[12.5px] text-[var(--muted)]">
-            {dirty ? '请先保存或刷新设置。' : '修改、重查或设为优先都不会代替发送确认。'}
+            {dirty ? '草稿未保存，不能确认发送。' : '修改、重查或设为优先都不会代替发送确认。'}
           </p>
           {pending.items.map((item) => (
             <div key={item.id} className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/65 p-4 space-y-3">
@@ -636,6 +672,7 @@ export function FeishuSettingsTab({
                             </p>
                             <button
                               type="button"
+                              disabled={busy || draftConflict}
                               onClick={() => void handleRetryJob(job.id, true)}
                               className="text-[var(--accent-ink)] hover:underline font-medium"
                             >
@@ -646,6 +683,7 @@ export function FeishuSettingsTab({
                       ) : (
                         <button
                           type="button"
+                          disabled={busy || draftConflict}
                           onClick={() => void handleRetryJob(job.id, false)}
                           className="text-[var(--accent-ink)] hover:underline"
                         >

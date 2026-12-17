@@ -65,6 +65,9 @@ export interface AudioSettingsTabProps {
   onReload: () => Promise<void>
 }
 
+type CloudProvider = 'dashscope' | 'deepseek'
+type RoutingDraft = { live: string; file: string; fallback: boolean }
+
 interface CloudDraft {
   base_url: string
   live_model: string
@@ -102,15 +105,21 @@ export function AudioSettingsTab({
   const speech = settings?.speech
   const editable = Boolean(isOwner && settings?.editable && speech)
 
-  const [liveProvider, setLiveProvider] = useState(speech?.live_provider || 'apple_local')
-  const [fileProvider, setFileProvider] = useState(speech?.file_provider || 'apple_local')
-  const [fallbackToApple, setFallbackToApple] = useState(speech?.fallback_to_apple ?? true)
-  const [customHotwords, setCustomHotwords] = useState<string[]>(speech?.custom_hotwords ?? [])
+  const savedRouting: RoutingDraft = {
+    live: speech?.live_provider || 'apple_local',
+    file: speech?.file_provider || 'apple_local',
+    fallback: speech?.fallback_to_apple ?? true,
+  }
+  const [routingDraft, setRoutingDraft] = useState<RoutingDraft | null>(null)
+  const { live: liveProvider, file: fileProvider, fallback: fallbackToApple } = routingDraft ?? savedRouting
+  const [hotwordsDraft, setHotwordsDraft] = useState<string[] | null>(null)
+  const customHotwords = hotwordsDraft ?? speech?.custom_hotwords ?? []
+  const [draftRevision, setDraftRevision] = useState<number | null>(null)
   const [hotwordInput, setHotwordInput] = useState('')
   const [hotwordMsg, setHotwordMsg] = useState('')
   const [savingHotwords, setSavingHotwords] = useState(false)
-  const [cloudProvider, setCloudProvider] = useState<'dashscope' | 'deepseek'>('dashscope')
-  const [drafts, setDrafts] = useState<Record<string, CloudDraft>>({})
+  const [cloudProvider, setCloudProvider] = useState<CloudProvider>('dashscope')
+  const [drafts, setDrafts] = useState<Partial<Record<CloudProvider, CloudDraft>>>({})
   const [testResults, setTestResults] = useState<
     Record<
       string,
@@ -121,10 +130,16 @@ export function AudioSettingsTab({
         duration_ms?: number
         tested_at?: number
         test_id?: string
+        settingsRevision: number
+        draftVersion: number
       }
     >
   >({})
   const [activeTestId, setActiveTestId] = useState<string | null>(null)
+  const [startingProbe, setStartingProbe] = useState(false)
+  const draftVersions = useRef<Record<CloudProvider, number>>({ dashscope: 0, deepseek: 0 })
+  const currentSettings = useRef({ revision: settings?.revision, editable })
+  currentSettings.current = { revision: settings?.revision, editable }
   const [saving, setSaving] = useState(false)
   const [resultMsg, setResultMsg] = useState('')
   const [highlightHotwords, setHighlightHotwords] = useState(false)
@@ -152,32 +167,37 @@ export function AudioSettingsTab({
     }
   }, [nativeAvailable])
 
-  useEffect(() => {
-    if (!speech) return
-    setLiveProvider(speech.live_provider || 'apple_local')
-    setFileProvider(speech.file_provider || 'apple_local')
-    setFallbackToApple(speech.fallback_to_apple ?? true)
-    setCustomHotwords(speech.custom_hotwords ?? [])
+  // Each group starts from its saved value once edited. A later server
+  // snapshot must not substitute a newer base under unsaved local changes.
+  const hasDrafts = Boolean(routingDraft || hotwordsDraft || hotwordInput || Object.keys(drafts).length)
+  const draftConflict = hasDrafts && draftRevision !== settings?.revision
+  const beginDraft = () => {
+    if (settings) setDraftRevision((revision) => hasDrafts ? (revision ?? settings.revision) : settings.revision)
+  }
+  const updateRouting = (patch: Partial<RoutingDraft>) => {
+    beginDraft()
+    setRoutingDraft((prev) => ({ ...(prev ?? savedRouting), ...patch }))
+  }
+  const setCustomHotwords = (next: string[] | ((prev: string[]) => string[])) => {
+    beginDraft()
+    setHotwordsDraft((prev) =>
+      typeof next === 'function' ? next(prev ?? speech?.custom_hotwords ?? []) : next,
+    )
+  }
+  const discardDrafts = () => {
+    setRoutingDraft(null)
+    setHotwordsDraft(null)
     setHotwordInput('')
-    const nextDrafts: Record<string, CloudDraft> = {}
-    for (const p of ['dashscope', 'deepseek']) {
-      const saved = speech.providers?.[p]
-      nextDrafts[p] = {
-        base_url: saved?.base_url || '',
-        live_model: saved?.live_model || '',
-        file_model: saved?.file_model || '',
-        api_key: '',
-        clear_api_key: false,
-      }
-    }
-    setDrafts(nextDrafts)
-  }, [
-    settings?.revision,
-    speech?.live_provider,
-    speech?.file_provider,
-    speech?.fallback_to_apple,
-    speech?.custom_hotwords,
-  ])
+    setDrafts({})
+    setDraftRevision(null)
+    draftVersions.current.dashscope += 1
+    draftVersions.current.deepseek += 1
+    setTestResults({})
+  }
+
+  useEffect(() => {
+    if (!editable) discardDrafts()
+  }, [editable])
 
   useEffect(() => {
     return () => {
@@ -185,18 +205,24 @@ export function AudioSettingsTab({
     }
   }, [])
 
-  const currentDraft: CloudDraft = drafts[cloudProvider] || {
-    base_url: '',
-    live_model: '',
-    file_model: '',
-    api_key: '',
-    clear_api_key: false,
+  const savedCloudDraft = (provider: CloudProvider): CloudDraft => {
+    const saved = speech?.providers?.[provider]
+    return {
+      base_url: saved?.base_url || '',
+      live_model: saved?.live_model || '',
+      file_model: saved?.file_model || '',
+      api_key: '',
+      clear_api_key: false,
+    }
   }
+  const currentDraft = drafts[cloudProvider] ?? savedCloudDraft(cloudProvider)
 
   const updateDraft = (patch: Partial<CloudDraft>) => {
+    beginDraft()
+    draftVersions.current[cloudProvider] += 1
     setDrafts((prev) => ({
       ...prev,
-      [cloudProvider]: { ...currentDraft, ...patch },
+      [cloudProvider]: { ...(prev[cloudProvider] ?? savedCloudDraft(cloudProvider)), ...patch },
     }))
   }
 
@@ -287,33 +313,45 @@ export function AudioSettingsTab({
     currentDraft.api_key.trim() || (hasSavedKey && !currentDraft.clear_api_key),
   )
 
-  const getVerification = (provider: string, kind: 'live' | 'file') => {
-    const key = `${provider}:${kind}`
-    return testResults[key] || speech?.verification?.[provider]?.[kind]
+  const hasCloudDraftEdits = (provider: CloudProvider, draft: CloudDraft) => {
+    if (draft.api_key.trim() || draft.clear_api_key) return true
+    const saved = savedCloudDraft(provider)
+    return provider === 'dashscope' && (
+      draft.base_url.trim() !== saved.base_url.trim() ||
+      draft.live_model.trim() !== saved.live_model.trim() ||
+      draft.file_model.trim() !== saved.file_model.trim()
+    )
   }
+
+  const currentProbe = (provider: CloudProvider, kind: 'live' | 'file') => {
+    const test = testResults[`${provider}:${kind}`]
+    return !draftConflict && test?.settingsRevision === settings?.revision &&
+      test?.draftVersion === draftVersions.current[provider] ? test : undefined
+  }
+  const getVerification = (provider: CloudProvider, kind: 'live' | 'file') =>
+    currentProbe(provider, kind) ??
+    (hasCloudDraftEdits(provider, drafts[provider] ?? savedCloudDraft(provider))
+      ? undefined : speech?.verification?.[provider]?.[kind])
 
   const isOptionEnabled = (provider: string, kind: 'live' | 'file') => {
     if (provider === 'apple_local') return true
     if (provider === 'qwen_local') return qwenInstalled
-    return getVerification(provider, kind)?.status === 'passed'
+    // A save only includes the provider being configured. Unsaved settings for
+    // the other provider cannot change its currently usable routes.
+    if (provider !== cloudProvider) return speech?.verification?.[provider]?.[kind]?.status === 'passed'
+    return getVerification(cloudProvider, kind)?.status === 'passed'
   }
 
   const choicesReady =
     isOptionEnabled(liveProvider, 'live') && isOptionEnabled(fileProvider, 'file')
 
-  const hasCloudDraftEdits = (prov: 'dashscope' | 'deepseek', draft: CloudDraft) => {
-    const saved = speech?.providers?.[prov]
-    if (draft.api_key.trim() || draft.clear_api_key) return true
-    if (prov === 'dashscope') {
-      if (draft.base_url.trim() !== String(saved?.base_url || '').trim()) return true
-      if (draft.live_model.trim() !== String(saved?.live_model || '').trim()) return true
-      if (draft.file_model.trim() !== String(saved?.file_model || '').trim()) return true
-    }
-    return false
-  }
-
   const runProbeTest = async (kind: 'live' | 'file') => {
-    if (!settings || activeTestId) return
+    if (!settings || !editable || draftConflict || activeTestId || startingProbe || saving || savingHotwords) return
+    const binding = { settingsRevision: settings.revision, draftVersion: draftVersions.current[cloudProvider] }
+    const isCurrent = () => currentSettings.current.editable &&
+      currentSettings.current.revision === binding.settingsRevision &&
+      draftVersions.current[cloudProvider] === binding.draftVersion
+    setStartingProbe(true)
     setResultMsg('')
     try {
       const config =
@@ -338,11 +376,15 @@ export function AudioSettingsTab({
           config,
         },
       })
+      if (!isCurrent()) {
+        await api(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`, { method: 'DELETE' })
+        return
+      }
       setActiveTestId(created.test_id)
       const key = `${cloudProvider}:${kind}`
       setTestResults((prev) => ({
         ...prev,
-        [key]: { status: 'running', test_id: created.test_id },
+        [key]: { ...binding, status: 'running', test_id: created.test_id },
       }))
       postNative({ action: 'speechTest', testId: created.test_id })
 
@@ -357,7 +399,7 @@ export function AudioSettingsTab({
           }>(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`)
           setTestResults((prev) => ({
             ...prev,
-            [key]: { ...status, test_id: created.test_id },
+            [key]: { ...binding, ...status, test_id: created.test_id },
           }))
           if (status.status === 'pending' || status.status === 'running') {
             pollRef.current = window.setTimeout(() => void poll(), 450)
@@ -369,6 +411,7 @@ export function AudioSettingsTab({
           setTestResults((prev) => ({
             ...prev,
             [key]: {
+              ...binding,
               status: 'failed',
               error: err instanceof Error ? err.message : '测试失败',
             },
@@ -378,6 +421,8 @@ export function AudioSettingsTab({
       pollRef.current = window.setTimeout(() => void poll(), 450)
     } catch (err) {
       setResultMsg(err instanceof Error ? err.message : '启动语音测试失败')
+    } finally {
+      setStartingProbe(false)
     }
   }
 
@@ -447,8 +492,27 @@ export function AudioSettingsTab({
     setHotwordMsg('')
   }
 
+  const acceptSave = (updated: ServiceSettingsResponse, revision: number, provider?: CloudProvider | 'routing') => {
+    if (!currentSettings.current.editable || currentSettings.current.revision !== revision) return
+    // Only advance drafts across a save made here with the exact server CAS
+    // version. An externally observed revision always leaves a conflict.
+    if (updated.revision === revision + 1) setDraftRevision(updated.revision)
+    setHotwordsDraft(null)
+    setHotwordInput('')
+    if (provider) setRoutingDraft(null)
+    if (provider && provider !== 'routing') {
+      setDrafts((prev) => {
+        const next = { ...prev }
+        delete next[provider]
+        return next
+      })
+    }
+    onSettingsUpdated(updated)
+    postNative({ action: 'refreshSpeechSettings' })
+  }
+
   const handleSaveHotwordsOnly = async () => {
-    if (!settings || !speech || saving || savingHotwords) return
+    if (!settings || !speech || !editable || draftConflict || saving || savingHotwords || startingProbe || activeTestId) return
     const nextList = commitPendingHotwordInput()
     if (!nextList) return
     setSavingHotwords(true)
@@ -464,8 +528,7 @@ export function AudioSettingsTab({
           custom_hotwords: nextList,
         },
       })
-      onSettingsUpdated(updated)
-      postNative({ action: 'refreshSpeechSettings' })
+      acceptSave(updated, settings.revision)
       setHotwordMsg(
         nextList.length > 0
           ? `已保存 ${nextList.length} 个本机常驻热词，将自动注入语音识别热词槽与纪要专名对照。`
@@ -480,7 +543,7 @@ export function AudioSettingsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!settings || saving || savingHotwords) return
+    if (!settings || !editable || draftConflict || saving || savingHotwords || startingProbe || activeTestId || !choicesReady) return
     const nextHotwords = commitPendingHotwordInput()
     if (!nextHotwords) return
     setSaving(true)
@@ -489,7 +552,7 @@ export function AudioSettingsTab({
     try {
       const testIds: Record<string, string> = {}
       for (const kind of ['live', 'file'] as const) {
-        const res = testResults[`${cloudProvider}:${kind}`]
+        const res = currentProbe(cloudProvider, kind)
         if (res?.test_id && res.status === 'passed') {
           testIds[kind] = res.test_id
         }
@@ -530,8 +593,7 @@ export function AudioSettingsTab({
         method: 'PUT',
         body,
       })
-      onSettingsUpdated(updated)
-      postNative({ action: 'refreshSpeechSettings' })
+      acceptSave(updated, settings.revision, hasCloudChanges ? cloudProvider : 'routing')
       setResultMsg('语音转写设置已保存并生效。')
     } catch (err) {
       setResultMsg(err instanceof Error ? err.message : '保存语音设置失败')
@@ -810,9 +872,9 @@ export function AudioSettingsTab({
               </label>
               <select
                 id="speech-live-provider"
-                disabled={!editable || saving}
+                disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
                 value={liveProvider}
-                onChange={(e) => setLiveProvider(e.target.value)}
+                onChange={(e) => updateRouting({ live: e.target.value })}
                 className="vera-select w-full"
               >
                 <option value="apple_local">Apple 中文识别</option>
@@ -834,9 +896,9 @@ export function AudioSettingsTab({
               </label>
               <select
                 id="speech-file-provider"
-                disabled={!editable || saving}
+                disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
                 value={fileProvider}
-                onChange={(e) => setFileProvider(e.target.value)}
+                onChange={(e) => updateRouting({ file: e.target.value })}
                 className="vera-select w-full"
               >
                 <option value="apple_local">Apple 中文识别</option>
@@ -857,9 +919,9 @@ export function AudioSettingsTab({
             <input
               type="checkbox"
               className="mac-checkbox"
-              disabled={!editable || saving}
+              disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
               checked={fallbackToApple}
-              onChange={(e) => setFallbackToApple(e.target.checked)}
+              onChange={(e) => updateRouting({ fallback: e.target.checked })}
             />
             <span>云端或 Qwen3-ASR 异常时，自动回退到已安装的 Apple 中文识别</span>
           </label>
@@ -922,7 +984,7 @@ export function AudioSettingsTab({
               <button
                 id="save-custom-hotwords"
                 type="button"
-                disabled={!editable || saving || savingHotwords || !hotwordsDirty}
+                disabled={!editable || draftConflict || saving || savingHotwords || startingProbe || Boolean(activeTestId) || !hotwordsDirty}
                 onClick={() => void handleSaveHotwordsOnly()}
                 className="mac-btn-primary"
               >
@@ -941,7 +1003,10 @@ export function AudioSettingsTab({
               type="text"
               disabled={!editable || saving || savingHotwords}
               value={hotwordInput}
-              onChange={(e) => setHotwordInput(e.target.value)}
+              onChange={(e) => {
+                beginDraft()
+                setHotwordInput(e.target.value)
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault()
@@ -1020,7 +1085,7 @@ export function AudioSettingsTab({
             </label>
             <select
               id="speech-cloud-provider"
-              disabled={!editable || saving}
+              disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
               value={cloudProvider}
               onChange={(e) => setCloudProvider(e.target.value as 'dashscope' | 'deepseek')}
               className="vera-select w-full max-w-sm"
@@ -1042,7 +1107,7 @@ export function AudioSettingsTab({
                 <input
                   id="speech-base-url"
                   type="url"
-                  disabled={!editable || saving}
+                  disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
                   value={currentDraft.base_url}
                   onChange={(e) => updateDraft({ base_url: e.target.value })}
                   placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -1059,7 +1124,7 @@ export function AudioSettingsTab({
                   </label>
                   <input
                     id="speech-live-model"
-                    disabled={!editable || saving}
+                    disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
                     value={currentDraft.live_model}
                     onChange={(e) => updateDraft({ live_model: e.target.value })}
                     className="vera-field"
@@ -1074,7 +1139,7 @@ export function AudioSettingsTab({
                   </label>
                   <input
                     id="speech-file-model"
-                    disabled={!editable || saving}
+                    disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
                     value={currentDraft.file_model}
                     onChange={(e) => updateDraft({ file_model: e.target.value })}
                     className="vera-field"
@@ -1098,7 +1163,7 @@ export function AudioSettingsTab({
               </label>
               <button
                 type="button"
-                disabled={!editable || !hasSavedKey || currentDraft.clear_api_key}
+                disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId) || !hasSavedKey || currentDraft.clear_api_key}
                 onClick={() => updateDraft({ clear_api_key: true, api_key: '' })}
                 className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40 cursor-pointer"
               >
@@ -1108,7 +1173,7 @@ export function AudioSettingsTab({
             <input
               id="speech-key"
               type="password"
-              disabled={!editable || saving}
+              disabled={!editable || saving || savingHotwords || startingProbe || Boolean(activeTestId)}
               value={currentDraft.api_key}
               onChange={(e) => updateDraft({ api_key: e.target.value, clear_api_key: false })}
               placeholder={hasSavedKey ? '留空保留已保存密钥' : '输入语音服务密钥'}
@@ -1120,7 +1185,7 @@ export function AudioSettingsTab({
             {cloudProvider === 'dashscope' && (
               <button
                 type="button"
-                disabled={!editable || !nativeAvailable || !hasEffectiveKey || Boolean(activeTestId)}
+                disabled={!editable || draftConflict || saving || savingHotwords || startingProbe || !nativeAvailable || !hasEffectiveKey || Boolean(activeTestId)}
                 onClick={() => void runProbeTest('live')}
                 className="mac-btn-secondary"
               >
@@ -1129,7 +1194,7 @@ export function AudioSettingsTab({
             )}
             <button
               type="button"
-              disabled={!editable || !nativeAvailable || !hasEffectiveKey || Boolean(activeTestId)}
+              disabled={!editable || draftConflict || saving || savingHotwords || startingProbe || !nativeAvailable || !hasEffectiveKey || Boolean(activeTestId)}
               onClick={() => void runProbeTest('file')}
               className="mac-btn-secondary"
             >
@@ -1189,16 +1254,24 @@ export function AudioSettingsTab({
 
         <div className="flex items-center justify-between gap-3">
           <p role="status" className="text-[13px] text-[var(--body-ink)]">
-            {resultMsg}
+            {draftConflict ? '语音设置已在另一处更新，草稿仍保留。重新载入后，请核对并重新填写。' : resultMsg}
           </p>
           <div className="flex items-center gap-2">
-            <button type="button" onClick={() => void onReload()} className="mac-btn-secondary">
-              重新载入
+            <button
+              type="button"
+              disabled={saving || savingHotwords || startingProbe || Boolean(activeTestId)}
+              onClick={() => {
+                discardDrafts()
+                void onReload()
+              }}
+              className="mac-btn-secondary"
+            >
+              {hasDrafts ? '放弃草稿并重新载入' : '重新载入'}
             </button>
             <button
               id="speech-save"
               type="submit"
-              disabled={!editable || saving || !choicesReady}
+              disabled={!editable || draftConflict || saving || savingHotwords || startingProbe || Boolean(activeTestId) || !choicesReady}
               className="mac-btn-primary"
             >
               {saving ? '保存中…' : '保存并使用'}
