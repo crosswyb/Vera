@@ -85,7 +85,8 @@ export function AiSettingsTab({
     compatibleAddress(modelUrl) === compatibleAddress(model.base_url)
   const modelKeySaved = modelProvider === 'openai_compatible'
     ? selectedProfile?.api_key_configured || reuseCurrentKey
-    : model?.api_key_configured
+    : Boolean(model?.api_key_configured && model.provider === modelProvider &&
+      credentialAddress(modelProvider, modelUrl) && credentialAddress(modelProvider, modelUrl) === credentialAddress(modelProvider, model.base_url))
   const keyStatus = clearModelKey ? '将清除' : modelKey.trim() ? '已填入，待保存'
     : reuseCurrentKey ? '留空沿用当前接口密钥' : modelKeySaved ? '已保存' : '未配置'
 
@@ -622,7 +623,7 @@ export function AiSettingsTab({
                 setSearchKey(e.target.value)
                 setClearSearchKey(false)
               }}
-              placeholder={search?.api_key_configured ? '留空保留密钥' : '填写搜索服务密钥'}
+              placeholder={searchKeySaved && !clearSearchKey ? '留空保留密钥' : '填写搜索服务密钥'}
               className="vera-field"
             />
           </div>

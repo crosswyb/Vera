@@ -351,6 +351,27 @@ describe('saved compatible profiles', () => {
     expect(url()).toHaveValue(a.base_url)
   })
 
+  it('displays search key approval only at the matching tenant endpoint', () => {
+    const settings = { ...first,
+      model: { provider: 'deepseek', base_url: 'https://gateway.invalid/team-a', api_key_configured: true },
+      search: { provider: 'deepseek', base_url: 'https://gateway.invalid/team-a', use_model_key: false, api_key_configured: true } }
+    render(<AiSettingsTab api={vi.fn()} isOwner settings={settings} onSettingsUpdated={vi.fn()} onReload={vi.fn()} />)
+    const searchUrl = document.getElementById('service-search-url') as HTMLInputElement
+    const field = document.getElementById('service-search-key') as HTMLInputElement
+    const share = screen.getByLabelText('复用文字模型的 DeepSeek 密钥')
+    expect(share).toBeEnabled()
+    expect(field.placeholder).toBe('留空保留密钥')
+    fireEvent.change(field, { target: { value: 'synthetic-draft' } })
+    fireEvent.change(searchUrl, { target: { value: 'https://gateway.invalid/team-b' } })
+    expect(share).toBeDisabled()
+    expect(field).toHaveValue('')
+    expect(field.placeholder).toBe('填写搜索服务密钥')
+    fireEvent.change(searchUrl, { target: { value: 'https://api.deepseek.com/v1' } })
+    fireEvent.change(url(), { target: { value: 'https://api.deepseek.com/' } })
+    expect(share).toBeEnabled()
+    expect(key().placeholder).toBe('填写密钥')
+  })
+
   it('shows inherited key only for a new compatible name at the same active endpoint', async () => {
     const savedWithoutKey = { ...a, name: '已存空密钥', api_key_configured: false }
     const api = vi.fn().mockResolvedValue(second)
