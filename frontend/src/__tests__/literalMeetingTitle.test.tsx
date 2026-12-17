@@ -1,0 +1,42 @@
+import { cleanup, render, screen } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { MarkdownView } from '../components/common/MarkdownView'
+import { VeraChatView } from '../components/views/VeraChatView'
+
+afterEach(cleanup)
+
+it('retains ordinary Markdown but renders a stored local title range literally', () => {
+  const title = '[计划书](https://example.invalid/local-title) **周会**'
+  const prefix = '📌「'
+  const start = Array.from(prefix).length
+  const end = start + Array.from(title).length
+  const content = prefix + title + '」；参见 [公开规范](https://example.invalid/standard)。'
+  render(<MarkdownView content={content} literalRanges={[[start, end]]} />)
+  expect(screen.getByText(/计划书.*\*\*周会\*\*/)).toBeVisible()
+  expect(screen.queryByRole('link', { name: '计划书' })).toBeNull()
+  expect(screen.getByRole('link', { name: '公开规范' })).toHaveAttribute('href', 'https://example.invalid/standard')
+})
+
+it('also keeps a legacy title literal without disabling its verified transcript jump', async () => {
+  const title = '[资料](https://example.invalid/old-title)'
+  const sid = 'a'.repeat(32)
+  const locate = vi.fn()
+  const api = vi.fn(async (path: string) => {
+    if (path === '/live/v2/ask/models') return { profiles: [] }
+    if (path === '/live/v2/ask/sessions') return { sessions: [{ session_id: sid }] }
+    if (path === '/live/v2/ask/session/' + sid) {
+      return { session_id: sid, turns: [{
+        turn_id: 'b'.repeat(32), status: 'answered', answer: '历史回答提及「' + title + '」。',
+        citations: [{ meeting_id: 'mid', segment_id: 'seg', title, text: '实际的合成原话。' }],
+        coverage: [{ meeting_id: 'mid', title }],
+      }] }
+    }
+    throw new Error('Unexpected request from fixture')
+  })
+  render(<VeraChatView api={api as never} meetings={[]} onNotify={vi.fn()} onOpenSettingsAI={vi.fn()}
+    onOpenTranscriptSource={locate} onOpenSummaryRevision={vi.fn()} onOpenAnswerFeedback={vi.fn()} />)
+  expect(await screen.findByText('历史回答提及「' + title + '」。')).toBeVisible()
+  expect(screen.queryByRole('link', { name: '资料' })).toBeNull()
+  screen.getByRole('button', { name: title }).click()
+  expect(locate).toHaveBeenCalledExactlyOnceWith('mid', 'seg')
+})

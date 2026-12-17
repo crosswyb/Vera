@@ -1,7 +1,55 @@
 import React from 'react'
 import { safeURL } from '../../lib/format'
 
-function renderInline(text: string): React.ReactNode[] {
+type LiteralRange = [number, number]
+
+// Mark data (for example a local meeting title) before parsing Markdown,
+// then restore it only in JSX text nodes. This also protects legacy answers
+// when a known title is present but no stored range marker is available.
+function protectLiterals(content: string, ranges: LiteralRange[], knownText: string[]) {
+  const offsets = [0]
+  if (ranges.length > 0) {
+    for (const char of content) offsets.push(offsets[offsets.length - 1] + char.length)
+  }
+  const regions: LiteralRange[] = []
+  const add = (start: number, end: number) => {
+    if (regions.every(([a, b]) => end <= a || start >= b)) regions.push([start, end])
+  }
+  for (const [start, end] of ranges) {
+    if (Number.isInteger(start) && Number.isInteger(end) && 0 <= start && start < end && end < offsets.length) {
+      add(offsets[start], offsets[end])
+    }
+  }
+  for (const value of [...new Set(knownText.filter(Boolean))].sort((a, b) => b.length - a.length)) {
+    const linkShapedTitle = /\[[^\]]+\]\([^)]+\)/.test(value)
+    let start = content.indexOf(value)
+    while (start >= 0) {
+      const end = start + value.length
+      // Old replies have the exact saved title but not its source span.
+      // Match a title position, not an incidental short name inside a URL.
+      if (linkShapedTitle || (start > 0 && /[《「【"']/.test(content[start - 1])) ||
+          (end < content.length && /[》」】"']/.test(content[end]))) add(start, end)
+      start = content.indexOf(value, end)
+    }
+  }
+  if (regions.length === 0) return { source: content, text: (value: string) => value }
+
+  let marker = '\uE000'
+  while (content.includes(marker)) marker += '\uE000'
+  const values: string[] = []
+  let cursor = 0
+  let source = ''
+  for (const [start, end] of regions.sort(([a], [b]) => a - b)) {
+    source += content.slice(cursor, start) + marker + values.length + marker
+    values.push(content.slice(start, end))
+    cursor = end
+  }
+  source += content.slice(cursor)
+  const token = new RegExp(marker + '(\\d+)' + marker, 'g')
+  return { source, text: (value: string) => value.replace(token, (_, index) => values[Number(index)] ?? '') }
+}
+
+function renderInline(text: string, literal: (value: string) => string): React.ReactNode[] {
   const nodes: React.ReactNode[] = []
   const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g
   let lastIndex = 0
@@ -10,40 +58,50 @@ function renderInline(text: string): React.ReactNode[] {
 
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      nodes.push(text.slice(lastIndex, match.index))
+      nodes.push(literal(text.slice(lastIndex, match.index)))
     }
     const token = match[0]
     if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={key++}>{token.slice(2, -2)}</strong>)
+      nodes.push(<strong key={key++}>{literal(token.slice(2, -2))}</strong>)
     } else if (token.startsWith('`') && token.endsWith('`')) {
-      nodes.push(<code key={key++}>{token.slice(1, -1)}</code>)
+      nodes.push(<code key={key++}>{literal(token.slice(1, -1))}</code>)
     } else if (token.startsWith('[')) {
       const m = token.match(/^\[([^\]]+)\]\(([^)]+)\)$/)
       if (m) {
-        const parsed = safeURL(m[2])
+        const destination = literal(m[2])
+        const parsed = destination === m[2] ? safeURL(destination) : null
         if (parsed) {
           nodes.push(
             <a key={key++} href={parsed.href} target="_blank" rel="noopener noreferrer">
-              {m[1]}
+              {literal(m[1])}
             </a>,
           )
         } else {
-          nodes.push(m[1])
+          nodes.push(destination === m[2] ? literal(m[1]) : literal(token))
         }
       } else {
-        nodes.push(token)
+        nodes.push(literal(token))
       }
     }
     lastIndex = match.index + token.length
   }
   if (lastIndex < text.length) {
-    nodes.push(text.slice(lastIndex))
+    nodes.push(literal(text.slice(lastIndex)))
   }
   return nodes
 }
 
-export function MarkdownView({ content, className = '' }: { content: string; className?: string }) {
-  const lines = (content || '').replace(/\r\n/g, '\n').split('\n')
+export function MarkdownView({
+  content, className = '', literalRanges = [], literalText = [],
+}: {
+  content: string
+  className?: string
+  literalRanges?: LiteralRange[]
+  literalText?: string[]
+}) {
+  const masked = protectLiterals(content || '', literalRanges, literalText)
+  const inline = (value: string) => renderInline(value, masked.text)
+  const lines = masked.source.replace(/\r\n/g, '\n').split('\n')
   const blocks: React.ReactNode[] = []
   let i = 0
   let key = 0
@@ -66,7 +124,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
       i++
       blocks.push(
         <pre key={key++}>
-          <code>{codeLines.join('\n')}</code>
+          <code>{masked.text(codeLines.join('\n'))}</code>
         </pre>,
       )
       continue
@@ -76,7 +134,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
     const heading = line.match(/^(#{1,4})\s+(.+)$/)
     if (heading) {
       const level = heading[1].length
-      const body = renderInline(heading[2])
+      const body = inline(heading[2])
       if (level === 1) blocks.push(<h1 key={key++}>{body}</h1>)
       else if (level === 2) blocks.push(<h2 key={key++}>{body}</h2>)
       else if (level === 3) blocks.push(<h3 key={key++}>{body}</h3>)
@@ -99,7 +157,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
         quoteLines.push(lines[i].trim().replace(/^>\s?/, ''))
         i++
       }
-      blocks.push(<blockquote key={key++}>{renderInline(quoteLines.join(' '))}</blockquote>)
+      blocks.push(<blockquote key={key++}>{inline(quoteLines.join(' '))}</blockquote>)
       continue
     }
 
@@ -125,7 +183,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
             <thead>
               <tr>
                 {header.map((cell, idx) => (
-                  <th key={idx}>{renderInline(cell)}</th>
+                  <th key={idx}>{inline(cell)}</th>
                 ))}
               </tr>
             </thead>
@@ -133,7 +191,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
               {rows.map((r, rIdx) => (
                 <tr key={rIdx}>
                   {r.map((cell, cIdx) => (
-                    <td key={cIdx}>{renderInline(cell)}</td>
+                    <td key={cIdx}>{inline(cell)}</td>
                   ))}
                 </tr>
               ))}
@@ -154,7 +212,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
       blocks.push(
         <ul key={key++}>
           {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
+            <li key={idx}>{inline(item)}</li>
           ))}
         </ul>,
       )
@@ -171,7 +229,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
       blocks.push(
         <ol key={key++}>
           {items.map((item, idx) => (
-            <li key={idx}>{renderInline(item)}</li>
+            <li key={idx}>{inline(item)}</li>
           ))}
         </ol>,
       )
@@ -188,7 +246,7 @@ export function MarkdownView({ content, className = '' }: { content: string; cla
       paraLines.push(lines[i])
       i++
     }
-    blocks.push(<p key={key++}>{renderInline(paraLines.join(' '))}</p>)
+    blocks.push(<p key={key++}>{inline(paraLines.join(' '))}</p>)
   }
 
   return <div className={`vera-md ${className}`}>{blocks}</div>

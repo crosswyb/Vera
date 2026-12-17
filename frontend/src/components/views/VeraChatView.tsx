@@ -49,6 +49,14 @@ function citationTimestamp(cit: AskCitation): string {
   return ''
 }
 
+function answerTitles(turn: AskTurn): string[] {
+  const coverage = Array.isArray(turn.coverage) ? turn.coverage : turn.coverage?.meetings ?? []
+  return [
+    ...coverage.map((source) => source.title),
+    ...(turn.citations ?? []).map((source) => source.title || source.meeting_title || ''),
+  ]
+}
+
 function formatCoverageLabel(turn: AskTurn): string {
   const citedTitles: string[] = []
   const seenIds = new Set<string>()
@@ -911,7 +919,9 @@ export function VeraChatView({
                       </div>
                     )}
 
-                    {turn.answer && <MarkdownView content={turn.answer} />}
+                    {turn.answer && (
+                      <MarkdownView content={turn.answer} literalRanges={turn.answer_literals} literalText={answerTitles(turn)} />
+                    )}
 
                     {turn.uncertainty && turn.uncertainty.length > 0 && (
                       <ul className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2.5 space-y-1 text-[12.5px] text-[var(--muted)]">

@@ -44,19 +44,26 @@ _LABEL_OPENERS = set("《「【\"'")
 _LABEL_CLOSERS = set("》」】\"'")
 
 
-def _localize_source_labels(text, label_to_title):
+def _localize_source_labels(text, label_to_title, *, literals=None):
     if not text or not label_to_title:
         return text
 
+    delta = 0
+
     def replace(match):
+        nonlocal delta
         label = f"会议{match.group(1)}"
         title = label_to_title.get(label)
         if not title:
             return match.group(0)
         start, end = match.span()
-        if (start > 0 and text[start - 1] in _LABEL_OPENERS) or (end < len(text) and text[end] in _LABEL_CLOSERS):
-            return title
-        return f"「{title}」"
+        wrapped = (start > 0 and text[start - 1] in _LABEL_OPENERS) or (end < len(text) and text[end] in _LABEL_CLOSERS)
+        value = title if wrapped else f"「{title}」"
+        if literals is not None:
+            title_start = start + delta + (0 if wrapped else 1)
+            literals.append([title_start, title_start + len(title)])
+        delta += len(value) - (end - start)
+        return value
 
     return _SOURCE_LABEL_REF.sub(replace, text)
 
@@ -136,6 +143,7 @@ class AskTurn:
     approval_id: str = ""
     expires: float = 0
     answer: str = ""
+    answer_literals: list | None = None
     uncertainty: list = field(default_factory=list)
     provenance: dict = field(default_factory=dict)
     shown: bool = False
@@ -414,6 +422,7 @@ class MeetingAsk:
             return turn
         turn.source = saved["source"]
         turn.topic, turn.answer, turn.uncertainty = saved["topic"], saved["answer"], saved["uncertainty"]
+        turn.answer_literals = saved.get("answer_literals")
         turn.recipient = saved["recipient"]
         turn.citations, turn.coverage = saved["citations"], saved["coverage"]
         turn.authorized_sources = saved["authorized_sources"]
@@ -433,6 +442,7 @@ class MeetingAsk:
             "turn_id": turn.id, "sequence": sequence, "status": turn.state, "question": turn.question,
             "meeting_id": turn.scope, "scope_explicit": turn.scope_explicit,
             "source": turn.source, "topic": turn.topic, "answer": turn.answer,
+            **({"answer_literals": turn.answer_literals} if turn.answer_literals else {}),
             "citations": turn.citations, "coverage": turn.coverage, "uncertainty": turn.uncertainty,
             "recipient": turn.recipient, "provenance": list(turn.provenance.values()),
             "authorized_sources": turn.authorized_sources, "project": saved["project"],
@@ -464,7 +474,7 @@ class MeetingAsk:
         db.execute("PRAGMA secure_delete=ON")
         db.execute(
             """UPDATE records SET data=json_set(data,'$.status','forgotten','$.source','',
-                 '$.topic','','$.answer','','$.citations',json('[]'),
+                 '$.topic','','$.answer','','$.answer_literals',json('[]'),'$.citations',json('[]'),
                  '$.coverage',json('[]'),'$.uncertainty',json('[]'),
                  '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','')
                WHERE kind=? AND json_extract(data,'$.project')=?
@@ -596,6 +606,8 @@ class MeetingAsk:
         elif turn.state in {"local", "forgotten"} or (turn.state == "answered" and include_answer):
             value.update(answer=turn.answer, uncertainty=turn.uncertainty, citations=turn.citations,
                          coverage=turn.coverage, meeting_id=turn.scope, scope_explicit=turn.scope_explicit)
+            if turn.answer_literals:
+                value["answer_literals"] = turn.answer_literals
         return value
 
     def _local(self, principal, session, turn, answer):
@@ -1313,7 +1325,8 @@ class MeetingAsk:
                 turn.citations = [turn.citations[index - 1] for index in dict.fromkeys(reply.evidence_ids)]
             else:
                 turn.citations = _complete_citations(turn.citations, reply.evidence_ids)
-            turn.answer = _localize_source_labels(reply.short_answer, label_to_title)
+            turn.answer_literals = []
+            turn.answer = _localize_source_labels(reply.short_answer, label_to_title, literals=turn.answer_literals)
             turn.uncertainty = [_localize_source_labels(reply.gap, label_to_title)] if reply.gap else []
             cited_meetings = {citation["meeting_id"] for citation in turn.citations}
             mentioned_meetings = {

@@ -808,6 +808,7 @@ export interface AskTurn {
   status?: 'answered' | 'choose' | 'approve' | 'local' | 'forgotten' | 'cancelled' | string
   state?: string
   answer?: string
+  answer_literals?: [number, number][]
   uncertainty?: string[]
   citations?: AskCitation[]
   candidates?: Array<{ meeting_id: string; title: string; date?: string; reason?: string }>

@@ -1021,6 +1021,14 @@ class AskIntegration(unittest.TestCase):
         shown = self.global_show(sid, self.global_send(sid, question="星桥网关验收口径是什么？"))
         self.assertEqual([c["segment_id"] for c in shown["citations"]], ["ep1:mic:s1", "ep1:mic:s2"])
 
+    def test_localized_answer_keeps_the_exact_text_ranges_of_meeting_names(self):
+        from live.meeting_ask import _localize_source_labels
+        titles = {"会议1": "[项目：一期](https://example.invalid/title)", "会议2": "二期(初稿)"}
+        ranges = []
+        result = _localize_source_labels("📌会议1与《会议2》均已讨论，会议1仍需核对。", titles, literals=ranges)
+        self.assertEqual(result, f"📌「{titles['会议1']}」与《{titles['会议2']}》均已讨论，「{titles['会议1']}」仍需核对。")
+        self.assertEqual([result[start:end] for start, end in ranges], [titles["会议1"], titles["会议2"], titles["会议1"]])
+
     def test_named_meeting_without_selected_evidence_does_not_gain_a_citation(self):
         self.grant(True, self.old)
         self.grant(True, self.current)
