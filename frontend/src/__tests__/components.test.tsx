@@ -4176,9 +4176,12 @@ describe('one current answer across transcript, list, dossier and document', () 
   const response = (generation: number) => ({ content: '当前正文', document: {
     ...doc, content: '当前正文', question_generation: generation, on_disk: true, externally_modified: false,
   } })
-  function reader(api: ReturnType<typeof vi.fn>, generation = 4, available = true, question = card) {
+  type LocalApiArgs = Parameters<NonNullable<React.ComponentProps<typeof MeetingView>['localApi']>>
+  function reader(api: (...args: LocalApiArgs) => unknown, generation = 4, available = true, question = card) {
     const q = { ...question, generation }
-    return view(q, { detailTab: 'document', localApi: api, evidenceCurrent: () => available,
+    return view(q, { detailTab: 'document',
+      localApi: <T,>(...args: LocalApiArgs) => api(...args) as Promise<T>,
+      evidenceCurrent: () => available,
       snapshot: { ...snapshot, questions: [q], documents: [{ ...doc, content: '快照旧文' }] } })
   }
 

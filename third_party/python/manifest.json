@@ -79,9 +79,9 @@
   },
   {
     "package": "filelock",
-    "version": "3.32.7",
+    "version": "4.3.0",
     "notices": [
-      "filelock/filelock-3.32.7.dist-info/licenses/LICENSE"
+      "filelock/filelock-4.3.0.dist-info/licenses/LICENSE"
     ]
   },
   {
@@ -147,6 +147,13 @@
     "version": "2026.10",
     "notices": [
       "pyinstaller-hooks-contrib/pyinstaller_hooks_contrib-2026.10.dist-info/licenses/LICENSE"
+    ]
+  },
+  {
+    "package": "pypdf",
+    "version": "6.21.4",
+    "notices": [
+      "pypdf/pypdf-6.21.4.dist-info/licenses/LICENSE"
     ]
   },
   {

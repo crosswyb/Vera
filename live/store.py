@@ -20,6 +20,7 @@ from pathlib import Path
 from filelock import FileLock
 
 from live.contracts import AgentPlan, Operation
+from live.local_files import require_private_state_directory
 
 
 FIELDS = ("name", "constraint", "evidence", "pending", "decision", "rationale")
@@ -84,7 +85,8 @@ class LiveStore:
 
     def __init__(self, path):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        require_private_state_directory(self.path.parent)
         self.write_version = 0
         self._version_lock = threading.Lock()
         self._pool_lock = threading.Lock()

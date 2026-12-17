@@ -10,7 +10,7 @@ blinker==1.9.0
 certifi==2026.10.23
 charset-normalizer==3.5.2
 click==8.5.1
-filelock==3.32.7
+filelock==4.3.0
 idna==3.20
 importlib_metadata==8.7.1
 itsdangerous==2.2.0

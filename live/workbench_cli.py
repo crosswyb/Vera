@@ -7,13 +7,14 @@ import secrets
 import shutil
 import signal
 import sqlite3
+import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
-from filelock import FileLock, Timeout
+from filelock import FileLock, Timeout, __version__ as filelock_version
 from werkzeug.serving import make_server
 
-from live.local_files import private_write
+from live.local_files import StateDirectoryError, private_write, require_private_state_directory
 from live.store import GHOST_REFERENCE_TABLES, LiveStore
 
 
@@ -99,6 +100,7 @@ def maintain_local_material_index(database, *, dry_run=False):
     database = Path(database)
     if not database.is_file():
         raise SystemExit("找不到工作区数据库。")
+    require_private_state_directory(database.parent)
     lock = FileLock(str(database) + ".workbench-runtime.lock", timeout=0)
     try:
         with lock:
@@ -137,6 +139,7 @@ def compact_database(database, *, dry_run=False):
     database = Path(database)
     if not database.exists():
         raise SystemExit("找不到工作区数据库。")
+    require_private_state_directory(database.parent)
     lock = FileLock(str(database) + ".workbench-runtime.lock", timeout=0)
     try:
         lock.acquire()
@@ -239,7 +242,7 @@ def compact_database(database, *, dry_run=False):
             lock.release()
 
 
-def main():
+def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "serve", "doctor", "compact", "maintain-local-materials"])
     parser.add_argument(
@@ -265,13 +268,14 @@ def main():
     if args.dry_run and args.command not in {"compact", "maintain-local-materials"}:
         parser.error("--dry-run requires a maintenance command")
     if args.command == "maintain-local-materials":
-        database = args.state_dir.expanduser().resolve() / "workbench.sqlite3"
+        database = args.state_dir.expanduser() / "workbench.sqlite3"
         print(json.dumps(maintain_local_material_index(database, dry_run=args.dry_run), ensure_ascii=False))
         return
-    load_dotenv(args.env_file, override=False)
     selected_state_dir = args.state_dir.expanduser()
+    selected_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    require_private_state_directory(selected_state_dir)
     args.state_dir = selected_state_dir.resolve()
-    args.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    load_dotenv(args.env_file, override=False)
     os.environ["ZSJH_LIVE_MODEL_USAGE_DB"] = str(args.state_dir / "model-usage.sqlite3")
     os.environ["ZSJH_WB_SEARCH_USAGE_DB"] = str(args.state_dir / "search-usage.sqlite3")
     os.environ.setdefault("ZSJH_LIVE_MODEL_REQUEST_LIMIT", "6")
@@ -311,6 +315,7 @@ def main():
             storage = wb.store._get(db, "wb_storage", "default")
         result = {"capabilities": wb.capabilities, **storage, "credentials_path": str(credentials_path)}
         result["tls_context"] = "ready"
+        result["filelock_version"] = filelock_version
         if args.check_provider:
             result["provider_connection"] = check_provider(wb.provider_settings.current.model)
         print(json.dumps(result, ensure_ascii=False))
@@ -343,6 +348,14 @@ def main():
         feishu_worker.close()
         runtime.close()
         server.server_close()
+
+
+def main():
+    try:
+        _main()
+    except StateDirectoryError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(os.EX_CONFIG) from None
 
 
 if __name__ == "__main__":

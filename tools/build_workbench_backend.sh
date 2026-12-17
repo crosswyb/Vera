@@ -1,6 +1,26 @@
 #!/bin/zsh
 set -euo pipefail
 task_project_dir="${0:A:h:h}"
+task_python="${ZSJH_BUILD_PYTHON:-$task_project_dir/.venv-live/bin/python}"
+"$task_python" - "$task_project_dir" <<'PYBUILD'
+from importlib.metadata import version
+from pathlib import Path
+import sys
+from packaging.requirements import Requirement
+
+root = Path(sys.argv[1])
+required, = (
+    Requirement(line) for line in (root / "requirements-workbench.txt").read_text().splitlines()
+    if line.startswith("filelock")
+)
+locked, = (
+    line.split("==", 1)[1] for line in (root / "requirements-build.lock").read_text().splitlines()
+    if line.startswith("filelock==")
+)
+installed = version("filelock")
+if installed != locked or not required.specifier.contains(installed):
+    raise SystemExit("Build Python filelock must match requirements-build.lock and the runtime requirement.")
+PYBUILD
 if [[ -f "$task_project_dir/frontend/package.json" ]]; then
   if command -v pnpm >/dev/null 2>&1; then
     if [[ ! -d "$task_project_dir/frontend/node_modules" ]]; then
@@ -15,7 +35,6 @@ if [[ ! -s "$task_project_dir/static/app/workbench.js" || ! -s "$task_project_di
   print -u2 -- "Missing built frontend assets under static/app/. Run 'pnpm --dir frontend build' first."
   exit 64
 fi
-task_python="${ZSJH_BUILD_PYTHON:-$task_project_dir/.venv-live/bin/python}"
 # Some bundled Python runtimes load a sibling rejection list when constructing
 # any SSLContext. Keep that runtime policy available at the frozen ssl.py path.
 task_ssl_policy="$("$task_python" -c 'import ssl; from pathlib import Path; p = Path(ssl.__file__).with_name("codex-rejected-cas.pem"); print(p if p.is_file() else "")')"

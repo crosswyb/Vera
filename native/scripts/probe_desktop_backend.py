@@ -13,7 +13,7 @@ import time
 import urllib.request
 
 
-def probe(backend):
+def probe(backend, expected_filelock):
     result = {}
     environment = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
     environment["PATH"] = "/usr/bin:/bin"
@@ -31,6 +31,9 @@ def probe(backend):
                 doctor = json.loads(completed.stdout)
                 assert doctor["tls_context"] == "ready"
                 result["tls_context"] = doctor["tls_context"]
+                if doctor.get("filelock_version") != expected_filelock:
+                    raise RuntimeError("Frozen filelock does not match the build lock.")
+                result["filelock_version"] = doctor["filelock_version"]
                 caps = doctor["capabilities"]
                 assert not caps["model_enabled"] and not caps["search_enabled"] and not caps["audio_enabled"]
         result["credential_mode"] = oct(stat.S_IMODE((root / "state/credentials.json").stat().st_mode))
@@ -216,7 +219,9 @@ def main():
     parser.add_argument("--backend", type=Path, default=native / "build/真实交互.app/Contents/Resources/backend/zsjh-workbench-backend")
     parser.add_argument("--output", type=Path, default=native / "build/desktop-frozen-check.json")
     args = parser.parse_args()
-    result = probe(args.backend.resolve())
+    lock = (native.parent / "requirements-build.lock").read_text(encoding="utf-8")
+    expected_filelock, = (line.split("==", 1)[1] for line in lock.splitlines() if line.startswith("filelock=="))
+    result = probe(args.backend.resolve(), expected_filelock)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))

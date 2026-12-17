@@ -819,12 +819,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         guard let self, let process, self.backend === process else { return }
                         self.backendLine(data)
                     }
-                }, ended: { [weak self, weak process] in
-                    Task { @MainActor in
-                        guard let self, let process, self.backend === process, self.readyWaiter != nil else { return }
-                        self.completeReady(DesktopError(message: "本机服务未完成启动。"))
-                    }
-                })
+                // EOF can precede process exit. Only the exit handler interprets
+                // the startup error; the timer still bounds a stuck process.
+                }, ended: {})
                 Task { [weak self, weak process] in
                     try? await Task.sleep(for: .seconds(45))
                     guard let self, let process, self.backend === process, self.readyWaiter != nil else { return }
@@ -835,6 +832,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    // EX_CONFIG is the CLI's stable private-state-policy rejection.
+    private nonisolated static let privateStateExitStatus: Int32 = 78
+    private nonisolated static let privateStateError = "Vera 无法使用当前状态目录。请使用仅自己可写的本地目录，并检查上级目录权限。"
+
     private func runInitialization(_ executable: URL) async throws {
         let process = Process()
         process.executableURL = executable; process.arguments = ["init"] + arguments()
@@ -844,8 +845,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         backend = process
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
             process.terminationHandler = { result in
-                if result.terminationStatus == 0 { continuation.resume() }
-                else { continuation.resume(throwing: DesktopError(message: "无法初始化私有工作区，请检查目录权限。")) }
+                if result.terminationStatus == 0 {
+                    continuation.resume()
+                } else {
+                    let message = result.terminationStatus == Self.privateStateExitStatus
+                        ? Self.privateStateError : "无法初始化私有工作区，请检查目录权限。"
+                    continuation.resume(throwing: DesktopError(message: message))
+                }
             }
             do { try process.run() }
             catch { continuation.resume(throwing: DesktopError(message: "无法运行工作区初始化。")) }
@@ -873,6 +879,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
+        if process.terminationStatus == Self.privateStateExitStatus {
+            completeReady(DesktopError(message: Self.privateStateError))
+            failBridge(Self.privateStateError)
+            startItem.isEnabled = false
+            return
+        }
         completeReady(DesktopError(message: "本机服务已退出。"))
         let detail = [backendFailureKind, "退出码 \(process.terminationStatus)"].filter { !$0.isEmpty }.joined(separator: " · ")
         if activeMeeting != nil, activeInput == "live" {

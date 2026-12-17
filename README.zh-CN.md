@@ -89,7 +89,7 @@
 
 ```sh
 python3 -m venv .venv-live
-.venv-live/bin/pip install -r requirements-build.txt
+.venv-live/bin/pip install -r requirements-build.txt -c requirements-build.lock
 .venv-live/bin/python tools/collect_dependency_notices.py
 .venv-live/bin/python tools/verify_meeting_workbench.py --native
 /bin/zsh tools/build_workbench_backend.sh
