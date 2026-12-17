@@ -79,20 +79,21 @@ export function detectionStatus(snapshot: MeetingSnapshot | null, stale = false,
   const terminal = state === 'failed' || state === 'outcome_unknown'
   // Ending or recovering a meeting resets the primary state to idle, but
   // preserves the failure. Explicitly resuming does not clear that failure.
-  const unresolved = state === 'idle' && !!m.coordinator_error && primary == null
+  const primaryError = typeof m.coordinator_error === 'string' && !!m.coordinator_error
+  const unresolved = state === 'idle' && primaryError
   // A service incident blocks new batches even when the primary lane is pending.
   if (service?.state === 'exhausted' || terminal || unresolved) {
     const reason = service?.state === 'exhausted'
       ? cause(m.detection_service_error)
       : cause(m.coordinator_error_details, m.coordinator_error || state)
-    // An exhausted shared gate prevents even a scheduled primary retry.
-    // Conversely, a merely scheduled service backoff is not a manual retry cue.
-    const canReset = terminal || (typeof m.coordinator_error === 'string' && !!m.coordinator_error) ||
+    // Only coordinator_state owns the active claim. A permission change can
+    // reset it to pending and leave obsolete retry metadata marked running.
+    // A primary error also blocks the service lane even past its scheduled time.
+    const canReset = terminal || primaryError ||
       (!!m.detection_service_error && typeof m.detection_service_error === 'object' &&
         !Array.isArray(m.detection_service_error) && Object.keys(m.detection_service_error).length > 0)
-    const retry = ready && known && validRetries && canReset && state !== 'running' &&
-      primary?.state !== 'running' && service?.state !== 'scheduled' &&
-      (primary?.state !== 'scheduled' || service?.state === 'exhausted')
+    const serviceWaiting = service?.state === 'scheduled' && !primaryError
+    const retry = ready && known && validRetries && canReset && state !== 'running' && !serviceWaiting
     return {
       label: '问题识别已中断', tone: 'danger', retry,
       notice: `新发言的问题识别已中断。${reason}${retry ? '确认后可手动重试。' : ''}`,

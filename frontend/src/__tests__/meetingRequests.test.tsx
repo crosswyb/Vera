@@ -698,6 +698,45 @@ describe('new speech detection feedback', () => {
     expect(JSON.parse(String(calls[0][1]?.body))).toEqual({ action })
   })
 
+  const sharedWait = { detection_service_retry: scheduled, detection_service_error: { http_status: 429 } }
+  const races = [
+    { ...sharedWait, coordinator_state: 'failed', coordinator_error: 'request_failed',
+      coordinator_error_details: { code: 'http_error', http_status: 401 } },
+    { coordinator_state: 'pending', coordinator_error: null, coordinator_retry: { state: 'running' },
+      detection_service_retry: { state: 'exhausted' }, detection_service_error: { http_status: 401 } },
+  ]
+  it.each(races)('allows one explicit recovery when neither lane can advance: %o', async incident => {
+    const control = deferred()
+    const { refreshes } = mount(Promise.resolve(Response.json(reading(incident))), control, '/controls')
+    await screen.findByText('问题识别已中断')
+    expect(document.body).toHaveTextContent('认证失败')
+    const button = retryButton()
+    expect(button).not.toBeNull()
+    fireEvent.click(button!)
+    fireEvent.click(button!)
+    await control.send({})
+    expect(badge()).toHaveTextContent('正在确认识别状态')
+    await refreshes[0].send(reading({ coordinator_state: 'pending' }))
+    expect(badge()).toHaveTextContent('等待问题识别')
+    expect(retryButton()).toBeNull()
+    const posts = vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST')
+    expect(posts.map(([path, req]) => [path, JSON.parse(String(req?.body))]))
+      .toEqual([['/live/v2/meetings/a/controls', { action: 'retry_coordinator' }]])
+  })
+
+  it.each([
+    { ...sharedWait, coordinator_state: 'pending' },
+    { ...races[0], research_paused: true },
+    { ...races[1], permissions: { model: false } },
+    { ...races[1], coordinator_state: 'running' },
+  ])('does not bypass a live retry, backoff, pause or permission block: %o', async incident => {
+    mount(Promise.resolve(Response.json(reading(incident))))
+    await screen.findByRole('button', { name: '会议信息' })
+    expect(retryButton()).toBeNull()
+    expect(badge().querySelector('.live-dot')).toBeNull()
+    expect(vi.mocked(fetch).mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0)
+  })
+
   it('clears a previous error only on recovery and keeps a single review task separate', async () => {
     const { refreshes } = mount(Promise.resolve(Response.json(reading(failed))))
     fireEvent.click(await screen.findByRole('button', { name: '会议信息' }))
