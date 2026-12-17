@@ -122,8 +122,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speechLeaseTask: Task<Void, Never>?
     private var fileLease: SpeechLease?
     private var captureInputsStopped = false
+    private var activeRecordingDirectory: URL?
+    private var activeRecordingFailed = false
+    private var activeCaptureFinishRejected = false
     private var activeEpoch: String? {
-        didSet { captureInputsStopped = false; captureStoppedAt = nil }
+        didSet {
+            captureInputsStopped = false; captureStoppedAt = nil
+            activeRecordingDirectory = nil; activeRecordingFailed = false; activeCaptureFinishRejected = false
+        }
     }
     private var activeOutbox: URL?
     private var outboxTask: Task<Void, Never>?
@@ -2348,6 +2354,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 captureProblem = nil; captureProblemCode = nil; captureState = "starting"
                 captureFinish = nil; captureFinishMeetingId = meeting
                 activeInput = "live"; activeEpoch = epoch; activeOutbox = outbox
+                activeRecordingDirectory = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
                 activeMeeting = meeting; lastMeeting = meeting
                 status = "正在连接音频…"
                 unopened = nil
@@ -2760,6 +2767,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             return
         }
         guard meeting == activeMeeting, event["capture_epoch"] as? String == activeEpoch else { return }
+        if CaptureEventOutbox.reportsRecordingFailure(type: type, state: event["state"] as? String, code: event["code"] as? String) {
+            activeRecordingFailed = true
+        }
         // The outbox delivers authoritative events. A delayed pipe message
         // from a previous epoch never changes a newer capture's state.
         if type == "transcript.interim", captureState == "listening",
@@ -2993,6 +3003,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         }
                         captureFinish = result; captureFinishMeetingId = manifest.meetingID
                         if result == "failed" {
+                            // An actual rejection is different from a lost reply.
+                            activeCaptureFinishRejected = true
                             captureState = "error"
                             status = "部分录音尚未确认保存。本机记录已保留；请检查磁盘和目录后，再点击“重试保存”。"
                             return
@@ -3086,6 +3098,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard activeMeeting != nil || beginningCapture else { return .terminateNow }
         guard !quitting else { return .terminateLater }
+        if activeCaptureHasConfirmedFailure {
+            cancelUnconfirmedQuit()
+            return .terminateCancel
+        }
         quitting = true
         let meeting = activeMeeting
         stopWithStatus("正在保存录音和转写后退出…")
@@ -3098,16 +3114,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func finishRequestedQuit(meeting: String?, deadline: ContinuousClock.Instant) async -> Bool {
         while (activeMeeting != nil || beginningCapture) && ContinuousClock.now < deadline {
+            if activeCaptureHasConfirmedFailure { break }
             try? await Task.sleep(for: .milliseconds(100))
         }
-        if beginningCapture || (activeInput == "live" && activeMeeting != nil && !hasReplayableActiveCapture) {
-            quitting = false
-            status = "已取消退出：录音收尾尚未确认。请保留应用，待保存完成后再退出；保存失败时可重试。"
-            publishNativeState()
+        if beginningCapture || (activeInput == "live" && activeMeeting != nil &&
+                               (activeCaptureHasConfirmedFailure || !hasReplayableActiveCapture)) {
+            cancelUnconfirmedQuit()
             return false
         }
-        // A valid local seal allows the next launch to replay delivery, not to
-        // claim that this meeting was archived or to implicitly end it now.
+        // Valid local recordings plus a replayable journal allow the next launch
+        // to deliver them. This is not a backend confirmation or permission to End.
         if let meeting, activeMeeting == nil, activeInput == "live", captureFinishMeetingId == meeting,
            ["complete", "with_gaps", "no_audio"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
             let data = try? JSONSerialization.data(withJSONObject: ["action": "end"])
@@ -3116,13 +3132,30 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return true
     }
 
-    private var hasReplayableActiveCapture: Bool {
+    private func cancelUnconfirmedQuit() {
+        quitting = false
+        status = "已取消退出：录音收尾尚未确认。请保留应用，待保存完成后再退出；保存失败时可重试。"
+    }
+
+    private var activeCaptureJournal: (CaptureEventOutbox.Manifest, CaptureEventOutbox.Seal)? {
         guard !privateStateRejected, let meeting = activeMeeting, let epoch = activeEpoch, let directory = activeOutbox,
               directory.lastPathComponent == epoch,
               let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
               manifest.meetingID == meeting, manifest.epoch == epoch,
-              let seal = try? CaptureEventOutbox.Seal.read(from: directory) else { return false }
-        return seal.saved
+              let seal = try? CaptureEventOutbox.Seal.read(from: directory) else { return nil }
+        return (manifest, seal)
+    }
+
+    private var activeCaptureHasConfirmedFailure: Bool {
+        guard activeInput == "live", activeMeeting != nil else { return false }
+        if activeRecordingFailed || activeCaptureFinishRejected { return true }
+        guard let (manifest, seal) = activeCaptureJournal else { return false }
+        return seal.reportsRecordingFailure(for: manifest)
+    }
+
+    private var hasReplayableActiveCapture: Bool {
+        guard let directory = activeRecordingDirectory, let (manifest, seal) = activeCaptureJournal else { return false }
+        return seal.hasReplayableRecordings(for: manifest, in: directory)
     }
 
     func applicationWillTerminate(_ notification: Notification) {

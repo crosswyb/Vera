@@ -11,14 +11,18 @@ final class CaptureRecording {
     private(set) var sampleRate: Double = 0
 
     init(directory: URL, epoch: String, source: AudioSourceKind) throws {
+        url = try Self.fileURL(directory: directory, epoch: epoch, source: source)
+        guard !FileManager.default.fileExists(atPath: url.path) else {
+            throw AudioCoreError.invalidConfig("Recording already exists; start a new recording segment.")
+        }
+    }
+
+    static func fileURL(directory: URL, epoch: String, source: AudioSourceKind) throws -> URL {
         guard directory.isFileURL, directory.path.hasPrefix("/"),
               !epoch.isEmpty, epoch.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_") }) else {
             throw AudioCoreError.invalidConfig("Invalid recording destination.")
         }
-        url = directory.appendingPathComponent("01-原始音频-\(source.rawValue)-\(epoch).caf")
-        guard !FileManager.default.fileExists(atPath: url.path) else {
-            throw AudioCoreError.invalidConfig("Recording already exists; start a new recording segment.")
-        }
+        return directory.appendingPathComponent("01-原始音频-\(source.rawValue)-\(epoch).caf")
     }
 
     func append(_ buffer: AVAudioPCMBuffer) throws {
@@ -66,7 +70,14 @@ final class CaptureRecording {
 
     /// Verify the frame count and decode the tail after the writer closes.
     func hasReadableFrames() -> Bool {
-        guard closed, frames > 0, let saved = try? AVAudioFile(forReading: url),
+        closed && Self.hasReadableFrames(at: url, frames: frames, sampleRate: sampleRate)
+    }
+
+    static func hasReadableFrames(at url: URL, frames: UInt64, sampleRate: Double) -> Bool {
+        guard frames > 0, sampleRate.isFinite, sampleRate > 0,
+              let file = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]),
+              file.isRegularFile == true, file.isSymbolicLink == false,
+              let saved = try? AVAudioFile(forReading: url),
               saved.length > 0, UInt64(saved.length) == frames,
               saved.processingFormat.sampleRate == sampleRate else { return false }
         let count = AVAudioFrameCount(min(saved.length, 4096))

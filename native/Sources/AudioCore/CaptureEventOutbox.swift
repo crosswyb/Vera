@@ -28,10 +28,50 @@ public enum CaptureEventOutbox {
     public struct Seal: Codable, Sendable {
         public let saved: Bool
         public let hadAudio: Bool
+        // Optional for journals created by older versions. Those journals can
+        // still be drained, but cannot attest to an active recording on Quit.
+        fileprivate let recordingProof: RecordingProof?
 
         public static func read(from directory: URL) throws -> Self {
             try JSONDecoder().decode(Self.self, from: Data(contentsOf: directory.appendingPathComponent("seal.json")))
         }
+
+        public func reportsRecordingFailure(for manifest: Manifest) -> Bool {
+            guard let proof = recordingProof, proof.meetingID == manifest.meetingID, proof.epoch == manifest.epoch else { return false }
+            return proof.failed
+        }
+
+        public func hasReplayableRecordings(for manifest: Manifest, in directory: URL) -> Bool {
+            guard saved, hadAudio, let proof = recordingProof, !proof.failed,
+                  proof.meetingID == manifest.meetingID, proof.epoch == manifest.epoch else { return false }
+            let sources = Set(manifest.sources)
+            guard !sources.isEmpty, sources.count == manifest.sources.count, !sources.contains(.file),
+                  Set(proof.tracks.keys) == Set(sources.map(\.rawValue)),
+                  directory.resolvingSymlinksInPath().path == directory.path else { return false }
+            return sources.allSatisfy { source in
+                guard let receipt = proof.tracks[source.rawValue], receipt.state == "saved",
+                      let frames = receipt.frames, let rate = receipt.sampleRate,
+                      let path = try? CaptureRecording.fileURL(directory: directory, epoch: manifest.epoch, source: source) else { return false }
+                return CaptureRecording.hasReadableFrames(at: path, frames: frames, sampleRate: rate)
+            }
+        }
+    }
+
+    fileprivate struct TrackReceipt: Codable, Equatable, Sendable {
+        let state: String?
+        let frames: UInt64?
+        let sampleRate: Double?
+    }
+
+    fileprivate struct RecordingProof: Codable, Sendable {
+        let meetingID: String
+        let epoch: String
+        let tracks: [String: TrackReceipt]
+        let failed: Bool
+    }
+
+    public static func reportsRecordingFailure(type: String, state: String?, code: String?) -> Bool {
+        (type == "audio.recording" && state == "failed") || (type == "audio.error" && code == "recording_failed")
     }
 
     public static func pending(in directory: URL) throws -> [URL] {
@@ -59,6 +99,8 @@ public enum CaptureEventOutbox {
         private var backlogReported = false
         private var saved = true
         private var hadAudio = false
+        private var recordings: [String: TrackReceipt] = [:]
+        private var recordingFailed = false
         private var sealing = false
         // Accessed only on the disk queue. A failed atomic publication can be
         // retried without recording the coalesced gaps a second time.
@@ -81,6 +123,18 @@ public enum CaptureEventOutbox {
             lock.lock()
             if (event.framesReceived ?? 0) > 0 || event.type == "transcript.final" { hadAudio = true }
             if sealing || CaptureEventOutbox.replaceable(event.type) { lock.unlock(); return }
+            if CaptureEventOutbox.reportsRecordingFailure(type: event.type, state: event.state, code: event.code) {
+                recordingFailed = true
+            }
+            if event.type == "audio.recording", manifest.sources.contains(event.source) {
+                // These receipts must survive acknowledgement/removal of the
+                // corresponding events while the final stop is still pending.
+                let key = event.source.rawValue
+                let rate = event.sampleRate.flatMap { $0.isFinite ? $0 : nil }
+                let receipt = TrackReceipt(state: event.state, frames: event.framesReceived, sampleRate: rate)
+                if let previous = recordings[key], previous != receipt { recordingFailed = true }
+                recordings[key] = receipt
+            }
             let final = event.type == "transcript.final"
             // Reserve independent space for close/recording/error events even
             // when a recognizer returns a burst of final text.
@@ -128,6 +182,8 @@ public enum CaptureEventOutbox {
                     let losses = dropped
                     var complete = saved
                     let recordedAudio = hadAudio
+                    let proof = RecordingProof(meetingID: manifest.meetingID, epoch: manifest.epoch,
+                                               tracks: recordings, failed: recordingFailed)
                     lock.unlock()
                     for (source, range) in losses {
                         var gap = AudioEvent(meetingID: manifest.meetingID, captureEpoch: manifest.epoch,
@@ -138,7 +194,7 @@ public enum CaptureEventOutbox {
                         gap.audioEndMS = range.upperBound
                         do { try record(gap) } catch { complete = false }
                     }
-                    sealedValue = Seal(saved: complete, hadAudio: recordedAudio)
+                    sealedValue = Seal(saved: complete, hadAudio: recordedAudio, recordingProof: proof)
                 }
                 do {
                     try JSONEncoder().encode(sealedValue).write(to: directory.appendingPathComponent("seal.json"), options: .atomic)

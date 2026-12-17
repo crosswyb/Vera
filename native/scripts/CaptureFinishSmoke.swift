@@ -3,6 +3,7 @@
 private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private static var received: [String] = []
+    private static var quitFinishAttempts = 0
     static var paths: [String] { lock.lock(); defer { lock.unlock() }; return received }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -12,10 +13,19 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
         let isFinish = path.hasSuffix("/capture/finish")
         precondition(isFinish || path.hasSuffix("/audio-events"))
         if isFinish { precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech") }
-        Self.lock.lock(); Self.received.append(path); Self.lock.unlock()
+        Self.lock.lock()
+        let fixtureReply: String
+        if path == "/live/v2/meetings/synthetic-quit/capture/finish" {
+            Self.quitFinishAttempts += 1
+            fixtureReply = Self.quitFinishAttempts == 1 ? #"{"state":"failed"}"# : #"{"state":"complete"}"#
+        } else {
+            Self.received.append(path)
+            fixtureReply = isFinish ? #"{"state":"no_audio"}"# : "{}"
+        }
+        Self.lock.unlock()
         let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data((isFinish ? #"{"state":"no_audio"}"# : "{}").utf8))
+        client?.urlProtocol(self, didLoad: Data(fixtureReply.utf8))
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -23,27 +33,122 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
 
 extension DesktopController {
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
-        let host = DesktopController(), epoch = UUID().uuidString
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(epoch)
-        defer { try? FileManager.default.removeItem(at: dir) }
-        host.activeEpoch = epoch; host.activeMeeting = "synthetic-quit"; host.activeOutbox = dir
-        host.captureState = "stopping"; host.quitting = true
-        let manifest = CaptureEventOutbox.Manifest(meetingID: "synthetic-quit", epoch: epoch, sources: [.system])
-        try manifest.write(to: dir)
-        let denied = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
-        precondition(!denied && !host.quitting && host.activeMeeting == "synthetic-quit")
-        let journal = CaptureEventOutbox.Writer(directory: dir, manifest: manifest)
+        let host = DesktopController()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func begin() throws -> (CaptureEventOutbox.Manifest, URL, CaptureEventOutbox.Writer) {
+            let epoch = UUID().uuidString
+            let dir = root.appendingPathComponent(epoch)
+            let manifest = CaptureEventOutbox.Manifest(meetingID: "synthetic-quit", epoch: epoch, sources: [.system, .microphone])
+            try manifest.write(to: dir)
+            host.activeEpoch = epoch; host.activeMeeting = manifest.meetingID; host.activeOutbox = dir
+            host.activeRecordingDirectory = root.resolvingSymlinksInPath()
+            host.captureState = "stopping"
+            return (manifest, dir, .init(directory: dir, manifest: manifest))
+        }
+
+        func readyTrack(_ source: AudioSourceKind, for manifest: CaptureEventOutbox.Manifest,
+                        to journal: CaptureEventOutbox.Writer) throws -> URL {
+            let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+            let samples = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+            samples.frameLength = 1600
+            samples.floatChannelData?[0].initialize(repeating: 0.1, count: 1600)
+            let recorder = try CaptureRecording(directory: root, epoch: manifest.epoch, source: source)
+            try recorder.append(samples)
+            recorder.close()
+            precondition(recorder.hasReadableFrames())
+            var event = AudioEvent(meetingID: manifest.meetingID, captureEpoch: manifest.epoch,
+                                   streamID: source.rawValue, seq: 1, type: "audio.recording", source: source)
+            event.state = "saved"; event.framesReceived = recorder.frames; event.sampleRate = recorder.sampleRate
+            journal.submit(event)
+            return recorder.url
+        }
+
+        func quitIsAllowed(deadline: ContinuousClock.Instant = .now) async -> Bool {
+            host.quitting = true
+            return await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: deadline)
+        }
+
+        let (_, legacyDir, emptyJournal) = try begin()
+        let unsealed = await quitIsAllowed()
+        precondition(!unsealed && !host.quitting)
+        emptyJournal.seal(); try await emptyJournal.flush()
+        let queueOnly = await quitIsAllowed()
+        precondition(!queueOnly && !host.quitting)
+        try Data(#"{"saved":true,"hadAudio":true}"#.utf8).write(to: legacyDir.appendingPathComponent("seal.json"))
+        let oldQueueOnly = await quitIsAllowed()
+        precondition(!oldQueueOnly && !host.quitting)
+
+        let (incomplete, _, oneTrack) = try begin()
+        _ = try readyTrack(.system, for: incomplete, to: oneTrack)
+        oneTrack.seal(); try await oneTrack.flush()
+        let missingSource = await quitIsAllowed()
+        precondition(!missingSource && !host.quitting)
+
+        let (failed, failureDir, failedJournal) = try begin()
+        _ = try readyTrack(.system, for: failed, to: failedJournal)
+        var failure = AudioEvent(meetingID: failed.meetingID, captureEpoch: failed.epoch,
+                                 streamID: "microphone", seq: 1, type: "audio.recording", source: .microphone)
+        failure.state = "failed"; failure.code = "recording_failed"
+        failedJournal.submit(failure); failedJournal.seal(); try await failedJournal.flush()
+        precondition(try! CaptureEventOutbox.Seal.read(from: failureDir).saved)
+        let failureRequested = ContinuousClock.now
+        let failedTrack = await quitIsAllowed(deadline: failureRequested.advanced(by: .seconds(5)))
+        precondition(!failedTrack && !host.quitting && failureRequested.duration(to: .now) < .seconds(2))
+
+        let (failedBeforeSeal, _, _) = try begin()
+        var confirmedFailure = AudioEvent(meetingID: failedBeforeSeal.meetingID, captureEpoch: failedBeforeSeal.epoch,
+                                          streamID: "system", seq: 1, type: "audio.recording", source: .system)
+        confirmedFailure.state = "failed"; confirmedFailure.code = "recording_unreadable"
+        host.audioLine(try JSONEncoder().encode(confirmedFailure))
+        let failureBeforeSealRequested = ContinuousClock.now
+        let refusedBeforeSeal = await quitIsAllowed(deadline: failureBeforeSealRequested.advanced(by: .seconds(5)))
+        precondition(!refusedBeforeSeal && !host.quitting && failureBeforeSealRequested.duration(to: .now) < .seconds(2))
+
+        let (complete, directory, journal) = try begin()
+        _ = try readyTrack(.system, for: complete, to: journal)
+        let microphoneFile = try readyTrack(.microphone, for: complete, to: journal)
         journal.seal(); try await journal.flush()
-        host.quitting = true
-        let allowed = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
-        precondition(allowed && host.activeMeeting == "synthetic-quit" && host.captureFinish == nil)
+        let acknowledged = try CaptureEventOutbox.pending(in: directory)
+        // A recording event may already be acknowledged independently of the
+        // final capture request; the seal must preserve the receipt.
+        for event in acknowledged { try FileManager.default.removeItem(at: event) }
+        host.captureFinish = "failed" // The bridge can do this without an audio write failure.
+        let committedTracks = await quitIsAllowed()
+        precondition(acknowledged.count == 2 && committedTracks)
+        precondition(host.activeMeeting == complete.meetingID && host.captureFinish == "failed")
         host.activeEpoch = UUID().uuidString
-        let stale = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
+        host.activeRecordingDirectory = root.resolvingSymlinksInPath()
+        let stale = await quitIsAllowed()
         precondition(!stale && !host.quitting)
-        host.activeMeeting = nil; host.activeEpoch = nil; host.activeOutbox = nil
-        let idle = await host.finishRequestedQuit(meeting: nil, deadline: .now)
+        host.activeEpoch = complete.epoch
+        host.activeRecordingDirectory = root.resolvingSymlinksInPath()
+        let temporarilyUnavailable = root.appendingPathComponent("unavailable-fixture.caf")
+        try FileManager.default.moveItem(at: microphoneFile, to: temporarilyUnavailable)
+        let unavailableTrack = await quitIsAllowed()
+        precondition(!unavailableTrack && !host.quitting)
+        try FileManager.default.moveItem(at: temporarilyUnavailable, to: microphoneFile)
+
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [FixtureCaptureAck.self]
+        host.session = URLSession(configuration: transport)
+        host.port = 12345; host.agentToken = "fixture-agent"; host.speechToken = "fixture-speech"
+        host.processActiveOutbox(complete, directory: directory)
+        await host.outboxTask?.value
+        precondition(host.activeCaptureFinishRejected && host.hasReplayableActiveCapture)
+        let knownRejection = await quitIsAllowed()
+        precondition(!knownRejection && !host.quitting)
+        precondition(host.applicationShouldTerminate(NSApp) == .terminateCancel &&
+                     !host.quitting && host.captureFinish == "failed" && host.captureState == "error")
+        // The same normal retry path may later receive a positive ACK.
+        host.processActiveOutbox(complete, directory: directory)
+        await host.outboxTask?.value
+        precondition(host.activeMeeting == nil && host.captureFinish == "complete" &&
+                     !host.activeCaptureFinishRejected && !FileManager.default.fileExists(atPath: directory.path))
+        let idle = await quitIsAllowed()
         precondition(idle)
-        print("Quit boundary passed: unsealed and stale journals refused; sealed remains pending without ending the meeting; idle quits.")
+        print("Quit boundary passed: queue-only, missing/failed, unavailable file, stale epoch and explicit rejection denied; two closed tracks replayable without final ACK; accepted retry clears refusal; idle quits.")
     }
 
     @MainActor static func verifyConfigRecovery() async throws {
