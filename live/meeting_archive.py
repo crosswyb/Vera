@@ -8,6 +8,7 @@ from datetime import datetime
 from difflib import SequenceMatcher
 
 from live.artifact_writer import digest
+from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.store import LiveError, encode, require, uid
@@ -380,7 +381,8 @@ class MeetingArchive(RecordingArchive):
         summary = meeting["summary"]
         revisions = {row["anchor"]: row["text"] for row in self._summary_revisions(db, meeting["id"])
                      if row.get("text") and not row.get("withdrawn")}
-        return render_summary(meeting, [], summary["result"],
+        visible = {**meeting, "title": summary.get("visible_title", meeting["title"])}
+        return render_summary(visible, [], summary["result"],
                               overview_needs_review=summary.get("overview_needs_review", False),
                               presentation=summary.get("presentation"), revisions=revisions)
 
@@ -745,6 +747,8 @@ class MeetingArchive(RecordingArchive):
                     follow_ups = []
                     verified_references = []
                     for question in self._items(db, 'wb_question', m['id']):
+                        if has_local_material(question):
+                            continue
                         result = question.get('result') or {}
                         brief = result.get('brief') if isinstance(result.get('brief'), dict) else None
                         short_ans = (brief.get('short_answer') or '').strip() if brief else ''
@@ -818,7 +822,7 @@ class MeetingArchive(RecordingArchive):
                     result, error, error_details = None, "save_failed", None
                 else:
                     attempt.update(file_state="verified_saved", accepted=True)
-                    summary.update(result=result, fingerprint=work["fingerprint"],
+                    summary.update(result=result, fingerprint=work["fingerprint"], visible_title=m["title"],
                                    latest_fingerprint=work["fingerprint"], basis_stale=False,
                                    visible_generation=summary["generation"], incomplete=False,
                                    overview_needs_review=needs_review, presentation=presentation)

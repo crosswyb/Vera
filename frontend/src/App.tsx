@@ -1619,6 +1619,7 @@ export function App() {
   const handleImportAudio = async (opts: {
     title: string
     fileId: string
+    audioDigest: string
     modelRecipient?: string
     allowModel: boolean
     allowSearch: boolean
@@ -1631,6 +1632,7 @@ export function App() {
         await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
           method: 'PUT',
           body: {
+            audio_digest: opts.audioDigest,
             provider: opts.speechScope.provider,
             kind: 'file',
             sources: ['file'],
@@ -1671,6 +1673,7 @@ export function App() {
         await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
           method: 'PUT',
           body: {
+            audio_digest: opts.audioDigest,
             provider: opts.speechScope.provider,
             kind: 'file',
             sources: ['file'],
@@ -1708,6 +1711,7 @@ export function App() {
       await api(`/live/v2/meetings/${encodeURIComponent(created.id)}/speech-authorization`, {
         method: 'PUT',
         body: {
+          audio_digest: opts.audioDigest,
           provider: opts.speechScope.provider,
           kind: 'file',
           sources: ['file'],
@@ -1825,7 +1829,11 @@ export function App() {
 
     const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], provider)
     const speechAuth = activeSnapshot.meeting.speech_authorization
-    if (!matchesAuthorizedSpeechScope(speechAuth, scope)) {
+    if (!existingJob?.audio_digest) {
+      notify('旧录音缺少校验信息，请重新导入原始文件。')
+      return
+    }
+    if (!matchesAuthorizedSpeechScope(speechAuth, scope) || speechAuth?.audio_digest !== existingJob.audio_digest) {
       setSpeechConsentState({
         open: true,
         scope,
@@ -1835,6 +1843,7 @@ export function App() {
             body: {
               provider: scope.provider,
               kind: 'file',
+              audio_digest: existingJob.audio_digest,
               sources: ['file'],
               revision: scope.revision,
             },

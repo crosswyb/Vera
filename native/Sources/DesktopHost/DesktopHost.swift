@@ -205,15 +205,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         var replacingExisting = false
     }
     private var exports: [ObjectIdentifier: MarkdownExport] = [:]
-    private lazy var session: URLSession = {
+    private lazy var session = Self.localSession(requestTimeout: 3, resourceTimeout: 4)
+    // Resume verifies up to 2 GB on the archive volume before changing state.
+    private lazy var resumeSession = Self.localSession(requestTimeout: 120, resourceTimeout: 125)
+    private static func localSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
         config.httpShouldSetCookies = false
         config.urlCache = nil
-        config.timeoutIntervalForRequest = 3
-        config.timeoutIntervalForResource = 4
+        config.timeoutIntervalForRequest = requestTimeout
+        config.timeoutIntervalForResource = resourceTimeout
         return URLSession(configuration: config, delegate: LocalRequestDelegate(), delegateQueue: nil)
-    }()
+    }
     private static func resolveDirectoryOverride(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         keys: [String],
@@ -1663,7 +1666,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if let body { request.httpMethod = "POST"; request.httpBody = body; request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let method { request.httpMethod = method }
-        let (data, response) = try await session.data(for: request)
+        let transport = path.hasSuffix("/audio-import/resume") ? resumeSession : session
+        let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw DesktopError(message: "会议服务响应无效。") }
         guard (200...299).contains(http.statusCode) else {
             if owner || speech, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -3065,6 +3069,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if helper?.isRunning == true { helper?.terminate() }
         if backend?.isRunning == true { backend?.terminate() }
         session.invalidateAndCancel()
+        resumeSession.invalidateAndCancel()
         ownerToken = ""; agentToken = ""; speechToken = ""
     }
 }

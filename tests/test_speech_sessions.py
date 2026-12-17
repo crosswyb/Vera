@@ -1,5 +1,6 @@
 """Exercise cloud scope and capture completion through the local backend."""
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from live.workbench_contracts import AudioEvent, AudioImport, AudioImportFinish, AudioImportResume, NewMeeting, SpeechAuthorization
 from live_api import create_app
+from live.store import LiveError
 
 
 class SpeechSessionTest(unittest.TestCase):
@@ -104,10 +106,11 @@ class SpeechSessionTest(unittest.TestCase):
         meeting = self.wb.create(self.owner, NewMeeting(title='可恢复文件', input_kind='audio_file'))
         mid = meeting['id']
         revision = self.wb.provider_settings.current.revision
+        digest = hashlib.sha256(b'original audio').hexdigest()
         self.wb.speech_authorize(self.owner, mid, SpeechAuthorization(
-            provider=provider, kind='file', sources=['file'], revision=revision))
+            provider=provider, kind='file', sources=['file'], revision=revision, audio_digest=digest))
         job = AudioImport(import_id='resume-file', file_name='会议.m4a', duration_ms=120000,
-                          bytes=4096, provider=provider, settings_revision=revision)
+                          bytes=4096, provider=provider, settings_revision=revision, audio_digest=digest)
         self.wb.begin_import(self.agent, mid, job)
         current = self.wb.snapshot(self.owner, mid)['meeting']
         path = self.wb.writer_for(current).path(current['audio_import']['original_path'])
@@ -127,6 +130,13 @@ class SpeechSessionTest(unittest.TestCase):
             type='import.progress', source='file', occurred_at=self.now, audio_end_ms=60000))
         self.wb.finish_import(agent, mid, AudioImportFinish(import_id='resume-file', state='failed', error='网络中断'))
         return mid, agent, path
+
+    def test_changed_file_cannot_use_original_grant_or_resume_checkpoint(self):
+        mid, agent, path = self._failed_file_import()
+        path.write_bytes(b'replaced audio')
+        with self.assertRaisesRegex(LiveError, '归档录音已变化'):
+            self.wb.resume_import(agent, mid, AudioImportResume(import_id='resume-file'))
+        self.assertEqual(self.wb.snapshot(self.owner, mid)['meeting']['audio_import']['state'], 'failed')
 
     def test_file_import_resume_refreshes_authorization_and_cleans_checkpoint(self):
         mid, agent, _ = self._failed_file_import()
@@ -478,10 +488,14 @@ class SpeechSessionTest(unittest.TestCase):
     def test_deepseek_import_keeps_original_partial_transcript_and_failed_position(self):
         self.meeting = self.wb.create(self.owner, NewMeeting(title='文件转写测试', input_kind='audio_file'))
         self.mid = self.meeting['id']
-        self.assertEqual(self.authorize(provider='deepseek', kind='file', sources=('file',)).status_code, 200)
+        self.assertEqual(self.authorize(provider='deepseek', kind='file', sources=('file',), audio_digest='a'*64).status_code, 200)
+        mismatch = AudioImport(import_id='other', file_name='other.wav', duration_ms=1000, bytes=2048,
+                               settings_revision=1, provider='deepseek', audio_digest='b'*64)
+        with self.assertRaisesRegex(LiveError, '重新确认上传文件'):
+            self.wb.begin_import(self.agent, self.mid, mismatch)
         self.assertEqual(self.client.post(self.url('audio-import', internal=True), headers=self.native_headers, json={
             'provider': 'deepseek', 'import_id': 'job-1', 'file_name': '录音.wav',
-            'duration_ms': 130_000, 'bytes': 2048, 'settings_revision': 1,
+            'duration_ms': 130_000, 'bytes': 2048, 'settings_revision': 1, 'audio_digest': 'a'*64,
         }).status_code, 200)
         config = self.session(epoch='job-1', kind='file', sources=('file',)).get_json()
         self.assertEqual(config['endpoint'], 'https://api.deepseek.com/v1/tools/asr')

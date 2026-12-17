@@ -402,6 +402,7 @@ export function ImportAudioDialog({
   onImport: (opts: {
     title: string
     fileId: string
+    audioDigest: string
     modelRecipient?: string
     allowModel: boolean
     allowSearch: boolean
@@ -414,10 +415,11 @@ export function ImportAudioDialog({
   const [approved, setApproved] = useState<string>()
   const allowModel = Boolean(approved && approved === recipient?.recipient_id)
   const [allowSearch, setAllowSearch] = useState(false)
-  const [uploadAgreed, setUploadAgreed] = useState(false)
+  const [approvedUpload, setApprovedUpload] = useState<string>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   const audioFile = nativeState?.audioFile ?? null
+  const titleEdited = useRef(false)
   const activeFileProvider = settings?.speech?.file_provider || nativeState?.speechFileProvider || 'apple_local'
   const appleFileInstalled =
     (nativeState?.fileModelState || nativeState?.modelState) === 'installed' || !nativeState
@@ -456,12 +458,21 @@ export function ImportAudioDialog({
   const focusRef = useQuietDialogFocus(open)
 
   useEffect(() => {
-    if (isRetranscribe && retranscribeMeetingTitle) {
+    if (!open) {
+      titleEdited.current = false
+      setTitle('')
+    } else if (retranscribeMeetingTitle) {
       setTitle(retranscribeMeetingTitle)
-    } else if (audioFile?.name && !title) {
+    } else if (audioFile?.name && !titleEdited.current) {
       setTitle(audioFile.name.replace(/\.[^.]+$/, ''))
     }
-  }, [audioFile?.id, isRetranscribe, retranscribeMeetingTitle])
+  }, [open, audioFile?.id, retranscribeMeetingTitle])
+
+  const uploadKey = JSON.stringify([audioFile?.id, audioFile?.digest, speechScope.signature])
+  const uploadAgreed = approvedUpload === uploadKey
+  useEffect(() => {
+    setApprovedUpload(undefined)
+  }, [uploadKey])
 
   useEffect(() => {
     setApproved(undefined)
@@ -471,7 +482,7 @@ export function ImportAudioDialog({
   useEffect(() => {
     if (!open) {
       setError('')
-      setUploadAgreed(false)
+      setApprovedUpload(undefined)
     }
   }, [open])
 
@@ -488,6 +499,7 @@ export function ImportAudioDialog({
       await onImport({
         title: title.trim() || retranscribeMeetingTitle || audioFile.name,
         fileId: audioFile.id,
+        audioDigest: audioFile.digest,
         modelRecipient: allowModel ? approved : undefined,
         allowModel,
         allowSearch: allowModel && allowSearch,
@@ -559,7 +571,10 @@ export function ImportAudioDialog({
                   required
                   maxLength={120}
                   value={title}
-                  onChange={(e) => setTitle(e.target.value)}
+                  onChange={(e) => {
+                    titleEdited.current = true
+                    setTitle(e.target.value)
+                  }}
                   placeholder="默认使用音频文件名"
                   className="mac-field"
                 />
@@ -569,7 +584,7 @@ export function ImportAudioDialog({
                 <CloudUploadConsentBox
                   speechScope={speechScope}
                   checked={uploadAgreed}
-                  onChange={setUploadAgreed}
+                  onChange={(checked) => setApprovedUpload(checked ? uploadKey : undefined)}
                   checkboxLabel="同意上传选定文件进行转写"
                 />
               ) : (

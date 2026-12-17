@@ -132,7 +132,14 @@ class SpeechWorkbench:
                          'custom_hotwords': custom_hotwords,
                          'vocabulary_destination': vocab_dest, 'version': version}
                 # Showing the same scope twice must not invalidate a running lease.
+                if kind == 'file':
+                    existing_digest = meeting.get('audio_import', {}).get('audio_digest')
+                    scope['audio_digest'] = value.audio_digest or existing_digest
+                    require(scope['audio_digest'], '请选择音频后重新确认上传', 409)
+                    require(not existing_digest or scope['audio_digest'] == existing_digest,
+                            '音频与本场原始录音不一致，请重新选择', 409)
                 if (all(previous.get(key) == scope[key] for key in ('state', 'provider', 'kind', 'destination', 'sources'))
+                        and previous.get('audio_digest') == scope.get('audio_digest')
                         and previous.get('custom_hotwords', []) == custom_hotwords
                         and previous.get('vocabulary_destination', '') == vocab_dest):
                     return previous

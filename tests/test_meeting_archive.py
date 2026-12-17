@@ -97,6 +97,31 @@ class MeetingArchiveTest(unittest.TestCase):
         listed = next(row for row in self.wb.home(self.owner)["meetings"] if row["id"] == self.mid)
         self.assertEqual(listed["document_count"], 3)
 
+    def test_rename_preserves_saved_minutes_and_updates_cancelled_status(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="合成讨论"))
+        self.wb.control(self.owner, self.mid, "end")
+        self.wb.rename_meeting(self.owner, self.mid, "新标题")
+        self.assertIn("生成失败", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+        self.wb.retry_summary(self.owner, self.mid)
+        work = self.wb.summary_work(self.agent)
+        self.wb.finish_summary(self.agent, work, self.result(work))
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.wb.rename_meeting(self.owner, self.mid, "再次改名")
+        Path(saved["path"]).write_text("外部修改", encoding="utf-8")
+        visible = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(visible["saved_content"], saved["content"])
+        self.assertEqual(visible["content"], "外部修改")
+
+    def test_summary_excludes_restored_local_material_before_projecting_question(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="合成讨论"))
+        self.wb.control(self.owner, self.mid, "end")
+        with self.wb.store.transaction() as db:
+            question = dict(id="local-question", meeting_id=self.mid, title="仅限本机",
+                            state="completed", local_material_only=True, result={
+                                "evidence_status": "supported", "brief": {"short_answer": "本机附件摘要"}})
+            self.wb.store._put(db, "wb_question", question["id"], question)
+        self.assertEqual(self.wb.summary_work(self.agent)["verified_references"], [])
+
     def test_model_failure_keeps_readable_draft_and_requires_explicit_retry(self):
         self.wb.utterance(self.owner, self.mid, Utterance(text="本机验证完成后再确定日期。"))
         self.wb.control(self.owner, self.mid, "end")

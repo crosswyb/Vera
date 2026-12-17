@@ -186,6 +186,10 @@ export function FeishuSettingsTab({
         body: { query: chatQuery.trim() },
       })
       setChats(res.items ?? [])
+      if (chatId && !res.items?.some((chat) => chat.id === chatId)) {
+        setChatId('')
+        setDirty(true)
+      }
       setFeedback(res.items?.length ? '从下拉框选择接收通知的群聊。' : '未找到匹配的群聊。')
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '搜索群聊失败')
@@ -200,6 +204,10 @@ export function FeishuSettingsTab({
     setBusy(true)
     try {
       const selectedChat = chats.find((c) => c.id === chatId)
+      if (enabled && delivery === 'chat' && !selectedChat) {
+        setFeedback('请选择接收通知的群聊。')
+        return
+      }
       const res = await api<FeishuSettingsPayload>('/live/v2/feishu/settings', {
         method: 'PUT',
         body: {
@@ -211,6 +219,10 @@ export function FeishuSettingsTab({
         },
       })
       setPayload(res)
+      setFolder('')
+      setFolderName(res.settings.folder_name || '')
+      setChatId(res.settings.chat_id || '')
+      setChats(res.settings.chat_id ? [{ id: res.settings.chat_id, name: res.settings.chat_name || res.settings.chat_id }] : [])
       resetReview()
       setOffset(0)
       setDirty(false)
@@ -452,7 +464,7 @@ export function FeishuSettingsTab({
         <div className="flex flex-wrap items-center gap-2.5">
           <button
             type="submit"
-            disabled={busy || !payload || (!dirty && !needsConfirmation)}
+            disabled={busy || !payload || (!dirty && !needsConfirmation) || (enabled && delivery === 'chat' && !chatId)}
             className="mac-btn-primary"
           >
             保存飞书设置

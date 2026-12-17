@@ -634,9 +634,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] != "expired", "会议内容已清理，仅可删除记录", 409)
-            if m.get("summary", {}).get("state") in {"pending", "running"}:
+            summary = m.get("summary", {})
+            if summary.get("has_result") or summary.get("result"):
+                summary.setdefault("visible_title", m["title"])
+            if summary.get("state") in {"pending", "running"}:
                 self._end_attempt(db, m, "failed", "context_changed")
             m.update(title=title, renamed_at=time.time())
+            if summary.get("error") == "context_changed" and not (summary.get("has_result") or summary.get("result")):
+                from live.meeting_archive import final_segments, render_summary
+                self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status="failed"),
+                                   "03-会议纪要-状态")
             self._event(db, m, "meeting.renamed", {})
             self._save(db, m)
         # Keep the directory stable: recordings and in-flight tasks own its path.
@@ -972,6 +979,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         "同一份录音已有会议，请在原会议重新转写", 409)
             require(value.file_name.strip() and not any(c in "/\\" or ord(c) < 32 or ord(c) == 127 for c in value.file_name), "音频名称无效", 400)
             speech = self._configured_speech(m, value.provider, 'file', ['file'], value.settings_revision) if value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS else {'provider': value.provider}
+            if value.provider not in LOCAL_SPEECH_PROVIDERS:
+                require(value.audio_digest and m["speech_authorization"].get("audio_digest") == value.audio_digest,
+                        "音频已变化，请重新确认上传文件", 409)
             if value.provider == "qwen_local":
                 from live.transcript_refiner import collect_speech_hotwords
                 speech = {**speech, "hotwords": collect_speech_hotwords(self, db, m, limit=40, max_bytes=400)}
@@ -1130,6 +1140,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._save(db, meeting)
 
     def resume_import(self, principal, mid, value):
+        # Hash the archived copy without holding the SQLite writer lock.
+        with self.store.read_transaction() as db:
+            source = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, source["project_id"], {"agent"})
+            original = source.get("audio_import", {})
+            require(original.get("import_id") == value.import_id and original.get("original_path")
+                    and original.get("audio_digest"), "无法核实原始录音，请重新导入", 409)
+            archived = self.writer_for(source).path(original["original_path"])
+        try:
+            with archived.open("rb") as stream:
+                identity = os.fstat(stream.fileno())
+                actual = hashlib.file_digest(stream, "sha256").hexdigest()
+        except OSError:
+            raise LiveError("无法读取归档录音，请检查原始文件", 409) from None
+        require(actual == original["audio_digest"], "归档录音已变化，请恢复原始文件后再继续", 409)
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
@@ -1139,17 +1164,25 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(job.get("state") in {"failed", "cancelled", "interrupted"}, "当前导入任务不需要恢复", 409)
             provider = job.get("provider")
             require(provider in {"dashscope", "deepseek"}, "本机转写任务不支持断点续传，请重新导入", 409)
+            require(job.get("audio_digest") == actual and job.get("original_path") == original["original_path"],
+                    "录音已更新，请重新核对", 409)
             # Revalidate the current authorized scope. The owner may have
             # reconfirmed the same meeting after changing the provider
             # settings, which gives the resumed task a new authorization
             # version and endpoint snapshot.
             speech = self._configured_speech(m, provider, "file", ["file"], self.provider_settings.current.revision)
+            require(m["speech_authorization"].get("audio_digest") == actual,
+                    "上传授权与录音不一致，请重新确认", 409)
             recording = next((row for row in m.get("recordings", [])
                               if row.get("epoch") == value.import_id and row.get("source") == "file"), None)
             require(recording is not None and recording.get("state") in {"saved", "partial"},
                     "原始音频尚未完整保存，无法从断点继续", 409)
             path = self.writer_for(m).path(recording["path"])
             require(path.is_file() and path.stat().st_size > 0, "找不到已保存的原始音频", 409)
+            current = path.stat()
+            require(path == archived and os.path.samestat(identity, current)
+                    and identity.st_mtime_ns == current.st_mtime_ns and identity.st_size == current.st_size,
+                    "校验期间录音已变化，请重新核对", 409)
             duration = int(job.get("duration_ms") or recording.get("duration_ms") or 0)
             require(duration > 0, "音频时长记录无效，无法恢复", 409)
             start_ms = int(job.get("failed_at_ms") or job.get("processed_ms") or 0)

@@ -248,6 +248,46 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertEqual(self.cli.create_document.call_count, 1)
         self.assertFalse(self.sync.process_one())
 
+    def test_same_result_after_failed_notification_requires_review_only_for_message(self):
+        self.configure()
+        self.publish()
+        self.sync.process_one()
+        self.cli.send_message.side_effect = FeishuError('测试失败', 'permission')
+        self.sync.process_one()
+        failed = self.latest()
+        self.rerun()
+        self.assertEqual(self.latest()['state'], 'awaiting')
+        self.assertFalse(self.sync.process_one())
+        preview = self.confirm(failed['id'])
+        self.assertIn(failed['url'], preview['message'])
+        self.assertIn('仅补发', preview['body'])
+        self.cli.send_message.side_effect = None
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'sent')
+        self.cli.create_document.assert_called_once()
+        self.assertEqual(self.cli.send_message.call_args_list[0], self.cli.send_message.call_args_list[1])
+
+    def test_restricted_meeting_title_never_enters_delivery(self):
+        self.configure()
+        for title in ('内部保密', '禁止外发', '预算500万元'):
+            self.meeting['title'] = title
+            self.publish()
+            self.assertEqual(self.sync.recent(self.owner), [])
+
+    def test_reconfirmed_notification_cannot_use_replaced_link(self):
+        self.configure()
+        self.publish()
+        self.sync.process_one()
+        self.cli.send_message.side_effect = FeishuError('测试失败', 'permission')
+        self.sync.process_one()
+        self.rerun()
+        jid = self.latest()['id']
+        self.confirm(jid)
+        self.change(JOB, jid, remote_id='OtherDoc', url='https://example.feishu.cn/docx/OtherDoc')
+        self.sync.process_one()
+        self.assertEqual(self.latest()['state'], 'cancelled')
+        self.cli.send_message.assert_called_once()
+
     def test_new_destination_never_redirects_already_saved_document(self):
         self.configure(); self.publish(); self.sync.process_one(); self.configure(folder='different')
         self.assertFalse(self.sync.process_one())

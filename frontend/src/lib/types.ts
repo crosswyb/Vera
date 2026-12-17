@@ -60,6 +60,7 @@ export interface MergedAudioInfo {
 }
 
 export interface AudioImportInfo {
+  audio_digest?: string
   import_id?: string
   file_name?: string
   provider?: 'apple_local' | 'qwen_local' | 'dashscope' | 'deepseek' | string
@@ -94,6 +95,7 @@ export interface SummaryStatusInfo {
 }
 
 export interface SpeechAuthorizationInfo {
+  audio_digest?: string
   state?: 'authorized' | 'revoked' | string
   authorized?: boolean
   provider?: string

@@ -234,6 +234,19 @@ it('shows an owner-only offline maintenance notice only while storage reports pe
   expect(api.mock.calls).toEqual([['/live/v2/storage'], ['/live/v2/storage']])
 })
 
+it('does not reauthorize a hidden Feishu group after searching', async () => {
+  const settings = { enabled: true, revision: 2, needs_confirmation: true, chat_id: 'A', chat_name: '原群', folder_token: 'folder' }
+  const api = vi.fn().mockResolvedValueOnce({ settings, jobs: [] }).mockResolvedValueOnce({ authorized: true })
+    .mockResolvedValueOnce({ items: [{ id: 'B', name: '新群' }] })
+  render(<FeishuSettingsTab api={api} />)
+  fireEvent.change(await screen.findByPlaceholderText('输入群名称搜索'), { target: { value: '新群' } })
+  fireEvent.click(screen.getByText('搜索群聊'))
+  await screen.findByText('新群')
+  expect(screen.getByText('保存飞书设置')).toBeDisabled()
+  fireEvent.change(screen.getByText('新群').parentElement!, { target: { value: 'B' } })
+  expect(screen.getByText('保存飞书设置')).toBeEnabled()
+})
+
 it('requires fresh Feishu preview and explicit consent for exactly one pending card', async () => {
   const snapshot = {
     settings: { enabled: true, revision: 2 }, jobs: [],
@@ -407,6 +420,21 @@ describe('meeting model consent', () => {
     await waitFor(() => expect(onCreate).toHaveBeenCalledWith(expect.objectContaining({
       modelRecipient: b.recipient_id, allowResearch: true,
     })))
+  })
+
+  it('resets upload consent and automatic title when the selected audio changes', async () => {
+    const props = { open: true, onOpenChange: vi.fn(), onImport: vi.fn(), nativeAvailable: true,
+      settings: { speech: { file_provider: 'deepseek' } } as ServiceSettingsResponse }
+    const dialog = (id: string) => <ImportAudioDialog {...props} nativeState={{
+      audioFile: { id, digest: id.repeat(64), name: id + '.wav', durationMS: 1000, bytes: 256 },
+    } as NativeState} />
+    const view = render(dialog('a'))
+    fireEvent.click(screen.getByLabelText('同意上传选定文件进行转写'))
+    expect(screen.getByText('导入并转写')).toBeEnabled()
+    view.rerender(dialog('b'))
+    expect(screen.getByLabelText('同意上传选定文件进行转写')).not.toBeChecked()
+    expect(screen.getByText('导入并转写')).toBeDisabled()
+    expect(screen.getByLabelText('会议名称')).toHaveValue('b')
   })
 
   it('binds audio import to the observed recipient; search cannot grant the model', async () => {
@@ -3703,6 +3731,7 @@ describe('Build 77 exception-path regressions', () => {
     ['empty sources', [], 'https://deepseek.example/v1/tools/asr', true],
     ['changed destination', ['file'], 'https://old.example/v1/tools/asr', true],
     ['exact file scope', ['file'], 'https://deepseek.example/v1/tools/asr', false],
+    ['changed digest', ['file'], 'https://deepseek.example/v1/tools/asr', true],
   ] as const)(
     'validates cloud file breakpoint resume consent scope (%s)',
     async (_label, authSources, authDest, requiresReconsent) => {
@@ -3791,6 +3820,7 @@ describe('Build 77 exception-path regressions', () => {
                 provider: 'deepseek',
                 kind: 'file',
                 destination: authDest,
+                audio_digest: _label === 'changed digest' ? 'digest-other' : 'digest-abc',
                 sources: [...authSources],
               },
               recordings: [
@@ -3830,7 +3860,7 @@ describe('Build 77 exception-path regressions', () => {
           expect(confirmBtn).toBeEnabled()
           fireEvent.click(confirmBtn)
           await waitFor(() => expect(authPuts).toHaveLength(1))
-          expect(authPuts[0]).toMatchObject({ provider: 'deepseek', kind: 'file', sources: ['file'] })
+          expect(authPuts[0]).toMatchObject({ provider: 'deepseek', kind: 'file', sources: ['file'], audio_digest: 'digest-abc' })
         } else {
           expect(screen.queryByText('允许上传音频继续转写？')).not.toBeInTheDocument()
           expect(authPuts).toHaveLength(0)

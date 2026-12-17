@@ -33,6 +33,7 @@ class DeleteMeeting(Contract):
 
 
 class SpeechAuthorization(Contract):
+    audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     revoke: bool = False
     provider: Literal["dashscope", "deepseek"] | None = None
     kind: Literal["live", "file"] | None = None

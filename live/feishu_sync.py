@@ -19,7 +19,7 @@ from live.artifact_writer import digest
 from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
 from live.store import LiveError, encode, require, uid
-from live.source_reader import needs_internal_records, restricted_meeting_context, restrict_public_query
+from live.source_reader import needs_internal_records, restricted_meeting_context, restricted_speech, restrict_public_query
 
 
 SETTING = 'wb_feishu_settings'
@@ -101,6 +101,13 @@ def _receipt_hash(job, payload, remote_id, url):
     return digest(encode([job['id'], job.get('confirmation'), payload, remote_id, url]))
 
 
+def _notification_hash(job, settings, title, answer):
+    # The saved document can have a new retrieval timestamp after a recheck.
+    # Only the original, verified link and exact message may be sent again.
+    return digest(encode([job['id'], job['signature'], job['receipt_hash'], job['remote_id'],
+                          job['url'], settings, title, answer]))
+
+
 def _authorized(db, settings, pid):
     owner = _row(db, 'member', settings.get('authorized_by'))
     return (settings.get('enabled') is True and settings.get('account_key') and settings.get('folder_token')
@@ -112,6 +119,9 @@ def _authorized(db, settings, pid):
 class FeishuSync:
     def _shareable(self, db, meeting, question):
         if question.get('memory_used') or has_local_material(question):
+            return False
+        title = meeting.get('title', '')
+        if restrict_public_query(title) or restricted_speech(title):
             return False
         if meeting.get('data_scope') == 'synthetic':
             return True
@@ -212,6 +222,17 @@ class FeishuSync:
         last = json.loads(row[0]) if row else {}
         # Never retarget a receipt, resurrect a cancellation or transfer manual approval on a re-run.
         if last.get('signature') == signature:
+            if (last.get('stage') == 'message' and last.get('notification_hash')
+                    and last.get('meeting_id') == meeting['id']
+                    and last.get('permissions_hash') == digest(encode(meeting['permissions']))
+                    and (last['state'] == 'failed' or (last['state'] == 'awaiting' and last.get('notification_only')))):
+                candidate = dict(last, **refs, basis_hash=basis_hash, meeting_state=meeting['state'],
+                                 mode='review', state='awaiting', notification_only=True, updated_at=time.time())
+                for key in ('challenge', 'confirmed_by', 'confirmed_at', 'confirmation'):
+                    candidate.pop(key, None)
+                if self._payload(db, candidate, preview=True):
+                    self.store._put(db, JOB, last['id'], candidate)
+                return
             if last['state'] in ('sent', 'unknown'):
                 return
             if last['state'] == 'running' or last.get('url'):
@@ -275,8 +296,13 @@ class FeishuSync:
             return None
         if job['stage'] == 'message':
             remote_id, url = job.get('remote_id'), job.get('url')
-            if (not settings.get('chat_id') or not _valid_document(remote_id, url)
-                    or job.get('receipt_hash') != _receipt_hash(job, payload, remote_id, url)):
+            if not settings.get('chat_id') or not _valid_document(remote_id, url):
+                return None
+            if job.get('notification_only'):
+                if (job.get('mode') != 'review' or not job.get('receipt_hash')
+                        or job.get('notification_hash') != _notification_hash(job, settings, payload[1], payload[3])):
+                    return None
+            elif job.get('receipt_hash') != _receipt_hash(job, payload, remote_id, url):
                 return None
         return payload
 
@@ -336,6 +362,8 @@ class FeishuSync:
         binding = {k: job[k] for k in ('id', 'project_id', 'meeting_id', 'question_id', 'version',
                                         'generation', 'doc_id', 'doc_hash', 'signature', 'permissions_hash',
                                         'delivery_version', 'basis_hash')}
+        if job.get('notification_only'):
+            binding['notification_hash'] = job['notification_hash']
         return digest(encode([binding, job.get('challenge'), job['meeting_generation'], meeting.get('renamed_at'), payload]))
 
     def review(self, principal, job_id, *, confirmation=None, dismiss=False):
@@ -356,8 +384,10 @@ class FeishuSync:
                 if confirmation is None:
                     job['challenge'] = secrets.token_hex(16)
                     self.store._put(db, JOB, job_id, job)
-                    return dict(fingerprint=self._fingerprint(job, payload, meeting), title=_safe_text(title, 230), body=_plain_markdown(body),
-                                message=f"{title}\n{answer}\n【新建文档链接】" if settings['chat_id'] else '',
+                    link = job['url'] if job.get('notification_only') else '【新建文档链接】'
+                    return dict(fingerprint=self._fingerprint(job, payload, meeting), title=_safe_text(title, 230),
+                                body='已有云文档，仅补发下方群通知。' if job.get('notification_only') else _plain_markdown(body),
+                                message=f"{title}\n{answer}\n{link}" if settings['chat_id'] else '',
                                 account=settings['account_name'], folder=settings['folder_name'],
                                 folder_token=settings['folder_token'], chat=settings['chat_name'], chat_id=settings['chat_id'])
                 fingerprint = self._fingerprint(job, payload, meeting)
@@ -452,6 +482,8 @@ class FeishuSync:
                                       stage='message' if settings['chat_id'] else 'document',
                                       url=url, remote_id=remote_id,
                                       receipt_hash=_receipt_hash(job, payload, remote_id, url))
+                        if settings['chat_id'] and not job.get('test'):
+                            update['notification_hash'] = _notification_hash({**job, **update}, settings, title, answer)
                     else:
                         dispatched = True
                         receipt = self.cli.send_message(settings['chat_id'], f"{title}\n{answer}\n{job['url']}", job['id'])
