@@ -2851,7 +2851,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             ):
                 if self._prune_meeting_index_snapshots(m, keep=keep):
                     self._save(db, m)
-                return
+                return m["index_state"]
             try:
                 index_path = m["directory"] + f"/index-{m['seq']:08d}.md"
                 m["index_hash"] = self.writer_for(m).write(index_path, content)
@@ -2862,6 +2862,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             except (OSError, LiveError):
                 m["index_state"] = "save_failed"
             self._save(db, m)
+            return m["index_state"]
 
     def artifact(self, principal, did):
         with self.store.read_transaction() as db:

@@ -277,10 +277,18 @@ class SummaryRevisionVersion(Contract):
     expected_revision: int = Field(ge=1)
 
 
+class RelatedSummaryRevision(Contract):
+    anchor: str = Field(pattern=r"^minutes-[a-f0-9]{24}$")
+    expected_revision: int = Field(ge=0)
+    preview_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class SummaryRevisionEdit(Contract):
     expected_revision: int = Field(ge=0)
     summary_version: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     text: str = Field(min_length=1, max_length=1200)
+    preview_if_related: bool = False
+    related: list[RelatedSummaryRevision] = Field(default_factory=list, max_length=36)
 
 
 class Claim(Contract):

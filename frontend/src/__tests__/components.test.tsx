@@ -591,8 +591,10 @@ describe('MeetingFilesPane business invariants', () => {
   it('shows manual 合成完整音频 button for legacy dual-track meeting and triggers POST callback', async () => {
     const onMergeAudio = vi.fn().mockResolvedValue(undefined)
     const onOpenFolder = vi.fn()
+    const retry = vi.fn().mockResolvedValue(undefined)
     const meeting: MeetingRecord = {
       id: 'm-legacy',
+      index_state: 'save_failed',
       title: '双轨历史会议',
       state: 'ended',
       recordings: [
@@ -614,7 +616,7 @@ describe('MeetingFilesPane business invariants', () => {
         onOpenPreview={vi.fn().mockResolvedValue(undefined)}
         onClosePreview={vi.fn()}
         onDownloadTranscript={vi.fn().mockResolvedValue(undefined)}
-        onRetryArchive={vi.fn().mockResolvedValue(undefined)}
+        onRetryArchive={retry}
         onRegenerateSummary={vi.fn().mockResolvedValue(undefined)}
         onMergeAudio={onMergeAudio}
         onOpenRecording={vi.fn()}
@@ -624,6 +626,9 @@ describe('MeetingFilesPane business invariants', () => {
       />,
     )
 
+    expect(screen.getByText(/会议索引未写入/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重试保存' }))
+    await waitFor(() => expect(retry).toHaveBeenCalledOnce())
     const mergeBtn = screen.getByRole('button', { name: '合成完整音频' })
     fireEvent.click(mergeBtn)
     await waitFor(() => expect(onMergeAudio).toHaveBeenCalledTimes(1))
@@ -635,6 +640,52 @@ describe('MeetingFilesPane business invariants', () => {
 })
 
 describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw', () => {
+  it.each(['only', 'selected', 'conflict'])('reviews only checked changes and preserves a draft: %s', async (mode) => {
+    const version = 'c'.repeat(64)
+    const listing = {
+      points: [{ anchor: 'topic', section: 'topics', text: '讨论 LumiraX。', revision: 0 }],
+      revisions: [],
+      summary_version: version,
+    }
+    const preview = [
+      { anchor: 'decision', section: 'decisions', preview_id: 'a', expected_revision: 0, before: '采用 LumiraX。', after: '采用 LuminaX。' },
+      { anchor: 'action', section: 'actions', preview_id: 'b', expected_revision: 2, before: '核对 LumiraX。', after: '核对 LuminaX。' },
+    ]
+    const api = vi.fn(async (_path: string, opts?: { body: { preview_if_related?: boolean } }) => {
+      if (!opts) return listing
+      if (opts.body.preview_if_related) return { preview }
+      if (mode === 'conflict') throw new Error('关联段落已变化，本次未保存。')
+      return { revision: 1, archive_pending: true }
+    })
+    const onSaved = vi.fn()
+    const onOpenChange = vi.fn()
+    render(<SummaryRevisionDialog open meetingId="m" api={api as never} onOpenChange={onOpenChange} onSaved={onSaved} />)
+    const corrected = '讨论 LuminaX。'
+    fireEvent.change(await screen.findByLabelText('修订内容'), { target: { value: corrected } })
+    fireEvent.click(screen.getByRole('button', { name: '保存修订' }))
+    const boxes = await screen.findAllByRole('checkbox')
+    expect(boxes).toHaveLength(2)
+    expect(boxes[0]).not.toBeChecked()
+    expect(boxes[1]).not.toBeChecked()
+    expect(screen.getByRole('button', { name: /保存并同步/ })).toBeDisabled()
+    expect(onSaved).not.toHaveBeenCalled()
+    fireEvent.click(boxes[1])
+    fireEvent.click(screen.getByRole('button', { name: mode === 'only' ? '只保存讨论要点' : '保存并同步 1 项' }))
+    expect(api.mock.calls[2][1]?.body).toEqual({
+      text: corrected, expected_revision: 0, summary_version: version,
+      ...(mode === 'only' ? {} : { related: [{ anchor: 'action', expected_revision: 2, preview_id: 'b' }] }),
+    })
+    if (mode === 'conflict') {
+      expect(await screen.findByRole('alert')).toHaveTextContent('未保存')
+      expect(onSaved).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: '返回修改' }))
+      expect(screen.getByLabelText('修订内容')).toHaveValue(corrected)
+    } else {
+      await waitFor(() => expect(onSaved).toHaveBeenCalledWith(true))
+      expect(onOpenChange).toHaveBeenCalledWith(false)
+    }
+  })
+
   it('prefills original text, renders live diff, restores original, and saves PUT revision', async () => {
     const originalText = '要求补充千问4 Max、GPT-5.4测试。'
     const listing: SummaryRevisionsResponse = {

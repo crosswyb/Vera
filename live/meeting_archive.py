@@ -268,6 +268,81 @@ def _grant_version(meeting):
                           permissions.get("model_granted_at", permissions.get("updated_at"))]))
 
 
+# Only suggest a single spelling change in a distinct term. Sentence edits,
+# quantities and ambiguous repeated occurrences remain ordinary local edits.
+_TERM = re.compile(r"(?<![a-zA-Z0-9_-])[A-Za-z]{4,32}(?![a-zA-Z0-9_-])|(?<=“)[\u4e00-\u9fff]{3,12}(?=”)")
+_NOT_SPELLING = re.compile(r"[零〇一二三四五六七八九十百千万亿两年月日不未否无禁是增减]")
+
+
+def _term_change(before, after):
+    for match in _TERM.finditer(before):
+        prefix, old, suffix = before[:match.start()], match.group(), before[match.end():]
+        if not after.startswith(prefix) or not after.endswith(suffix):
+            continue
+        replacement = _TERM.match(after, len(prefix))
+        if not replacement or after[replacement.end():] != suffix:
+            continue
+        new = replacement.group()
+        if old == new or before.count(old) != 1 or new in before:
+            continue
+        if old.isascii():
+            if not new.isascii() or not any(c.isupper() for c in old + new):
+                continue
+        elif _NOT_SPELLING.search(old + new):
+            continue
+        if len(old) == len(new):
+            if sum(a != b for a, b in zip(old, new)) == 1:
+                return old, new
+        elif old.isascii() and abs(len(old) - len(new)) == 1:
+            short, long = sorted((old, new), key=len)
+            if any(long[:i] + long[i + 1:] == short for i in range(len(long))):
+                return old, new
+    return None
+
+
+def _related_previews(meeting, version, point, revision, text, points, records, segments):
+    change = _term_change(point["text"], text)
+    if not change or point["section"] != "topics":
+        return {}
+    old, new = change
+    token = re.compile(r"(?<![a-zA-Z0-9_-])" + old + r"(?![a-zA-Z0-9_-])" if old.isascii() else old)
+
+    def evidence(item):
+        # A shared segment alone is ambiguous if a name appears twice, even in separate quotes.
+        sources = set()
+        for ref in item["source_refs"]:
+            sid = ref["segment_id"]
+            count = len(token.findall(segments[sid]["text"]))
+            if count > 1:
+                return None
+            if count and (not ref.get("quote") or token.search(ref["quote"])):
+                sources.add((sid, ref["revision"]))
+        return next(iter(sources)) if len(sources) == 1 else None
+
+    source = evidence(point)
+    if not source:
+        return {}
+    previews = {}
+    for target in points:
+        anchor = target["anchor"]
+        prior = records.get(anchor)
+        if target["section"] not in {"decisions", "actions"} or prior and not prior.get("withdrawn"):
+            continue
+        before = target["text"]
+        if before.count(old) != 1 or new in before or not token.search(before) or source != evidence(target):
+            continue
+        after = before.replace(old, new)
+        if len(after) > 1200 or re.search(r"[\x00-\x1f\x7f]", after):
+            continue
+        expected = prior["revision"] if prior else 0
+        # Content binding, not an authorization token: re-derived under the owner ACL on every write.
+        binding = [meeting["id"], meeting["summary"].get("generation"), version,
+                   point["anchor"], revision, text, anchor, expected, before, after]
+        previews[anchor] = {"anchor": anchor, "expected_revision": expected, "preview_id": digest(encode(binding)),
+                            "section": target["section"], "before": before, "after": after}
+    return previews
+
+
 class MeetingArchive(RecordingArchive):
     def _summary_event(self, db, meeting, stage):
         if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") == "1":
@@ -395,6 +470,8 @@ class MeetingArchive(RecordingArchive):
             self._publish_summary(meeting, self._visible_summary(db, meeting), restore=withdraw)
         except (OSError, UnicodeError, LiveError):
             raise LiveError("无法核验纪要保存结果，原稿未切换", 409) from None
+        # Each changed index needs a new sequence: the artifact writer never overwrites snapshots.
+        self._event(db, meeting, "summary.revised", {})
         if summary.get("state") in {"pending", "running"}:
             self._end_attempt(db, meeting, "failed", "draft_changed")
         self._save(db, meeting)
@@ -491,6 +568,11 @@ class MeetingArchive(RecordingArchive):
             previous = self._summary_revision(db, mid, anchor)
             revision = previous["revision"] if previous else 0
             require(value.expected_revision == revision, "修订已有新版本，请重新打开纪要", 409)
+            related_records = []
+            if not withdraw:
+                require(not (value.preview_if_related and value.related), "请先预览再确认关联修订", 400)
+                if value.preview_if_related or value.related:
+                    require(not previous or previous.get("withdrawn"), "该段已有人工修订，请重新打开纪要", 409)
             if withdraw:
                 require(previous and not previous.get("withdrawn"), "修订已撤回", 409)
                 db.execute("PRAGMA secure_delete=ON")
@@ -512,22 +594,49 @@ class MeetingArchive(RecordingArchive):
                     current = {segment["id"]: segment for segment in segments}
                     version, result = _current_summary(meeting, segments)
                     require(version and version == value.summary_version, "纪要已有新版本，请重新打开", 409)
-                    point = next((point for point in self._summary_points(result, current)
-                                  if point["anchor"] == anchor), None)
+                    points = {item["anchor"]: item for item in self._summary_points(result, current)}
+                    point = points.get(anchor)
                     require(point, "该段落已不在当前纪要中", 409)
                     require(text != point["text"].strip(), "请写明你要修订的内容", 400)
-                    require(sum(not row.get("withdrawn") for row in self._summary_revisions(db, mid)) < _SUMMARY_REVISION_LIMIT,
-                            "这场会议的修订已达上限", 409)
-                    record = {"anchor": anchor, "meeting_id": mid, "section": point["section"],
-                              "source_refs": point["source_refs"], "summary_version": version,
-                              "created_at": time.time(), "text": text, "withdrawn": False}
-            record.update(author_id=owner["id"], revision=revision + 1, updated_at=time.time())
-            self.store._put(db, SUMMARY_REVISION_RECORD, mid + ":" + anchor, record)
+                    records = {row["anchor"]: row for row in self._summary_revisions(db, mid)}
+
+                    def new_record(item, corrected):
+                        return {"anchor": item["anchor"], "meeting_id": mid, "section": item["section"],
+                                "source_refs": item["source_refs"], "summary_version": version,
+                                "created_at": time.time(), "text": corrected, "withdrawn": False}
+
+                    record = new_record(point, text)
+                    if value.preview_if_related or value.related:
+                        previews = _related_previews(meeting, version, point, revision, text,
+                                                     points.values(), records, current)
+                        if previews or value.related:
+                            require(meeting["summary"]["state"] not in {"pending", "running"},
+                                    "纪要正在更新，请稍后重新打开", 409)
+                        if value.preview_if_related and previews:
+                            return {"preview": list(previews.values())}
+                        require(len({item.anchor for item in value.related}) == len(value.related), "关联段落重复", 400)
+                        for item in value.related:
+                            proposal = previews.get(item.anchor)
+                            require(proposal and proposal["expected_revision"] == item.expected_revision
+                                    and proposal["preview_id"] == item.preview_id,
+                                    "关联段落已变化，本次未保存。请重新打开纪要", 409)
+                            target = new_record(points[item.anchor], proposal["after"])
+                            related_records.append((target, item.expected_revision))
+                    count = sum(not row.get("withdrawn") for row in records.values())
+                    require(count + 1 + len(related_records) <= _SUMMARY_REVISION_LIMIT, "这场会议的修订已达上限", 409)
+            invalidated = set()
+            for entry, expected in [(record, revision), *related_records]:
+                entry.update(author_id=owner["id"], revision=expected + 1, updated_at=time.time())
+                self.store._put(db, SUMMARY_REVISION_RECORD, mid + ":" + entry["anchor"], entry)
+                if expected:
+                    invalidated.add((entry["anchor"], expected))
             self._sync_summary_file_with_revisions(db, meeting, withdraw=withdraw)
-            self.business_memory.refresh_learning_sources(
-                db, meeting, invalidated_revisions={(anchor, revision)} if revision else ())
+            self.business_memory.refresh_learning_sources(db, meeting, invalidated_revisions=invalidated)
             result = {"anchor": anchor, "revision": record["revision"], "withdrawn": withdraw}
-        self.publish_index(mid)
+            if meeting.get("base_files", {}).get("summary", {}).get("state") == "save_failed":
+                result["archive_pending"] = True
+        if self.publish_index(mid) == "save_failed":
+            result["archive_pending"] = True
         return result
 
     def start_recording(self, principal, mid, value):

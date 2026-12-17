@@ -208,7 +208,37 @@ export function ActivityDialog({
   )
 }
 
-/* 3. Summary Revision Dialog (Prefill + Live Word-Level Diff + Restore + Withdraw + Save) */
+interface RelatedPreview {
+  anchor: string
+  expected_revision: number
+  preview_id: string
+  section: 'decisions' | 'actions'
+  before: string
+  after: string
+}
+
+interface RevisionResult {
+  preview?: RelatedPreview[]
+  archive_pending?: boolean
+}
+
+const SECTION_LABELS: Record<string, string> = {
+  topics: '讨论要点', decisions: '明确决定', actions: '后续行动', open_questions: '未决问题',
+}
+
+function RevisionDiff({ before, after }: { before: string; after: string }) {
+  return computeTextDiff(before, after).map((tok, idx) => {
+    if (tok.type === 'del') {
+      return <del key={idx} className="bg-[var(--diff-del-bg)] text-[var(--danger)] px-0.5 rounded line-through">{tok.text}</del>
+    }
+    if (tok.type === 'add') {
+      return <ins key={idx} className="bg-[var(--diff-add-bg)] text-[var(--success)] px-0.5 rounded no-underline font-medium">{tok.text}</ins>
+    }
+    return <span key={idx}>{tok.text}</span>
+  })
+}
+
+
 export function SummaryRevisionDialog({
   open,
   effectiveTheme = 'light',
@@ -224,7 +254,7 @@ export function SummaryRevisionDialog({
   meetingId: string
   initialAnchor?: string
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
-  onSaved: () => void
+  onSaved: (archivePending?: boolean) => void
 }) {
   const [listing, setListing] = useState<SummaryRevisionsResponse | null>(null)
   const [anchor, setAnchor] = useState('')
@@ -232,6 +262,9 @@ export function SummaryRevisionDialog({
   const [loading, setLoading] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const [preview, setPreview] = useState<RelatedPreview[]>([])
+  const [checked, setChecked] = useState<string[]>([])
+  const session = React.useRef(0)
   const focusRef = useQuietDialogFocus(open)
 
   // Backend moves revised anchors from `points` into `revisions` (mutually exclusive) — combine both!
@@ -264,7 +297,13 @@ export function SummaryRevisionDialog({
     })),
   ]
 
-  const loadListing = async () => {
+  const loadListing = async (id: number) => {
+    setListing(null)
+    setAnchor('')
+    setDraft('')
+    setPreview([])
+    setChecked([])
+    setBusy(false)
     if (!meetingId) return
     setLoading(true)
     setError('')
@@ -272,6 +311,7 @@ export function SummaryRevisionDialog({
       const res = await api<SummaryRevisionsResponse>(
         `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions`,
       )
+      if (id !== session.current) return
       setListing(res)
       const combined = [
         ...(res.revisions ?? []).map((rev) => ({
@@ -288,14 +328,15 @@ export function SummaryRevisionDialog({
       setAnchor(first?.anchor || '')
       setDraft(first?.text || '')
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取纪要段落失败')
+      if (id === session.current) setError(err instanceof Error ? err.message : '读取纪要段落失败')
     } finally {
-      setLoading(false)
+      if (id === session.current) setLoading(false)
     }
   }
 
   useEffect(() => {
-    if (open) void loadListing()
+    if (open) void loadListing(session.current)
+    return () => { session.current += 1 }
   }, [open, meetingId, initialAnchor])
 
   const selectedItem = allEditableItems.find((item) => item.anchor === anchor)
@@ -303,7 +344,6 @@ export function SummaryRevisionDialog({
   const baselineText = selectedItem?.currentText ?? originalText
   const isStale = Boolean(selectedItem?.stale)
   const existingRev = selectedItem?.hasRevision ? selectedItem : undefined
-  const diffTokens = computeTextDiff(originalText, draft)
   const hasChangedFromBaseline = draft.trim() !== baselineText.trim()
   const hasChangedFromOriginal = draft.trim() !== originalText.trim()
 
@@ -314,13 +354,18 @@ export function SummaryRevisionDialog({
     setDraft(item?.currentText ?? '')
   }
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault()
+  const handleSave = async (onlyThis = false) => {
+    const id = session.current
+    const reviewing = preview.length > 0
+    if (reviewing && !onlyThis && !checked.length) return
+    const related = onlyThis ? [] : preview
+      .filter((item) => checked.includes(item.anchor))
+      .map(({ anchor, expected_revision, preview_id }) => ({ anchor, expected_revision, preview_id }))
     if (!anchor || !draft.trim() || !hasChangedFromBaseline || isStale || busy) return
     setBusy(true)
     setError('')
     try {
-      await api(
+      const result = await api<RevisionResult>(
         `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions/${encodeURIComponent(anchor)}`,
         {
           method: 'PUT',
@@ -328,36 +373,46 @@ export function SummaryRevisionDialog({
             expected_revision: selectedItem?.revision ?? 0,
             ...(listing?.summary_version ? { summary_version: listing.summary_version } : {}),
             text: draft.trim(),
+            ...(!reviewing && !existingRev && selectedItem?.section === 'topics' ? { preview_if_related: true } : {}),
+            ...(related.length ? { related } : {}),
           },
         },
       )
-      onSaved()
+      if (id !== session.current) return
+      if (result.preview?.length) {
+        setChecked([])
+        setPreview(result.preview)
+        return
+      }
+      onSaved(result.archive_pending)
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存修订失败')
+      if (id === session.current) setError(err instanceof Error ? err.message : '保存修订失败')
     } finally {
-      setBusy(false)
+      if (id === session.current) setBusy(false)
     }
   }
 
   const handleWithdraw = async () => {
+    const id = session.current
     if (!anchor || !existingRev || busy) return
     setBusy(true)
     setError('')
     try {
-      await api(
+      const result = await api<RevisionResult>(
         `/live/v2/meetings/${encodeURIComponent(meetingId)}/summary-revisions/${encodeURIComponent(anchor)}`,
         {
           method: 'DELETE',
           body: { expected_revision: existingRev.revision },
         },
       )
-      onSaved()
+      if (id !== session.current) return
+      onSaved(result.archive_pending)
       onOpenChange(false)
     } catch (err) {
-      setError(err instanceof Error ? err.message : '撤回修订失败')
+      if (id === session.current) setError(err instanceof Error ? err.message : '撤回修订失败')
     } finally {
-      setBusy(false)
+      if (id === session.current) setBusy(false)
     }
   }
 
@@ -370,21 +425,45 @@ export function SummaryRevisionDialog({
         optics={DIALOG_GLASS_OPTICS}
         className="max-w-[580px] !rounded-[22px] !p-6"
       >
-        <div ref={focusRef} tabIndex={-1} className="outline-none">
-          <form id="summary-revision-form" onSubmit={handleSave} className="flex flex-col gap-4">
+        <div ref={focusRef} tabIndex={-1} className="min-h-0 flex flex-col outline-none">
+          <form id="summary-revision-form" onSubmit={(e) => { e.preventDefault(); void handleSave() }} className="flex min-h-0 flex-col gap-4">
             <SheetHeader
               icon={<PencilLine className="w-5 h-5" strokeWidth={1.75} />}
-              title="修订纪要"
-              description="已预填当前段落内容，直接修改需要调整的字词；保存后将立即更新纪要正文，并作为会后学习的依据。"
+              title={preview.length ? '核对关联段落' : '修订纪要'}
+              description={preview.length
+                ? '尚未保存。这些段落引用了同一段原话，请确认是否指同一事物。只同步你勾选的段落。'
+                : '原始转写不变。首次更正讨论要点中的术语时，可核对同源的决定和行动。已授权的会后学习会使用修订。'}
               onClose={() => onOpenChange(false)}
             />
 
-            {loading ? (
+            {preview.length > 0 ? (
+              <div className="min-h-0 overflow-y-auto vera-scroll space-y-3 text-[13px] break-words leading-relaxed">
+                <p className="font-medium">讨论要点</p>
+                <p><RevisionDiff before={baselineText} after={draft.trim()} /></p>
+                {preview.map((item) => (
+                  <label key={item.anchor} className="flex cursor-pointer items-start gap-2 border-t border-[var(--line)] pt-3">
+                    <input
+                      className="mt-1 shrink-0"
+                      type="checkbox"
+                      disabled={busy}
+                      checked={checked.includes(item.anchor)}
+                      onChange={(e) => setChecked(e.target.checked
+                        ? [...checked, item.anchor]
+                        : checked.filter((value) => value !== item.anchor))}
+                    />
+                    <span className="min-w-0">
+                      <span className="block font-medium">{SECTION_LABELS[item.section]}</span>
+                      <RevisionDiff before={item.before} after={item.after} />
+                    </span>
+                  </label>
+                ))}
+              </div>
+            ) : loading ? (
               <p className="text-[13px] text-[var(--muted)] py-6">正在加载可修订段落…</p>
             ) : allEditableItems.length === 0 ? (
               <p className="text-[13px] text-[var(--muted)] py-6">当前会议尚无可修订的纪要段落。</p>
             ) : (
-              <div className="space-y-3.5 text-[13px]">
+              <div className="min-h-0 overflow-y-auto vera-scroll space-y-3.5 text-[13px]">
                 <div className="space-y-1.5">
                   <label
                     htmlFor="summary-revision-select"
@@ -394,13 +473,14 @@ export function SummaryRevisionDialog({
                   </label>
                   <select
                     id="summary-revision-select"
+                    disabled={busy}
                     value={anchor}
                     onChange={(e) => handleSelectAnchor(e.target.value)}
                     className="mac-select w-full !border-[var(--border-strong)]"
                   >
                     {allEditableItems.map((item) => (
                       <option key={item.anchor} value={item.anchor}>
-                        {item.hasRevision ? '【已修订】' : ''}[{item.section}] {item.currentText.slice(0, 44)}
+                        {item.hasRevision ? '【已修订】' : ''}[{SECTION_LABELS[item.section] ?? '已修订'}] {item.currentText.slice(0, 44)}
                       </option>
                     ))}
                   </select>
@@ -420,7 +500,7 @@ export function SummaryRevisionDialog({
                     id="summary-revision-text"
                     rows={4}
                     maxLength={1200}
-                    readOnly={isStale}
+                    readOnly={isStale || busy}
                     value={draft}
                     onChange={(e) => setDraft(e.target.value)}
                     className="mac-textarea"
@@ -434,71 +514,67 @@ export function SummaryRevisionDialog({
                     <span>{hasChangedFromOriginal ? '已修改' : '未改动'}</span>
                   </div>
                   <div className="text-[13px] leading-relaxed whitespace-pre-wrap text-[var(--body-ink)] max-h-36 overflow-y-auto vera-scroll">
-                    {diffTokens.map((tok, idx) =>
-                      tok.type === 'del' ? (
-                        <del
-                          key={idx}
-                          className="bg-[var(--diff-del-bg)] text-[var(--danger)] px-0.5 rounded line-through"
-                        >
-                          {tok.text}
-                        </del>
-                      ) : tok.type === 'add' ? (
-                        <ins
-                          key={idx}
-                          className="bg-[var(--diff-add-bg)] text-[var(--success)] px-0.5 rounded no-underline font-medium"
-                        >
-                          {tok.text}
-                        </ins>
-                      ) : (
-                        <span key={idx}>{tok.text}</span>
-                      ),
-                    )}
+                    <RevisionDiff before={originalText} after={draft} />
                   </div>
                 </div>
-
-                {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
               </div>
             )}
+            {error && <p role="alert" className="text-[12.5px] text-[var(--danger)]">{error}</p>}
 
-            <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
-              {!isStale && (
+            {preview.length ? (
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+                <button type="button" className="mr-auto mac-btn-ghost" disabled={busy}
+                  onClick={() => { setPreview([]); setChecked([]); setError('') }}>
+                  返回修改
+                </button>
+                <button type="button" className="mac-btn-secondary" disabled={busy} onClick={() => void handleSave(true)}>
+                  只保存讨论要点
+                </button>
+                <button type="submit" className="mac-btn-primary" disabled={busy || !checked.length}>
+                  {busy ? '保存中…' : `保存并同步 ${checked.length} 项`}
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">
+                {!isStale && (
+                  <button
+                    type="button"
+                    disabled={!hasChangedFromOriginal || busy}
+                    onClick={() => setDraft(originalText)}
+                    className="mr-auto mac-btn-ghost !text-[12.5px]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    恢复原文
+                  </button>
+                )}
+                {existingRev && (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleWithdraw()}
+                    className="mac-btn-secondary !text-[var(--danger)] !border-[var(--danger-line)]"
+                  >
+                    撤回修订
+                  </button>
+                )}
                 <button
                   type="button"
-                  disabled={!hasChangedFromOriginal || busy}
-                  onClick={() => setDraft(originalText)}
-                  className="mr-auto mac-btn-ghost !text-[12.5px]"
+                  onClick={() => onOpenChange(false)}
+                  className="mac-btn-secondary !px-4"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  恢复原文
+                  关闭
                 </button>
-              )}
-              {existingRev && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleWithdraw()}
-                  className="mac-btn-secondary !text-[var(--danger)] !border-[var(--danger-line)]"
-                >
-                  撤回修订
-                </button>
-              )}
-              <button
-                type="button"
-                onClick={() => onOpenChange(false)}
-                className="mac-btn-secondary !px-4"
-              >
-                关闭
-              </button>
-              {!isStale && (
-                <button
-                  type="submit"
-                  disabled={busy || !hasChangedFromBaseline || !draft.trim()}
-                  className="mac-btn-primary !px-4"
-                >
-                  {busy ? '保存中…' : '保存修订'}
-                </button>
-              )}
-            </div>
+                {!isStale && (
+                  <button
+                    type="submit"
+                    disabled={busy || !hasChangedFromBaseline || !draft.trim()}
+                    className="mac-btn-primary !px-4"
+                  >
+                    {busy ? '保存中…' : '保存修订'}
+                  </button>
+                )}
+              </div>
+            )}
           </form>
         </div>
       </GlassDialogContent>
