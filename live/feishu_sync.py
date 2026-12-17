@@ -142,14 +142,18 @@ def _authorized(db, settings, pid):
 
 class FeishuSync:
     def _shareable(self, db, meeting, question):
-        if question.get('memory_used') or has_local_material(question):
+        if (question.get('memory_used') or question.get('detection_context') == 'memory'
+                or question.get('answer_context') == 'memory' or has_local_material(question)):
             return False
         title = meeting.get('title', '')
         if restrict_public_query(title) or restricted_speech(title):
             return False
         if meeting.get('data_scope') == 'synthetic':
             return True
-        if meeting.get('data_scope') != 'real':
+        # Older real-scope cards did not record memory input at every boundary.
+        # Absence of a marker isn't evidence that the existing result is public.
+        if (meeting.get('data_scope') != 'real' or question.get('detection_context') != 'meeting'
+                or question.get('answer_context') != 'no_memory'):
             return False
         result = question.get('result') or {}
         if (question.get('evidence_need') != 'public' or result.get('evidence_status') not in {'supported', 'mixed'}

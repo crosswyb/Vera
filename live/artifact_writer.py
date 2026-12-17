@@ -168,6 +168,8 @@ class ArtifactWriter:
 def render_document(meeting, question, result):
     synthetic = "\n> 合成测试材料，来源与回答用于验证程序；不代表真实检索或事实核验。\n" if meeting["mode"] == "demo" else ""
     lines = [f"# {question['title']}", synthetic]
+    if question.get("detection_context") == "memory" or question.get("answer_context") == "memory":
+        lines += ["> 使用过获准的业务记忆辅助，不能作为纯公开资料转发。", ""]
     brief = result.get("brief")
     if brief:
         lines += ["## 结论摘要", "", brief["short_answer"], ""]

@@ -1,13 +1,15 @@
 """Offline consent regressions. Fictional inputs with real-scope policy, never a live provider."""
+import json
 import os
 import sqlite3
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import requests
 
+from live.source_reader import Researcher
 from live.store import LiveError
 from live.workbench_contracts import NewQuestion, Utterance
 from live.workbench_runtime import OutcomeUnknown, WorkbenchRuntime
@@ -249,6 +251,171 @@ class MeetingModelConsent(unittest.TestCase):
         self.assertEqual("/tools/search" in prepared[0], search)
         self.assertNotEqual(self.recipient(), self.original)
         self.send.assert_not_called()
+
+    def live_memory(self):
+        self.wb.capabilities.update(memory_live_enrichment=True, detection_triage=False)
+        self.wb.business_memory.configure(self.owner, self.original, True, realtime=True)
+        return self.wb.business_memory.edit(self.owner, {"kind": "term", "subject": "合成讨论",
+            "key": "验收标准", "scope": "合成讨论", "text": "历史词甲仅作为上下文。", "pinned": True})
+
+    def public_memory_work(self):
+        entry = self.live_memory()
+        segment = self.wb.snapshot(self.owner, self.mid)["segments"][0]
+        self.wb.question(self.owner, self.mid, NewQuestion(title="合成讨论的验收标准有何公开依据？",
+            source_refs=[{"segment_id": segment["id"], "revision": segment["revision"]}],
+            public_query="public standard", web_search_requested=True))
+        search = Mock(spec=["search"])
+        search.search.return_value = [{"url": "https://example.org/fixture", "title": "合成公开来源",
+                                      "content": "这是仅供测试的公开资料正文，请核对原文及版本。" * 8}]
+        return entry, search, Researcher(search, self.runtime.model), self.wb.claim(self.agent)
+
+    @staticmethod
+    def public_answer(request):
+        prompt = json.loads(json.loads(request.body)["messages"][1]["content"])
+        quote = prompt["quote_options"][0]
+        return fixtures.completion({"answer": "请核对公开原文。", "brief": {
+            "short_answer": "请核对公开原文。", "key_points": [{"kind": "fact", "text": "核对原文。",
+            "claim_indices": [1]}], "caveat": "仅验证公开材料。"}, "evidence_status": "supported",
+            "claims": [{"text": "核对原文。", "source_id": quote["source_id"], "quote_id": quote["id"]}]})
+
+    def test_default_live_research_delivers_memory_only_to_synthesis_and_records_local_basis(self):
+        entry, search, engine, work = self.public_memory_work()
+        self.send.side_effect = lambda request, **_: self.public_answer(request)
+        self.runtime._research(self.agent, work, engine)
+        search.search.assert_called_once_with("public standard")
+        self.assertEqual(self.send.call_count, 1)
+        payload = json.loads(json.loads(self.send.call_args.args[0].body)["messages"][1]["content"])
+        self.assertEqual(payload["authorized_memory_hints"][0]["text"], entry["text"])
+        with self.store.read_transaction() as db:
+            q = self.store._get(db, "wb_question", work["question"]["id"])
+            self.assertEqual((q["state"], q["answer_context"]), ("completed", "memory"))
+            self.assertEqual(q["memory_used"]["entries"], [{"id": entry["id"], "version": entry["version"]}])
+            self.assertIn("不能作为纯公开资料转发", self.store._get(db, "wb_document", q["artifact_id"])["content"])
+            self.assertFalse(self.wb.feishu_sync._shareable(db, work["meeting"], q))
+
+    def test_live_memory_revoke_at_prepared_handoff_stops_model_and_does_not_replay(self):
+        _, search, engine, work = self.public_memory_work()
+        original = requests.Session.prepare_request
+        def revoke(session, request):
+            prepared = original(session, request)
+            self.wb.business_memory.configure(self.owner, self.original, True, realtime=False)
+            return prepared
+        with patch.object(requests.Session, "prepare_request", revoke):
+            self.runtime._research(self.agent, work, engine)
+        self.send.assert_not_called()
+        search.search.assert_called_once_with("public standard")
+        q = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+        self.assertEqual(q["state"], "failed")
+        self.assertFalse(q["result"])
+        self.assertIsNone(self.wb.claim(self.agent))
+
+    def test_live_memory_revoked_during_answer_is_not_published_or_replayed(self):
+        _, search, engine, work = self.public_memory_work()
+        def revoke(request, **_):
+            self.wb.business_memory.configure(self.owner, self.original, True, realtime=False)
+            return self.public_answer(request)
+        self.send.side_effect = revoke
+        self.runtime._research(self.agent, work, engine)
+        self.assertEqual(self.send.call_count, 1)  # The handoff was real, not undone.
+        q = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+        self.assertEqual((q["state"], q["result"], q["artifact_id"]), ("failed", None, None))
+        self.assertFalse(q["progress"].get("verified_brief") or q["progress"]["model"].get("draft"))
+        search.search.assert_called_once_with("public standard")
+
+    def test_selected_live_memory_is_not_handed_to_a_changed_model_recipient(self):
+        _, search, engine, work = self.public_memory_work()
+        self.deny_at_handoff(lambda: self.runtime._research(self.agent, work, engine))
+        search.search.assert_called_once_with("public standard")
+        q = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+        self.assertEqual(q["state"], "paused")
+        self.assertFalse(q["result"])
+
+    def test_changed_memory_blocks_correction_call_without_repeating_public_search(self):
+        entry, search, engine, work = self.public_memory_work()
+        def invalid_answer(request, **_):
+            self.wb.business_memory.edit(self.owner, {"kind": "term", "subject": "合成讨论",
+                "key": "验收标准", "scope": "合成讨论", "text": "更新后的合成词。", "pinned": True}, entry["id"])
+            return fixtures.completion({"answer": "invalid synthetic output"})
+        self.send.side_effect = invalid_answer
+        self.runtime._research(self.agent, work, engine)
+        self.assertEqual(self.send.call_count, 1)
+        search.search.assert_called_once_with("public standard")
+        self.assertIsNone(self.wb.snapshot(self.owner, self.mid)["questions"][0]["result"])
+
+    def test_memory_free_research_still_returns_a_usual_public_answer(self):
+        _, search, engine, work = self.public_memory_work()
+        self.wb.business_memory.configure(self.owner, self.original, True, realtime=False)
+        self.send.side_effect = lambda request, **_: self.public_answer(request)
+        self.runtime._research(self.agent, work, engine)
+        self.assertEqual(self.send.call_count, 1)
+        self.assertNotIn("authorized_memory_hints", self.send.call_args.args[0].body.decode())
+        q = self.wb.snapshot(self.owner, self.mid)["questions"][0]
+        self.assertEqual((q["state"], q["answer_context"]), ("completed", "no_memory"))
+        self.assertNotIn("memory_used", q)
+
+    def test_text_refinement_does_not_reuse_the_speech_services_private_vocabulary(self):
+        self.live_memory()
+        with self.settings.lock:
+            active = self.settings.current
+            speech = active.speech.model_copy(update={"custom_hotwords": ("仅供识别甲",)})
+            self.settings.current = active.model_copy(update={"speech": speech})
+        self.wb.business_memory.edit(self.owner, {"kind": "term", "subject": "业务词乙",
+            "key": "业务名词", "text": "合成业务专名。", "pinned": True})
+        from live.transcript_refiner import collect_speech_hotwords
+        with self.store.read_transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid)
+            local = collect_speech_hotwords(self.wb, db, meeting)
+            self.assertIn("仅供识别甲", local)
+            self.assertIn("业务词乙", local)
+            self.assertEqual(self.wb._collect_hotwords(db, meeting), ["仅供识别甲"])
+        work = self.wb.refiner_work(self.agent)
+        self.send.side_effect = lambda *_a, **_k: fixtures.completion({"edits": []})
+        self.runtime._refine_transcript(self.agent, work)
+        self.assertEqual(self.send.call_count, 1)
+        prompt = json.loads(json.loads(self.send.call_args.args[0].body)["messages"][1]["content"])
+        self.assertIn("DeepSeek", prompt["glossary"])
+        self.assertNotIn("仅供识别甲", str(prompt))
+        self.assertNotIn("业务词乙", str(prompt))
+
+    def test_default_detection_rebuilds_without_old_memory_when_only_memory_is_revoked(self):
+        self.live_memory()
+        seen = []
+        def reply(request, **_):
+            prompt = json.loads(json.loads(request.body)["messages"][1]["content"])
+            seen.append(prompt)
+            if "relevant_memory" in prompt:
+                self.wb.business_memory.configure(self.owner, self.original, True, realtime=False)
+                ref = prompt["grounding_options"][-1]
+                return fixtures.completion({"actions": [{"kind": "create_question", "title": "不采用",
+                    "evidence_need": "internal", "grounding_quote_id": ref["id"],
+                    "source_refs": [{key: ref[key] for key in ("segment_id", "revision")}]}]})
+            return fixtures.completion({"actions": []})
+        self.send.side_effect = reply
+        self.runtime._coordinate(self.agent, self.wb.coordinator_work(self.agent, lane="realtime"))
+        self.assertEqual(["relevant_memory" in prompt for prompt in seen], [True, False])
+        self.assertNotIn("历史词甲", str(seen[-1]))
+        self.assertFalse(self.wb.snapshot(self.owner, self.mid)["questions"])
+
+    def test_default_detection_only_commits_current_words_and_marks_origin(self):
+        entry = self.live_memory()
+        def reply(request, **_):
+            prompt = json.loads(json.loads(request.body)["messages"][1]["content"])
+            self.assertIn("relevant_memory", prompt)
+            ref = prompt["grounding_options"][-1]
+            return fixtures.completion({"actions": [{"kind": "create_question", "title": "模型提议的历史词甲",
+                "evidence_need": "internal", "grounding_quote_id": ref["id"],
+                "source_refs": [{key: ref[key] for key in ("segment_id", "revision")}]}]})
+        self.send.side_effect = reply
+        work = self.wb.coordinator_work(self.agent, lane="realtime")
+        self.runtime._coordinate(self.agent, work)
+        q, = self.wb.snapshot(self.owner, self.mid)["questions"]
+        self.assertEqual(q["detection_context"], "memory")
+        with self.store.read_transaction() as db:
+            action, = self.store._all(db, "wb_detection_action")
+        self.assertEqual(action["memory_inputs"], [{"id": entry["id"], "version": entry["version"]}])
+        self.assertNotIn(entry["text"], str(action))
+        self.assertNotIn("历史词甲", q["title"])
+        self.assertFalse(q["public_query"])
 
     def test_refiner_rechecks_after_encoding(self):
         work = self.wb.refiner_work(self.agent)

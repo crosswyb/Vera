@@ -1955,7 +1955,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         needs_approval = candidate and not m.get("permissions", {}).get("auto_search")
         state = "candidate" if needs_approval else ("backlog" if waiting >= 20 else "queued")
         q = {"id": uid("question"), "meeting_id": m["id"], "project_id": m["project_id"], "title": title,
-             "original_title": title, "version": 1, "generation": 1, "state": state, "stage": "等待研究",
+             "original_title": title, "detection_context": "meeting", "version": 1, "generation": 1, "state": state, "stage": "等待研究",
              "origin": origin, "manual_requested": origin == "manual", "request_kind": "inferred" if candidate else "explicit",
              "defer_research": defer_research,
              "source_refs": refs, "public_query": public_query.strip(),
@@ -2454,6 +2454,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 verify_memory(db, m)
                 require(not self.blocked_reason(m, q, db=db), "本场查证尚未授权", 403)
                 self._refs(db, m, q["source_refs"] + q.get("transcript_dependencies", []))
+            q["answer_context"] = "memory" if work.get("verify_memory") else "no_memory"
             if work.get("memory_entries"):
                 q["memory_used"] = work["memory_entries"]
             else:
@@ -3421,6 +3422,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     evidence_need = "internal"
                 recent_dup = self._find_recent_duplicate_question(db, m, decision.title, query, target, evidence_need)
                 if recent_dup is not None:
+                    if work.get("verify_memory"):
+                        recent_dup["detection_context"] = "memory"
                     if decision.kind == "create_question" and recent_dup.get("request_kind") != "explicit":
                         recent_dup["request_kind"] = "explicit"
                     progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
@@ -3428,6 +3431,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
                     evidence_need=evidence_need, grounding=grounding, defer_research=decision.defer_research)
+                if work.get("verify_memory"):
+                    created["detection_context"] = "memory"
+                    self.store._put(db, "wb_question", created["id"], created)
                 if promote_mixed and not query and m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search"):
                     created["auto_query_pending"] = True
                     if created["state"] == "needs_query":
@@ -3452,6 +3458,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(q["generation"] == supplied["generation"], '问题操作状态已变化', 409, code='question_state_stale')
                 require(q["state"] not in {"cancelled", "paused", "outcome_unknown"} and not q["basis_stale"],
                         '问题当前状态不允许自动补充', 409, code='question_unavailable')
+                if work.get("verify_memory"):
+                    q["detection_context"] = "memory"
+                    self.store._put(db, "wb_question", q["id"], q)
                 had_meeting_evidence = q["state"] == "completed" and bool((q.get("result") or {}).get("meeting_evidence"))
                 if decision.kind == "cancel_candidate":
                     require(q["state"] == "candidate", "模型只能直接取消尚未批准的候选", 409)

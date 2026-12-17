@@ -578,7 +578,8 @@ class DetectionRecovery:
                     self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
                         'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
                         'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
-                        'grounding_quote': action.grounding_quote})
+                        'grounding_quote': action.grounding_quote,
+                        **({'memory_inputs': work['memory_entries']['entries']} if work.get('verify_memory') else {})})
                 finally:
                     db.execute('RELEASE detection_item')
             if task:

@@ -184,12 +184,12 @@ class TranscriptRefinementBatch(Contract):
     edits: list[TranscriptRefinementEdit] = Field(default_factory=list, max_length=8)
 
 
-def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require_realtime_memory=False):
-    """Compile active, non-trial hotwords for on-device ASR biasing and realtime-gated LLM refinement.
+def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, on_device=True):
+    """Compile hotwords without treating on-device vocabulary as a grant to a text model.
 
     Priority: (1) local custom_hotwords -> (2) explicit user term/alias preferences
     -> (3) meeting title proper tokens -> (4) active non-trial BusinessMemory entries
-    (requires `realtime=True` when `require_realtime_memory=True`) -> (5) common tech hotwords.
+    -> (5) common tech hotwords. The text refiner uses only (3) and (5).
     """
     terms = []
     seen = set()
@@ -222,7 +222,7 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require
         used_bytes += sep_bytes + term_bytes
 
     is_real_scope = meeting.get("data_scope", "real") == "real"
-    if is_real_scope:
+    if on_device and is_real_scope:
         provider_settings = getattr(wb, "provider_settings", None)
         if provider_settings is not None:
             try:
@@ -230,7 +230,7 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require
                     add(term)
             except Exception:
                 pass
-    if is_real_scope and hasattr(wb, "memory_preferences"):
+    if on_device and is_real_scope and hasattr(wb, "memory_preferences"):
         try:
             state = wb.memory_preferences._read(db, meeting["project_id"])
             for rule in state.get("rules", ()):
@@ -243,11 +243,11 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require
     for token in title_tokens:
         add(token)
 
-    if is_real_scope and hasattr(wb, "business_memory"):
+    if on_device and is_real_scope and hasattr(wb, "business_memory"):
         try:
             project_id = meeting["project_id"]
             config = wb.business_memory._config(db, project_id)
-            if config.get("enabled") and (not require_realtime_memory or config.get("realtime")):
+            if config.get("enabled"):
                 today = datetime.now().date().isoformat()
                 seen_entry_ids = set()
                 entries = []
@@ -310,8 +310,8 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, require
 
 
 def extract_glossary_terms(wb, db, meeting):
-    """Collect safe domain glossary terms from realtime-authorized business_memory, preferences, title, and common tech terms."""
-    return collect_speech_hotwords(wb, db, meeting, limit=80, max_bytes=None, require_realtime_memory=True)
+    """A speech-service vocabulary grant is not a text-model grant. Do not persist a private glossary into transcript evidence."""
+    return collect_speech_hotwords(wb, db, meeting, limit=80, max_bytes=None, on_device=False)
 
 
 def is_substantive_refinement(raw_text, refined_text):

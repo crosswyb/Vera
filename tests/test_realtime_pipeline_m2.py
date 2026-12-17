@@ -99,7 +99,7 @@ class M2TranscriptionTest(unittest.TestCase):
             # Already refined segments are not re-claimed
             self.assertIsNone(wb.refiner_work(agent))
 
-    def test_validate_refinement_accepts_phonetic_tech_terms_and_extract_reads_memory_entries(self):
+    def test_refinement_uses_current_or_public_terms_and_local_asr_keeps_project_hotwords(self):
         from live.transcript_refiner import extract_glossary_terms
         raw = "我们这期接入了低普西克的推理接口，延迟要压到 350 毫秒以内，另外达什斯科普的方ASR实时转写支持热词表吗？"
         refined = "我们这期接入了 DeepSeek 的推理接口，延迟要压到 350 毫秒以内，另外 DashScope 的 Fun-ASR 实时转写支持热词表吗？"
@@ -162,8 +162,10 @@ class M2TranscriptionTest(unittest.TestCase):
             self.assertNotIn("SecretKeyBeta", terms_disabled_rt)
             # Local qwen_local hotwords stay available on-device when enabled=True
             self.assertIn("SecretProjAlpha", local_terms)
-            # Once realtime=True is authorized, cloud LLM refiner glossary includes business_memory
-            self.assertIn("SecretProjAlpha", terms_enabled_rt)
+            # An undifferentiated vocabulary is not a selection bound to this text-model recipient.
+            self.assertNotIn("SecretProjAlpha", terms_enabled_rt)
+            self.assertIn("DeepSeek", terms_enabled_rt)
+            self.assertIn("正式评审会议", terms_enabled_rt)
 
 
 if __name__ == "__main__":

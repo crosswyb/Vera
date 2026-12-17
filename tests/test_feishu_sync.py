@@ -500,7 +500,8 @@ class DeliveryQueueTests(unittest.TestCase):
     def test_real_delivery_rechecks_restriction_added_after_queueing(self):
         self.configure()
         self.meeting['data_scope'] = 'real'
-        self.question.update(evidence_need='public', state='completed', public_query='公开技术文档',
+        self.question.update(detection_context='meeting', answer_context='no_memory',
+                             evidence_need='public', state='completed', public_query='公开技术文档',
                              source_refs=[{'segment_id': 'basis', 'revision': 1}])
         self.question['result'].update(evidence_status='supported', claims=[{'text': '合成公开资料'}])
         with self.store.transaction() as db:
@@ -514,6 +515,39 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertTrue(self.sync.process_one())
         self.assertEqual(self.latest()['state'], 'cancelled')
         self.cli.create_document.assert_not_called()
+
+    def test_real_legacy_or_memory_assisted_cards_are_never_treated_as_public(self):
+        self.configure()
+        self.meeting['data_scope'] = 'real'
+        self.question.update(evidence_need='public', state='completed', public_query='合成公开词')
+        self.question['result'].update(evidence_status='supported', claims=[{'text': '合成公开资料'}])
+        with self.store.read_transaction() as db:
+            for detection, answer, allowed in ((None, None, False), (None, 'no_memory', False),
+                    ('meeting', None, False), ('memory', 'no_memory', False),
+                    ('meeting', 'memory', False), ('meeting', 'no_memory', True)):
+                with self.subTest(detection=detection, answer=answer):
+                    q = {**self.question, 'detection_context': detection, 'answer_context': answer}
+                    self.assertEqual(self.sync._shareable(db, self.meeting, q), allowed)
+        self.publish()
+        self.assertFalse(self.sync.recent(self.owner))
+        self.assertFalse(self.sync.process_one())
+        self.cli.create_document.assert_not_called()
+
+    def test_notification_rechecks_provenance_without_erasing_observed_creation(self):
+        self.configure()
+        self.meeting['data_scope'] = 'real'
+        self.question.update(detection_context='meeting', answer_context='no_memory',
+                             evidence_need='public', state='completed', public_query='合成公开词')
+        self.question['result'].update(evidence_status='supported', claims=[{'text': '合成公开资料'}])
+        self.publish()
+        self.assertTrue(self.sync.process_one())
+        self.assertEqual(self.latest()['stage'], 'message')
+        self.change('wb_question', self.question['id'], detection_context='memory')
+        self.assertTrue(self.sync.process_one())
+        job = self.latest()
+        self.assertEqual((job['state'], job['remote_id']), ('cancelled', 'synthetic'))
+        self.cli.create_document.assert_called_once()
+        self.cli.send_message.assert_not_called()
 
     def test_crash_after_sending_without_receipt_is_unknown(self):
         self.configure(); job = self.sync.enqueue_test(self.owner)
