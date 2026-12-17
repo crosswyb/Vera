@@ -3975,6 +3975,20 @@ describe('Build 77 exception-path regressions', () => {
     expect(api).toHaveBeenCalledTimes(2)
   })
 
+  it('does not describe an unrecorded legacy scope as a user exclusion', async () => {
+    const api = vi.fn().mockResolvedValue({
+      state: 'needs_source_authorization', restart_required: true, requires_source_authorization: true,
+      source_authorization_reason: 'legacy_unrecorded', retry_token: 'd'.repeat(64),
+      recipient_name: '合成服务', recipient_interface: 'https://current.invalid', uses_archive: false,
+    })
+    render(<MeetingLearning api={api} meetingId="legacy-fixture" />)
+    expect(await screen.findByText(/升级前的学习授权未能核实/)).toBeVisible()
+    expect(screen.queryByText(/取消排除/)).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '核对当前学习范围' }))
+    expect(screen.getByRole('button', { name: '确认重新学习' })).toBeDisabled()
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
   it.each([
     ['definite rejection', new ApiError('不符合补学条件', 409), /未加入补学/],
     ['unknown result', new Error('offline'), /是否加入补学尚未确认/],

@@ -9,6 +9,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
+from live.business_memory import BusinessMemory
 from live.meeting_archive import SUMMARY_REVISION_RECORD, final_segments, transcript_fingerprint
 from live.memory_learning_quality import contains_credential_instruction, surface_conflict
 from live.model_transport import ModelHTTPError
@@ -503,6 +504,65 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
 
     def test_unexclude_without_old_job_stays_blocked_at_end_and_after_scanner(self):
         self.assert_unexclusion_requires_current_scope("no_job")
+
+    def test_legacy_unknown_learning_scope_is_not_a_grant_after_upgrade(self):
+        already_authorized = self.meeting([LATER])
+        self.drain()
+        self.model.calls.clear()
+        self.memory.configure(self.owner, self.recipient, True, learn_completed=True, learn_future=True)
+        active_before_upgrade = self.wb.create(self.owner, NewMeeting(title="升级前进行中", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, active_before_upgrade, Utterance(text=LATER))
+        excluded = self.wb.create(self.owner, NewMeeting(title="已排除", data_scope="synthetic"))["id"]
+        self.memory.exclude(self.owner, excluded, True)
+        self.wb.control(self.owner, excluded, "end")
+        project = self.owner["project_id"]
+
+        def key(mid):
+            return f"{project}:{mid}"
+
+        source_kind = "wb_business_memory_source"
+        job_kind = "wb_business_memory_job"
+        schema_marker = "memory_unrecorded_source_authorization_v1"
+        with self.store.transaction() as db:
+            # Restore only the absent version marker and source-less meetings
+            # characteristic of the prior schema. No old job gets executed.
+            self.memory._delete(db, "wb_schema", schema_marker)
+            preserved = self.memory._read(db, source_kind, key(already_authorized))
+            self.assertIn("grant_id", preserved)
+            self.assertIsNone(self.memory._read(db, source_kind, key(active_before_upgrade)))
+            self.assertIsNone(self.memory._read(db, job_kind, key(active_before_upgrade)))
+
+        self.memory = self.wb.business_memory = BusinessMemory(self.wb)
+        with self.store.read_transaction() as db:
+            current = self.memory._read(db, source_kind, key(active_before_upgrade))
+            self.assertEqual(current["reopen_reason"], "legacy_unrecorded")
+            self.assertNotIn("grant_id", current)
+            self.assertNotIn("recipient_id", current)
+            self.assertIsNone(self.memory._read(db, job_kind, key(active_before_upgrade)))
+            self.assertEqual(self.memory._read(db, source_kind, key(already_authorized)), preserved)
+            self.assertTrue(self.memory._read(db, source_kind, key(excluded))["excluded"])
+
+        self.assertEqual(self.wb.control(self.owner, active_before_upgrade, "end")["state"], "ended")
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        preview = self.learning_api(active_before_upgrade)
+        self.assertEqual(preview["state"], "needs_source_authorization")
+        self.assertEqual(preview["source_authorization_reason"], "legacy_unrecorded")
+        self.assertFalse(preview["uses_archive"])
+        self.assertEqual(self.learning_api(active_before_upgrade, preview["retry_token"])["state"], "queued")
+        self.drain()
+        self.assertEqual(self.learning_api(active_before_upgrade)["state"], "done")
+        self.assertEqual(len(self.model.calls), 1)
+
+        # Re-opening the upgraded database does not gate meetings created
+        # after the one-time migration or revoke the new explicit grant.
+        fresh = self.wb.create(self.owner, NewMeeting(title="升级后新会", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, fresh, Utterance(text=LATER))
+        self.memory = self.wb.business_memory = BusinessMemory(self.wb)
+        with self.store.read_transaction() as db:
+            self.assertIsNone(self.memory._read(db, source_kind, key(fresh)))
+        self.assertEqual(self.wb.control(self.owner, fresh, "end")["state"], "ended")
+        self.assertEqual(self.learning_api(fresh)["state"], "queued")
 
     def test_confirmed_new_recipient_batch_proceeds_without_old_drafts(self):
         failed, _, old_token = self.failed_auto_learning()

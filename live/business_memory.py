@@ -458,6 +458,49 @@ class BusinessMemory:
                 project TEXT NOT NULL, prefix TEXT NOT NULL, entry_id TEXT NOT NULL,
                 PRIMARY KEY (project,prefix,entry_id))""")
 
+            self._fence_legacy_auto_sources(db)
+
+    def _fence_legacy_auto_sources(self, db):
+        marker = "memory_unrecorded_source_authorization_v1"
+        if self._read(db, "wb_schema", marker):
+            return
+        # Old versions deleted the exclusion row when re-opening a meeting.
+        # A missing source AND job no longer distinguish that history from a
+        # never-selected one. Preserve current grants/exclusions/jobs and ask
+        # only for new, per-meeting consent in the ambiguous automatic scope.
+        db.execute("""
+            INSERT INTO records(kind,id,data)
+            SELECT ?, json_extract(meeting.data,'$.project_id') || ':' || meeting.id,
+                   json_object('excluded',json('false'), 'reopen_id',lower(hex(randomblob(16))),
+                               'reopen_reason','legacy_unrecorded')
+            FROM records AS meeting
+            JOIN records AS settings ON settings.kind=?
+                AND settings.id=json_extract(meeting.data,'$.project_id')
+            WHERE meeting.kind='wb_meeting'
+              AND json_extract(meeting.data,'$.state') IN ('active','ended')
+              AND COALESCE(json_extract(meeting.data,'$.mode'),'')!='demo'
+              AND json_extract(settings.data,'$.enabled')=1
+              AND json_extract(settings.data,'$.learn_future') IS NOT 0
+              AND (
+                json_extract(settings.data,'$.learn_completed')=1
+                OR (
+                    (json_extract(meeting.data,'$.state')='active'
+                     OR COALESCE(json_extract(meeting.data,'$.ended_at'),0)
+                        >= COALESCE(json_extract(settings.data,'$.enabled_since'),0))
+                    AND (
+                        json_extract(settings.data,'$.learn_future')=1
+                        OR (json_type(settings.data,'$.learn_future') IS NULL
+                            AND json_extract(meeting.data,'$.permissions.model')=1)
+                    )
+                )
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM records AS current
+                WHERE current.kind IN (?,?) AND current.id=settings.id || ':' || meeting.id
+              )
+            """, (_SOURCE, _SETTINGS, _SOURCE, _JOB))
+        self.store._put(db, "wb_schema", marker, {"complete": True})
+
     @staticmethod
     def _read(db, kind, key):
         row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
@@ -636,6 +679,8 @@ class BusinessMemory:
         job = job or {}
         result = {"state": self._failure_state(job) if self._requires_scoped_retry(job) else "needs_source_authorization",
                   "requires_source_authorization": True}
+        if marker.get("reopen_reason") == "legacy_unrecorded":
+            result["source_authorization_reason"] = "legacy_unrecorded"
         if job.get("status") == "done":
             result["previous_completed"] = True
         if config.get("learning_paused"):
@@ -1035,7 +1080,7 @@ class BusinessMemory:
                 source = self._read(db, _SOURCE, key)
                 require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
                 require(not (source and source.get("reopen_id") and self._quality_trial()),
-                        "已取消排除，请在本场学习状态中核对范围并单独授权", 409)
+                        "请在本场学习状态中核对学习范围并单独授权", 409)
                 existing = self._read(db, _JOB, key)
                 if existing and existing.get("recipient_id") == recipient_id and (
                         self._requires_scoped_retry(existing)
@@ -3175,6 +3220,8 @@ class BusinessMemory:
                             "ended_at": meeting.get("ended_at"), "state": meeting["state"],
                             "excluded": bool(source.get("excluded")),
                             "requires_source_authorization": reopen_visible,
+                            **({"source_authorization_reason": "legacy_unrecorded"}
+                               if reopen_visible and source.get("reopen_reason") == "legacy_unrecorded" else {}),
                             "transcript_chars": transcript_chars,
                             "status": status,
                             "paused_by_user": bool(is_current and status == "paused" and job.get("paused_by_user")),

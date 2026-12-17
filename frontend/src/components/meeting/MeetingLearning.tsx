@@ -30,6 +30,7 @@ type Receipt = {
   authorization_changed?: boolean
   restart_required?: boolean
   requires_source_authorization?: boolean
+  source_authorization_reason?: 'legacy_unrecorded'
   retry_token?: string
   recipient_name?: string
   recipient_interface?: string
@@ -98,6 +99,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
   const retry = receipt?.recipient_interface && typeof receipt.uses_archive === 'boolean'
     ? receipt.retry_token : undefined
   const restart = Boolean(retry && receipt?.restart_required)
+  const legacyScope = receipt?.source_authorization_reason === 'legacy_unrecorded'
   const warning = error || receipt?.state === 'failed' || receipt?.state === 'outcome_unknown'
   const button = 'mac-btn-secondary !h-7 !px-3 text-[12px] shrink-0'
   return (
@@ -105,7 +107,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
       <span role="status" className={warning ? 'text-[var(--warning)]' : 'text-[var(--muted)]'}>
         会后记忆 · {receipt?.state === 'historical'
           ? `${receipt.published ? `旧版曾关联 ${receipt.published} 条记忆` : '旧版未关联记忆'}，依据已变化，当前版本暂无可核实结果`
-          : error || (receipt && labels[receipt.state])}
+          : error || (legacyScope ? '升级前的学习授权未能核实' : (receipt && labels[receipt.state]))}
         {receipt?.state === 'done' && typeof receipt.published === 'number' && `，本轮关联 ${receipt.published} 条记忆`}
         {receipt?.initial_failure && (receipt.initial_failure === 'outcome_unknown' ? '（首次自动学习结果未确认）' : '（首次自动学习失败）')}
         {receipt?.previous_attempt_outcome && (receipt.previous_attempt_outcome === 'outcome_unknown'
@@ -118,7 +120,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
           ? '，学习依据已变化，可核对当前范围后重新学习'
           : '，学习依据已变化，请在记忆设置中核对')}
         {receipt?.previous_completed && '（曾完成旧版学习，不代表本场当前已授权）'}
-        {receipt?.requires_source_authorization && '，取消排除没有授权发送本场资料'}
+        {receipt?.requires_source_authorization && (legacyScope ? '，需核对本场范围后单独授权' : '，取消排除没有授权发送本场资料')}
       </span>
       {retry && receipt && confirm ? (
         <>
