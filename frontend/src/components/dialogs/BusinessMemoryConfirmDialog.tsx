@@ -41,7 +41,7 @@ export function BusinessMemoryConfirmDialog({
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
 
-  const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded)
+  const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded && !m.requires_source_authorization)
 
   useEffect(() => {
     if (open) {

@@ -302,7 +302,7 @@ export function MemorySettingsTab({
   const sourceJobs = (snap?.sources ?? []).filter((s) =>
     ['queued', 'running', 'processing', 'paused', 'failed', 'partial', 'interrupted'].includes(
       s.status || s.state || '',
-    ) || s.partial || Boolean(s.error),
+    ) || s.partial || s.requires_source_authorization || Boolean(s.error),
   )
   const activeSourceJob =
     sourceJobs.find((s) => ['running', 'processing'].includes(s.status || s.state || '')) ??
@@ -398,6 +398,7 @@ export function MemorySettingsTab({
         { method: 'PUT', body: { excluded } },
       )
       setSnap(res)
+      setStatusMsg(excluded ? '已排除本场学习。' : '已取消排除。未发送本场资料，需另行核对学习授权。')
     } catch (err) {
       setStatusMsg(err instanceof Error ? err.message : '更新排除状态失败')
     } finally {
@@ -950,7 +951,7 @@ export function MemorySettingsTab({
                       state: s.state,
                       paused_by_user: s.paused_by_user,
                       error: s.error || undefined,
-                      retryable: Boolean(s.error || s.partial),
+                      retryable: Boolean(s.error || s.partial || s.requires_source_authorization),
                       partial: s.partial,
                     }))
                 ).map((job) => {
@@ -960,7 +961,7 @@ export function MemorySettingsTab({
                       ? !snap?.enabled
                         ? '记忆已停用 · 已暂停'
                         : '自动学习已关闭 · 已暂停'
-                      : formatLearningJobStatus(jobStatus)
+                      : jobStatus === 'needs_source_authorization' ? '等待本场授权' : formatLearningJobStatus(jobStatus)
                   return (
                   <div
                     key={job.id}
@@ -985,7 +986,7 @@ export function MemorySettingsTab({
                           onClick={() => setRetryMeeting(job.meeting_id!)}
                           className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
                         >
-                          查看重试范围
+                          {jobStatus === 'needs_source_authorization' ? '核对本场学习授权' : '查看重试范围'}
                         </button>
                       )
                     )}
@@ -1058,7 +1059,7 @@ export function MemorySettingsTab({
                         onClick={() => void handleToggleMeetingExclusion(m.meeting_id, !m.excluded)}
                         className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
                       >
-                        {m.excluded ? '恢复参与' : '排除学习'}
+                        {m.excluded ? '取消排除' : '排除学习'}
                       </button>
                     </div>
                   ))}

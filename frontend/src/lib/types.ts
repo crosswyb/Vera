@@ -895,6 +895,7 @@ export interface BusinessMemorySnapshot {
     title: string
     count?: number
     excluded?: boolean
+    requires_source_authorization?: boolean
     eligible?: boolean
     words?: number
     transcript_chars?: number
@@ -907,7 +908,7 @@ export interface BusinessMemorySnapshot {
     review_completed?: number
     created_at?: number
   }>
-  meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; status?: string; created_at?: number; words?: number; transcript_chars?: number }>
+  meetings?: Array<{ meeting_id: string; title: string; excluded?: boolean; requires_source_authorization?: boolean; status?: string; created_at?: number; words?: number; transcript_chars?: number }>
   jobs?: Array<{ id: string; meeting_id?: string; meeting_title?: string; status?: string; state?: string; paused_by_user?: boolean; error?: string; created_at?: number; retryable?: boolean; partial?: boolean }>
   progress?: {
     active?: boolean

@@ -3997,6 +3997,36 @@ describe('Build 77 exception-path regressions', () => {
     ])
   })
 
+  it('offers a separate confirmation for a reopened meeting without failed work', async () => {
+    const mid = 'reopened-fixture', path = '/live/v2/meetings/' + mid + '/memory-learning'
+    const api = vi.fn(async (url: string, opts?: { method?: string; body?: unknown }) => {
+      if (url === '/live/v2/settings/business-memory') return { enabled: true, entries: [],
+        sources: [{ meeting_id: mid, title: '合成恢复会议', status: 'needs_source_authorization',
+          requires_source_authorization: true }] }
+      if (url === path) return { state: 'needs_source_authorization', restart_required: true,
+        requires_source_authorization: true, previous_completed: true, retry_token: 'c'.repeat(64),
+        recipient_name: '当前合成服务', recipient_interface: 'https://gateway.invalid', uses_archive: false }
+      if (url === path + '/retry' && opts?.method === 'POST') return { state: 'done', published: 1, previous_completed: true }
+      return {}
+    })
+    render(<MemorySettingsTab api={api as never} customHotwords={[]}
+      onPromoteCustomHotwords={vi.fn()} onOpenCustomHotwords={vi.fn()}
+      onOpenTranscriptSource={vi.fn()} onOpenSummaryRevision={vi.fn()} />)
+    fireEvent.click(await screen.findByText(/学习记录 \(1\)/))
+    fireEvent.click(screen.getByRole('button', { name: '核对本场学习授权' }))
+    fireEvent.click(await screen.findByRole('button', { name: '核对当前学习范围' }))
+    expect(screen.getByText(/仅按本次核对的范围学习/)).toBeVisible()
+    expect(screen.getByText(/曾完成旧版学习/)).toBeVisible()
+    expect(screen.queryByText(/纪要线索、人工修订和查证引文/)).not.toBeInTheDocument()
+    const submit = screen.getByRole('button', { name: '确认重新学习' })
+    expect(submit).toBeDisabled()
+    expect(api.mock.calls.filter(c => c[1]?.method === 'POST')).toHaveLength(0)
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意授权上述接口/ }))
+    fireEvent.click(submit)
+    await screen.findByText(/本轮关联 1 条记忆/)
+    expect(api.mock.calls.filter(c => c[1]?.method === 'POST').map(c => c[0])).toEqual([path + '/retry'])
+  })
+
   it('offers the settings retry through the same scoped receipt as meeting details', async () => {
     const mid = 'synthetic-1', path = '/live/v2/meetings/' + mid + '/memory-learning'
     const api = vi.fn(async (url: string, opts?: { method?: string; body?: unknown }) => {

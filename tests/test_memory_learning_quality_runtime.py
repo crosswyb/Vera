@@ -389,9 +389,11 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             restored = client.put(path, headers=headers, json={"excluded": False})
             self.assertEqual(restored.status_code, 200)
             self.assertTrue(restored.get_json()["learning_consent"])
-            self.assertEqual(restored.get_json()["sources"][0]["status"], "failed")
+            self.assertEqual(restored.get_json()["sources"][0]["status"], "needs_source_authorization")
         with self.store.read_transaction() as db:
-            self.assertIsNone(self.memory._read(db, "wb_business_memory_source", self.owner["project_id"] + ":" + mid))
+            marker = self.memory._read(db, "wb_business_memory_source", self.owner["project_id"] + ":" + mid)
+            self.assertTrue(marker["reopen_id"])
+            self.assertNotIn("grant_id", marker)
         self.assertIsNone(self.tick())
         self.assertEqual(self.model.calls, [])
         preview = self.learning_api(mid)
@@ -402,6 +404,105 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.drain()
         self.assertEqual(len(self.model.calls), 1)
         self.assertEqual(self.learning_api(mid)["state"], "done")
+
+    def assert_unexclusion_requires_current_scope(self, history):
+        self.memory.configure(self.owner, self.recipient, True, learn_completed=True,
+                              learn_future=True, allow_archive_sources=True)
+        if history == "no_job":
+            mid = self.wb.create(self.owner, NewMeeting(title="合成会议", data_scope="synthetic"))["id"]
+            self.wb.utterance(self.owner, mid, Utterance(text=LATER))
+        else:
+            mid = self.meeting([LATER])
+            if history == "done":
+                self.drain()
+                self.assertEqual(self.learning_api(mid)["state"], "done")
+            else:
+                self.assertEqual(self.learning_api(mid)["state"], "queued")
+        self.model.calls.clear()
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        base = "/live/v2/settings/business-memory"
+        path = base + "/meetings/" + mid
+        key = self.owner["project_id"] + ":" + mid
+
+        def state():
+            with self.store.read_transaction() as db:
+                return (self.memory._read(db, "wb_business_memory_source", key),
+                        self.memory._read(db, "wb_business_memory_job", key))
+
+        with self.app.test_client() as client:
+            self.assertEqual(client.put(path, headers=headers, json={"excluded": True}).status_code, 200)
+            excluded, prior_job = state()
+            self.assertTrue(excluded["excluded"])
+            self.assertEqual((prior_job or {}).get("status"),
+                             {"no_job": None, "done": "done", "cancelled": "cancelled"}[history])
+            self.assertEqual(client.put(path, headers=headers, json={"excluded": False}).status_code, 200)
+            marker, same_job = state()
+            self.assertFalse(marker["excluded"])
+            self.assertNotIn("grant_id", marker)
+            self.assertNotIn("recipient_id", marker)
+            self.assertEqual(same_job, prior_job)
+            if history == "no_job":
+                # Actual meeting close is a subsequent event, with standing future
+                # learning enabled. It cannot silently authorize this source.
+                self.assertEqual(client.post(f"/live/v2/meetings/{mid}/controls", headers=headers,
+                                             json={"action": "end"}).status_code, 200)
+            with self.store.transaction() as db:
+                project = self.owner["project_id"]
+                fresh = self.store._get(db, "wb_meeting", mid)
+                config = self.memory._config(db, project)
+                self.memory.schedule(db, fresh)
+                config["scan_after"] = ""
+                self.memory._scan_history_page(db, project, config)
+            refused = client.post(base + "/backfill", headers=headers, json={
+                "recipient_id": self.recipient, "meeting_ids": [mid], "allow_archive_sources": True,
+            })
+            self.assertEqual(refused.status_code, 409)
+        self.assertEqual(state(), (marker, prior_job))
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+
+        preview = self.learning_api(mid)
+        self.assertEqual(preview["state"], "needs_source_authorization")
+        self.assertTrue(preview["requires_source_authorization"])
+        self.assertFalse(preview["uses_archive"])
+        self.assertEqual(preview.get("previous_completed", False), history == "done")
+        with self.app.test_client() as client:
+            # A second exclusion cycle invalidates a still-open receipt without
+            # creating work or modifying the recorded historical result.
+            self.assertEqual(client.put(path, headers=headers, json={"excluded": True}).status_code, 200)
+            self.assertEqual(client.put(path, headers=headers, json={"excluded": False}).status_code, 200)
+        self.learning_api(mid, preview["retry_token"], status=409)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        before_permission_change = self.learning_api(mid)
+        with self.app.test_client() as client:
+            current_permission = client.post(f"/live/v2/meetings/{mid}/permissions",
+                                              headers=headers, json={"model": False})
+            self.assertEqual(current_permission.status_code, 200)
+        self.learning_api(mid, before_permission_change["retry_token"], status=409)
+        confirm = self.learning_api(mid)
+        self.assertEqual(self.learning_api(mid, confirm["retry_token"])["state"], "queued")
+        self.learning_api(mid, confirm["retry_token"], status=409)
+        granted, pending = state()
+        self.assertEqual(granted["recipient_id"], self.recipient)
+        self.assertIn("grant_id", granted)
+        self.assertNotIn("reopen_id", granted)
+        self.assertFalse(granted.get("allow_archive_sources", False))
+        self.assertEqual(pending["status"], "queued")
+        self.drain()
+        self.assertEqual(len(self.model.calls), 1)
+        receipt = self.learning_api(mid)
+        self.assertEqual(receipt["state"], "done")
+        self.assertEqual(receipt.get("previous_completed", False), history == "done")
+
+    def test_unexclude_completed_meeting_keeps_history_without_new_grant_until_confirmed(self):
+        self.assert_unexclusion_requires_current_scope("done")
+
+    def test_unexclude_unsent_cancelled_meeting_does_not_enqueue_until_confirmed(self):
+        self.assert_unexclusion_requires_current_scope("cancelled")
+
+    def test_unexclude_without_old_job_stays_blocked_at_end_and_after_scanner(self):
+        self.assert_unexclusion_requires_current_scope("no_job")
 
     def test_confirmed_new_recipient_batch_proceeds_without_old_drafts(self):
         failed, _, old_token = self.failed_auto_learning()

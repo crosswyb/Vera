@@ -495,6 +495,8 @@ class BusinessMemory:
                     and (meeting.get("data_scope") == "synthetic" or self.wb.meeting_model_allowed(db, meeting)))
 
     def _source_allowed(self, source, config, meeting):
+        if source and source.get("reopen_id"):
+            return False  # Eligible to authorize; never an existing source grant.
         # Older automatic jobs relied on this meeting's model permission.
         # Explicit history and future-learning grants are separate authorities.
         if (source and meeting and meeting.get("data_scope") != "synthetic" and source.get("automatic", True)
@@ -563,6 +565,8 @@ class BusinessMemory:
         key = _entry_key(project, mid)
         config = self._config(db, project)
         source = self._read(db, _SOURCE, key)
+        if source and source.get("reopen_id"):
+            return
         if invalidated_revisions:
             self._strip_source(db, project, mid, summary_revisions=invalidated_revisions)
             job = self._read(db, _JOB, key)
@@ -617,6 +621,38 @@ class BusinessMemory:
         return origin + (path if path in {"", "/v1", "/zen/go/v1", "/inference/go/openai/v1"}
                          else "（自定义路径已隐藏）")
 
+    def _learning_target(self, recipient, model):
+        interface = self._learning_interface(recipient["base_url"])
+        if not interface or (model.api_key and model.api_key in interface):
+            return None
+        name = recipient["name"]
+        if (model.api_key and model.api_key in name) or not re.fullmatch(r"[\w./+ :@-]+", name) or "://" in name:
+            name = "当前模型"
+        return {"recipient_interface": interface, "recipient_name": name}
+
+    def _reopened_learning(self, db, meeting, config, marker, job, recipient, model):
+        # Removing an exclusion never implied consent, regardless of the old
+        # job state or the project's broad/forward-looking settings.
+        job = job or {}
+        result = {"state": self._failure_state(job) if self._requires_scoped_retry(job) else "needs_source_authorization",
+                  "requires_source_authorization": True}
+        if job.get("status") == "done":
+            result["previous_completed"] = True
+        if config.get("learning_paused"):
+            return {**result, "paused": True}
+        refs = self._quality_snapshot(db, meeting, config)
+        if not refs["total"] or job.get("status") in {"queued", "running", "paused"}:
+            return result
+        target = self._learning_target(recipient, model)
+        if not target:
+            return result
+        return {**result, **target, "restart_required": True, "uses_archive": False,
+                "retry_token": _token(json.dumps([
+                    "reopen", meeting["project_id"], meeting["id"], marker["reopen_id"],
+                    recipient["recipient_id"], config["epoch"], self._permission(meeting),
+                    job.get("created_at"), job.get("status"), job.get("retry_generation"), refs,
+                ], sort_keys=True))}
+
     def _meeting_learning(self, db, project, mid):
         """Owner-only projection. A missing historical receipt never grants permission."""
         meeting = self._meeting(db, project, mid)
@@ -633,6 +669,8 @@ class BusinessMemory:
             return {"state": "unauthorized"}
         source_allowed = self._source_allowed(source, config, meeting)
         job = self._read(db, _JOB, key)
+        if source and source.get("reopen_id"):
+            return self._reopened_learning(db, meeting, config, source, job, recipient, model)
         if (not job or job.get("learning_revision") != QUALITY_REVISION
                 or job.get("review_pipeline") != REVIEW_PIPELINE or job.get("meeting_id") != mid):
             return {"state": "unknown" if source_allowed else "unauthorized"}
@@ -644,7 +682,7 @@ class BusinessMemory:
         if not same_grant and not self._requires_scoped_retry(job):
             return {"state": "unauthorized"}
         result = {}
-        for field in ("previous_attempt_outcome", "previous_recipient_outcome"):
+        for field in ("previous_attempt_outcome", "previous_recipient_outcome", "previous_completed"):
             if job.get(field):
                 result[field] = job[field]
         if job.get("initial_failure"):
@@ -682,22 +720,18 @@ class BusinessMemory:
                 return result
             if (self._requires_scoped_retry(job) and refs["total"]
                     and (restart or not self._at_collection_limit(job))):
-                interface = self._learning_interface(recipient["base_url"])
-                if not interface or (model.api_key and model.api_key in interface):
+                target = self._learning_target(recipient, model)
+                if not target:
                     return result
                 # This receipt is a compare-and-swap, not permission. Bind the
                 # past attempt and every field of the currently proposed scope.
                 uses_archive = bool(grant_id and source.get("allow_archive_sources"))
                 result["retry_token"] = _token(json.dumps([
                     project, mid, job.get("grant_id"), job["recipient_id"], job["epoch"], job.get("created_at"),
-                    config["epoch"], job.get("retry_generation"), job["error"], interface,
+                    config["epoch"], job.get("retry_generation"), job["error"], target["recipient_interface"],
                     grant_id, self._permission(meeting), uses_archive, refs,
                 ], sort_keys=True))
-                result["recipient_interface"] = interface
-                name = recipient["name"]
-                if (model.api_key and model.api_key in name) or not re.fullmatch(r"[\w./+ :@-]+", name) or "://" in name:
-                    name = "当前模型"
-                result["recipient_name"] = name
+                result.update(target)
                 result["uses_archive"] = uses_archive
                 if restart:
                     result["restart_required"] = True
@@ -736,10 +770,11 @@ class BusinessMemory:
             meeting = self._meeting(db, project, mid)
             config = self._config(db, project)
             key = _entry_key(project, mid)
+            reopened = bool((self._read(db, _SOURCE, key) or {}).get("reopen_id"))
             if current.get("requires_source_authorization"):
                 self._authorize_source(db, key, meeting, config, allow_archive_sources=False)
             self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
-                           explicit=True, scoped_retry=True)
+                           explicit=True, scoped_retry=True, reopen_confirmed=reopened)
             result = self._meeting_learning(db, project, mid)
             require(result["state"] in {"queued", "waiting_live"}, "学习未能重新排队", 409)
         if hasattr(self.wb, "_notify_work"):
@@ -974,11 +1009,9 @@ class BusinessMemory:
                     self.store._put(db, _JOB, key, job)
                 self._strip_source(db, project, meeting_id)
             elif source and source.get("excluded"):
-                self._delete(db, _SOURCE, key)
-                # Unexcluding removes a block. It is not a fresh data grant
-                # for a previously failed handoff, even with learn_future on.
-                if not self._requires_scoped_retry(self._read(db, _JOB, key)):
-                    self.schedule(db, meeting, restoring=True)
+                # Retain eligibility separately from a source grant. Deleting
+                # this row would let a later scan or meeting end use broad consent.
+                self.store._put(db, _SOURCE, key, {"excluded": False, "reopen_id": uuid4().hex})
                 return {"excluded": False}
             else:
                 return {"excluded": False}
@@ -1001,6 +1034,8 @@ class BusinessMemory:
                 key = project + ":" + mid
                 source = self._read(db, _SOURCE, key)
                 require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
+                require(not (source and source.get("reopen_id") and self._quality_trial()),
+                        "已取消排除，请在本场学习状态中核对范围并单独授权", 409)
                 existing = self._read(db, _JOB, key)
                 if existing and existing.get("recipient_id") == recipient_id and (
                         self._requires_scoped_retry(existing)
@@ -1075,6 +1110,8 @@ class BusinessMemory:
 
     def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False):
         source = self._read(db, _SOURCE, key)
+        if automatic and source and source.get("reopen_id"):
+            return
         if not self._source_allowed(source, config, meeting) or not source.get("grant_id"):
             source = {"recipient_id": config["recipient_id"], "excluded": False, "automatic": automatic,
                       "permission": self._permission(meeting), "grant_id": uuid4().hex}
@@ -1089,7 +1126,7 @@ class BusinessMemory:
             source["archive_revisions_version"] = self._revisions_version(archive)
         self.store._put(db, _SOURCE, key, source)
 
-    def schedule(self, db, meeting, *, restoring=False):
+    def schedule(self, db, meeting):
         """Called after archiving finalized speech, inside the same transaction."""
         if meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return
@@ -1099,10 +1136,12 @@ class BusinessMemory:
         if not config["enabled"] or not self._recipient_ready_for_auto_schedule(db, config):
             return
         source = self._read(db, _SOURCE, key)
+        if source and (source.get("excluded") or source.get("reopen_id")):
+            return
         if config.get("learn_future") is False and (not source or source.get("automatic", True)):
             return
         if not self._source_allowed(source, config, meeting):
-            if (source and source.get("excluded")) or (self._quality_trial() and not restoring and self._read(db, _JOB, key)):
+            if self._quality_trial() and self._read(db, _JOB, key):
                 return
             broad_consent = config.get("learn_completed") is True
             future_consent = (config.get("learn_future") is True
@@ -1142,7 +1181,8 @@ class BusinessMemory:
         return {"transcript_epoch": meeting.get("transcript_revision_epoch", 0),
                 "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
-    def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False, recipient_backfill=False):
+    def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False,
+                  recipient_backfill=False, reopen_confirmed=False):
         revision = self._learning_revision()
         if revision == QUALITY_REVISION and "archive_version" not in refs:
             refs = self._quality_snapshot(db, meeting, config)
@@ -1189,7 +1229,8 @@ class BusinessMemory:
                        scoped_retry=True, epoch=config["epoch"])
             self.store._put(db, _JOB, key, old)
             return
-        if scoped_retry and not (same_recipient and current_revision and self._requires_scoped_retry(old)):
+        if scoped_retry and not (reopen_confirmed or
+                                 same_recipient and current_revision and self._requires_scoped_retry(old)):
             return
         if (revision == QUALITY_REVISION and old and old.get("learning_revision") == QUALITY_REVISION
                 and old["status"] == "running"):
@@ -1228,14 +1269,17 @@ class BusinessMemory:
         retry_receipt = {}
         if old and old.get("previous_recipient_outcome"):
             retry_receipt["previous_recipient_outcome"] = old["previous_recipient_outcome"]
-        if (fresh_recipient and self._requires_scoped_retry(old)
+        if ((fresh_recipient or reopen_confirmed and not same_recipient) and self._requires_scoped_retry(old)
                 and retry_receipt.get("previous_recipient_outcome") != "outcome_unknown"):
             retry_receipt["previous_recipient_outcome"] = self._failure_state(old)
+        if old and (old.get("previous_completed") or reopen_confirmed and old.get("status") == "done"):
+            retry_receipt["previous_completed"] = True
         if scoped_retry:
-            self._begin_retry(old)
-            for field in ("initial_failure", "prior_retry_outcome", "retry_generation", "previous_attempt_outcome"):
-                if field in old:
-                    retry_receipt[field] = old[field]
+            if same_recipient and self._requires_scoped_retry(old):
+                self._begin_retry(old)
+                for field in ("initial_failure", "prior_retry_outcome", "retry_generation", "previous_attempt_outcome"):
+                    if field in old:
+                        retry_receipt[field] = old[field]
             retry_receipt["scoped_retry"] = True
         self.store._put(db, _JOB, key, {
             **retry_receipt, **refs, "meeting_id": meeting["id"], "project_id": meeting["project_id"],
@@ -2809,7 +2853,7 @@ class BusinessMemory:
         project, mid = meeting["project_id"], meeting["id"]
         key = _entry_key(project, mid)
         source = self._read(db, _SOURCE, key)
-        if not source or source.get("excluded"):
+        if not source or source.get("excluded") or source.get("reopen_id"):
             return
         self._strip_source(db, project, mid, segment_id=segment_id)
         if segment_id is None:
@@ -2820,7 +2864,7 @@ class BusinessMemory:
     def invalidate_segments(self, db, meeting, revisions):
         project, mid = meeting["project_id"], meeting["id"]
         source = self._read(db, _SOURCE, _entry_key(project, mid))
-        if source and not source.get("excluded"):
+        if source and not (source.get("excluded") or source.get("reopen_id")):
             before = self._project_rows(db, _ENTRY, project)
             dependent = {sid for entry in before for group in entry["groups"] if group["meeting_id"] == mid
                          and (any(ref["segment_id"] in revisions for ref in group["quotes"])
@@ -3104,7 +3148,7 @@ class BusinessMemory:
                 raw_job = self._read(db, _JOB, _entry_key(project, mid)) or {}
             seg_total, transcript_chars = seg_stats.get(mid, (0, 0))
             if (recipient_mismatch and meeting["state"] == "ended"
-                    and not source.get("excluded") and seg_total > 0):
+                    and not source.get("excluded") and not source.get("reopen_id") and seg_total > 0):
                 stale_pending = (raw_job.get("recipient_id") == config["recipient_id"]
                                  and raw_job.get("status") in {"queued", "running", "paused"})
                 missed_future = (config.get("learn_future") is True
@@ -3117,7 +3161,10 @@ class BusinessMemory:
                 job.get("grant_id") == source["grant_id"] or job.get("error") in {"outcome_unknown", "interrupted", "stopped"})
             retry_visible = (quality_view and self._active(config, recipient_id) and not source.get("excluded")
                              and meeting["state"] == "ended" and self._requires_scoped_retry(job))
-            if is_current or retry_visible:
+            reopen_visible = bool(source.get("reopen_id") and meeting["state"] == "ended" and quality_view)
+            if reopen_visible:
+                status = "needs_source_authorization"
+            elif is_current or retry_visible:
                 status = job.get("status", "not_started")
             elif meeting["state"] == "ended" and not source.get("excluded") and not seg_total:
                 status = "skipped"
@@ -3127,6 +3174,7 @@ class BusinessMemory:
             sources.append({"meeting_id": mid, "title": meeting["title"], "created_at": meeting["created_at"],
                             "ended_at": meeting.get("ended_at"), "state": meeting["state"],
                             "excluded": bool(source.get("excluded")),
+                            "requires_source_authorization": reopen_visible,
                             "transcript_chars": transcript_chars,
                             "status": status,
                             "paused_by_user": bool(is_current and status == "paused" and job.get("paused_by_user")),

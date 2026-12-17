@@ -4,6 +4,7 @@ import type { LocalApi } from './LocalMeetingMaterials'
 
 const labels = {
   unauthorized: '未启用或本场未获当前学习授权',
+  needs_source_authorization: '已取消排除，等待本场授权',
   unknown: '本场没有可核实的学习结果',
   waiting_live: '等待进行中的会议或导入结束',
   queued: '已排队，尚未开始处理',
@@ -23,6 +24,7 @@ type Receipt = {
   initial_failure?: 'outcome_unknown' | 'failed'
   previous_attempt_outcome?: 'outcome_unknown' | 'failed'
   previous_recipient_outcome?: 'outcome_unknown' | 'failed'
+  previous_completed?: boolean
   paused?: boolean
   source_changed?: boolean
   authorization_changed?: boolean
@@ -115,13 +117,16 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
         {receipt?.source_changed && (restart
           ? '，学习依据已变化，可核对当前范围后重新学习'
           : '，学习依据已变化，请在记忆设置中核对')}
+        {receipt?.previous_completed && '（曾完成旧版学习，不代表本场当前已授权）'}
         {receipt?.requires_source_authorization && '，取消排除没有授权发送本场资料'}
       </span>
       {retry && receipt && confirm ? (
         <>
           <span className="w-full text-[var(--text)] break-all">
             {receipt.state === 'outcome_unknown' && '上次结果未确认。'}
-            {restart && '将按当前范围从头学习，不使用上次未完成的内容。'}
+            {restart && (receipt.state === 'needs_source_authorization'
+              ? '仅按本次核对的范围学习，不恢复以前的资料授权。'
+              : '将按当前范围从头学习，不使用上次未完成的内容。')}
             {receipt.requires_source_authorization
               ? '本次确认才会向'
               : '将重新向已授权的'}「{receipt.recipient_name}」接口 {receipt.recipient_interface} 发送本场日期、
