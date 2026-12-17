@@ -66,7 +66,8 @@ def _startup_scope_safe(db, database):
                 OR json_extract(data,'$.audio_retranscription.state')='processing'))
             OR (json_type(data,'$.merged_audio') IS NOT NULL AND (
                 json_type(data,'$.merged_audio.state') IS NOT 'text'
-                OR json_extract(data,'$.merged_audio.state')='merging'))
+                OR json_extract(data,'$.merged_audio.state')='merging'
+                OR json_type(data,'$.merged_audio.stage') IS NOT NULL))
             OR COALESCE(json_type(data,'$.recordings'),'array')!='array'
             OR EXISTS (SELECT 1 FROM json_each(data,'$.recordings') AS recording
                        WHERE recording.type IS NOT 'object'

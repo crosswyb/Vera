@@ -1,6 +1,7 @@
 """Archive closed live tracks locally. The capture path stays playable until commit."""
 
 import errno
+import hashlib
 import json
 import os
 import shutil
@@ -237,93 +238,178 @@ class RecordingArchive:
             epoch_groups.append({'tracks': tracks})
         return epoch_groups, alignment_warning
 
+    @staticmethod
+    def _merge_inputs(epoch_groups, source_ids):
+        # Ordered identities describe the exact local inputs used by the mixer.
+        # Persist a fingerprint, not new file paths in the meeting snapshot.
+        selected = [sorted((source, identity(path)) for source, path in group['tracks'].items())
+                    for group in epoch_groups]
+        return hashlib.sha256(json.dumps([source_ids, selected]).encode()).hexdigest()
+
+    def _finish_merged_audio_cleanup(self, m):
+        merged = m['merged_audio']
+        writer = self.writer_for(m)
+        # Cleaning after committing playback makes this step safe to repeat.
+        require(identity(writer.path(merged['path'])) == merged['identity'],
+                '登记的完整音频已变化，保留分轨与暂存文件', 409)
+        clean_audio_stage(writer, merged, key='stage')
+        self._cleanup_deferred_cafs(writer, m)
+        merged.pop('stage', None)
+
+    def recover_merged_audio(self, m):
+        merged = m.get('merged_audio') or {}
+        if merged.get('state') == 'merging' and not merged.get('prepared'):
+            # Incomplete/lower-version scratch proves only that a mix once started.
+            # Keep any final file untouched; only a prepared receipt can adopt it.
+            try:
+                clean_audio_stage(self.writer_for(m), merged, key='stage')
+            except (OSError, LiveError):
+                pass
+            merged.pop('stage', None)
+            merged['state'] = 'pending'
+        return merged.get('state') == 'saved' and bool(merged.get('stage'))
+
+    def finalize_merged_audio(self, mid):
+        try:
+            if self.publish_index(mid) != 'saved':
+                return
+            # Keep the receipt until the index has also been published. Startup
+            # can repair either part without another merge or a second event.
+            with self.store.transaction() as db:
+                m = self.store._get(db, 'wb_meeting', mid)
+                merged = m.get('merged_audio') or {}
+                if m['state'] == 'ended' and merged.get('state') == 'saved' and merged.get('stage'):
+                    self._finish_merged_audio_cleanup(m)
+                    self._save(db, m)
+        except (OSError, LiveError):
+            pass  # Already registered, or concurrently deleted. Never set failed after commit.
+
     def merge_meeting_audio(self, mid):
+        stage = None
         try:
             with self.store.transaction() as db:
                 m = self.store._get(db, 'wb_meeting', mid)
-                require(m['state'] == 'ended', '会议尚未结束或已清理', 409)
-                merged = m.get('merged_audio') or {}
+                merged = dict(m.get('merged_audio') or {})
                 require(merged.get('state') in {'pending', 'merging'}, '完整音频无需合成', 409)
                 require(self._merge_candidate(m) and self._tracks_settled_for_merge(m), '分轨录音尚未准备就绪', 409)
                 writer = self.writer_for(m)
-                playable = self._playable_live_recordings(m)
-                epoch_groups, alignment_warning = self._merge_groups(writer, m, playable)
                 meeting_dir = writer.path(m['directory'])
-                if merged.get('stage'):
-                    try:
-                        clean_audio_stage(writer, merged, key='stage')
-                    except (LiveError, OSError):
-                        pass
-                stage_dir = Path(tempfile.mkdtemp(prefix='.zsjh-merge-', dir=meeting_dir))
-                stage = {'path': str(stage_dir.relative_to(writer.root)), 'inode': identity(stage_dir)[:2]}
-                merged = dict(merged)
+                playable = self._playable_live_recordings(m)
+                source_ids = [r['id'] for r in playable]
+                epoch_groups, alignment_warning = self._merge_groups(writer, m, playable)
+                inputs = self._merge_inputs(epoch_groups, source_ids)
+                prepared = merged.get('prepared')
+                if prepared and merged['state'] == 'pending':
+                    # A failed job is only requeued by the owner's explicit
+                    # retry. A stale receipt can be discarded if there are no
+                    # unregistered files at the intended name.
+                    prior_stage = writer.path(merged['stage']['path'])
+                    prior_file = writer.path(str(prior_stage.relative_to(writer.root) / 'verified.m4a'))
+                    stale = (prepared['inputs'] != inputs or not prior_stage.is_dir()
+                             or identity(prior_stage)[:2] != merged['stage']['inode']
+                             or not prior_file.is_file() or identity(prior_file) != prepared['identity'])
+                    target = writer.path(str((meeting_dir / self.MERGED_FILENAME).relative_to(writer.root)))
+                    if stale and (not target.exists() or identity(target) == merged.get('identity')):
+                        prepared = None
+                        merged.pop('prepared')
+                if prepared:
+                    stage = merged['stage']
+                    stage_dir = writer.path(stage['path'])
+                else:
+                    clean_audio_stage(writer, merged, key='stage')
+                    stage_dir = Path(tempfile.mkdtemp(prefix='.zsjh-merge-', dir=meeting_dir))
+                    stage = {'path': str(stage_dir.relative_to(writer.root)), 'inode': identity(stage_dir)[:2]}
+                require(stage_dir.parent == meeting_dir and stage_dir.is_dir()
+                        and identity(stage_dir)[:2] == stage['inode'], '完整音频暂存目录已变化', 409)
                 merged.update(state='merging', stage=stage)
                 merged.pop('error', None)
                 m['merged_audio'] = merged
                 self._save(db, m)
-                staged_m4a = stage_dir / 'verified.m4a'
-                source_ids = [r['id'] for r in playable]
-            stats = merge_audio_tracks(epoch_groups, staged_m4a)
-            with self.store.transaction() as db:
-                m = self.store._get(db, 'wb_meeting', mid)
-                require(m['state'] == 'ended', '会议在合成期间已结束或删除', 409)
-                writer = self.writer_for(m)
-                merged = dict(m.get('merged_audio') or {})
-                require(merged.get('state') == 'merging' and merged.get('stage') == stage and not staged_m4a.is_symlink(),
-                        '完整音频合成状态已变化', 409)
-                rel_path = f"{m['directory']}/{self.MERGED_FILENAME}"
-                dst = writer.path(rel_path)
-                if dst.exists():
-                    previous_id = merged.get('identity')
-                    if dst.samefile(staged_m4a):
-                        pass
-                    elif previous_id and identity(dst) == previous_id:
-                        os.replace(staged_m4a, dst)
-                    else:
-                        raise FileExistsError(dst)
-                else:
-                    os.link(staged_m4a, dst)
-                clean_audio_stage(writer, merged, key='stage')
-                self._cleanup_deferred_cafs(writer, m)
-                m['merged_audio'] = {
-                    'state': 'saved',
-                    'path': rel_path,
+                staged_m4a = writer.path(str(stage_dir.relative_to(writer.root) / 'verified.m4a'))
+
+            if not prepared:
+                stats = merge_audio_tracks(epoch_groups, staged_m4a)
+                prepared = {
+                    'inputs': inputs,
+                    'identity': identity(staged_m4a),
                     'bytes': stats['bytes'],
                     'duration_ms': stats['duration_ms'],
                     'sample_rate': stats['sample_rate'],
                     'source_ids': source_ids,
                     'epoch_count': len(epoch_groups),
                     'alignment_warning': alignment_warning,
-                    'identity': identity(dst),
-                    'updated_at': time.time(),
                 }
-                self._event(db, m, 'recording.merged', {'epoch_count': len(epoch_groups), 'duration_ms': stats['duration_ms']})
+                # Durably record the verified inode before it can appear at the
+                # final name. A resumed job can prove it is our own publication.
+                with self.store.transaction() as db:
+                    m = self.store._get(db, 'wb_meeting', mid)
+                    merged = dict(m.get('merged_audio') or {})
+                    require(m['state'] == 'ended' and merged.get('state') == 'merging'
+                            and merged.get('stage') == stage and not merged.get('prepared'),
+                            '完整音频合成状态已变化', 409)
+                    merged['prepared'] = prepared
+                    m['merged_audio'] = merged
+                    self._save(db, m)
+
+            with self.store.transaction() as db:
+                m = self.store._get(db, 'wb_meeting', mid)
+                merged = dict(m.get('merged_audio') or {})
+                require(m['state'] == 'ended' and merged.get('state') == 'merging'
+                        and merged.get('stage') == stage and merged.get('prepared') == prepared,
+                        '完整音频合成状态已变化', 409)
+                writer = self.writer_for(m)
+                current = self._playable_live_recordings(m)
+                current_groups, _ = self._merge_groups(writer, m, current)
+                require(prepared['inputs'] == self._merge_inputs(current_groups, [r['id'] for r in current]),
+                        '分轨录音已变化，无法确认上次合成；原始文件已保留，可将同名文件另存后重试', 409)
+                require(writer.path(stage['path']) == stage_dir and identity(stage_dir)[:2] == stage['inode']
+                        and staged_m4a.is_file() and not staged_m4a.is_symlink()
+                        and identity(staged_m4a) == prepared['identity'],
+                        '暂存的完整音频无法核实；原始文件已保留', 409)
+                rel_path = f"{m['directory']}/{self.MERGED_FILENAME}"
+                dst = writer.path(rel_path)
+                if not dst.exists():
+                    os.link(staged_m4a, dst)
+                elif identity(dst) == prepared['identity']:
+                    pass  # This exact verified inode was linked by the previous run.
+                elif merged.get('identity') and identity(dst) == merged['identity']:
+                    # Replacing a prior registered version must not consume verified.m4a.
+                    replacement = writer.path(str(stage_dir.relative_to(writer.root) / 'replacement.m4a'))
+                    if replacement.exists():
+                        require(identity(replacement) == prepared['identity'], '暂存的完整音频已变化', 409)
+                    else:
+                        os.link(staged_m4a, replacement)
+                    os.replace(replacement, dst)
+                else:
+                    raise FileExistsError(dst)
+                require(identity(dst) == prepared['identity'], '完整音频已变化；原始文件已保留', 409)
+                m['merged_audio'] = {key: value for key, value in prepared.items() if key != 'inputs'}
+                m['merged_audio'].update(state='saved', path=rel_path, stage=stage, updated_at=time.time())
+                self._event(db, m, 'recording.merged', {'epoch_count': prepared['epoch_count'],
+                                                        'duration_ms': prepared['duration_ms']})
                 self._save(db, m)
-            self.publish_index(mid)
         except (AudioCodecError, OSError, LiveError) as err:
             with self.store.transaction() as db:
                 try:
                     m = self.store._get(db, 'wb_meeting', mid)
                 except LiveError:
                     return
-                if m['state'] != 'ended':
-                    return
                 merged = dict(m.get('merged_audio') or {})
-                if merged.get('stage'):
+                if (m['state'] != 'ended' or merged.get('state') not in {'pending', 'merging'}
+                        or (stage is not None and merged.get('stage') not in (None, stage))):
+                    return
+                if not merged.get('prepared'):
                     try:
                         clean_audio_stage(self.writer_for(m), merged, key='stage')
+                        self._cleanup_deferred_cafs(self.writer_for(m), m)
                     except (LiveError, OSError):
                         pass
                     merged.pop('stage', None)
-                try:
-                    self._cleanup_deferred_cafs(self.writer_for(m), m)
-                except (LiveError, OSError):
-                    pass
                 merged['state'] = 'failed'
                 merged['error'] = _archive_error_message(
-                    err, duplicate_message='完整会议音频文件已存在，请先移走同名文件',
+                    err, duplicate_message='已有同名文件，但无法核实为本次合成；原文件已保留。如需重试，请先移走同名文件',
                     codec_message='完整会议音频合成或校验失败', io_message='本机录音文件无法读写')
                 m['merged_audio'] = merged
                 self._event(db, m, 'recording.merge_failed', {'error': merged['error']})
                 self._save(db, m)
-            self.publish_index(mid)
+        self.finalize_merged_audio(mid)

@@ -8,9 +8,11 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 from urllib.parse import unquote
 import wave
 
+from live.recording_archive import identity
 from live.workbench_audio_codec import AudioCodecError, merge_audio_tracks
 from live.workbench_contracts import AudioEvent, NewMeeting, RecordingStart
 from live.workbench_runtime import WorkbenchRuntime
@@ -299,6 +301,72 @@ class MergedMeetingAudioTest(unittest.TestCase):
         self.assertFalse(stage_dir.exists())
         self.assertEqual(self._meeting()["merged_audio"]["state"], "pending")
         self.assertNotIn("stage", self._meeting()["merged_audio"])
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
+    def test_recovery_registers_verified_prepared_audio_without_encoding_again(self):
+        self._write_and_save_dual_epoch("e1", sys_dur=0.5, mic_dur=0.5)
+        while (job := self.wb.next_audio_archive()) is not None:
+            self.wb.archive_recording(*job)
+
+        # Import a valid durable receipt from the new protocol; exercise only
+        # the candidate's permitted recovery (no process crash or legacy execution).
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            writer = self.wb.writer_for(m)
+            source_ids = [r["id"] for r in self.wb._playable_live_recordings(m)]
+            groups, warning = self.wb._merge_groups(writer, m, self.wb._playable_live_recordings(m))
+            stage_dir = writer.path(m["directory"]) / ".zsjh-merge-prepared"
+            stage_dir.mkdir()
+            staged = stage_dir / "verified.m4a"
+            stats = merge_audio_tracks(groups, staged)
+            prepared = {"inputs": self.wb._merge_inputs(groups, source_ids), "identity": identity(staged),
+                        "bytes": stats["bytes"], "duration_ms": stats["duration_ms"],
+                        "sample_rate": stats["sample_rate"], "source_ids": source_ids,
+                        "epoch_count": len(groups), "alignment_warning": warning}
+            stage = {"path": str(stage_dir.relative_to(writer.root)), "inode": identity(stage_dir)[:2]}
+            result_path = writer.path(m["directory"]) / self.wb.MERGED_FILENAME
+            os.link(staged, result_path)
+            m["merged_audio"] = {"state": "merging", "stage": stage, "prepared": prepared}
+            self.wb._save(db, m)
+
+        self.wb.recover(publish=False)
+        self.assertTrue(staged.is_file(), "startup must preserve a verified receipt")
+        self.assertEqual(self.wb.next_audio_merge(), self.mid)
+        with patch("live.recording_archive.merge_audio_tracks", side_effect=AssertionError("already verified")):
+            self.wb.merge_meeting_audio(self.mid)
+        merged = self._meeting()["merged_audio"]
+        self.assertEqual(merged["state"], "saved")
+        self.assertEqual(merged["duration_ms"], 500)
+        self.assertEqual(merged["identity"], identity(result_path))
+        self.assertEqual(merged["source_ids"], source_ids)
+        self.assertFalse(stage_dir.exists())
+        self.assertIsNone(self.wb.next_audio_merge())
+        self.assertIn(self.wb.MERGED_FILENAME, self._index_text())
+        self.assertTrue(_decode_m4a_samples(result_path))
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
+    def test_restart_can_finish_index_and_cleanup_without_touching_verified_playback(self):
+        self._write_and_save_dual_epoch("e1", sys_dur=0.4, mic_dur=0.4)
+        while (job := self.wb.next_audio_archive()) is not None:
+            self.wb.archive_recording(*job)
+        with patch.object(self.wb, "publish_index", return_value="save_failed"):
+            self.wb.merge_meeting_audio(self.mid)
+        before = self._meeting()["merged_audio"]
+        result_path = self.wb.writer.path(before["path"])
+        stage_dir = self.wb.writer.path(before["stage"]["path"])
+        self.assertEqual(before["state"], "saved")
+        self.assertEqual(identity(result_path), before["identity"])
+        self.assertTrue(stage_dir.is_dir())
+        self.assertNotIn(self.wb.MERGED_FILENAME, self._index_text())
+
+        self.wb.recover()
+        after = self._meeting()["merged_audio"]
+        self.assertEqual(after["state"], "saved")
+        self.assertNotIn("stage", after)
+        self.assertFalse(stage_dir.exists())
+        self.assertEqual(identity(result_path), after["identity"])
+        self.assertIn(self.wb.MERGED_FILENAME, self._index_text())
+        self.assertTrue(_decode_m4a_samples(result_path))
 
     @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
     def test_historical_dual_track_not_auto_queued_and_manual_api_flags_drift_warning(self):

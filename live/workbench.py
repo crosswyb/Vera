@@ -29,7 +29,6 @@ from live.failure_diagnostics import historical_question_details, read_historica
 from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
 from live.feishu_receipts import fence_deleted_meeting
 from live.detection_recovery import DetectionRecovery
-from live.recording_archive import clean_audio_stage
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.store import LiveError, encode, require, uid
@@ -2976,6 +2975,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._ephemeral_model_deltas.clear()
             self._ephemeral_seq.clear()
         interrupted = []
+        merged_indices = []
         with self.store.transaction() as db:
             self.business_memory.recover(db)
             meetings = self.store._all(db, "wb_meeting")
@@ -3043,16 +3043,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if m.get("audio_retranscription", {}).get("state") == "processing":
                     m["audio_retranscription"].update(state="interrupted", error="重新转写已中断，原话仍可使用。")
                     self._clear_retranscription(db, m["id"])
-                if (m.get("merged_audio") or {}).get("state") == "merging":
-                    merged = m["merged_audio"]
-                    try:
-                        clean_audio_stage(self.writer_for(m), merged, key="stage")
-                    except (OSError, LiveError):
-                        pass
-                    merged.pop("stage", None)
-                    merged["state"] = "pending"
+                if self.recover_merged_audio(m):
+                    merged_indices.append(m["id"])
                 if any("deferred_caf" in r for r in m.get("recordings", ())):
-                    if not self._merge_candidate(m) or (m.get("merged_audio") or {}).get("state") not in {"pending", "merging"}:
+                    merged = m.get("merged_audio") or {}
+                    if (not merged.get("prepared") and not merged.get("stage")
+                            and (not self._merge_candidate(m) or merged.get("state") not in {"pending", "merging"})):
                         try:
                             self._cleanup_deferred_cafs(self.writer_for(m), m)
                         except (OSError, LiveError):
@@ -3080,6 +3076,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         for mid in set(interrupted):
             if publish:
                 self.archive_meeting(mid)
+        if publish:
+            for mid in merged_indices:
+                self.finalize_merged_audio(mid)
 
     def coordinator_work(self, principal, lane=None):
         with self.store.read_transaction() as db:
