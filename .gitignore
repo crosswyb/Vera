@@ -31,3 +31,8 @@ providers.json
 *.tsbuildinfo
 /CLAUDE.md
 /.claude/agents/
+
+# graphify knowledge graph output (local only; symlink needs the slash-less form)
+.graphifyignore
+graphify-out/
+graphify-out
