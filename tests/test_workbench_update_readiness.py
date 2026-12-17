@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 
 from live.workbench_contracts import NewMeeting, NewQuestion, QuestionAction
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class UpdateReadinessTests(unittest.TestCase):

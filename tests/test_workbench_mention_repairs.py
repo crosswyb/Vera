@@ -6,7 +6,7 @@ from unittest.mock import Mock
 from live.source_reader import Researcher
 from live.workbench_contracts import MeetingPermissions, NewMeeting, QuestionAction, Utterance
 from live.workbench_runtime import TextModel
-from live_api import create_app
+from tests.workbench_search_fixture import create_app
 
 
 class MentionRepairsTest(unittest.TestCase):
@@ -128,5 +128,6 @@ class MentionRepairsTest(unittest.TestCase):
         self.wb.finish(self.agent, revised, result)
         self.wb.control(self.owner, self.mid, 'end')
         work = self.wb.summary_work(self.agent)
-        self.assertEqual(work['follow_ups'][0]['text'], result['answer'])
+        self.assertEqual(work['follow_ups'][0]['text'], result['meeting_evidence'][0]['quote'])
+        self.assertNotEqual(work['follow_ups'][0]['text'], result['answer'])  # Only same-meeting evidence, not the model's prose.
         self.assertEqual(len(work['follow_ups'][0]['source_refs']), 1)
