@@ -1,5 +1,26 @@
 // Appended to the real DesktopHost source by test-capture-finish.sh. No window,
 // recording device, backend, or real meeting is started by this executable.
+private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
+    private static let lock = NSLock()
+    private static var received: [String] = []
+    static var paths: [String] { lock.lock(); defer { lock.unlock() }; return received }
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let url = request.url!, path = url.path
+        precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-agent")
+        let isFinish = path.hasSuffix("/capture/finish")
+        precondition(isFinish || path.hasSuffix("/audio-events"))
+        if isFinish { precondition(request.value(forHTTPHeaderField: "X-ZSJH-Speech-Token") == "fixture-speech") }
+        Self.lock.lock(); Self.received.append(path); Self.lock.unlock()
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data((isFinish ? #"{"state":"no_audio"}"# : "{}").utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
 extension DesktopController {
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
         let host = DesktopController(), epoch = UUID().uuidString
@@ -23,6 +44,73 @@ extension DesktopController {
         let idle = await host.finishRequestedQuit(meeting: nil, deadline: .now)
         precondition(idle)
         print("Quit boundary passed: unsealed and stale journals refused; sealed remains pending without ending the meeting; idle quits.")
+    }
+
+    @MainActor static func verifyConfigRecovery() async throws {
+        let host = DesktopController()
+        let isolated = ProcessInfo.processInfo.environment["VERA_WORKBENCH_STATE_DIR"]
+        guard let isolated, host.stateDirectory == URL(fileURLWithPath: isolated, isDirectory: true).standardizedFileURL else {
+            throw DesktopError(message: "Headless recovery fixture requires its own temporary state directory.")
+        }
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [FixtureCaptureAck.self]
+        host.session = URLSession(configuration: transport)
+        host.pageLoaded = true
+        let meeting = "synthetic-config", epoch = UUID().uuidString
+        let directory = host.outboxRoot.appendingPathComponent(epoch)
+        let manifest = CaptureEventOutbox.Manifest(meetingID: meeting, epoch: epoch, sources: [.system])
+        try manifest.write(to: directory)
+        let log = CaptureEventOutbox.Writer(directory: directory, manifest: manifest)
+        var event = AudioEvent(meetingID: meeting, captureEpoch: epoch, streamID: "fixture", seq: 1, type: "audio.recording", source: .system)
+        event.state = "missing"
+        log.submit(event); log.seal(); try await log.flush()
+        host.activeEpoch = epoch; host.activeMeeting = meeting; host.activeOutbox = directory
+        // Emulate the documented exit result, never weaken/create filesystem permissions.
+        let refusal = Process()
+        refusal.executableURL = URL(fileURLWithPath: "/bin/sh"); refusal.arguments = ["-c", "exit 78"]
+        host.backend = refusal
+        try refusal.run(); refusal.waitUntilExit(); host.backendExited(refusal)
+        host.failBridge("合成组件的后续退出")
+        precondition(host.privateStateRejected && host.recoveryMessage == DesktopController.privateStateError && host.canReconnectBackend)
+        precondition(!host.hasReplayableActiveCapture && !host.hostReady)
+        do {
+            _ = try await host.drainOutbox(manifest, directory: directory)
+            preconditionFailure("configuration refusal must leave the receipt unread and undelivered")
+        } catch { precondition(error.localizedDescription == DesktopController.privateStateError) }
+        let retained = try CaptureEventOutbox.pending(in: directory)
+        precondition(retained.count == 1 && FixtureCaptureAck.paths.isEmpty && host.captureFinish != "complete")
+        // Drive the real authenticated-ready and post-reconnect replay paths,
+        // substituting an in-process URLProtocol for the local backend.
+        let ready = Data(#"{"type":"ready","port":12345,"owner_token":"fixture-owner","agent_token":"fixture-agent","speech_token":"fixture-speech"}"#.utf8)
+        try await withCheckedThrowingContinuation { (c: CheckedContinuation<Void, Error>) in
+            host.readyWaiter = c; host.backendLine(ready)
+        }
+        host.resumeCaptureDeliveryAfterReconnect()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+        while host.activeMeeting != nil && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+        guard host.activeMeeting == nil else {
+            host.outboxTask?.cancel(); host.replayTask?.cancel()
+            throw DesktopError(message: "Sealed fixture receipt timed out; received: \(FixtureCaptureAck.paths)")
+        }
+        await host.replayTask?.value
+        precondition(FixtureCaptureAck.paths == ["/internal/live/v2/meetings/\(meeting)/audio-events", "/live/v2/meetings/\(meeting)/capture/finish"])
+        precondition(host.captureFinish == "no_audio" && host.activeMeeting == nil && !FileManager.default.fileExists(atPath: directory.path))
+        // An interrupted unsealed capture can replay known events but cannot finish.
+        let interrupted = UUID().uuidString
+        let old = host.outboxRoot.appendingPathComponent(interrupted)
+        let unfinished = CaptureEventOutbox.Manifest(meetingID: meeting, epoch: interrupted, sources: [.system])
+        try unfinished.write(to: old)
+        let writer = CaptureEventOutbox.Writer(directory: old, manifest: unfinished)
+        var partial = AudioEvent(meetingID: meeting, captureEpoch: interrupted, streamID: "known", seq: 1, type: "audio.recording", source: .system)
+        partial.state = "missing"
+        writer.submit(partial); try await writer.flush()
+        host.activeEpoch = interrupted; host.activeMeeting = meeting; host.activeOutbox = old
+        host.releaseInterruptedCapture()
+        host.resumeCaptureDeliveryAfterReconnect()
+        await host.replayTask?.value
+        precondition(FixtureCaptureAck.paths.count == 3 && FixtureCaptureAck.paths.last?.hasSuffix("/audio-events") == true)
+        precondition(host.captureFinish == "failed" && FileManager.default.fileExists(atPath: old.path))
+        print("Config-recovery receipt passed: refused transport=0 with useful reason; ready->sealed replay 1 event + 1 ACK; unsealed replay only 1 known event, never complete.")
     }
 
     @MainActor static func verifyCaptureFinishWatchdog() async throws {
@@ -333,6 +421,7 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try await DesktopController.verifyQuitRequiresLocalReceipt()
+        try await DesktopController.verifyConfigRecovery()
         if CommandLine.arguments.contains("--headless-quit-only") { return }
         try await DesktopController.verifyCaptureFinishWatchdog()
     }

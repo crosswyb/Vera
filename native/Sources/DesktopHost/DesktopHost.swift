@@ -137,6 +137,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var captureFinishMeetingId: String?
     private var transcription: [String: [String: String]] = [:]
     private var backendFailureKind = ""
+    private var privateStateRejected = false
     private var activeMeeting: String? {
         didSet {
             if backgroundMeeting == nil {
@@ -711,6 +712,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard let self else { return }
             defer { self.recoveryInProgress = false; self.publishNativeState() }
             self.replayTask?.cancel()
+            self.outboxTask?.cancel()
+            await self.outboxTask?.value
+            await self.replayTask?.value
             do {
                 for _ in 0..<20 {
                     if previousBackend?.isRunning != true, previousHelper?.isRunning != true { break }
@@ -734,7 +738,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 try? await self.refreshSpeechConfiguration()
                 guard self.hostReady else { throw DesktopError(message: "本机组件尚未就绪，请重试连接。") }
-                self.replaySavedCaptures()
+                self.resumeCaptureDeliveryAfterReconnect()
                 self.startupFailed = false
                 self.loadWorkbench(fragment: self.recoveryFragment)
                 if self.activeOutbox == nil {
@@ -746,6 +750,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 self.showStartupFailure(error.localizedDescription)
             }
         }
+    }
+
+    private func resumeCaptureDeliveryAfterReconnect() {
+        guard !privateStateRejected else { return }
+        // The general sweep skips the active journal. Reattach it explicitly
+        // after the replacement backend authenticated; never infer an ACK.
+        if let directory = activeOutbox, let epoch = activeEpoch, let meeting = activeMeeting,
+           directory.lastPathComponent == epoch,
+           let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
+           manifest.epoch == epoch, manifest.meetingID == meeting {
+            processActiveOutbox(manifest, directory: directory)
+        }
+        replaySavedCaptures()
     }
 
     private func releaseInterruptedCapture() {
@@ -847,10 +864,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             process.terminationHandler = { result in
                 if result.terminationStatus == 0 {
                     continuation.resume()
+                } else if result.terminationStatus == Self.privateStateExitStatus {
+                    Task { @MainActor in
+                        if self.backend === result { self.rejectPrivateState() }
+                        continuation.resume(throwing: DesktopError(message: Self.privateStateError))
+                    }
                 } else {
-                    let message = result.terminationStatus == Self.privateStateExitStatus
-                        ? Self.privateStateError : "无法初始化私有工作区，请检查目录权限。"
-                    continuation.resume(throwing: DesktopError(message: message))
+                    continuation.resume(throwing: DesktopError(message: "无法初始化私有工作区，请检查目录权限。"))
                 }
             }
             do { try process.run() }
@@ -867,6 +887,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
               value["type"] as? String == "ready", let candidate = value["port"] as? Int, (1...65_535).contains(candidate),
               let owner = value["owner_token"] as? String, !owner.isEmpty,
               let agent = value["agent_token"] as? String, !agent.isEmpty else { return }
+        privateStateRejected = false
         port = candidate; ownerToken = owner; agentToken = agent
         speechToken = value["speech_token"] as? String ?? ""
         completeReady(nil)
@@ -877,12 +898,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if let error { continuation?.resume(throwing: error) } else { continuation?.resume() }
     }
 
+    private func rejectPrivateState() {
+        privateStateRejected = true
+        outboxTask?.cancel(); replayTask?.cancel()
+        failBridge(Self.privateStateError)
+        startItem.isEnabled = false
+    }
+
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
         if process.terminationStatus == Self.privateStateExitStatus {
+            rejectPrivateState()
             completeReady(DesktopError(message: Self.privateStateError))
-            failBridge(Self.privateStateError)
-            startItem.isEnabled = false
             return
         }
         completeReady(DesktopError(message: "本机服务已退出。"))
@@ -1670,6 +1697,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func request(_ path: String, body: Data? = nil, method: String? = nil, owner: Bool = false,
                          speech: Bool = false) async throws -> Data {
+        guard !privateStateRejected else { throw DesktopError(message: Self.privateStateError) }
         var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
         request.setValue("Bearer " + (owner ? ownerToken : agentToken), forHTTPHeaderField: "Authorization")
         if speech {
@@ -2431,7 +2459,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func stopWithStatus(_ message: String) {
-        guard activeMeeting != nil, captureState != "stopping", captureState != "stopped" else { return }
+        guard !privateStateRejected, activeMeeting != nil, captureState != "stopping", captureState != "stopped" else { return }
         if activeInput == "audio_file" {
             captureState = "stopping"; status = "正在停止导入并保存已有转写…"
             fileTask?.cancel()
@@ -2857,9 +2885,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func drainOutbox(_ manifest: CaptureEventOutbox.Manifest, directory: URL) async throws -> String? {
+        guard !privateStateRejected else { throw DesktopError(message: Self.privateStateError) }
+        try Task.checkCancellation()
         for record in try CaptureEventOutbox.pending(in: directory) {
             let data = try Data(contentsOf: record)
             try await postAudio(manifest.meetingID, data)
+            try Task.checkCancellation()
             try FileManager.default.removeItem(at: record)
         }
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("seal.json").path) else { return nil }
@@ -2868,6 +2899,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let body = try JSONSerialization.data(withJSONObject: ["capture_epoch": manifest.epoch,
             "saved": seal.saved, "no_audio": seal.saved && !seal.hadAudio])
         let data = try await request("/live/v2/meetings/\(manifest.meetingID)/capture/finish", body: body, speech: true)
+        try Task.checkCancellation()
         let value = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         guard let result = value?["state"] as? String, ["complete", "with_gaps", "failed", "no_audio"].contains(result) else {
             throw DesktopError(message: "会议服务未确认收尾结果。")
@@ -2994,12 +3026,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func replaySavedCaptures() {
+        guard !privateStateRejected else { return }
         replayTask?.cancel()
         replayTask = Task {
             guard let directories = try? FileManager.default.contentsOfDirectory(at: outboxRoot, includingPropertiesForKeys: nil) else { return }
             for directory in directories {
                 guard !Task.isCancelled else { return }
-                if directory == activeOutbox { continue }
+                // All enumeration entries share outboxRoot; URL directory/trailing-slash
+                // spelling must not give two delivery tasks ownership of one epoch.
+                if directory.lastPathComponent == activeOutbox?.lastPathComponent { continue }
                 guard let manifest = try? CaptureEventOutbox.Manifest.read(from: directory), validMeetingID(manifest.meetingID),
                       UUID(uuidString: manifest.epoch) != nil, directory.lastPathComponent == manifest.epoch else { continue }
                 // A sealed journal can be replayed after an app or backend
@@ -3009,8 +3044,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    private func failBridge(_ message: String) {
+    private func failBridge(_ cause: String) {
         guard !closing else { return }
+        // Helper EOF is expected after a configuration refusal. Do not replace
+        // the useful repair instruction with a generic process-exit message.
+        let message = privateStateRejected ? Self.privateStateError : cause
         recoveryMessage = message
         diagnosticsCopied = false
         bridgeFailed = true; healthTask?.cancel(); stopWatchdog?.cancel()
@@ -3079,7 +3117,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var hasReplayableActiveCapture: Bool {
-        guard let meeting = activeMeeting, let epoch = activeEpoch, let directory = activeOutbox,
+        guard !privateStateRejected, let meeting = activeMeeting, let epoch = activeEpoch, let directory = activeOutbox,
               directory.lastPathComponent == epoch,
               let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
               manifest.meetingID == meeting, manifest.epoch == epoch,
