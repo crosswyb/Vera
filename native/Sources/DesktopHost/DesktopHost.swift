@@ -3018,7 +3018,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             // EOF synchronously releases the capture inputs in AudioHelper.
             try? helperInput?.close(); helperInput = nil
             let process = helper
-            Task { try? await Task.sleep(for: .seconds(6)); if process?.isRunning == true { process?.terminate() } }
+            let ownsLiveCapture = activeInput == "live" && activeOutbox != nil
+            // EOF makes the helper stop, flush and seal before exiting by itself.
+            // A timer cannot attest that its active recording is safe to kill.
+            if !ownsLiveCapture {
+                Task { try? await Task.sleep(for: .seconds(6)); if process?.isRunning == true { process?.terminate() } }
+            }
         }
         revokeSpeech()
         pendingInterims.removeAll()
@@ -3047,18 +3052,39 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let meeting = activeMeeting
         stopWithStatus("正在保存录音和转写后退出…")
         Task {
-            let deadline = Date().addingTimeInterval(10)
-            while (activeMeeting != nil || beginningCapture) && Date() < deadline {
-                try? await Task.sleep(for: .milliseconds(100))
-            }
-            if let meeting, activeMeeting == nil, activeInput == "live", captureFinishMeetingId == meeting,
-               ["complete", "with_gaps", "no_audio"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
-                let data = try? JSONSerialization.data(withJSONObject: ["action": "end"])
-                if let data { _ = try? await request("/live/v2/meetings/\(meeting)/controls", body: data) }
-            }
-            sender.reply(toApplicationShouldTerminate: true)
+            let safe = await finishRequestedQuit(meeting: meeting, deadline: .now.advanced(by: .seconds(10)))
+            sender.reply(toApplicationShouldTerminate: safe)
         }
         return .terminateLater
+    }
+
+    private func finishRequestedQuit(meeting: String?, deadline: ContinuousClock.Instant) async -> Bool {
+        while (activeMeeting != nil || beginningCapture) && ContinuousClock.now < deadline {
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        if beginningCapture || (activeInput == "live" && activeMeeting != nil && !hasReplayableActiveCapture) {
+            quitting = false
+            status = "已取消退出：录音收尾尚未确认。请保留应用，待保存完成后再退出；保存失败时可重试。"
+            publishNativeState()
+            return false
+        }
+        // A valid local seal allows the next launch to replay delivery, not to
+        // claim that this meeting was archived or to implicitly end it now.
+        if let meeting, activeMeeting == nil, activeInput == "live", captureFinishMeetingId == meeting,
+           ["complete", "with_gaps", "no_audio"].contains(captureFinish ?? ""), (try? await meetingState(meeting)) == "active" {
+            let data = try? JSONSerialization.data(withJSONObject: ["action": "end"])
+            if let data { _ = try? await request("/live/v2/meetings/\(meeting)/controls", body: data) }
+        }
+        return true
+    }
+
+    private var hasReplayableActiveCapture: Bool {
+        guard let meeting = activeMeeting, let epoch = activeEpoch, let directory = activeOutbox,
+              directory.lastPathComponent == epoch,
+              let manifest = try? CaptureEventOutbox.Manifest.read(from: directory),
+              manifest.meetingID == meeting, manifest.epoch == epoch,
+              let seal = try? CaptureEventOutbox.Seal.read(from: directory) else { return false }
+        return seal.saved
     }
 
     func applicationWillTerminate(_ notification: Notification) {

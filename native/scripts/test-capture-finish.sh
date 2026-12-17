@@ -20,4 +20,4 @@ swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
   "$task_native_dir/Sources/DesktopHost/VeraUpdatePackage.swift" "$task_native_dir/Sources/DesktopHost/VeraUpdateInstaller.swift" \
   "$task_fixture_dir/CaptureFinishFixture.swift" \
   -o "$task_fixture_dir/CaptureFinishSmoke"
-"$task_fixture_dir/CaptureFinishSmoke"
+"$task_fixture_dir/CaptureFinishSmoke" "$@"

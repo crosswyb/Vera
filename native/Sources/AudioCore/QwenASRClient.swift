@@ -291,7 +291,8 @@ public actor QwenASRClient {
     }
 
     /// Keep at most `maxTailItems` newest live refinement items so stopping a meeting finishes promptly.
-    public func drainLiveRefinements(maxTailItems: Int = 2, timeoutSeconds: Double = 6.0) async {
+    func trimLiveRefinements(maxTailItems: Int, before deadline: ContinuousClock.Instant? = nil) {
+        guard !Task.isCancelled, deadline.map({ ContinuousClock.now < $0 }) ?? true else { return }
         let liveItems = queue.filter { $0.request.priority == .liveRefinement }.sorted { $0.sequence < $1.sequence }
         if liveItems.count > maxTailItems {
             let dropCount = liveItems.count - maxTailItems
@@ -306,9 +307,12 @@ public actor QwenASRClient {
             }
             queue = remaining
         }
+    }
 
+    public func drainLiveRefinements(maxTailItems: Int = 2, timeoutSeconds: Double = 6.0) async {
+        trimLiveRefinements(maxTailItems: maxTailItems)
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(Int(max(0.2, timeoutSeconds) * 1000)))
-        while ContinuousClock.now < deadline {
+        while !Task.isCancelled, ContinuousClock.now < deadline {
             let hasLivePending = queue.contains { $0.request.priority == .liveRefinement }
             if !hasLivePending && !isProcessing {
                 return
@@ -426,6 +430,7 @@ public actor QwenASRClient {
 
         do {
             let modelDir = try await resolveVerifiedModelDirectory(explicit: job.modelDirectory)
+            guard !activeJobCancelled else { throw QwenASRError.cancelled }
             let ipcReq = QwenIPCRequest(
                 id: job.id.uuidString,
                 op: "transcribe",

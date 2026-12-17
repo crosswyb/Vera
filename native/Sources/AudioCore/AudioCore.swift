@@ -355,7 +355,6 @@ private final class CaptureStream {
         }
         // Close the file even if the recognition service never returns its tail.
         recording?.close()
-        await recognition?.finish(graceful: graceful, deadline: deadline)
         if let recording {
             var event = makeEvent(type: "audio.recording")
             if recordingWriteFailed {
@@ -376,6 +375,9 @@ private final class CaptureStream {
             event.audioEndMS = recording.sampleRate > 0 ? Int(Double(recording.frames) / recording.sampleRate * 1000) : 0
             onEvent(event)
         }
+        // The recording receipt is independent of whether the recognizer finishes.
+        // Journal it before awaiting inference; audio.stopped still follows the ASR tail.
+        await recognition?.finish(graceful: graceful, deadline: deadline)
         reportLevel()
         var event = makeEvent(type: "audio.stopped")
         event.state = "stopped"; onEvent(event)

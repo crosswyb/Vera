@@ -1,6 +1,30 @@
 // Appended to the real DesktopHost source by test-capture-finish.sh. No window,
 // recording device, backend, or real meeting is started by this executable.
 extension DesktopController {
+    @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
+        let host = DesktopController(), epoch = UUID().uuidString
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(epoch)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        host.activeEpoch = epoch; host.activeMeeting = "synthetic-quit"; host.activeOutbox = dir
+        host.captureState = "stopping"; host.quitting = true
+        let manifest = CaptureEventOutbox.Manifest(meetingID: "synthetic-quit", epoch: epoch, sources: [.system])
+        try manifest.write(to: dir)
+        let denied = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
+        precondition(!denied && !host.quitting && host.activeMeeting == "synthetic-quit")
+        let journal = CaptureEventOutbox.Writer(directory: dir, manifest: manifest)
+        journal.seal(); try await journal.flush()
+        host.quitting = true
+        let allowed = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
+        precondition(allowed && host.activeMeeting == "synthetic-quit" && host.captureFinish == nil)
+        host.activeEpoch = UUID().uuidString
+        let stale = await host.finishRequestedQuit(meeting: host.activeMeeting, deadline: .now)
+        precondition(!stale && !host.quitting)
+        host.activeMeeting = nil; host.activeEpoch = nil; host.activeOutbox = nil
+        let idle = await host.finishRequestedQuit(meeting: nil, deadline: .now)
+        precondition(idle)
+        print("Quit boundary passed: unsealed and stale journals refused; sealed remains pending without ending the meeting; idle quits.")
+    }
+
     @MainActor static func verifyCaptureFinishWatchdog() async throws {
         func require(_ condition: @autoclosure () throws -> Bool, _ message: String) throws {
             if try condition() == false { throw DesktopError(message: message) }
@@ -308,6 +332,8 @@ struct CaptureFinishSmokeMain {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        try await DesktopController.verifyQuitRequiresLocalReceipt()
+        if CommandLine.arguments.contains("--headless-quit-only") { return }
         try await DesktopController.verifyCaptureFinishWatchdog()
     }
 }

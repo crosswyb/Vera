@@ -506,6 +506,12 @@ struct CloudASRSmoke {
         try await wait("both finish commands arrived without waiting for any task-finished") {
             sockets.allSatisfy { $0.actions.last == "finish-task" }
         }
+        for kind in [AudioSourceKind.system, .microphone] {
+            try require(events.contains { $0.type == "audio.recording" && $0.state == "saved" && $0.source == kind },
+                        "readable local audio was not journaled independently of the pending transcription")
+        }
+        try require(!events.contains { $0.type == "audio.status" && $0.state == "stopped" },
+                    "local audio receipt was mistaken for completed capture delivery")
         try sockets[1].sentence("停止前的最后一句", start: 0, end: 100, final: true, id: 1)
         try sockets[1].server("task-finished")
         // The system socket never sends task-finished.

@@ -141,6 +141,8 @@ final class LiveCaptureRecognition {
     private var refinedQwenSegments: Set<String> = []
     private var refinedQwenOrder: [String] = []
     private var pendingQwenSegments: [String: TranscriptChange] = [:]
+    private let transcribeQwen: (QwenTranscribeRequest) async throws -> String
+    private var standaloneIntervals: [UUID: ClosedRange<Int>] = [:]
     private var activeQwenTasks: [UUID: Task<Void, Never>] = [:]
     private var activeQwenTaskIDBySegment: [String: UUID] = [:]
     private var vadSpeechStartSample: Int?
@@ -150,6 +152,7 @@ final class LiveCaptureRecognition {
 
     init(config: AudioConfig, speech: SpeechSessionConfig?, lease: SpeechLease?,
          makeSocket: ((URLRequest) -> any DashScopeSocket)?,
+         transcribeQwen: @escaping (QwenTranscribeRequest) async throws -> String = { try await QwenASRClient.shared.transcribe($0).text },
          onModelStatus: @escaping (String) -> Void = { _ in },
          onEvent: @escaping (String, String, String?, String?, String?, ClosedRange<Int>?) -> Void,
          onChange: @escaping (TranscriptChange, String) -> Void) {
@@ -157,6 +160,7 @@ final class LiveCaptureRecognition {
         self.speech = speech
         self.lease = lease
         self.makeSocket = makeSocket
+        self.transcribeQwen = transcribeQwen
         self.onModelStatus = onModelStatus
         self.onEvent = onEvent
         self.onChange = onChange
@@ -384,13 +388,17 @@ final class LiveCaptureRecognition {
                 }
             }
 
-            self.connecting = nil
-            self.qwenDualPassActive = false
-            self.qwenStandaloneVAD = true
-            self.qwenPCM = SpeechPCM()
-            self.becomeReady(replaySeconds: 8.0, state: "running",
-                             detail: "未启用 Apple 流式预览，已使用 Qwen3-ASR 本机句末直出模式。")
+            self.beginStandaloneQwen()
         }
+    }
+
+    func beginStandaloneQwen() {
+        connecting = nil
+        qwenDualPassActive = false
+        qwenStandaloneVAD = true
+        qwenPCM = SpeechPCM()
+        becomeReady(replaySeconds: 8.0, state: "running",
+                    detail: "未启用 Apple 流式预览，已使用 Qwen3-ASR 本机句末直出模式。")
     }
 
     private func installMemoryPressureMonitor() {
@@ -410,10 +418,7 @@ final class LiveCaptureRecognition {
         qwenDegraded = true
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
-        for task in activeQwenTasks.values { task.cancel() }
-        activeQwenTasks.removeAll()
-        activeQwenTaskIDBySegment.removeAll()
-        flushUnrefinedPendingSegments()
+        cancelRemainingQwenTasks(gapCode: "memory_pressure")
         let oldLease = qwenLiveLease
         qwenLiveLease = nil
         Task {
@@ -697,7 +702,7 @@ final class LiveCaptureRecognition {
         let liveMaxTokens = max(48, min(384, Int((Double(sliceDurationMS) / 1000.0 * 14.0).rounded(.up)) + 32))
         let token = generation
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self, transcribeQwen] in
             defer {
                 self?.activeQwenTasks.removeValue(forKey: taskID)
                 if self?.activeQwenTaskIDBySegment[pass1.segmentID] == taskID {
@@ -714,7 +719,8 @@ final class LiveCaptureRecognition {
                         priority: .liveRefinement,
                         timeoutSeconds: 12.0
                     )
-                    return try await QwenASRClient.shared.transcribe(req).text
+                    try Task.checkCancellation()
+                    return try await transcribeQwen(req)
                 }
                 guard let self, !Task.isCancelled, self.generation == token else { return }
                 guard let currentPass1 = self.pendingQwenSegments[pass1.segmentID],
@@ -824,8 +830,11 @@ final class LiveCaptureRecognition {
         let hotwords = speech?.hotwords ?? []
         let token = generation
         let taskID = UUID()
-        let task = Task { @MainActor [weak self] in
-            defer { self?.activeQwenTasks.removeValue(forKey: taskID) }
+        let task = Task { @MainActor [weak self, transcribeQwen] in
+            defer {
+                self?.activeQwenTasks.removeValue(forKey: taskID)
+                self?.standaloneIntervals.removeValue(forKey: taskID)
+            }
             do {
                 let responseText = try await QwenTempWAV.withTempWAV(samples) { wavURL in
                     let req = QwenTranscribeRequest(
@@ -834,7 +843,8 @@ final class LiveCaptureRecognition {
                         priority: .liveRefinement,
                         timeoutSeconds: 15.0
                     )
-                    return try await QwenASRClient.shared.transcribe(req).text
+                    try Task.checkCancellation()
+                    return try await transcribeQwen(req)
                 }
                 guard let self, !Task.isCancelled, self.generation == token else { return }
                 let trimmed = String(String.UnicodeScalarView(
@@ -854,11 +864,12 @@ final class LiveCaptureRecognition {
                     text: trimmed, startMS: absStartMS, endMS: absEndMS, code: "refined"
                 ), provider: "qwen_local")
             } catch {
-                guard let self, self.generation == token else { return }
+                guard let self, !Task.isCancelled, self.generation == token else { return }
                 self.gap(from: absStartMS, to: absEndMS, code: "qwen_vad_dropped")
                 return
             }
         }
+        standaloneIntervals[taskID] = absStartMS...absEndMS
         activeQwenTasks[taskID] = task
     }
 
@@ -876,34 +887,31 @@ final class LiveCaptureRecognition {
         }
     }
 
-    private func drainQwenTasks(until deadline: ContinuousClock.Instant) async {
-        guard !activeQwenTasks.isEmpty else { return }
-        let now = clock.now
-        guard now < deadline else {
-            for task in activeQwenTasks.values { task.cancel() }
-            activeQwenTasks.removeAll()
-            activeQwenTaskIDBySegment.removeAll()
-            flushUnrefinedPendingSegments()
-            return
-        }
-        let comps = now.duration(to: deadline).components
-        let remainingSec = max(0.2, Double(comps.seconds) + Double(comps.attoseconds) / 1e18)
-        let tailKeep = qwenStandaloneVAD ? 6 : 2
-        await QwenASRClient.shared.drainLiveRefinements(maxTailItems: tailKeep, timeoutSeconds: min(6.0, remainingSec))
-        let tasksSnapshot = Array(activeQwenTasks.values)
-        let waiter = Task { @MainActor in
-            for t in tasksSnapshot { await t.value }
-        }
-        let timer = Task { [clock] in
-            try? await clock.sleep(until: deadline)
-            waiter.cancel()
-        }
-        await waiter.value
-        timer.cancel()
+    private func cancelRemainingQwenTasks(gapCode: String) {
         for task in activeQwenTasks.values { task.cancel() }
         activeQwenTasks.removeAll()
         activeQwenTaskIDBySegment.removeAll()
+        // Standalone recognition has no Apple draft to fall back to. Account for
+        // each pending interval even if a later interval has already been confirmed.
+        for interval in standaloneIntervals.values.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            gap(from: interval.lowerBound, to: interval.upperBound, code: gapCode)
+        }
+        standaloneIntervals.removeAll()
         flushUnrefinedPendingSegments()
+    }
+
+    private func drainQwenTasks(until deadline: ContinuousClock.Instant) async {
+        guard !activeQwenTasks.isEmpty else { return }
+        let tailKeep = qwenStandaloneVAD ? 6 : 2
+        let trim = Task { await QwenASRClient.shared.trimLiveRefinements(maxTailItems: tailKeep, before: deadline) }
+        defer { trim.cancel() }
+        // Cancellation of a waiter on Task.value does not end that wait.
+        // Observe only this capture's registered work, never join a late IPC response.
+        while !activeQwenTasks.isEmpty, clock.now < deadline {
+            do { try await clock.sleep(until: min(deadline, clock.now.advanced(by: .milliseconds(20)))) }
+            catch { break }
+        }
+        cancelRemainingQwenTasks(gapCode: "speech_finalization_incomplete")
     }
 
     static func isValidQwenRefinement(rawAppleText: String, refinedText: String, durationMS: Int) -> Bool {
@@ -968,10 +976,7 @@ final class LiveCaptureRecognition {
         results?.cancel(); results = nil
         finalize?.cancel(); finalize = nil
         memoryPressureSource?.cancel(); memoryPressureSource = nil
-        for task in activeQwenTasks.values { task.cancel() }
-        activeQwenTasks.removeAll()
-        activeQwenTaskIDBySegment.removeAll()
-        flushUnrefinedPendingSegments()
+        cancelRemainingQwenTasks(gapCode: "speech_finalization_interrupted")
         if let leaseID = qwenLiveLease {
             qwenLiveLease = nil
             Task { await QwenASRClient.shared.releaseLiveSessionLease(leaseID) }
@@ -1061,12 +1066,9 @@ final class LiveCaptureRecognition {
             gap(from: max(confirmedThroughMS, accountedThroughMS), to: milliseconds(capturedFrames),
                 code: failureCode ?? "speech_finalization_interrupted")
         }
-        let leaseToRelease = qwenLiveLease
-        qwenLiveLease = nil
+        // invalidate also releases this capture's model lease asynchronously:
+        // parking an idle worker is not part of committing the local recording.
         invalidate(cancelSession: !completed)
-        if let leaseToRelease {
-            await QwenASRClient.shared.releaseLiveSessionLease(leaseToRelease)
-        }
         tail.removeAll()
     }
 

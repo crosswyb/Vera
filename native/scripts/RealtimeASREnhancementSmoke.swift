@@ -50,6 +50,41 @@ private func makeSineBuffer(amplitude: Float, frequency: Float = 800, sampleRate
 @main
 @MainActor
 enum RealtimeASREnhancementSmoke {
+    // Exercise the real VAD -> temp WAV -> recognition -> stop path.  Only the
+    // local worker reply is substituted; a withheld reply ignores cancellation.
+    private static func qwenStopReceipt(delayed: Bool) async throws {
+        var parked: CheckedContinuation<String, Never>?
+        var requests = 0, finals: [String] = [], gaps: [ClosedRange<Int>] = []
+        let recognition = LiveCaptureRecognition(
+            config: .init(meetingID: "fixture", sources: [.system]), speech: .localQwen(), lease: nil, makeSocket: nil,
+            transcribeQwen: { request in
+                let wav = try AVAudioFile(forReading: request.audioURL)
+                precondition(wav.length >= 2_400)
+                requests += 1
+                if delayed { return await withCheckedContinuation { parked = $0 } }
+                return "本场测试"
+            },
+            onEvent: { type, _, _, _, _, interval in
+                if type == "asr.gap", let interval { gaps.append(interval) }
+            },
+            onChange: { change, _ in if change.type == "transcript.final" { finals.append(change.text) } }
+        )
+        recognition.beginStandaloneQwen()
+        for _ in 0..<4 { recognition.receive(makeSineBuffer(amplitude: 0.2), voiced: true) }
+        let start = ContinuousClock.now
+        await recognition.finish(graceful: true, deadline: start.advanced(by: delayed ? .milliseconds(180) : .seconds(1)))
+        precondition(requests == 1)
+        if delayed {
+            precondition(ContinuousClock.now - start < .seconds(1))
+            precondition(parked != nil && finals.isEmpty && gaps.count == 1 && gaps[0].upperBound == 400)
+            parked?.resume(returning: "迟到的结果"); parked = nil
+            try await Task.sleep(for: .milliseconds(40))
+            precondition(finals.isEmpty && gaps.count == 1)
+        } else {
+            precondition(finals == ["本场测试"] && gaps.isEmpty)
+        }
+    }
+
     static func main() async throws {
         // 1. AdaptiveSpeechVAD rejects low ambient hum and detects speech-band signal.
         let vad = AdaptiveSpeechVAD(source: .microphone)
@@ -95,6 +130,9 @@ enum RealtimeASREnhancementSmoke {
         assert((socket.lastRunTaskParameters?["vocabulary_id"] as? String) == "vocab-custom-123", "Expected vocabulary_id in run-task parameters")
         recog.cancel()
 
+        try await qwenStopReceipt(delayed: false)
+        try await qwenStopReceipt(delayed: true)
+        print("Qwen stop passed: timely tail retained, unanswered local tail marked once and late result ignored.")
         print("RealtimeASREnhancementSmoke passed: VAD, echo-bleed suppression, double-talk preservation, and DashScope vocabulary_id verified.")
     }
 }
