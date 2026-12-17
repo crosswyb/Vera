@@ -1,3 +1,4 @@
+import { detectionStatus } from '../../lib/detectionStatus'
 import React, { useEffect, useState, type ReactNode } from 'react'
 import {
   Activity,
@@ -69,6 +70,8 @@ export function MeetingInfoDialog({
   effectiveTheme = 'light',
   onOpenChange,
   snapshot,
+  snapshotFailed,
+  detectionPending,
   serverOffsetMs,
   nowMs,
   lastSyncLabel,
@@ -77,16 +80,15 @@ export function MeetingInfoDialog({
   effectiveTheme?: 'light' | 'dark'
   onOpenChange: (open: boolean) => void
   snapshot: MeetingSnapshot | null
+  snapshotFailed?: boolean
+  detectionPending?: boolean
   serverOffsetMs: number
   nowMs: number
   lastSyncLabel: string
 }) {
   const meeting = snapshot?.meeting
   const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, nowMs) : null
-  const autoProg =
-    typeof snapshot?.automation_progress === 'string'
-      ? snapshot.automation_progress
-      : snapshot?.automation_progress?.label || snapshot?.automation_progress?.detail || '正常'
+  const detection = detectionStatus(snapshot, snapshotFailed, detectionPending)
   const focusRef = useQuietDialogFocus(open)
 
   return (
@@ -103,7 +105,9 @@ export function MeetingInfoDialog({
             <SheetHeader
               icon={<Info className="w-5 h-5" strokeWidth={1.75} />}
               title="会议信息"
-              description="暂停只影响自动任务，已开始的查证会继续，手动添加和重试仍可用。"
+              description={meeting?.state === 'ended'
+                ? '会议已结束，识别进度仅反映本场发言的问题识别状态。'
+                : '暂停不影响已开始的查证。重试问题识别前，请先恢复自动查证。'}
               onClose={() => onOpenChange(false)}
             />
             <dl className="rounded-[12px] border border-[var(--line)] bg-[var(--panel)] p-3.5 grid grid-cols-[88px_minmax(0,1fr)] gap-x-3 gap-y-2.5 text-[13px]">
@@ -112,7 +116,7 @@ export function MeetingInfoDialog({
                 {duration?.detail || (meeting?.created_at ? formatTime(meeting.created_at, true) : '—')}
               </dd>
               <dt className="text-[var(--muted)]">识别进度</dt>
-              <dd className="text-[var(--text)]">{autoProg}</dd>
+              <dd className="text-[var(--text)]">{detection.label}</dd>
               <dt className="text-[var(--muted)]">会议文件夹</dt>
               <dd className="text-[var(--body-ink)] font-mono [overflow-wrap:anywhere] text-[12px]">
                 {snapshot?.output_directory || meeting?.output_directory || meeting?.directory || '—'}
