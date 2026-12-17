@@ -207,7 +207,7 @@ class SpeechSettingsTest(unittest.TestCase):
         self.assertEqual(speech['verification']['dashscope']['live']['status'], 'passed')
         self.assertEqual(speech['verification']['dashscope']['file']['status'], 'not_tested')
 
-    def test_custom_hotwords_persist_locally_feed_qwen_hotwords_and_summary_preferred_terms(self):
+    def test_custom_hotwords_persist_and_feed_qwen_without_reaching_summary(self):
         from live.transcript_refiner import collect_speech_hotwords
         from live.workbench_contracts import NewMeeting, Utterance
         from live.workbench_runtime import TextModel
@@ -241,7 +241,7 @@ class SpeechSettingsTest(unittest.TestCase):
                 if m.get('role') == 'agent' and m.get('project_id') == owner_principal['project_id']
             )
 
-        # 1. Real meeting gets resident custom hotwords at top priority for Qwen3-ASR & summary preferred_terms
+        # 1. Real meeting gets resident custom hotwords at top priority for local Qwen3-ASR.
         real_meeting = wb.create(
             owner_principal,
             NewMeeting(title='周例会', data_scope='real', permissions={'model': True, 'search': False, 'auto_search': False}),
@@ -250,23 +250,23 @@ class SpeechSettingsTest(unittest.TestCase):
             qwen_hotwords = collect_speech_hotwords(wb, db, real_meeting, limit=40, max_bytes=400)
         self.assertEqual(qwen_hotwords[:4], expected)
 
-        # Even when ASR misheard "梧桐平台" as homophone "吴桐平台", summary receives resident preferred_terms
+        # Recognition settings are not an authorization to reuse the speech vocabulary for text summarization.
         wb.utterance(owner_principal, real_meeting['id'], Utterance(segment_id='s1', text='今天确认吴桐平台统一采用双活网关方案。'))
         wb.control(owner_principal, real_meeting['id'], 'end')
         work = wb.summary_work(agent_principal)
         self.assertIsNotNone(work)
-        self.assertEqual(work['custom_hotwords'], expected)
+        self.assertNotIn('custom_hotwords', work)
 
         seen_prompts = []
 
         def fake_call(_system, content, **_kwargs):
             seen_prompts.append((_system, content))
-            if 'previous_summary' in content:
+            if isinstance(content.get('source_quotes', [None])[0], str):
                 return {'overview': '本次例会确认梧桐平台统一采用双活网关方案。'}
             sources = content.get('segments') or content['source_quotes']
             return {
-                'overview': '本次例会确认梧桐平台统一采用双活网关方案。',
-                'topics': [{'text': '确认梧桐平台采用双活网关方案。', 'evidence_ids': [sources[0]['evidence_id']]}],
+                'overview': '本次例会确认吴桐平台统一采用双活网关方案。',
+                'topics': [{'text': '确认吴桐平台采用双活网关方案。', 'evidence_ids': [sources[0]['evidence_id']]}],
             }
 
         with patch.object(TextModel, 'call', side_effect=fake_call):
@@ -274,10 +274,10 @@ class SpeechSettingsTest(unittest.TestCase):
             TextModel(None).summarize({**work, 'overview_draft': summary_res})
 
         self.assertGreaterEqual(len(seen_prompts), 3)
-        expected_preferred = [{'kind': 'hotword', 'preferred_as': term} for term in expected]
         for sys_prompt, payload in seen_prompts:
-            self.assertIn('常驻标准专名表', sys_prompt)
-            self.assertEqual(payload.get('preferred_terms'), expected_preferred)
+            self.assertNotIn('常驻标准专名表', sys_prompt)
+            self.assertNotIn('preferred_terms', payload)
+            self.assertNotIn('梧桐平台', str(payload))
 
         # 2. Synthetic demo meeting NEVER leaks private local custom hotwords
         synth_meeting = wb.create(
@@ -292,4 +292,4 @@ class SpeechSettingsTest(unittest.TestCase):
         wb.control(owner_principal, synth_meeting['id'], 'end')
         synth_work = wb.summary_work(agent_principal)
         self.assertIsNotNone(synth_work)
-        self.assertEqual(synth_work['custom_hotwords'], [])
+        self.assertNotIn('custom_hotwords', synth_work)

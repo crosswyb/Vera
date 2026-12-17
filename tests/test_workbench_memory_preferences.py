@@ -123,7 +123,7 @@ class MemoryPreferencesTest(unittest.TestCase):
 
         def response(_system, content):
             seen.append(content)
-            if "previous_summary" in content:
+            if isinstance(content.get("source_quotes", [None])[0], str):
                 return {"overview": "已补写概述。"}
             sources = content.get("segments") or content["source_quotes"]
             point = {"text": "先做本地核对。", "evidence_ids": [sources[0]["evidence_id"]]}

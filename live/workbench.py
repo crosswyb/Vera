@@ -3472,6 +3472,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _commit_detection_actions(self, db, m, work, decisions):
         refresh_index = False
         refresh_memory = False
+        memory_assisted = bool(work.get("detection_memory_inputs"))
         action_limit = work.get("action_limit", 4)
         require(len(decisions.actions) <= action_limit, "问题识别动作超过本批上限", 400)
         visible = {(s["id"], s["revision"]) for s in work["segments"]}
@@ -3495,7 +3496,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 evidence_need = decision.evidence_need
                 probe = {"title": decision.title, "grounding_quote": getattr(decision, "grounding_quote", "")}
                 promote_mixed = (
-                    evidence_need == "internal"
+                    not memory_assisted
+                    and evidence_need == "internal"
                     and is_open_methodology_comparison(probe)
                     and (bool(query) or (m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search")) or m["data_scope"] == "synthetic")
                 )
@@ -3508,8 +3510,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     evidence_need = "internal"
                 recent_dup = self._find_recent_duplicate_question(db, m, decision.title, query, target, evidence_need)
                 if recent_dup is not None:
-                    if work.get("verify_memory"):
-                        recent_dup["detection_context"] = "memory"
+                    if memory_assisted and recent_dup.get("detection_context") != "memory":
+                        continue  # Never change a previously independent card with an optional hint.
                     if decision.kind == "create_question" and recent_dup.get("request_kind") != "explicit":
                         recent_dup["request_kind"] = "explicit"
                     progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
@@ -3517,7 +3519,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
                     evidence_need=evidence_need, grounding=grounding, defer_research=decision.defer_research)
-                if work.get("verify_memory"):
+                if memory_assisted:
+                    if created["id"] in known_questions and created.get("detection_context") != "memory":
+                        continue
                     created["detection_context"] = "memory"
                     self.store._put(db, "wb_question", created["id"], created)
                 if promote_mixed and not query and m["data_scope"] == "real" and m.get("permissions", {}).get("auto_search"):
@@ -3544,7 +3548,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(q["generation"] == supplied["generation"], '问题操作状态已变化', 409, code='question_state_stale')
                 require(q["state"] not in {"cancelled", "paused", "outcome_unknown"} and not q["basis_stale"],
                         '问题当前状态不允许自动补充', 409, code='question_unavailable')
-                if work.get("verify_memory"):
+                if memory_assisted:
                     q["detection_context"] = "memory"
                     self.store._put(db, "wb_question", q["id"], q)
                 had_meeting_evidence = q["state"] == "completed" and bool((q.get("result") or {}).get("meeting_evidence"))

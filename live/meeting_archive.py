@@ -808,6 +808,50 @@ class MeetingArchive(RecordingArchive):
         self._notify_work()
         return m
 
+    def _summary_card_hints(self, db, meeting, segments, selected=None):
+        """Hints from this meeting only; freeze the exact inputs across requests."""
+        current = {s["id"]: s for s in segments}
+        references, follow_ups, inputs = [], [], {}
+        questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
+        for question in questions:
+            qid = question["id"]
+            if selected is not None and qid not in selected:
+                continue
+            if (question.get("project_id") != meeting["project_id"] or question.get("meeting_id") != meeting["id"]
+                    or question.get("state") != "completed" or question.get("basis_stale")
+                    or question.get("detection_context") != "meeting"
+                    or question.get("answer_context") != "no_memory"
+                    or question.get("memory_used") or has_local_material(question)):
+                continue
+            basis = [*question.get("source_refs", []), *question.get("transcript_dependencies", [])]
+            if not _summary_refs_current(basis, current):
+                continue
+            result = question.get("result") or {}
+            contributed = False
+            if (len(references) < 12 and question.get("evidence_need") == "public"
+                    and result.get("evidence_status") == "supported" and not result.get("meeting_evidence")):
+                brief = result.get("brief") or {}
+                short_answer = (brief.get("short_answer") or "").strip()
+                if short_answer:
+                    references.append({"question": question["title"][:80], "verified_brief": short_answer[:160]})
+                    contributed = True
+            if result.get("meeting_resolution") == "follow_up":
+                refs = result.get("meeting_evidence") or []
+                if _summary_refs_current(refs, current) and all(ref.get("quote") for ref in refs):
+                    follow_ups.append({"text": "；".join(ref["quote"] for ref in refs)[:500], "source_refs": [
+                        {k: ref[k] for k in ("segment_id", "revision")} for ref in refs]})
+                    contributed = True
+            if contributed:
+                inputs[qid] = [question["version"], question["generation"]]
+        return {"verified_references": references, "follow_ups": follow_ups, "summary_card_inputs": inputs}
+
+    def _summary_card_hints_current(self, db, meeting, work, segments):
+        selected = work.get("summary_card_inputs", {})
+        if not selected:
+            return True
+        fresh = self._summary_card_hints(db, meeting, segments, selected)
+        return all(fresh[key] == work.get(key) for key in fresh)
+
     def summary_work(self, principal):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"agent"})
@@ -840,41 +884,17 @@ class MeetingArchive(RecordingArchive):
                 attempt["sources"] = sorted({s["source"] for s in segments if s.get("source") in SOURCE_LABELS})
                 self._summary_event(db, m, "started")
                 rules, presentation = self.memory_preferences.summary_settings(db, m["project_id"])
-                custom_hotwords = (
-                    list(self.provider_settings.current.speech.custom_hotwords)
-                    if m.get("data_scope", "real") == "real" and getattr(self, "provider_settings", None) is not None
-                    else []
-                )
                 work = {"meeting": m, "segments": segments, "fingerprint": target,
-                        "lease_id": summary["lease_id"], "preference_rules": rules,
-                        "summary_presentation": presentation, "custom_hotwords": custom_hotwords}
+                        "lease_id": summary["lease_id"],
+                        # Fixed style choices may shape prose. Project aliases
+                        # and speech-only hotwords are not a summary grant.
+                        "preference_rules": [rule for rule in rules if rule["kind"] == "style"],
+                        "summary_presentation": presentation}
                 if summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
-                    work["overview_draft"] = summary["result"]
+                    work["overview_draft"] = summary["result"]  # For a local merge only.
                     work["summary_presentation"] = summary.get("presentation", {})
                 else:
-                    current = {(s['id'], s['revision']) for s in segments}
-                    follow_ups = []
-                    verified_references = []
-                    for question in self._items(db, 'wb_question', m['id']):
-                        if has_local_material(question):
-                            continue
-                        result = question.get('result') or {}
-                        brief = result.get('brief') if isinstance(result.get('brief'), dict) else None
-                        short_ans = (brief.get('short_answer') or '').strip() if brief else ''
-                        if (question.get('state') == 'completed' and not question.get('basis_stale')
-                                and result.get('evidence_status') in {'supported', 'mixed'} and short_ans):
-                            verified_references.append({
-                                'question': (question.get('title') or '')[:80],
-                                'verified_brief': short_ans[:160],
-                            })
-                        if question.get('basis_stale') or question.get('memory_used') or result.get('meeting_resolution') != 'follow_up':
-                            continue
-                        refs = result.get('meeting_evidence', [])
-                        if refs and all((ref['segment_id'], ref['revision']) in current for ref in refs):
-                            follow_ups.append({'text': result['answer'], 'source_refs': [
-                                {key: ref[key] for key in ('segment_id', 'revision')} for ref in refs]})
-                    work["follow_ups"] = follow_ups
-                    work["verified_references"] = verified_references[:12]
+                    work.update(self._summary_card_hints(db, m, segments))
                 self._save(db, m)
                 return work
         return None
@@ -887,11 +907,16 @@ class MeetingArchive(RecordingArchive):
             summary = m.get("summary", {})
             require(self._grant_current(db, m, work["meeting"]),
                     "本场模型授权已关闭，已停止后续总结请求", 409, code="summary_permission_revoked")
+            segments = final_segments(self, db, m)
             require(m["state"] == "ended" and summary.get("state") == "running"
                     and summary.get("lease_id") == work["lease_id"]
                     and summary.get("target", summary.get("fingerprint")) == work["fingerprint"]
-                    and transcript_fingerprint(final_segments(self, db, m)) == work["fingerprint"],
+                    and transcript_fingerprint(segments) == work["fingerprint"],
                     "纪要上下文已变化，已停止后续总结请求", 409)
+
+            if dispatch != "dispatched":
+                require(self._summary_card_hints_current(db, m, work, segments),
+                        "纪要辅助依据已变更，未采用旧结果。请重试生成。", 409, code="summary_reference_changed")
 
             if dispatch:
                 attempt = summary.setdefault("attempt", {})
@@ -911,11 +936,16 @@ class MeetingArchive(RecordingArchive):
             summary = m.get("summary", {})
             if summary.get("state") == "permission_revoked":
                 return  # The revocation already recorded a terminal outcome.
+            segments = final_segments(self, db, m)
             require(m["state"] == "ended" and summary.get("state") == "running" and summary.get("lease_id") == work["lease_id"]
                     and summary.get("target", summary.get("fingerprint")) == work["fingerprint"]
-                    and transcript_fingerprint(final_segments(self, db, m)) == work["fingerprint"], "纪要上下文已变化，忽略旧结果", 409)
+                    and transcript_fingerprint(segments) == work["fingerprint"], "纪要上下文已变化，忽略旧结果", 409)
             if not self._grant_current(db, m, work["meeting"]):
                 result, error, error_details = None, "permission_revoked", None
+            elif result is not None and not self._summary_card_hints_current(db, m, work, segments):
+                result, error = None, "context_changed"
+                error_details = {"category": "request", "stage": "summarizing", "code": "summary_reference_changed",
+                                 "message": "纪要辅助依据已变更，未采用旧结果。请重试生成。"}
             attempt = summary.setdefault("attempt", {})
             if result is not None:
                 needs_review = overview_needs_review(result["overview"], work["segments"])

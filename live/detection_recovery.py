@@ -577,10 +577,14 @@ class DetectionRecovery:
                         rejected.append({'issues': [{'field': f'actions.{index}', 'code': 'overlapping_proposal'}],
                             'proposal': action.model_dump()})
                         continue
+                memory_actions = work.get('memory_actions')
+                memory_inputs = work.get('memory_entries') if (work.get('verify_memory') and
+                    (memory_actions is None or any(action is item for item in memory_actions))) else None
+                action_work = {**target_work, 'detection_memory_inputs': memory_inputs}
                 db.execute('SAVEPOINT detection_item')
                 before = copy.deepcopy(m)
                 try:
-                    _, changed = self._commit_detection_actions(db, m, target_work, Decisions(actions=[action]))
+                    _, changed = self._commit_detection_actions(db, m, action_work, Decisions(actions=[action]))
                 except LiveError as exc:
                     db.execute('ROLLBACK TO detection_item')
                     m.clear()
@@ -588,14 +592,17 @@ class DetectionRecovery:
                     if exc.status not in {400, 404, 409}:
                         raise
                     code = exc.details.get('code', 'reference_not_found' if exc.status == 404 else 'context_stale')
-                    rejected.append({'issues': [{'field': f'actions.{index}', 'code': code}], 'proposal': action.model_dump()})
+                    if not memory_inputs:
+                        # Optional memory decisions are not independently authorized
+                        # for a later correction task.
+                        rejected.append({'issues': [{'field': f'actions.{index}', 'code': code}], 'proposal': action.model_dump()})
                 else:
                     refresh |= changed
                     self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
                         'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
                         'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
                         'grounding_quote': action.grounding_quote, 'bounded_context': True,
-                        **({'memory_inputs': work['memory_entries']['entries']} if work.get('verify_memory') else {})})
+                        **({'memory_inputs': memory_inputs['entries']} if memory_inputs else {})})
                 finally:
                     db.execute('RELEASE detection_item')
             if task:
