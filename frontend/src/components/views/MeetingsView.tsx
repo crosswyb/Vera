@@ -25,6 +25,7 @@ export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
 export interface MeetingsViewProps {
   meetings: MeetingRecord[]
+  deletionStatus?: MeetingRecord[]
   isOwner: boolean
   searchQuery: string
   refreshFailed: boolean
@@ -43,6 +44,7 @@ export interface MeetingsViewProps {
 
 export function MeetingsView({
   meetings,
+  deletionStatus = [],
   isOwner,
   searchQuery,
   refreshFailed,
@@ -129,6 +131,28 @@ export function MeetingsView({
             重试更新
           </button>
         </div>
+      )}
+
+      {isOwner && deletionStatus.length > 0 && (
+        <section aria-label="未完成的会议删除" className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-4 py-3 space-y-3">
+          {deletionStatus.map((item) => (
+            <div key={item.id} className="flex flex-wrap items-center justify-between gap-3 text-[13px]">
+              <div>
+                <p className="font-medium text-[var(--text)]">{item.title} · {formatTime(item.created_at)}</p>
+                <p className="text-[var(--body-ink)]">
+                  {item.state === 'delete_failed'
+                    ? '会议内容已停止访问。检查本机目录权限或文件占用后，可重试清理剩余文件。'
+                    : '会议内容已停止访问。正在清理本机文件。'}
+                </p>
+              </div>
+              {item.state === 'delete_failed' && (
+                <button type="button" className="mac-btn-secondary" onClick={() => onDeleteMeeting(item)}>
+                  重试删除
+                </button>
+              )}
+            </div>
+          ))}
+        </section>
       )}
 
       {/* Active meeting spotlight */}

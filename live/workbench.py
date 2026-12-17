@@ -39,6 +39,7 @@ from live.workbench_contracts import AudioEvent, MeetingPermissions
 ACTIVE = {"queued", "running"}
 UNSTARTED = {"candidate", "queued", "backlog", "needs_query"}
 RESEARCH_MEETING_STATES = {"active", "ended"}
+DELETION_FENCED_STATES = {"deleting", "delete_failed"}
 COORDINATOR_CONTEXT_SEGMENTS = 6
 COORDINATOR_MIN_CONTEXT_CHARACTERS = 450
 COORDINATOR_MAX_CONTEXT_SEGMENTS = 18
@@ -330,9 +331,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _meeting(self, db, principal, mid, write=False):
         m = self.store._get(db, "wb_meeting", mid)
         self.store._acl(db, principal, m["project_id"], {"owner", "member", "agent"} if write else None)
-        if write:
-            require(m["state"] not in {"deleting", "delete_failed"}, "会议正在删除或删除未完成，请在会议列表重试删除", 409)
+        require(m["state"] not in DELETION_FENCED_STATES, "会议正在删除或删除未完成，请在会议列表重试删除",
+                409, code="meeting_deletion_fenced", deletion_state=m["state"])
         return m
+
+    def _meeting_for_deletion(self, db, principal, mid):
+        meeting = self.store._get(db, "wb_meeting", mid)
+        self.store._acl(db, principal, meeting["project_id"], {"owner"})
+        return meeting
+
+    @staticmethod
+    def _deletion_status(meeting):
+        return {"id": meeting["id"], "state": meeting["state"], "created_at": meeting["created_at"],
+                "title": "会议删除未完成" if meeting["state"] == "delete_failed" else "会议正在删除"}
 
     def _bump_ephemeral(self, mid):
         self._ephemeral_seq[mid] = self._ephemeral_seq.get(mid, 0) + 1
@@ -455,8 +466,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def home(self, principal):
         with self.store.read_transaction() as db:
-            self.store._acl(db, principal, principal["project_id"])
-            meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
+            member = self.store._acl(db, principal, principal["project_id"])
+            all_meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
+            deletion_status = ([self._deletion_status(m) for m in all_meetings if m["state"] in DELETION_FENCED_STATES]
+                               if member["role"] == "owner" else [])
+            meetings = [m for m in all_meetings if m["state"] not in DELETION_FENCED_STATES]
             mid_list = [m["id"] for m in meetings]
             questions = {}
             documents = []
@@ -516,14 +530,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return {"member": principal, "project": self.store._get(db, "project", principal["project_id"]),
                     "meetings": sorted(rows, key=lambda m: m["updated_at"], reverse=True),
                     "materials": sorted(materials, key=lambda d: d["created_at"], reverse=True),
+                    "deletion_status": sorted(deletion_status, key=lambda m: m["created_at"], reverse=True),
                     "capabilities": self._public_capabilities(principal),
-                    "update_readiness": self._update_readiness(meetings, questions.values(), documents)}
+                    "update_readiness": self._update_readiness(all_meetings, questions.values(), documents)}
 
     def update_readiness(self, principal):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"])
             meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
-            mid_list = [m["id"] for m in meetings]
+            mid_list = [m["id"] for m in meetings if m["state"] not in DELETION_FENCED_STATES]
             questions = []
             documents = []
             for offset in range(0, len(mid_list), 200):
@@ -590,6 +605,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         by_id = {m['id']: m for m in meetings}
         if any(m['state'] == 'active' for m in meetings):
             reason = "请先结束进行中的会议或音频导入，再安装更新。"
+        elif any(m['state'] == 'deleting' for m in meetings):
+            reason = "正在清理会议，请等待删除完成后再安装更新。"
         elif any(m.get('coordinator_state') == 'running' or (
                 not m.get('research_paused') and m.get('coordinator_state') in {'pending', 'retry_wait'})
                 or m.get('summary', {}).get('state') in {'pending', 'running'} for m in meetings):
@@ -676,8 +693,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def deletion_preview(self, principal, mid):
         with self.store.read_transaction() as db:
-            m = self._meeting(db, principal, mid)
-            self.store._acl(db, principal, m["project_id"], {"owner"})
+            m = self._meeting_for_deletion(db, principal, mid)
+            if m["state"] in DELETION_FENCED_STATES:
+                return self._deletion_status(m)
             directory = self._deletion_directory(db, m)
             files = sum(p.is_file() or p.is_symlink() for p in directory.rglob("*")) if directory and directory.exists() else 0
             return {"id": mid, "title": m["title"], "state": m["state"], "file_count": files,
@@ -690,9 +708,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def delete_meeting(self, principal, mid, confirmation):
         require(confirmation == mid, "请确认要删除的会议后再操作", 400)
         with self.store.transaction() as db:
-            m = self._meeting(db, principal, mid)
-            self.store._acl(db, principal, m["project_id"], {"owner"})
-            self._deletion_directory(db, m)
+            m = self._meeting_for_deletion(db, principal, mid)
+            require(m["state"] != "deleting", "会议正在删除，请稍后返回列表查看", 409,
+                    code="meeting_deletion_fenced", deletion_state="deleting")
+            # Before the first fence, validation failures leave an ordinary meeting alone.
+            if m["state"] != "delete_failed":
+                self._deletion_directory(db, m)
             require(m.get("audio_import", {}).get("state") != "processing"
                     and m.get("audio_retranscription", {}).get("state") != "processing"
                     and not any(r["state"] in {"recording", "copying"} for r in m.get("recordings", [])),
@@ -718,10 +739,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if m.get("summary", {}).get("state") in {"pending", "running"}:
                 m["summary"]["state"] = "cancelled"
             self._save(db, m)
+        # Ask holds its in-memory lock before opening Store transactions. Invalidate
+        # only after the fence commits, including when filesystem cleanup fails.
+        if ask is not None:
+            ask.forget_meeting(mid)
         error = None
         with self.store.transaction() as db:
             db.execute("PRAGMA secure_delete=ON")
-            m = self._meeting(db, principal, mid)
+            m = self._meeting_for_deletion(db, principal, mid)
             try:
                 directory = self._deletion_directory(db, m)
                 if m.get("directory"):
@@ -749,7 +774,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
-        require(error is None, (error or "") + " 部分文件可能已清理，会议记录暂时保留，后续任务已停止。", 409)
+        require(error is None,
+                (error or "") + " 部分文件可能已清理；会议内容已停止访问，剩余文件可重试清理。",
+                409, code="meeting_deletion_fenced", deletion_state="delete_failed")
         return {"deleted": True, "id": mid}
 
     def earlier_segments(self, principal, mid, before, after=0):
@@ -2261,11 +2288,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "SELECT data FROM records WHERE kind='wb_question' AND json_extract(data,'$.state') IN ('running','queued','backlog','candidate')"
                 )
             ]
+            meetings = {m["id"]: m for m in self.store._all(db, "wb_meeting")}
+            active_questions = [q for q in active_questions if q["meeting_id"] in meetings
+                                and meetings[q["meeting_id"]]["state"] not in DELETION_FENCED_STATES]
             running = [q for q in active_questions if q["state"] == "running"]
             candidates = [q for q in active_questions if q["project_id"] == principal["project_id"]]
             if not candidates:
                 return None
-            meetings = {m["id"]: m for m in self.store._all(db, "wb_meeting")}
             for q in candidates:
                 m = meetings[q["meeting_id"]]
                 if q['state'] in {'queued', 'backlog', 'candidate'}:
@@ -2900,7 +2929,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def publish_index(self, mid):
         with self.store.transaction() as db:
             m = self.store._get(db, "wb_meeting", mid)
-            if not m["directory"] or m["state"] in {"deleting", "delete_failed"}:
+            if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
                 return
             docs = sorted(self._items(db, "wb_document", mid), key=lambda d: d["created_at"])
             lines = [f"# {m['title']}", "", f"会议 ID：{mid}", "", "本目录中的材料用于会议参考，最终判断由人确认。", ""]
@@ -2971,7 +3000,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._recover_revision_exports()
             with self.store.read_transaction() as db:
                 pending = [r[0] for r in db.execute(
-                    "SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.state') IN ('pending','save_failed')"
+                    """SELECT d.id FROM records AS d JOIN records AS m
+                         ON m.kind='wb_meeting' AND m.id=json_extract(d.data,'$.meeting_id')
+                         WHERE d.kind='wb_document' AND json_extract(d.data,'$.state') IN ('pending','save_failed')
+                         AND json_extract(m.data,'$.state') IN ('active','ended')"""
                 )]
             for did in pending:
                 self.publish(did)
@@ -2993,6 +3025,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 "SELECT data FROM records WHERE kind='wb_question' AND json_extract(data,'$.state') IN ('running','queued','backlog','paused','outcome_unknown')"
             ):
                 q = json.loads(raw_q)
+                meeting = meetings_by_id.get(q["meeting_id"])
+                if not meeting or meeting["state"] in DELETION_FENCED_STATES:
+                    continue
                 if q["state"] == "running":
                     q.update(state="outcome_unknown", stage="上次执行被中断，请确认后重试", generation=q["generation"] + 1)
                     self.store._put(db, "wb_question", q["id"], q)
@@ -3019,7 +3054,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 pending_docs_by_mid.setdefault(d["meeting_id"], []).append(d)
             for m in meetings:
                 before = encode(m)
-                if m["state"] in {"deleting", "delete_failed"}:
+                if m["state"] in DELETION_FENCED_STATES:
                     m.update(state="delete_failed", deletion_error=m.get("deletion_error") or "上次删除被中断，请在会议列表重试删除")
                     if encode(m) != before:
                         self._save(db, m)

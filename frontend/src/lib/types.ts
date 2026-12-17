@@ -238,6 +238,7 @@ export interface HomeResponse {
     [key: string]: unknown
   }
   meetings: MeetingRecord[]
+  deletion_status?: MeetingRecord[]
   materials: MaterialItem[]
   capabilities: CapabilitiesInfo
   update_readiness?: { can_install: boolean; reason: string }

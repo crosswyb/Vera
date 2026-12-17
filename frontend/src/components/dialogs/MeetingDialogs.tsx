@@ -1200,6 +1200,7 @@ export function DeleteMeetingDialog({
   fetchDeletionPreview: (meetingId: string) => Promise<{
     id?: string
     title?: string
+    state?: string
     file_count?: number
     question_count?: number
     segment_count?: number
@@ -1208,6 +1209,9 @@ export function DeleteMeetingDialog({
   }>
   onDelete: (meetingId: string, confirmation: string) => Promise<void>
 }) {
+  const retry = meeting?.state === 'delete_failed'
+  const deleting = meeting?.state === 'deleting'
+  const retryDescription = '仅重试清理剩余本机文件，不会恢复会议内容、授权或查证任务；也不会撤回已投递的飞书请求。'
   const [confirmation, setConfirmation] = useState('')
   const [audioBusy, setAudioBusy] = useState(false)
   const [previewText, setPreviewText] = useState('正在确认删除范围…')
@@ -1221,12 +1225,18 @@ export function DeleteMeetingDialog({
     setAudioBusy(false)
     setPreviewText('正在确认删除范围…')
     setError('')
+    let active = true
     void (async () => {
       try {
         const res = await fetchDeletionPreview(meeting.id)
-        setConfirmation(res.id || meeting.id)
+        if (!active) return
+        setConfirmation(res.state === 'deleting' ? '' : res.id || meeting.id)
         setAudioBusy(Boolean(res.audio_busy))
-        if (res.audio_busy) {
+        if (res.state === 'delete_failed') {
+          setPreviewText(retryDescription)
+        } else if (res.state === 'deleting') {
+          setPreviewText('会议正在删除，请稍后返回列表查看。')
+        } else if (res.audio_busy) {
           setPreviewText('当前仍在录音或导入音频中，请先停止收听并等待音频保存完成后再删除。')
         } else {
           setPreviewText(
@@ -1234,13 +1244,14 @@ export function DeleteMeetingDialog({
           )
         }
       } catch (err) {
-        setError(err instanceof Error ? err.message : '读取删除范围失败')
+        if (active) setError(err instanceof Error ? err.message : '读取删除范围失败')
       }
     })()
+    return () => { active = false }
   }, [open, meeting?.id])
 
   const handleConfirm = async () => {
-    if (!meeting || !confirmation || audioBusy || busy) return
+    if (!meeting || !confirmation || audioBusy || busy || deleting) return
     setBusy(true)
     setError('')
     try {
@@ -1267,8 +1278,10 @@ export function DeleteMeetingDialog({
             <SheetHeader
               icon={<Trash2 className="w-5 h-5" strokeWidth={1.75} />}
               tone="danger"
-              title={`删除「${meeting?.title}」？`}
-              description="会议专属文件夹内的全部本机录音、转写、纪要和查证资料会一起删除且不可恢复。"
+              title={deleting ? '会议正在删除' : retry ? '重试删除会议？' : `删除「${meeting?.title}」？`}
+              description={retry
+                ? '上一次删除未完成，部分文件可能已删除，不可恢复。'
+                : '会议专属文件夹内的全部本机录音、转写、纪要和查证资料会一起删除且不可恢复。'}
               onClose={() => onOpenChange(false)}
             />
             <div className="space-y-2 text-[12.5px] text-[var(--body-ink)]">
@@ -1276,7 +1289,7 @@ export function DeleteMeetingDialog({
                 role="status"
                 className="rounded-[12px] bg-[var(--panel)] border border-[var(--line)] px-3.5 py-2.5 leading-relaxed"
               >
-                {previewText}
+                {deleting ? '会议内容已停止访问。请稍后返回列表查看清理状态。' : retry ? retryDescription : previewText}
               </p>
               {error && <p className="text-[var(--danger)]">{error}</p>}
             </div>
@@ -1290,11 +1303,11 @@ export function DeleteMeetingDialog({
               </button>
               <button
                 type="button"
-                disabled={busy || !confirmation || audioBusy}
+                disabled={busy || !confirmation || audioBusy || deleting}
                 onClick={() => void handleConfirm()}
                 className="mac-btn-danger !px-4"
               >
-                {busy ? '删除中…' : '删除会议及全部文件'}
+                {busy ? '删除中…' : retry ? '删除剩余本机文件' : '删除会议及全部文件'}
               </button>
             </div>
           </div>

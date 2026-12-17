@@ -118,17 +118,66 @@ class MeetingManagementTest(unittest.TestCase):
         self.wb.fail(self.agent, work, "outcome_unknown")
         self.assertFalse(self.wb.writer.path(self.m["directory"]).exists())
 
-    def test_file_failure_is_visible_retryable_and_fences_background_writes(self):
-        with patch("live.workbench.shutil.rmtree", side_effect=PermissionError("private fixture path")):
-            response = self.delete()
+    def test_file_failure_retains_only_an_owner_retry_status_and_fences_reads(self):
+        self.completed_question()
+        self.wb.utterance(self.owner, self.mid, Utterance(text="合成资料验收"))
+        doc = self.wb.local_materials.attach(self.owner, self.mid, "合成附件.txt", "有用资料不外发".encode())
+        directory = self.wb.writer.path(self.m["directory"])
+        remaining = directory / "仅存本机.txt"
+        remaining.write_text("合成未清文件")
+        ask = self.app.extensions["meeting_ask"]
+        ask_forget = ask.forget_meeting
+        before = self.client.get(self.url + "/snapshot", headers=self.headers)
+        self.assertEqual(before.status_code, 200)
+        mid = self.mid
+        did = self.wb.snapshot(self.owner, mid)["documents"][0]["id"]
+
+        def forget_after_fence(meeting_id):
+            with self.store.read_transaction() as db:
+                record = self.store._get(db, "wb_meeting", mid)
+                self.assertEqual(record["state"], "deleting")
+            ask_forget(meeting_id)
+
+        with patch.object(ask, "forget_meeting", side_effect=forget_after_fence) as invalidated:
+            with patch("live.workbench.shutil.rmtree", side_effect=PermissionError("private fixture path")):
+                response = self.delete()
+            invalidated.assert_called_once_with(mid)
         self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json["code"], "meeting_deletion_fenced")
         self.assertIn("权限", response.json["error"])
         self.assertNotIn("private fixture", json.dumps(response.json))
-        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["state"], "delete_failed")
+        self.assertEqual(remaining.read_text(), "合成未清文件")
+        with self.store.read_transaction() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM wb_local_material WHERE doc_id=?", (doc["doc_id"],)).fetchone())
+            self.assertIsNone(db.execute("SELECT 1 FROM wb_local_passage WHERE meeting_id=?", (mid,)).fetchone())
+        owner_status = self.wb.home(self.owner)
+        self.assertFalse(any(m["id"] == mid for m in owner_status["meetings"]))
+        self.assertFalse(any(m["meeting_id"] == mid for m in owner_status["materials"]))
+        status, = owner_status["deletion_status"]
+        self.assertEqual(set(status), {"id", "state", "title", "created_at"})
+        self.assertEqual(status["state"], "delete_failed")
+        self.assertNotEqual(status["title"], self.m["title"])
+        self.assertEqual(self.wb.home(self.member)["deletion_status"], [])
+        self.assertEqual(self.client.get(self.url + "/deletion", headers=self.headers).json, status)
+        self.assertEqual(self.client.get(self.url + "/deletion", headers={
+            "Authorization": "Bearer fixture-member-1",
+        }).status_code, 403)
+        for target in (self.url + "/snapshot", "/live/v2/artifacts/" + did):
+            blocked = self.client.get(target, headers={**self.headers, "If-None-Match": before.headers["ETag"]})
+            self.assertEqual(blocked.status_code, 409)
+            self.assertEqual(blocked.json["code"], "meeting_deletion_fenced")
         with self.assertRaises(LiveError):
-            self.wb.utterance(self.owner, self.mid, Utterance(text="late input"))
+            self.wb.local_materials.list_for_meeting(self.owner, mid)
+        with self.assertRaises(LiveError):
+            self.wb.utterance(self.owner, mid, Utterance(text="late input"))
+        self.assertIsNone(self.wb.publish_index(mid))
+        self.assertIsNone(self.wb.claim(self.agent))
         self.wb.recover()
+        self.assertEqual(self.wb.home(self.owner)["deletion_status"], [status])
+        self.assertFalse(self.wb.home(self.owner)["materials"])
         self.assertEqual(self.delete().status_code, 200)
+        self.assertFalse(remaining.exists())
+        self.assertEqual(self.wb.home(self.owner)["deletion_status"], [])
 
     def test_symlink_cannot_redirect_deletion_outside_meeting_root(self):
         directory = self.wb.writer.path(self.m["directory"])

@@ -952,11 +952,70 @@ export function App() {
 
   const syncServerClock = useCallback((seconds: number) => setServerOffsetMs(Date.now() - seconds * 1000), [])
 
+  const homeLoadSequence = useRef(0)
+  const dropDeletedMeetingView = useCallback((mid: string, state?: 'deleting' | 'delete_failed') => {
+    // Retire data fetched before the deletion fence, even when cleanup failed.
+    homeLoadSequence.current += 1
+    clearApiEtagCache()
+    setHome((current) => {
+      if (!current) return current
+      const deletionStatus = (current.deletion_status ?? []).filter((m) => m.id !== mid)
+      if (state && current.member.role === 'owner') {
+        const prior = current.meetings.find((m) => m.id === mid)
+          ?? current.deletion_status?.find((m) => m.id === mid)
+        deletionStatus.push({ id: mid, state, created_at: prior?.created_at,
+          title: state === 'deleting' ? '会议正在删除' : '会议删除未完成' })
+      }
+      return {
+        ...current,
+        meetings: current.meetings.filter((m) => m.id !== mid),
+        materials: current.materials.filter((material) => material.meeting_id !== mid),
+        deletion_status: deletionStatus,
+      }
+    })
+    setRecentIds((ids) => ids.filter((id) => id !== mid))
+    setSummaryCache((cached) => cached?.meetingId === mid ? null : cached)
+    setSummaryRevState((view) => view.meetingId === mid ? { open: false, meetingId: '' } : view)
+    setSourceDialogState((view) => view.meetingId === mid ? { open: false, meetingId: '', segmentId: '' } : view)
+    setQuestionDialogState((view) => view.meetingId === mid
+      ? { open: false, meetingId: '', prefill: '', editing: null } : view)
+    setMemoryFeedbackTarget((view) => view?.meetingId === mid || view?.sourceMeetingId === mid ? null : view)
+    setPublicQueryTarget((view) => view?.meeting_id === mid ? null : view)
+    setRenameTarget((view) => view?.id === mid ? null : view)
+    setPermissionTarget((target) => target === mid ? null : target)
+    setSwitchPendingId((target) => target === mid ? null : target)
+    if (activeMeetingIdRef.current !== mid) return
+    setMeetingInfoOpen(false)
+    setActivityOpen(false)
+    setEndDialogOpen(false)
+    snapshotInFlightRef.current = null
+    snapshotRef.current = null
+    evidenceReadyRef.current = false
+    summaryReqSeqRef.current += 1
+    summaryInFlightRef.current = null
+    olderRequestRef.current += 1
+    setSnapshot(null)
+    setEvidenceReady(false)
+    setOlderPage(null)
+    setSummaryError(null)
+    setSummaryLoading(false)
+    setLoadingOlder(false)
+    setMeetingSearch(null)
+    setMeetingSearchLoading(false)
+    updatePreview(null)
+    activeMeetingIdRef.current = ''
+    setActiveMeetingId('')
+    if (routeRef.current === 'meeting') navigateTo('meetings')
+  }, [navigateTo, updatePreview])
+
   // Data loaders
   const loadHome = useCallback(async () => {
+    const seq = ++homeLoadSequence.current
     const data = await api<HomeResponse>('/live/v2/home', { onServerTime: syncServerClock })
-    setHome(data)
-    setHomeRefreshFailed(false)
+    if (seq === homeLoadSequence.current) {
+      setHome(data)
+      setHomeRefreshFailed(false)
+    }
     return data
   }, [api, syncServerClock])
 
@@ -1149,8 +1208,13 @@ export function App() {
           )
         }
         setLastSyncLabel(`已同步 · ${formatTime(Date.now(), false)}`)
-      } catch {
+      } catch (error) {
         if (isCurrent()) {
+          if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
+            dropDeletedMeetingView(mid, error.details.deletion_state === 'deleting' ? 'deleting' : 'delete_failed')
+            void loadHome().catch(() => setHomeRefreshFailed(true))
+            return
+          }
           setEvidenceReady(false)
           setSnapshotFailed(true)
           setLastSyncLabel('同步失败，正在重试…')
@@ -1162,7 +1226,7 @@ export function App() {
         }
       }
     },
-    [api, authed, updatePreview, syncServerClock],
+    [api, authed, updatePreview, syncServerClock, dropDeletedMeetingView, loadHome],
   )
 
   const scheduleFastSnapshotRefresh = useCallback(
@@ -2056,6 +2120,7 @@ export function App() {
           {route === 'meetings' && (
             <MeetingsView
               meetings={knownMeetings}
+              deletionStatus={home?.deletion_status}
               isOwner={isOwner}
               searchQuery={searchQuery}
               refreshFailed={homeRefreshFailed}
@@ -2630,19 +2695,28 @@ export function App() {
         }
         onDelete={async (mid, confirmation) => {
           await stopNativeCaptureAndWait(mid)
-          await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
-            method: 'DELETE',
-            body: { confirmation },
-          })
-          notify('会议及本机文件已删除')
-          await loadHome()
-          if (activeMeetingId === mid) {
-            activeMeetingIdRef.current = ''
-            setActiveMeetingId('')
-            snapshotRef.current = null
-            setSnapshot(null)
-            navigateTo('meetings')
+          try {
+            await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
+              method: 'DELETE',
+              body: { confirmation },
+            })
+          } catch (error) {
+            if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
+              const stillDeleting = error.details.deletion_state === 'deleting'
+              dropDeletedMeetingView(mid, stillDeleting ? 'deleting' : 'delete_failed')
+              setDeleteTarget((target) => target?.id === mid ? {
+                id: mid,
+                title: stillDeleting ? '会议正在删除' : '会议删除未完成',
+                state: stillDeleting ? 'deleting' : 'delete_failed',
+                created_at: target.created_at,
+              } : target)
+              void loadHome().catch(() => setHomeRefreshFailed(true))
+            }
+            throw error
           }
+          dropDeletedMeetingView(mid)
+          notify('会议及本机文件已删除')
+          void loadHome().catch(() => setHomeRefreshFailed(true))
         }}
       />
 

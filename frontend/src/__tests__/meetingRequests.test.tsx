@@ -88,6 +88,21 @@ afterEach(() => {
   window.history.replaceState(null, '', '#meetings')
 })
 
+describe('deletion fence notices', () => {
+  it('drops previously loaded meeting content when the same meeting is fenced', async () => {
+    const { files, refreshes } = mount()
+    fireEvent.click(await screen.findByText('阅读纪要'))
+    await files[0].send({ content: '合成会议内容已在画面显示' })
+    expect(preview()).toHaveTextContent('合成会议内容已在画面显示')
+    dirty()
+    await waitFor(() => expect(refreshes.length).toBeGreaterThan(0))
+    await refreshes[0].send({ error: '会议删除未完成', code: 'meeting_deletion_fenced' }, 409)
+    await waitFor(() => expect(window.location.hash).toBe('#meetings'))
+    expect(screen.queryByText('合成会议内容已在画面显示')).not.toBeInTheDocument()
+    expect(screen.getByText('全部会议', { selector: 'h1' })).toBeInTheDocument()
+  })
+})
+
 describe('meeting file reads', () => {
   it.each([200, 500])('ignores a late summary (%s) after a faster transcript', async (status) => {
     const { files } = mount()

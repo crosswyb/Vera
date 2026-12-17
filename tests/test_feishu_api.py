@@ -5,6 +5,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from live.source_reader import DemoResearcher
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, Utterance
@@ -170,7 +171,10 @@ class FeishuMeetingIntegration(unittest.TestCase):
         job = self.client.get(self.base+'settings', headers=self.headers).json['jobs'][0]
         path = '/live/v2/meetings/' + mid
         self.assertEqual(self.client.delete(path, headers=self.member_headers, json={'confirmation': mid}).status_code, 403)
-        self.assertEqual(self.client.delete(path, headers=self.headers, json={'confirmation': mid}).status_code, 200)
+        with patch("live.workbench.shutil.rmtree", side_effect=PermissionError("synthetic cleanup unavailable")):
+            response = self.client.delete(path, headers=self.headers, json={'confirmation': mid})
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json['code'], 'meeting_deletion_fenced')
         cfg = self.client.get(self.base+'settings', headers=self.headers).json
         self.assertEqual(cfg['jobs'], [])
         self.assertEqual(len(cfg['deleted_receipts']), 1)
@@ -191,6 +195,8 @@ class FeishuMeetingIntegration(unittest.TestCase):
         self.assertIn('closed_at', closed)
         self.assertEqual(closed['message'], 'stopped')
         self.assertEqual(self.client.post(manage+'/clear', headers=self.headers, json={}).json['deleted_receipts'], [])
+        self.assertEqual(self.client.delete(path, headers=self.headers, json={'confirmation': mid}).status_code, 200)
+        self.assertEqual(self.client.get(self.base+'settings', headers=self.headers).json['deleted_receipts'], [])
         self.assertEqual(self.client.get(path+'/snapshot', headers=self.headers).status_code, 404)
 
     def test_routes_require_owner_and_valid_origin(self):

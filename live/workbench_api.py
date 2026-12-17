@@ -513,9 +513,7 @@ def register_workbench(app, store):
 
     @app.delete("/live/v2/meetings/<mid>")
     def workbench_delete(mid):
-        result = wb.delete_meeting(g.member, mid, body(DeleteMeeting).confirmation)
-        ask.forget_meeting(mid)
-        return jsonify(result)
+        return jsonify(wb.delete_meeting(g.member, mid, body(DeleteMeeting).confirmation))
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
