@@ -109,7 +109,7 @@ class MemoryLearningQualityProductReplayTest(unittest.TestCase):
 
         baseline = collect()
         fixture.wb.capabilities["memory_learning_quality_trial"] = True
-        fixture.memory.recheck(fixture.owner, fixture.recipient, [meeting])
+        fixture.memory.backfill(fixture.owner, fixture.recipient, [meeting])
         reviewed = collect()
         self.assertEqual(baseline[0]["text"], opening)
         self.assertEqual(reviewed[0]["text"], final)

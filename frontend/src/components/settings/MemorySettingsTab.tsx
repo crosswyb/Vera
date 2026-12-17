@@ -8,6 +8,7 @@ import {
   extractDraftHotwordCandidates,
 } from '../../lib/memoryHotwords'
 import { MAX_CUSTOM_HOTWORDS } from './AudioSettingsTab'
+import { MeetingLearning } from '../meeting/MeetingLearning'
 import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/BusinessMemoryConfirmDialog'
 
 type MemoryEntryKind = 'term' | 'rule' | 'verification'
@@ -242,6 +243,7 @@ export function MemorySettingsTab({
   const [inlineDraft, setInlineDraft] = useState<MemoryEditDraft | null>(null)
   const [inlineError, setInlineError] = useState('')
 
+  const [retryMeeting, setRetryMeeting] = useState<string | null>(null)
   const [confirmMode, setConfirmMode] = useState<MemoryConfirmMode | null>(null)
   const [busy, setBusy] = useState(false)
   const [promotingHotword, setPromotingHotword] = useState(false)
@@ -552,22 +554,6 @@ export function MemorySettingsTab({
     }
   }
 
-  const handleRecheckJob = async (meetingId: string) => {
-    setBusy(true)
-    try {
-      const res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/recheck', {
-        method: 'POST',
-        body: { recipient_id: recipientId, meeting_ids: [meetingId] },
-      })
-      setSnap(res)
-      setStatusMsg('已发起重新整理。')
-    } catch (err) {
-      setStatusMsg(err instanceof Error ? err.message : '重新整理失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   const entries = snap?.entries ?? []
   const meetingTitleMap = new Map<string, string>()
   for (const src of snap?.sources ?? []) {
@@ -738,6 +724,13 @@ export function MemorySettingsTab({
         </p>
       )}
 
+      {snap?.enabled && snap.learning_paused && !(derivedProgress?.active || derivedProgress?.interrupted) && (
+        <button type="button" className="mac-btn-secondary" disabled={busy}
+          onClick={() => void handleLearningControl('resume')}>
+          恢复学习队列
+        </button>
+      )}
+
       {/* Learning progress bar */}
       {derivedProgress && (derivedProgress.active || derivedProgress.interrupted) && (
         <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] p-4 space-y-2.5">
@@ -756,7 +749,7 @@ export function MemorySettingsTab({
                     className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
                   >
                     <Play className="w-3 h-3" />
-                    继续
+                    恢复学习队列
                   </button>
                 ) : (
                   <button
@@ -982,14 +975,18 @@ export function MemorySettingsTab({
                       </div>
                     </div>
                     {(job.retryable || job.partial) && job.meeting_id && (
-                      <button
-                        type="button"
-                        disabled={busy}
-                        onClick={() => void handleRecheckJob(job.meeting_id!)}
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                      >
-                        重试学习
-                      </button>
+                      retryMeeting === job.meeting_id ? (
+                        <MeetingLearning key={recipientId + ':' + job.meeting_id} meetingId={job.meeting_id} api={api} />
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => setRetryMeeting(job.meeting_id!)}
+                          className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+                        >
+                          查看重试范围
+                        </button>
+                      )
                     )}
                   </div>
                   )
@@ -1652,10 +1649,10 @@ export function MemorySettingsTab({
         api={api}
         effectiveTheme={effectiveTheme}
         onClose={() => setConfirmMode(null)}
-        onUpdated={(nextSnap) => {
+        onUpdated={(nextSnap, message) => {
           setSnap(nextSnap)
           setConfirmMode(null)
-          setStatusMsg('业务记忆授权已更新。')
+          setStatusMsg(message || '业务记忆授权已更新。')
         }}
       />
     </section>

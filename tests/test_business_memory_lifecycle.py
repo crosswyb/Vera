@@ -132,10 +132,13 @@ class BusinessMemoryTest(unittest.TestCase):
                          ("running", 1, 2))
         self.assertFalse(self.memory.finish(self.agent, second, RECIPIENT, error="request_failed"))
         self.assertEqual(progress()["learning"]["status"], "failed")
-        self.memory.backfill(self.owner, RECIPIENT, ["learning"])
-        retry = progress()["learning"]
-        self.assertEqual((retry["status"], retry["processed"], retry["total"], retry["error"]),
-                         ("queued", 1, 2, None))
+        # A legacy, scope-less bulk action cannot replay a failed generation.
+        # The completed cursor and failure are still available to the owner.
+        with self.assertRaisesRegex(LiveError, "确认重发"):
+            self.memory.backfill(self.owner, RECIPIENT, ["learning"])
+        parked = progress()["learning"]
+        self.assertEqual((parked["status"], parked["processed"], parked["total"], parked["error"]),
+                         ("failed", 1, 2, "request_failed"))
 
     def test_declining_automatic_learning_never_uses_ordinary_model_permission(self):
         self.memory.configure(self.owner, RECIPIENT, True, learn_completed=False)
@@ -250,10 +253,12 @@ class BusinessMemoryTest(unittest.TestCase):
         # The earlier batch also saw segment 2 as context. It cannot continue
         # supporting the entry while that input is being rechecked.
         self.assertEqual(self.entries()[0]["status"], "unavailable")
-        self.memory.backfill(self.owner, RECIPIENT, [meeting["id"]])
-        retry = self.memory.claim(self.agent, RECIPIENT)
-        self.assertEqual(retry["cursor"], 1)
-        self.assertEqual([item["event_seq"] for item in retry["segments"]], [3])
+        with self.assertRaisesRegex(LiveError, "确认重发"):
+            self.memory.backfill(self.owner, RECIPIENT, [meeting["id"]])
+        self.assertIsNone(self.memory.claim(self.agent, RECIPIENT))
+        with self.store.read_transaction() as db:
+            parked = self.memory._read(db, "wb_business_memory_job", self.project + ":" + meeting["id"])
+            self.assertEqual((parked["cursor"], parked["error"]), (1, "outcome_unknown"))
 
     def test_recovery_requeues_a_claim_that_never_dispatched(self):
         meeting = self.meeting("source", "2026-08-01", OLD_RULE)
@@ -657,11 +662,11 @@ class BusinessMemoryTest(unittest.TestCase):
         self.assertFalse(self.memory.finish(self.agent, work2, RECIPIENT, entries=[self.entry(NEW_RULE)]))
         self.assertIsNone(self.memory.claim(self.agent, RECIPIENT))
 
-        # Resuming after stop requeues the stopped meeting.
+        # Resuming a queue cannot silently authorize the stopped dispatch again.
         after_resume = self.memory.control_learning(self.owner, RECIPIENT, "resume")
         self.assertFalse(after_resume["learning_paused"])
-        retry = self.memory.claim(self.agent, RECIPIENT)
-        self.assertEqual(retry["meeting_id"], "second")
+        self.assertIsNone(self.memory.claim(self.agent, RECIPIENT))
+        self.assertEqual(next(r["status"] for r in after_resume["sources"] if r["meeting_id"] == "second"), "failed")
 
     def test_resume_does_not_wake_auto_paused_jobs_and_same_period_configure_keeps_pause(self):
         auto_meeting = self.meeting("auto", "2026-08-01", OLD_RULE)

@@ -258,6 +258,26 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.assertIn("retry_token", self.learning_api(mid))
         self.assertEqual(self.model.calls, [])
 
+    def test_settings_and_detail_use_one_explicit_retry_but_never_resume_the_global_queue(self):
+        mid, _, original = self.failed_auto_learning()
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        payload = {"recipient_id": self.recipient, "meeting_ids": [mid]}
+        with self.app.test_client() as client:
+            for suffix in ("recheck", "backfill"):
+                response = client.post("/live/v2/settings/business-memory/" + suffix, headers=headers, json=payload)
+                self.assertEqual(response.status_code, 409, response.get_data(as_text=True))
+            self.memory.control_learning(self.owner, self.recipient, "pause")
+            self.learning_api(mid, original, status=409)
+            response = client.post("/live/v2/settings/business-memory/backfill", headers=headers, json=payload)
+            self.assertEqual(response.status_code, 409)
+            self.assertTrue(self.memory.settings(self.owner, self.recipient)["learning_paused"])
+            self.memory.control_learning(self.owner, self.recipient, "resume")
+            self.assertIsNone(self.tick())
+            self.assertEqual(self.model.calls, [])
+            confirmed = self.learning_api(mid)
+            self.assertEqual(confirmed["state"], "outcome_unknown")
+            self.assertEqual(self.learning_api(mid, confirmed["retry_token"])["state"], "queued")
+
     def test_single_meeting_retry_does_not_unpause_or_reauthorize(self):
         mid, _, token = self.failed_auto_learning()
         self.memory.control_learning(self.owner, self.recipient, "pause")
@@ -553,7 +573,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.assertTrue(can_relearn())
         self.assertIsNone(self.tick())
         self.model_reply = self.default_reply
-        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.memory.backfill(self.owner, self.recipient, [mid])
         self.drain()
         self.assertFalse(can_relearn())
         self.assertEqual([row["text"] for row in self.rows()], [OPENING])
@@ -568,7 +588,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             self.store._put(db, "wb_business_memory_job", key, old)
         self.assertIsNone(self.tick())
         self.assertEqual(self.model.calls, [])
-        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.memory.backfill(self.owner, self.recipient, [mid])
         self.assertEqual(self.tick()["phase"], "direct_extract")
         self.drain()
         self.assertEqual([entry["text"] for entry in self.rows()], [OPENING])
@@ -716,7 +736,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         with self.assertRaises(LiveError):
             self.memory.check_work(self.agent, leased, self.recipient)
         self.assertEqual(self.model.calls, [])
-        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.memory.backfill(self.owner, self.recipient, [mid])
         self.drain()
         self.assertEqual([row["text"] for row in self.rows()], [OPENING])
 
@@ -774,7 +794,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.wb.capabilities["memory_learning_quality_trial"] = True
         self.assertEqual(self.rows(), [])
         self.assertIsNone(self.tick())  # Opening the upgraded app does not replay a completed meeting.
-        self.memory.recheck(self.owner, self.recipient, [mid])
+        self.memory.backfill(self.owner, self.recipient, [mid])
         self.drain()
         refreshed, = self.rows()
         self.assertEqual(refreshed["id"], row["id"])

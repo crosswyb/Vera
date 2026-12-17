@@ -382,11 +382,9 @@ def register_workbench(app, store):
     @app.post("/live/v2/settings/business-memory/recheck")
     def workbench_recheck_memory():
         settings_owner()
-        value = body(BusinessMemoryBackfill)
-        with settings.lock:
-            recipient = memory_recipient(value.recipient_id, enabled=True)
-            wb.business_memory.recheck(g.member, recipient["recipient_id"], value.meeting_ids)
-            return workbench_business_memory()
+        # Older settings UIs had no per-meeting receipt; never treat the old
+        # action as consent to send material again.
+        raise LiveError("请打开本场学习状态，核对接收方和资料范围后确认重试", 409)
 
     @app.post("/live/v2/settings/business-memory/learning")
     def workbench_control_business_memory_learning():

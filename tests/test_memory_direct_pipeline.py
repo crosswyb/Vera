@@ -408,8 +408,13 @@ class MemoryDirectPipelineTest(unittest.TestCase):
             self.assertEqual(row_recovered["chapter_index"], 2)
             self.assertEqual(row_recovered["chapter_total"], 2)
 
-            # Resume from interrupted chapter 2 -> runs chapter 2 + reduce, never re-runs chapter 1.
+            # Global resume cannot replay an interrupted dispatch. Confirm the current
+            # single-meeting scope, then chapter 2 + reduce run, never chapter 1.
             self.wb.business_memory.control_learning(self.owner, recipient, "resume")
+            self.assertIsNone(self.wb.business_memory.claim(self.agent, recipient))
+            scope = self.wb.business_memory.meeting_learning(self.owner, mid)
+            self.assertEqual(scope["state"], "outcome_unknown")
+            self.wb.business_memory.retry_meeting_learning(self.owner, mid, scope["retry_token"])
             model_rest = StubDirectModel([
                 {
                     "entries": [{

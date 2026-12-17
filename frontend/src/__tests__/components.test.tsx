@@ -7,6 +7,8 @@ import { Sidebar } from '../components/layout/Sidebar'
 import { DossierPane } from '../components/meeting/DossierPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { AudioSettingsTab, parseCustomHotwordInput } from '../components/settings/AudioSettingsTab'
+import { ApiError } from '../lib/api'
+import { BusinessMemoryConfirmDialog } from '../components/dialogs/BusinessMemoryConfirmDialog'
 import { MemorySettingsTab } from '../components/settings/MemorySettingsTab'
 import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
 import { GeneralSettingsTab } from '../components/settings/GeneralSettingsTab'
@@ -2854,14 +2856,14 @@ describe('MemorySettingsTab curated hotword promotion', () => {
     await waitFor(() =>
       expect(screen.getByText('学习已暂停：Q4 架构复盘')).toBeInTheDocument(),
     )
-    expect(screen.getByRole('button', { name: '继续' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: '恢复学习队列' })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '立即停止' })).toBeInTheDocument()
     expect(screen.getAllByText('已暂停').length).toBeGreaterThan(0)
     expect(screen.queryByText('paused')).not.toBeInTheDocument()
     expect(screen.queryByText('completed')).not.toBeInTheDocument()
     expect(screen.getByText('学习未完成 · 已停止')).toBeInTheDocument()
 
-    fireEvent.click(screen.getByRole('button', { name: '继续' }))
+    fireEvent.click(screen.getByRole('button', { name: '恢复学习队列' }))
     await waitFor(() => expect(actions).toEqual([{ action: 'resume' }]))
     expect(api.mock.calls.some(([, options]) => options?.method === 'PUT')).toBe(false)
   })
@@ -3835,6 +3837,54 @@ describe('Build 77 exception-path regressions', () => {
     }
   })
 
+  it.each([
+    ['definite rejection', new ApiError('不符合补学条件', 409), /未加入补学/],
+    ['unknown result', new Error('offline'), /是否加入补学尚未确认/],
+  ] as const)('keeps confirmed master permission when backfill has a %s', async (_case, error, copy) => {
+    const before = { enabled: false, recipient: { recipient_id: 'public-fixture' },
+      meetings: [{ meeting_id: 'synthetic-1', title: '合成会议' }] }
+    const saved = { ...before, enabled: true }
+    const api = vi.fn().mockResolvedValueOnce(saved).mockRejectedValueOnce(error)
+    const updated = vi.fn()
+    render(<BusinessMemoryConfirmDialog open mode={{ kind: 'enable' }}
+      snapshot={before as never} api={api} onClose={vi.fn()} onUpdated={updated} />)
+    fireEvent.click(screen.getByRole('button', { name: '选最近 5 场' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(updated).toHaveBeenCalledTimes(1))
+    expect(updated.mock.calls[0][0]).toBe(saved)
+    expect(updated.mock.calls[0][1]).toMatch(/^业务记忆已启用/)
+    expect(updated.mock.calls[0][1]).toMatch(copy)
+    expect(api.mock.calls.map(c => [c[0], c[1].method])).toEqual([
+      ['/live/v2/settings/business-memory', 'PUT'], ['/live/v2/settings/business-memory/backfill', 'POST'],
+    ])
+  })
+
+  it('offers the settings retry through the same scoped receipt as meeting details', async () => {
+    const mid = 'synthetic-1', path = '/live/v2/meetings/' + mid + '/memory-learning'
+    const api = vi.fn(async (url: string, opts?: { method?: string; body?: unknown }) => {
+      if (url === '/live/v2/settings/business-memory') return { enabled: true, entries: [],
+        sources: [{ meeting_id: mid, title: '合成会议', status: 'failed', error: 'outcome_unknown' }] }
+      if (url === path) return { state: 'outcome_unknown', retry_token: 'a'.repeat(64),
+        recipient_name: '合成服务', recipient_interface: 'https://gateway.invalid', uses_archive: false }
+      if (url === path + '/retry' && opts?.method === 'POST') return { state: 'empty' }
+      return {}
+    })
+    render(<MemorySettingsTab api={api as never} customHotwords={[]}
+      onPromoteCustomHotwords={vi.fn()} onOpenCustomHotwords={vi.fn()}
+      onOpenTranscriptSource={vi.fn()} onOpenSummaryRevision={vi.fn()} />)
+    fireEvent.click(await screen.findByText(/学习记录 \(1\)/))
+    fireEvent.click(screen.getByRole('button', { name: '查看重试范围' }))
+    fireEvent.click(await screen.findByRole('button', { name: '重试本场学习' }))
+    const confirm = screen.getByRole('button', { name: '确认重试' })
+    expect(confirm).toBeDisabled()
+    expect(api.mock.calls.filter(c => c[1]?.method === 'POST')).toHaveLength(0)
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意向上述接口/ }))
+    fireEvent.click(confirm)
+    await screen.findByText(/本轮未关联记忆/)
+    expect(api.mock.calls.filter(c => c[1]?.method === 'POST').map(c => [c[0], c[1]?.body]))
+      .toEqual([[path + '/retry', { retry_token: 'a'.repeat(64), confirm_resend: true }]])
+  })
+
   it('hides no-op 继续 button when learning job is auto-paused and guides user to enable auto-learning', async () => {
     const putPayloads: Array<Record<string, unknown>> = []
     let learningPaused = true
@@ -3891,7 +3941,7 @@ describe('Build 77 exception-path regressions', () => {
         screen.getByText('自动学习已关闭，任务已暂停：系统自动暂停会议'),
       ).toBeInTheDocument(),
     )
-    expect(screen.queryByRole('button', { name: '继续' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '恢复学习队列' })).not.toBeInTheDocument()
     expect(screen.getByRole('button', { name: '立即停止' })).toBeInTheDocument()
 
     const enableAutoBtn = screen.getByRole('button', { name: '开启自动学习' })

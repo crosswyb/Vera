@@ -6,6 +6,7 @@ import {
   GlassDialogDescription,
   GlassDialogTitle,
 } from '../liquid-glass/glass-dialog'
+import { ApiError } from '../../lib/api'
 import type { BusinessMemorySnapshot } from '../../lib/types'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
 
@@ -26,7 +27,7 @@ export function BusinessMemoryConfirmDialog({
   snapshot: BusinessMemorySnapshot | null
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   onClose: () => void
-  onUpdated: (next: BusinessMemorySnapshot) => void
+  onUpdated: (next: BusinessMemorySnapshot, message?: string) => void
 }) {
   const [learnFuture, setLearnFuture] = useState(true)
   const [allowArchive, setAllowArchive] = useState(true)
@@ -87,14 +88,25 @@ export function BusinessMemoryConfirmDialog({
           },
         })
         if (selectedIds.length > 0) {
-          res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/backfill', {
-            method: 'POST',
-            body: {
-              recipient_id: recipientId,
-              meeting_ids: selectedIds,
-              ...(allowArchive ? { allow_archive_sources: true } : {}),
-            },
-          })
+          try {
+            res = await api<BusinessMemorySnapshot>('/live/v2/settings/business-memory/backfill', {
+              method: 'POST',
+              body: {
+                recipient_id: recipientId,
+                meeting_ids: selectedIds,
+                ...(allowArchive ? { allow_archive_sources: true } : {}),
+              },
+            })
+          } catch (reason) {
+            // The permission PUT is already committed. Never describe its result
+            // as a failure, and don't replay a POST whose outcome is unknown.
+            const rejected = reason instanceof ApiError && [400, 403, 404, 409, 422].includes(reason.status)
+            const detail = rejected
+              ? `所选 ${selectedIds.length} 场未加入补学：${reason.message}`
+              : '所选会议是否加入补学尚未确认，请刷新学习记录；不要重复提交。'
+            onUpdated(res, '业务记忆已启用。' + detail)
+            return
+          }
         }
         onUpdated(res)
       } else {

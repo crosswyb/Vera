@@ -726,26 +726,6 @@ class BusinessMemory:
         job["retry_generation"] = uuid4().hex
         job.pop("collection_failure", None)
 
-    def recheck(self, principal, recipient_id, meeting_ids):
-        with self.store.transaction() as db:
-            project = self._owner(db, principal)
-            config = self._config(db, project)
-            require(self._quality_trial() and self._active(config, recipient_id), "请先启用当前模型的记忆", 409)
-            require(0 < len(meeting_ids) <= 60, "请选择 1～60 场会议", 400)
-            if config.get("learning_paused"):
-                config["learning_paused"] = False
-                self.store._put(db, _SETTINGS, project, config)
-            for mid in dict.fromkeys(meeting_ids):
-                meeting = self._meeting(db, project, mid)
-                key = _entry_key(project, mid)
-                require(self._source_allowed(self._read(db, _SOURCE, key), config, meeting),
-                        "这场会议原有的学习授权已失效", 409)
-                self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config), explicit=True)
-            view = self._view(db, project, recipient_id)
-        if hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work()
-        return view
-
     @staticmethod
     def _clear_drafts(job):
         for field in ("candidates", "reviewed", "review_index", "manual_cursor", "summary_cursor", "leased_phase",
@@ -943,6 +923,7 @@ class BusinessMemory:
             require(self._active(config, recipient_id), "请先为当前文字模型开启记忆", 409)
             require(0 < len(meeting_ids) <= 60, "请选择 1～60 场会议", 400)
             require(not allow_archive_sources or self._quality_trial(), "当前版本不支持学习纪要修订", 409)
+            require(not config.get("learning_paused"), "学习队列已暂停；补学不会恢复队列", 409)
             selected = []
             for mid in dict.fromkeys(meeting_ids):
                 meeting = self._meeting(db, project, mid)
@@ -951,12 +932,15 @@ class BusinessMemory:
                 key = project + ":" + mid
                 source = self._read(db, _SOURCE, key)
                 require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
+                existing = self._read(db, _JOB, key)
+                if (self._source_allowed(source, config, meeting) and existing
+                        and existing.get("grant_id") == source["grant_id"]
+                        and existing.get("epoch") == config["epoch"]
+                        and existing.get("status") == "failed" and existing.get("error") in _MODEL_ERROR):
+                    raise LiveError("本场上次学习未完成，请在本场学习状态中确认重发，不会自动补学", 409)
                 refs = self._snapshot(db, meeting)
                 require(refs["total"], "所选会议暂无定稿转写", 409)
                 selected.append((key, meeting, refs))
-            if config.get("learning_paused"):
-                config["learning_paused"] = False
-                self.store._put(db, _SETTINGS, project, config)
             for key, meeting, refs in selected:
                 self._authorize_source(db, key, meeting, config, allow_archive_sources=allow_archive_sources)
                 self._schedule(db, key, meeting, config, refs, explicit=True)
@@ -1005,30 +989,8 @@ class BusinessMemory:
                         job.pop("paused_by_user", None)
                         job.update(status="queued", lease="", dispatched=False, after=now)
                         self.store._put(db, _JOB, key, job)
-                    elif job["status"] == "failed" and job.get("error") in {"interrupted", "stopped"}:
-                        meeting = self._meeting(db, project, mid)
-                        source = self._read(db, _SOURCE, key)
-                        if not (self._source_allowed(source, config, meeting)
-                                and job.get("grant_id") == source["grant_id"]):
-                            continue
-                        if self._quality_trial() and (
-                                job.get("learning_revision") != QUALITY_REVISION
-                                or job.get("review_pipeline") != REVIEW_PIPELINE):
-                            self._upgrade_legacy_job(db, key, job, config, explicit=True)
-                            continue
-                        quality = job.get("learning_revision") == QUALITY_REVISION
-                        snapshot = (self._quality_snapshot(db, meeting, config)
-                                    if quality else self._snapshot(db, meeting))
-                        if (job.get("epoch") == config["epoch"]
-                                and all(job.get(field) == value for field, value in snapshot.items())):
-                            self._begin_retry(job)
-                            job.pop("paused_by_user", None)
-                            job.update(status="queued", error=None, lease="", dispatched=False, after=now)
-                            if quality:
-                                job["review_pending"] = 0
-                            self.store._put(db, _JOB, key, job)
-                        else:
-                            self._schedule(db, key, meeting, config, snapshot, explicit=True)
+                    # An interrupted delivery is not just a paused, unsent task.
+                    # Only the per-meeting, current-scope retry receipt may restart it.
             view = self._view(db, project, recipient_id)
         if not paused and hasattr(self.wb, "_notify_work"):
             self.wb._notify_work()
