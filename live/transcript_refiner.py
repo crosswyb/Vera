@@ -353,6 +353,13 @@ _NUMBER_PART = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
 _NUMBER_SEQUENCE = rf"{_NUMBER_PART}(?:[ \t]*[-.:/~–—至到][ \t]*{_NUMBER_PART})*"
 _CN_NUMBER = r"[零〇一二两三四五六七八九十百千万亿]"
 _CN_DECIMAL = rf"{_CN_NUMBER}+点[零〇一二三四五六七八九]+"
+# A spoken fraction is one quantity: keep its denominator, optional sign
+# and whole numerator together before considering the ordinary number/unit
+# pattern. This covers 百分之, 千分之 and explicit denominators alike.
+_SPOKEN_FRACTION = (
+    rf"(?:{_NUMBER_PART}|{_CN_NUMBER}+)[ \t]*分[ \t]*之[ \t]*"
+    rf"(?:[+±正负-][ \t]*)?(?:{_NUMBER_PART}|{_CN_DECIMAL}|{_CN_NUMBER}+)"
+)
 _CN_UNITS = (
     "百分点 万元人民币 人民币 美元 欧元 亿元 万元 千元 元 角 分 万 亿 千 "
     "千瓦时 千瓦 兆瓦 毫秒 微秒 秒钟 分钟 小时 时 秒 毫升 升 "
@@ -367,7 +374,7 @@ _NUMERIC_QUANTITY_RE = re.compile(
     rf"(?:(?P<bound>不少于|不低于|不高于|不超过|至少|至多|最多|约|>=|<=|≥|≤|>|<|≈)[ \t]*)?"
     rf"(?:(?P<currency>人民币|美元|欧元|[¥$€£])[ \t]*)?"
     rf"(?:(?P<sign>零下|零上|(?<![A-Za-z0-9])[+-]|[±正负])[ \t]*)?"
-    rf"(?P<value>{_NUMBER_SEQUENCE}|{_CN_DECIMAL}|{_CN_NUMBER}{{2,}}"
+    rf"(?P<value>{_SPOKEN_FRACTION}|{_NUMBER_SEQUENCE}|{_CN_DECIMAL}|{_CN_NUMBER}{{2,}}"
     rf"|{_CN_NUMBER}(?(sign)|(?=[ \t]*(?:{_QUANTITY_UNIT}))))"
     rf"(?:[ \t]*(?P<unit>{_QUANTITY_UNIT}))?"
 )

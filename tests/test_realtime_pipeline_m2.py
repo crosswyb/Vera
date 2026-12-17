@@ -76,6 +76,13 @@ class M2TranscriptionTest(unittest.TestCase):
              "约-2.5℃，在2026/12/18 08:30检查raw_content。"),
             ("预估两百万元，按 A100 规格核对raw content。", "预估两百万元，按A100规格核对raw_content。"),
             ("大约零下５度，用低扑sick核对五点六和3千瓦时。", "大约零下5度，用DeepSeek核对五点六和3千瓦时。"),
+            ("预计比例是百分之五，误差千分之负五点六，按raw content复查。",
+             "预计比例是百分之五，误差千分之负五点六，按raw_content复查。"),
+            ("误差约千分之 5.6 及百分之 五点六，按raw content复核。",
+             "误差约千分之5.6及百分之五点六，按raw_content复核。"),
+            ("抽样比例为三分之二，失败率５．５％，按raw content核实。",
+             "抽样比例为三分之二，失败率5.5%，按raw_content核实。"),
+            ("已完成这部分之后按raw content核对。", "已完成这部分之后按raw_content核对。"),
         )
         rejected = (
             ("本轮记录8台和12台，复查仍记8台。", "本轮记录12台和8台，复查仍记8台。"),
@@ -91,6 +98,12 @@ class M2TranscriptionTest(unittest.TestCase):
             ("本月检测读数为五点六，建议再次复核。", "本月检测读数为五点七，建议再次复核。"),
             ("现场累计用电量为3千瓦时，请核对表计。", "现场累计用电量为3千瓦，请核对表计。"),
             ("设备运行温度稳定在五摄氏度，请复核。", "设备运行温度稳定在五华氏度，请复核。"),
+            ("目标合格率为百分之五，数字需核对。", "目标合格率为百分之六，数字需核对。"),
+            ("误差为千分之五点六，数据仍需复核。", "误差为千分之五点七，数据仍需复核。"),
+            ("误差为千分之负五点六，数据仍需复核。", "误差为千分之正五点六，数据仍需复核。"),
+            ("本期抽样比例为三分之二，仍需复核。", "本期抽样比例为三分之一，仍需复核。"),
+            ("方案风险为百分之五，暂用参考线。", "方案风险为千分之五，暂用参考线。"),
+            ("失败阈值为5.5%，对账后请确认。", "失败阈值为5.6‰，对账后请确认。"),
         )
         for raw, revised in accepted:
             with self.subTest(raw=raw):
@@ -114,10 +127,13 @@ class M2TranscriptionTest(unittest.TestCase):
             wb.utterance(owner, mid, Utterance(segment_id="seg-1", text="我们今天重点聊一下低扑sick和太维力搜索的raw content字段。"))
             original_number = "本场复核预算为元 100，备用仍记 100，请用本机原稿。"
             wb.utterance(owner, mid, Utterance(segment_id="seg-2", text=original_number))
+            original_ratio = "本期预计差错率为千分之五点六，用原稿复查。"
+            wb.utterance(owner, mid, Utterance(segment_id="seg-3", text=original_ratio))
             work = wb.refiner_work(agent)
             self.assertIsNotNone(work)
             seg = next(item for item in work["segments"] if "低扑sick" in item["text"])
             amount = next(item for item in work["segments"] if item["text"] == original_number)
+            ratio = next(item for item in work["segments"] if item["text"] == original_ratio)
             edits = [
                 TranscriptRefinementEdit(
                     segment_id=seg["id"], revision=seg["revision"],
@@ -129,12 +145,18 @@ class M2TranscriptionTest(unittest.TestCase):
                     corrected_text="本场复核预算为元 100，备用改记 1000，请用本机原稿。",
                     reason="homophone",
                 ),
+                TranscriptRefinementEdit(
+                    segment_id=ratio["id"], revision=ratio["revision"],
+                    corrected_text="本期预计差错率为千分之五点七，用原稿复查。",
+                    reason="homophone",
+                ),
             ]
             changed = wb.apply_transcript_refinements(agent, work, edits)
             self.assertEqual(changed, [seg["id"]])
             snap = wb.snapshot(owner, mid)
             updated = next(item for item in snap["segments"] if item["id"] == seg["id"])
             kept_amount = next(item for item in snap["segments"] if item["id"] == amount["id"])
+            kept_ratio = next(item for item in snap["segments"] if item["id"] == ratio["id"])
             self.assertEqual(updated["revision"], 2)
             self.assertTrue(updated["asr_refined"])
             self.assertIn("DeepSeek", updated["text"])
@@ -142,6 +164,8 @@ class M2TranscriptionTest(unittest.TestCase):
             self.assertIn("低扑sick", updated["raw_asr_text"])
             self.assertEqual(kept_amount["text"], original_number)
             self.assertEqual(kept_amount["revision"], amount["revision"])
+            self.assertEqual(kept_ratio["text"], original_ratio)
+            self.assertEqual(kept_ratio["revision"], ratio["revision"])
             # Already refined segments are not re-claimed
             self.assertIsNone(wb.refiner_work(agent))
 
