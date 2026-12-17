@@ -2055,6 +2055,7 @@ class WorkbenchRuntime:
     def _research(self, actor, work, researcher=None):
         current_stage = "searching"
         memory_handed_off = False
+        synthesis_options = {}
         try:
             engine = self.demo_researcher if work["meeting"]["mode"] == "demo" else (researcher or self.researcher)
             local_only = not work['question'].get('web_search_requested') and needs_internal_records(work['question'])
@@ -2137,8 +2138,10 @@ class WorkbenchRuntime:
                                 # provisional content until the guarded result commit.
                                 memory_handed_off = True
 
-                        stage.synthesis_memory = (hints, authorize_hints)
-            result = engine.run(work["meeting"], work["question"], stage)
+                        # Only an explicitly authorized work item can supply this capability;
+                        # never infer a credential-bearing context from a callback's attributes.
+                        synthesis_options["synthesis_memory"] = (hints, authorize_hints)
+            result = engine.run(work["meeting"], work["question"], stage, **synthesis_options)
             if not self.stop_event.is_set():
                 if memory_handed_off:
                     with self.wb.provider_settings.lock:

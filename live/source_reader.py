@@ -699,7 +699,7 @@ class Researcher:
         except Exception:
             pass
 
-    def run(self, meeting, question, stage):
+    def run(self, meeting, question, stage, *, synthesis_memory=None):
         if has_local_material(question):
             raise ValueError("本机资料不可用于联网查证")
         need = question.get('evidence_need')
@@ -846,8 +846,8 @@ class Researcher:
         stage("synthesizing")
         synthesis = {**question, 'public_query': query}
         # Search, query construction, routing and source reads never receive memory.
-        if memory := getattr(stage, 'synthesis_memory', None):
-            model_progress['synthesis_memory'] = memory
+        if synthesis_memory is not None:
+            model_progress['synthesis_memory'] = synthesis_memory
         if inferred_standard_id:
             synthesis["candidate_standard_hint"] = (
                 f"会议未提及具体标准编号，本次检索命中候选国标 {inferred_standard_id}。"
