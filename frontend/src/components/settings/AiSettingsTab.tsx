@@ -11,6 +11,15 @@ function compatibleAddress(value?: string): string {
   return parts[1].toLowerCase() + path
 }
 
+// Mirror the backend's account boundary without folding case-sensitive gateway paths.
+function credentialAddress(provider: string, value?: string) {
+  const address = compatibleAddress(value)
+    .replace(/^(https:\/\/[^/]+):443(\/|$)/, '$1$2')
+    .replace(/^(http:\/\/[^/]+):80(\/|$)/, '$1$2')
+  return provider === 'deepseek' && address === 'https://api.deepseek.com/v1'
+    ? 'https://api.deepseek.com' : address
+}
+
 // Match ModelService.profile_key for compatible endpoints. The service moves
 // the active profile to the first row after each save. Never use a row index,
 // credential or recipient grant as the identity of a settings option.
@@ -87,7 +96,11 @@ export function AiSettingsTab({
   const [searchSharedKey, setSearchSharedKey] = useState(
     search?.use_model_key ?? search?.shared_key ?? true,
   )
-  const canShareKey = modelProvider === 'deepseek' && searchProvider === 'deepseek'
+  const searchAddress = credentialAddress(searchProvider, searchUrl)
+  const searchKeySaved = Boolean(search?.api_key_configured && searchProvider === search.provider &&
+    searchAddress && searchAddress === credentialAddress(searchProvider, search.base_url))
+  const canShareKey = modelProvider === 'deepseek' && searchProvider === 'deepseek' &&
+    Boolean(searchAddress) && searchAddress === credentialAddress(modelProvider, modelUrl)
   const useSharedKey = canShareKey && searchSharedKey
   const [searchKey, setSearchKey] = useState('')
   const [clearSearchKey, setClearSearchKey] = useState(false)
@@ -559,7 +572,7 @@ export function AiSettingsTab({
               required
               disabled={!editable}
               value={searchUrl}
-              onChange={(e) => setSearchUrl(e.target.value)}
+              onChange={(e) => { setSearchUrl(e.target.value); setSearchKey(''); setClearSearchKey(false) }}
               placeholder="https://api.tavily.com"
               className="vera-field"
             />
@@ -585,12 +598,12 @@ export function AiSettingsTab({
               <label htmlFor="service-search-key" className="text-[var(--body-ink)]">
                 API Key{' '}
                 <span className="text-[var(--muted)]">
-                  ({clearSearchKey ? '将清除' : search?.api_key_configured ? '已保存' : '未配置'})
+                  ({clearSearchKey ? '将清除' : searchKeySaved ? '已保存' : '未配置'})
                 </span>
               </label>
               <button
                 type="button"
-                disabled={!editable || !search?.api_key_configured || clearSearchKey}
+                disabled={!editable || !searchKeySaved || clearSearchKey}
                 onClick={() => {
                   setClearSearchKey(true)
                   setSearchKey('')

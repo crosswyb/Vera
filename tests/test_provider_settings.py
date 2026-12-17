@@ -207,6 +207,35 @@ class ProviderSettingsTest(unittest.TestCase):
         self.assertFalse(self.settings.current.model.api_key)
         self.assertFalse(self.settings.current.search.api_key)
 
+    def test_search_credentials_require_the_same_authorized_gateway_path(self):
+        draft = self.draft()
+        draft["model"].update(base_url="https://gateway.example/site-a/v1", api_key="model-fixture")
+        draft["search"].update(base_url="https://gateway.example/site-a/v1", api_key="search-fixture", use_model_key=False)
+        self.assertEqual(self.save(draft).status_code, 200)
+        changed = self.draft()
+        changed["search"]["base_url"] = "https://gateway.example/site-b/v1"
+        self.assertFalse(self.settings.preview(SettingsUpdate.model_validate(changed)).search.api_key)
+        changed["search"]["use_model_key"] = True
+        self.assertEqual(self.save(changed).status_code, 400)
+        same = self.draft()
+        same["search"]["use_model_key"] = True
+        self.assertEqual(self.save(same).status_code, 200)
+        self.assertEqual(self.settings.current.search.key(self.settings.current.model), "model-fixture")
+
+    def test_official_alias_and_legacy_unbound_search_credential(self):
+        draft = self.draft()
+        draft["search"]["base_url"] = "https://api.deepseek.com:443/v1"
+        self.assertEqual(self.save(draft).status_code, 200)
+        self.assertEqual(self.settings.current.search.key(self.settings.current.model), "model-fixture-secret")
+        saved = json.loads(self.path.read_text())
+        saved["search"].update(api_key="legacy-synthetic", use_model_key=False)
+        saved.pop("search_key_scope", None)
+        self.path.write_text(json.dumps(saved))
+        reopened = ProviderSettings(self.path)
+        self.assertFalse(reopened.current.capabilities()["search_configured"])
+        self.assertTrue(reopened.current.capabilities()["model_configured"])
+        self.assertIn("重新填写", reopened.public()["warning"])
+
     def test_different_provider_cannot_borrow_model_key(self):
         draft = self.draft()
         draft["search"].update(provider="tavily", base_url="https://api.tavily.com", use_model_key=True)

@@ -72,7 +72,12 @@ class SearchHTTP:
         if not isinstance(query, str) or not query.strip() or len(query) > 128:
             raise ValueError("search query requires 1 to 128 Unicode characters")
         self._init_transport()
-        cache_key = (self.endpoint, json.dumps(payload, sort_keys=True, ensure_ascii=False))
+        # Use the immutable credential binding, not a destination changed independently
+        # of the client. Redirects are disabled on both send paths below.
+        endpoint, key = self._credential
+        if not key or endpoint != self.endpoint:
+            raise ValueError("搜索凭据与当前接收方不匹配，请重新确认设置")
+        cache_key = (endpoint, json.dumps(payload, sort_keys=True, ensure_ascii=False))
         use_cache = not loopback_url(self.endpoint)
         now = time.monotonic()
         if use_cache:
@@ -92,18 +97,18 @@ class SearchHTTP:
         started = time.monotonic()
         with self.sessions.acquire() as session:
             try:
-                headers = {"Authorization": "Bearer " + self.key}
+                headers = {"Authorization": "Bearer " + key}
                 options = {"timeout": (5, 25), "stream": True, "allow_redirects": False}
                 if before_dispatch:
                     try:
-                        request = session.prepare_request(requests.Request("POST", self.endpoint, headers=headers, json=payload))
+                        request = session.prepare_request(requests.Request("POST", endpoint, headers=headers, json=payload))
                         before_dispatch()
                     except Exception:
                         self.budget.release_unused(reservation)
                         raise
                     response = session.send(request, **options)
                 else:
-                    response = session.post(self.endpoint, headers=headers, json=payload, **options)
+                    response = session.post(endpoint, headers=headers, json=payload, **options)
                 with response:
                     if response.status_code != 200:
                         error = model_http_error(response)
@@ -141,7 +146,8 @@ class DeepSeekSearch(SearchHTTP):
     def __init__(self, key, budget, endpoint="https://api.deepseek.com"):
         endpoint = normalize_base_url(endpoint)
         self.endpoint = endpoint if endpoint.endswith("/v1/tools/search") else endpoint + ("/tools/search" if endpoint.endswith("/v1") else "/v1/tools/search")
-        self.key, self.budget = key, budget
+        self._credential = (self.endpoint, key)
+        self.budget = budget
         self._init_transport()
 
     def search(self, query, *, before_dispatch=None):
@@ -158,7 +164,8 @@ class TavilySearch(SearchHTTP):
     def __init__(self, key, budget, endpoint="https://api.tavily.com"):
         endpoint = normalize_base_url(endpoint)
         self.endpoint = endpoint if endpoint.endswith("/search") else endpoint + "/search"
-        self.key, self.budget = key, budget
+        self._credential = (self.endpoint, key)
+        self.budget = budget
         self._init_transport()
 
     def search(self, query, *, fast=False, before_dispatch=None):

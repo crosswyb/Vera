@@ -53,6 +53,16 @@ def origin(value):
     return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
 
 
+def credential_endpoint(provider, base_url):
+    """Keep path-routed accounts distinct; only DeepSeek's documented public aliases coincide."""
+    scheme, host, port = origin(base_url)
+    path = urlsplit(base_url).path.rstrip("/")
+    if provider == "deepseek" and (scheme, host, port) == ("https", "api.deepseek.com", 443):
+        if path == "/v1":
+            path = ""
+    return [provider, scheme, host, str(port), path]
+
+
 class ModelService(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
     provider: Literal["deepseek", "openai_compatible"] = "deepseek"
@@ -167,10 +177,15 @@ class SearchService(BaseModel):
 
     def key(self, model):
         if self.use_model_key:
-            if self.provider != "deepseek" or model.provider != "deepseek" or origin(self.base_url) != origin(model.base_url):
+            if not self.can_share_key(model):
                 return ""
             return model.api_key
         return self.api_key
+
+
+    def can_share_key(self, model):
+        return (self.provider == model.provider == "deepseek"
+                and credential_endpoint(self.provider, self.base_url) == credential_endpoint(model.provider, model.base_url))
 
 
 class Services(BaseModel):
@@ -203,6 +218,7 @@ class SavedServices(Services):
     # Older files contain only the active model. Keep inactive credentials out
     # of the runtime configuration and expose only masked metadata to the UI.
     model_profiles: list[ModelService] = Field(default_factory=list)
+    search_key_scope: list[str] | None = None
 
 
 class ModelUpdate(ModelService):
@@ -271,7 +287,14 @@ class ProviderSettings:
                 self._check_file()
                 require(self.path.stat().st_size <= 4 * 1024 * 1024, "设置文件过大", 409)
                 saved = SavedServices.model_validate_json(self.path.read_text(encoding="utf-8"))
-                self.current = Services.model_validate(saved.model_dump(exclude={"model_profiles"}))
+                self.current = Services.model_validate(saved.model_dump(exclude={"model_profiles", "search_key_scope"}))
+                if saved.search.api_key and saved.search_key_scope != credential_endpoint(saved.search.provider, saved.search.base_url):
+                    # Legacy files do not say where a separately stored key was originally approved.
+                    self.current = self.current.model_copy(update={
+                        "search": saved.search.model_copy(update={"api_key": ""})})
+                    self.load_error = "旧搜索密钥的接收方未经确认，请为当前搜索接口重新填写独立密钥。"
+                elif saved.search.use_model_key and not saved.search.can_share_key(saved.model):
+                    self.load_error = "搜索和模型的接收方不同，请为搜索接口配置独立密钥。"
                 self.model_profiles = saved.model_profiles
                 self.path.chmod(0o600)
             except (OSError, ValueError, LiveError):
@@ -316,7 +339,7 @@ class ProviderSettings:
         if update.api_key:
             require(all(32 < ord(c) < 127 for c in update.api_key), "APIKey 格式无效", 400)
             return update.api_key
-        if previous and update.provider == previous.provider and origin(update.base_url) == origin(previous.base_url):
+        if previous and credential_endpoint(update.provider, update.base_url) == credential_endpoint(previous.provider, previous.base_url):
             return previous.api_key
         # Never forward an old credential to a newly selected destination.
         return ""
@@ -338,8 +361,8 @@ class ProviderSettings:
             search = SearchService(**update.search.model_dump(exclude={"api_key", "clear_api_key"}),
                                    api_key=self._key(update.search, self.current.search))
             if search.use_model_key:
-                require(search.provider == model.provider == "deepseek" and origin(search.base_url) == origin(model.base_url),
-                        "共用密钥仅适用于同一地址的 DeepSeek 模型与搜索。", 400)
+                require(search.can_share_key(model),
+                        "共用密钥仅适用于同一 DeepSeek 接口和租户路径。其他地址请填写独立搜索密钥。", 400)
             # Clients predating the archive preference save only model/search settings.
             keep_caf = update.keep_original_caf if "keep_original_caf" in update.model_fields_set else self.current.keep_original_caf
             return Services(revision=self.current.revision + 1, model=model, search=search,
@@ -355,7 +378,9 @@ class ProviderSettings:
             profiles = self._profiles_for(candidate.model)
             # The active model is already persisted by Services itself.
             inactive = [p.model_dump() for p in profiles if p.profile_key() != candidate.model.profile_key()]
-            encoded = json.dumps({**candidate.model_dump(), "model_profiles": inactive}, ensure_ascii=False, indent=2) + "\n"
+            encoded = json.dumps({**candidate.model_dump(), "model_profiles": inactive,
+                                  "search_key_scope": credential_endpoint(candidate.search.provider, candidate.search.base_url)
+                                  if candidate.search.api_key else None}, ensure_ascii=False, indent=2) + "\n"
             require(len(encoded.encode("utf-8")) <= 4 * 1024 * 1024, "模型配置列表过大", 409)
             fd, temporary = tempfile.mkstemp(prefix=".providers-", dir=self.path.parent)
             try:
