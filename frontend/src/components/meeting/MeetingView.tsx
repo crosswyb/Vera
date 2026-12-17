@@ -1424,7 +1424,9 @@ export function MeetingView(props: MeetingViewProps) {
                   )}
                   {isOwner && (
                     <SummaryAction
+                      key={summary.confirmationKey ?? meeting.id}
                       action={summary.action}
+                      confirmUncertain={summary.confirmationKey !== null}
                       onOpenSettings={props.onOpenSettings}
                       onOpenPermissions={props.onOpenPermissionsDialog}
                       onGenerate={props.onRegenerateSummary}

@@ -350,6 +350,10 @@ function hasStoppedSummary(summary?: MeetingRecord['summary']): boolean {
   return [summary?.state, summary?.error, summary?.error_code, summary?.failure_reason].includes('permission_revoked')
 }
 
+function hasUnknownSummary(summary?: MeetingRecord['summary'], state = summary?.state): boolean {
+  return state === 'outcome_unknown' || (summary?.error_code || summary?.error) === 'outcome_unknown'
+}
+
 export function summaryFailureReason(summary?: MeetingRecord['summary']): string {
   if (!summary) return ''
   if (hasStoppedSummary(summary)) {
@@ -358,7 +362,7 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
       : '上次生成因授权变更而停止。'
   }
   const code = summary.error_code || summary.error
-  if (summary.state === 'outcome_unknown' || code === 'outcome_unknown') {
+  if (hasUnknownSummary(summary)) {
     const status = summary.state === 'completed' ? '本次纪要更新结果未确认，已保留原纪要。'
       : `${summary.has_result ? '本次更新' : '本次生成'}结果未确认，已停止继续尝试。`
     return status + '重新生成会再次请求模型，可能重复计费。'
@@ -423,6 +427,7 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
       label: existing ? '已保留原纪要' : '示例会议未启用自动纪要',
       message: failure,
       action: null,
+      confirmationKey: null,
     } as const
   }
   const allowed = synthetic ||
@@ -436,21 +441,32 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
       label: existing ? '已保留原纪要' : stopped || pending ? '纪要生成已停止' : '尚未启用自动纪要',
       message: failure + instruction,
       action: needsSettings ? 'settings' : 'authorize',
+      confirmationKey: null,
     } as const
   }
-  if (incomplete) return { label: '原稿待核对', message: failure, action: null } as const
-  if (existing && meeting.summary?.has_result) {
+  if (incomplete) return { label: '原稿待核对', message: failure, action: null, confirmationKey: null } as const
+  const canGenerate = !pending && meeting.state === 'ended'
+  const summary = meeting.summary
+  // Remount the shared action if the specific attempt, visible draft, or
+  // authorized target changes. A confirmation belongs only to this snapshot.
+  const confirmationKey = canGenerate && !stopped && hasUnknownSummary(summary, state)
+    ? JSON.stringify([meeting.id, state, summary?.generation, summary?.version, summary?.visible_hash,
+      summary?.latest_fingerprint, summary?.has_result, stale, grant?.model, grant?.model_recipient,
+      grant?.updated_at, recipient])
+    : null
+  if (existing && summary?.has_result) {
     const label = pending ? '正在更新，显示上一版'
       : stopped ? '已停止，保留原纪要'
       : state === 'outcome_unknown' ? '更新结果未知，保留原纪要'
       : state === 'failed' ? '更新失败，保留原纪要'
       : stale ? '已保留原纪要 · 依据待复核' : summaryStateLabel(state)
-    return { label, message: failure, action: pending || meeting.state !== 'ended' ? null : 'regenerate' } as const
+    return { label, message: failure, action: canGenerate ? 'regenerate' : null, confirmationKey } as const
   }
   return {
     label: (stopped || failure) && existing ? '已保留原纪要' : summaryStateLabel(state),
     message: stopped ? (failure || '上次生成已停止。') + '请手动重试，系统不会自动重新发送。' : failure,
-    action: meeting.state !== 'ended' || pending ? null : stopped ? 'retry' : 'generate',
+    action: !canGenerate ? null : stopped ? 'retry' : 'generate',
+    confirmationKey,
   } as const
 }
 

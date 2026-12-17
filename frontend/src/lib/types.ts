@@ -92,6 +92,8 @@ export interface SummaryStatusInfo {
   failure_reason?: string
   updated_at?: number
   version?: string
+  visible_hash?: string
+  latest_fingerprint?: string
   [key: string]: unknown
 }
 
@@ -112,6 +114,7 @@ export interface SpeechAuthorizationInfo {
 }
 
 export interface MeetingPermissions {
+  updated_at?: number
   model_recipient?: string
   model_recipient_changed?: boolean
   search_recipient?: string

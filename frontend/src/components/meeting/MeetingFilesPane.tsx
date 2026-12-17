@@ -214,7 +214,9 @@ export function MeetingFilesPane({
             )}
             {isOwner && (
               <SummaryAction
+                key={summary.confirmationKey ?? meeting.id}
                 action={summary.action}
+                confirmUncertain={summary.confirmationKey !== null}
                 onOpenSettings={onOpenSettings}
                 onOpenPermissions={onOpenPermissions}
                 onGenerate={onRegenerateSummary}

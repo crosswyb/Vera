@@ -84,6 +84,8 @@ vi.mock('../components/liquid-glass/glass-dialog', () => ({
   GlassDialogTitle: ({ children }: { children: React.ReactNode }) => <h2>{children}</h2>,
   GlassDialogDescription: ({ children }: { children: React.ReactNode }) => <p>{children}</p>,
   GlassDialogFooter: ({ children }: { children: React.ReactNode }) => <div>{children}</div>,
+  GlassDialogClose: ({ children, onClick }: React.ButtonHTMLAttributes<HTMLButtonElement>) =>
+    <button type="button" onClick={onClick}>{children}</button>,
 }))
 
 vi.mock('../components/liquid-glass/glass-dropdown-menu', () => ({
@@ -587,15 +589,58 @@ describe('meeting model consent', () => {
     if (meetingTab === 'summary') expect(screen.getByText('保留人工修订')).toBeVisible()
     expect(props.onRegenerateSummary).not.toHaveBeenCalled()
     fireEvent.click(screen.getByRole('button', { name: '按最新转写重新生成' }))
-    expect(props.onRegenerateSummary).toHaveBeenCalledWith(true)
+    expect(screen.getByRole('dialog')).toBeVisible()
+    expect(screen.getByText(/上次请求可能已被处理/)).toBeVisible()
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '按最新转写重新生成' }))
+    const agree = screen.getByRole('button', { name: '仍要重新生成' })
+    fireEvent.click(agree)
+    fireEvent.click(agree)
+    expect(props.onRegenerateSummary).toHaveBeenCalledExactlyOnceWith(true)
+    expect(screen.queryByRole('dialog')).toBeNull()
     const first = { ...snapshot, meeting: { ...snapshot.meeting, summary: {
-      state: 'outcome_unknown', error: 'outcome_unknown',
+      state: 'outcome_unknown', error: 'outcome_unknown', generation: 2,
     } } }
     view.rerender(<MeetingView {...props} snapshot={first} summaryContent="" />)
     expect(screen.getAllByText('生成结果未知').length).toBeGreaterThan(0)
     expect(screen.getByText('本次生成结果未确认，已停止继续尝试。重新生成会再次请求模型，可能重复计费。')).toBeVisible()
     expect(screen.queryByText(/未自动重试/)).not.toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: '重新生成' }))
+    expect(screen.getByRole('dialog')).toBeVisible()
+    expect(props.onRegenerateSummary).toHaveBeenCalledTimes(1)
   })
+
+  it.each(['meeting', 'attempt', 'authorization', 'draft'] as const)(
+    'discard an unsubmitted uncertain-summary confirmation on %s change', (change) => {
+      const initial: MeetingSnapshot = {
+        meeting: { id: 'first', title: '合成测试甲', state: 'ended', data_scope: 'real',
+          summary: { state: 'completed', has_result: true, error_code: 'outcome_unknown',
+            generation: 3, visible_hash: 'first-draft' },
+          permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false, updated_at: 1 },
+        },
+        capabilities: { model_enabled: true, model_consent: a },
+        segments: [], questions: [], documents: [],
+      }
+      const props = buildMeetingViewProps(initial, null, { meetingTab: 'summary', summaryContent: '现有稿' })
+      const view = render(<MeetingView {...props} />)
+      expect(screen.getByText(/本次纪要更新结果未确认/)).toBeVisible()
+      fireEvent.click(screen.getByRole('button', { name: '按最新转写重新生成' }))
+      expect(screen.getByRole('dialog')).toBeVisible()
+      const update: MeetingSnapshot = { ...initial, meeting: { ...initial.meeting } }
+      if (change === 'meeting') update.meeting.id = 'second'
+      if (change === 'attempt') update.meeting.summary = { ...initial.meeting.summary, generation: 4 }
+      if (change === 'draft') update.meeting.summary = { ...initial.meeting.summary, visible_hash: 'second-draft' }
+      if (change === 'authorization') update.capabilities = { ...initial.capabilities, model_consent: b }
+      view.rerender(<MeetingView {...props} snapshot={update} />)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      view.rerender(<MeetingView {...props} snapshot={initial} />)
+      expect(screen.queryByRole('dialog')).toBeNull()
+      expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    },
+  )
 
   it('requires separate confirmation before retrying only this meeting and retains its prior summary', async () => {
     const path = '/live/v2/meetings/ended/memory-learning'

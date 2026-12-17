@@ -2375,7 +2375,7 @@ export function App() {
                 }
               }}
               onRegenerateSummary={async (regenerate) => {
-                if (!activeMeetingId) return
+                if (!activeMeetingId || activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting') return
                 try {
                   await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/summary`, {
                     method: 'POST',
