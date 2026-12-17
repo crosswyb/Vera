@@ -43,7 +43,7 @@ export function BusinessMemoryConfirmDialog({
   useEffect(() => {
     if (open) {
       setLearnFuture(true)
-      setAllowArchive(true)
+      setAllowArchive(mode?.kind === 'enable')
       setAllowHistoryAsk(true)
       setSearch('')
       const candidateSet = new Set(candidateMeetings.map((m) => m.meeting_id))
@@ -108,7 +108,9 @@ export function BusinessMemoryConfirmDialog({
             return
           }
         }
-        onUpdated(res)
+        onUpdated(res, selectedIds.length
+          ? '业务记忆已启用。已提交往期补学，请查看学习记录确认结果。'
+          : '业务记忆已启用，未提交往期补学。')
       } else {
         if (selectedIds.length === 0) {
           setError('请至少选择一场往期会议。')
@@ -123,7 +125,7 @@ export function BusinessMemoryConfirmDialog({
             ...(allowArchive ? { allow_archive_sources: true } : {}),
           },
         })
-        onUpdated(res)
+        onUpdated(res, '已提交往期补学，请查看学习记录确认结果。')
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : '提交授权失败')
@@ -193,6 +195,14 @@ export function BusinessMemoryConfirmDialog({
                     <span>往期问答默认可使用这些会议</span>
                   </label>
                 </div>
+              )}
+
+              {mode?.kind === 'backfill' && (
+                <label className="flex items-start gap-2.5">
+                  <input type="checkbox" checked={allowArchive} onChange={(e) => setAllowArchive(e.target.checked)}
+                    className="mac-checkbox" />
+                  <span>为本次所选会议追加纪要（含人工修订）和查证结果的学习授权。未勾选不会撤销原有授权。</span>
+                </label>
               )}
 
               {candidateMeetings.length > 0 && (

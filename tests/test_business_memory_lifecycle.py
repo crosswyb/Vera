@@ -101,6 +101,17 @@ class BusinessMemoryTest(unittest.TestCase):
         sources = self.memory.settings(self.owner, RECIPIENT)["sources"]
         self.assertEqual(next(source for source in sources if source["meeting_id"] == "late")["status"], "queued")
 
+    def test_master_reenable_without_history_consent_does_not_restart_legacy_scan(self):
+        self.meeting("old-history", "2026-08-01", OLD_RULE)
+        self.memory.configure(self.owner, RECIPIENT, True, learn_completed=True)
+        self.memory.configure(self.owner, RECIPIENT, False)
+        settings = self.memory.configure(self.owner, RECIPIENT, True, learn_future=True)
+        self.assertFalse(settings["learn_completed"])
+        self.assertFalse(settings["scanning_history"])
+        self.assertIsNone(self.memory.claim(self.agent, RECIPIENT))
+        self.memory.backfill(self.owner, RECIPIENT, ["old-history"])
+        self.assertEqual(self.memory.claim(self.agent, RECIPIENT)["meeting_id"], "old-history")
+
     def test_progress_uses_committed_batches_and_separates_running_queued_and_skipped(self):
         from unittest.mock import patch
 

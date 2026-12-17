@@ -3900,6 +3900,32 @@ describe('Build 77 exception-path regressions', () => {
     }
   })
 
+  it('distinguishes enabling the master switch from submitting historical learning', async () => {
+    const before = { enabled: false, recipient: { recipient_id: 'public-fixture' },
+      meetings: [{ meeting_id: 'synthetic-1', title: '合成会议' }] }
+    const saved = { ...before, enabled: true }
+    const api = vi.fn().mockResolvedValueOnce(saved)
+    const updated = vi.fn()
+    render(<BusinessMemoryConfirmDialog open mode={{ kind: 'enable' }}
+      snapshot={before as never} api={api} onClose={vi.fn()} onUpdated={updated} />)
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(updated).toHaveBeenCalledWith(saved, '业务记忆已启用，未提交往期补学。'))
+    expect(api).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not silently add archive authorization in the standalone backfill dialog', async () => {
+    const snapshot = { enabled: true, recipient: { recipient_id: 'public-fixture' },
+      meetings: [{ meeting_id: 'synthetic-1', title: '合成会议' }] }
+    const api = vi.fn().mockResolvedValueOnce(snapshot)
+    render(<BusinessMemoryConfirmDialog open mode={{ kind: 'backfill' }}
+      snapshot={snapshot as never} api={api} onClose={vi.fn()} onUpdated={vi.fn()} />)
+    expect(screen.getByRole('checkbox', { name: /追加纪要/ })).not.toBeChecked()
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(api).toHaveBeenCalledWith('/live/v2/settings/business-memory/backfill', {
+      method: 'POST', body: { recipient_id: 'public-fixture', meeting_ids: ['synthetic-1'] },
+    }))
+  })
+
   it.each([
     ['definite rejection', new ApiError('不符合补学条件', 409), /未加入补学/],
     ['unknown result', new Error('offline'), /是否加入补学尚未确认/],

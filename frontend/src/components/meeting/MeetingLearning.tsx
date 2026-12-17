@@ -23,6 +23,7 @@ type Receipt = {
   initial_failure?: 'outcome_unknown' | 'failed'
   paused?: boolean
   source_changed?: boolean
+  authorization_changed?: boolean
   retry_token?: string
   recipient_name?: string
   recipient_interface?: string
@@ -101,6 +102,7 @@ export function MeetingLearning({ api, meetingId }: { api: LocalApi; meetingId: 
         {receipt?.state === 'done' && typeof receipt.published === 'number' && `，本轮关联 ${receipt.published} 条记忆`}
         {receipt?.initial_failure && (receipt.initial_failure === 'outcome_unknown' ? '（首次自动学习结果未确认）' : '（首次自动学习失败）')}
         {receipt?.paused && '，请先在设置中恢复学习队列'}
+        {receipt?.authorization_changed && '，之前确认的重试已停止，请重新核对授权'}
         {receipt?.source_changed && '，学习依据已变化，请在记忆设置中核对'}
       </span>
       {retry && receipt && confirm ? (

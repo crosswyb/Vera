@@ -58,6 +58,7 @@ const LEARNING_ERROR_LABELS: Record<string, string> = {
   outcome_unknown: '学习结果待确认',
   request_failed: '模型请求失败',
   timeout: '模型响应超时',
+  retry_authorization_changed: '重试已停止，需重新核对授权',
 }
 
 function formatLearningError(error: string): string {
@@ -690,9 +691,9 @@ export function MemorySettingsTab({
               当前文字模型尚未授权使用业务记忆
             </div>
             <p className="text-[var(--body-ink)] leading-relaxed">
-              文字模型配置已切换，会后自动学习与跨会记忆召回已暂停。确认对当前模型授权后即可恢复学习
+              文字模型配置已切换，会后学习与跨会记忆召回已暂停。授权当前模型不会自动补学往期会议
               {(snap?.reauth_candidate_ids?.length ?? 0) > 0
-                ? `（含 ${snap?.reauth_candidate_ids?.length} 场待补学会议）`
+                ? `（含 ${snap?.reauth_candidate_ids?.length} 场可单独核对的往期会议）`
                 : ''}
               。
             </p>

@@ -278,6 +278,68 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             self.assertEqual(confirmed["state"], "outcome_unknown")
             self.assertEqual(self.learning_api(mid, confirmed["retry_token"])["state"], "queued")
 
+    def test_failed_history_cannot_be_blindly_backfilled_under_new_settings_epoch(self):
+        mid, _, old_token = self.failed_auto_learning()
+        self.memory.configure(self.owner, self.recipient, False)
+        self.memory.configure(self.owner, self.recipient, True, learn_future=True)
+        for action in ("resume", "resume"):
+            self.memory.control_learning(self.owner, self.recipient, action)
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        with self.app.test_client() as client:
+            res = client.post("/live/v2/settings/business-memory/backfill", headers=headers,
+                              json={"recipient_id": self.recipient, "meeting_ids": [mid]})
+            self.assertEqual(res.status_code, 409)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        self.learning_api(mid, old_token, status=409)
+        receipt = self.learning_api(mid)
+        self.assertEqual(receipt["state"], "outcome_unknown")
+        new_token = receipt["retry_token"]
+        self.assertNotEqual(old_token, new_token)
+        self.assertEqual(self.learning_api(mid, new_token)["state"], "queued")
+        self.learning_api(mid, new_token, status=409)
+        self.drain()
+        self.assertEqual(self.learning_api(mid)["state"], "done")
+        self.assertEqual(len(self.model.calls), 1)
+
+    def test_new_settings_never_rebind_a_confirmed_retry_waiting_for_meeting_end(self):
+        mid, _, token = self.failed_auto_learning()
+        live = self.wb.create(self.owner, NewMeeting(title="合成等待", data_scope="synthetic"))["id"]
+        self.assertEqual(self.learning_api(mid, token)["state"], "waiting_live")
+        self.memory.configure(self.owner, self.recipient, True, realtime=True, learn_future=True)
+        self.wb.control(self.owner, live, "end")
+        self.memory.control_learning(self.owner, self.recipient, "resume")
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        self.learning_api(mid, token, status=409)
+        state = self.learning_api(mid)
+        self.assertEqual(state["state"], "outcome_unknown")
+        self.assertTrue(state["authorization_changed"])
+        self.assertIn("retry_token", state)
+
+    def test_revised_basis_does_not_inherit_a_queued_retry_confirmation(self):
+        mid, _, token = self.failed_auto_learning()
+        self.assertEqual(self.learning_api(mid, token)["state"], "queued")
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
+            self.wb._save(db, meeting)
+            self.memory.schedule(db, meeting)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        self.learning_api(mid, token, status=409)
+        state = self.learning_api(mid)
+        self.assertTrue(state["source_changed"])
+        self.assertNotIn("retry_token", state)
+
+    def test_first_backfill_remains_one_job_under_repeat_submission(self):
+        mid = self.meeting([OPENING])
+        self.memory.backfill(self.owner, self.recipient, [mid, mid])
+        self.memory.backfill(self.owner, self.recipient, [mid])
+        self.drain()
+        self.assertEqual(self.learning_api(mid)["state"], "done")
+        self.assertEqual(len(self.model.calls), 1)
+
     def test_single_meeting_retry_does_not_unpause_or_reauthorize(self):
         mid, _, token = self.failed_auto_learning()
         self.memory.control_learning(self.owner, self.recipient, "pause")
@@ -736,7 +798,12 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         with self.assertRaises(LiveError):
             self.memory.check_work(self.agent, leased, self.recipient)
         self.assertEqual(self.model.calls, [])
-        self.memory.backfill(self.owner, self.recipient, [mid])
+        with self.assertRaisesRegex(LiveError, "确认重发"):
+            self.memory.backfill(self.owner, self.recipient, [mid])
+        receipt = self.learning_api(mid)
+        self.assertEqual(receipt["state"], "outcome_unknown")
+        self.assertFalse(receipt["uses_archive"])
+        self.assertEqual(self.learning_api(mid, receipt["retry_token"])["state"], "queued")
         self.drain()
         self.assertEqual([row["text"] for row in self.rows()], [OPENING])
 
