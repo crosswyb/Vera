@@ -64,6 +64,11 @@ class BusinessMemoryLearningControl(Contract):
     action: Literal["pause", "resume", "stop"]
 
 
+class MeetingLearningRetry(Contract):
+    confirm_resend: bool
+    retry_token: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
 class BusinessMemoryExclusion(Contract):
     excluded: bool
 
@@ -322,6 +327,20 @@ def register_workbench(app, store):
             require(settings.current.model.enabled and settings.current.model.configured,
                     "请先配置并启用文字模型", 409)
         return recipient
+
+    @app.get("/live/v2/meetings/<mid>/memory-learning")
+    def workbench_meeting_learning(mid):
+        settings_owner()
+        with settings.lock:
+            return jsonify(wb.business_memory.meeting_learning(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/memory-learning/retry")
+    def workbench_retry_meeting_learning(mid):
+        settings_owner()
+        value = body(MeetingLearningRetry)
+        require(value.confirm_resend, "请先确认本次重新发送的范围和接收方", 400)
+        with settings.lock:
+            return jsonify(wb.business_memory.retry_meeting_learning(g.member, mid, value.retry_token))
 
     @app.get("/live/v2/settings/business-memory")
     def workbench_business_memory():

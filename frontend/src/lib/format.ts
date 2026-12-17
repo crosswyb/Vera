@@ -358,6 +358,11 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
       : '上次生成因授权变更而停止。'
   }
   if (summary.failure_reason) return summary.failure_reason
+  if (summary.state === 'completed' && (summary.error_code || summary.error)) {
+    return (summary.error_code || summary.error) === 'outcome_unknown'
+      ? '本次纪要更新结果未确认，已保留原纪要。'
+      : '本次纪要更新失败，已保留原纪要。'
+  }
   const code = summary.error_code || summary.error
   const map: Record<string, string> = {
     context_changed: '生成期间会议材料有变，未采用本次结果。',
@@ -445,7 +450,7 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
     return { label, message: failure, action: pending || meeting.state !== 'ended' ? null : 'regenerate' } as const
   }
   return {
-    label: stopped && existing ? '已保留原纪要' : summaryStateLabel(state),
+    label: (stopped || failure) && existing ? '已保留原纪要' : summaryStateLabel(state),
     message: stopped ? (failure || '上次生成已停止。') + '请手动重试，系统不会自动重新发送。' : failure,
     action: meeting.state !== 'ended' || pending ? null : stopped ? 'retry' : 'generate',
   } as const

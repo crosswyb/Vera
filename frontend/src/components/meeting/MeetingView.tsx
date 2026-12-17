@@ -28,6 +28,7 @@ import { projectMeetingSearch } from './questionPresentation'
 import { MeetingSearchPane, type SearchFilterKind } from './MeetingSearchPane'
 import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
+import { MeetingLearning } from './MeetingLearning'
 import { SummaryAction } from './SummaryAction'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
@@ -807,6 +808,18 @@ export function MeetingView(props: MeetingViewProps) {
 
       {/* Conditional status notices */}
       <div className="px-5 space-y-2 empty:hidden pt-2.5 shrink-0">
+        {isEnded && isOwner && props.localApi && snapshot.capabilities?.memory_learning_quality_trial && (
+          <MeetingLearning
+            key={JSON.stringify([
+              meeting.id, props.authGeneration, snapshot.capabilities.model_consent?.recipient_id,
+              snapshot.capabilities.model_enabled, meeting.permissions?.model, meeting.permissions?.model_recipient_changed,
+              meeting.summary?.state, meeting.summary?.generation, meeting.base_files?.summary?.hash,
+              snapshot.transcript_page?.revision_epoch,
+            ])}
+            api={props.localApi}
+            meetingId={meeting.id}
+          />
+        )}
         {isEnded && props.backgroundLiveMeeting && (
           <div
             id="background-live-banner"

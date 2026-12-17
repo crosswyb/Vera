@@ -61,6 +61,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         app = create_app(root / "test.sqlite", {"TESTING": True, "WORKBENCH_ROOT": root / "meetings",
                          "WORKBENCH_SETTINGS_PATH": root / "providers.json",
                          "WORKBENCH_CAPABILITIES": {"memory_learning_quality_trial": True}})
+        self.app = app
         self.wb = app.extensions["workbench"]
         self.store = self.wb.store
         self.store.seed(fixture=True)
@@ -119,6 +120,204 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             job = self.store._get(db, "wb_business_memory_job", self.owner["project_id"] + ":" + mid)
         self.assertEqual(job["status"], "done")
         return job["review_diagnostics"]
+
+    def learning_api(self, mid, token=None, *, status=200, role="owner"):
+        path = f"/live/v2/meetings/{mid}/memory-learning"
+        headers = {"Authorization": "Bearer fixture-owner-0" if role == "owner" else "Bearer fixture-member-1"}
+        with self.app.test_client() as client:
+            result = (client.get(path, headers=headers) if token is None else
+                      client.post(path + "/retry", headers=headers, json={"retry_token": token, "confirm_resend": True}))
+        self.assertEqual(result.status_code, status, result.get_data(as_text=True))
+        return result.get_json()
+
+    def failed_auto_learning(self):
+        self.memory.configure(self.owner, self.recipient, True, learn_future=True)
+        mid = self.wb.create(self.owner, NewMeeting(title="合成归档", data_scope="synthetic"))["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text=OPENING))
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting.update(state="ended", ended_at=time.time(),
+                           summary={"state": "completed", "result": {"overview": "已有纪要"}})
+            self.wb._save(db, meeting)
+            self.memory.schedule(db, meeting)
+            key = self.owner["project_id"] + ":" + mid
+            job = self.store._get(db, "wb_business_memory_job", key)
+            job["after"] = 0
+            self.store._put(db, "wb_business_memory_job", key, job)
+        self.assertEqual(self.learning_api(mid), {"state": "queued"})
+        work = self.memory.claim(self.agent, self.recipient)
+        self.assertEqual(self.learning_api(mid)["state"], "preparing")
+        self.memory.check_work(self.agent, work, self.recipient, dispatch=True, request_stage="direct_extract")
+        self.assertEqual(self.learning_api(mid)["state"], "running")
+        self.memory.finish(self.agent, work, self.recipient, error="outcome_unknown")
+        self.assertIsNone(self.tick())
+        failed = self.learning_api(mid)
+        self.assertEqual(failed["state"], "outcome_unknown")
+        self.assertEqual(set(failed), {"state", "retry_token", "recipient_name", "recipient_interface", "uses_archive"})
+        return mid, work, failed["retry_token"]
+
+    def test_single_meeting_retry_only_offers_sanitized_interface_and_requires_explicit_confirmation(self):
+        mid, _, token = self.failed_auto_learning()
+        current = self.wb.meeting_ask.current_recipient()
+        for address, display in (
+            ("https://demo:secret@gateway.invalid:8443/t/PRIVATE?q=hidden#frag",
+             "https://gateway.invalid:8443（自定义路径已隐藏）"),
+            ("https://gateway.invalid/v1?param=example#private", "https://gateway.invalid/v1"),
+            ("http://[::1]:3400", "http://[::1]:3400"),
+        ):
+            with self.subTest(display=display), patch.object(
+                    self.wb.meeting_ask, "_recipient", return_value={**current, "base_url": address}):
+                receipt = self.learning_api(mid)
+                self.assertEqual(receipt["recipient_interface"], display)
+                self.assertNotIn("secret", str(receipt))
+                self.assertNotIn("PRIVATE", str(receipt))
+                self.learning_api(mid, token, status=409)
+        path = f"/live/v2/meetings/{mid}/memory-learning/retry"
+        with self.app.test_client() as client:
+            for extra in ({}, {"confirm_resend": False}, {"confirm_resend": 1}):
+                result = client.post(path, headers={"Authorization": "Bearer fixture-owner-0"},
+                                     json={"retry_token": token, **extra})
+                self.assertEqual(result.status_code, 400)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.learning_api(mid)["retry_token"], token)
+
+    def test_single_meeting_completed_and_empty_receipts_become_historical_after_source_change(self):
+        for entries in (True, False):
+            with self.subTest(entries=entries):
+                mid = self.meeting([OPENING])
+                self.model_reply = self.default_reply if entries else lambda _: {"entries": []}
+                self.drain()
+                self.assertEqual(self.learning_api(mid)["state"], "done" if entries else "empty")
+                with self.store.transaction() as db:
+                    meeting = self.store._get(db, "wb_meeting", mid)
+                    meeting["transcript_revision_epoch"] = 5
+                    self.wb._save(db, meeting)
+                self.assertEqual(self.learning_api(mid), {"state": "historical", "published": int(entries)})
+
+    def test_single_meeting_retry_publishes_once_retains_failure_and_never_replaces_summary(self):
+        mid, old, token = self.failed_auto_learning()
+        self.learning_api(mid, role="member", status=403)
+        self.learning_api(mid, token, role="member", status=403)
+        live = self.wb.create(self.owner, NewMeeting(title="另一场", data_scope="synthetic"))["id"]
+        self.learning_api(live, token, status=409)
+        self.assertEqual(self.learning_api(mid, token)["state"], "waiting_live")
+        self.assertIsNone(self.tick())
+        self.learning_api(mid, token, status=409)
+        self.wb.control(self.owner, live, "end")
+        self.assertEqual(self.learning_api(mid)["state"], "queued")
+        # A second failure of exactly the same kind must invalidate the first retry receipt.
+        again = self.memory.claim(self.agent, self.recipient)
+        self.memory.check_work(self.agent, again, self.recipient, dispatch=True)
+        self.memory.finish(self.agent, again, self.recipient, error="outcome_unknown")
+        self.learning_api(mid, token, status=409)
+        second = self.learning_api(mid)["retry_token"]
+        self.assertNotEqual(second, token)
+        self.learning_api(mid, second)
+        self.assertFalse(self.memory.finish(self.agent, old, self.recipient, error="request_failed"))
+        with patch.object(self.memory, "finish", wraps=self.memory.finish) as finish:
+            self.drain()
+        self.assertEqual(finish.call_count, 1)
+        self.assertFalse(self.memory.finish(*finish.call_args.args, **finish.call_args.kwargs))
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual([row["text"] for row in self.rows()], [OPENING])
+        self.assertEqual(self.learning_api(mid), {"state": "done", "published": 1,
+                                                  "initial_failure": "outcome_unknown"})
+        self.learning_api(mid, second, status=409)
+        self.assertFalse(self.memory.finish(self.agent, again, self.recipient, error="outcome_unknown"))
+        self.assertIsNone(self.tick())
+        self.assertEqual(len(self.model.calls), 1)
+        with self.store.read_transaction() as db:
+            meeting = self.wb._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
+            self.assertEqual(meeting["summary"]["state"], "completed")
+            self.assertEqual(meeting["summary"]["result"], {"overview": "已有纪要"})
+
+    def test_single_meeting_retry_concurrent_confirmations_and_expired_dispatch(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        mid, _, token = self.failed_auto_learning()
+        path = f"/live/v2/meetings/{mid}/memory-learning/retry"
+
+        def attempt(_):
+            with self.app.test_client() as client:
+                return client.post(path, json={"retry_token": token, "confirm_resend": True},
+                                   headers={"Authorization": "Bearer fixture-owner-0"}).status_code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            self.assertEqual(sorted(pool.map(attempt, range(2))), [200, 409])
+        work = self.memory.claim(self.agent, self.recipient)
+        self.memory.check_work(self.agent, work, self.recipient, dispatch=True)
+        key = self.owner["project_id"] + ":" + mid
+        with self.store.transaction() as db:
+            job = self.store._get(db, "wb_business_memory_job", key)
+            job["deadline"] = 0
+            self.store._put(db, "wb_business_memory_job", key, job)
+        expired = self.learning_api(mid)
+        self.assertEqual(expired["state"], "outcome_unknown")
+        self.assertNotIn("retry_token", expired)
+        self.assertIsNone(self.tick())
+        self.assertIn("retry_token", self.learning_api(mid))
+        self.assertEqual(self.model.calls, [])
+
+    def test_single_meeting_retry_does_not_unpause_or_reauthorize(self):
+        mid, _, token = self.failed_auto_learning()
+        self.memory.control_learning(self.owner, self.recipient, "pause")
+        self.assertNotIn("retry_token", self.learning_api(mid))
+        self.learning_api(mid, token, status=409)
+        with self.store.read_transaction() as db:
+            self.assertTrue(self.memory._config(db, self.owner["project_id"])["learning_paused"])
+        self.memory.control_learning(self.owner, self.recipient, "resume")
+        self.memory.exclude(self.owner, mid, True)
+        self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+        self.learning_api(mid, token, status=409)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+
+    def test_single_meeting_retry_revoked_while_waiting_never_dispatches(self):
+        mid, _, token = self.failed_auto_learning()
+        live = self.wb.create(self.owner, NewMeeting(title="合成等待", data_scope="synthetic"))["id"]
+        self.assertEqual(self.learning_api(mid, token)["state"], "waiting_live")
+        self.memory.exclude(self.owner, mid, True)
+        self.wb.control(self.owner, live, "end")
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+        self.assertEqual(self.model.calls, [])
+
+    def test_single_meeting_retry_changed_service_while_waiting_never_dispatches(self):
+        mid, _, token = self.failed_auto_learning()
+        live = self.wb.create(self.owner, NewMeeting(title="合成等待", data_scope="synthetic"))["id"]
+        self.assertEqual(self.learning_api(mid, token)["state"], "waiting_live")
+        settings = self.wb.provider_settings
+        original = settings.current
+        new_model = original.model.model_copy(update={"name": "other-loopback-service"})
+        settings.current = original.model_copy(update={"model": new_model})
+        self.wb.meeting_ask.sync_recipient()
+        self.wb.control(self.owner, live, "end")
+        other = self.wb.meeting_ask.current_recipient()["recipient_id"]
+        self.assertNotEqual(self.recipient, other)
+        self.assertIsNone(self.memory.claim(self.agent, other))
+        self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+        settings.current = original
+        self.wb.meeting_ask.sync_recipient()
+        self.assertFalse(self.runtime._tick_learning())
+        self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+        self.assertEqual(self.model.calls, [])
+
+    def test_single_meeting_retry_rejects_changed_recipient_snapshot_and_other_meeting(self):
+        mid, _, token = self.failed_auto_learning()
+        another, _, other_token = self.failed_auto_learning()
+        self.learning_api(another, token, status=409)
+        self.learning_api(mid, other_token, status=409)
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            meeting["transcript_revision_epoch"] = 5
+            self.wb._save(db, meeting)
+        self.learning_api(mid, token, status=409)
+        self.assertNotIn("retry_token", self.learning_api(mid))
+        with patch.object(self.wb.meeting_ask, "_recipient", return_value={"recipient_id": "a" * 64}):
+            self.learning_api(another, other_token, status=409)
+            self.assertEqual(self.learning_api(another), {"state": "unauthorized"})
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
 
     def test_learning_normalizes_rewritten_subject_to_the_quoted_project(self):
         quote = LearningQuote(id=1, quote="星桥项目的交付流程确认先做归档，再做校验。")
@@ -320,6 +519,7 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
                 with self.store.transaction() as db:
                     job = self.store._get(db, "wb_business_memory_job", self.owner["project_id"] + ":" + mid)
                 self.assertEqual((job["status"], job["error"]), ("failed", reason))
+                self.assertEqual(self.learning_api(mid)["state"], "failed")
                 self.assertEqual(self.rows(), [])
 
     def test_publication_reports_unsupported_date_separately(self):
@@ -342,12 +542,14 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             return next(row["can_relearn"] for row in self.memory.settings(self.owner, self.recipient)["sources"]
                         if row["meeting_id"] == mid)
 
+        self.assertEqual(self.learning_api(mid), {"state": "empty"})
         self.assertFalse(can_relearn())
         key = self.owner["project_id"] + ":" + mid
         with self.store.transaction() as db:
             old = self.store._get(db, "wb_business_memory_job", key)
             old["review_diagnostics"].pop("collection")
             self.store._put(db, "wb_business_memory_job", key, old)
+        self.assertEqual(self.learning_api(mid), {"state": "unknown"})
         self.assertTrue(can_relearn())
         self.assertIsNone(self.tick())
         self.model_reply = self.default_reply

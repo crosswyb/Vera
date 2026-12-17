@@ -531,6 +531,121 @@ describe('meeting model consent', () => {
     expect(screen.queryByText(/未自动重试/)).not.toBeInTheDocument()
   })
 
+  it('requires separate confirmation before retrying only this meeting and retains its prior summary', async () => {
+    const path = '/live/v2/meetings/ended/memory-learning'
+    const api = vi.fn()
+      .mockResolvedValueOnce({ state: 'outcome_unknown', retry_token: 'a'.repeat(64), recipient_name: '合成服务', recipient_interface: 'https://gateway.invalid:8443（自定义路径已隐藏）', uses_archive: true })
+      .mockResolvedValueOnce({ state: 'done', published: 1, initial_failure: 'outcome_unknown' })
+    const props = buildMeetingViewProps({
+      meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real',
+        summary: { state: 'completed', error: 'outcome_unknown' },
+        permissions: { model: true, model_recipient: a.recipient_id, search: false, auto_search: false } },
+      capabilities: { model_consent: a, model_enabled: true, memory_learning_quality_trial: true },
+      segments: [], questions: [], documents: [],
+    }, null, { localApi: api, meetingTab: 'summary', summaryContent: '合成纪要正文' })
+    const view = render(<MeetingView {...props} />)
+    fireEvent.click(await screen.findByRole('button', { name: '重试本场学习' }))
+    expect(screen.getByText(/本次纪要更新结果未确认/)).toBeVisible()
+    expect(screen.getByText('合成纪要正文')).toBeVisible()
+    expect(screen.getByText(/将重新向.*合成服务.*发送本场日期、已授权的转写、纪要线索、人工修订和查证引文/)).toBeVisible()
+    expect(screen.getByText(/gateway.invalid:8443（自定义路径已隐藏）/)).toBeVisible()
+    const agree = screen.getByRole('checkbox', { name: /我同意向上述接口/ })
+    const firstConfirm = screen.getByRole('button', { name: '确认重试' })
+    expect(firstConfirm).toBeDisabled()
+    fireEvent.click(firstConfirm)
+    fireEvent.click(agree)
+    expect(firstConfirm).toBeEnabled()
+    fireEvent.click(agree)
+    expect(firstConfirm).toBeDisabled()
+    fireEvent.click(agree)
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][0]).toBe(path)
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(api).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '重试本场学习' }))
+    const confirm = screen.getByRole('button', { name: '确认重试' })
+    expect(confirm).toBeDisabled()
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意向上述接口/ }))
+    fireEvent.click(confirm)
+    fireEvent.click(confirm)
+    expect(await screen.findByText(/本轮关联 1 条记忆/)).toBeVisible()
+    expect(screen.getByText(/首次自动学习结果未确认/)).toBeVisible()
+    expect(api).toHaveBeenCalledTimes(2)
+    expect(api.mock.calls[1][0]).toBe(path + '/retry')
+    expect(api.mock.calls[1][1].body).toEqual({ retry_token: 'a'.repeat(64), confirm_resend: true })
+    expect(props.onRegenerateSummary).not.toHaveBeenCalled()
+    view.rerender(<MeetingView {...props} isOwner={false} />)
+    expect(screen.queryByText(/本轮关联 1 条记忆/)).toBeNull()
+  })
+
+  it('refreshes terminal learning on revision changes, not heartbeats, and resets agreement on recipient change', async () => {
+    const failure = { state: 'failed', retry_token: 'e'.repeat(64), recipient_name: '合成服务',
+      recipient_interface: 'https://first.invalid', uses_archive: false }
+    const api = vi.fn().mockResolvedValueOnce({ state: 'done', published: 2 })
+      .mockResolvedValueOnce({ state: 'historical', published: 2 })
+      .mockResolvedValueOnce(failure)
+      .mockResolvedValueOnce({ ...failure, retry_token: 'f'.repeat(64), recipient_interface: 'https://second.invalid' })
+    const make = (hash: string, recipient = a) => buildMeetingViewProps({
+      meeting: { id: 'first', title: '示例', state: 'ended', data_scope: 'real', base_files: { summary: { hash } } },
+      capabilities: { model_consent: recipient, model_enabled: true, memory_learning_quality_trial: true },
+      segments: [], questions: [], documents: [],
+    }, null, { localApi: api })
+    const view = render(<MeetingView {...make('old')} />)
+    expect(await screen.findByText(/本轮关联 2 条记忆/)).toBeVisible()
+    view.rerender(<MeetingView {...make('changed')} />)
+    expect(await screen.findByText(/旧版曾关联 2 条记忆.*依据已变化/)).toBeVisible()
+    expect(screen.queryByText('重试本场学习')).toBeNull()
+    view.rerender(<MeetingView {...make('new')} />)
+    fireEvent.click(await screen.findByText('重试本场学习'))
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意向上述接口/ }))
+    view.rerender(<MeetingView {...make('new')} nowMs={12345} />)
+    expect(screen.getByText('确认重试')).toBeEnabled()
+    expect(api).toHaveBeenCalledTimes(3)
+    view.rerender(<MeetingView {...make('new', b)} />)
+    fireEvent.click(await screen.findByText('重试本场学习'))
+    expect(screen.getByText('确认重试')).toBeDisabled()
+    expect(screen.getByText(/second.invalid.*发送本场日期、已授权的转写/)).toBeVisible()
+    expect(screen.queryByText(/纪要线索、人工修订和查证引文/)).toBeNull()
+    expect(api.mock.calls.every(([url]) => !url.endsWith('/retry'))).toBe(true)
+  })
+
+  it('drops a late meeting learning receipt and never posts after switching meetings', async () => {
+    let resolve!: (value: unknown) => void
+    const api = vi.fn().mockImplementationOnce(() => new Promise(r => { resolve = r }))
+      .mockResolvedValueOnce({ state: 'empty' })
+    const make = (id: string) => buildMeetingViewProps({
+      meeting: { id, title: '示例', state: 'ended', data_scope: 'real' },
+      capabilities: { memory_learning_quality_trial: true }, segments: [], questions: [], documents: [],
+    }, null, { localApi: api })
+    const view = render(<MeetingView {...make('first')} />)
+    view.rerender(<MeetingView {...make('second')} />)
+    resolve({ state: 'failed', retry_token: 'b'.repeat(64), recipient_name: '旧服务' })
+    expect(await screen.findByText(/已完成，本轮未关联记忆/)).toBeVisible()
+    expect(screen.queryByText('重试本场学习')).toBeNull()
+    expect(api).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not repeat an unconfirmed learning submission and refreshes the current grant first', async () => {
+    const api = vi.fn()
+      .mockResolvedValueOnce({ state: 'failed', retry_token: 'c'.repeat(64), recipient_name: '合成服务', recipient_interface: 'https://second.invalid', uses_archive: false })
+      .mockRejectedValueOnce(new Error('reply lost'))
+      .mockResolvedValueOnce({ state: 'unauthorized' })
+    const props = buildMeetingViewProps({
+      meeting: { id: 'first', title: '示例', state: 'ended', data_scope: 'real' },
+      capabilities: { memory_learning_quality_trial: true }, segments: [], questions: [], documents: [],
+    }, null, { localApi: api })
+    render(<MeetingView {...props} />)
+    fireEvent.click(await screen.findByText('重试本场学习'))
+    fireEvent.click(screen.getByRole('checkbox', { name: /我同意向上述接口/ }))
+    fireEvent.click(screen.getByText('确认重试'))
+    expect(await screen.findByText(/重试是否提交未确认/)).toBeVisible()
+    expect(screen.queryByText('确认重试')).toBeNull()
+    fireEvent.click(screen.getByText('刷新学习状态'))
+    expect(await screen.findByText(/未获当前学习授权/)).toBeVisible()
+    expect(screen.queryByText('重试本场学习')).toBeNull()
+    expect(api.mock.calls.filter(([url]) => url.endsWith('/retry'))).toHaveLength(1)
+  })
+
   it('keeps an existing summary readable after an interrupted update and never assumes a missing receipt', () => {
     const props = buildMeetingViewProps({
       meeting: { id: 'ended', title: '示例', state: 'ended', data_scope: 'real',
@@ -3785,6 +3900,7 @@ describe('Build 77 exception-path regressions', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
     await waitFor(() => expect(putPayloads).toHaveLength(1))
     expect(putPayloads[0]).toMatchObject({ enabled: true, learn_future: true })
+    expect(await screen.findByText('排队中：系统自动暂停会议')).toBeVisible()
   })
 
   it.each([

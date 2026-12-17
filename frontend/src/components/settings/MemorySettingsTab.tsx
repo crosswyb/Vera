@@ -302,7 +302,8 @@ export function MemorySettingsTab({
     ) || s.partial || Boolean(s.error),
   )
   const activeSourceJob =
-    sourceJobs.find((s) => ['running', 'processing', 'queued'].includes(s.status || s.state || '')) ??
+    sourceJobs.find((s) => ['running', 'processing'].includes(s.status || s.state || '')) ??
+    sourceJobs.find((s) => (s.status || s.state) === 'queued') ??
     sourceJobs.find((s) => (s.status || s.state) === 'paused' && canResumePausedJob(s, snap)) ??
     sourceJobs.find((s) => (s.status || s.state) === 'paused')
   const isActiveJobPaused = Boolean(
@@ -329,7 +330,7 @@ export function MemorySettingsTab({
             : isMemoryDisabledPause
               ? `业务记忆已停用，任务已暂停：${activeSourceJob.title}`
               : `自动学习已关闭，任务已暂停：${activeSourceJob.title}`
-          : `正在学习：${activeSourceJob.title}`,
+          : `${formatLearningJobStatus(activeSourceJob.status || activeSourceJob.state)}：${activeSourceJob.title}`,
         meeting_title: activeSourceJob.title,
         current: activeSourceJob.review_completed ?? 0,
         total: (activeSourceJob.review_completed ?? 0) + (activeSourceJob.review_pending ?? 0),
