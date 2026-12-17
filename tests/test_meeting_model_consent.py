@@ -734,9 +734,25 @@ class MeetingModelConsent(unittest.TestCase):
         self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary")["content"], old)
         self.assertEqual(self.snapshot()["summary"]["result"]["topics"][0]["text"], "合成纪要正文")
 
-    def test_disconnect_retry_does_not_follow_changed_settings(self):
+    def test_summary_review_unknown_does_not_replay_completed_map(self):
+        # Normal map finishes; no terminal receipt for the review. The worker
+        # must leave the attempt stopped rather than submitting the map again.
+        self.send.side_effect = [self.completion(), requests.exceptions.ReadTimeout()]
         work = self.summary()
-        self.runtime.SUMMARY_NETWORK_RETRY_DELAY = 0
+        self.runtime._summarize(self.agent, work)
+        self.assertEqual(self.send.call_count, 2)
+        payloads = [json.loads(c.args[0].body) for c in self.send.call_args_list]
+        self.assertIn("segments", json.loads(payloads[0]["messages"][-1]["content"]))
+        self.assertIn("chunk_notes", json.loads(payloads[1]["messages"][-1]["content"]))
+        summary = self.snapshot()["summary"]
+        self.assertEqual(summary["state"], "outcome_unknown")
+        self.assertEqual(summary["attempt"]["dispatch"], "unknown")
+        self.assertEqual(summary["attempt"]["request_no"], 2)
+        self.assertFalse(summary["attempt"]["accepted"])
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_disconnect_does_not_follow_changed_settings(self):
+        work = self.summary()
         def disconnect(*_a, **_k):
             self.change()
             raise OutcomeUnknown(diagnostic={"transport_phase": "connecting", "code": "connect_timeout"})

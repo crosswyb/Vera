@@ -582,7 +582,7 @@ describe('meeting model consent', () => {
     const props = buildMeetingViewProps(snapshot, null, { meetingTab, summaryContent: '保留人工修订' })
     const view = render(<MeetingView {...props} />)
     expect(screen.getByText('更新结果未知，保留原纪要')).toBeVisible()
-    expect(screen.getByText('本次更新结果未确认，已停止继续尝试。')).toBeVisible()
+    expect(screen.getByText('本次更新结果未确认，已停止继续尝试。重新生成会再次请求模型，可能重复计费。')).toBeVisible()
     expect(screen.queryByText(/未自动重试/)).not.toBeInTheDocument()
     if (meetingTab === 'summary') expect(screen.getByText('保留人工修订')).toBeVisible()
     expect(props.onRegenerateSummary).not.toHaveBeenCalled()
@@ -593,7 +593,7 @@ describe('meeting model consent', () => {
     } } }
     view.rerender(<MeetingView {...props} snapshot={first} summaryContent="" />)
     expect(screen.getAllByText('生成结果未知').length).toBeGreaterThan(0)
-    expect(screen.getByText('本次生成结果未确认，已停止继续尝试。')).toBeVisible()
+    expect(screen.getByText('本次生成结果未确认，已停止继续尝试。重新生成会再次请求模型，可能重复计费。')).toBeVisible()
     expect(screen.queryByText(/未自动重试/)).not.toBeInTheDocument()
   })
 

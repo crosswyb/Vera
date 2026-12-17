@@ -129,7 +129,7 @@ class MeetingArchiveTest(unittest.TestCase):
         work = self.wb.summary_work(self.agent)
         self.wb.finish_summary(self.agent, work, error="outcome_unknown")
         content = self.wb.meeting_file(self.owner, self.mid, "summary")["content"]
-        self.assertIn("本次生成结果未确认，已停止继续尝试。可在应用中手动重试。", content)
+        self.assertIn("本次生成结果未确认，已停止继续尝试。如手动重新生成，会再次请求模型，可能重复计费。", content)
         self.assertNotIn("未自动重复调用", content)
         self.assertIsNone(self.wb.summary_work(self.agent))
         self.wb.retry_summary(self.owner, self.mid)
@@ -205,6 +205,28 @@ class MeetingArchiveTest(unittest.TestCase):
         self.wb.summary_work(self.agent); self.wb.recover()
         self.assertIsNone(self.wb.summary_work(self.agent))
         self.assertIn("已停止继续尝试", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+
+    def test_legacy_running_summary_without_receipt_stays_unknown_until_owner_retry(self):
+        self.wb.utterance(self.owner, self.mid, Utterance(text="合成旧版会议：由验收人确定日期。"))
+        self.wb.control(self.owner, self.mid, "end")
+        self.wb.summary_work(self.agent)
+        with self.wb.store.transaction() as db:
+            meeting = self.wb._meeting(db, self.owner, self.mid, True)
+            meeting["summary"].pop("attempt")
+            self.wb._save(db, meeting)
+
+        self.wb.recover()
+        self.wb.archive_meeting(self.mid)
+        self.assertIsNone(self.wb.summary_work(self.agent))
+        recovered = self.summary_snapshot()
+        self.assertEqual(recovered["state"], "outcome_unknown")
+        self.assertEqual(recovered["attempt"]["file_state"], "unknown")
+        self.assertNotIn("request_no", recovered["attempt"])
+        self.assertNotIn("dispatch", recovered["attempt"])
+        manual = self.client.post(f"/live/v2/meetings/{self.mid}/summary",
+                                  json={"regenerate": True}, headers=self.owner_headers)
+        self.assertEqual(manual.status_code, 200)
+        self.assertEqual(self.wb.summary_work(self.agent)["meeting"]["summary"]["attempt"]["trigger"], "manual")
 
     def test_late_correction_regenerates_transcript_and_fences_old_summary(self):
         self.wb.audio(self.agent, self.mid, self.event())

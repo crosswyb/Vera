@@ -1320,7 +1320,6 @@ def local_save_failure():
 
 
 class WorkbenchRuntime:
-    SUMMARY_NETWORK_RETRY_DELAY = 2.0
 
     def __init__(self, workbench, model=None, researcher=None):
         self.wb = workbench
@@ -2050,17 +2049,6 @@ class WorkbenchRuntime:
                 if a.kind in {"candidate", "create_question"} and a.evidence_need == "internal"
                 and a.grounding_quote_id not in anchor_ids and a.grounding_quote not in anchors][:remaining]
 
-    @staticmethod
-    def _is_retryable_summary_disconnect(exc):
-        if not isinstance(exc, OutcomeUnknown):
-            return False
-        diag = getattr(exc, "diagnostic", None)
-        if not isinstance(diag, dict) or diag.get("http_status") is not None:
-            return False
-        return (diag.get("transport_phase") in {"waiting_response", "connecting", "tls_handshake", "resolving"}
-                and diag.get("code") in {"connection_error", "connection_interrupted", "connect_timeout",
-                                         "tls_handshake_timeout", "dns_error"})
-
     def _summarize(self, actor, work, model=None):
         if self.stop_event.is_set():
             return
@@ -2080,19 +2068,11 @@ class WorkbenchRuntime:
             guarded = {**work, "before_request": authorize,
                        "before_dispatch": lambda: authorize("unknown"),
                        "on_response": lambda: authorize("dispatched")}
-            result = None
-            for attempt in range(2):
-                authorize()
-                try:
-                    result = service.summarize(guarded)
-                    break
-                except OutcomeUnknown as exc:
-                    if attempt == 0 and self._is_retryable_summary_disconnect(exc) and not self.stop_event.is_set():
-                        self.stop_event.wait(self.SUMMARY_NETWORK_RETRY_DELAY)
-                        if self.stop_event.is_set():
-                            return
-                        continue
-                    raise
+            # A run may contain several paid requests. Losing any response does
+            # not prove that this request or an earlier batch was never processed.
+            # Without a resumable checkpoint, only an owner may start a new run.
+            authorize()
+            result = service.summarize(guarded)
             if not self.stop_event.is_set():
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)

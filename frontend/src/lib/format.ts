@@ -357,20 +357,18 @@ export function summaryFailureReason(summary?: MeetingRecord['summary']): string
       ? '上次更新因授权变更而停止，已保留原纪要。'
       : '上次生成因授权变更而停止。'
   }
-  if (summary.failure_reason) return summary.failure_reason
-  if (summary.state === 'completed' && (summary.error_code || summary.error)) {
-    return (summary.error_code || summary.error) === 'outcome_unknown'
-      ? '本次纪要更新结果未确认，已保留原纪要。'
-      : '本次纪要更新失败，已保留原纪要。'
-  }
   const code = summary.error_code || summary.error
+  if (summary.state === 'outcome_unknown' || code === 'outcome_unknown') {
+    const status = summary.state === 'completed' ? '本次纪要更新结果未确认，已保留原纪要。'
+      : `${summary.has_result ? '本次更新' : '本次生成'}结果未确认，已停止继续尝试。`
+    return status + '重新生成会再次请求模型，可能重复计费。'
+  }
+  if (summary.failure_reason) return summary.failure_reason
+  if (summary.state === 'completed' && code) return '本次纪要更新失败，已保留原纪要。'
   const map: Record<string, string> = {
     context_changed: '生成期间会议材料有变，未采用本次结果。',
     draft_changed: '生成期间纪要已修订，未采用本次结果。',
     save_failed: '新稿未通过本地保存核验，未切换版本。',
-    outcome_unknown: summary.has_result
-      ? '本次更新结果未确认，已停止继续尝试。'
-      : '本次生成结果未确认，已停止继续尝试。',
     model_contract_invalid: '新稿格式或依据未通过核验。',
     model_disabled: '文字模型未启用，无法生成纪要。',
     permission_denied: '本场会议未授权发送转写到文字模型。',

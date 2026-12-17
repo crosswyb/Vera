@@ -917,7 +917,7 @@ class Build70EvalFixesTest(unittest.TestCase):
         self.assertEqual(len([u for u in urls if "bedrock" in u]), 1)
         self.assertTrue(any("github.com" in u for u in urls))
 
-    def test_v13_summary_enables_stream_and_retries_once_on_waiting_response_disconnect(self):
+    def test_summary_streaming_and_unknown_result_requires_new_owner_attempt(self):
         from live.workbench_runtime import OutcomeUnknown, WorkbenchRuntime
 
         class _FakeResponse:
@@ -957,7 +957,7 @@ class Build70EvalFixesTest(unittest.TestCase):
             wb = app.extensions["workbench"]
             members = wb.store.seed(fixture=True)["members"]
             owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
-            # The retry stub has the same explicit receiver as the granted meeting.
+            # The synthetic service has the same recipient as the authorized meeting.
             wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": model.config})
             wb.meeting_ask.sync_recipient()
             mid = wb.create(owner, NewMeeting(
@@ -978,9 +978,18 @@ class Build70EvalFixesTest(unittest.TestCase):
             stub_model = Mock(spec=TextModel, config=model.config)
             stub_model.summarize.side_effect = [disconnect, summary_ok]
             runtime = WorkbenchRuntime(wb, model=stub_model)
-            runtime.SUMMARY_NETWORK_RETRY_DELAY = 0.0
             try:
                 runtime._summarize(agent, work, model=stub_model)
+                self.assertEqual(stub_model.summarize.call_count, 1)
+                unknown = wb.snapshot(owner, mid)["meeting"]["summary"]
+                self.assertEqual(unknown["state"], "outcome_unknown")
+                self.assertIsNone(wb.summary_work(agent))
+
+                wb.retry_summary(owner, mid)
+                retry = wb.summary_work(agent)
+                self.assertGreater(retry["meeting"]["summary"]["generation"], unknown["generation"])
+                self.assertEqual(retry["meeting"]["summary"]["attempt"]["trigger"], "manual")
+                runtime._summarize(agent, retry, model=stub_model)
             finally:
                 runtime.close()
             self.assertEqual(stub_model.summarize.call_count, 2)
@@ -997,7 +1006,6 @@ class Build70EvalFixesTest(unittest.TestCase):
             stub_model2 = Mock(spec=TextModel, config=model.config)
             stub_model2.summarize.side_effect = receiving_err
             runtime2 = WorkbenchRuntime(wb, model=stub_model2)
-            runtime2.SUMMARY_NETWORK_RETRY_DELAY = 0.0
             try:
                 runtime2._summarize(agent, work2, model=stub_model2)
             finally:
