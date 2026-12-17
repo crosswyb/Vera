@@ -27,6 +27,7 @@ from live.original_evidence import target_for, target_key, with_original_evidenc
 from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
 from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
+from live.feishu_receipts import fence_deleted_meeting
 from live.detection_recovery import DetectionRecovery
 from live.recording_archive import clean_audio_stage
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
@@ -692,6 +693,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # let recovery or a late model result recreate the meeting's files.
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
+            fence_deleted_meeting(db, mid, m["project_id"])
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])

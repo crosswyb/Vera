@@ -1185,7 +1185,7 @@ export function DeleteMeetingDialog({
           setPreviewText('当前仍在录音或导入音频中，请先停止收听并等待音频保存完成后再删除。')
         } else {
           setPreviewText(
-            `将删除 ${res.segment_count ?? 0} 条转写、${res.question_count ?? 0} 个查证问题与 ${res.file_count ?? 0} 份会议文件夹内文件。`,
+            `将删除 ${res.segment_count ?? 0} 条转写、${res.question_count ?? 0} 个查证问题与 ${res.file_count ?? 0} 份会议文件夹内文件。删除不会撤回已交付或在途的飞书请求。飞书设置中会保留不含正文和接收方的投递凭条，7 天后到期，也可提前清除。`,
           )
         }
       } catch (err) {

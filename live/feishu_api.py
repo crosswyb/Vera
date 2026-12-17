@@ -6,6 +6,7 @@ import threading
 from flask import Blueprint, g, jsonify, request
 
 from live.feishu_cli import FeishuCLI
+from live.feishu_receipts import list_receipts, manage_receipt
 from live.feishu_sync import FeishuSync
 from live.store import require
 
@@ -65,10 +66,13 @@ def register_feishu(app, wb):
             if item.get('stage') == 'message' and item.get('url') and item['state'] in notification:
                 public['state_label'] = '文档已建 · ' + notification[item['state']]
             public['retryable'] = item.get('retryable', False)
+            public['approvals'] = [{key: event.get(key) for key in ('kind', 'stage', 'at', 'actor')}
+                                   for event in item.get('approvals', [])]
             jobs.append(public)
         public_settings = {k: v for k, v in settings.items() if k not in {'account_key', 'authorized_by'}}
         public_settings['needs_confirmation'] = settings['enabled'] and settings.get('authorized_by') != g.member['id']
-        return jsonify(settings=public_settings, jobs=jobs, pending=sync.pending(g.member, 0))
+        return jsonify(settings=public_settings, jobs=jobs, pending=sync.pending(g.member, 0),
+                       deleted_receipts=list_receipts(sync.store, g.member))
 
     @api.get('/settings')
     def get_settings():
@@ -139,6 +143,18 @@ def register_feishu(app, wb):
     def retry(job_id):
         value = fields('confirm_unknown')
         sync.retry(g.member, job_id, confirm_unknown=value.get('confirm_unknown') is True)
+        return snapshot()
+
+    @api.post('/deleted-receipts/<jid>/close')
+    def close_receipt(jid):
+        fields()
+        manage_receipt(sync.store, g.member, jid, clear=False)
+        return snapshot()
+
+    @api.post('/deleted-receipts/<jid>/clear')
+    def clear_receipt(jid):
+        fields()
+        manage_receipt(sync.store, g.member, jid, clear=True)
         return snapshot()
 
     @api.post('/test')

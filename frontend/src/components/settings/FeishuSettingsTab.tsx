@@ -3,6 +3,13 @@ import { ExternalLink, RefreshCw } from 'lucide-react'
 import type { FeishuPending, FeishuPreview, FeishuSettingsPayload, FeishuStatusPayload } from '../../lib/types'
 import { safeURL } from '../../lib/format'
 
+const receiptLabel = { unknown: '可能已发，结果待核对', received: '已获回执', stopped: '未发或已停止', failed: '发送失败' }
+const approvalLabel = { auto: '按已保存规则自动授权', manual: '主持人确认', retry: '主持人确认重试', unrecorded: '原批准记录不可还原' }
+
+function localTime(seconds: number) {
+  return new Date(seconds * 1000).toLocaleString('zh-CN')
+}
+
 function safeFeishuUrl(value?: string | null): string | null {
   const url = safeURL(value)
   if (!url || url.protocol !== 'https:') return null
@@ -57,6 +64,20 @@ export function FeishuSettingsTab({
       }
     } catch (err) {
       setNotice(err instanceof Error ? err.message : '无法确认结果，请刷新状态核对。')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const manageReceipt = async (id: string, action: 'close' | 'clear') => {
+    setBusy(true)
+    try {
+      const path = '/live/v2/feishu/deleted-receipts/' + encodeURIComponent(id) + '/' + action
+      setPayload(await api<FeishuSettingsPayload>(path, { method: 'POST', body: {} }))
+      setOffset(0)
+      setNotice(action === 'close' ? '已人工结案，未重新发送。' : '已清除本机凭条。')
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : '操作未完成，请刷新状态。')
     } finally {
       setBusy(false)
     }
@@ -542,6 +563,28 @@ export function FeishuSettingsTab({
         </section>
       )}
 
+      {!!payload?.deleted_receipts?.length && (
+        <section aria-label="已删除会议的投递凭条" className="space-y-2 text-[12.5px]">
+          <h3 className="font-semibold">已删除会议的投递凭条</h3>
+          <p>凭条不含正文、链接或接收方。不会据此重新发送。请到飞书核对在途结果；清除凭条不会撤回飞书内容。</p>
+          {payload.deleted_receipts.map((r) => (
+            <div key={r.id} className="rounded-xl border border-[var(--line)] p-3 space-y-1">
+              <p>删除于 {localTime(r.deleted_at)} · 编号 {r.id.slice(-8)}</p>
+              <p>文档：{receiptLabel[r.document]}；群通知：{receiptLabel[r.message]}</p>
+              <p>{r.closed_at ? '已人工核对结案；' : ''}{localTime(r.expires_at)} 到期</p>
+              <div className="flex gap-3">
+                {!r.closed_at && <button type="button" className="text-[var(--accent-ink)]" disabled={busy}
+                  onClick={() => void manageReceipt(r.id, 'close')}>已核对，结案不重发</button>}
+                <details><summary className="cursor-pointer">清除凭条</summary>
+                  <button type="button" disabled={busy} className="text-[var(--danger)]"
+                    onClick={() => void manageReceipt(r.id, 'clear')}>确认清除，不再记录后续回执</button>
+                </details>
+              </div>
+            </div>
+          ))}
+        </section>
+      )}
+
       {/* Recent jobs */}
       <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]">
         <summary className="cursor-pointer font-medium text-[var(--text)] select-none">
@@ -562,6 +605,14 @@ export function FeishuSettingsTab({
                     <span className="font-medium text-[var(--text)]">{job.title || '查证结果'}</span>
                     <span className="text-[11.5px] text-[var(--muted)]">{job.state_label || job.state}</span>
                   </div>
+                  {!!job.approvals?.length && (
+                    <details><summary className="cursor-pointer">授权记录</summary>
+                      <ul>{job.approvals.map((a, i) => <li key={i}>
+                        {a.stage === 'message' ? '群通知' : '首发文档'}：{approvalLabel[a.kind]}
+                        {a.actor ? ' · ' + a.actor : ''}{a.at ? ' · ' + localTime(a.at) : ''}
+                      </li>)}</ul>
+                    </details>
+                  )}
                   {job.error && <p className="text-[var(--danger)]">{job.error}</p>}
                   <div className="flex flex-wrap items-center gap-3 pt-0.5">
                     {link && (

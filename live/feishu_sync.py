@@ -16,6 +16,7 @@ from contextlib import nullcontext
 from urllib.parse import urlsplit
 
 from live.artifact_writer import digest
+from live.feishu_receipts import expire, finish_detached
 from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
 from live.store import LiveError, encode, require, uid
@@ -108,6 +109,29 @@ def _notification_hash(job, settings, title, answer):
                           job['url'], settings, title, answer]))
 
 
+def _approval(job, kind, stage, actor, when, fingerprint=None):
+    return dict(kind=kind, stage=stage, actor=actor, at=when,
+                revision=job.get('revision'), target_hash=job.get('target_hash'),
+                basis_hash=job.get('basis_hash'), doc_hash=job.get('doc_hash'),
+                confirmation=fingerprint)
+
+
+def _approval_history(job):
+    """Upgrade only still-provable historical facts; do not backdate a later approval."""
+    if 'approvals' in job:
+        return list(job['approvals'])
+    if job.get('notification_only'):
+        history = [dict(kind='unrecorded', stage='document')]
+    else:
+        history = []
+    if job.get('confirmed_by') and job.get('confirmed_at') and job.get('confirmation'):
+        stage = 'message' if job.get('notification_only') else 'document'
+        history.append(_approval(job, 'manual', stage, job['confirmed_by'], job['confirmed_at'], job['confirmation']))
+    elif job.get('mode') == 'auto':
+        history.append(_approval(job, 'auto', 'document', None, job['created_at']))
+    return history
+
+
 def _authorized(db, settings, pid):
     owner = _row(db, 'member', settings.get('authorized_by'))
     return (settings.get('enabled') is True and settings.get('account_key') and settings.get('folder_token')
@@ -144,7 +168,9 @@ class FeishuSync:
 
     def __init__(self, store, cli):
         self.store, self.cli = store, cli
+        self.next_expiry_check = time.monotonic() + 3600
         with self.store.transaction() as db:
+            expire(db)
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
             db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
 
@@ -191,6 +217,10 @@ class FeishuSync:
         job = dict(id=job_id, project_id=pid, title=title, state=state, stage='document', error='', url='',
                    delivery_version=DELIVERY_VERSION,
                    revision=settings['revision'], target_hash=digest(encode(settings)), created_at=now, updated_at=now, **refs)
+        if job.get('mode') == 'auto':
+            job['approvals'] = [_approval(job, 'auto', 'document', settings['authorized_by'], now)]
+        elif job.get('mode') == 'review':
+            job['approvals'] = []
         db.execute('INSERT OR IGNORE INTO records VALUES(?,?,?)', (JOB, job_id, json.dumps(job, ensure_ascii=False)))
         return job
 
@@ -227,7 +257,8 @@ class FeishuSync:
                     and last.get('permissions_hash') == digest(encode(meeting['permissions']))
                     and (last['state'] == 'failed' or (last['state'] == 'awaiting' and last.get('notification_only')))):
                 candidate = dict(last, **refs, basis_hash=basis_hash, meeting_state=meeting['state'],
-                                 mode='review', state='awaiting', notification_only=True, updated_at=time.time())
+                                 mode='review', state='awaiting', notification_only=True, updated_at=time.time(),
+                                 approvals=_approval_history(last))
                 for key in ('challenge', 'confirmed_by', 'confirmed_at', 'confirmation'):
                     candidate.pop(key, None)
                 if self._payload(db, candidate, preview=True):
@@ -264,6 +295,7 @@ class FeishuSync:
                     (JOB, principal['project_id']))]
             if for_display:
                 for job in jobs:
+                    job['approvals'] = _approval_history(job)
                     if job['state'] in {'failed', 'unknown'}:
                         job['retryable'] = bool(self._payload(db, job))
             return jobs
@@ -392,8 +424,11 @@ class FeishuSync:
                                 folder_token=settings['folder_token'], chat=settings['chat_name'], chat_id=settings['chat_id'])
                 fingerprint = self._fingerprint(job, payload, meeting)
                 require(job.get('challenge') and confirmation == fingerprint, '预览已过期，请重新核对', 409)
+                when = time.time()
+                job['approvals'] = [*_approval_history(job),
+                                    _approval(job, 'manual', job['stage'], principal['id'], when, fingerprint)]
                 job.update(state='queued', confirmed_by=principal['id'], confirmation=fingerprint,
-                           confirmed_at=time.time(), updated_at=time.time())
+                           confirmed_at=when, updated_at=when)
             self.store._put(db, JOB, job_id, job)
 
     def retry(self, principal, job_id, *, confirm_unknown=False):
@@ -406,6 +441,8 @@ class FeishuSync:
             require(_settings(db, principal['project_id']).get('authorized_by') == principal['id'],
                     '请由保存飞书设置的主持人确认', 403)
             require(self._payload(db, job), '设置或文档已变更，此任务不能重新发送', 409)
+            job['approvals'] = [*_approval_history(job),
+                                _approval(job, 'retry', job['stage'], principal['id'], time.time(), job.get('confirmation'))]
             job.update(state='queued', error='', updated_at=time.time())
             self.store._put(db, JOB, job['id'], job)
             return job
@@ -430,7 +467,7 @@ class FeishuSync:
             elif not self._payload(db, job):
                 job.update(state='cancelled', error='外发授权、目标或文档版本已失效')
             else:
-                job.update(state='running', lease=uid('send'))
+                job.update(state='running', lease=uid('send'), handoff=False)
             job['updated_at'] = time.time()
             self.store._put(db, JOB, job['id'], job)
             return job
@@ -452,13 +489,23 @@ class FeishuSync:
             chat = self.cli.validate_chat(settings['chat_id'])
             if chat.get('id') != settings['chat_id'] or chat.get('name') != settings['chat_name']:
                 return None
-        with self.store.read_transaction() as db:
+        # Commit the handoff marker under the same write fence as deletion.
+        # After this point an authorized call may complete even if local data is deleted.
+        with self.store.transaction() as db:
             current = _row(db, JOB, job['id'])
             if current != job:
                 return None
-            return self._payload(db, current)
+            payload = self._payload(db, current)
+            if payload:
+                current['handoff'] = True
+                self.store._put(db, JOB, job['id'], current)
+            return payload
 
     def process_one(self):
+        if time.monotonic() >= self.next_expiry_check:
+            with self.store.transaction() as db:
+                expire(db)
+            self.next_expiry_check = time.monotonic() + 3600
         job = self._claim()
         if not job:
             return False
@@ -498,10 +545,16 @@ class FeishuSync:
             update = dict(state='unknown' if dispatched else 'failed', error='未收到可核验的飞书回执，请检查连接和目标')
         with self.store.transaction() as db:
             current = _row(db, JOB, job['id'])
-            if current and current['state'] == 'running' and current.get('lease') == job['lease']:
+            if current is None:
+                finish_detached(db, job, update)
+            elif current['state'] in {'running', 'unknown'} and current.get('lease') == job['lease']:
+                was_unknown = current['state'] == 'unknown'
                 current.update(**update, updated_at=time.time())
+                if was_unknown and current['state'] == 'queued':
+                    current.update(state='cancelled', error='已补记文档回执，通知已停止')
                 if current['state'] == 'queued' and not self._payload(db, current):
                     current.update(state='cancelled', error='文档已发送，通知前设置或文档已变更')
                 current.pop('lease', None)
+                current.pop('handoff', None)
                 self.store._put(db, JOB, job['id'], current)
         return True

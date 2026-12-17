@@ -159,6 +159,40 @@ class FeishuMeetingIntegration(unittest.TestCase):
         self.assertEqual(len(self.wb.feishu_sync.pending(self.owner, 0)['items']), 1)
         self.assertEqual(self.cli.created, [])
 
+    def test_delete_replaces_jobs_with_short_lived_receipts_and_no_more_notifications(self):
+        self.configure()
+        mid = self.wb.create(self.owner, NewMeeting(title='合成删除测试', data_scope='synthetic'))['id']
+        self.wb.question(self.owner, mid, NewQuestion(title='合成查证项目', public_query='synthetic example'))
+        work = self.wb.claim(self.agent)
+        result = DemoResearcher().run(dict(work['meeting'], mode='demo'), work['question'], lambda _: None)
+        self.wb.finish(self.agent, work, result)
+        self.assertTrue(self.wb.feishu_sync.process_one())  # document receipt, notification still queued
+        job = self.client.get(self.base+'settings', headers=self.headers).json['jobs'][0]
+        path = '/live/v2/meetings/' + mid
+        self.assertEqual(self.client.delete(path, headers=self.member_headers, json={'confirmation': mid}).status_code, 403)
+        self.assertEqual(self.client.delete(path, headers=self.headers, json={'confirmation': mid}).status_code, 200)
+        cfg = self.client.get(self.base+'settings', headers=self.headers).json
+        self.assertEqual(cfg['jobs'], [])
+        self.assertEqual(len(cfg['deleted_receipts']), 1)
+        receipt = cfg['deleted_receipts'][0]
+        self.assertEqual(set(receipt), {'id', 'document', 'message', 'deleted_at', 'expires_at'})
+        self.assertEqual((receipt['document'], receipt['message']), ('received', 'stopped'))
+        self.assertEqual(receipt['expires_at'] - receipt['deleted_at'], 7*86400)
+        with self.wb.store.read_transaction() as db:
+            stored = self.wb.store._get(db, 'wb_feishu_deleted_receipt', job['id'])
+            self.assertEqual(set(stored), set(receipt) | {'project_id'})
+        self.assertFalse(self.wb.feishu_sync.process_one())
+        self.assertEqual(self.cli.sent, [])
+        self.assertEqual(self.client.post(self.base+'jobs/'+job['id']+'/retry', headers=self.headers, json={}).status_code, 404)
+        manage = self.base + 'deleted-receipts/' + job['id']
+        for action in ('close', 'clear'):
+            self.assertEqual(self.client.post(manage+'/'+action, headers=self.member_headers, json={}).status_code, 403)
+        closed = self.client.post(manage+'/close', headers=self.headers, json={}).json['deleted_receipts'][0]
+        self.assertIn('closed_at', closed)
+        self.assertEqual(closed['message'], 'stopped')
+        self.assertEqual(self.client.post(manage+'/clear', headers=self.headers, json={}).json['deleted_receipts'], [])
+        self.assertEqual(self.client.get(path+'/snapshot', headers=self.headers).status_code, 404)
+
     def test_routes_require_owner_and_valid_origin(self):
         for route in ('settings', 'status', 'pending'):
             self.assertEqual(self.client.get(self.base + route).status_code, 401)

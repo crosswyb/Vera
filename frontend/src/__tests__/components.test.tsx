@@ -249,6 +249,26 @@ it('does not reauthorize a hidden Feishu group after searching', async () => {
   expect(screen.getByText('保存飞书设置')).toBeEnabled()
 })
 
+it('closes a deleted delivery without pretending success, and clears only after confirmation', async () => {
+  const item = { id: 'delivery-demo', document: 'received', message: 'unknown', deleted_at: 100, expires_at: 200 }
+  const snapshot = { settings: { enabled: false, revision: 1 }, jobs: [], deleted_receipts: [item] }
+  const api = vi.fn().mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ authorized: false })
+    .mockResolvedValueOnce({ ...snapshot, deleted_receipts: [{ ...item, closed_at: 150 }] })
+    .mockResolvedValueOnce({ ...snapshot, deleted_receipts: [] })
+  render(<FeishuSettingsTab api={api} />)
+  expect(await screen.findByText('文档：已获回执；群通知：可能已发，结果待核对')).toBeVisible()
+  fireEvent.click(screen.getByText('已核对，结案不重发'))
+  expect(await screen.findByText(/已人工核对结案；/)).toBeVisible()
+  expect(screen.getByText(/群通知：可能已发/)).toBeVisible()
+  expect(api).toHaveBeenLastCalledWith('/live/v2/feishu/deleted-receipts/delivery-demo/close', { method: 'POST', body: {} })
+  fireEvent.click(screen.getByText('清除凭条'))
+  expect(api).toHaveBeenCalledTimes(3)
+  fireEvent.click(screen.getByText('确认清除，不再记录后续回执'))
+  expect(await screen.findByText('已清除本机凭条。')).toBeVisible()
+  expect(api).toHaveBeenLastCalledWith('/live/v2/feishu/deleted-receipts/delivery-demo/clear', { method: 'POST', body: {} })
+  expect(screen.queryByText(/群通知：可能已发/)).toBeNull()
+})
+
 it('requires fresh Feishu preview and explicit consent for exactly one pending card', async () => {
   const snapshot = {
     settings: { enabled: true, revision: 2 }, jobs: [],

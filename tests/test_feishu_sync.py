@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 from live.artifact_writer import digest
+from live.feishu_receipts import RECEIPT, fence_deleted_meeting, finish_detached, list_receipts, manage_receipt
 from live.feishu_cli import FeishuError
 from live.feishu_sync import FeishuSync, JOB
 from live.store import LiveError, LiveStore
@@ -66,6 +67,122 @@ class DeliveryQueueTests(unittest.TestCase):
         with self.store.transaction() as db:
             item = self.store._get(db, kind, key)
             self.store._put(db, kind, key, {**item, **changes})
+
+    def test_permission_history_keeps_original_manual_approval_then_notification_only(self):
+        jid = self.pending_card()
+        first = self.confirm(jid)
+        original = self.latest()['approvals'][0]
+        self.assertEqual(original['at'], self.latest()['confirmed_at'])
+        self.assertEqual((original['kind'], original['actor'], original['confirmation']),
+                         ('manual', self.owner['id'], first['fingerprint']))
+        self.sync.process_one()
+        self.cli.send_message.side_effect = FeishuError('合成拒绝', 'permission')
+        self.sync.process_one()
+        self.rerun()
+        self.assertEqual(self.latest()['approvals'], [original])
+        second = self.confirm(jid)
+        history = self.latest()['approvals']
+        self.assertEqual(history[0], original)
+        self.assertEqual([(entry['kind'], entry['stage']) for entry in history],
+                         [('manual', 'document'), ('manual', 'message')])
+        self.assertEqual(history[1]['confirmation'], second['fingerprint'])
+        self.assertNotEqual(first['fingerprint'], second['fingerprint'])
+        self.cli.create_document.assert_called_once()
+
+    def test_deleted_receipt_matches_only_its_handoff_never_queues_or_recreates(self):
+        self.configure()
+        self.publish()
+        job = self.sync._claim()
+        self.assertTrue(self.sync._checked_payload(job))  # committed reservation, no external write
+        with self.store.transaction() as db:
+            fence_deleted_meeting(db, 'M', self.owner['project_id'])
+            detached = self.store._get(db, RECEIPT, job['id'])
+            self.assertEqual(detached['document'], 'unknown')
+            self.assertEqual(detached['message'], 'stopped')
+            self.assertEqual(set(detached), {'id', 'project_id', 'deleted_at', 'expires_at', 'document', 'message', 'lease'})
+            returned = dict(state='queued', receipt_hash='validated', url='not-retained', remote_id='not-retained')
+            finish_detached(db, {**job, 'lease':'unrelated'}, returned)
+            self.assertEqual(self.store._get(db, RECEIPT, job['id']), detached)
+            finish_detached(db, job, returned)
+            stored = self.store._get(db, RECEIPT, job['id'])
+            self.assertEqual(set(stored), set(detached) - {'lease'})
+            self.assertEqual((stored['document'], stored['message']), ('received','stopped'))
+        self.assertFalse(self.sync.process_one())
+        self.assertEqual(self.sync.recent(self.owner), [])
+        self.cli.create_document.assert_not_called()
+        self.cli.send_message.assert_not_called()
+        manage_receipt(self.store, self.owner, job['id'], clear=True)
+        with self.store.transaction() as db:
+            finish_detached(db, job, returned)
+        self.assertEqual(list_receipts(self.store, self.owner), [])
+
+    def test_unknown_message_and_abandoned_legacy_receipts_remain_distinguishable(self):
+        self.configure()
+        self.publish()
+        self.sync.process_one()
+        self.cli.send_message.side_effect = FeishuError('合成：没有回执', 'timeout', True)
+        self.sync.process_one()
+        self.assertFalse(self.sync.process_one())
+        jid = self.latest()['id']
+        with self.store.transaction() as db:
+            legacy = dict(id='synthetic-legacy', meeting_id='M', project_id=self.owner['project_id'],
+                          stage='document', state='sent', url='https://example.org/unverified')
+            self.store._put(db, JOB, legacy['id'], legacy)
+            fence_deleted_meeting(db, 'M', self.owner['project_id'])
+        manage_receipt(self.store, self.owner, jid, clear=False)
+        receipts = {row['id']: row for row in list_receipts(self.store, self.owner)}
+        self.assertEqual((receipts[jid]['document'], receipts[jid]['message']), ('received', 'unknown'))
+        self.assertIn('closed_at', receipts[jid])
+        self.assertEqual(receipts['synthetic-legacy']['document'], 'unknown')
+        other_owner = dict(self.owner, id='other-local-owner', project_id='other-project')
+        with self.store.transaction() as db:
+            self.store._put(db, 'member', other_owner['id'], other_owner)
+        self.assertEqual(list_receipts(self.store, other_owner), [])
+        with self.assertRaises(LiveError):
+            manage_receipt(self.store, other_owner, jid, clear=True)
+        self.assertFalse(self.sync.process_one())
+        self.cli.send_message.assert_called_once()
+
+    def test_older_document_approval_is_preserved_before_same_result_reconfirmation(self):
+        jid = self.pending_card()
+        self.confirm(jid)
+        self.sync.process_one()
+        self.cli.send_message.side_effect = FeishuError('合成拒绝', 'permission')
+        self.sync.process_one()
+        with self.store.transaction() as db:
+            # Pre-history-schema job, still holding its verifiable original confirmation.
+            db.execute("UPDATE records SET data=json_remove(data,'$.approvals') WHERE kind=? AND id=?", (JOB, jid))
+        old = self.latest()
+        self.rerun()
+        self.confirm(jid)
+        first, second = self.latest()['approvals']
+        self.assertEqual((first['kind'], first['actor'], first['at'], first['confirmation']),
+                         ('manual', old['confirmed_by'], old['confirmed_at'], old['confirmation']))
+        self.assertEqual(second['stage'], 'message')
+        with self.store.transaction() as db:
+            # On legacy notification-only data the missing first identity cannot be inferred.
+            db.execute("UPDATE records SET data=json_remove(data,'$.approvals') WHERE kind=? AND id=?", (JOB, jid))
+        display = self.sync.recent(self.owner, for_display=True)[0]['approvals']
+        self.assertEqual(display[0], {'kind':'unrecorded', 'stage':'document'})
+        self.assertEqual(display[1]['stage'], 'message')
+
+    def test_pre_handoff_deletion_and_receipt_expiry(self):
+        self.configure()
+        self.publish()
+        job = self.sync._claim()
+        with self.store.transaction() as db:
+            fence_deleted_meeting(db, 'M', self.owner['project_id'])
+        self.assertIsNone(self.sync._checked_payload(job))
+        receipt, = list_receipts(self.store, self.owner)
+        self.assertEqual((receipt['document'], receipt['message']), ('stopped', 'stopped'))
+        self.cli.create_document.assert_not_called()
+        with self.assertRaises(LiveError):
+            list_receipts(self.store, self.member)
+        self.change(RECEIPT, job['id'], expires_at=time.time()-1)
+        self.assertEqual(list_receipts(self.store, self.owner), [])
+        self.sync = FeishuSync(self.store, self.cli)
+        with self.store.read_transaction() as db:
+            self.assertFalse(db.execute('SELECT 1 FROM records WHERE kind=?', (RECEIPT,)).fetchone())
 
     def test_legacy_and_promoted_cards_do_not_gain_auto_permission_through_research(self):
         self.configure()
@@ -258,7 +375,11 @@ class DeliveryQueueTests(unittest.TestCase):
         self.rerun()
         self.assertEqual(self.latest()['state'], 'awaiting')
         self.assertFalse(self.sync.process_one())
+        original = failed['approvals'][0]
+        self.assertEqual((original['kind'], original['stage']), ('auto', 'document'))
         preview = self.confirm(failed['id'])
+        self.assertEqual(self.latest()['approvals'][0], original)
+        self.assertEqual(self.latest()['approvals'][1]['kind'], 'manual')
         self.assertIn(failed['url'], preview['message'])
         self.assertIn('仅补发', preview['body'])
         self.cli.send_message.side_effect = None

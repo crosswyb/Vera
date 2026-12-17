@@ -939,7 +939,17 @@ export interface FeishuPending {
   more: boolean
 }
 
+export type FeishuReceiptState = 'unknown' | 'received' | 'stopped' | 'failed'
+
 export interface FeishuSettingsPayload {
+  deleted_receipts?: Array<{
+    id: string
+    deleted_at: number
+    expires_at: number
+    closed_at?: number
+    document: FeishuReceiptState
+    message: FeishuReceiptState
+  }>
   pending: FeishuPending
   settings: {
     revision: number
@@ -959,6 +969,12 @@ export interface FeishuSettingsPayload {
     error?: string
     url?: string
     retryable?: boolean
+    approvals?: Array<{
+      kind: 'auto' | 'manual' | 'retry' | 'unrecorded'
+      stage: 'document' | 'message'
+      at?: number
+      actor?: string
+    }>
   }>
 }
 
