@@ -342,8 +342,39 @@ def apply_deterministic_glossary_fixes(text, glossary):
     return updated
 
 
-def _digits(text):
-    return re.findall(r"\d+(?:\.\d+)?", text or "")
+# A correction must not silently change an amount, date, signed measurement,
+# or numeric identifier. Preserve separators and leading zeroes rather than
+# guessing regional notation or whether a run of digits is an identifier.
+_NUMERIC_WIDTH = str.maketrans(
+    "０１２３４５６７８９＋－−．，：／％～￥＞＜＝",
+    "0123456789+--.,:/%~¥><=",
+)
+_NUMBER_PART = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_NUMBER_SEQUENCE = rf"{_NUMBER_PART}(?:[ \t]*[-.:/~–—至到][ \t]*{_NUMBER_PART})*"
+_CN_NUMBER = r"[零〇一二两三四五六七八九十百千万亿]"
+_CN_UNIT = (
+    r"百分点|万元人民币|人民币|美元|欧元|亿元|万元|千元|元|角|分|万|亿|千"
+    r"|千瓦时|千瓦|兆瓦|毫秒|微秒|秒钟|分钟|小时|时|秒|毫升|升"
+    r"|千克|公斤|克|吨|厘米|毫米|千米|公里|米"
+    r"|年|月|日|号|点|天|周|个|人|家|份|项|次|台|套|倍|成|期|批|版|级"
+)
+_NUMERIC_QUANTITY_RE = re.compile(
+    rf"(?:(?P<bound>不少于|不低于|不高于|不超过|至少|至多|最多|约|>=|<=|≥|≤|>|<|≈)[ \t]*)?"
+    rf"(?:(?P<currency>人民币|美元|欧元|[¥$€£])[ \t]*)?"
+    rf"(?:(?P<sign>(?<![A-Za-z0-9])[+-]|[±正负])[ \t]*)?"
+    rf"(?P<value>{_NUMBER_SEQUENCE}|{_CN_NUMBER}{{2,}}|{_CN_NUMBER}(?=[ \t]*(?:{_CN_UNIT})))"
+    rf"(?:[ \t]*(?P<unit>{_CN_UNIT}|[%‰℃]|°[CF]|(?i:ms|km|mm|cm|kg|kwh|kw|mw|mhz|ghz|usd)(?![A-Za-z])))?"
+)
+
+
+def _numeric_signature(text):
+    signature = []
+    for quantity in _NUMERIC_QUANTITY_RE.finditer(text.translate(_NUMERIC_WIDTH)):
+        bound, currency, sign, value, unit = quantity.groups()
+        # Spacing around a date separator or between a number and unit is
+        # formatting; all atoms and their order otherwise stay exactly as read.
+        signature.append((bound, currency, sign, re.sub(r"[ \t]", "", value), (unit or "").lower()))
+    return signature
 
 
 def validate_refinement(raw_text, refined_text, glossary=()):
@@ -367,9 +398,4 @@ def validate_refinement(raw_text, refined_text, glossary=()):
     min_sim = 0.45 if glossary_hit else 0.50 if ascii_tokens_added else 0.68
     if sim < min_sim:
         return False
-    # Numbers shouldn't silently disappear unless replaced by a glossary term or Arabic-from-Chinese numeral conversion.
-    raw_nums = set(_digits(raw))
-    refined_nums = set(_digits(refined))
-    if raw_nums and not raw_nums <= refined_nums:
-        return False
-    return True
+    return _numeric_signature(raw) == _numeric_signature(refined)

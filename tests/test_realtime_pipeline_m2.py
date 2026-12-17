@@ -65,6 +65,31 @@ class M2TranscriptionTest(unittest.TestCase):
             "请打开 fan asr 和 raw_content。",
         )
 
+    def test_refinement_preserves_values_order_count_sign_and_unit(self):
+        accepted = (
+            ("首批８台、复核 8 台，延迟 350 毫秒，使用低扑sick。",
+             "首批8台、复核8台，延迟350毫秒，使用DeepSeek。"),
+            ("约－2.5℃，在 2026／12／18 08：30 检查raw content。",
+             "约-2.5℃，在2026/12/18 08:30检查raw_content。"),
+            ("预估两百万元，按 A100 规格核对raw content。", "预估两百万元，按A100规格核对raw_content。"),
+        )
+        rejected = (
+            ("本轮记录8台和12台，复查仍记8台。", "本轮记录12台和8台，复查仍记8台。"),
+            ("本轮抽查8台，复核还是8台。", "本轮抽查8台，复核还是8台、8台。"),
+            ("测得-2.5℃，请用设备本机数据核对。", "测得+2.5℃，请用设备本机数据核对。"),
+            ("预算约人民币1200元，另有备用。", "预算约人民币1200万元，另有备用。"),
+            ("首次记录在2026/12/18 08:30，需核实。", "首次记录在2026/12/18 08:35，需核实。"),
+            ("预估两百万元，仅供内部复核。", "预估二百万元，仅供内部复核。"),
+            ("当前记录是待估金额，需核实。", "当前记录是约300元，需核实。"),
+            ("同一术语指标至多80%，请确认。", "同一术语指标至少80%，请确认。"),
+        )
+        for raw, revised in accepted:
+            with self.subTest(raw=raw):
+                self.assertTrue(validate_refinement(raw, revised, ("DeepSeek", "raw_content")))
+        for raw, revised in rejected:
+            with self.subTest(raw=raw, revised=revised):
+                self.assertFalse(validate_refinement(raw, revised))
+
     def test_pass2_refinement_updates_segment_and_preserves_raw_asr_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -78,24 +103,36 @@ class M2TranscriptionTest(unittest.TestCase):
             owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
             mid = wb.create(owner, NewMeeting(title="DeepSeek AICC 会议", data_scope="real", permissions=MeetingPermissions(model=True)))["id"]
             wb.utterance(owner, mid, Utterance(segment_id="seg-1", text="我们今天重点聊一下低扑sick和太维力搜索的raw content字段。"))
+            original_number = "本场复核预算为元 100，备用仍记 100，请用本机原稿。"
+            wb.utterance(owner, mid, Utterance(segment_id="seg-2", text=original_number))
             work = wb.refiner_work(agent)
             self.assertIsNotNone(work)
-            seg = work["segments"][0]
-            edits = [TranscriptRefinementEdit(
-                segment_id=seg["id"],
-                revision=seg["revision"],
-                corrected_text="我们今天重点聊一下DeepSeek和Tavily搜索的raw_content字段。",
-                reason="term",
-            )]
+            seg = next(item for item in work["segments"] if "低扑sick" in item["text"])
+            amount = next(item for item in work["segments"] if item["text"] == original_number)
+            edits = [
+                TranscriptRefinementEdit(
+                    segment_id=seg["id"], revision=seg["revision"],
+                    corrected_text="我们今天重点聊一下DeepSeek和Tavily搜索的raw_content字段。",
+                    reason="term",
+                ),
+                TranscriptRefinementEdit(
+                    segment_id=amount["id"], revision=amount["revision"],
+                    corrected_text="本场复核预算为元 100，备用改记 1000，请用本机原稿。",
+                    reason="homophone",
+                ),
+            ]
             changed = wb.apply_transcript_refinements(agent, work, edits)
             self.assertEqual(changed, [seg["id"]])
             snap = wb.snapshot(owner, mid)
-            updated = snap["segments"][0]
+            updated = next(item for item in snap["segments"] if item["id"] == seg["id"])
+            kept_amount = next(item for item in snap["segments"] if item["id"] == amount["id"])
             self.assertEqual(updated["revision"], 2)
             self.assertTrue(updated["asr_refined"])
             self.assertIn("DeepSeek", updated["text"])
             self.assertIn("raw_content", updated["text"])
             self.assertIn("低扑sick", updated["raw_asr_text"])
+            self.assertEqual(kept_amount["text"], original_number)
+            self.assertEqual(kept_amount["revision"], amount["revision"])
             # Already refined segments are not re-claimed
             self.assertIsNone(wb.refiner_work(agent))
 
