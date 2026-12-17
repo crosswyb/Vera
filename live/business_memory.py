@@ -12,6 +12,7 @@ from collections import Counter
 from contextlib import closing, nullcontext
 from datetime import date, datetime
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from pydantic import Field, ValidationError, field_validator
@@ -596,6 +597,135 @@ class BusinessMemory:
                 and self._source_allowed(updated_source, config, meeting)):
             self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config))
 
+    @staticmethod
+    def _learning_interface(address):
+        # Rebuild the target from allowlisted components only. A custom gateway
+        # may embed a credential in the path, even if the URL itself is valid.
+        try:
+            url = urlsplit(address)
+            host = (url.hostname or "").encode("idna").decode("ascii")
+            port = url.port
+        except (ValueError, UnicodeError):
+            return None
+        if url.scheme not in {"http", "https"} or not re.fullmatch(r"[A-Za-z0-9.:-]+", host):
+            return None
+        if ":" in host:
+            host = f"[{host}]"
+        origin = f"{url.scheme}://{host}" + (f":{port}" if port else "")
+        path = url.path.rstrip("/")
+        return origin + (path if path in {"", "/v1", "/zen/go/v1", "/inference/go/openai/v1"}
+                         else "（自定义路径已隐藏）")
+
+    def _meeting_learning(self, db, project, mid):
+        """Owner-only projection. A missing historical receipt never grants permission."""
+        meeting = self._meeting(db, project, mid)
+        require(meeting, "会议不存在", 404)
+        require(meeting["state"] == "ended", "只可查看已结束会议的学习情况", 409)
+        config = self._config(db, project)
+        key = _entry_key(project, mid)
+        source = self._read(db, _SOURCE, key)
+        recipient = self.wb.meeting_ask._recipient(db, allow_write=False)
+        model = self.wb.provider_settings.current.model
+        if (not self._quality_trial() or not recipient or not model.enabled or not model.configured
+                or not self._active(config, recipient["recipient_id"])
+                or not self._source_allowed(source, config, meeting)):
+            return {"state": "unauthorized"}
+        job = self._read(db, _JOB, key)
+        if (not job or job.get("learning_revision") != QUALITY_REVISION
+                or job.get("review_pipeline") != REVIEW_PIPELINE or job.get("meeting_id") != mid):
+            return {"state": "unknown"}
+        if (job.get("grant_id") != source.get("grant_id") or not source.get("grant_id")
+                or job.get("recipient_id") != recipient["recipient_id"] or job.get("epoch") != config["epoch"]):
+            return {"state": "unauthorized"}
+        status = job.get("status")
+        result = {}
+        if job.get("initial_failure"):
+            result["initial_failure"] = job["initial_failure"]["state"]
+        current = self._current_job(db, project, config, job)
+        if status == "done":
+            published = job.get("review_completed")
+            if published is None or self._unclassified_empty_run(job):
+                return {"state": "unknown"}
+            if not current:
+                return {**result, "state": "historical", "published": published}
+            if published:
+                return {**result, "state": "done", "published": published}
+            return {**result, "state": "empty"}
+        if status == "failed":
+            result["state"] = self._failure_state(job)
+            if config.get("learning_paused"):
+                result["paused"] = True
+            elif not current:
+                result["source_changed"] = True
+            elif job.get("error") in _MODEL_ERROR and not self._at_collection_limit(job):
+                interface = self._learning_interface(recipient["base_url"])
+                if not interface or (model.api_key and model.api_key in interface):
+                    return result
+                # Opaque compare-and-swap, not an authorization. Only the exact failed
+                # generation and the same current grant may be queued again.
+                result["retry_token"] = _token(json.dumps([
+                    project, mid, job["grant_id"], job["recipient_id"], job["epoch"], job.get("created_at"),
+                    job.get("retry_generation"), job["error"], interface, bool(source.get("allow_archive_sources")),
+                    self._quality_snapshot(db, meeting, config),
+                ], sort_keys=True))
+                result["recipient_interface"] = interface
+                name = recipient["name"]
+                if (model.api_key and model.api_key in name) or not re.fullmatch(r"[\w./+ :@-]+", name) or "://" in name:
+                    name = "当前模型"
+                result["recipient_name"] = name
+                result["uses_archive"] = bool(source.get("allow_archive_sources"))
+            return result
+        if status == "paused":
+            return {**result, "state": "paused"}
+        if not current:
+            return {"state": "unknown"}
+        if status == "running" and job.get("dispatched"):
+            # Reading must not reclaim a lease, especially during another live meeting.
+            if job.get("deadline", 0) <= time.time():
+                return {**result, "state": "outcome_unknown"}
+            return {**result, "state": "running"}
+        if status in {"queued", "running"}:
+            if config.get("learning_paused"):
+                return {**result, "state": "paused"}
+            # The scheduler yields globally. Never expose another project's activity.
+            if db.execute("""SELECT 1 FROM records WHERE kind='wb_meeting'
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='active'
+                    LIMIT 1""", (project,)).fetchone():
+                return {**result, "state": "waiting_live"}
+            return {**result, "state": "preparing" if status == "running" else "queued"}
+        return {"state": "unknown"}
+
+    def meeting_learning(self, principal, mid):
+        with self.store.read_transaction() as db:
+            return self._meeting_learning(db, self._owner(db, principal), mid)
+
+    def retry_meeting_learning(self, principal, mid, token):
+        with self.store.transaction() as db:
+            project = self._owner(db, principal)
+            current = self._meeting_learning(db, project, mid)
+            require(token and current.get("retry_token") == token, "学习状态、依据或授权已变化，请刷新后确认", 409)
+            meeting = self._meeting(db, project, mid)
+            config = self._config(db, project)
+            self._schedule(db, _entry_key(project, mid), meeting, config,
+                           self._quality_snapshot(db, meeting, config), explicit=True)
+            result = self._meeting_learning(db, project, mid)
+            require(result["state"] in {"queued", "waiting_live"}, "学习未能重新排队", 409)
+        if hasattr(self.wb, "_notify_work"):
+            self.wb._notify_work()
+        return result
+
+    @staticmethod
+    def _failure_state(job):
+        return "outcome_unknown" if job.get("error") in {"interrupted", "stopped", "outcome_unknown"} else "failed"
+
+    def _begin_retry(self, job):
+        # Preserve just the first automatic failure on this job, never request or response content.
+        if job.get("explicit") is False and "initial_failure" not in job:
+            job["initial_failure"] = {"state": self._failure_state(job), "reason": job.get("error"),
+                                      "phase": job.get("collection_failure", {}).get("phase")}
+        job["retry_generation"] = uuid4().hex
+        job.pop("collection_failure", None)
+
     def recheck(self, principal, recipient_id, meeting_ids):
         with self.store.transaction() as db:
             project = self._owner(db, principal)
@@ -891,7 +1021,7 @@ class BusinessMemory:
                                     if quality else self._snapshot(db, meeting))
                         if (job.get("epoch") == config["epoch"]
                                 and all(job.get(field) == value for field, value in snapshot.items())):
-                            job.pop("collection_failure", None)
+                            self._begin_retry(job)
                             job.pop("paused_by_user", None)
                             job.update(status="queued", error=None, lease="", dispatched=False, after=now)
                             if quality:
@@ -1009,7 +1139,7 @@ class BusinessMemory:
                                key=lambda i: candidates[i]["outcome"] == "deferred")
             for i in resumable[:_MAX_REVIEW_TOPICS]:
                 candidates[i]["outcome"] = "pending"
-            old.pop("collection_failure", None)
+            self._begin_retry(old)
             old.update(status="queued", lease="", error=None, explicit=True, dispatched=False,
                        review_index=0, direct_done=False, after=time.time())
             self.store._put(db, _JOB, key, old)

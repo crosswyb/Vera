@@ -55,6 +55,7 @@ export function createApiClient(config: ApiClientConfig) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
+    const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
     const skipCache = localMaterial || opts.fresh === true
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
@@ -81,7 +82,7 @@ export function createApiClient(config: ApiClientConfig) {
       headers,
       signal: opts.signal,
       credentials: 'same-origin',
-      ...(skipCache || evidenceRead ? { redirect: 'error', cache: 'no-store' } : {}),
+      ...(skipCache || evidenceRead || meetingLearning ? { redirect: 'error', cache: 'no-store' } : {}),
     }
     if (method !== 'GET') {
       init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)
