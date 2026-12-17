@@ -221,7 +221,8 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.assertEqual(len(self.model.calls), 1)
         self.assertEqual([row["text"] for row in self.rows()], [OPENING])
         self.assertEqual(self.learning_api(mid), {"state": "done", "published": 1,
-                                                  "initial_failure": "outcome_unknown"})
+                                                  "initial_failure": "outcome_unknown",
+                                                  "previous_attempt_outcome": "outcome_unknown"})
         self.learning_api(mid, second, status=409)
         self.assertFalse(self.memory.finish(self.agent, again, self.recipient, error="outcome_unknown"))
         self.assertIsNone(self.tick())
