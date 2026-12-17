@@ -1,3 +1,4 @@
+import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { useState } from 'react'
 import {
@@ -205,6 +206,7 @@ export interface MeetingViewProps {
   snapshot: MeetingSnapshot | null
   loading: boolean
   snapshotFailed?: boolean
+  detectionPending?: boolean
   onRetrySnapshot?: () => void
   isOwner: boolean
   nativeAvailable: boolean
@@ -342,7 +344,6 @@ export function MeetingView(props: MeetingViewProps) {
   } = props
 
   const [detectionBusy, setDetectionBusy] = useState<string | null>(null)
-  const [automationBusy, setAutomationBusy] = useState(false)
 
   if (!snapshot) {
     if (props.snapshotFailed) {
@@ -550,24 +551,19 @@ export function MeetingView(props: MeetingViewProps) {
     nativeState?.status ||
     '音频收听未能正常启动或已中断，请检查音源与系统权限后重试。'
 
-  const showResearchWarning = Boolean(
-    !isSynthetic && (meeting.permissions?.model_recipient_changed ||
-      (!isEnded && (meeting.permissions?.model === false || snapshot.capabilities?.model_enabled === false))),
-  )
+  const detection = detectionStatus(snapshot, props.snapshotFailed, props.detectionPending)
+  const showResearchWarning = !isSynthetic && detection.permission &&
+    (!isEnded || detection.permission === 'changed' || meeting.research_paused === false)
+  const badgeTone = isEnded ? 'neutral' : detection.tone
+  const badgeStyles = {
+    neutral: 'bg-[var(--panel)] text-[var(--muted)] border-[var(--line)]',
+    active: 'bg-[var(--success-bg)] text-[var(--success)] border-[var(--success-line)]',
+    warning: 'bg-[var(--warning-bg)] text-[var(--warning)] border-[var(--warning-line)]',
+    danger: 'bg-[var(--danger-bg)] text-[var(--danger)] border-[var(--danger-line)]',
+  }
   const summary = summaryPresentation(meeting, snapshot.capabilities)
   const effectiveTab: MeetingTabKey =
     layout === 'b' && meetingTab === 'questions' ? 'transcript' : meetingTab
-
-  const handleToggleAutomation = async () => {
-    setAutomationBusy(true)
-    try {
-      await props.onToggleResearchAutomation()
-    } catch {
-      // Parent handles error toast
-    } finally {
-      setAutomationBusy(false)
-    }
-  }
 
   const handleDetectionAction = async (taskId: string, action: 'retry' | 'dismiss') => {
     setDetectionBusy(`${taskId}:${action}`)
@@ -598,14 +594,10 @@ export function MeetingView(props: MeetingViewProps) {
             </h1>
             <span
               id="meeting-state"
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[12px] font-medium ${
-                isEnded
-                  ? 'bg-[var(--panel)] text-[var(--muted)] border border-[var(--line)]'
-                  : 'bg-[var(--success-bg)] text-[var(--success)] border border-[var(--success-line)]'
-              }`}
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[12px] font-medium ${badgeStyles[badgeTone]}`}
             >
-              {!isEnded && <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] live-dot" />}
-              {isEnded ? '已结束' : meeting.research_paused ? '自动查证已暂停' : '自动查证运行中'}
+              {badgeTone === 'active' && <span className="w-1.5 h-1.5 rounded-full bg-[var(--success)] live-dot" />}
+              {isEnded ? '已结束' : detection.label}
             </span>
             {isSynthetic && (
               <span className="rounded-full bg-[var(--warning-bg)] text-[var(--warning)] border border-[var(--warning-line)] px-2.5 py-0.5 text-[12px] font-medium">
@@ -1131,11 +1123,11 @@ export function MeetingView(props: MeetingViewProps) {
           <div className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--warning)] inline-flex items-center gap-1.5">
               <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-              {snapshot.capabilities?.model_enabled === false
-                ? '文字模型尚未启用，当前仅进行语音转写。'
-                : meeting.permissions?.model_recipient_changed
+              {detection.permission === 'disabled'
+                ? '文字模型尚未启用，无法自动识别问题。'
+                : detection.permission === 'changed'
                   ? '当前文字模型接收方尚未获得本场授权，查证和纪要已暂停。'
-                  : '本场会议未启用联网查证授权。'}
+                  : '本场会议尚未授权文字模型识别问题。'}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               {isOwner && snapshot.capabilities?.model_enabled !== false && (
@@ -1144,7 +1136,7 @@ export function MeetingView(props: MeetingViewProps) {
                   onClick={props.onOpenPermissionsDialog}
                   className="font-medium text-[var(--accent-ink)] hover:underline"
                 >
-                  {meeting.permissions?.model_recipient_changed ? '重新确认本场授权' : '启用本场查证'}
+                  {detection.permission === 'changed' ? '重新确认本场授权' : '启用本场查证'}
                 </button>
               )}
               <button
@@ -1158,17 +1150,22 @@ export function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
-        {meeting.coordinator_error && (
-          <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px]">
-            <span className="text-[var(--danger)]">{meeting.coordinator_error}</span>
-            <button
-              type="button"
-              onClick={() => void props.onRetryCoordinator()}
-              className="inline-flex items-center gap-1 font-medium text-[var(--danger)] hover:underline shrink-0"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              重试问题识别
-            </button>
+        {detection.notice && (
+          <div
+            role="status"
+            className={`rounded-xl border px-3.5 py-2 flex items-center justify-between gap-3 text-[12.5px] ${badgeStyles[detection.tone]}`}
+          >
+            <span>{detection.notice}</span>
+            {detection.retry && (
+              <button
+                type="button"
+                onClick={() => void props.onRetryCoordinator()}
+                className="inline-flex items-center gap-1 font-medium hover:underline shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                重试问题识别
+              </button>
+            )}
           </div>
         )}
 
@@ -1299,8 +1296,8 @@ export function MeetingView(props: MeetingViewProps) {
             <button
               id="research-control"
               type="button"
-              disabled={automationBusy}
-              onClick={() => void handleToggleAutomation()}
+              disabled={props.snapshotFailed || props.detectionPending || meeting.state !== 'active' || typeof meeting.research_paused !== 'boolean'}
+              onClick={() => void props.onToggleResearchAutomation()}
               className="mac-btn-secondary !h-[30px] !px-3 text-[12px]"
             >
               {meeting.research_paused ? (

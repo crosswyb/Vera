@@ -150,7 +150,20 @@ export interface CaptureEpochInfo {
   [key: string]: unknown
 }
 
+export interface DetectionFailure {
+  code?: string
+  http_status?: number
+  provider_code?: string
+}
+
+export interface DetectionRetry {
+  state?: string
+  attempts?: number
+  max_attempts?: number
+}
+
 export interface MeetingRecord {
+  mode?: string
   id: string
   title: string
   state: 'active' | 'ended' | string
@@ -172,8 +185,13 @@ export interface MeetingRecord {
   base_files?: Record<string, BaseFileRecord>
   capture?: CaptureStatusInfo
   speech_authorization?: SpeechAuthorizationInfo
-  coordinator_error?: string
-  coordinator_state?: string
+  coordinator_error?: string | null
+  coordinator_error_message?: string | null
+  coordinator_error_details?: DetectionFailure | null
+  coordinator_state?: string | null
+  coordinator_retry?: DetectionRetry | null
+  detection_service_error?: DetectionFailure | null
+  detection_service_retry?: DetectionRetry | null
   archive_state?: string
   archive_error?: string
   transcript_path?: string

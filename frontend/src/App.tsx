@@ -442,6 +442,8 @@ export function App() {
   // A poll started before an action finished cannot confirm its outcome.
   // Keep pending IDs across card/meeting switches until a later snapshot wins.
   const [evidenceReady, setEvidenceReady] = useState(false)
+  const detectionControls = useRef(new Map<string, { settled: boolean }>())
+  const [pendingControls, setPendingControls] = useState(new Set<string>())
   const questionRefresh = useRef(new Map<string, QuestionAttempt>())
   const [pendingQuestions, setPendingQuestions] = useState(new Set<string>())
   const evidenceReadyRef = useRef(false)
@@ -1034,6 +1036,8 @@ export function App() {
       setSummaryError(null)
       setOlderPage(null)
       setLoadingOlder(false)
+      detectionControls.current.clear()
+      setPendingControls(new Set())
       questionRefresh.current.clear()
       setPendingQuestions(new Set())
       snapshotRef.current = null
@@ -1101,6 +1105,8 @@ export function App() {
         authGeneration === authGenRef.current &&
         routeRef.current === 'meeting' &&
         activeMeetingIdRef.current === mid
+      const control = detectionControls.current.get(mid)
+      const settledControl = control?.settled ? control : null
       const settled = [...questionRefresh.current].filter(([, token]) => token.meetingId === mid && token.settled)
       snapshotInFlightRef.current = request
       lastSnapshotPollAtRef.current = Date.now()
@@ -1120,6 +1126,10 @@ export function App() {
         snapshotRef.current = data
         setSnapshot(data)
         setEvidenceReady(true)
+        if (settledControl && detectionControls.current.get(mid) === settledControl) {
+          detectionControls.current.delete(mid)
+          setPendingControls(new Set(detectionControls.current.keys()))
+        }
         if (settled.length) {
           for (const [key, token] of settled) {
             const question = data.questions.find(q => q.id === token.id && q.meeting_id === mid)
@@ -1904,6 +1914,27 @@ export function App() {
     ? meetingSearch.result : null
   const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&
     routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGenRef.current === generation
+  const detectionPending = !!activeSnapshot && (!evidenceReady || pendingControls.has(activeMeetingId))
+  async function controlDetection(action: 'pause_research' | 'resume_research' | 'retry_coordinator') {
+    const mid = activeMeetingId
+    if (!activeSnapshot || !evidenceCurrent(mid, authGeneration) || detectionControls.current.has(mid)) return
+    const token = { settled: false }
+    detectionControls.current.set(mid, token)
+    setPendingControls(new Set(detectionControls.current.keys()))
+    try {
+      await api(`/live/v2/meetings/${encodeURIComponent(mid)}/controls`, {
+        method: 'POST',
+        body: { action },
+      })
+    } catch {
+      if (evidenceCurrent(mid, authGeneration)) notify('操作结果未确认，请核对最新识别状态。')
+    } finally {
+      if (detectionControls.current.get(mid) === token) {
+        token.settled = true
+        await loadSnapshot(mid, false)
+      }
+    }
+  }
   const awaitingRefresh = (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))
   const activeMeetingSearchResult = searchPage && activeSnapshot ? projectMeetingSearch({
     meetingId: activeMeetingId, page: activeSnapshot.transcript_page, segments: visibleSegments,
@@ -2052,6 +2083,7 @@ export function App() {
               snapshot={activeSnapshot}
               loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}
               snapshotFailed={snapshotFailed}
+              detectionPending={detectionPending}
               onRetrySnapshot={() => void loadSnapshot(activeMeetingId, true)}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
@@ -2234,32 +2266,10 @@ export function App() {
                 commitMeetingSelection(activeMeetingId)
                 postNative({ action: 'stopCapture', meetingId: activeMeetingId })
               }}
-              onToggleResearchAutomation={async () => {
-                if (!activeMeetingId || !activeSnapshot) return
-                try {
-                  const action = activeSnapshot.meeting.research_paused ? 'resume_research' : 'pause_research'
-                  await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
-                    method: 'POST',
-                    body: { action },
-                  })
-                  await loadSnapshot(activeMeetingId, false)
-                } catch (err) {
-                  notify(err instanceof Error ? err.message : '切换自动查证状态失败')
-                  throw err
-                }
-              }}
-              onRetryCoordinator={async () => {
-                if (!activeMeetingId) return
-                try {
-                  await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
-                    method: 'POST',
-                    body: { action: 'retry_coordinator' },
-                  })
-                  await loadSnapshot(activeMeetingId, false)
-                } catch (err) {
-                  notify(err instanceof Error ? err.message : '重试问题识别失败')
-                }
-              }}
+              onToggleResearchAutomation={() => controlDetection(
+                activeSnapshot?.meeting.research_paused ? 'resume_research' : 'pause_research',
+              )}
+              onRetryCoordinator={() => controlDetection('retry_coordinator')}
               onDetectionTaskAction={async (taskId, action) => {
                 if (!activeMeetingId) return
                 try {
@@ -2623,6 +2633,8 @@ export function App() {
         effectiveTheme={effectiveTheme}
         onOpenChange={setMeetingInfoOpen}
         snapshot={activeSnapshot}
+        snapshotFailed={snapshotFailed}
+        detectionPending={detectionPending}
         serverOffsetMs={serverOffsetMs}
         nowMs={nowMs}
         lastSyncLabel={syncStatus}
