@@ -731,7 +731,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         "DELETE FROM records WHERE kind=? AND ((id>=? AND id<?) OR json_extract(data,'$.meeting_id')=?)",
                         (kind, mid + ":", mid + ";", mid),
                     )
-                for kind in ("wb_question", "wb_question_source_text", "wb_document", "wb_feishu_job",
+                # Use the same owner-scoped fence for any late job, not a broad
+                # cleanup by meeting id. This does not resurrect earlier receipts.
+                fence_deleted_meeting(db, mid, m["project_id"])
+                for kind in ("wb_question", "wb_question_source_text", "wb_document",
                              "wb_detection_task", "wb_detection_action"):
                     db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?", (kind, mid))
                 self.store.optimize_segment_fts(db)

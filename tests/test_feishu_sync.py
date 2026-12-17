@@ -89,6 +89,16 @@ class DeliveryQueueTests(unittest.TestCase):
         self.assertNotEqual(first['fingerprint'], second['fingerprint'])
         self.cli.create_document.assert_called_once()
 
+    def test_cleanup_only_owns_jobs_in_the_deleted_project(self):
+        with self.store.transaction() as db:
+            other = dict(id='synthetic-other', project_id='other-project', meeting_id='M',
+                         stage='document', state='queued')
+            self.store._put(db, JOB, other['id'], other)
+            fence_deleted_meeting(db, 'M', self.owner['project_id'])
+            self.assertEqual(self.store._get(db, JOB, other['id']), other)
+            self.assertIsNone(db.execute("SELECT 1 FROM records WHERE kind=? AND id=?",
+                                         (RECEIPT, other['id'])).fetchone())
+
     def test_deleted_receipt_matches_only_its_handoff_never_queues_or_recreates(self):
         self.configure()
         self.publish()

@@ -12,33 +12,33 @@ RETENTION = 7 * 24 * 3600
 def fence_deleted_meeting(db, mid, pid):
     """Replace jobs inside the first meeting-deletion transaction, before file I/O."""
     jobs = db.execute("""SELECT id,data FROM records WHERE kind='wb_feishu_job'
-                          AND json_extract(data,'$.meeting_id')=?""", (mid,)).fetchall()
+                          AND json_extract(data,'$.meeting_id')=?
+                          AND json_extract(data,'$.project_id')=?""", (mid, pid)).fetchall()
     now = time.time()
     for jid, data in jobs:
         job = json.loads(data)
-        if job.get('project_id') == pid:
-            stage, state = job.get('stage'), job.get('state')
-            # A running legacy worker did not mark handoff separately: never call it cancelled.
-            in_flight = state == 'running' and job.get('handoff', True)
-            unknown = state == 'unknown' or in_flight
-            statuses = dict(document='stopped', message='stopped')
-            if stage in statuses:
-                if state == 'sent' or unknown:
-                    statuses[stage] = 'unknown'  # "sent" alone does not establish a verified legacy receipt.
-                elif state == 'failed':
-                    statuses[stage] = 'failed'
-            else:
-                statuses.update(document='unknown', message='unknown')
-            if job.get('receipt_hash'):
-                statuses['document'] = 'received'
-            elif job.get('url') or job.get('remote_id') or stage == 'message':
-                statuses['document'] = 'unknown'
-            if isinstance(job.get('message_id'), str) and job['message_id'].startswith('om_') and len(job['message_id']) > 3:
-                statuses['message'] = 'received'
-            receipt = dict(id=jid, project_id=pid, **statuses, deleted_at=now, expires_at=now + RETENTION)
-            if unknown and job.get('lease'):
-                receipt['lease'] = job['lease']
-            db.execute('INSERT INTO records VALUES(?,?,?)', (RECEIPT, jid, encode(receipt)))
+        stage, state = job.get('stage'), job.get('state')
+        # A running legacy worker did not mark handoff separately: never call it cancelled.
+        in_flight = state == 'running' and job.get('handoff', True)
+        unknown = state == 'unknown' or in_flight
+        statuses = dict(document='stopped', message='stopped')
+        if stage in statuses:
+            if state == 'sent' or unknown:
+                statuses[stage] = 'unknown'  # "sent" alone does not establish a verified legacy receipt.
+            elif state == 'failed':
+                statuses[stage] = 'failed'
+        else:
+            statuses.update(document='unknown', message='unknown')
+        if job.get('receipt_hash'):
+            statuses['document'] = 'received'
+        elif job.get('url') or job.get('remote_id') or stage == 'message':
+            statuses['document'] = 'unknown'
+        if isinstance(job.get('message_id'), str) and job['message_id'].startswith('om_') and len(job['message_id']) > 3:
+            statuses['message'] = 'received'
+        receipt = dict(id=jid, project_id=pid, **statuses, deleted_at=now, expires_at=now + RETENTION)
+        if unknown and job.get('lease'):
+            receipt['lease'] = job['lease']
+        db.execute('INSERT INTO records VALUES(?,?,?)', (RECEIPT, jid, encode(receipt)))
         db.execute("DELETE FROM records WHERE kind='wb_feishu_job' AND id=?", (jid,))
 
 
