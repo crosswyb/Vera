@@ -40,6 +40,7 @@ export interface MeetingsViewProps {
   onOpenFirstSetup: () => void
   onRenameMeeting: (meeting: MeetingRecord) => void
   onDeleteMeeting: (meeting: MeetingRecord) => void
+  onSaveDeletedOriginal?: (meetingId: string) => void
 }
 
 export function MeetingsView({
@@ -59,6 +60,7 @@ export function MeetingsView({
   onOpenFirstSetup,
   onRenameMeeting,
   onDeleteMeeting,
+  onSaveDeletedOriginal,
 }: MeetingsViewProps) {
   const [filter, setFilter] = useState<MeetingListFilter>('all')
   const [sortAsc, setSortAsc] = useState(false)
@@ -146,9 +148,16 @@ export function MeetingsView({
                 </p>
               </div>
               {item.state === 'delete_failed' && (
-                <button type="button" className="mac-btn-secondary" onClick={() => onDeleteMeeting(item)}>
-                  重试删除
-                </button>
+                <div className="flex items-center gap-2">
+                  {onSaveDeletedOriginal && (
+                    <button type="button" className="mac-btn-secondary" onClick={() => onSaveDeletedOriginal(item.id)}>
+                      另存原始录音…
+                    </button>
+                  )}
+                  <button type="button" className="mac-btn-secondary" onClick={() => onDeleteMeeting(item)}>
+                    重试删除
+                  </button>
+                </div>
               )}
             </div>
           ))}

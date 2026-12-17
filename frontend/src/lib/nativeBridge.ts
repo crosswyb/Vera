@@ -28,6 +28,7 @@ export type NativeAction =
   | 'openSystemAudioSettings'
   | 'chooseAudioFile'
   | 'useMeetingAudio'
+  | 'saveDeletedOriginal'
   | 'importAudioFile'
   | 'resumeAudioImport'
   | 'retranscribeAudioFile'
@@ -72,6 +73,7 @@ const STANDARD_KEYS = new Set([
 ])
 
 const PLAY_SOURCE_KEYS = new Set(['action', 'meetingId', 'segmentId', 'revision'])
+const DELETED_ORIGINAL_KEYS = new Set(['action', 'meetingId'])
 
 declare global {
   interface Window {
@@ -99,7 +101,8 @@ export function isNativeAvailable(): boolean {
 }
 
 export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
-  const allowed = payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS : STANDARD_KEYS
+  const allowed = payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
+    : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS : STANDARD_KEYS
   const cleaned: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(payload)) {
     if (v === undefined || v === null) continue

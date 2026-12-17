@@ -215,6 +215,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private lazy var session = Self.localSession(requestTimeout: 3, resourceTimeout: 4)
     // Resume verifies up to 2 GB on the archive volume before changing state.
     private lazy var resumeSession = Self.localSession(requestTimeout: 120, resourceTimeout: 125)
+    private lazy var originalSaveSession = Self.localSession(requestTimeout: 45, resourceTimeout: 900)
+    private var originalSaveTask: Task<Void, Never>?
     private static func localSession(requestTimeout: TimeInterval, resourceTimeout: TimeInterval) -> URLSession {
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:]
@@ -1243,6 +1245,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard let meeting = body["meetingId"] as? String, validMeetingID(meeting),
                   let file = body["fileId"] as? String, activeMeeting == nil, !beginningCapture else { return }
             useMeetingAudio(meeting: meeting, fileID: file)
+        case "saveDeletedOriginal":
+            guard body.count == 2, let meeting = body["meetingId"] as? String, validMeetingID(meeting),
+                  originalSaveTask == nil else { return }
+            originalSaveTask = Task { [weak self] in
+                guard let self else { return }
+                defer { originalSaveTask = nil }
+                await saveDeletedOriginal(meeting: meeting)
+            }
         case "importAudioFile":
             guard let id = body["meetingId"] as? String, validMeetingID(id),
                   let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
@@ -1514,6 +1524,112 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard !closing else { return }
         let alert = NSAlert(); alert.messageText = message; alert.addButton(withTitle: "好")
         alert.beginSheetModal(for: window)
+    }
+
+    private func chooseDeletedOriginal(_ choices: [DeletedOriginalChoice], window: NSWindow) async -> DeletedOriginalChoice? {
+        let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: 300, height: 26), pullsDown: false)
+        for (index, item) in choices.enumerated() {
+            let size = ByteCountFormatter.string(fromByteCount: item.bytes, countStyle: .file)
+            popup.addItem(withTitle: "\(index + 1). \(item.label) · \(item.fileExtension.uppercased()) · \(size)")
+        }
+        let alert = NSAlert()
+        alert.messageText = "选择要另存的原始录音"
+        alert.informativeText = "只列出仍存在且有保存凭据的录音。还会核实文件能否读取，不代表整场会议完整。"
+        alert.accessoryView = popup
+        alert.addButton(withTitle: "选择保存位置…")
+        alert.addButton(withTitle: "取消")
+        let answer = await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+        }
+        guard answer == .alertFirstButtonReturn, choices.indices.contains(popup.indexOfSelectedItem) else { return nil }
+        return choices[popup.indexOfSelectedItem]
+    }
+
+    private func saveDeletedOriginal(meeting: String) async {
+        guard hostReady, !privateStateRejected, let window, window.attachedSheet == nil else { return }
+        let portAtStart = port, tokenAtStart = speechToken
+        let base = "/live/v2/meetings/\(meeting)/deletion-originals"
+        func stillHere() -> Bool {
+            !Task.isCancelled && hostReady && !privateStateRejected && !updates.installing
+                && port == portAtStart && speechToken == tokenAtStart && isWorkbench(webView.url)
+        }
+        do {
+            let items = try await request(base, body: Data("{}".utf8), owner: true, speech: true)
+            struct Choices: Decodable { let items: [DeletedOriginalChoice] }
+            let choices = try JSONDecoder().decode(Choices.self, from: items).items.filter {
+                ["system", "microphone", "file"].contains($0.source)
+                    && ["wav", "m4a", "mp3", "aiff", "aif", "caf", "flac"].contains($0.fileExtension)
+                    && $0.bytes > 0 && $0.frames >= 0
+            }
+            guard stillHere() else { return }
+            guard !choices.isEmpty else { showNativeError("没有仍在本机且有凭据可核实的原始录音。"); return }
+            guard let choice = await chooseDeletedOriginal(choices, window: window), stillHere() else { return }
+            guard let format = UTType(filenameExtension: choice.fileExtension) else { return }
+            let panel = NSSavePanel()
+            panel.title = "另存本机原始录音"
+            panel.message = "只另存这一条。请选择 Vera 会议和私有资料目录之外的新文件。"
+            panel.nameFieldStringValue = "原始录音-\(choice.label).\(choice.fileExtension)"
+            panel.allowedContentTypes = [format]
+            panel.canCreateDirectories = false
+            let answer = await withCheckedContinuation { continuation in
+                panel.beginSheetModal(for: window) { continuation.resume(returning: $0) }
+            }
+            guard answer == .OK, let chosen = panel.url, chosen.isFileURL, stillHere() else { return }
+            let parent = chosen.deletingLastPathComponent().standardizedFileURL.resolvingSymlinksInPath()
+            let volume = try parent.resourceValues(forKeys: [.volumeIsLocalKey, .isUbiquitousItemKey])
+            let library = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library")
+            let syncedLocations = ["CloudStorage", "Mobile Documents"].map {
+                library.appendingPathComponent($0).standardizedFileURL.resolvingSymlinksInPath().path
+            }
+            guard volume.volumeIsLocal == true, volume.isUbiquitousItem != true,
+                  !syncedLocations.contains(where: { parent.path == $0 || parent.path.hasPrefix($0 + "/") }) else {
+                throw DesktopError(message: "请选择本机目录；不会写入已知云同步位置或网络磁盘。")
+            }
+            let destination = parent.appendingPathComponent(chosen.lastPathComponent, isDirectory: false)
+            guard destination.pathExtension.lowercased() == choice.fileExtension,
+                  !FileManager.default.fileExists(atPath: destination.path) else {
+                throw DesktopError(message: "请选择新的文件名；不会覆盖已有文件。")
+            }
+            var transfer = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(base)/transfer")!)
+            transfer.httpMethod = "POST"
+            transfer.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            transfer.setValue("Bearer " + ownerToken, forHTTPHeaderField: "Authorization")
+            transfer.setValue(speechToken, forHTTPHeaderField: "X-ZSJH-Speech-Token")
+            transfer.httpBody = try JSONSerialization.data(withJSONObject: [
+                "ticket": choice.ticket, "destination": destination.path,
+            ])
+            let (download, response) = try await originalSaveSession.download(for: transfer)
+            defer { try? FileManager.default.removeItem(at: download) }
+            guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  http.expectedContentLength == choice.bytes, stillHere() else {
+                throw DesktopError(message: "原始录音已变化，或保存位置不符合要求，未另存。")
+            }
+            let copy = Task.detached(priority: .utility) {
+                try OriginalSaveStaging.prepare(download, destination: destination, choice: choice)
+            }
+            let staging = try await withTaskCancellationHandler {
+                try await copy.value
+            } onCancel: {
+                copy.cancel()
+            }
+            guard stillHere() else { return }
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "ticket": choice.ticket, "sha256": staging.digest,
+            ])
+            let final = try await request(base + "/commit", body: payload, owner: true, speech: true)
+            guard stillHere(), let result = try JSONSerialization.jsonObject(with: final) as? [String: Bool],
+                  result["authorized"] == true else {
+                throw DesktopError(message: "另存授权已变化，没有写入文件。")
+            }
+            // The backend permission decision is the linearization point.
+            // A later cleanup cannot revoke an already-authorized local copy.
+            try staging.publish()
+            showNativeError("已另存这一条原始录音，不会恢复会议或其他资料。")
+        } catch {
+            if !closing, !Task.isCancelled {
+                showNativeError("原始录音未另存。请确认本机目录、录音及删除状态后重新选择。")
+            }
+        }
     }
 
     private func isLocalBlob(_ url: URL) -> Bool {
@@ -3096,6 +3212,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let originalSaveTask {
+            // A normal quit must not strand an in-progress temporary copy.
+            // A visible picker can be canceled with its ordinary Cancel button.
+            if window?.attachedSheet == nil { originalSaveTask.cancel() }
+            return .terminateCancel
+        }
         guard activeMeeting != nil || beginningCapture else { return .terminateNow }
         guard !quitting else { return .terminateLater }
         if activeCaptureHasConfirmedFailure {
@@ -3192,6 +3314,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if backend?.isRunning == true { backend?.terminate() }
         session.invalidateAndCancel()
         resumeSession.invalidateAndCancel()
+        originalSaveSession.invalidateAndCancel()
         ownerToken = ""; agentToken = ""; speechToken = ""
     }
 }

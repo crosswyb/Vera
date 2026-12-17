@@ -2135,6 +2135,9 @@ export function App() {
               onOpenFirstSetup={() => navigateTo('settings', 'start')}
               onRenameMeeting={(m) => setRenameTarget(m)}
               onDeleteMeeting={(m) => setDeleteTarget(m)}
+              onSaveDeletedOriginal={nativeAvailable ? (mid) => postNative({
+                action: 'saveDeletedOriginal', meetingId: mid,
+              }) : undefined}
             />
           )}
 

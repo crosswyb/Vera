@@ -39,6 +39,66 @@ private final class FixtureQuitAudioSource: CapturedAudioSource {
     func stop() {}
 }
 
+private func verifyOriginalSaveStaging() throws {
+    let files = FileManager.default
+    let root = files.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+    try files.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? files.removeItem(at: root) }
+    let source = root.appendingPathComponent("synthetic.caf")
+    let format = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
+    let recording = try AVAudioFile(forWriting: source, settings: format.settings)
+    let block = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 1600)!
+    block.frameLength = 1600
+    block.floatChannelData?[0].initialize(repeating: 0.1, count: 1600)
+    try recording.write(from: block)
+    recording.close()
+    let data = try Data(contentsOf: source)
+    let choice = DeletedOriginalChoice(ticket: "", source: "system", fileExtension: "caf", frames: 1600,
+                                       bytes: Int64(data.count))
+    let destination = root.appendingPathComponent("chosen.caf")
+    func cleaned() throws {
+        precondition(try! files.contentsOfDirectory(atPath: root.path).allSatisfy { !$0.hasPrefix(".vera-original-") })
+    }
+    func discardStage() throws {
+        let unused = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        precondition(!files.fileExists(atPath: destination.path) && unused.digest == actual)
+    }
+    try discardStage()
+    try cleaned()
+    do {
+        let stage = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
+        try stage.publish()
+    }
+    let published = try Data(contentsOf: destination)
+    let permissions = try files.attributesOfItem(atPath: destination.path)[.posixPermissions] as? NSNumber
+    precondition(published == data && permissions?.intValue == 0o600)
+    try files.removeItem(at: destination)
+    try cleaned()
+    do {
+        let stage = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
+        try Data("existing".utf8).write(to: destination)
+        do {
+            try stage.publish()
+            preconditionFailure("Publication cannot overwrite an existing file")
+        } catch {
+            precondition(error.localizedDescription.contains("未写入"))
+        }
+    }
+    precondition(try! String(contentsOf: destination, encoding: .utf8) == "existing")
+    try cleaned()
+    let unexpected = DeletedOriginalChoice(ticket: "", source: "system", fileExtension: "caf",
+                                          frames: 1200, bytes: Int64(data.count))
+    do {
+        _ = try OriginalSaveStaging.prepare(source, destination: root.appendingPathComponent("wrong.caf"), choice: unexpected)
+        preconditionFailure("Recorded frame count is required for a live original")
+    } catch {
+        precondition(!files.fileExists(atPath: root.appendingPathComponent("wrong.caf").path))
+    }
+    try cleaned()
+    print("Original save staging passed: validates synthetic CAF, cancellation leaves no stage or target, exclusive atomic 0600 publication, existing file preserved.")
+}
+
 extension DesktopController {
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
         let host = DesktopController()
@@ -610,6 +670,7 @@ struct CaptureFinishSmokeMain {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
+        try verifyOriginalSaveStaging()
         try await DesktopController.verifyQuitRequiresLocalReceipt()
         try await DesktopController.verifyConfigRecovery()
         if CommandLine.arguments.contains("--headless-quit-only") { return }

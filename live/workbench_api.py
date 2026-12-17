@@ -6,11 +6,12 @@ import threading
 import time
 from typing import Literal
 
-from flask import g, jsonify, render_template, request
+from flask import Response, g, jsonify, render_template, request
 from pydantic import Field, ValidationError
 from werkzeug.exceptions import RequestEntityTooLarge
 
 from live.reference_parser import MAX_FILE_BYTES
+from live.deletion_originals import DeletedOriginals
 from live.meeting_ask import AskRequest, HistoryGrant, MeetingAsk
 from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
@@ -33,6 +34,18 @@ class EvidenceRead(Contract):
     segment_id: str = Field(min_length=1, max_length=240)
     revision: int = Field(ge=1)
     transcript_epoch: int = Field(ge=0)
+
+
+class OriginalSaveTicket(Contract):
+    ticket: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class OriginalSaveCommit(OriginalSaveTicket):
+    sha256: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+
+class OriginalSaveTransfer(OriginalSaveTicket):
+    destination: str = Field(min_length=1, max_length=4096)
 
 
 class AskSessionStart(Contract):
@@ -514,6 +527,35 @@ def register_workbench(app, store):
     @app.delete("/live/v2/meetings/<mid>")
     def workbench_delete(mid):
         return jsonify(wb.delete_meeting(g.member, mid, body(DeleteMeeting).confirmation))
+
+    originals = DeletedOriginals(wb)
+
+    def require_native_original_save():
+        require(request.remote_addr in {"127.0.0.1", "::1"}, "仅允许本机桌面另存。", 403)
+        require_native_speech()
+        require(g.member["role"] == "owner", "仅工作区主持人可另存。", 403)
+
+    @app.post("/live/v2/meetings/<mid>/deletion-originals")
+    def workbench_list_deletion_originals(mid):
+        require_native_original_save()
+        return jsonify(items=originals.list(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/deletion-originals/transfer")
+    def workbench_transfer_deletion_original(mid):
+        require_native_original_save()
+        value = body(OriginalSaveTransfer)
+        chunks, close, size = originals.open_for_transfer(g.member, mid, value.ticket, value.destination)
+        response = Response(chunks, mimetype="application/octet-stream")
+        response.content_length = size
+        response.call_on_close(close)
+        return response
+
+    @app.post("/live/v2/meetings/<mid>/deletion-originals/commit")
+    def workbench_commit_deletion_original(mid):
+        require_native_original_save()
+        value = body(OriginalSaveCommit)
+        originals.authorize_publication(g.member, mid, value.ticket, value.sha256)
+        return jsonify(authorized=True)
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
