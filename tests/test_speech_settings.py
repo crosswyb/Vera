@@ -6,6 +6,7 @@ import stat
 import tempfile
 import unittest
 
+from live.provider_settings import ProviderSettings
 from live.speech_settings import TEST_SAMPLE_VERSION
 from pathlib import Path
 from unittest.mock import patch
@@ -151,6 +152,78 @@ class SpeechSettingsTest(unittest.TestCase):
         speech = self.settings.current.speech.public()
         self.assertFalse(speech['providers']['dashscope']['api_key_configured'])
         self.assertEqual(speech['verification']['dashscope']['live']['status'], 'not_tested')
+
+    def test_static_vocabulary_rebind_requires_explicit_id_and_current_live_test(self):
+        original = {**self.dashscope, 'vocabulary_id': 'fixture-original-wordlist'}
+        file_only, _ = self.probe(kind='file', config=original)
+        self.assertEqual(self.save(provider='dashscope', config=original, test_ids={'file': file_only}).status_code, 409)
+        live, _ = self.probe(config=original)
+        saved = self.save(provider='dashscope', config=original, live_provider='dashscope', test_ids={'live': live})
+        self.assertEqual(saved.status_code, 200)
+        self.assertEqual(saved.get_json()['speech']['providers']['dashscope']['vocabulary_id'], original['vocabulary_id'])
+        self.assertNotIn('vocabulary_binding', saved.get_json()['speech']['providers']['dashscope'])
+        self.assertNotIn(self.key, json.dumps(saved.get_json()))
+        self.assertEqual(ProviderSettings(self.path).current.speech.session('dashscope', 'live')['vocabulary_id'],
+                         original['vocabulary_id'])
+
+        same_receiver = {'base_url': self.dashscope['base_url'] + '/compatible-mode/v1'}
+        self.assertEqual(self.save(provider='dashscope', config=same_receiver, live_provider='dashscope').status_code, 200)
+        self.assertEqual(self.settings.current.speech.session('dashscope', 'live')['vocabulary_id'], original['vocabulary_id'])
+
+        replacement = {'api_key': 'fixture-account-two'}
+        replacement_live, _ = self.probe(config=replacement)
+        self.assertEqual(self.save(provider='dashscope', config=replacement, live_provider='dashscope',
+                                   test_ids={'live': replacement_live}).status_code, 200)
+        no_static = ProviderSettings(self.path).current.speech
+        self.assertNotIn('vocabulary_id', no_static.session('dashscope', 'live'))
+        self.assertNotIn('vocabulary_binding', json.loads(self.path.read_text())['speech']['providers']['dashscope'])
+
+        new_id = {'vocabulary_id': 'fixture-account-two-wordlist'}
+        self.assertEqual(self.save(provider='dashscope', config=new_id, live_provider='dashscope',
+                                   test_ids={'live': replacement_live}).status_code, 409)
+        created = self.start('dashscope', 'live', new_id)
+        self.assertEqual(created.status_code, 201)
+        test_id = created.get_json()['test_id']
+        test_url = f'{self.tests_url}/{test_id}'
+        claimed = self.client.post(test_url + '/session', headers=self.native, json={}).get_json()
+        self.assertEqual(claimed['vocabulary_id'], new_id['vocabulary_id'])
+        self.assertEqual(claimed['api_key'], replacement['api_key'])
+        result = self.client.post(test_url + '/result', headers=self.native,
+                                  json={'text': self.sample, 'succeeded': True, 'sample_version': TEST_SAMPLE_VERSION})
+        self.assertEqual(result.get_json()['status'], 'passed')
+        self.assertEqual(self.save(provider='dashscope', config=new_id, live_provider='dashscope',
+                                   test_ids={'live': test_id}).status_code, 200)
+        self.assertEqual(self.settings.current.speech.session('dashscope', 'live')['vocabulary_id'], new_id['vocabulary_id'])
+
+        different_receiver = {'base_url': 'https://dashscope-intl.aliyuncs.com', **replacement}
+        live_other, _ = self.probe(config=different_receiver)
+        self.assertEqual(self.save(provider='dashscope', config=different_receiver, live_provider='dashscope',
+                                   test_ids={'live': live_other}).status_code, 200)
+        self.assertNotIn('vocabulary_id', self.settings.current.speech.session('dashscope', 'live'))
+
+    def test_legacy_static_vocabulary_is_disabled_without_changing_saved_file(self):
+        original = {**self.dashscope, 'vocabulary_id': 'fixture-existing-wordlist'}
+        live, _ = self.probe(config=original)
+        file, _ = self.probe(kind='file', config=original)
+        self.assertEqual(self.save(provider='dashscope', config=original, live_provider='dashscope',
+                                   test_ids={'live': live, 'file': file}).status_code, 200)
+        saved = json.loads(self.path.read_text())
+        settings = saved['speech']['providers']['dashscope']
+        del settings['vocabulary_binding']
+        old = json.dumps(saved)
+        self.path.write_text(old)
+        loaded = ProviderSettings(self.path).current.speech
+        self.assertNotIn('vocabulary_id', loaded.session('dashscope', 'live'))
+        self.assertFalse(loaded.available('dashscope', 'live'))
+        self.assertTrue(loaded.available('dashscope', 'file'))
+        self.assertEqual(old, self.path.read_text())
+        self.assertEqual(loaded.public()['providers']['dashscope']['vocabulary_id'], '')
+        # An old ID does not come back without explicitly providing it again.
+        self.settings.current = self.settings.current.model_copy(update={'speech': loaded})
+        fresh, _ = self.probe(config={})
+        self.assertEqual(self.save(provider='dashscope', config={}, live_provider='dashscope',
+                                   test_ids={'live': fresh}).status_code, 200)
+        self.assertNotIn('vocabulary_id', self.settings.current.speech.session('dashscope', 'live'))
 
     def test_bailian_compatible_mode_base_url_is_normalized_for_fun_asr(self):
         compatible = {

@@ -578,6 +578,66 @@ class SpeechSessionTest(unittest.TestCase):
         self.assertEqual(self.authorize(provider='dashscope', kind='live', sources=('system',)).status_code, 200)
         self.assertEqual(self.capture(epoch='run-edited', provider='dashscope').status_code, 200)
 
+    def test_dashscope_dynamic_vocabulary_follows_effective_account_at_session_claim(self):
+        self.assertEqual(self.client.put('/live/v2/settings/speech', headers=self.owner_headers, json={
+            'revision': 1, 'live_provider': 'dashscope', 'file_provider': 'deepseek', 'fallback_to_apple': True,
+            'custom_hotwords': ['合成云杉', '合成样机'],
+        }).status_code, 200)
+        calls = []
+        replacement_key = 'fixture-second-dashscope-account'
+
+        def local_transport(url, *, headers, json, **options):
+            self.assertEqual(url, 'https://dashscope.aliyuncs.com/api/v1/services/audio/asr/customization')
+            self.assertFalse(options['allow_redirects'])
+            account = {f'Bearer {self.dash_key}': 'first', f'Bearer {replacement_key}': 'second'}[headers['Authorization']]
+            self.assertEqual({item['text'] for item in json['input']['vocabulary']}, {'合成云杉', '合成样机'})
+            calls.append(account)
+
+            class Reply:
+                status_code = 200
+
+                @staticmethod
+                def json():
+                    return {'output': {'vocabulary_id': f'fixture-{account}-wordlist'}}
+
+            return Reply()
+
+        def select_scope_and_claim(epoch, expected):
+            self.assertEqual(self.authorize().status_code, 200)
+            self.assertEqual(self.capture(epoch=epoch).status_code, 200)
+            response = self.session(epoch=epoch)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.get_json()['vocabulary_id'], expected)
+            self.assertEqual(self.seal(epoch=epoch, no_audio=True).status_code, 200)
+
+        with patch('requests.Session.post', side_effect=local_transport):
+            self.assertEqual(self.capture(epoch='requires-consent').status_code, 409)
+            self.assertEqual(calls, [])
+            select_scope_and_claim('account-first-1', 'fixture-first-wordlist')
+            select_scope_and_claim('account-first-2', 'fixture-first-wordlist')
+
+            test_path = '/live/v2/settings/speech/tests'
+            config = {'api_key': replacement_key}
+            revision = self.wb.provider_settings.current.revision
+            test = self.client.post(test_path, headers=self.owner_headers, json={
+                'provider': 'dashscope', 'kind': 'live', 'revision': revision, 'config': config,
+            })
+            self.assertEqual(test.status_code, 201)
+            test_url = test_path + '/' + test.get_json()['test_id']
+            test_headers = {**self.owner_headers, 'X-ZSJH-Speech-Token': 'fixture-speech-token'}
+            self.assertEqual(self.client.post(test_url + '/session', headers=test_headers, json={}).status_code, 200)
+            result = self.client.post(test_url + '/result', headers=test_headers, json={
+                'text': '语音转写，完整识别', 'succeeded': True, 'sample_version': TEST_SAMPLE_VERSION,
+            })
+            self.assertEqual(result.get_json()['status'], 'passed')
+            self.assertEqual(self.client.put('/live/v2/settings/speech', headers=self.owner_headers, json={
+                'revision': revision, 'provider': 'dashscope', 'config': config, 'live_provider': 'dashscope',
+                'file_provider': 'deepseek', 'fallback_to_apple': True, 'test_ids': {'live': test.get_json()['test_id']},
+            }).status_code, 200)
+            select_scope_and_claim('account-second-1', 'fixture-second-wordlist')
+            select_scope_and_claim('account-second-2', 'fixture-second-wordlist')
+        self.assertEqual(calls, ['first', 'second'])
+
     def test_system_sleep_audio_gap_persists_4_key_gaps_links_partial_recording_and_clears_on_resume(self):
         self.assertEqual(self.capture(epoch='run-1', provider='apple_local', sources=('microphone',)).status_code, 200)
         rec = next(r for r in self.snapshot()['meeting']['recordings']

@@ -1,8 +1,10 @@
 """Cloud speech settings and short test receipts, independent of model settings."""
 
 import hashlib
+import hmac
 import json
 import re
+import secrets
 import threading
 import time
 import unicodedata
@@ -24,6 +26,7 @@ PROVIDER_KINDS = {'apple_local': ('live', 'file'), 'qwen_local': ('live', 'file'
 DEEPSEEK_ENDPOINT = 'https://api.deepseek.com/v1/tools/asr'
 DASHSCOPE_LIVE_PATH = '/api-ws/v1/inference'
 DASHSCOPE_FILE_PATH = '/api/v1/services/aigc/multimodal-generation/generation'
+DASHSCOPE_VOCABULARY_PATH = '/api/v1/services/audio/asr/customization'
 # SHA-256 of the bundled synthetic Chinese probe WAV.
 TEST_SAMPLE_VERSION = "381dcd158ed6f6e17effd0676cfc4664c9aabf4911da2597a46d71ce6bb3a2d4"
 TEST_TIMEOUT_SECONDS = 30
@@ -110,6 +113,7 @@ class DashScopeConfig(PrivateSpeechConfig):
     live_model: str = Field(default='fun-asr-realtime', max_length=160)
     file_model: str = Field(default='qwen-audio-3.1-asr-flash', max_length=160)
     vocabulary_id: str = Field(default='', max_length=120)
+    vocabulary_binding: str = Field(default='', pattern=r'^(?:[a-f0-9]{64})?$', repr=False)
 
     _normalize = field_validator('base_url')(dashscope_base_url)
 
@@ -128,6 +132,20 @@ class DashScopeConfig(PrivateSpeechConfig):
         if value and not re.fullmatch(r'[a-zA-Z0-9._-]+', value):
             raise ValueError('热词表标识无效')
         return value
+
+    def vocabulary_fingerprint(self):
+        if not (self.base_url and self.api_key and self.vocabulary_id):
+            return ''
+        target = [self.base_url + DASHSCOPE_VOCABULARY_PATH, self.vocabulary_id]
+        payload = ('dashscope-static-vocabulary-v1:' + json.dumps(target)).encode()
+        # Only the bound configuration's private settings hold this proof.
+        # No extra copy of the credential enters logs, responses or meeting data.
+        return hmac.digest(self.api_key.encode(), payload, 'sha256').hex()
+
+    @property
+    def effective_vocabulary_id(self):
+        return self.vocabulary_id if self.vocabulary_binding and hmac.compare_digest(
+            self.vocabulary_binding, self.vocabulary_fingerprint()) else ''
 
 
 class SpeechCloudConfig(PrivateSpeechConfig):
@@ -182,8 +200,9 @@ class SpeechSettings(Contract):
                         if kind == 'live' else config.base_url + DASHSCOPE_FILE_PATH) if config.base_url else ''
             model = config.live_model if kind == 'live' else config.file_model
         session = {'provider': provider, 'endpoint': endpoint, 'model': model, 'api_key': config.api_key}
-        if provider == 'dashscope' and kind == 'live' and config.vocabulary_id:
-            session['vocabulary_id'] = config.vocabulary_id
+        if provider == 'dashscope' and kind == 'live':
+            if vocabulary_id := config.effective_vocabulary_id:
+                session['vocabulary_id'] = vocabulary_id
         return session
 
     def available(self, provider, kind):
@@ -191,6 +210,12 @@ class SpeechSettings(Contract):
             return False
         if provider in LOCAL_SPEECH_PROVIDERS:
             return True
+        if provider == 'dashscope' and kind == 'live':
+            config = self.providers.dashscope
+            if config.vocabulary_id and not config.effective_vocabulary_id:
+                # A legacy test may have included that unbound ID. Preserve
+                # file transcription, but require a new live test for either choice.
+                return False
         session = self.session(provider, kind)
         receipt = self.verification.get(provider, {}).get(kind)
         return self._configured(session) and receipt is not None and receipt.sample_version == TEST_SAMPLE_VERSION
@@ -207,10 +232,10 @@ class SpeechSettings(Contract):
             destinations = {kind: self.session(provider, kind)['endpoint'] for kind in PROVIDER_KINDS[provider]}
             if provider == 'dashscope' and config.base_url:
                 destinations['vocabulary'] = config.base_url.rstrip('/') + DASHSCOPE_VOCABULARY_PATH
-            providers[provider] = {
-                **config.model_dump(exclude={'api_key'}), 'api_key_configured': bool(config.api_key),
-                'destinations': destinations,
-            }
+            details = config.model_dump(exclude={'api_key', 'vocabulary_binding'})
+            if provider == 'dashscope':
+                details['vocabulary_id'] = config.effective_vocabulary_id
+            providers[provider] = {**details, 'api_key_configured': bool(config.api_key), 'destinations': destinations}
             verification[provider] = {}
             for kind in PROVIDER_KINDS[provider]:
                 receipt = self.verification.get(provider, {}).get(kind)
@@ -230,9 +255,18 @@ class SpeechSettings(Contract):
         address_changed = provider == 'dashscope' and private.base_url != previous.base_url
         api_key = patch.api_key or ('' if patch.clear_api_key or address_changed else previous.api_key)
         private = private.model_copy(update={'api_key': api_key})
+        if provider == 'dashscope':
+            if patch.vocabulary_id is None:
+                # A draft that omits the ID must not claim an old ID for
+                # another account or infer the identity of a legacy one.
+                vocabulary_id = previous.effective_vocabulary_id if not address_changed and api_key == previous.api_key else ''
+                private = private.model_copy(update={'vocabulary_id': vocabulary_id})
+            binding = private.vocabulary_fingerprint()
+            require(not private.vocabulary_id or bool(binding), '请先为此热词表填写百炼服务地址和 API Key', 400)
+            private = private.model_copy(update={'vocabulary_binding': binding})
         candidate = self.model_copy(update={'providers': self.providers.model_copy(update={provider: private})})
         kept = {kind: receipt for kind, receipt in self.verification.get(provider, {}).items()
-                if kind in PROVIDER_KINDS[provider] and self.session(provider, kind) == candidate.session(provider, kind)}
+                if self.available(provider, kind) and self.session(provider, kind) == candidate.session(provider, kind)}
         return candidate.model_copy(update={'verification': {**self.verification, provider: kept}})
 
 
@@ -267,15 +301,13 @@ class SpeechSettingsUpdate(Contract):
         return None if value is None else list(normalize_custom_hotwords(value))
 
 
-DASHSCOPE_VOCABULARY_PATH = '/api/v1/services/audio/asr/customization'
-
-
 class DashScopeVocabularySync:
     """Compile and cache Bailian Fun-ASR hotword vocabularies from meeting memory."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self._cache = {}
+        self._cache_key = secrets.token_bytes(32)
 
     @staticmethod
     def extract_terms(memory_entries=(), preferred_terms=(), meeting_title='', *, limit=500, fallback_terms=()):
@@ -315,14 +347,19 @@ class DashScopeVocabularySync:
         normalized = sorted({t.strip() for t in terms if 2 <= len(t.strip()) <= 32})[:500]
         if not normalized:
             return ''
-        fingerprint = hashlib.sha256(
-            json.dumps([base_url, target_model, normalized], ensure_ascii=False).encode()
-        ).hexdigest()
+        try:
+            base_url = dashscope_base_url(base_url)
+        except ValueError:
+            return ''
+        if not base_url:
+            return ''
+        url = base_url + DASHSCOPE_VOCABULARY_PATH
+        fingerprint = hmac.digest(self._cache_key, json.dumps(
+            [url, api_key, target_model, normalized], ensure_ascii=False).encode(), 'sha256')
         with self._lock:
             cached = self._cache.get(fingerprint)
             if cached and cached[1] > time.monotonic():
                 return cached[0]
-        url = base_url.rstrip('/') + DASHSCOPE_VOCABULARY_PATH
         payload = {
             'model': 'speech-biasing',
             'input': {
@@ -440,6 +477,11 @@ class SpeechTests:
                 receipts[kind] = Verification(text=job['text'], duration_ms=job['duration_ms'],
                                               tested_at=job['tested_at'], sample_version=TEST_SAMPLE_VERSION)
             speech = speech.model_copy(update={'verification': {**speech.verification, request.provider: receipts}})
+            if request.provider == 'dashscope':
+                current = speech.providers.dashscope
+                previous = settings.speech.providers.dashscope
+                if current.effective_vocabulary_id and current.vocabulary_binding != previous.vocabulary_binding:
+                    require(speech.available('dashscope', 'live'), '请先用当前账号和热词表通过实时语音转写测试', 409)
         for kind, provider in [('live', request.live_provider), ('file', request.file_provider)]:
             require(kind in PROVIDER_KINDS[provider], '这个服务不支持所选转写用途', 400)
             require(speech.available(provider, kind), '请先用当前配置通过对应的语音转写测试', 409)

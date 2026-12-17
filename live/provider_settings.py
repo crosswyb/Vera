@@ -388,7 +388,13 @@ class ProviderSettings:
             profiles = self._profiles_for(candidate.model)
             # The active model is already persisted by Services itself.
             inactive = [p.model_dump() for p in profiles if p.profile_key() != candidate.model.profile_key()]
-            encoded = json.dumps({**candidate.model_dump(), "model_profiles": inactive,
+            fields = candidate.model_dump()
+            dashscope = fields["speech"]["providers"]["dashscope"]
+            if not dashscope["vocabulary_binding"]:
+                # Keep files without a bound static vocabulary readable by
+                # older versions that reject extra fields.
+                dashscope.pop("vocabulary_binding")
+            encoded = json.dumps({**fields, "model_profiles": inactive,
                                   "search_key_scope": credential_endpoint(candidate.search.provider, candidate.search.base_url)
                                   if candidate.search.api_key else None}, ensure_ascii=False, indent=2) + "\n"
             require(len(encoded.encode("utf-8")) <= 4 * 1024 * 1024, "模型配置列表过大", 409)

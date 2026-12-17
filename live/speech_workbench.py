@@ -21,7 +21,7 @@ class SpeechWorkbench:
     @staticmethod
     def _cloud_hotwords_for_scope(settings, provider, kind):
         if (provider == 'dashscope' and kind == 'live'
-                and not settings.speech.providers.dashscope.vocabulary_id):
+                and not settings.speech.providers.dashscope.effective_vocabulary_id):
             return list(settings.speech.custom_hotwords)
         return []
 

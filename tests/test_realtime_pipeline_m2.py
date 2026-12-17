@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from live.speech_settings import DashScopeVocabularySync, SpeechSettings
+from live.speech_settings import DashScopeVocabularySync, SpeechCloudConfig, SpeechSettings
 from live.transcript_refiner import (
     TranscriptRefinementEdit,
     apply_deterministic_glossary_fixes,
@@ -34,7 +34,10 @@ class M2TranscriptionTest(unittest.TestCase):
         with_vocab = SpeechSettings().model_validate({
             "providers": {"dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "k", "vocabulary_id": "v123"}},
         })
-        self.assertEqual(with_vocab.session("dashscope", "live")["vocabulary_id"], "v123")
+        self.assertNotIn("vocabulary_id", with_vocab.session("dashscope", "live"))
+        configured = base.edited("dashscope", SpeechCloudConfig(vocabulary_id="v123"))
+        self.assertEqual(configured.session("dashscope", "live")["vocabulary_id"], "v123")
+        self.assertNotIn("vocabulary_id", configured.session("dashscope", "file"))
 
     def test_vocabulary_sync_extracts_terms_caches_and_fails_open(self):
         sync = DashScopeVocabularySync()
@@ -48,7 +51,7 @@ class M2TranscriptionTest(unittest.TestCase):
 
         with patch("requests.Session.post", return_value=_VocabResponse()) as post:
             v1 = sync.sync("https://dashscope.aliyuncs.com", "k", "fun-asr-realtime", terms)
-            v2 = sync.sync("https://dashscope.aliyuncs.com", "k", "fun-asr-realtime", list(reversed(terms)))
+            v2 = sync.sync("wss://dashscope.aliyuncs.com/api-ws/v1/inference", "k", "fun-asr-realtime", list(reversed(terms)))
         self.assertEqual((v1, v2), ("vocab-vera-001", "vocab-vera-001"))
         self.assertEqual(post.call_count, 1)
 
