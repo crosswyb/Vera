@@ -16,6 +16,14 @@ from live.workbench_contracts import Decisions, QuestionDecision, SourceRef
 DETECTION_TERMINAL_STATES = frozenset({'completed', 'superseded', 'dismissed'})
 
 
+LEGACY_PROPOSAL_NOTICE = '旧提案没有可核验的记忆来源，未重新发送。请查看原话后手动提问。'
+
+
+def unmarked_proposal(meeting, task):
+    return (meeting.get('data_scope') == 'real' and task.get('bounded_context') is not True
+            and bool(task.get('proposal') or task.get('known_failures')))
+
+
 def identity(value):
     encoded = json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(',', ':')).encode()
     return hashlib.sha256(encoded).hexdigest()[:24]
@@ -148,7 +156,7 @@ class DetectionRecovery:
         visible = work['segments']
         positions = [i for i, s in enumerate(visible) if s['id'] in {r['segment_id'] for r in refs}]
         context = visible[max(0, min(positions) - 6):max(positions) + 7] if positions else visible
-        task = {'id': key, 'meeting_id': m['id'], 'kind': kind, 'family': family,
+        task = {'id': key, 'meeting_id': m['id'], 'kind': kind, 'family': family, 'bounded_context': True,
             'source_refs': refs, 'context_refs': refs_of(context), 'proposal': proposal,
             'issues': issues or [], 'state': 'pending', 'attempts': 0,
             'max_attempts': 1 if kind == 'correction' else 2, 'created_at': time.time(),
@@ -422,6 +430,13 @@ class DetectionRecovery:
                 m = self.store._get(db, 'wb_meeting', task['meeting_id'])
                 if m['project_id'] != principal['project_id'] or m['state'] not in {'active', 'ended'} or m['research_paused'] or self.blocked_reason(m, db=db):
                     continue
+                if unmarked_proposal(m, task):
+                    task.update(state='needs_review', lease=None, updated_at=time.time(), issues=[{
+                        'field': 'proposal', 'code': 'legacy_source_unknown', 'message': LEGACY_PROPOSAL_NOTICE}])
+                    self.store._put(db, 'wb_detection_task', task['id'], task)
+                    self._event(db, m, 'detection.needs_review', {'task_id': task['id']})
+                    self._save(db, m)
+                    continue
                 # A service incident must not be amplified by this meeting's gaps.
                 if m.get('coordinator_error') or not self.detection_service_ready(m):
                     continue
@@ -440,10 +455,11 @@ class DetectionRecovery:
                 task.update(state='running', attempts=task['attempts'] + 1, lease=uid('lease'), last_claim_at=time.time(), updated_at=time.time())
                 self.store._put(db, 'wb_detection_task', task['id'], task)
                 handled = [action for action in self._items(db, 'wb_detection_action', m['id'])
-                    if any((ref['segment_id'], ref['revision']) in target_keys for ref in action['source_refs'])]
+                    if (m.get('data_scope') != 'real' or action.get('bounded_context') is True)
+                    and any((ref['segment_id'], ref['revision']) in target_keys for ref in action['source_refs'])]
                 deferred = [other for other in self._detection_tasks(db, m['id'])
                     if other['id'] != task['id'] and other['kind'] == 'correction'
-                    and other['family'] == task['family']
+                    and other['family'] == task['family'] and not unmarked_proposal(m, other)
                     and other['state'] not in {'completed', 'superseded'}]
                 return {'meeting': m, 'cursor': max(s['event_seq'] for s in segments),
                     'segments': sorted(segments, key=lambda s: s['event_seq']), 'lane': 'recovery',
@@ -578,7 +594,7 @@ class DetectionRecovery:
                     self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
                         'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
                         'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
-                        'grounding_quote': action.grounding_quote,
+                        'grounding_quote': action.grounding_quote, 'bounded_context': True,
                         **({'memory_inputs': work['memory_entries']['entries']} if work.get('verify_memory') else {})})
                 finally:
                     db.execute('RELEASE detection_item')
@@ -661,6 +677,7 @@ class DetectionRecovery:
             require(not m['research_paused'] and not self.blocked_reason(m, db=db), '请先恢复本场自动查证并检查授权', 409)
             task = self.store._get(db, 'wb_detection_task', tid)
             require(task['meeting_id'] == mid and task['state'] == 'needs_review', '该补偿项无需重试', 409)
+            require(not unmarked_proposal(m, task), LEGACY_PROPOSAL_NOTICE, 409)
             proposals = [task['proposal']] if task.get('proposal') else [
                 failure['proposal'] for failure in task.get('known_failures', [])]
             questions = {q['id']: q for q in self._items(db, 'wb_question', mid)}

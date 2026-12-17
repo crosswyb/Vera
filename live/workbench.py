@@ -2007,6 +2007,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                      manual_requested=True,
                      updated_at=time.time())
             q.pop("progress", None)
+            if not q.get("detection_context"):
+                # The user has supplied the new title/query; this cannot certify
+                # historical material or turn the prior result into public evidence.
+                q["detection_context"] = "reviewed_legacy"
             q.pop("original_target", None)
             q.pop("web_search_requested", None)
             q.pop("evidence_need", None)
@@ -2305,6 +2309,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         search_allowed = permissions.get("search", False) if permissions is not None else meeting["id"] in caps.get("search_meeting_ids", [])
         if not self.meeting_model_allowed(db, meeting):
             return "本会议转写尚未批准发送到当前模型，请重新确认本场授权"
+        if (meeting.get("data_scope") == "real" and question and question.get("id")
+                and not question.get("detection_context")):
+            # Old, unchanged manual text and owner-specified query are distinguishable
+            # from old model proposals. Do not infer the origin of other free text.
+            manual_basis = (question.get("origin") == "manual" and question.get("version") == 1
+                            and question.get("title") == question.get("original_title")
+                            and (not question.get("public_query") or question.get("public_query_origin") == "owner")
+                            and not any(question.get(k) for k in (
+                                "external_fact", "grounding_quote", "original_target", "auto_query_pending")))
+            if not manual_basis:
+                return "旧问题来源未经核对，请查看本场原话后编辑问题与检索词，再开始查证"
         if question is None or (not question.get("web_search_requested") and
                                 (needs_internal_records(question) or is_grounded_explanation(question))):
             return ""

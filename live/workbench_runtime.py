@@ -1913,6 +1913,17 @@ class WorkbenchRuntime:
         if self.stop_event.is_set():
             return
         saving = False
+        # Legacy generated titles and their rolling-topic copies predate source
+        # fencing. Keep the local records; never include them as meeting text.
+        if work["meeting"].get("data_scope") == "real":
+            questions = [q for q in work["questions"] if q.get("detection_context") in
+                         {"meeting", "memory", "reviewed_legacy"}]
+            rolling = dict(work["meeting"].get("rolling_state") or {})
+            topic = rolling.get("active_topic")
+            if topic and not (any(topic in s["text"] for s in work["segments"])
+                              or any(topic in q["title"] for q in questions)):
+                rolling.pop("active_topic")
+            work = {**work, "questions": questions, "meeting": {**work["meeting"], "rolling_state": rolling}}
         try:
             if not any(s.get('is_new', s.get("event_seq", work["cursor"]) > work["meeting"]["coordinator_cursor"]) for s in work["segments"]):
                 decisions = DetectionBatch() if work.get('detection_task') else Decisions(actions=[])

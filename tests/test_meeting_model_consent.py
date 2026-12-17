@@ -11,7 +11,7 @@ import requests
 
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import NewQuestion, Utterance
+from live.workbench_contracts import EditQuestion, NewQuestion, Utterance
 from live.workbench_runtime import OutcomeUnknown, WorkbenchRuntime
 from live_api import create_app
 from tests import test_provider_settings as fixtures
@@ -416,6 +416,59 @@ class MeetingModelConsent(unittest.TestCase):
         self.assertNotIn(entry["text"], str(action))
         self.assertNotIn("历史词甲", q["title"])
         self.assertFalse(q["public_query"])
+
+    def test_legacy_generated_question_stays_local_until_owner_edits_scope(self):
+        self.wb.capabilities.update(detection_triage=False)
+        q = self.wb.question(self.owner, self.mid, NewQuestion(title="合成旧提案标志",
+            public_query="old fixture", web_search_requested=True))
+        with self.store.transaction() as db:
+            q.pop("detection_context")
+            q["origin"] = "coordinator"
+            self.store._put(db, "wb_question", q["id"], q)
+            m = self.wb._meeting(db, self.owner, self.mid, True)
+            m["rolling_state"] = {"active_topic": q["title"]}
+            self.wb._save(db, m)
+        self.assertIsNone(self.wb.claim(self.agent))
+        self.send.side_effect = lambda *_a, **_k: fixtures.completion({"actions": []})
+        self.runtime._coordinate(self.agent, self.wb.coordinator_work(self.agent))
+        prompt = json.loads(json.loads(self.send.call_args.args[0].body)["messages"][1]["content"])
+        self.assertNotIn(q["title"], str(prompt))
+        self.assertTrue(prompt["recent_segments"])
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["questions"][0]["title"], q["title"])
+        self.wb.edit(self.owner, q["id"], EditQuestion(title="人工核对后的新问题", public_query="new fixture",
+            expected_version=1, web_search_requested=True))
+        work = self.wb.claim(self.agent)
+        self.assertEqual(work["question"]["title"], "人工核对后的新问题")
+        self.assertEqual(work["question"]["detection_context"], "reviewed_legacy")
+
+    def test_unmarked_legacy_correction_requires_a_fresh_question_not_a_replay(self):
+        work = self.wb.coordinator_work(self.agent)
+        with self.store.transaction() as db:
+            m = self.wb._meeting(db, self.owner, self.mid, True)
+            self.wb._save_detection_task(db, m, work, "correction", work["segments"],
+                                        proposal={"title": "未标来源的合成提案"})
+            task, = self.store._all(db, "wb_detection_task")
+            task.pop("bounded_context")
+            self.store._put(db, "wb_detection_task", task["id"], task)
+            self.wb._save(db, m)
+        self.assertIsNone(self.wb.detection_recovery_work(self.agent))
+        with self.store.read_transaction() as db:
+            saved = self.store._get(db, "wb_detection_task", task["id"])
+            self.assertEqual((saved["state"], saved["attempts"]), ("needs_review", 0))
+            self.assertEqual(saved["proposal"], task["proposal"])
+        with self.assertRaisesRegex(LiveError, "查看原话后手动提问"):
+            self.wb.retry_detection_task(self.owner, self.mid, task["id"])
+        self.send.assert_not_called()
+
+    def test_older_unchanged_manual_question_can_be_researched_but_not_certified_for_delivery(self):
+        q = self.wb.question(self.owner, self.mid, NewQuestion(title="人工合成问题",
+            public_query="explicit fixture", web_search_requested=True))
+        with self.store.transaction() as db:
+            q.pop("detection_context")
+            self.store._put(db, "wb_question", q["id"], q)
+        work = self.wb.claim(self.agent)
+        self.assertEqual(work["question"]["public_query"], "explicit fixture")
+        self.assertNotIn("detection_context", work["question"])
 
     def test_refiner_rechecks_after_encoding(self):
         work = self.wb.refiner_work(self.agent)
