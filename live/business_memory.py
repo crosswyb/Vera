@@ -466,37 +466,44 @@ class BusinessMemory:
             return
         # Old versions deleted the exclusion row when re-opening a meeting.
         # A missing source AND job no longer distinguish that history from a
-        # never-selected one. Preserve current grants/exclusions/jobs and ask
-        # only for new, per-meeting consent in the ambiguous automatic scope.
+        # never-selected one. Pre-upgrade active meetings may encounter new
+        # automatic settings on close, even if nothing was enabled at upgrade.
+        # For ended meetings, fence only the existing legacy automatic scope.
         db.execute("""
             INSERT INTO records(kind,id,data)
             SELECT ?, json_extract(meeting.data,'$.project_id') || ':' || meeting.id,
                    json_object('excluded',json('false'), 'reopen_id',lower(hex(randomblob(16))),
                                'reopen_reason','legacy_unrecorded')
             FROM records AS meeting
-            JOIN records AS settings ON settings.kind=?
+            LEFT JOIN records AS settings ON settings.kind=?
                 AND settings.id=json_extract(meeting.data,'$.project_id')
             WHERE meeting.kind='wb_meeting'
-              AND json_extract(meeting.data,'$.state') IN ('active','ended')
+              AND json_type(meeting.data,'$.project_id')='text'
               AND COALESCE(json_extract(meeting.data,'$.mode'),'')!='demo'
-              AND json_extract(settings.data,'$.enabled')=1
-              AND json_extract(settings.data,'$.learn_future') IS NOT 0
               AND (
-                json_extract(settings.data,'$.learn_completed')=1
+                json_extract(meeting.data,'$.state')='active'
                 OR (
-                    (json_extract(meeting.data,'$.state')='active'
-                     OR COALESCE(json_extract(meeting.data,'$.ended_at'),0)
-                        >= COALESCE(json_extract(settings.data,'$.enabled_since'),0))
+                    json_extract(meeting.data,'$.state')='ended'
+                    AND json_extract(settings.data,'$.enabled')=1
+                    AND json_extract(settings.data,'$.learn_future') IS NOT 0
                     AND (
-                        json_extract(settings.data,'$.learn_future')=1
-                        OR (json_type(settings.data,'$.learn_future') IS NULL
-                            AND json_extract(meeting.data,'$.permissions.model')=1)
+                        json_extract(settings.data,'$.learn_completed')=1
+                        OR (
+                            COALESCE(json_extract(meeting.data,'$.ended_at'),0)
+                                >= COALESCE(json_extract(settings.data,'$.enabled_since'),0)
+                            AND (
+                                json_extract(settings.data,'$.learn_future')=1
+                                OR (json_type(settings.data,'$.learn_future') IS NULL
+                                    AND json_extract(meeting.data,'$.permissions.model')=1)
+                            )
+                        )
                     )
                 )
               )
               AND NOT EXISTS (
                 SELECT 1 FROM records AS current
-                WHERE current.kind IN (?,?) AND current.id=settings.id || ':' || meeting.id
+                WHERE current.kind IN (?,?)
+                  AND current.id=json_extract(meeting.data,'$.project_id') || ':' || meeting.id
               )
             """, (_SOURCE, _SETTINGS, _SOURCE, _JOB))
         self.store._put(db, "wb_schema", marker, {"complete": True})

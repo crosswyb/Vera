@@ -564,6 +564,60 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
         self.assertEqual(self.wb.control(self.owner, fresh, "end")["state"], "ended")
         self.assertEqual(self.learning_api(fresh)["state"], "queued")
 
+    def assert_old_active_requires_its_own_scope(self, *, no_settings):
+        project = self.owner["project_id"]
+        self.memory.configure(self.owner, self.recipient, False, learn_completed=False, learn_future=False)
+        unfinished = self.wb.create(self.owner, NewMeeting(
+            title="旧库进行中：从未开启本场模型", data_scope="synthetic",
+            permissions={"model": False},
+        ))["id"]
+        closed = self.wb.create(self.owner, NewMeeting(
+            title="旧库已结束：不在历史自动规则", data_scope="synthetic",
+            permissions={"model": False},
+        ))["id"]
+        self.wb.utterance(self.owner, unfinished, Utterance(text=LATER))
+        self.wb.utterance(self.owner, closed, Utterance(text=LATER))
+        self.wb.control(self.owner, closed, "end")
+
+        def stored_source(db, mid):
+            return self.memory._read(db, "wb_business_memory_source", project + ":" + mid)
+
+        with self.store.transaction() as db:
+            if no_settings:
+                self.memory._delete(db, "wb_business_memory_settings", project)
+            self.memory._delete(db, "wb_schema", "memory_unrecorded_source_authorization_v1")
+            self.assertIsNone(stored_source(db, unfinished))
+            self.assertIsNone(stored_source(db, closed))
+
+        self.memory = self.wb.business_memory = BusinessMemory(self.wb)
+        with self.store.read_transaction() as db:
+            marker = stored_source(db, unfinished)
+            self.assertEqual(marker["reopen_reason"], "legacy_unrecorded")
+            self.assertNotIn("recipient_id", marker)
+            self.assertNotIn("grant_id", marker)
+            self.assertIsNone(stored_source(db, closed))
+
+        # Automatic learning may be enabled while this old meeting is still
+        # in progress. It is not an explicit grant for this ambiguous source.
+        self.memory.configure(self.owner, self.recipient, True, learn_completed=False, learn_future=True)
+        self.wb.control(self.owner, unfinished, "end")
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        preview = self.learning_api(unfinished)
+        self.assertEqual(preview["state"], "needs_source_authorization")
+        self.assertEqual(preview["source_authorization_reason"], "legacy_unrecorded")
+        self.assertFalse(preview["uses_archive"])
+        self.assertEqual(self.learning_api(unfinished, preview["retry_token"])["state"], "queued")
+        self.drain()
+        self.assertEqual(self.learning_api(unfinished)["state"], "done")
+        self.assertEqual(len(self.model.calls), 1)
+
+    def test_upgrade_holds_active_source_when_old_auto_learning_is_disabled(self):
+        self.assert_old_active_requires_its_own_scope(no_settings=False)
+
+    def test_upgrade_holds_active_source_without_any_old_memory_configuration(self):
+        self.assert_old_active_requires_its_own_scope(no_settings=True)
+
     def test_confirmed_new_recipient_batch_proceeds_without_old_drafts(self):
         failed, _, old_token = self.failed_auto_learning()
         first = self.meeting([LATER])
