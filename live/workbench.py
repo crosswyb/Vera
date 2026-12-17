@@ -747,7 +747,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?", (kind, mid))
                 self.store.optimize_segment_fts(db)
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
-                db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary') AND id=?", (mid,))
+                db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
         require(error is None, (error or "") + " 部分文件可能已清理，会议记录暂时保留，后续任务已停止。", 409)
         return {"deleted": True, "id": mid}
@@ -2915,6 +2915,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
             for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
                 base = m.get("base_files", {}).get(kind)
+                if (kind == "summary" and base and base["state"] == "save_failed"
+                        and db.execute("SELECT 1 FROM records WHERE kind='wb_summary_revision_export' AND id=?", (mid,)).fetchone()):
+                    lines += ["- 会议纪要修订已保存在应用内，正式文件待写入。"]
+                    continue
                 if base and base["state"] != "stale":
                     lines += [f"- [{label}]({quote(base['path'].split('/')[-1])}) · {base['state']}"]
             lines += [""]
@@ -2964,6 +2968,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # Registered local publications may be recovered; no model/search request
         # is replayed. Cancelled/revised publications still fail their generation fence.
         if publish:
+            self._recover_revision_exports()
             with self.store.read_transaction() as db:
                 pending = [r[0] for r in db.execute(
                     "SELECT id FROM records WHERE kind='wb_document' AND json_extract(data,'$.state') IN ('pending','save_failed')"
@@ -2979,6 +2984,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             self.business_memory.recover(db)
             meetings = self.store._all(db, "wb_meeting")
+            if publish:
+                self._cleanup_revision_stages(db, meetings)
             meetings_by_id = {m["id"]: m for m in meetings}
             unfinished_question_mids = set()
             newly_interrupted_question_mids = set()

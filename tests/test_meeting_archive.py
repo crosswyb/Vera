@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import patch
 from urllib.parse import quote
 
+from live import summary_revision_export as rev_export
 from live.meeting_archive import (SUMMARY_REVISION_RECORD, _term_change, distinct_utterances, final_segments, render_summary,
     render_transcript, transcript_anchor)
 from live.store import LiveError
@@ -810,7 +811,7 @@ class MeetingArchiveTest(unittest.TestCase):
         with patch.object(self.wb, "publish_index", wraps=self.wb.publish_index) as index, \
              patch.object(self.wb.business_memory, "refresh_learning_sources",
                           wraps=self.wb.business_memory.refresh_learning_sources) as learn, \
-             patch.object(self.wb, "_publish_summary", wraps=self.wb._publish_summary) as publish:
+             patch.object(rev_export, "publish_revision", wraps=rev_export.publish_revision) as publish:
             decision, action = self.preview_minutes(url, change)
             self.assertFalse(index.called or learn.called or publish.called)
             self.assertEqual(self.learning_sources()["manual_revisions"], [])
@@ -875,18 +876,122 @@ class MeetingArchiveTest(unittest.TestCase):
         self.assertEqual(reply.json["revision"], 1)
         self.assertEqual(len(self.wb.summary_revisions(self.owner, other)["revisions"]), 1)
 
+    def pending_local_revision(self):
+        url, change = self.related_minutes(self.mid)
+        original = self.wb.meeting_file(self.owner, self.mid, "summary")
+        decisions = self.preview_minutes(url, change)
+        with patch.object(self.wb, "_complete_revision_export", return_value=False):
+            reply = self.client.put(url, headers=self.owner_headers, json={**change, "related": decisions})
+        self.assertTrue(reply.json["archive_pending"])
+        with self.wb.store.read_transaction() as db:
+            receipt = rev_export.read_receipt(db, self.mid)
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+        self.assertNotIn("LuminaX", Path(original["path"]).read_text())
+        return original, receipt, meeting
+
+    def test_registered_local_revision_recovery_preserves_files_and_requires_no_model(self):
+        original, receipt, m = self.pending_local_revision()
+        writer = self.wb.writer_for(m)
+        stage = writer.path(receipt["stage"])
+        self.assertTrue(stage.name.startswith("."))
+        self.assertEqual(stage.suffix, ".tmp")
+        committed = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(committed["state"], "unavailable")
+        self.assertEqual(committed["saved_content"], stage.read_text())
+        # A human-owned version, even with identical bytes, is not the registered inode.
+        user_version = Path(original["path"]).with_name("03-会议纪要-v2.md")
+        user_version.write_text(committed["saved_content"])
+        self.assertFalse(user_version.samefile(stage))
+        with patch.object(self.wb, "archive_meeting", side_effect=AssertionError("local retry only")), \
+             patch.object(self.wb, "_notify_work", side_effect=AssertionError("no new model job")):
+            self.wb.retry_archive(self.owner, self.mid)
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(saved["state"], "saved")
+        self.assertNotEqual(saved["path"], str(user_version))
+        self.assertTrue(user_version.is_file())
+        self.assertEqual(Path(saved["path"]).read_text(), committed["saved_content"])
+        self.assertEqual(Path(original["path"]).read_text(), original["content"])
+        self.assertFalse(stage.exists())
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_general_archive_retry_completes_all_pending_local_artifacts_without_generation(self):
+        _, receipt, m = self.pending_local_revision()
+        writer = self.wb.writer_for(m)
+        writer.clean_temporaries(m["directory"], only=receipt["stage"])
+        self.assertFalse(writer.path(receipt["stage"]).exists())
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            m["recordings"] = [{"id": "track-test", "source": "mic", "path": m["directory"] + "/track.caf",
+                                "state": "saved", "archive_state": "failed"}]
+            m["merged_audio"] = {"state": "failed"}
+            m["transcript_archive_pending"] = True
+            self.wb._save(db, m)
+        with patch.object(self.wb, "_queue_summary", side_effect=AssertionError("no model generation")), \
+             patch.object(self.wb.business_memory, "schedule", side_effect=AssertionError("no learning")), \
+             patch.object(self.wb, "_notify_work") as notify:
+            result = self.wb.retry_archive(self.owner, self.mid)
+        notify.assert_called_once()
+        self.assertEqual(result["recordings"][0]["archive_state"], "pending")
+        self.assertEqual(result["merged_audio"]["state"], "pending")
+        self.assertEqual(result["base_files"]["transcript"]["state"], "saved")
+        self.assertFalse(result.get("transcript_archive_pending"))
+        self.assertEqual(result["index_state"], "saved")
+        self.assertIn("LuminaX", self.wb.meeting_file(self.owner, self.mid, "summary")["content"])
+        with self.wb.store.read_transaction() as db:
+            self.assertIsNone(rev_export.read_receipt(db, self.mid))
+
+    def test_older_summary_without_base_file_record_preserves_original_during_revision(self):
+        url, change = self.related_minutes(self.mid)
+        original = self.wb.meeting_file(self.owner, self.mid, "summary")
+        decisions = self.preview_minutes(url, change)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            m.pop("base_files")
+            self.wb._save(db, m)
+        revised = self.client.put(url, headers=self.owner_headers, json={**change, "related": decisions})
+        self.assertEqual(revised.status_code, 200, revised.json)
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertNotEqual(saved["path"], original["path"])
+        self.assertEqual(Path(original["path"]).read_text(), original["content"])
+        self.assertIn("LuminaX", saved["content"])
+
+    def test_registered_link_recover_is_idempotent_and_local(self):
+        _, receipt, m = self.pending_local_revision()
+        writer = self.wb.writer_for(m)
+        published = rev_export.publish_revision(writer, m, receipt)
+        self.assertTrue(writer.path(published).samefile(writer.path(receipt["stage"])))
+        self.wb.recover()
+        self.wb.recover()
+        final = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(Path(final["path"]), writer.path(published))
+        self.assertFalse(writer.path(receipt["stage"]).exists())
+        self.assertIsNone(self.wb.summary_work(self.agent))
+
+    def test_unregistered_hidden_draft_is_never_published_and_managed_temp_is_reclaimed(self):
+        url, change = self.related_minutes(self.mid)
+        related = self.preview_minutes(url, change)
+        original = self.wb.meeting_file(self.owner, self.mid, "summary")
+        folder = Path(original["path"]).parent
+        public_files = set(folder.glob("03-*.md"))
+        # Ordinary local rejection of the changeset after staging: the SQLite
+        # transaction never approved the revision or its publish receipt.
+        with patch.object(self.wb.business_memory, "refresh_learning_sources", side_effect=LiveError("本地更改未批准", 409)):
+            denied = self.client.put(url, headers=self.owner_headers, json={**change, "related": related})
+        self.assertEqual(denied.status_code, 409)
+        self.assertEqual(set(folder.glob("03-*.md")), public_files)
+        self.assertEqual(self.learning_sources()["manual_revisions"], [])
+        self.wb.recover()
+        self.assertEqual(set(folder.glob("03-*.md")), public_files)
+        self.assertFalse(list(folder.glob(rev_export.PREFIX + "*.tmp")))
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), original)
+
     def test_related_minutes_surface_write_failure_and_recover(self):
         url, change = self.related_minutes(self.mid)
         related = self.preview_minutes(url, change)
         original = self.wb.meeting_file(self.owner, self.mid, "summary")
         write = self.wb.writer.write
 
-        def fail_minutes(path, content):
-            if "03-会议纪要" in path:
-                raise OSError("disk full")
-            return write(path, content)
-
-        with patch.object(self.wb.writer, "write", side_effect=fail_minutes):
+        with patch.object(rev_export, "stage_revision", side_effect=OSError("disk full")):
             rejected = self.client.put(url, headers=self.owner_headers, json={**change, "related": related})
         self.assertEqual(rejected.status_code, 409, rejected.json)
         self.assertEqual(self.learning_sources()["manual_revisions"], [])

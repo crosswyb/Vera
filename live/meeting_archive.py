@@ -4,6 +4,7 @@ import json
 import os
 import re
 import time
+from pathlib import Path
 from datetime import datetime
 from difflib import SequenceMatcher
 
@@ -12,6 +13,7 @@ from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.store import LiveError, encode, require, uid
+from live import summary_revision_export as rev_export
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
 
 
@@ -427,18 +429,12 @@ class MeetingArchive(RecordingArchive):
             if _summary_refs_current(row["source_refs"], current)
         }
 
-    def _publish_summary(self, meeting, content, *, restore=False):
+    def _publish_summary(self, meeting, content):
         # A new attempt (even an identical result) must never adopt another
         # attempt's file, including a file left after a crash before registration.
         writer = self.writer_for(meeting)
         stem = meeting["directory"] + "/03-会议纪要"
         path = stem + ".md"
-        if restore and path in meeting.get("base_file_paths", []) and writer.path(path).is_file():
-            if writer.path(path).read_bytes() == content.encode("utf-8"):
-                meeting["base_files"]["summary"] = {"path": path, "state": "saved",
-                                                     "hash": digest(content), "updated_at": time.time()}
-                meeting["summary"]["visible_hash"] = digest(content)
-                return
         version = 1
         while writer.path(path).exists() or path in meeting.get("base_file_paths", []):
             version += 1
@@ -467,7 +463,23 @@ class MeetingArchive(RecordingArchive):
         if result is None:
             return
         try:
-            self._publish_summary(meeting, self._visible_summary(db, meeting), restore=withdraw)
+            writer = self.writer_for(meeting)
+            content = self._visible_summary(db, meeting)
+            wanted = digest(content)
+            original = meeting["directory"] + "/03-会议纪要.md"
+            if (withdraw and original in meeting.get("base_file_paths", ())
+                    and writer.path(original).is_file()
+                    and writer.path(original).read_bytes() == content.encode("utf-8")):
+                meeting.setdefault("base_files", {})["summary"] = {"path": original, "state": "saved",
+                                                    "hash": wanted, "updated_at": time.time()}
+            else:
+                receipt = rev_export.stage_revision(writer, meeting["directory"], content)
+                self.store._put(db, rev_export.RECORD, meeting["id"], receipt)
+                # Until the receipt is fulfilled the old public file is untouched.
+                # Registry paths are not changed inside this correction transaction.
+                base = meeting.setdefault("base_files", {}).setdefault("summary", {"path": original})
+                base["state"] = "save_failed"
+            summary["visible_hash"] = wanted
         except (OSError, UnicodeError, LiveError):
             raise LiveError("无法核验纪要保存结果，原稿未切换", 409) from None
         # Each changed index needs a new sequence: the artifact writer never overwrites snapshots.
@@ -475,6 +487,77 @@ class MeetingArchive(RecordingArchive):
         if summary.get("state") in {"pending", "running"}:
             self._end_attempt(db, meeting, "failed", "draft_changed")
         self._save(db, meeting)
+
+    def _complete_revision_export(self, mid):
+        # Phase 1: only a committed receipt can get here. If storage lost
+        # a stage, reconstruct the exact approved text, not a model request.
+        try:
+            with self.store.transaction() as db:
+                receipt = rev_export.read_receipt(db, mid)
+                if not receipt:
+                    return True
+                m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
+                if m["state"] != "ended":
+                    return False
+                writer = self.writer_for(m)
+                if not rev_export.valid_stage(writer, m["directory"], receipt):
+                    content = self._visible_summary(db, m)
+                    require(digest(content) == receipt["hash"], "待写入纪要已变化，请人工核对", 409)
+                    receipt = rev_export.stage_revision(writer, m["directory"], content)
+                    self.store._put(db, rev_export.RECORD, mid, receipt)
+            with self.store.transaction() as db:
+                m = self.store._get(db, "wb_meeting", mid)
+                current = rev_export.read_receipt(db, mid)
+                if not current:
+                    return True
+                if (m["state"] != "ended" or current != receipt
+                        or m["summary"].get("visible_hash") != receipt["hash"]):
+                    return False
+                writer = self.writer_for(m)
+                relative = rev_export.publish_revision(writer, m, receipt)
+                m["base_files"]["summary"] = {"path": relative, "hash": receipt["hash"],
+                                             "updated_at": time.time(), "state": "saved"}
+                m.setdefault("base_file_paths", []).append(relative)
+                db.execute("DELETE FROM records WHERE kind=? AND id=?", (rev_export.RECORD, mid))
+                self._event(db, m, "summary.revision_file_saved", {})
+                self._save(db, m)
+            # Only drop our hidden link after the new authoritative path commits.
+            try:
+                rev_export.discard_unused_stage(writer, receipt["stage"])
+            except (OSError, LiveError):
+                pass  # The public receipt is committed; clean the hidden link at startup.
+            return True
+        except (OSError, UnicodeError, LiveError):
+            return False
+
+    def _recover_revision_exports(self):
+        with self.store.read_transaction() as db:
+            pending = [r[0] for r in db.execute("SELECT id FROM records WHERE kind=?", (rev_export.RECORD,))]
+        for mid in pending:
+            if self._complete_revision_export(mid):
+                self.publish_index(mid)
+
+    def _cleanup_revision_stages(self, db, meetings):
+        # Hold the same SQLite writer lock used by prepare/finalize. A live
+        # revision in another process cannot lose its not-yet-committed draft.
+        by_root = {m.get("output_root"): m for m in meetings if m.get("directory") and m.get("output_root")}
+        for root, meeting in by_root.items():
+            try:
+                writer = self.writer_for(meeting, existing_registry_only=True)
+                if writer is None:
+                    continue
+                stages = rev_export.registered_stages(writer)
+                if not stages:
+                    continue
+                keep = {row[0] for row in db.execute("""
+                    SELECT json_extract(r.data,'$.stage') FROM records r JOIN records m ON m.id=r.id
+                    WHERE r.kind=? AND m.kind='wb_meeting' AND json_extract(m.data,'$.output_root')=?""",
+                    (rev_export.RECORD, root))}
+                for stage in stages:
+                    if stage not in keep:
+                        rev_export.discard_unused_stage(writer, stage)
+            except (OSError, LiveError):
+                continue  # A disconnected volume must not prevent other meetings from opening.
 
     def summary_revision_source(self, db, meeting, anchor, revision):
         if meeting["state"] != "ended":
@@ -565,6 +648,8 @@ class MeetingArchive(RecordingArchive):
             owner = self.store._acl(db, principal, meeting["project_id"], {"owner"})
             require(meeting["state"] == "ended", "请先结束会议", 409)
             require(re.fullmatch(r"minutes-[a-f0-9]{24}", anchor), "纪要段落无效", 400)
+            require(not rev_export.read_receipt(db, mid),
+                    "上次修订已保存，请先在会议文件中重试本地归档", 409)
             previous = self._summary_revision(db, mid, anchor)
             revision = previous["revision"] if previous else 0
             require(value.expected_revision == revision, "修订已有新版本，请重新打开纪要", 409)
@@ -633,8 +718,8 @@ class MeetingArchive(RecordingArchive):
             self._sync_summary_file_with_revisions(db, meeting, withdraw=withdraw)
             self.business_memory.refresh_learning_sources(db, meeting, invalidated_revisions=invalidated)
             result = {"anchor": anchor, "revision": record["revision"], "withdrawn": withdraw}
-            if meeting.get("base_files", {}).get("summary", {}).get("state") == "save_failed":
-                result["archive_pending"] = True
+        if not self._complete_revision_export(mid):
+            result["archive_pending"] = True
         if self.publish_index(mid) == "save_failed":
             result["archive_pending"] = True
         return result
@@ -983,6 +1068,8 @@ class MeetingArchive(RecordingArchive):
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
+            require(not rev_export.read_receipt(db, mid),
+                    "上次修订已保存，请先重试本地归档", 409)
             require(self._summary_allowed(db, m), "本场未启用模型总结", 409)
             require(os.environ.get("VERA_DISABLE_SUMMARY_REGENERATION") != "1",
                     "已暂停重新生成，请保留原纪要并手动核对", 409)
@@ -1014,18 +1101,41 @@ class MeetingArchive(RecordingArchive):
         return m
 
     def retry_archive(self, principal, mid):
+        wake_recordings = False
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
+            pending_minutes = rev_export.read_receipt(db, mid)
             for r in m.get("recordings", []):
                 if r.get("archive_state") in {"failed", "cleanup_failed"}:
                     r['archive_state'] = 'pending' if r['archive_state'] == 'failed' else 'cleanup'
                     r.pop('archive_error', None)
+                    wake_recordings = True
             if (m.get("merged_audio") or {}).get("state") == "failed":
                 m["merged_audio"]["state"] = "pending"
                 m["merged_audio"].pop("error", None)
+                wake_recordings = True
+            if pending_minutes:
+                # This is the general local-save action, not just a minutes button.
+                # Retry other local artifacts too, without scheduling model or learning.
+                transcript = m.get("base_files", {}).get("transcript", {})
+                if m.get("transcript_archive_pending") or not self._saved_file_exists(m, transcript):
+                    segments = final_segments(self, db, m, include_disputed=True)
+                    transcript = self._archive_file(db, m, "transcript", render_transcript(m, segments), "02-全量转录")
+                    if job := m.get("audio_import"):
+                        job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
+                    if transcript.get("state") == "saved":
+                        m.pop("transcript_archive_pending", None)
             self._save(db, m)
+        if pending_minutes:
+            if wake_recordings:
+                self._notify_work()
+            saved = self._complete_revision_export(mid)
+            self.publish_index(mid)
+            require(saved, "修订已保存，纪要文件暂未写入，请检查本机目录后重试", 409)
+            with self.store.read_transaction() as db:
+                return self._meeting(db, principal, mid)
         archived = self.archive_meeting(mid)
         self._notify_work()
         return archived
@@ -1058,12 +1168,25 @@ class MeetingArchive(RecordingArchive):
             require(record is not None, "结束会议后自动生成会议文件", 404)
             require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
             member = self.store._acl(db, principal, m["project_id"])
-            path = self.writer_for(m).path(record["path"])
             if kind == "summary":
                 self._hydrate_meeting_summary(db, m)
                 summary = m.get("summary", {})
                 if summary.get("has_result") and not summary.get("result"):
                     raise LiveError("无法确认完整纪要，请核对已保存文件", 409)
+                pending = rev_export.read_receipt(db, mid)
+                if pending:
+                    require(m["state"] == "ended", "会议正在清理，暂不可读取待导出修订", 409)
+                if pending and member["role"] != "owner":
+                    model = render_summary(m, [], summary["result"],
+                                           overview_needs_review=summary.get("overview_needs_review", False),
+                                           presentation=summary.get("presentation"))
+                    return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + model,
+                            "filename": Path(record["path"]).name, "state": "model_only"}
+                if pending:
+                    saved = self._visible_summary(db, m)
+                    require(digest(saved) == pending["hash"], "无法确认已保存的纪要修订", 409)
+                    return {"content": saved, "saved_content": saved, "filename": Path(record["path"]).name, "state": "unavailable"}
+            path = self.writer_for(m).path(record["path"])
             try:
                 content = path.read_text(encoding="utf-8")
             except (OSError, UnicodeError):

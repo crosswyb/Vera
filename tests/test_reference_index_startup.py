@@ -65,6 +65,7 @@ class LocalReferenceIndexStartupTests(unittest.TestCase):
             ("wb_meeting", {**closed, "recordings": [{"state": "recording"}]}),
             ("wb_meeting", {**closed, "summary": {"state": "running"}}),
             ("wb_document", {"state": "save_failed"}),
+            ("wb_summary_revision_export", {"stage": "pending"}),
             ("wb_question", {"state": "queued"}),
             ("wb_question", {"state": "backlog"}),
             ("wb_question", {"state": "paused", "meeting_id": "not-restored"}),

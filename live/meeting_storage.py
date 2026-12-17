@@ -32,7 +32,7 @@ class MeetingStorage:
         self.writer = ArtifactWriter(settings["default_output_root"], registry_path=registry, create_root=first_install)
         self._writers = {str(self.writer.root): self.writer}
 
-    def writer_for(self, meeting):
+    def writer_for(self, meeting, *, existing_registry_only=False):
         root = meeting["output_root"]
         # A volume/directory replaced by a symlink must not redirect old meetings.
         require(str(Path(root).resolve()) == root, "会议保存目录已变化，请恢复原目录后重试", 409)
@@ -40,6 +40,8 @@ class MeetingStorage:
             if root not in self._writers:
                 key = hashlib.sha256(root.encode("utf-8")).hexdigest()
                 registry = self.store.path.with_name(self.store.path.name + ".temporary-" + key + ".sqlite3")
+                if existing_registry_only and not registry.is_file():
+                    return None
                 self._writers[root] = ArtifactWriter(root, registry_path=registry, create_root=False)
             return self._writers[root]
 

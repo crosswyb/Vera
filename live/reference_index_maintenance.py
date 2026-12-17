@@ -76,6 +76,7 @@ def _startup_scope_safe(db, database):
                           OR json_extract(recording.value,'$.archive_state') IN ('pending','converting','cleanup')
                           OR json_type(recording.value,'$.deferred_caf') IS NOT NULL)
         ))
+        OR kind='wb_summary_revision_export'
         OR (kind='wb_document' AND (
             json_type(data,'$.state') IS NOT 'text' OR json_extract(data,'$.state') IN ('pending','save_failed')))
         OR (kind='wb_question' AND (
