@@ -356,7 +356,7 @@ class MergedMeetingAudioTest(unittest.TestCase):
         stage_dir = self.wb.writer.path(before["stage"]["path"])
         self.assertEqual(before["state"], "saved")
         self.assertEqual(identity(result_path), before["identity"])
-        self.assertTrue(stage_dir.is_dir())
+        self.assertFalse(stage_dir.exists(), "index write must not block audio cleanup")
         self.assertNotIn(self.wb.MERGED_FILENAME, self._index_text())
 
         self.wb.recover()

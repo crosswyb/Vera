@@ -254,7 +254,6 @@ class RecordingArchive:
                 '登记的完整音频已变化，保留分轨与暂存文件', 409)
         clean_audio_stage(writer, merged, key='stage')
         self._cleanup_deferred_cafs(writer, m)
-        merged.pop('stage', None)
 
     def recover_merged_audio(self, m):
         merged = m.get('merged_audio') or {}
@@ -271,15 +270,16 @@ class RecordingArchive:
 
     def finalize_merged_audio(self, mid):
         try:
-            if self.publish_index(mid) != 'saved':
-                return
-            # Keep the receipt until the index has also been published. Startup
-            # can repair either part without another merge or a second event.
+            index_saved = self.publish_index(mid) == 'saved'
+            # Keep the receipt until the index has also been published. Clean
+            # the raw tracks per their retention choice independently of index I/O.
             with self.store.transaction() as db:
                 m = self.store._get(db, 'wb_meeting', mid)
                 merged = m.get('merged_audio') or {}
                 if m['state'] == 'ended' and merged.get('state') == 'saved' and merged.get('stage'):
                     self._finish_merged_audio_cleanup(m)
+                    if index_saved:
+                        merged.pop('stage', None)
                     self._save(db, m)
         except (OSError, LiveError):
             pass  # Already registered, or concurrently deleted. Never set failed after commit.
