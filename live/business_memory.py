@@ -46,7 +46,7 @@ _FINAL_DECISION_CUE = re.compile(
     r"大家照办|就这么定|(?:大家|各位)(?:就)?(?:按|照).{1,30}(?:走|执行|办)"
 )
 _MODEL_ERROR = {"request_failed", "outcome_unknown", "interrupted", "stopped", "invalid_output", "review_limit"}
-_SCOPED_RETRY_ERRORS = _MODEL_ERROR | {"retry_authorization_changed"}
+_SCOPED_RETRY_ERRORS = _MODEL_ERROR | {"retry_authorization_changed", "evidence_unavailable", "collection_limit"}
 _MAX_CONTEXT_CHARS = 900
 _MAX_INPUT_CHARS = 12000
 _MAX_BATCH_SEGMENTS = 24
@@ -629,17 +629,24 @@ class BusinessMemory:
         model = self.wb.provider_settings.current.model
         if (not self._quality_trial() or not recipient or not model.enabled or not model.configured
                 or not self._active(config, recipient["recipient_id"])
-                or not self._source_allowed(source, config, meeting)):
+                or meeting.get("mode") == "demo" or (source and source.get("excluded"))):
             return {"state": "unauthorized"}
+        source_allowed = self._source_allowed(source, config, meeting)
         job = self._read(db, _JOB, key)
         if (not job or job.get("learning_revision") != QUALITY_REVISION
                 or job.get("review_pipeline") != REVIEW_PIPELINE or job.get("meeting_id") != mid):
-            return {"state": "unknown"}
-        if (job.get("grant_id") != source.get("grant_id") or not source.get("grant_id")
-                or job.get("recipient_id") != recipient["recipient_id"]):
+            return {"state": "unknown" if source_allowed else "unauthorized"}
+        if job.get("recipient_id") != recipient["recipient_id"]:
             return {"state": "unauthorized"}
         status = job.get("status")
+        grant_id = source.get("grant_id") if source_allowed else None
+        same_grant = bool(grant_id and job.get("grant_id") == grant_id)
+        if not same_grant and not self._requires_scoped_retry(job):
+            return {"state": "unauthorized"}
         result = {}
+        for field in ("previous_attempt_outcome", "previous_recipient_outcome"):
+            if job.get(field):
+                result[field] = job[field]
         if job.get("initial_failure"):
             result["initial_failure"] = job["initial_failure"]["state"]
         if status != "failed" and job.get("epoch") != config["epoch"]:
@@ -661,28 +668,41 @@ class BusinessMemory:
             result["state"] = self._failure_state(job)
             if job.get("error") == "retry_authorization_changed":
                 result["authorization_changed"] = True
+            refs = self._quality_snapshot(db, meeting, config)
+            if not grant_id:
+                # Explicit confirmation may reauthorize this one transcript, not
+                # resurrect an archived-material grant from an excluded version.
+                refs["archive_version"] = ""
+            same_basis = all(job.get(field) == value for field, value in refs.items())
+            restart = not same_grant or not same_basis
+            if not same_basis:
+                result["source_changed"] = True
             if config.get("learning_paused"):
                 result["paused"] = True
-            elif not self._retry_basis(self._quality_snapshot(db, meeting, config), job):
-                result["source_changed"] = True
-            elif job.get("error") in _SCOPED_RETRY_ERRORS and not self._at_collection_limit(job):
+                return result
+            if (self._requires_scoped_retry(job) and refs["total"]
+                    and (restart or not self._at_collection_limit(job))):
                 interface = self._learning_interface(recipient["base_url"])
                 if not interface or (model.api_key and model.api_key in interface):
                     return result
-                # Opaque compare-and-swap, not an authorization. Only the exact failed
-                # generation and the same current grant may be queued again.
+                # This receipt is a compare-and-swap, not permission. Bind the
+                # past attempt and every field of the currently proposed scope.
+                uses_archive = bool(grant_id and source.get("allow_archive_sources"))
                 result["retry_token"] = _token(json.dumps([
-                    project, mid, job["grant_id"], job["recipient_id"], job["epoch"], job.get("created_at"),
+                    project, mid, job.get("grant_id"), job["recipient_id"], job["epoch"], job.get("created_at"),
                     config["epoch"], job.get("retry_generation"), job["error"], interface,
-                    bool(source.get("allow_archive_sources")),
-                    self._quality_snapshot(db, meeting, config),
+                    grant_id, self._permission(meeting), uses_archive, refs,
                 ], sort_keys=True))
                 result["recipient_interface"] = interface
                 name = recipient["name"]
                 if (model.api_key and model.api_key in name) or not re.fullmatch(r"[\w./+ :@-]+", name) or "://" in name:
                     name = "当前模型"
                 result["recipient_name"] = name
-                result["uses_archive"] = bool(source.get("allow_archive_sources"))
+                result["uses_archive"] = uses_archive
+                if restart:
+                    result["restart_required"] = True
+                if not grant_id:
+                    result["requires_source_authorization"] = True
             return result
         if status == "paused":
             return {**result, "state": "paused"}
@@ -715,8 +735,11 @@ class BusinessMemory:
             require(token and current.get("retry_token") == token, "学习状态、依据或授权已变化，请刷新后确认", 409)
             meeting = self._meeting(db, project, mid)
             config = self._config(db, project)
-            self._schedule(db, _entry_key(project, mid), meeting, config,
-                           self._quality_snapshot(db, meeting, config), explicit=True, scoped_retry=True)
+            key = _entry_key(project, mid)
+            if current.get("requires_source_authorization"):
+                self._authorize_source(db, key, meeting, config, allow_archive_sources=False)
+            self._schedule(db, key, meeting, config, self._quality_snapshot(db, meeting, config),
+                           explicit=True, scoped_retry=True)
             result = self._meeting_learning(db, project, mid)
             require(result["state"] in {"queued", "waiting_live"}, "学习未能重新排队", 409)
         if hasattr(self.wb, "_notify_work"):
@@ -735,7 +758,10 @@ class BusinessMemory:
         if job.get("explicit") is False and "initial_failure" not in job:
             job["initial_failure"] = {"state": self._failure_state(job), "reason": job.get("error"),
                                       "phase": job.get("collection_failure", {}).get("phase")}
-        job["prior_retry_outcome"] = self._failure_state(job)
+        outcome = self._failure_state(job)
+        if job.get("explicit") is True and job.get("previous_attempt_outcome") != "outcome_unknown":
+            job["previous_attempt_outcome"] = outcome
+        job["prior_retry_outcome"] = outcome
         job["retry_generation"] = uuid4().hex
         job.pop("collection_failure", None)
 
@@ -940,10 +966,19 @@ class BusinessMemory:
             if excluded:
                 source = {"excluded": True, "recipient_id": "", "permission": None}
                 self._cancel(db, project, meeting_id)
+                job = self._read(db, _JOB, key)
+                if self._requires_scoped_retry(job):
+                    # Exclusion invalidates all previews, even a preview that
+                    # was already proposing a new source grant before exclusion.
+                    job["retry_generation"] = uuid4().hex
+                    self.store._put(db, _JOB, key, job)
                 self._strip_source(db, project, meeting_id)
             elif source and source.get("excluded"):
                 self._delete(db, _SOURCE, key)
-                self.schedule(db, meeting, restoring=True)
+                # Unexcluding removes a block. It is not a fresh data grant
+                # for a previously failed handoff, even with learn_future on.
+                if not self._requires_scoped_retry(self._read(db, _JOB, key)):
+                    self.schedule(db, meeting, restoring=True)
                 return {"excluded": False}
             else:
                 return {"excluded": False}
@@ -967,15 +1002,22 @@ class BusinessMemory:
                 source = self._read(db, _SOURCE, key)
                 require(not source or not source.get("excluded"), "请先取消这场会议的学习排除", 409)
                 existing = self._read(db, _JOB, key)
-                if (self._requires_scoped_retry(existing)
-                        or existing and existing.get("scoped_retry") and existing.get("status") in {"queued", "running", "paused"}):
+                if existing and existing.get("recipient_id") == recipient_id and (
+                        self._requires_scoped_retry(existing)
+                        or existing.get("scoped_retry") and existing.get("status") in {"queued", "running", "paused"}):
                     raise LiveError("本场上次学习未完成，请在本场学习状态中确认重发，不会自动补学", 409)
+                if existing and existing.get("recipient_id") != recipient_id:
+                    require(existing.get("status") != "running", "上一接收方任务尚未停止，未提交所选补学", 409)
                 refs = self._snapshot(db, meeting)
                 require(refs["total"], "所选会议暂无定稿转写", 409)
-                selected.append((key, meeting, refs))
-            for key, meeting, refs in selected:
+                selected.append((key, meeting, refs, bool(existing and existing.get("recipient_id") != recipient_id)))
+            for key, meeting, refs, new_recipient in selected:
                 self._authorize_source(db, key, meeting, config, allow_archive_sources=allow_archive_sources)
-                self._schedule(db, key, meeting, config, refs, explicit=True)
+                self._schedule(db, key, meeting, config, refs, explicit=True, recipient_backfill=True)
+                if new_recipient:
+                    replacement = self._read(db, _JOB, key)
+                    require(replacement and replacement.get("recipient_id") == recipient_id and replacement["status"] == "queued",
+                            "未能为当前接收方建立补学任务，请刷新后核对", 409)
             view = self._view(db, project, recipient_id)
         if hasattr(self.wb, "_notify_work"):
             self.wb._notify_work()
@@ -1033,7 +1075,7 @@ class BusinessMemory:
 
     def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False):
         source = self._read(db, _SOURCE, key)
-        if not self._source_allowed(source, config, meeting):
+        if not self._source_allowed(source, config, meeting) or not source.get("grant_id"):
             source = {"recipient_id": config["recipient_id"], "excluded": False, "automatic": automatic,
                       "permission": self._permission(meeting), "grant_id": uuid4().hex}
         else:
@@ -1100,21 +1142,22 @@ class BusinessMemory:
         return {"transcript_epoch": meeting.get("transcript_revision_epoch", 0),
                 "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
-    def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False):
+    def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False, recipient_backfill=False):
         revision = self._learning_revision()
         if revision == QUALITY_REVISION and "archive_version" not in refs:
             refs = self._quality_snapshot(db, meeting, config)
         old = self._read(db, _JOB, key)
         source = self._read(db, _SOURCE, key)
-        if self._requires_scoped_retry(old) and not scoped_retry:
+        same_recipient = old and old["recipient_id"] == config["recipient_id"]
+        fresh_recipient = bool(recipient_backfill and old and not same_recipient and old.get("status") != "running")
+        if self._requires_scoped_retry(old) and not (scoped_retry or fresh_recipient):
             return
         if (old and old.get("scoped_retry") and old["status"] in {"queued", "running", "paused"}
-                and not scoped_retry):
+                and not (scoped_retry or fresh_recipient)):
             return
         if (revision == QUALITY_REVISION and not explicit and config.get("learn_future") is False
                 and source.get("automatic", True)):
             return
-        same_recipient = old and old["recipient_id"] == config["recipient_id"]
         same_grant = same_recipient and old.get("grant_id") == source["grant_id"]
         same = same_grant and all(old.get(field) == value for field, value in refs.items())
         current_revision = old is not None and old.get("learning_revision") == revision
@@ -1146,8 +1189,7 @@ class BusinessMemory:
                        scoped_retry=True, epoch=config["epoch"])
             self.store._put(db, _JOB, key, old)
             return
-        if scoped_retry and not (same_grant and current_revision and self._requires_scoped_retry(old)
-                                 and self._retry_basis(refs, old) == "transcript_only"):
+        if scoped_retry and not (same_recipient and current_revision and self._requires_scoped_retry(old)):
             return
         if (revision == QUALITY_REVISION and old and old.get("learning_revision") == QUALITY_REVISION
                 and old["status"] == "running"):
@@ -1184,10 +1226,16 @@ class BusinessMemory:
                        else "paused" if (not explicit and config.get("learning_paused"))
                        else "queued")
         retry_receipt = {}
+        if old and old.get("previous_recipient_outcome"):
+            retry_receipt["previous_recipient_outcome"] = old["previous_recipient_outcome"]
+        if (fresh_recipient and self._requires_scoped_retry(old)
+                and retry_receipt.get("previous_recipient_outcome") != "outcome_unknown"):
+            retry_receipt["previous_recipient_outcome"] = self._failure_state(old)
         if scoped_retry:
             self._begin_retry(old)
-            retry_receipt = {field: old[field] for field in ("initial_failure", "prior_retry_outcome", "retry_generation")
-                             if field in old}
+            for field in ("initial_failure", "prior_retry_outcome", "retry_generation", "previous_attempt_outcome"):
+                if field in old:
+                    retry_receipt[field] = old[field]
             retry_receipt["scoped_retry"] = True
         self.store._put(db, _JOB, key, {
             **retry_receipt, **refs, "meeting_id": meeting["id"], "project_id": meeting["project_id"],
@@ -2200,18 +2248,6 @@ class BusinessMemory:
             context.append({**segment, "id": first_id + len(context)})
         return context
 
-    @staticmethod
-    def _retry_basis(refs, job):
-        if all(job.get(field) == value for field, value in refs.items()):
-            return "same"
-        # A new per-meeting confirmation may send the still-authorized
-        # transcript alone after archive consent is removed. Never reuse drafts
-        # from a wider scope or hand over a different transcript revision.
-        if (job.get("archive_version") and refs.get("archive_version") == ""
-                and all(job.get(field) == value for field, value in refs.items() if field != "archive_version")):
-            return "transcript_only"
-        return None
-
     def _same_learning_basis(self, db, meeting, config, job):
         snapshot = (self._quality_snapshot(db, meeting, config) if job.get("learning_revision") == QUALITY_REVISION
                     else self._snapshot(db, meeting))
@@ -3079,7 +3115,9 @@ class BusinessMemory:
             job = raw_job if raw_job.get("recipient_id") == recipient_id else {}
             is_current = self._source_allowed(source, config, meeting) and (
                 job.get("grant_id") == source["grant_id"] or job.get("error") in {"outcome_unknown", "interrupted", "stopped"})
-            if is_current:
+            retry_visible = (quality_view and self._active(config, recipient_id) and not source.get("excluded")
+                             and meeting["state"] == "ended" and self._requires_scoped_retry(job))
+            if is_current or retry_visible:
                 status = job.get("status", "not_started")
             elif meeting["state"] == "ended" and not source.get("excluded") and not seg_total:
                 status = "skipped"
@@ -3115,7 +3153,8 @@ class BusinessMemory:
                                 "collection_incomplete": bool(is_current and job.get("collection_failure")),
                                 "partial": bool(is_current and status == "failed" and job.get("review_pending")
                                                 and job.get("review_completed"))} if quality_view else {}),
-                            "error": ("collection_limit" if collection_limit else job.get("error")) if is_current else None})
+                            "error": ("collection_limit" if collection_limit else job.get("error"))
+                                     if is_current or retry_visible else None})
         entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
         sources.sort(key=lambda item: -item["created_at"])
         reauth_candidates.sort(key=lambda item: -item[0])

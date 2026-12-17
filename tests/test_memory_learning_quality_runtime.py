@@ -320,17 +320,142 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
     def test_revised_basis_does_not_inherit_a_queued_retry_confirmation(self):
         mid, _, token = self.failed_auto_learning()
         self.assertEqual(self.learning_api(mid, token)["state"], "queued")
-        with self.store.transaction() as db:
+        with self.store.read_transaction() as db:
             meeting = self.store._get(db, "wb_meeting", mid)
-            meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
-            self.wb._save(db, meeting)
-            self.memory.schedule(db, meeting)
+            line, = final_segments(self.wb, db, meeting)
+        new_text = "星桥项目复核后确定，应先校验，再登记移交流程。"
+        with self.app.test_client() as client:
+            response = client.put(f"/live/v2/meetings/{mid}/transcript/{line['id']}",
+                                  headers={"Authorization": "Bearer fixture-owner-0"},
+                                  json={"expected_revision": line["revision"], "text": new_text})
+            self.assertEqual(response.status_code, 200, response.get_json())
         self.assertIsNone(self.tick())
         self.assertEqual(self.model.calls, [])
         self.learning_api(mid, token, status=409)
         state = self.learning_api(mid)
         self.assertTrue(state["source_changed"])
-        self.assertNotIn("retry_token", state)
+        self.assertTrue(state["restart_required"])
+        self.assertEqual(self.learning_api(mid, state["retry_token"])["state"], "queued")
+        self.drain()
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertIsNotNone(evidence_id(self.model.calls[0], new_text))
+        self.assertIsNone(evidence_id(self.model.calls[0], OPENING))
+
+    def test_stopped_manual_learning_after_project_memory_edit_needs_current_basis_confirmation(self):
+        mid = self.meeting([OPENING])
+        leased = self.memory.claim(self.agent, self.recipient)
+        self.memory.check_work(self.agent, leased, self.recipient, dispatch=True, request_stage="direct_extract")
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        base = "/live/v2/settings/business-memory"
+        with self.app.test_client() as client:
+            for action in ("stop", "resume"):
+                response = client.post(base + "/learning", headers=headers,
+                                       json={"recipient_id": self.recipient, "action": action})
+                self.assertEqual(response.status_code, 200)
+                if action == "stop":
+                    stopped = self.learning_api(mid)
+                    self.assertTrue(stopped["paused"])
+                    self.assertNotIn("retry_token", stopped)
+            original = self.learning_api(mid)
+            self.assertEqual(original["state"], "outcome_unknown")
+            edited = client.post(base + "/entries", headers=headers, json={
+                "kind": "rule", "subject": "星桥项目", "key": "合成更正", "text": "星桥项目使用本场当前口径。",
+            })
+            self.assertEqual(edited.status_code, 201, edited.get_json())
+        self.learning_api(mid, original["retry_token"], status=409)
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        new = self.learning_api(mid)
+        self.assertTrue(new["restart_required"])
+        self.assertEqual(self.learning_api(mid, new["retry_token"])["state"], "queued")
+        self.learning_api(mid, new["retry_token"], status=409)
+        self.drain()
+        completed = self.learning_api(mid)
+        self.assertEqual(completed["state"], "done")
+        self.assertEqual(completed["previous_attempt_outcome"], "outcome_unknown")
+        self.assertNotIn("initial_failure", completed)
+        self.assertEqual(len(self.model.calls), 1)
+
+    def test_unexclude_never_restores_a_failed_source_until_current_transcript_confirmed(self):
+        mid, _, token = self.failed_auto_learning()
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        base = "/live/v2/settings/business-memory"
+        with self.app.test_client() as client:
+            path = base + "/meetings/" + mid
+            self.assertEqual(client.put(path, headers=headers, json={"excluded": True}).status_code, 200)
+            self.assertEqual(self.learning_api(mid), {"state": "unauthorized"})
+            self.learning_api(mid, token, status=409)
+            restored = client.put(path, headers=headers, json={"excluded": False})
+            self.assertEqual(restored.status_code, 200)
+            self.assertTrue(restored.get_json()["learning_consent"])
+            self.assertEqual(restored.get_json()["sources"][0]["status"], "failed")
+        with self.store.read_transaction() as db:
+            self.assertIsNone(self.memory._read(db, "wb_business_memory_source", self.owner["project_id"] + ":" + mid))
+        self.assertIsNone(self.tick())
+        self.assertEqual(self.model.calls, [])
+        preview = self.learning_api(mid)
+        self.assertTrue(preview["requires_source_authorization"])
+        self.assertTrue(preview["restart_required"])
+        self.assertFalse(preview["uses_archive"])
+        self.assertEqual(self.learning_api(mid, preview["retry_token"])["state"], "queued")
+        self.drain()
+        self.assertEqual(len(self.model.calls), 1)
+        self.assertEqual(self.learning_api(mid)["state"], "done")
+
+    def test_confirmed_new_recipient_batch_proceeds_without_old_drafts(self):
+        failed, _, old_token = self.failed_auto_learning()
+        first = self.meeting([LATER])
+        self.assertEqual(self.learning_api(failed, old_token)["state"], "queued")
+        key = self.owner["project_id"] + ":" + failed
+        old_draft = "之前接收方的合成草稿"
+        with self.store.transaction() as db:
+            job = self.store._get(db, "wb_business_memory_job", key)
+            job["chapter_drafts"] = [{"text": old_draft}]
+            self.store._put(db, "wb_business_memory_job", key, job)
+        headers = {"Authorization": "Bearer fixture-owner-0"}
+        path = "/live/v2/settings/business-memory"
+        with self.app.test_client() as client:
+            ai = client.get("/live/v2/settings", headers=headers).get_json()
+            model = self.wb.provider_settings.current.model
+            update = client.put("/live/v2/settings", headers=headers, json={
+                "revision": ai["revision"], "keep_original_caf": False,
+                "model": {"provider": model.provider, "base_url": model.base_url,
+                          "name": "fixture-model-b", "api_key": "fixture-key-b", "enabled": True},
+                "search": {"provider": "deepseek", "base_url": "https://api.deepseek.com",
+                           "enabled": False, "use_model_key": False},
+            })
+            self.assertEqual(update.status_code, 200, update.get_json())
+            other = client.get(path, headers=headers).get_json()["recipient"]["recipient_id"]
+            self.assertNotEqual(other, self.recipient)
+            selected = {"recipient_id": other, "meeting_ids": [failed, first]}
+            self.assertEqual(client.post(path + "/backfill", headers=headers, json=selected).status_code, 409)
+            self.assertEqual(client.put(path, headers=headers, json={
+                "recipient_id": other, "enabled": True, "learn_future": False,
+            }).status_code, 200)
+            self.assertIsNone(self.memory.claim(self.agent, other))
+            with self.store.read_transaction() as db:
+                parked = self.store._get(db, "wb_business_memory_job", key)
+                self.assertEqual((parked["status"], parked["error"]), ("failed", "retry_authorization_changed"))
+                self.assertNotIn("chapter_drafts", parked)
+            self.learning_api(failed, old_token, status=409)
+            approved = client.post(path + "/backfill", headers=headers, json=selected)
+            self.assertEqual(approved.status_code, 200, approved.get_json())
+        with self.store.read_transaction() as db:
+            job = self.store._get(db, "wb_business_memory_job", key)
+            self.assertNotIn("chapter_drafts", job)
+            self.assertEqual(job["previous_recipient_outcome"], "outcome_unknown")
+            self.assertEqual(job["recipient_id"], other)
+        served = []
+        for _ in range(4):
+            work = self.memory.claim(self.agent, other)
+            if not work:
+                break
+            served.append(work["meeting_id"])
+            self.runtime._learn(self.agent, work, self.runtime.model)
+        self.assertCountEqual(served, [failed, first])
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertNotIn(old_draft, str(self.model.calls))
+        self.assertEqual(self.learning_api(failed)["previous_recipient_outcome"], "outcome_unknown")
 
     def test_first_backfill_remains_one_job_under_repeat_submission(self):
         mid = self.meeting([OPENING])
@@ -394,7 +519,9 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             meeting["transcript_revision_epoch"] = 5
             self.wb._save(db, meeting)
         self.learning_api(mid, token, status=409)
-        self.assertNotIn("retry_token", self.learning_api(mid))
+        current = self.learning_api(mid)
+        self.assertTrue(current["restart_required"])
+        self.assertNotEqual(current["retry_token"], token)
         with patch.object(self.wb.meeting_ask, "_recipient", return_value={"recipient_id": "a" * 64}):
             self.learning_api(another, other_token, status=409)
             self.assertEqual(self.learning_api(another), {"state": "unauthorized"})
