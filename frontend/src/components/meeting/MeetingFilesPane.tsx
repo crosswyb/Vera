@@ -84,6 +84,10 @@ export function MeetingFilesPane({
     merged?.state !== 'merging' &&
     (merged?.can_merge || savedRecordings.length >= 2)
   const summary = summaryPresentation(meeting, capabilities)
+  const archiveError = meeting.archive_error || (isOwner && meeting.state === 'ended' && (
+    meeting.base_files?.summary?.state === 'save_failed' ? '纪要文件未写入，请检查文件夹权限和可用空间。'
+      : meeting.index_state === 'save_failed' ? '会议索引未写入，请检查文件夹权限和可用空间。' : ''
+  ))
 
   const handleMerge = async () => {
     setMerging(true)
@@ -124,7 +128,7 @@ export function MeetingFilesPane({
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
-          {meeting.archive_error && (
+          {archiveError && (
             <button
               type="button"
               disabled={retryingArchive}
@@ -148,9 +152,9 @@ export function MeetingFilesPane({
         </div>
       </div>
 
-      {meeting.archive_error && (
+      {archiveError && (
         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
-          {meeting.archive_error}
+          {archiveError}
         </div>
       )}
 

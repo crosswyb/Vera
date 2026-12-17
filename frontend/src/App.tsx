@@ -2663,8 +2663,8 @@ export function App() {
         meetingId={summaryRevState.meetingId}
         initialAnchor={summaryRevState.anchor}
         api={api}
-        onSaved={() => {
-          notify('纪要修订已保存')
+        onSaved={(archivePending) => {
+          notify(archivePending ? '修订已保存，但纪要文件或索引未写入。请在会议文件中重试保存。' : '纪要修订已保存')
           summaryReqSeqRef.current += 1
           summaryInFlightRef.current = null
           setSummaryError(null)

@@ -9,13 +9,13 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
 
-from live.meeting_archive import SUMMARY_REVISION_RECORD
+from live.meeting_archive import SUMMARY_REVISION_RECORD, final_segments, transcript_fingerprint
 from live.memory_learning_quality import contains_credential_instruction, surface_conflict
 from live.model_transport import ModelHTTPError
 from live.provider_settings import ModelService
 from live.source_reader import Researcher
 from live.store import LiveError
-from live.workbench_contracts import NewMeeting, SummaryRevisionVersion, TranscriptCorrection, Utterance
+from live.workbench_contracts import NewMeeting, SummaryRevisionEdit, SummaryRevisionVersion, TranscriptCorrection, Utterance
 from live.workbench_runtime import LearningQuote, WorkbenchRuntime, learning_entries, learning_nominations
 from live_api import create_app
 from tests.test_workbench_ask_session import CaptureModel
@@ -432,6 +432,35 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
                                  ("updated", "queued", 0))
             self.drain()
             self.assertEqual(len(self.rows()), 1)
+
+    def test_related_minutes_withdrawal_blocks_late_reply_and_keeps_unknown_stopped(self):
+        mid = self.meeting(["讨论 LumiraX 适配方案。"])
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", mid)
+            segments = final_segments(self.wb, db, meeting)
+            refs = [{"segment_id": segments[0]["id"], "revision": segments[0]["revision"]}]
+            meeting["summary"] = {"state": "completed", "fingerprint": transcript_fingerprint(segments),
+                                  "result": {"topics": [{"text": "讨论 LumiraX。", "source_refs": refs}],
+                                             "decisions": [{"text": "采用 LumiraX。", "source_refs": refs}]}}
+            self.wb._save(db, meeting)
+        listing = self.wb.summary_revisions(self.owner, mid)
+        topic, decision = listing["points"]
+        edit = dict(expected_revision=0, summary_version=listing["summary_version"], text="讨论 LuminaX。")
+        preview = self.wb.edit_summary_revision(self.owner, mid, topic["anchor"],
+                                                SummaryRevisionEdit(**edit, preview_if_related=True))["preview"][0]
+        related = [{k: preview[k] for k in ("anchor", "expected_revision", "preview_id")}]
+        self.memory.backfill(self.owner, self.recipient, [mid], allow_archive_sources=True)
+        self.wb.edit_summary_revision(self.owner, mid, topic["anchor"], SummaryRevisionEdit(**edit, related=related))
+        with patch("time.time", return_value=time.time() + 7):
+            leased = self.memory.claim(self.agent, self.recipient)
+        self.memory.check_work(self.agent, leased, self.recipient, dispatch=True)
+        self.wb.edit_summary_revision(self.owner, mid, decision["anchor"],
+                                      SummaryRevisionVersion(expected_revision=1), withdraw=True)
+        self.assertFalse(self.memory.finish(self.agent, leased, self.recipient, entries=[]))
+        self.assertIsNone(self.memory.claim(self.agent, self.recipient))
+        self.assertEqual(self.memory.settings(self.owner, self.recipient)["sources"][0]["error"], "outcome_unknown")
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.model.calls, [])
 
     def test_withdrawn_revision_invalidates_memory_learned_from_archive(self):
         self.check_revision_pruning(withdraw=True)

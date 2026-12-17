@@ -6,8 +6,9 @@ import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import quote
 
-from live.meeting_archive import (SUMMARY_REVISION_RECORD, distinct_utterances, final_segments, render_summary,
+from live.meeting_archive import (SUMMARY_REVISION_RECORD, _term_change, distinct_utterances, final_segments, render_summary,
     render_transcript, transcript_anchor)
 from live.store import LiveError
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, MeetingPermissions, NewMeeting,
@@ -746,3 +747,145 @@ class MeetingArchiveTest(unittest.TestCase):
             self.wb.retry_summary(self.owner, self.mid, regenerate=True)
         self.assertIsNone(self.wb.summary_work(self.agent))
         self.assertEqual(Path(saved["path"]).read_text(), saved["content"])
+
+    def test_minutes_link_only_single_distinct_term_edits(self):
+        self.assertEqual(_term_change("对接“星云舱”。", "对接“星云仓”。"), ("星云舱", "星云仓"))
+        for old, new in [("交付三台", "交付四台"), ("周三", "周四"), ("A12", "A13"), ("否决", "赞同"),
+                         ("“拿到三台”", "“拿到四台”"), ("LumiraX 跟 LumiraX", "LuminaX 跟 LumiraX"),
+                         ("禁用 LumiraX", "启用 LuminaX")]:
+            self.assertIsNone(_term_change(old, new))
+
+    def related_minutes(self, mid):
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="source-a", text="讨论 LumiraX 的适配方案。"))
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="source-b", text="另一家供应商也叫 LumiraX。"))
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+
+        def point(text, index=0):
+            return {"text": text, "source_refs": [{"segment_id": work["segments"][index]["id"], "revision": 1}]}
+
+        self.wb.finish_summary(self.agent, work, result={
+            "topics": [point("讨论 LumiraX 适配方案。")],
+            "decisions": [point("采用 LumiraX。")],
+            "actions": [point("跟踪 LumiraX 适配。"), point("联系 LumiraX。", 1),
+                        point("比较 LumiraX 和 LumiraX。"), point("联系 LumiraX2。")],
+        })
+        listing = f"/live/v2/meetings/{mid}/summary-revisions"
+        data = self.client.get(listing, headers=self.owner_headers).json
+        url = listing + "/" + data["points"][0]["anchor"]
+        change = {"expected_revision": 0, "summary_version": data["summary_version"], "text": "讨论 LuminaX 适配方案。"}
+        return url, change
+
+    def preview_minutes(self, url, change):
+        preview = self.client.put(url, headers=self.owner_headers, json={**change, "preview_if_related": True})
+        self.assertEqual(preview.status_code, 200, preview.json)
+        self.assertEqual([item["after"] for item in preview.json["preview"]], ["采用 LuminaX。", "跟踪 LuminaX 适配。"])
+        return [{k: item[k] for k in ("anchor", "expected_revision", "preview_id")} for item in preview.json["preview"]]
+
+    def test_minutes_related_preview_and_confirm_only_selected_preserve_transcript(self):
+        url, change = self.related_minutes(self.mid)
+        transcript = self.wb.meeting_file(self.owner, self.mid, "transcript")
+        with patch.object(self.wb, "publish_index", wraps=self.wb.publish_index) as index, \
+             patch.object(self.wb.business_memory, "refresh_learning_sources",
+                          wraps=self.wb.business_memory.refresh_learning_sources) as learn, \
+             patch.object(self.wb, "_publish_summary", wraps=self.wb._publish_summary) as publish:
+            decision, action = self.preview_minutes(url, change)
+            self.assertFalse(index.called or learn.called or publish.called)
+            self.assertEqual(self.learning_sources()["manual_revisions"], [])
+            confirmed = {**change, "related": [action]}
+            saved = self.client.put(url, headers=self.owner_headers, json=confirmed)
+            self.assertEqual(saved.status_code, 200, saved.json)
+            self.assertNotIn("archive_pending", saved.json)
+            self.assertEqual((publish.call_count, learn.call_count, index.call_count), (1, 1, 1))
+            self.assertEqual(self.client.put(url, headers=self.owner_headers, json=confirmed).status_code, 409)
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "transcript"), transcript)
+        file = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(Path(file["path"]).read_text(encoding="utf-8"), file["content"])
+        self.assertIn("讨论 LuminaX 适配方案。", file["content"])
+        self.assertIn("跟踪 LuminaX 适配。", file["content"])
+        self.assertIn("采用 LumiraX。", file["content"])
+        self.assertIn("联系 LumiraX。", file["content"])
+        self.assertEqual(len(self.learning_sources()["manual_revisions"]), 2)
+        self.assertEqual(self.client.delete(url.rsplit("/", 1)[0] + "/" + action["anchor"], headers=self.owner_headers,
+                                            json={"expected_revision": 1}).status_code, 200)
+        undone = self.wb.meeting_file(self.owner, self.mid, "summary")["content"]
+        self.assertIn("跟踪 LumiraX 适配。", undone)
+        self.assertIn("讨论 LuminaX 适配方案。", undone)
+
+    def test_minutes_preview_bound_to_meeting_version_draft_and_every_anchor(self):
+        url, change = self.related_minutes(self.mid)
+        decision, action = self.preview_minutes(url, change)
+        confirmed = {**change, "related": [decision, action]}
+        member = {"Authorization": "Bearer fixture-member-1"}
+        self.assertEqual(self.client.put(url, headers=member, json=confirmed).status_code, 403)
+        self.assertEqual(self.client.put(url, headers=member, json={**change, "preview_if_related": True}).status_code, 403)
+        other = self.wb.create(self.owner, NewMeeting(title="另一场同文同锚会议"))["id"]
+        other_url, other_change = self.related_minutes(other)
+        self.assertEqual(other_change, change)
+        self.assertEqual(self.client.put(other_url, headers=self.owner_headers, json=confirmed).status_code, 409)
+        self.assertEqual(self.wb.summary_revisions(self.owner, other)["revisions"], [])
+        for override in ({"summary_version": "0" * 64}, {"text": "讨论 LumiroX 适配方案。"},
+                         {"text": "否决 LuminaX 适配方案。"}, {"related": [decision, {**action, "expected_revision": 2}]}):
+            self.assertEqual(self.client.put(url, headers=self.owner_headers, json={**confirmed, **override}).status_code, 409)
+        self.assertEqual(self.learning_sources()["manual_revisions"], [])
+        # A manual edit between preview and commit must veto the whole batch, including its first valid target.
+        action_url = url.rsplit("/", 1)[0] + "/" + action["anchor"]
+        manual = {**change, "text": "只在本栏沿用 LumiraX。"}
+        self.assertEqual(self.client.put(action_url, headers=self.owner_headers, json=manual).status_code, 200)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=confirmed).status_code, 409)
+        fresh = self.client.put(url, headers=self.owner_headers, json={**change, "preview_if_related": True}).json
+        self.assertEqual([item["anchor"] for item in fresh["preview"]], [decision["anchor"]])
+        self.assertEqual([r["text"] for r in self.learning_sources()["manual_revisions"]], [manual["text"]])
+        sid = self.learning_sources()["manual_revisions"][0]["source_refs"][0]["segment_id"]
+        self.wb.correct_transcript(self.owner, self.mid, sid, TranscriptCorrection(
+            expected_revision=1, text="这里其实是另一件事。"))
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json={**change, "related": [decision]}).status_code, 409)
+
+    def test_minutes_rejection_and_sentence_edits_remain_single(self):
+        url, change = self.related_minutes(self.mid)
+        self.preview_minutes(url, change)
+        self.assertEqual(self.client.put(url, headers=self.owner_headers, json=change).status_code, 200)
+        self.assertEqual(len(self.learning_sources()["manual_revisions"]), 1)
+        other = self.wb.create(self.owner, NewMeeting(title="语义变化"))["id"]
+        other_url, other_change = self.related_minutes(other)
+        reply = self.client.put(other_url, headers=self.owner_headers, json={
+            **other_change, "text": "否决 LuminaX 适配方案。", "preview_if_related": True})
+        self.assertEqual(reply.json["revision"], 1)
+        self.assertEqual(len(self.wb.summary_revisions(self.owner, other)["revisions"]), 1)
+
+    def test_related_minutes_surface_write_failure_and_recover(self):
+        url, change = self.related_minutes(self.mid)
+        related = self.preview_minutes(url, change)
+        original = self.wb.meeting_file(self.owner, self.mid, "summary")
+        write = self.wb.writer.write
+
+        def fail_minutes(path, content):
+            if "03-会议纪要" in path:
+                raise OSError("disk full")
+            return write(path, content)
+
+        with patch.object(self.wb.writer, "write", side_effect=fail_minutes):
+            rejected = self.client.put(url, headers=self.owner_headers, json={**change, "related": related})
+        self.assertEqual(rejected.status_code, 409, rejected.json)
+        self.assertEqual(self.learning_sources()["manual_revisions"], [])
+        self.assertEqual(self.wb.meeting_file(self.owner, self.mid, "summary"), original)
+
+        def fail_index(path, content):
+            if "/index-" in path:
+                raise OSError("disk full")
+            return write(path, content)
+
+        with patch.object(self.wb.writer, "write", side_effect=fail_index):
+            response = self.client.put(url, headers=self.owner_headers, json={**change, "related": related})
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertTrue(response.json["archive_pending"])
+        self.assertEqual(len(self.learning_sources()["manual_revisions"]), 3)
+        self.assertEqual(self.wb.snapshot(self.owner, self.mid)["meeting"]["index_state"], "save_failed")
+        self.wb.retry_archive(self.owner, self.mid)
+        saved = self.wb.meeting_file(self.owner, self.mid, "summary")
+        self.assertEqual(Path(saved["path"]).read_text(encoding="utf-8").count("LuminaX"), 3)
+        meeting = self.wb.snapshot(self.owner, self.mid)["meeting"]
+        self.assertEqual(meeting["index_state"], "saved")
+        index = self.wb.writer.path(meeting["index_path"]).read_text(encoding="utf-8")
+        self.assertIn(quote(Path(saved["path"]).name), index)
+        self.assertNotIn("save_failed", index)
