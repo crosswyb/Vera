@@ -64,12 +64,12 @@ function formatCoverageLabel(turn: AskTurn): string {
   const cov = turn.coverage
   if (Array.isArray(cov) && cov.length > 0) {
     const names = cov.map((m: AskCoverageMeeting) => m.title).filter(Boolean)
-    if (names.length > 0) return `回答依据 · ${names.join('、')}`
+    if (names.length > 0) return `已查阅 · ${names.join('、')}`
   } else if (cov && !Array.isArray(cov)) {
     if (cov.label) return cov.label
     if (cov.meetings && cov.meetings.length > 0) {
       const names = cov.meetings.map((m) => m.title).filter(Boolean)
-      if (names.length > 0) return `回答依据 · ${names.join('、')}`
+      if (names.length > 0) return `已查阅 · ${names.join('、')}`
     }
   }
   return ''

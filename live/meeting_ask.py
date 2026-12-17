@@ -26,7 +26,6 @@ from live.memory_preferences import folded
 from live.model_budget import ModelBudget
 from live.model_transport import ModelHTTPError, ModelRequestError
 from live.output_validation import OutputValidationError, failure_details, failure_message
-from live.source_reader import relevance_terms
 from live.store import LiveError, require
 from live.workbench_contracts import Contract, SourceRef
 from live.workbench_runtime import OutcomeUnknown, TextModel
@@ -62,27 +61,9 @@ def _localize_source_labels(text, label_to_title):
     return _SOURCE_LABEL_REF.sub(replace, text)
 
 
-def _complete_citations(sent_citations, evidence_ids, answer_text, label_to_mid):
-    """Fill omitted citations for named meetings and immediate mid-sentence continuations."""
+def _complete_citations(sent_citations, evidence_ids):
+    """Keep explicitly selected evidence and verifiable split utterances."""
     chosen = [index - 1 for index in dict.fromkeys(evidence_ids)]
-    if answer_text and label_to_mid:
-        cited_mids = {sent_citations[idx]["meeting_id"] for idx in chosen}
-        mentioned_labels = list(dict.fromkeys(f"会议{m.group(1)}" for m in _SOURCE_LABEL_REF.finditer(answer_text)))
-        clauses = [part.strip() for part in re.split(r"[。！？?!；;\n]+", answer_text) if part.strip()]
-        for label in mentioned_labels:
-            mid = label_to_mid.get(label)
-            if not mid or mid in cited_mids:
-                continue
-            label_clauses = [part for part in clauses if re.search(rf"(?<![A-Za-z0-9]){re.escape(label)}(?!\d)", part)]
-            clause_terms = relevance_terms(folded(" ".join(label_clauses)))
-            candidates = [i for i, src in enumerate(sent_citations) if src["meeting_id"] == mid and i not in chosen]
-            if candidates:
-                best = max(
-                    candidates,
-                    key=lambda i: (len(clause_terms & relevance_terms(folded(sent_citations[i]["text"]))), -i),
-                )
-                chosen.append(best)
-                cited_mids.add(mid)
     final_indices, seen = [], set()
     for idx in chosen:
         if idx not in seen:
@@ -1309,10 +1290,17 @@ class MeetingAsk:
             if turn.replay:
                 turn.citations = [turn.citations[index - 1] for index in dict.fromkeys(reply.evidence_ids)]
             else:
-                turn.citations = _complete_citations(
-                    turn.citations, reply.evidence_ids, reply.short_answer, label_to_mid)
+                turn.citations = _complete_citations(turn.citations, reply.evidence_ids)
             turn.answer = _localize_source_labels(reply.short_answer, label_to_title)
             turn.uncertainty = [_localize_source_labels(reply.gap, label_to_title)] if reply.gap else []
+            cited_meetings = {citation["meeting_id"] for citation in turn.citations}
+            mentioned_meetings = {
+                label_to_mid[label.group(0)]
+                for label in _SOURCE_LABEL_REF.finditer(reply.short_answer)
+                if label.group(0) in label_to_mid
+            }
+            if mentioned_meetings - cited_meetings:
+                turn.uncertainty.append("回答提及的部分会议没有可核对的引文，请勿将其视为已证实。")
             turn.state = "answered"
             return self._response(turn)
 

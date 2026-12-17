@@ -1008,7 +1008,7 @@ class AskIntegration(unittest.TestCase):
         shown = self.global_show(sid, self.global_send(sid, question="星桥网关验收口径是什么？"))
         self.assertEqual([c["segment_id"] for c in shown["citations"]], ["ep1:mic:s1", "ep1:mic:s2"])
 
-    def test_complete_citations_backfills_omitted_citation_for_named_meeting(self):
+    def test_named_meeting_without_selected_evidence_does_not_gain_a_citation(self):
         self.grant(True, self.old)
         self.grant(True, self.current)
         self.provider.on_call = lambda prompt: {
@@ -1020,8 +1020,9 @@ class AskIntegration(unittest.TestCase):
         shown = self.global_show(sid, self.global_send(sid, question="梧桐验收口径怎么定的？"))
         cited_mids = [c["meeting_id"] for c in shown["citations"]]
         self.assertIn(self.old, cited_mids)
-        self.assertIn(self.current, cited_mids)
-        self.assertTrue(any(self.new_quote in c["text"] for c in shown["citations"]))
+        self.assertNotIn(self.current, cited_mids)
+        self.assertTrue({self.old, self.current}.issubset({c["meeting_id"] for c in shown["coverage"]}))
+        self.assertIn("部分会议没有可核对的引文", shown["uncertainty"][-1])
 
     def test_global_named_compact_date_meeting_targets_single_meeting_and_passes_metadata(self):
         from datetime import datetime
