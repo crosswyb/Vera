@@ -462,6 +462,23 @@ class BusinessMemory:
                 project TEXT NOT NULL, prefix TEXT NOT NULL, entry_id TEXT NOT NULL,
                 PRIMARY KEY (project,prefix,entry_id))""")
 
+            # Older binaries know only the raw source/settings rows. These two
+            # additive triggers preserve deletion and revocation while downgraded.
+            db.execute("""CREATE TRIGGER IF NOT EXISTS wb_finished_memory_delete_source
+                AFTER DELETE ON records WHEN OLD.kind='wb_business_memory_source' BEGIN
+                  DELETE FROM records WHERE kind IN ('wb_memory_artifact_source','wb_memory_artifact_revoked')
+                    AND id >= OLD.id || ':' AND id < OLD.id || ';';
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS wb_finished_memory_old_client_revocation
+                AFTER UPDATE OF data ON records WHEN OLD.kind='wb_business_memory_settings'
+                  AND json_extract(NEW.data,'$.artifact_contract')=1
+                  AND json_extract(OLD.data,'$.artifact_grant')=json_extract(NEW.data,'$.artifact_grant')
+                  AND (json_extract(NEW.data,'$.enabled') IS NOT 1
+                       OR json_extract(NEW.data,'$.recipient_id') IS NOT json_extract(OLD.data,'$.recipient_id'))
+                BEGIN
+                  UPDATE records SET data=json_set(data,'$.artifact_contract',0,'$.artifact_grant',NULL)
+                    WHERE kind=NEW.kind AND id=NEW.id;
+                END""")
             self._fence_legacy_auto_sources(db)
             self._migrate_artifact_sources(db)
 

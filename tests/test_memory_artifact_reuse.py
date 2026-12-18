@@ -273,6 +273,24 @@ class ArtifactLineage(unittest.TestCase):
         self.memory.configure(self.owner,"receiver-b",True,artifact_contract=1)
         self.assertIsNone(self.select())
         self.assertIsNone(self.memory.claim(self.agent,"receiver-b"))
+    def test_old_writer_deletion_and_disable_during_rollback_cannot_revive_a_card_grant(self):
+        self.meeting("first","2026-08-01",legacy.OLD_RULE)
+        self.learn("first",self.entry())
+        self.memory.configure(self.owner,"receiver-b",True,artifact_contract=1)
+        self.assertTrue(self.select())
+        # Simulate the exact old writer: change old fields without removing new fields.
+        with self.store.transaction() as db:
+            cfg=self.memory._config(db,self.project)
+            self.store._put(db,"wb_business_memory_settings",self.project,{**cfg,"enabled":False})
+            cfg=self.memory._config(db,self.project)
+            self.store._put(db,"wb_business_memory_settings",self.project,{**cfg,"enabled":True})
+        self.assertIsNone(self.select())
+        self.memory.configure(self.owner,"receiver-b",True,artifact_contract=1)
+        self.assertTrue(self.select())
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_business_memory_source' AND id=?",(self.project+":first",))
+            self.assertEqual(db.execute("SELECT count(*) FROM records WHERE kind IN ('wb_memory_artifact_source','wb_memory_artifact_revoked')").fetchone()[0],0)
+        self.assertIsNone(self.select())
     def test_remaining_unreviewed_fragment_does_not_prove_complete_rule(self):
         entry={"origin":"learned","artifact_reduced":True,"groups":[{},{}],"text":"样机必须附复核单","scope":"夜班"}
         group={"grounded":True}
