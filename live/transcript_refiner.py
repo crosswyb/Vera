@@ -369,14 +369,16 @@ _CN_UNITS = (
 # Python regex alternatives are ordered. Match the longest units first so a
 # common prefix (千, 千瓦) cannot hide the difference in the actual unit.
 _CN_UNIT = "|".join(sorted(_CN_UNITS.split(), key=len, reverse=True))
+# SI prefixes use case to distinguish mega from milli. Storage also uses
+# capital B for bytes vs lower-case b for bits and 'i' for binary prefixes.
+_STORAGE_UNIT = r"[KkMGT](?:i)?[Bb]"
+_CASE_SENSITIVE_UNITS = frozenset(("MPa", "mPa", "ML", "MW", "mW", "MWh", "mWh", "MHz", "mHz"))
 _QUANTITY_UNIT = (
     rf"{_CN_UNIT}|[%‰℃℉]|°[CF]|"
-    r"(?:MPa|mPa|kPa|hPa|Pa|ML|mL|ml|L|l|m[³3]|cm[³3]|mm[³3]|"
-    r"(?i:mins?|hrs?|secs?|ms|[µμ]s|km|mm|cm|kg|kwh|kw|mw|mhz|ghz|usd|s|h))(?![A-Za-z0-9])"
+    rf"(?:{_STORAGE_UNIT}|MPa|mPa|kPa|hPa|Pa|ML|mL|ml|L|l|m[³3]|cm[³3]|mm[³3]|"
+    r"MWh|mWh|MW|mW|MHz|mHz|"
+    r"(?i:mins?|hrs?|secs?|ms|[µμ]s|km|mm|cm|kg|kwh|kw|mwh|mw|mhz|ghz|usd|s|h))(?![A-Za-z0-9])"
 )
-# These SI spellings distinguish prefixes by case. Do not collapse mega
-# and milli on otherwise identical numeric spans.
-_CASE_SENSITIVE_UNITS = frozenset(("MPa", "mPa", "ML"))
 _SPOKEN_IDENTIFIER_DIGITS = dict(_CN_DIGIT_MAP, 幺="1")
 _SPOKEN_IDENTIFIER_RUN = r"[零〇一二三四五六七八九幺]{2,}"
 _NUMBERED_GLOSSARY = r"[A-Za-z]{1,12}[-_ \t]?([0-9]{2,10})"
@@ -409,7 +411,9 @@ def _numeric_signature(text, numbered_terms=()):
     quantities = []
     for quantity in _NUMERIC_QUANTITY_RE.finditer(normalized):
         bound, currency, sign, value, raw_unit = quantity.groups()
-        unit = raw_unit if raw_unit in _CASE_SENSITIVE_UNITS else (raw_unit or "").lower()
+        unit = raw_unit or ""
+        if unit not in _CASE_SENSITIVE_UNITS and not re.fullmatch(_STORAGE_UNIT, unit):
+            unit = unit.lower()
         # Spacing is formatting; the same ordered atoms must still be present.
         quantities.append(((bound, currency, sign, unit), re.sub(r"[ \t]", "", value),
                            quantity.span("value") in identifier_spans))

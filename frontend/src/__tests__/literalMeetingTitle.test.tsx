@@ -40,3 +40,31 @@ it('also keeps a legacy title literal without disabling its verified transcript 
   screen.getByRole('button', { name: title }).click()
   expect(locate).toHaveBeenCalledExactlyOnceWith('mid', 'seg')
 })
+
+
+it('renders the exact known legacy title as a nested-bracket link label without altering its explicit target', async () => {
+  const sid = 'c'.repeat(32)
+  const title = '阶段 **会审** [一期]（材料）'
+  const href = 'https://example.invalid/record'
+  const locate = vi.fn()
+  const api = vi.fn(async (path: string) => {
+    if (path === '/live/v2/ask/models') return { profiles: [] }
+    if (path === '/live/v2/ask/sessions') return { sessions: [{ session_id: sid }] }
+    if (path === '/live/v2/ask/session/' + sid) return {
+      session_id: sid, turns: [{
+        turn_id: 'd'.repeat(32), status: 'answered',
+        answer: '记录：[' + title + '](' + href + ')；引用《' + title +
+          '》；并列资料 [公开说明](https://example.invalid/handbook)。',
+        citations: [{ meeting_id: 'mid', segment_id: 'seg', title, text: '合成引文。' }],
+      }],
+    }
+    throw new Error('Unexpected request from fixture')
+  })
+  render(<VeraChatView api={api as never} meetings={[]} onNotify={vi.fn()} onOpenSettingsAI={vi.fn()}
+    onOpenTranscriptSource={locate} onOpenSummaryRevision={vi.fn()} onOpenAnswerFeedback={vi.fn()} />)
+  expect(await screen.findByRole('link', { name: title })).toHaveAttribute('href', href)
+  expect(screen.getByRole('link', { name: '公开说明' })).toHaveAttribute('href', 'https://example.invalid/handbook')
+  expect(screen.getByText('；引用《' + title + '》；并列资料 ', { exact: false })).toBeVisible()
+  screen.getByRole('button', { name: title }).click()
+  expect(locate).toHaveBeenCalledExactlyOnceWith('mid', 'seg')
+})

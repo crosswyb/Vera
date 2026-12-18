@@ -50,9 +50,14 @@ function protectLiterals(
     let start = content.indexOf(value)
     while (start >= 0) {
       const end = start + value.length
+      // A known title can contain brackets inside an explicit link label.
+      // Protect only its text; the parser still checks the surrounding href.
+      const linkLabel = start > 0 && content[start - 1] === '[' && content.startsWith('](', end)
+        ? /^\]\(([^)\r\n]+)\)/.exec(content.slice(end)) : null
+      const isKnownLinkLabel = !!safeURL(linkLabel?.[1])
       // Old replies have the exact saved title but not its source span.
       // Match a title position, not an incidental short name inside a URL.
-      if (linkShapedTitle || (start > 0 && /[《「【"']/.test(content[start - 1])) ||
+      if (linkShapedTitle || isKnownLinkLabel || (start > 0 && /[《「【"']/.test(content[start - 1])) ||
           (end < content.length && /[》」】"']/.test(content[end]))) add(start, end)
       start = content.indexOf(value, end)
     }

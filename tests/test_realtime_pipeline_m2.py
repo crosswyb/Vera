@@ -136,12 +136,19 @@ class M2TranscriptionTest(unittest.TestCase):
             ("5立方米", "5立方厘米"),
             ("5 min", "5 s"),
             ("5微秒", "5毫秒"),
+            ("5 GB", "5 MB"),
+            ("5 GB", "5 Gb"),
+            ("5 GB", "5 GiB"),
+            ("5 MW", "5 mW"),
+            ("5 MWh", "5 mWh"),
+            ("5 MHz", "5 mHz"),
         ):
             with self.subTest(left=left, right=right):
                 before = f"按低扑sick的约定重查读数{left}，按原单再确认。"
-                accepted = before.replace("低扑sick", "DeepSeek")
+                accepted = before.replace("低扑sick", "DeepSeek").replace(left, left.replace(" ", ""))
                 self.assertTrue(validate_refinement(before, accepted, ["DeepSeek"]))
-                self.assertFalse(validate_refinement(before, accepted.replace(left, right), ["DeepSeek"]))
+                changed = accepted.replace(left.replace(" ", ""), right)
+                self.assertFalse(validate_refinement(before, changed, ["DeepSeek"]))
 
     def test_refiner_commits_an_exact_title_grounded_spoken_identifier(self):
         with tempfile.TemporaryDirectory() as tmp:
