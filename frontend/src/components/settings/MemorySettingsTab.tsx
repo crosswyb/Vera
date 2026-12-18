@@ -221,7 +221,7 @@ export function MemorySettingsTab({
 }: MemorySettingsTabProps) {
   const [snap, setSnap] = useState<BusinessMemorySnapshot | null>(null)
   const [historyGrants, setHistoryGrants] = useState<HistoryGrantItem[]>([])
-  const [historyRecipient, setHistoryRecipient] = useState<{ id?: string; label?: string }>({})
+  const [historyRecipient, setHistoryRecipient] = useState<{ id?: string; label?: string; defaultAllowed?: boolean }>({})
   const [view, setView] = useState<'home' | 'library'>('home')
   const [dirQuery, setDirQuery] = useState('')
   const [dirMeeting, setDirMeeting] = useState('')
@@ -277,7 +277,7 @@ export function MemorySettingsTab({
     try {
       const [bmRes, histRes] = await Promise.allSettled([
         api<BusinessMemorySnapshot>('/live/v2/settings/business-memory'),
-        api<{ recipient?: { recipient_id?: string; id?: string; label?: string; name?: string }; meetings?: HistoryGrantItem[] }>(
+        api<{ recipient?: { recipient_id?: string; id?: string; label?: string; name?: string }; meetings?: HistoryGrantItem[]; default_allowed?: boolean }>(
           '/live/v2/settings/memory/history',
         ),
       ])
@@ -287,6 +287,7 @@ export function MemorySettingsTab({
         setHistoryRecipient({
           id: histRes.value.recipient?.recipient_id || histRes.value.recipient?.id,
           label: histRes.value.recipient?.label || histRes.value.recipient?.name,
+          defaultAllowed: histRes.value.default_allowed === true,
         })
       }
     } catch (err) {
@@ -682,17 +683,18 @@ export function MemorySettingsTab({
         </div>
       </div>
 
-      {recipientMismatch && (
+      {snap?.artifact_ask_available === false && <p className="text-sm text-[var(--muted)]">当前版本已暂停向模型发送成品记忆，本地卡片未删除。</p>}
+      {(recipientMismatch || (snap?.enabled && snap?.artifact_authorized === false)) && (
         <div
           role="alert"
           className="rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
         >
           <div className="space-y-0.5 min-w-0 flex-1">
             <div className="font-semibold text-[var(--text)]">
-              当前文字模型尚未授权使用业务记忆
+              {recipientMismatch ? '当前文字模型尚未授权使用业务记忆' : '允许当前模型在「问 Vera」中使用已整理记忆？'}
             </div>
             <p className="text-[var(--body-ink)] leading-relaxed">
-              文字模型配置已切换，会后学习与跨会记忆召回已暂停。授权当前模型不会自动补学往期会议
+              授权后，相关成品记忆可以直接用于答题；不会因此发送往期原话或补学往期会议
               {(snap?.reauth_candidate_ids?.length ?? 0) > 0
                 ? `（含 ${snap?.reauth_candidate_ids?.length} 场可单独核对的往期会议）`
                 : ''}
@@ -757,7 +759,7 @@ export function MemorySettingsTab({
                   <button
                     type="button"
                     disabled={busy}
-                    onClick={() => setConfirmMode({ kind: 'enable' })}
+                    onClick={() => setConfirmMode({ kind: 'enable', ...(isMemoryDisabledPause ? {} : { futureRecipient: recipientId }) })}
                     className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
                   >
                     {isMemoryDisabledPause ? '启用业务记忆' : '开启自动学习'}
@@ -1519,7 +1521,7 @@ export function MemorySettingsTab({
                       </h3>
                     </div>
                     <p className="text-[13.5px] text-[var(--body-ink)] leading-relaxed whitespace-pre-wrap">
-                      {selectedEntry.text}
+                      {selectedEntry.artifact_notice || selectedEntry.text}
                     </p>
                     {((selectedEntry.aliases?.length ?? 0) > 0 || selectedEntry.effective_on) && (
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-[var(--muted)]">
@@ -1645,6 +1647,8 @@ export function MemorySettingsTab({
       )}
 
       <BusinessMemoryConfirmDialog
+        key={recipientId}
+        existingHistory={historyRecipient.id === recipientId && historyRecipient.defaultAllowed === true}
         open={confirmMode !== null}
         mode={confirmMode}
         snapshot={snap}
@@ -1655,6 +1659,7 @@ export function MemorySettingsTab({
           setSnap(nextSnap)
           setConfirmMode(null)
           setStatusMsg(message || '业务记忆授权已更新。')
+          void loadAll()
         }}
       />
     </section>

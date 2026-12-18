@@ -166,6 +166,8 @@ class AskTurn:
     recall_aliases: tuple = ()
     user_anchors: tuple = ()
     memory_anchors: dict = field(default_factory=dict)
+    artifact_selection: dict | None = None
+    artifact_ids: list = field(default_factory=list)
 
 
 @dataclass
@@ -353,6 +355,9 @@ class MeetingAsk:
         turn = next(reversed(session.turns.values()), None)
         if not turn or turn.shown or turn.state not in {"working", "answered"}:
             return None
+        if (turn.artifact_selection is not None
+                and self._current_artifacts(db, principal, turn.question, turn.recipient) != turn.artifact_selection):
+            return None
         sources = {session.origin, turn.scope, turn.source, *turn.source_ids,
                    *(ref["meeting_id"] for ref in turn.provenance.values())}
         if any(not self._available_meeting(db, principal, mid) for mid in sources if mid):
@@ -401,6 +406,14 @@ class MeetingAsk:
         if turn.state == "forgotten":
             turn.answer = "这条回答的会议依据已删除或修订。"
             return turn
+        if receipt := saved.get("artifact_receipt"):
+            selection = self._current_artifacts(db, principal, turn.question, saved["recipient"])
+            if not selection or self._artifact_receipt(selection) != receipt:
+                turn.state, turn.answer = "forgotten", "这条回答引用的业务记忆或接收授权已变更。"
+                return turn
+            turn.artifact_selection, turn.artifact_ids = selection, saved["artifact_ids"]
+            turn.recipient, turn.answer = saved["recipient"], self._artifact_answer(turn)
+            return turn
         try:
             self.evidence.check(db, principal, saved["provenance"], check_metadata=False)
             for ref in saved["provenance"]:
@@ -441,7 +454,9 @@ class MeetingAsk:
         self.store._put(db, TURN_KIND, key, {
             "turn_id": turn.id, "sequence": sequence, "status": turn.state, "question": turn.question,
             "meeting_id": turn.scope, "scope_explicit": turn.scope_explicit,
-            "source": turn.source, "topic": turn.topic, "answer": turn.answer,
+            "source": turn.source, "topic": turn.topic, "answer": "" if turn.artifact_selection else turn.answer,
+            **({"artifact_receipt": self._artifact_receipt(turn.artifact_selection),
+                "artifact_ids": turn.artifact_ids} if turn.artifact_selection else {}),
             **({"answer_literals": turn.answer_literals} if turn.answer_literals else {}),
             "citations": turn.citations, "coverage": turn.coverage, "uncertainty": turn.uncertainty,
             "recipient": turn.recipient, "provenance": list(turn.provenance.values()),
@@ -606,6 +621,8 @@ class MeetingAsk:
         elif turn.state in {"local", "forgotten"} or (turn.state == "answered" and include_answer):
             value.update(answer=turn.answer, uncertainty=turn.uncertainty, citations=turn.citations,
                          coverage=turn.coverage, meeting_id=turn.scope, scope_explicit=turn.scope_explicit)
+            if turn.artifact_selection is not None:
+                value["memory_basis"] = [turn.artifact_selection["cards"][i - 1] for i in turn.artifact_ids]
             if turn.answer_literals:
                 value["answer_literals"] = turn.answer_literals
         return value
@@ -698,6 +715,12 @@ class MeetingAsk:
             if session.durable:
                 if value.meeting_id:
                     return self._prepare_global(principal, session, turn, [turn.source])
+                if not turn.scope and not session.origin and not anchors and not turn.replay:
+                    result = self._from_artifacts(principal, session, turn)
+                    if result is not None:
+                        return result
+                if previous and previous.artifact_selection is not None:
+                    previous = None
                 return self._scope_global(principal, session, turn, previous, anchors)
             if value.meeting_id:
                 return self._prepare(principal, session, turn, topic=turn.topic)
@@ -760,6 +783,66 @@ class MeetingAsk:
             turn.source = session.origin
         return self._prepare(principal, session, turn, topic=topic, anchors=anchors,
                              previous=previous if followup and not direct_history else None)
+
+    @staticmethod
+    def _artifact_receipt(selection):
+        return {"epoch": selection["epoch"], "cards": [[card["id"], card["version"]] for card in selection["cards"]]}
+
+    @staticmethod
+    def _artifact_answer(turn):
+        cards = [turn.artifact_selection["cards"][i - 1] for i in turn.artifact_ids]
+        lines = [(c["scope"] + "：" if c["scope"] else "") + c["text"] for c in cards]
+        return "\n".join(lines) if lines else "现有业务记忆不能直接回答这个问题。没有发送历史会议原文。"
+
+    def _current_artifacts(self, db, principal, question, rid):
+        current = self._recipient(db, allow_write=False)
+        if not current or current["recipient_id"] != rid:
+            return None
+        return self.wb.business_memory.artifact_selection(db, principal["project_id"], rid, question)
+
+    def _from_artifacts(self, principal, session, turn):
+        # Historical/quoted questions, explicit evidence, meeting-bound conversations
+        # and alternative recipients stay on their original, separately authorized path.
+        if re.search(r"《|谁|原话|哪(?:次|场)|上(?:次|一场)|会议|说过|发言|什么时候|是否已经|"
+                     r"\b(?:who|when|meeting|quote|said|actually)\b", turn.question, re.I):
+            return None
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check_active(db, principal, session, turn)
+            active = self.settings.current.model
+            if not self._same_recipient(turn.model_config, active):
+                return None
+            rid = self._recipient(db)["recipient_id"]
+            selection = self._current_artifacts(db, principal, turn.question, rid)
+            if not selection:
+                return None
+            self._check_model_config(turn)
+            turn.recipient, turn.artifact_selection = rid, selection
+            runtime_model = self._model()
+            temporary = runtime_model.config != turn.model_config
+            model = TextModel(runtime_model.budget, turn.model_config) if temporary else runtime_model
+        def check():
+            with self.settings.lock, self.lock, self.store.transaction() as db:
+                self._check(db, principal, session, turn)
+        # No internal card IDs, titles, support excerpts, transcripts or earlier turns leave here.
+        content = {"question": turn.question, "cards": [
+            {"id": i, "rule": card["text"], "scope": card["scope"], "effective_on": card["effective_on"]}
+            for i, card in enumerate(selection["cards"], 1)]}
+        try:
+            reply = model.ask_from_artifacts(content, request_id=turn.id, before_request=check, before_dispatch=check)
+        except OutcomeUnknown:
+            raise LiveError("模型请求结果未知，可以手动重新提问。", 502) from None
+        except ModelRequestError as exc:
+            raise LiveError(exc.public_message(), 502) from None
+        except (OutputValidationError, ValueError, RuntimeError, ModelHTTPError):
+            raise LiveError("模型未返回有效的成品记忆依据，请手动重新提问。", 502) from None
+        finally:
+            if temporary:
+                model.close()
+        with self.settings.lock, self.lock, self.store.transaction() as db:
+            self._check(db, principal, session, turn)
+            turn.artifact_ids = reply.card_ids
+            turn.answer, turn.state = self._artifact_answer(turn), "answered"
+            return self._response(turn)
 
     def _scope_global(self, principal, session, turn, previous, anchors):
         project = principal["project_id"]
@@ -1167,6 +1250,9 @@ class MeetingAsk:
         self._check_model_config(turn)
         require(self._recipient(db, turn.model_config)["recipient_id"] == turn.recipient,
                 "模型接收方已变更，请重新提问", 409)
+        if turn.artifact_selection is not None:
+            require(self._current_artifacts(db, principal, turn.question, turn.recipient) == turn.artifact_selection,
+                    "成品记忆或授权已变更，请重新提问。", 409, code="ask_artifacts_changed")
         if session.durable:
             self._check_global(db, principal, session, turn)
             self.evidence.check(db, principal, [*turn.citations, *turn.provenance.values()])
@@ -1342,7 +1428,7 @@ class MeetingAsk:
     def _display(self, principal, session, turn):
         with self.settings.lock, self.lock, self.store.transaction() as db:
             require(turn.state == "answered", "这条回答已失效，请重新提问", 409)
-            if session.durable and turn.shown:
+            if session.durable and turn.shown and turn.artifact_selection is None:
                 self._check_active(db, principal, session, turn)
                 self.evidence.check(db, principal, turn.provenance.values(), check_metadata=False)
             else:

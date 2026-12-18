@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -40,6 +41,9 @@ _SETTINGS = "wb_business_memory_settings"
 _SOURCE = "wb_business_memory_source"
 _JOB = "wb_business_memory_job"
 _ENTRY = "wb_business_memory_entry"
+# Non-content receipts for finished artifacts. These never grant access to original meetings.
+_ARTIFACT_SOURCE = "wb_memory_artifact_source"
+_ARTIFACT_REVOKED = "wb_memory_artifact_revoked"
 _FORGOTTEN = "wb_business_memory_forgotten"
 _FINAL_DECISION_CUE = re.compile(
     r"最终(?:确认|决定|定为)|(?:那|就)按.{1,30}(?:执行|办理)|"
@@ -459,6 +463,86 @@ class BusinessMemory:
                 PRIMARY KEY (project,prefix,entry_id))""")
 
             self._fence_legacy_auto_sources(db)
+            self._migrate_artifact_sources(db)
+
+    def _migrate_artifact_sources(self, db):
+        marker = "finished_memory_source_receipts_v1"
+        if self._read(db, "wb_schema", marker):
+            return
+        # Only attest a *recorded*, presently valid grant. Never infer history
+        # from entry text, a learning job, or the current master switch.
+        for key, raw in db.execute("SELECT id,data FROM records WHERE kind=?", (_SOURCE,)).fetchall():
+            project, mid = key.split(":", 1)
+            source = json.loads(raw)
+            self._remember_source_receipt(db, key, self._meeting(db, project, mid), source, migrating=True)
+        self.store._put(db, "wb_schema", marker, {"complete": True})
+
+    def _remember_source_receipt(self, db, key, meeting, source, *, migrating=False):
+        if (not isinstance(source, dict) or not isinstance(source.get("grant_id"), str) or not source["grant_id"]
+                or not isinstance(source.get("recipient_id"), str) or not source["recipient_id"]
+                or "permission" not in source or not meeting):
+            return
+        project = meeting["project_id"]
+        config = self._config(db, project)
+        if (migrating and source.get("automatic", True) and config.get("recipient_id") != source["recipient_id"]
+                and meeting.get("data_scope") != "synthetic"):
+            # Current recipient policy cannot retrospectively prove which automatic-learning
+            # permission was in force for a different, possibly legacy recipient.
+            return
+        if not self._source_allowed(source, {**config, "recipient_id": source["recipient_id"]}, meeting):
+            return
+        # Immutable evidence of the original authority. Archive scope is versioned
+        # separately: an expanded archive grant does not rewrite a transcript grant.
+        receipt = {k: source[k] for k in ("recipient_id", "grant_id", "permission", "automatic") if k in source}
+        if source.get("automatic", True) and "learn_future" not in config and not config.get("learn_completed"):
+            receipt["legacy_model_required"] = True
+        gid = key + ":" + source["grant_id"]
+        db.execute("INSERT OR IGNORE INTO records(kind,id,data) VALUES (?,?,?)",
+                   (_ARTIFACT_SOURCE, gid, json.dumps(receipt)))
+        if source.get("allow_archive_sources") and source.get("archive_version") is not None:
+            arc = gid + ":archive:" + str(source["archive_version"])
+            db.execute("INSERT OR IGNORE INTO records(kind,id,data) VALUES (?,?,?)",
+                       (_ARTIFACT_SOURCE, arc, '{"allowed":true}'))
+
+    def _revoke_artifact_sources(self, db, key, *, archive_only=False, erase=False):
+        rows = db.execute("SELECT id FROM records WHERE kind=? AND id>=? AND id<?",
+                          (_ARTIFACT_SOURCE, key + ":", key + ";")).fetchall()
+        for (gid,) in rows:
+            if archive_only and ":archive:" not in gid[len(key)+1:]:
+                continue
+            if erase:
+                self._delete(db, _ARTIFACT_SOURCE, gid)
+                self._delete(db, _ARTIFACT_REVOKED, gid)
+            else:
+                self.store._put(db, _ARTIFACT_REVOKED, gid, {"revoked": True})
+
+    def _artifact_source(self, db, project, meeting, group):
+        if not meeting or meeting["state"] != "ended" or meeting.get("mode") == "demo":
+            return None
+        key = _entry_key(project, meeting["id"])
+        source = self._read(db, _SOURCE, key)
+        if not source or source.get("excluded") or source.get("reopen_id") or not group.get("grant_id"):
+            return None
+        gid = key + ":" + group["grant_id"]
+        receipt = self._read(db, _ARTIFACT_SOURCE, gid)
+        if not receipt or self._read(db, _ARTIFACT_REVOKED, gid):
+            return None
+        if (source.get("grant_id") == group["grant_id"] and
+                (source.get("permission") != receipt.get("permission") or source.get("recipient_id") != receipt.get("recipient_id"))):
+            return None  # Same grant identity with contradictory current attributes is not proof.
+        if receipt.get("permission") != self._permission(meeting):
+            return None
+        perms = meeting.get("permissions") or {}
+        if receipt.get("legacy_model_required") and meeting.get("data_scope") != "synthetic" and not (
+                perms.get("model") and perms.get("model_recipient") == receipt["recipient_id"]):
+            return None
+        if group.get("archive_used"):
+            version = group.get("archive_version")
+            arc = gid + ":archive:" + str(version)
+            if version is None or not self._read(db, _ARTIFACT_SOURCE, arc) or self._read(db, _ARTIFACT_REVOKED, arc):
+                return None
+            return {**receipt, "allow_archive_sources": True, "archive_version": version}
+        return receipt
 
     def _fence_legacy_auto_sources(self, db):
         marker = "memory_unrecorded_source_authorization_v1"
@@ -538,7 +622,8 @@ class BusinessMemory:
 
     @staticmethod
     def _permission(meeting):
-        return (meeting.get("permissions") or {}).get("updated_at")
+        permission = meeting.get("permissions") or {}
+        return permission.get("memory_source_version", permission.get("updated_at"))
 
     def _current_model_allowed(self, db, meeting):
         return bool((meeting.get("permissions") or {}).get("model")
@@ -934,7 +1019,7 @@ class BusinessMemory:
                     self.store._put(db, _JOB, key, job)
 
     def configure(self, principal, recipient_id, enabled, *, realtime=False, history=False,
-                  learn_completed=None, learn_future=None, allow_archive_sources=None, connection=None):
+                  learn_completed=None, learn_future=None, allow_archive_sources=None, connection=None, artifact_contract=None):
         with (nullcontext(connection) if connection is not None else self.store.transaction()) as db:
             project = self._owner(db, principal)
             config = self._config(db, project)
@@ -943,14 +1028,35 @@ class BusinessMemory:
                 require(enabled or not allow_archive_sources, "开启记忆后才能授权学习纪要", 409)
             archive_grants = []
             if allow_archive_sources is False:
+                # Revocation also covers original receipts whose per-meeting raw grant
+                # was subsequently replaced by a different recipient.
+                db.execute("""INSERT OR IGNORE INTO records(kind,id,data)
+                    SELECT ?,id,'{"revoked":true}' FROM records WHERE kind=? AND id>=? AND id<?
+                    AND instr(substr(id,length(?)+2),':archive:')>0""",
+                    (_ARTIFACT_REVOKED, _ARTIFACT_SOURCE, project+":", project+";", project))
                 archive_grants = [(key, json.loads(data)) for key, data in db.execute(
                     """SELECT id,data FROM records WHERE kind=? AND id>? AND id<?
                        AND json_extract(data,'$.allow_archive_sources')=1""",
                     (_SOURCE, project + ":", project + ";"))]
             if enabled:
+                matching = config.get("recipient_id") == recipient_id
+                if realtime is None:
+                    realtime = bool(matching and config.get("realtime"))
+                if history is None:
+                    history = bool(matching and config.get("history") and realtime)
                 require(recipient_id and self.wb.capabilities.get("model_enabled"), "请先配置并启用文字模型", 409)
                 require(not history or realtime, "会中查证原话需要允许使用短记忆", 400)
                 settings = {"enabled": True, "recipient_id": recipient_id, "realtime": realtime, "history": history}
+                same_recipient = config.get("recipient_id") == recipient_id
+                if artifact_contract == 1:
+                    settings["artifact_contract"] = 1
+                    if not (same_recipient and config["enabled"] and config.get("artifact_contract") == 1
+                            and config.get("artifact_grant")):
+                        settings["artifact_grant"] = uuid4().hex
+                elif not same_recipient or not config["enabled"]:
+                    settings.update(artifact_contract=0, artifact_grant=None)
+                if artifact_contract == 1 and not same_recipient and learn_future is None:
+                    settings["learn_future"] = False
                 if allow_archive_sources is not None:
                     settings["allow_archive_sources"] = bool(allow_archive_sources)
                 elif config["recipient_id"] != recipient_id:
@@ -985,7 +1091,7 @@ class BusinessMemory:
                               enabled_since=time.time() if (not same_active_period or enabling_future) else config["enabled_since"])
             elif config["enabled"] or (allow_archive_sources is False and
                                       (config.get("allow_archive_sources") or archive_grants)):
-                config.update(enabled=False, learning_paused=False, epoch=uuid4().hex)
+                config.update(enabled=False, artifact_contract=0, artifact_grant=None, learning_paused=False, epoch=uuid4().hex)
                 if allow_archive_sources is False:
                     config["allow_archive_sources"] = False
             else:
@@ -993,6 +1099,7 @@ class BusinessMemory:
             self.store._put(db, _SETTINGS, project, config)
             for key, source in archive_grants:
                 mid = key.split(":", 1)[1]
+                self._revoke_artifact_sources(db, key, archive_only=True)
                 source.pop("allow_archive_sources")
                 source.pop("archive_version", None)
                 self.store._put(db, _SOURCE, key, source)
@@ -1051,6 +1158,7 @@ class BusinessMemory:
             key = project + ":" + meeting_id
             source = self._read(db, _SOURCE, key)
             if excluded:
+                self._revoke_artifact_sources(db, key)
                 source = {"excluded": True, "recipient_id": "", "permission": None}
                 self._cancel(db, project, meeting_id)
                 job = self._read(db, _JOB, key)
@@ -1177,6 +1285,7 @@ class BusinessMemory:
             source["archive_version"] = archive["version"]
             source["archive_revisions_version"] = self._revisions_version(archive)
         self.store._put(db, _SOURCE, key, source)
+        self._remember_source_receipt(db, key, meeting, source)
 
     def schedule(self, db, meeting):
         """Called after archiving finalized speech, inside the same transaction."""
@@ -2757,6 +2866,9 @@ class BusinessMemory:
                  "dependencies": dependencies or {}}
         if quality is not None:
             group.update(quality)
+        if grounded and group.get("review_pipeline") == REVIEW_PIPELINE:
+            # This particular group reviewed the whole proposed rule, not just its aliases.
+            group["artifact_claim"] = self._artifact_claim(item)
         siblings = [row for row in self._project_rows(db, _ENTRY, project)
                     if row["status"] != "forgotten" and row["family_digest"] == self._family(item)
                     and row["scope_digest"] == _token(_claim_text(item["scope"]))
@@ -2892,11 +3004,13 @@ class BusinessMemory:
                 groups = []
                 entry.update(text="", aliases=[], subject="", key="", scope="", status="unavailable")
             else:
+                entry["artifact_reduced"] = True
                 entry["aliases"] = list(dict.fromkeys(alias for group in groups for alias in group["aliases"]))[:6]
                 entry["effective_on"] = min(group["effective_on"] for group in groups)
             self._revise(db, project, entry, groups=groups)
 
     def forget_meeting(self, db, meeting_id, project_id):
+        self._revoke_artifact_sources(db, _entry_key(project_id, meeting_id), erase=True)
         self._strip_source(db, project_id, meeting_id)
         self._delete(db, _SOURCE, _entry_key(project_id, meeting_id))
         self._delete(db, _JOB, _entry_key(project_id, meeting_id))
@@ -2907,7 +3021,13 @@ class BusinessMemory:
         source = self._read(db, _SOURCE, key)
         if not source or source.get("excluded") or source.get("reopen_id"):
             return
-        self._strip_source(db, project, mid, segment_id=segment_id)
+        if segment_id is None and source["permission"] != self._permission(meeting):
+            # Ambiguous change in authority: keep the owner's local card for
+            # inspection, freeze its disclosure. Raw-source paths still require
+            # their original exact permission and cannot use this receipt.
+            self._revoke_artifact_sources(db, key)
+        else:
+            self._strip_source(db, project, mid, segment_id=segment_id)
         if segment_id is None:
             self._cancel(db, project, mid)
         if source["permission"] == self._permission(meeting):
@@ -2968,7 +3088,7 @@ class BusinessMemory:
                 and self.wb.summary_revision_source(db, meeting, item["anchor"], item["revision"])]
 
     def _valid_groups(self, db, project, entry, config, *, before=None, include_legacy=False, local_preview=False,
-                      quality_view=False, memo=None):
+                      quality_view=False, memo=None, artifact=False):
         if entry.get("quality_only") and entry["origin"] == "learned" and not (include_legacy or quality_view):
             return []
         if entry["origin"] == "learned" and contains_credential_instruction(
@@ -3008,7 +3128,14 @@ class BusinessMemory:
                 source = sources_cache[mid]
             else:
                 source = self._read(db, _SOURCE, _entry_key(project, mid))
-            if not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
+            if artifact:
+                source = self._artifact_source(db, project, meeting, group)
+                if not source:
+                    continue
+                if any(not (segment := self._segment(db, mid, sid)) or segment["revision"] != rev
+                       for sid, rev in group.get("dependencies", {}).items() if not sid.startswith("summary:")):
+                    continue
+            elif not self._source_allowed(source, config, meeting) or group["grant_id"] != source["grant_id"]:
                 continue
             if (group.get("learning_revision") == 2 and not group.get("dependencies")
                     and meeting.get("transcript_revision_epoch")):
@@ -3151,10 +3278,16 @@ class BusinessMemory:
         for entry in raw_entries:
             if not quality_view and entry.get("quality_only") and entry["origin"] == "learned":
                 continue
-            groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view, memo=memo)
+            groups = self._valid_groups(db, project, entry, config, local_preview=True, quality_view=quality_view, memo=memo, artifact=True)
             if quality_view and entry["origin"] == "learned" and not groups and entry["status"] != "forgotten":
-                continue
+                if not any(g.get("learning_revision") == QUALITY_REVISION and
+                           g.get("review_pipeline") == REVIEW_PIPELINE for g in entry["groups"]):
+                    continue
             view = self._present(self._with_supported_fields(entry, groups), groups, as_of=today)
+            if view["status"] == "ready" and groups and not self._whole_artifact_supported(entry, groups):
+                view.update(status="unavailable", qualified=False, text="", artifact_notice="剩余来源不能支持整条记忆，已暂停使用。")
+            if not groups and entry["groups"] and entry["text"] and entry["status"] not in {"forgotten", "unavailable"}:
+                view.update(status="unavailable", artifact_notice="旧来源授权或依据待核对，此条仅存本机，不向模型发送。")
             if quality_view and view["status"] in {"ready", "pending"} and entry["origin"] == "learned":
                 details = {}
                 for group, _ in groups:
@@ -3260,7 +3393,8 @@ class BusinessMemory:
         entries.sort(key=lambda item: (not item["pinned"], -item["updated_at"], item["id"]))
         sources.sort(key=lambda item: -item["created_at"])
         reauth_candidates.sort(key=lambda item: -item[0])
-        payload = {"enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
+        payload = {"artifact_ask_available": self._artifact_ask_available(), "artifact_authorized": bool(self._active(config, recipient_id) and config.get("artifact_contract") == 1 and config.get("artifact_grant")),
+                   "enabled": config["enabled"], "realtime": config["realtime"], "history": config["history"],
                    **({"quality_trial": True, "archive_sources_allowed": archive_allowed}
                       if quality_view else {}),
                    **({"reauth_candidate_ids": [mid for _, mid in reauth_candidates]}
@@ -3285,6 +3419,89 @@ class BusinessMemory:
         expected_version = self.store.write_version
         with self.store.read_transaction() as db:
             return self._view(db, self._owner(db, principal), recipient_id, expected_version=expected_version)
+
+    @staticmethod
+    def _artifact_claim(entry):
+        return _token(json.dumps([entry.get(k) or "" for k in ("kind", "subject", "key", "text", "scope")],
+                                 ensure_ascii=False, separators=(",", ":")))
+
+    @staticmethod
+    def _whole_artifact_supported(entry, groups):
+        if entry["origin"] != "learned":
+            return True
+        if not entry.get("artifact_reduced") and len(groups) == len(entry["groups"]):
+            return True
+        for group, quotes in groups:
+            if not group.get("grounded"):
+                continue
+            if group.get("artifact_claim") == BusinessMemory._artifact_claim(entry):
+                return True
+            # For pre-upgrade cards no independently reviewed payload hash is
+            # available. Accept a complete literal statement plus its scope;
+            # overlapping keywords or a surviving date never suffice.
+            def literal(text):
+                return text.strip().rstrip("。.!！").strip()
+
+            whole = literal(entry["text"])
+            if entry["scope"] and entry["scope"] not in whole:
+                whole = entry["scope"] + "：" + whole
+            if any(whole == literal(q["quote"]) for q in quotes):
+                return True
+        return False
+
+    @staticmethod
+    def _artifact_ask_available():
+        # Local operator rollback: remove this egress route, not owners' cards or unrelated permissions.
+        return os.environ.get("VERA_DISABLE_FINISHED_MEMORY_ASK") != "1"
+
+    def artifact_selection(self, db, project, recipient_id, question):
+        """Select finished project rules for global Ask only. No history anchors, transcript, or jobs."""
+        config = self._config(db, project)
+        if (not self._artifact_ask_available() or not self._active(config, recipient_id)
+                or config.get("artifact_contract") != 1 or not config.get("artifact_grant")):
+            return None
+        today, context = _today(), folded(question)
+        query_terms = _recall_query_terms(context)
+        by_family, matches = {}, []
+        # Classify conflicts before ranking so a less relevant sibling cannot
+        # silently disappear from the conflict check.
+        rows = db.execute("""SELECT data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.status')='active' AND json_extract(data,'$.meeting_id') IS NULL""",
+                          (_ENTRY, project + ":", project + ";"))
+        tombstones = self._project_rows(db, _FORGOTTEN, project)
+        for (encoded,) in rows:
+            entry = json.loads(encoded)
+            if entry["effective_on"] > today or entry.get("superseded_on") and entry["superseded_on"] <= today:
+                continue
+            if contains_credential_instruction(entry["text"], entry["subject"], entry["key"], entry["scope"]):
+                continue
+            pair = (entry["family_digest"], entry["scope_digest"])
+            by_family.setdefault(pair, set()).add(_claim_text(entry["text"]))
+            # A generic key (e.g. “验收”) must not export unrelated projects' cards.
+            # Require an object/topic match, not just similar boilerplate in rule text.
+            if (len(entry["text"]) > 400 or len(entry["scope"]) > 120
+                    or entry["scope"] and not _has(entry["scope"], context)):
+                continue  # Never truncate off conditions or interchange a different scope.
+            topical = " ".join([entry["subject"], entry["key"], *entry["aliases"]])
+            if not query_terms.intersection(_recall_query_terms(folded(topical))):
+                continue
+            score, _ = _recall_match(entry, context, query_terms)
+            if not score:
+                continue
+            groups = self._valid_groups(db, project, entry, config, quality_view=self._quality_trial(), artifact=True)
+            effective = self._with_supported_fields(entry, groups)
+            live_topics = " ".join([effective["subject"], effective["key"], *effective["aliases"]])
+            if not query_terms.intersection(_recall_query_terms(folded(live_topics))):
+                continue  # A revoked source's old alias cannot make a generic key relevant again.
+            score, _ = _recall_match(effective, context, query_terms)
+            if (not score or effective["effective_on"] > today or not self._may_use(effective, groups, None, tombstones)
+                    or not self._whole_artifact_supported(entry, groups)):
+                continue
+            card = {k: effective[k] for k in ("id", "version", "text", "scope", "effective_on")}
+            matches.append((score, pair, card))
+        cards = [card for _, family, card in sorted(matches, key=lambda m: (-m[0], m[2]["id"]))
+                 if len(by_family[family]) == 1][:3]
+        return {"epoch": config["artifact_grant"], "cards": cards} if cards else None
 
     def ask_recall(self, db, project, recipient_id, scope, authorized, question):
         """Return authorized local aliases and transcript segment anchors across all memory kinds."""
@@ -3677,7 +3894,7 @@ class BusinessMemory:
                     group.get("learning_revision") == QUALITY_REVISION for group in entry["groups"]))
                 applicable = [group for group in entry["groups"]
                               if not quality or group.get("learning_revision") == QUALITY_REVISION]
-                groups = self._valid_groups(db, project, {**entry, "groups": applicable}, config, include_legacy=True)
+                groups = self._valid_groups(db, project, {**entry, "groups": applicable}, config, include_legacy=True, artifact=True)
                 require(groups and len(groups) == len(applicable), "记忆依据已变更，请重新读取", 409)
                 if quality:
                     changes.update(quality_only=True, groups=applicable)

@@ -1660,8 +1660,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m.update(generation=m["generation"] + 1, coordinator_error=None, coordinator_continuations=0)
             m["coordinator_state"] = "pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle"
             self._event(db, m, "meeting.permissions", value.model_dump())
+            old_model = (previous.get("model"), previous.get("model_recipient"))
+            new_model = (m["permissions"].get("model"), m["permissions"].get("model_recipient"))
+            if old_model == new_model and previous.get("updated_at") is not None:
+                m["permissions"]["memory_source_version"] = previous.get("memory_source_version", previous["updated_at"])
             self._save(db, m)
-            self.business_memory.invalidate_source(db, m)
+            if old_model != new_model:
+                self.business_memory.invalidate_source(db, m)
             return m
 
     def utterance(self, principal, mid, value):

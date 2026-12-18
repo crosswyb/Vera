@@ -812,6 +812,7 @@ export interface AskTurn {
   answer?: string
   answer_literals?: [number, number][]
   uncertainty?: string[]
+  memory_basis?: { id: string; version: string | number; text: string; scope: string; effective_on: string }[]
   citations?: AskCitation[]
   candidates?: Array<{ meeting_id: string; title: string; date?: string; reason?: string }>
   coverage?: AskCoverageMeeting[] | { label?: string; detail?: string; meetings?: AskCoverageMeeting[] }
@@ -862,6 +863,7 @@ export interface MemoryPreferencesResponse {
 }
 
 export interface BusinessMemoryEntry {
+  artifact_notice?: string
   id: string
   kind: 'term' | 'rule' | 'verification' | string
   subject: string
@@ -895,6 +897,8 @@ export interface BusinessMemoryEntry {
 }
 
 export interface BusinessMemorySnapshot {
+  artifact_ask_available?: boolean
+  artifact_authorized?: boolean
   enabled: boolean
   realtime?: boolean
   history?: boolean

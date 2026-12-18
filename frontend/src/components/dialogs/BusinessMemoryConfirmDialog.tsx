@@ -10,13 +10,14 @@ import { ApiError } from '../../lib/api'
 import type { BusinessMemorySnapshot } from '../../lib/types'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
 
-export type MemoryConfirmMode = { kind: 'enable' } | { kind: 'backfill' }
+export type MemoryConfirmMode = { kind: 'enable'; futureRecipient?: string } | { kind: 'backfill' }
 
 export function BusinessMemoryConfirmDialog({
   open,
   effectiveTheme = 'light',
   mode,
   snapshot,
+  existingHistory = false,
   api,
   onClose,
   onUpdated,
@@ -25,13 +26,15 @@ export function BusinessMemoryConfirmDialog({
   effectiveTheme?: 'light' | 'dark'
   mode: MemoryConfirmMode | null
   snapshot: BusinessMemorySnapshot | null
+  existingHistory?: boolean
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   onClose: () => void
   onUpdated: (next: BusinessMemorySnapshot, message?: string) => void
 }) {
-  const [learnFuture, setLearnFuture] = useState(true)
+  const [touched, setTouched] = useState({ future: false, archive: false, history: false })
+  const [learnFuture, setLearnFuture] = useState(false)
   const [allowArchive, setAllowArchive] = useState(false)
-  const [allowHistoryAsk, setAllowHistoryAsk] = useState(true)
+  const [allowHistoryAsk, setAllowHistoryAsk] = useState(false)
   const [search, setSearch] = useState('')
   const recipientId = snapshot?.recipient?.recipient_id || snapshot?.recipient?.id || ''
   const [selection, setSelection] = useState<{ recipientId: string; ids: string[] }>({ recipientId: '', ids: [] })
@@ -43,18 +46,22 @@ export function BusinessMemoryConfirmDialog({
 
   const candidateMeetings = (snapshot?.meetings ?? snapshot?.sources ?? []).filter((m) => !m.excluded && !m.requires_source_authorization)
 
+  const requestedFuture = mode?.kind === 'enable' && mode.futureRecipient === recipientId
+  const existingFuture = mode?.kind === 'enable' && snapshot?.recipient_match === true && snapshot.learning_consent === true
+  const existingArchive = mode?.kind === 'enable' && snapshot?.recipient_match === true && snapshot.archive_sources_allowed === true
   useEffect(() => {
     if (open) {
-      setLearnFuture(true)
-      setAllowArchive(false)
-      setAllowHistoryAsk(true)
+      setTouched({ future: false, archive: false, history: false })
+      setLearnFuture(requestedFuture || existingFuture)
+      setAllowArchive(existingArchive)
+      setAllowHistoryAsk(existingHistory)
       setSearch('')
       // The main consent switch and choosing historical content are separate.
       // Never send old meetings to a new recipient based on pre-selected rows.
       setSelection({ recipientId, ids: [] })
       setError('')
     }
-  }, [open, mode?.kind, recipientId])
+  }, [open, mode?.kind, recipientId, requestedFuture, existingFuture, existingArchive, existingHistory])
 
   const filtered = candidateMeetings.filter(
     (m) => !search.trim() || m.title.toLowerCase().includes(search.trim().toLowerCase()),
@@ -80,9 +87,10 @@ export function BusinessMemoryConfirmDialog({
           body: {
             recipient_id: recipientId,
             enabled: true,
-            learn_future: learnFuture,
-            ...(allowArchive ? { allow_archive_sources: true } : {}),
-            allow_history_questions: allowHistoryAsk,
+            artifact_contract: 1,
+            ...(touched.future || requestedFuture ? { learn_future: learnFuture } : {}),
+            ...(touched.archive ? { allow_archive_sources: allowArchive } : {}),
+            ...(touched.history ? { allow_history_questions: allowHistoryAsk } : {}),
           },
         })
         if (selectedIds.length > 0) {
@@ -149,6 +157,7 @@ export function BusinessMemoryConfirmDialog({
                   {mode?.kind === 'enable' ? '开启业务记忆授权' : '选择往期会议加入学习'}
                 </GlassDialogTitle>
                 <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
+                  {mode?.kind === 'enable' && <span className="block">确认后，「问 Vera」可按问题向此模型发送本项目已整理的相关业务记忆。短卡也可能含客户名、金额和原话片段。无需重新学习，不会因此发送会议原文或自动学习新会。</span>}
                   接收模型服务：{snapshot?.recipient?.label || snapshot?.recipient?.name || '当前已配置文字模型'}
                   {snapshot?.recipient?.base_url && <span className="block break-all">{snapshot.recipient.base_url}</span>}
                 </GlassDialogDescription>
@@ -170,28 +179,28 @@ export function BusinessMemoryConfirmDialog({
                     <input
                       type="checkbox"
                       checked={learnFuture}
-                      onChange={(e) => setLearnFuture(e.target.checked)}
+                      onChange={(e) => { setTouched(state => ({ ...state, future: true })); setLearnFuture(e.target.checked) }}
                       className="mac-checkbox"
                     />
-                    <span>自动学习今后新完成的正式会议</span>
+                    <span>另行允许自动学习今后新完成的正式会议</span>
                   </label>
                   <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
                     <input
                       type="checkbox"
                       checked={allowArchive}
-                      onChange={(e) => setAllowArchive(e.target.checked)}
+                      onChange={(e) => { setTouched(state => ({ ...state, archive: true })); setAllowArchive(e.target.checked) }}
                       className="mac-checkbox"
                     />
-                    <span>追加学习纪要（含人工修订）和查证结果；未勾选不撤销同一模型已有授权。</span>
+                    <span>另行允许追加学习纪要（含人工修订）和查证结果；未改动的授权保持不变。</span>
                   </label>
                   <label className="flex items-center gap-2.5 cursor-pointer text-[var(--body-ink)] select-none">
                     <input
                       type="checkbox"
                       checked={allowHistoryAsk}
-                      onChange={(e) => setAllowHistoryAsk(e.target.checked)}
+                      onChange={(e) => { setTouched(state => ({ ...state, history: true })); setAllowHistoryAsk(e.target.checked) }}
                       className="mac-checkbox"
                     />
-                    <span>往期问答默认可使用这些会议</span>
+                    <span>另行允许往期问答默认使用会议原文</span>
                   </label>
                 </div>
               )}

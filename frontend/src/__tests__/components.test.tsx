@@ -4015,6 +4015,25 @@ describe('Build 77 exception-path regressions', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
     await waitFor(() => expect(updated).toHaveBeenCalledWith(saved, '业务记忆已启用，未提交往期补学。'))
     expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0][1].body).toEqual({
+      recipient_id: 'public-fixture', enabled: true, artifact_contract: 1,
+    })
+  })
+
+  it('preserves untouched rights but explicitly sends a withdrawal when the owner unchecks one', async () => {
+    const saved = { enabled: true, recipient_match: true, learning_consent: true,
+      recipient: { recipient_id: 'public-fixture' }, meetings: [] }
+    const api = vi.fn().mockResolvedValue(saved)
+    render(<BusinessMemoryConfirmDialog open mode={{ kind: 'enable' }} existingHistory
+      snapshot={saved} api={api} onClose={vi.fn()} onUpdated={vi.fn()} />)
+    const history = screen.getByRole('checkbox', { name: /往期问答默认/ })
+    expect(history).toBeChecked()
+    expect(screen.getByRole('checkbox', { name: /今后新完成/ })).toBeChecked()
+    fireEvent.click(history)
+    fireEvent.click(screen.getByRole('button', { name: '确认授权' }))
+    await waitFor(() => expect(api).toHaveBeenCalledTimes(1))
+    expect(api.mock.calls[0][1].body).toEqual({ recipient_id: 'public-fixture', enabled: true,
+      artifact_contract: 1, allow_history_questions: false })
   })
 
   it('does not silently add archive authorization in the standalone backfill dialog', async () => {

@@ -68,3 +68,24 @@ it('renders the exact known legacy title as a nested-bracket link label without 
   screen.getByRole('button', { name: title }).click()
   expect(locate).toHaveBeenCalledExactlyOnceWith('mid', 'seg')
 })
+
+it('opens the local finished-card basis, never treating it as a quote or rich text', async () => {
+  const sid = 'a'.repeat(32)
+  const text = '样机验收须附[复核单](https://example.invalid/form)。'
+  const api = vi.fn(async (path: string) => {
+    if (path === '/live/v2/ask/models') return { profiles: [] }
+    if (path === '/live/v2/ask/sessions') return { sessions: [{ session_id: sid }] }
+    if (path === '/live/v2/ask/session/' + sid) return { session_id: sid, turns: [{
+      turn_id: 'b'.repeat(32), status: 'answered', question: '样机验收要带什么？',
+      answer: text, citations: [], memory_basis: [{ id: 'card', version: 3, text, scope: '合成试点', effective_on: '2026-08-01' }],
+    }] }
+    throw new Error('Unexpected route')
+  })
+  render(<VeraChatView api={api as never} meetings={[]} onNotify={vi.fn()} onOpenSettingsAI={vi.fn()}
+    onOpenTranscriptSource={vi.fn()} onOpenSummaryRevision={vi.fn()} onOpenAnswerFeedback={vi.fn()} />)
+  const summary = await screen.findByText('依据：业务记忆（不是会议原话）')
+  summary.click()
+  expect(summary.closest('details')).toHaveAttribute('open')
+  expect(screen.getByText(/合成试点.*2026-08-01.*版本 3/)).toBeVisible()
+  expect(screen.queryByRole('link', { name: '复核单' })).toBeNull()
+})

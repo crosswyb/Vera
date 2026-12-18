@@ -55,8 +55,9 @@ class AskSessionStart(Contract):
 class BusinessMemoryConsent(Contract):
     recipient_id: str = Field(pattern=r"^[a-f0-9]{64}$")
     enabled: bool
-    realtime: bool = False
-    history: bool = False
+    artifact_contract: Literal[1] | None = None
+    realtime: bool | None = None
+    history: bool | None = None
     learn_completed: bool | None = None
     learn_future: bool | None = None
     allow_history_questions: bool | None = None
@@ -379,7 +380,7 @@ def register_workbench(app, store):
                                              learn_completed=value.learn_completed,
                                              learn_future=value.learn_future,
                                              allow_archive_sources=value.allow_archive_sources,
-                                             connection=db)
+                                             connection=db, artifact_contract=value.artifact_contract)
             return workbench_business_memory()
 
     @app.post("/live/v2/settings/business-memory/backfill")

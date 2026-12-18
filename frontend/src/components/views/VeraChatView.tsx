@@ -919,7 +919,18 @@ export function VeraChatView({
                       </div>
                     )}
 
-                    {turn.answer && (
+                    {turn.memory_basis && turn.answer && (
+                      <div className="space-y-2">
+                        <p className="whitespace-pre-line">{turn.answer}</p>
+                        {turn.memory_basis.length > 0 && <details className="text-sm">
+                          <summary>依据：业务记忆（不是会议原话）</summary>
+                          {turn.memory_basis.map(card => <div key={card.id} className="py-2">
+                            <p>{card.text}</p><small>{card.scope || '通用'} · 生效 {card.effective_on} · 版本 {card.version}</small>
+                          </div>)}
+                        </details>}
+                      </div>
+                    )}
+                    {turn.answer && !turn.memory_basis && (
                       <MarkdownView content={turn.answer} literalRanges={turn.answer_literals} literalText={answerTitles(turn)} />
                     )}
 

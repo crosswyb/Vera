@@ -360,6 +360,11 @@ class MeetingReply(Contract):
         return self
 
 
+class AskArtifactReply(Contract):
+    """Select finished rules, not quotations or a new historical claim."""
+    card_ids: list[Annotated[int, Field(strict=True, ge=1, le=3)]] = Field(max_length=3)
+
+
 class AskMeetingReply(MeetingReply):
     short_answer: str = Field(min_length=1, max_length=800)
     gap: str = Field(default="", max_length=240)

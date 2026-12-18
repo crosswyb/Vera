@@ -1213,7 +1213,11 @@ class MemoryQualityRuntimeTest(unittest.TestCase):
             self.assertEqual(source["grant_id"], grant)
             source["permission"] = "superseded-permission"
             self.store._put(db, "wb_business_memory_source", key, source)
-        self.assertEqual(self.rows(), [])
+        # The owner may see a frozen placeholder, never the old rule or an enabled send path.
+        self.assertFalse(any(item["text"] or item["status"] != "unavailable" for item in self.rows()))
+        self.memory.configure(self.owner, self.recipient, True, artifact_contract=1)
+        with self.store.read_transaction() as db:
+            self.assertIsNone(self.memory.artifact_selection(db, self.owner["project_id"], self.recipient, "星桥项目归档口径"))
         self.assertIsNone(self.tick())
         with self.store.transaction() as db:
             self.assertEqual(self.store._get(db, "wb_business_memory_source", key)["grant_id"], grant)
