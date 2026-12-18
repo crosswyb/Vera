@@ -798,14 +798,15 @@ class MeetingAsk:
         current = self._recipient(db, allow_write=False)
         if not current or current["recipient_id"] != rid:
             return None
-        return self.wb.business_memory.artifact_selection(db, principal["project_id"], rid, question)
+        selection = self.wb.business_memory.artifact_selection(db, principal["project_id"], rid, question)
+        if selection and not self.evidence.needs_meeting_evidence(db, principal, question):
+            return selection
+        return None
 
     def _from_artifacts(self, principal, session, turn):
-        # Historical/quoted questions, explicit evidence, meeting-bound conversations
-        # and alternative recipients stay on their original, separately authorized path.
-        if re.search(r"《|谁|原话|哪(?:次|场)|上(?:次|一场)|会议|说过|发言|什么时候|是否已经|"
-                     r"\b(?:who|when|meeting|quote|said|actually)\b", turn.question, re.I):
-            return None
+        # Explicit evidence, meeting-bound conversations and alternative receivers
+        # stay on their separate authorization path. Archive intent is also checked
+        # on each use of the selection, including immediately before dispatch.
         with self.settings.lock, self.lock, self.store.transaction() as db:
             self._check_active(db, principal, session, turn)
             active = self.settings.current.model
@@ -840,6 +841,13 @@ class MeetingAsk:
                 model.close()
         with self.settings.lock, self.lock, self.store.transaction() as db:
             self._check(db, principal, session, turn)
+            if not reply.card_ids:
+                # A valid empty selection is "not answered", not a refusal of
+                # authorized meeting retrieval. The original history path still
+                # checks/asks for its own per-source permission. Invalid output,
+                # changed authorization and uncertain delivery do not fall back.
+                turn.artifact_selection = None
+                return None
             turn.artifact_ids = reply.card_ids
             turn.answer, turn.state = self._artifact_answer(turn), "answered"
             return self._response(turn)

@@ -84,6 +84,17 @@ _OVERVIEW_INTENT = re.compile(
     r"汇总|总结|梳理|整理|要点|重点|核心|内容|概要|概览|纪要|摘要|复盘|回顾|"
     r"说了(?!算)|说什么|讲了|讲什么|聊了|聊啥|谈了|谈什么|讨论了|主要|关键|全貌|大概|大意|主题|议题")
 _OVERVIEW_SUBJECT_BLOCK = re.compile(r"[谁他她它]")
+# A finished policy card is not a record of an event, attribution or vote.
+# These cues supplement the same title/date/history recognizers used for actual
+# archive retrieval; they never authorize sending a transcript.
+_FACT_OR_ATTRIBUTION = re.compile(
+    r"谁|哪(?:次|场|天)|原话|逐字|引文|录音|转写|发言|提案人|责任人|负责人|"
+    r"会议|纪要|说过|何时|什么时候|当时|当天|昨天|上(?:周|月|次|一场)|此前|先前|那天|"
+    r"(?:是否|有没有)(?:已经|曾|最终|真的|正式|按期|实际|完成|通过|签字)|"
+    r"(?:到底|最终|最后|实际|曾经|已经|当初)(?:是怎么|怎么|定了|确定|决定|拍板|签了|完成|通过|提交|说|做)|"
+    r"(?:谁来|哪位|哪一位)|怎么(?:定|拍板|决定|确认)的|何日|有无(?:表决|定稿)|"
+    r"\b(?:who|when|meeting|minutes|quote|quotation|said|actually|"
+    r"whoever|in (?:the )?last|what (?:did|was|were)|has .{1,50} already)\b", re.I)
 _FOLLOWUP = re.compile(
     # Inherit a previous meeting only when the question has no independent topic.
     r"(?:(?:那(?:么)?|然后|也就是说)[，,、：:\s]*)?"
@@ -435,6 +446,16 @@ class MeetingAskEvidence:
     @staticmethod
     def needs_scope(question):
         return _denies_lookup(question) or bool(_CURRENT.search(_scope_text(question)))
+
+    def needs_meeting_evidence(self, db, principal, question):
+        """Use archive intent/title recognition before a different source class answers."""
+        scope = _scope_text(question)
+        if (self.needs_scope(question) or asks_history(question)
+                or _EXPLICIT_MULTI.search(scope) or _FACT_OR_ATTRIBUTION.search(scope)
+                or _DATE.search(scope) or _meeting_date(scope)):
+            return True
+        meetings = self._readable_meetings(db, principal["project_id"])
+        return any(_named_meeting(question, meeting["title"]) for meeting in meetings)
 
     def meeting(self, principal, meeting_id):
         with self._read() as db:

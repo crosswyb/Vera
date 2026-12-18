@@ -3199,7 +3199,7 @@ class BusinessMemory:
         return BusinessMemory._independent_sources(groups) >= 2 and any(group["explicit"] for group, _ in groups)
 
     def _may_use(self, entry, groups, meeting_id, tombstones):
-        return self._qualified(entry, groups) and not self._prevent_relearning(
+        return self._qualified(entry, groups) and self._whole_artifact_supported(entry, groups) and not self._prevent_relearning(
             tombstones, entry, meeting_id=meeting_id,
             changed_scope=bool(entry["scope"]) and any(group["explicit"] for group, _ in groups),
             changed_date=any(group["dated_change"] for group, _ in groups))
@@ -3462,7 +3462,21 @@ class BusinessMemory:
             whole = literal(entry["text"])
             if entry["scope"] and entry["scope"] not in whole:
                 whole = entry["scope"] + "：" + whole
-            if any(whole == literal(q["quote"]) for q in quotes):
+            def without_subject_alias(text):
+                # Preserve ordinary names such as 北区项目（NRT）. Only strip a
+                # verified ASCII acronym immediately after this exact subject;
+                # never erase a scoped clause or arbitrary parenthetical words.
+                if not entry.get("subject"):
+                    return text
+                for alias in group.get("aliases", ()):
+                    if re.fullmatch(r"[A-Z][A-Z0-9_-]{1,23}", alias):
+                        subject = re.escape(entry["subject"])
+                        term = re.escape(alias)
+                        pattern = rf"{subject}\s*(?:（{term}）|\({term}\))"
+                        text = re.sub(pattern, lambda _: entry["subject"], text, count=1)
+                return text
+
+            if any(whole == literal(without_subject_alias(q["quote"])) for q in quotes):
                 return True
         return False
 
@@ -3480,39 +3494,46 @@ class BusinessMemory:
         today, context = _today(), folded(question)
         query_terms = _recall_query_terms(context)
         by_family, matches = {}, []
-        # Classify conflicts before ranking so a less relevant sibling cannot
-        # silently disappear from the conflict check.
+        quality_view = self._quality_trial()
         rows = db.execute("""SELECT data FROM records WHERE kind=? AND id>=? AND id<?
             AND json_extract(data,'$.status')='active' AND json_extract(data,'$.meeting_id') IS NULL""",
                           (_ENTRY, project + ":", project + ";"))
-        tombstones = self._project_rows(db, _FORGOTTEN, project)
+        if not query_terms:
+            return None
+        families, topical_families = {}, set()
         for (encoded,) in rows:
             entry = json.loads(encoded)
             if entry["effective_on"] > today or entry.get("superseded_on") and entry["superseded_on"] <= today:
                 continue
+            pair = (entry["family_digest"], entry["scope_digest"])
+            families.setdefault(pair, []).append(entry)
+            coarse_terms = " ".join([entry["subject"], entry["key"], *entry["aliases"],
+                                    *(alias for group in entry["groups"] for alias in group.get("aliases", ()))])
+            if query_terms.intersection(_recall_query_terms(folded(coarse_terms))):
+                topical_families.add(pair)
+        # Scope the expensive evidence reads to potentially relevant families,
+        # not merely individual ranking hits: their usable siblings still count.
+        tombstones = self._project_rows(db, _FORGOTTEN, project)
+        for pair, entry in ((family, card) for family in topical_families for card in families[family]):
             if contains_credential_instruction(entry["text"], entry["subject"], entry["key"], entry["scope"]):
                 continue
-            pair = (entry["family_digest"], entry["scope_digest"])
-            by_family.setdefault(pair, set()).add(_claim_text(entry["text"]))
+            groups = self._valid_groups(db, project, entry, config, quality_view=quality_view, artifact=True)
+            effective = self._with_supported_fields(entry, groups)
+            if effective["effective_on"] > today or not self._may_use(effective, groups, None, tombstones):
+                continue
+            # Only usable claims can conflict; apply relevance and budget
+            # after this so a lower-scoring usable sibling can still conflict.
+            by_family.setdefault(pair, set()).add(_claim_text(effective["text"]))
             # A generic key (e.g. “验收”) must not export unrelated projects' cards.
             # Require an object/topic match, not just similar boilerplate in rule text.
             if (len(entry["text"]) > 400 or len(entry["scope"]) > 120
                     or entry["scope"] and not _has(entry["scope"], context)):
                 continue  # Never truncate off conditions or interchange a different scope.
-            topical = " ".join([entry["subject"], entry["key"], *entry["aliases"]])
-            if not query_terms.intersection(_recall_query_terms(folded(topical))):
-                continue
-            score, _ = _recall_match(entry, context, query_terms)
-            if not score:
-                continue
-            groups = self._valid_groups(db, project, entry, config, quality_view=self._quality_trial(), artifact=True)
-            effective = self._with_supported_fields(entry, groups)
             live_topics = " ".join([effective["subject"], effective["key"], *effective["aliases"]])
             if not query_terms.intersection(_recall_query_terms(folded(live_topics))):
                 continue  # A revoked source's old alias cannot make a generic key relevant again.
             score, _ = _recall_match(effective, context, query_terms)
-            if (not score or effective["effective_on"] > today or not self._may_use(effective, groups, None, tombstones)
-                    or not self._whole_artifact_supported(entry, groups)):
+            if not score:
                 continue
             card = {k: effective[k] for k in ("id", "version", "text", "scope", "effective_on")}
             matches.append((score, pair, card))
@@ -3552,17 +3573,20 @@ class BusinessMemory:
         def validate_entry(entry):
             if entry["id"] in qualified_cache:
                 return qualified_cache[entry["id"]]
+            valid = [(group, quotes) for group, quotes in self._valid_groups(
+                db, project, entry, config, quality_view=quality_view) if group["effective_on"] <= today]
             groups = []
-            for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view):
+            for group, quotes in valid:
                 mid = group["meeting_id"]
-                if group["effective_on"] > today or (scope and mid != scope):
+                if scope and mid != scope:
                     continue
                 if mid not in allowed:
                     allowed[mid] = authorized(mid)
                 if allowed[mid]:
                     groups.append((group, quotes))
             effective = self._with_supported_fields(entry, groups)
-            ok = effective["effective_on"] <= today and self._qualified(entry, groups)
+            ok = (effective["effective_on"] <= today and self._qualified(entry, groups)
+                  and self._whole_artifact_supported(entry, valid))
             qualified_cache[entry["id"]] = (ok, effective, groups)
             return ok, effective, groups
 
@@ -3670,13 +3694,12 @@ class BusinessMemory:
                 continue
             if not any(g["meeting_id"] == meeting_id and g["effective_on"] <= today for g in entry["groups"]):
                 continue
-            groups = [
-                (group, quotes)
-                for group, quotes in self._valid_groups(db, project, entry, config, quality_view=quality_view)
-                if group["meeting_id"] == meeting_id and group["effective_on"] <= today
-            ]
+            valid = [(group, quotes) for group, quotes in self._valid_groups(
+                db, project, entry, config, quality_view=quality_view) if group["effective_on"] <= today]
+            groups = [(group, quotes) for group, quotes in valid if group["meeting_id"] == meeting_id]
             effective = self._with_supported_fields(entry, groups)
-            if effective["effective_on"] > today or not self._qualified(entry, groups):
+            if (effective["effective_on"] > today or not self._qualified(entry, groups)
+                    or not self._whole_artifact_supported(entry, valid)):
                 continue
             bucket = by_kind.setdefault(entry["kind"], [])
             for _, quotes in groups:
@@ -4135,7 +4158,7 @@ class BusinessMemory:
                 if entry and entry["version"] == selected["version"]:
                     groups = self._valid_groups(db, project, entry, config)
                     view = self._present(entry, groups, as_of=_today())
-                    if view["text"]:
+                    if view["text"] and self._whole_artifact_supported(entry, groups):
                         if name == "conflicts":
                             view["status"] = "conflict"
                         entries.append(view)

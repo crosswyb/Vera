@@ -1,5 +1,6 @@
 """Owner confirmation, finished artifacts and raw source rights are separate planes."""
 import json
+from datetime import date
 import unittest
 from http.server import ThreadingHTTPServer
 from threading import Thread
@@ -220,14 +221,78 @@ class ArtifactJourney(unittest.TestCase):
         b,rid = self.switch()
         self.consent(rid)
         sid=self.api("POST","ask/session",{},201)["session_id"]
-        b.on_call=lambda _: {"card_ids":[]}
-        display=self.display(sid,self.ask(sid))
-        self.assertEqual(display["memory_basis"], [])
-        self.assertIn("不能直接回答", display["answer"])
         b.on_call=lambda _: {"card_ids":[3]}
         self.ask(sid,status=502)
-        self.assertEqual(len(b.calls),2)
-        self.assertTrue(all(set(p)=={"cards","question"} for p in b.calls))
+        self.assertEqual(len(b.calls),1)
+        self.assertEqual(set(b.calls[0]),{"cards","question"})
+
+    def test_history_intent_never_substitutes_artifact_and_still_checks_permission(self):
+        mids,_,_=self.seed_a()
+        with self.store.transaction() as db:
+            meeting=self.store._get(db,"wb_meeting",mids[0])
+            meeting["title"]="青杉专题评审"
+            self.wb._save(db,meeting)
+        b,rid=self.switch()
+        self.consent(rid)
+        b.on_call=ask.CaptureModel.reply
+        questions=[
+            "回看青杉专题评审的样机验收需要附什么？",
+            date.today().isoformat()+"青杉样机验收怎么定的？",
+            "青杉样机验收最终签了字吗？",
+            "青杉样机验收怎么定的，当时提到复核单了吗？",
+            "青杉样机验收谁负责？",
+        ]
+        for q in questions:
+            sid=self.api("POST","ask/session",{},201)["session_id"]
+            result=self.ask(sid,q)
+            self.assertIn(result["status"],{"choose","approve","local"},q)
+            self.assertFalse(b.calls)
+        grant={"allowed":True,"recipient_id":rid}
+        self.api("PUT","settings/memory/history/"+mids[0],grant)
+        sid=self.api("POST","ask/session",{},201)["session_id"]
+        out=self.display(sid,self.ask(sid,questions[0]))
+        self.assertEqual(out["source_meeting_id"],mids[0])
+        self.assertTrue(out["citations"])
+        self.assertNotIn("memory_basis",out)
+        self.assertEqual(len(b.calls),1)
+        self.assertIn("utterances",b.calls[0])
+        self.assertNotIn("cards",b.calls[0])
+        sid=self.api("POST","ask/session",{},201)["session_id"]
+        b.on_call=lambda prompt: {"card_ids":[1]}
+        self.assertIn(RULE,self.display(sid,self.ask(sid))["answer"])
+        self.assertEqual(set(b.calls[-1]),{"cards","question"})
+
+    def test_empty_cards_use_original_history_permission_or_single_approval(self):
+        mids,_,_=self.seed_a()
+        b,rid=self.switch()
+        self.consent(rid)
+        b.on_call=lambda prompt: {"card_ids":[]} if "cards" in prompt else ask.CaptureModel.reply(prompt)
+        sid=self.api("POST","ask/session",{},201)["session_id"]
+        result=self.ask(sid)
+        if result["status"]=="choose":
+            mid=next(m["meeting_id"] for m in result["candidates"] if m["meeting_id"] in mids[:2])
+            result=self.api("POST","ask",{"session_id":sid,"turn_id":result["turn_id"],"meeting_id":mid})
+        self.assertEqual(result["status"],"approve")
+        self.assertEqual(len(b.calls),1)
+        self.assertEqual(set(b.calls[0]),{"cards","question"})
+        self.assertNotIn("utterances",b.calls[0])
+        approved=self.api("POST","ask",{"session_id":sid,"turn_id":result["turn_id"],"approval_id":result["approval_id"]})
+        out=self.display(sid,approved)
+        self.assertTrue(out["citations"])
+        self.assertNotIn("memory_basis",out)
+        self.assertIn("utterances",b.calls[1])
+        self.assertNotIn("cards",b.calls[1])
+        for mid in mids[:2]:
+            self.api("PUT","settings/memory/history/"+mid,{"allowed":True,"recipient_id":rid})
+        sid=self.api("POST","ask/session",{},201)["session_id"]
+        result=self.ask(sid)
+        if result["status"]=="choose":
+            mid=next(m["meeting_id"] for m in result["candidates"] if m["meeting_id"] in mids[:2])
+            result=self.api("POST","ask",{"session_id":sid,"turn_id":result["turn_id"],"meeting_id":mid})
+        self.assertTrue(self.display(sid,result)["citations"])
+        self.assertEqual(len(b.calls),4)
+        self.assertIn("cards",b.calls[2])
+        self.assertIn("utterances",b.calls[3])
 
 
 class ArtifactLineage(unittest.TestCase):
@@ -291,6 +356,46 @@ class ArtifactLineage(unittest.TestCase):
             db.execute("DELETE FROM records WHERE kind='wb_business_memory_source' AND id=?",(self.project+":first",))
             self.assertEqual(db.execute("SELECT count(*) FROM records WHERE kind IN ('wb_memory_artifact_source','wb_memory_artifact_revoked')").fetchone()[0],0)
         self.assertIsNone(self.select())
+    def test_partial_support_freezes_view_artifacts_realtime_and_recall(self):
+        full="北区项目验收只计有效样本数，夜班须附复核单"
+        partial="北区项目验收只计有效样本数"
+        self.meeting("complete","2026-08-01",full)
+        self.meeting("partial","2026-08-02",partial)
+        self.learn("complete",self.entry(text=full))
+        self.learn("partial",self.entry(text=full,quote=partial))
+        self.memory.configure(self.owner,legacy.RECIPIENT,True,artifact_contract=1,realtime=True)
+        current=self.meeting("live","2026-09-01",state="active")
+        old=self.memory.match(self.agent,current,legacy.TEXT,legacy.RECIPIENT)
+        self.assertEqual(old["entries"][0]["text"],full)
+        with self.store.read_transaction() as db:
+            self.assertTrue(self.memory.ask_recall(db,self.project,legacy.RECIPIENT,None,lambda _:True,legacy.TEXT)["anchors"])
+        self.memory.exclude(self.owner,"complete",True)
+        self.assertFalse(self.memory.match(self.agent,current,legacy.TEXT,legacy.RECIPIENT))
+        self.assertIsNone(self.select(legacy.RECIPIENT))
+        remaining,=self.memory.settings(self.owner,legacy.RECIPIENT)["entries"]
+        self.assertEqual(remaining["status"],"unavailable")
+        self.assertEqual(remaining["text"],"")
+        with self.store.read_transaction() as db:
+            self.assertFalse(self.memory.ask_recall(db,self.project,legacy.RECIPIENT,None,lambda _:True,legacy.TEXT)["anchors"])
+            self.assertEqual(self.memory.ask_meeting_overview_anchors(db,self.project,legacy.RECIPIENT,"partial",lambda _:True),[])
+            with self.assertRaises(legacy.LiveError):
+                self.memory.check_match(db,self.agent,current,old,legacy.RECIPIENT)
+
+    def test_invalid_sibling_does_not_block_card_but_valid_sibling_still_can(self):
+        self.meeting("stable","2026-08-01",legacy.OLD_RULE)
+        self.learn("stable",self.entry())
+        self.meeting("unready","2026-08-02",legacy.NEW_RULE)
+        self.learn("unready",self.entry(text=legacy.NEW_RULE,confidence="inferred"))
+        self.memory.configure(self.owner,"receiver-b",True,artifact_contract=1)
+        self.assertEqual([c["text"] for c in self.select()["cards"]],[legacy.OLD_RULE])
+        self.memory.configure(self.owner,legacy.RECIPIENT,True)
+        self.meeting("credible","2026-08-03","接下来："+legacy.NEW_RULE)
+        self.learn("credible",self.entry(text=legacy.NEW_RULE,quote="接下来："+legacy.NEW_RULE))
+        self.memory.configure(self.owner,"receiver-b",True,artifact_contract=1)
+        self.assertIsNone(self.select())
+        self.memory.exclude(self.owner,"credible",True)
+        self.assertEqual([c["text"] for c in self.select()["cards"]],[legacy.OLD_RULE])
+
     def test_remaining_unreviewed_fragment_does_not_prove_complete_rule(self):
         entry={"origin":"learned","artifact_reduced":True,"groups":[{},{}],"text":"样机必须附复核单","scope":"夜班"}
         group={"grounded":True}
