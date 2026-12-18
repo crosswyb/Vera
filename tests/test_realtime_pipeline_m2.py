@@ -112,6 +112,64 @@ class M2TranscriptionTest(unittest.TestCase):
             with self.subTest(raw=raw, revised=revised):
                 self.assertFalse(validate_refinement(raw, revised))
 
+    def test_fixture_numbered_name_and_duration_keep_their_actual_values(self):
+        path = Path(__file__).parent / "fixtures/realtime-asr-refinement.jsonl"
+        examples = {item["id"]: item for item in map(json.loads, path.read_text().splitlines())}
+        for name, old_number, different_number in (("asr-04", "9001", "9002"), ("asr-05", "300", "350")):
+            item = examples[name]
+            with self.subTest(name=name):
+                raw, expected, glossary = item["raw_text"], item["gold_text"], item["glossary"]
+                self.assertTrue(validate_refinement(raw, expected, glossary))
+                self.assertFalse(validate_refinement(raw, expected.replace(old_number, different_number), glossary))
+        iso = examples["asr-04"]
+        self.assertFalse(validate_refinement(iso["raw_text"], iso["gold_text"]))
+        self.assertFalse(validate_refinement(
+            "核对艾斯欧零九零零幺标准条款。", "核对ISO 9001标准条款。", ["ISO 9001"],
+        ))
+
+    def test_common_measurement_units_do_not_collapse(self):
+        for left, right in (
+            ("5兆帕", "5千帕"),
+            ("5 MPa", "5 mPa"),
+            ("5毫升", "5升"),
+            ("5 mL", "5 ML"),
+            ("5立方米", "5立方厘米"),
+            ("5 min", "5 s"),
+            ("5微秒", "5毫秒"),
+        ):
+            with self.subTest(left=left, right=right):
+                before = f"按低扑sick的约定重查读数{left}，按原单再确认。"
+                accepted = before.replace("低扑sick", "DeepSeek")
+                self.assertTrue(validate_refinement(before, accepted, ["DeepSeek"]))
+                self.assertFalse(validate_refinement(before, accepted.replace(left, right), ["DeepSeek"]))
+
+    def test_refiner_commits_an_exact_title_grounded_spoken_identifier(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_ROOT": root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"model_enabled": True, "live_asr_refinement": True},
+            })
+            wb = app.extensions["workbench"]
+            members = wb.store.seed(fixture=True)["members"]
+            owner, agent = [wb.store.authenticate(m["token"]) for m in (members[0], members[-1])]
+            mid = wb.create(owner, NewMeeting(title="ISO 9001 标准评审", data_scope="real",
+                permissions=MeetingPermissions(model=True)))["id"]
+            raw = "我们之前约定的艾斯欧九零零幺标准条款需要重新核对一下。"
+            wb.utterance(owner, mid, Utterance(segment_id="standard", text=raw))
+            work = wb.refiner_work(agent)
+            # The new numbered-title check is local, not a new outbound hotword.
+            self.assertNotIn("ISO 9001", work["glossary"])
+            segment = work["segments"][0]
+            fixed = raw.replace("艾斯欧九零零幺", "ISO 9001")
+            changed = wb.apply_transcript_refinements(agent, work, [
+                TranscriptRefinementEdit(segment_id=segment["id"], revision=segment["revision"], corrected_text=fixed),
+            ])
+            self.assertEqual(changed, [segment["id"]])
+            saved = wb.snapshot(owner, mid)["segments"][0]
+            self.assertEqual((saved["text"], saved["raw_asr_text"], saved["revision"]), (fixed, raw, 2))
+
     def test_pass2_refinement_updates_segment_and_preserves_raw_asr_text(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

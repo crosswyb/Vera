@@ -362,35 +362,77 @@ _SPOKEN_FRACTION = (
 )
 _CN_UNITS = (
     "百分点 万元人民币 人民币 美元 欧元 亿元 万元 千元 元 角 分 万 亿 千 "
-    "千瓦时 千瓦 兆瓦 毫秒 微秒 秒钟 分钟 小时 时 秒 毫升 升 "
-    "千克 公斤 克 吨 厘米 毫米 千米 公里 米 摄氏度 华氏度 度 "
+    "千瓦时 千瓦 兆瓦 兆帕 千帕 百帕 帕斯卡 帕 毫秒 微秒 秒钟 分钟 小时 刻钟 时 秒 "
+    "毫升 分升 厘升 微升 升 立方毫米 立方厘米 立方米 千克 公斤 克 吨 厘米 毫米 千米 公里 米 摄氏度 华氏度 度 "
     "年 月 日 号 点 天 周 个 人 家 份 项 次 台 套 倍 成 期 批 版 级"
 )
 # Python regex alternatives are ordered. Match the longest units first so a
 # common prefix (千, 千瓦) cannot hide the difference in the actual unit.
 _CN_UNIT = "|".join(sorted(_CN_UNITS.split(), key=len, reverse=True))
-_QUANTITY_UNIT = rf"{_CN_UNIT}|[%‰℃℉]|°[CF]|(?i:ms|km|mm|cm|kg|kwh|kw|mw|mhz|ghz|usd)(?![A-Za-z])"
+_QUANTITY_UNIT = (
+    rf"{_CN_UNIT}|[%‰℃℉]|°[CF]|"
+    r"(?:MPa|mPa|kPa|hPa|Pa|ML|mL|ml|L|l|m[³3]|cm[³3]|mm[³3]|"
+    r"(?i:mins?|hrs?|secs?|ms|[µμ]s|km|mm|cm|kg|kwh|kw|mw|mhz|ghz|usd|s|h))(?![A-Za-z0-9])"
+)
+# These SI spellings distinguish prefixes by case. Do not collapse mega
+# and milli on otherwise identical numeric spans.
+_CASE_SENSITIVE_UNITS = frozenset(("MPa", "mPa", "ML"))
+_SPOKEN_IDENTIFIER_DIGITS = dict(_CN_DIGIT_MAP, 幺="1")
+_SPOKEN_IDENTIFIER_RUN = r"[零〇一二三四五六七八九幺]{2,}"
+_NUMBERED_GLOSSARY = r"[A-Za-z]{1,12}[-_ \t]?([0-9]{2,10})"
+_TITLE_NUMBERED_TERM = re.compile(r"(?<![A-Za-z0-9_])[A-Z]{2,12}[-_ \t]?[0-9]{2,10}(?![A-Za-z0-9_])")
+_CN_ROUND_COUNT = re.compile(r"([一二两三四五六七八九]?)([十百千])")
+_CN_PLACES = {"十": 10, "百": 100, "千": 1000}
 _NUMERIC_QUANTITY_RE = re.compile(
     rf"(?:(?P<bound>不少于|不低于|不高于|不超过|至少|至多|最多|约|>=|<=|≥|≤|>|<|≈)[ \t]*)?"
     rf"(?:(?P<currency>人民币|美元|欧元|[¥$€£])[ \t]*)?"
     rf"(?:(?P<sign>零下|零上|(?<![A-Za-z0-9])[+-]|[±正负])[ \t]*)?"
-    rf"(?P<value>{_SPOKEN_FRACTION}|{_NUMBER_SEQUENCE}|{_CN_DECIMAL}|{_CN_NUMBER}{{2,}}"
+    rf"(?P<value>{_SPOKEN_FRACTION}|{_NUMBER_SEQUENCE}|{_CN_DECIMAL}"
+    rf"|(?:{_CN_NUMBER}{{2,}}|{_SPOKEN_IDENTIFIER_RUN})(?!{_CN_NUMBER}|幺)"
     rf"|{_CN_NUMBER}(?(sign)|(?=[ \t]*(?:{_QUANTITY_UNIT}))))"
     rf"(?:[ \t]*(?P<unit>{_QUANTITY_UNIT}))?"
 )
 
 
-def _numeric_signature(text):
-    signature = []
-    for quantity in _NUMERIC_QUANTITY_RE.finditer(text.translate(_NUMERIC_WIDTH)):
-        bound, currency, sign, value, unit = quantity.groups()
-        # Spacing around a date separator or between a number and unit is
-        # formatting; all atoms and their order otherwise stay exactly as read.
-        signature.append((bound, currency, sign, re.sub(r"[ \t]", "", value), (unit or "").lower()))
-    return signature
+def _numeric_signature(text, numbered_terms=()):
+    normalized = text.translate(_NUMERIC_WIDTH)
+    # An approved numbered term can justify a change of writing system,
+    # not a change of number or a missing or moved number elsewhere.
+    identifier_spans = set()
+    for term in numbered_terms:
+        term = term.translate(_NUMERIC_WIDTH)
+        if not (numbered := re.fullmatch(_NUMBERED_GLOSSARY, term)):
+            continue
+        pattern = r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])"
+        for match in re.finditer(pattern, normalized, flags=re.IGNORECASE):
+            identifier_spans.add((match.start() + numbered.start(1), match.end()))
+    quantities = []
+    for quantity in _NUMERIC_QUANTITY_RE.finditer(normalized):
+        bound, currency, sign, value, raw_unit = quantity.groups()
+        unit = raw_unit if raw_unit in _CASE_SENSITIVE_UNITS else (raw_unit or "").lower()
+        # Spacing is formatting; the same ordered atoms must still be present.
+        quantities.append(((bound, currency, sign, unit), re.sub(r"[ \t]", "", value),
+                           quantity.span("value") in identifier_spans))
+    return quantities
 
 
-def validate_refinement(raw_text, refined_text, glossary=()):
+def _same_written_number(before, after, unit, known_identifier):
+    if before == after:
+        return True
+    if known_identifier and all(char in _SPOKEN_IDENTIFIER_DIGITS for char in before):
+        return "".join(_SPOKEN_IDENTIFIER_DIGITS[char] for char in before) == after
+    # Preserve safe exact display conversions like 三百毫秒 → 300毫秒.
+    # Omitted-place colloquialisms and mixed/complex spellings stay untouched.
+    if unit and re.fullmatch(r"0|[1-9][0-9]{0,3}", after):
+        if match := _CN_ROUND_COUNT.fullmatch(before):
+            digit, place = match.groups()
+            if digit or place == "十":
+                coefficient = 2 if digit == "两" else int(_CN_DIGIT_MAP.get(digit, "1"))
+                return str(coefficient * _CN_PLACES[place]) == after
+    return False
+
+
+def validate_refinement(raw_text, refined_text, glossary=(), *, meeting_title=""):
     """Reject paraphrasing, hallucination, or numeric corruption; allow only targeted ASR repair."""
     raw = (raw_text or "").strip()
     refined = (refined_text or "").strip()
@@ -411,4 +453,11 @@ def validate_refinement(raw_text, refined_text, glossary=()):
     min_sim = 0.45 if glossary_hit else 0.50 if ascii_tokens_added else 0.68
     if sim < min_sim:
         return False
-    return _numeric_signature(raw) == _numeric_signature(refined)
+    # The title can ground a spaced local reference such as ISO 9001.
+    # This does not add its numeric token to any remote model input.
+    title_terms = _TITLE_NUMBERED_TERM.findall(meeting_title.translate(_NUMERIC_WIDTH))
+    before, after = _numeric_signature(raw), _numeric_signature(refined, (*glossary, *title_terms))
+    return len(before) == len(after) and all(
+        old_context == new_context and _same_written_number(old_value, new_value, new_context[-1], identifier)
+        for (old_context, old_value, _), (new_context, new_value, identifier) in zip(before, after)
+    )

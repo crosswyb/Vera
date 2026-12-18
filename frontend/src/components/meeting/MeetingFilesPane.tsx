@@ -432,7 +432,11 @@ export function MeetingFilesPane({
                 </button>
               </div>
             ) : previewContent ? (
-              <MarkdownView content={previewContent} />
+              <MarkdownView content={previewContent} generatedHeading={{
+                titles: previewKind === 'summary'
+                  ? [meeting.title, meeting.summary?.visible_title] : [meeting.title],
+                suffix: previewKind === 'summary' ? ' · 会议纪要' : ' · 全量转录',
+              }} />
             ) : (
               <p className="text-[13px] text-[var(--muted)]">暂无可展示的文件内容。</p>
             )}

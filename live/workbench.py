@@ -3433,7 +3433,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     continue
                 proposed = edit_map[sid].corrected_text.strip() if sid in edit_map else current["text"]
                 proposed = apply_deterministic_glossary_fixes(proposed, glossary)
-                if not validate_refinement(current["text"], proposed, glossary):
+                if not validate_refinement(current["text"], proposed, glossary, meeting_title=m["title"]):
                     continue
                 raw_asr = current.get("raw_asr_text", current["text"])
                 already_scanned = current["event_seq"] <= m.get("coordinator_cursor", 0)

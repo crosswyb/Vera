@@ -278,7 +278,12 @@ export function MaterialsView({
                     {contentCache[selectedMaterial.id] || ''}
                   </pre>
                 ) : (
-                  <MarkdownView content={contentCache[selectedMaterial.id] || ''} />
+                  <MarkdownView
+                    content={contentCache[selectedMaterial.id] || ''}
+                    generatedHeading={{ titles: [selectedMaterial.title] }}
+                    literalText={[selectedMaterial.title, selectedMaterial.meeting_title,
+                      meetings.find((meeting) => meeting.id === selectedMaterial.meeting_id)?.title]}
+                  />
                 )}
               </div>
             </>

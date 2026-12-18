@@ -17,6 +17,7 @@ import { AiSettingsTab } from '../components/settings/AiSettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
 import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
+import { MaterialsView } from '../components/views/MaterialsView'
 import { DeleteMeetingDialog, SpeechConsentDialog, StartMeetingDialog, ImportAudioDialog, PermissionsDialog } from '../components/dialogs/MeetingDialogs'
 import { computeSpeechUploadScope } from '../lib/speechConsent'
 import {
@@ -961,6 +962,63 @@ describe('SummaryRevisionDialog prefill, live diff, restore, save, and withdraw'
     fireEvent.click(saveBtn)
     await waitFor(() => expect(onSaved).toHaveBeenCalledTimes(1))
     expect(calls.some((c) => c.path.includes('/summary-revisions/minutes-1'))).toBe(true)
+  })
+})
+
+describe('generated titles stay literal across the rendered archive and reference views', () => {
+  const title = '交付 **月度** 汇报（[一期]）'
+  const previousTitle = '📌旧稿 **月度** 汇报（[一期]）'
+  const supportingLink = '[公开说明](https://example.invalid/handbook)'
+  const meeting: MeetingRecord = { id: 'local', title, state: 'ended',
+    summary: { state: 'completed', has_result: true, visible_title: previousTitle } }
+  const snapshot: MeetingSnapshot = {
+    meeting, capabilities: {}, segments: [], questions: [], documents: [],
+  }
+
+  it.each([
+    ['summary', null, previousTitle, '会议纪要'],
+    ['files', 'summary', previousTitle, '会议纪要'],
+    ['files', 'transcript', title, '全量转录'],
+  ] as const)('preserves the generated heading and body Markdown on %s %s', (tab, kind, label, suffix) => {
+    const content = '> 以下为本机合成稿。\r\n\r\n# ' + label + ' · ' + suffix + '\r\n\r\n' + supportingLink
+    render(<MeetingView {...buildMeetingViewProps(snapshot, null, {
+      meetingTab: tab, summaryContent: tab === 'summary' ? content : null,
+      filePreviewKind: kind, filePreviewContent: kind ? content : null,
+    })} />)
+    expect(screen.getByRole('heading', { name: label + ' · ' + suffix })).toBeVisible()
+    expect(screen.getByRole('link', { name: '公开说明' })).toHaveAttribute('href', 'https://example.invalid/handbook')
+  })
+
+  it('keeps the known title literal and the meeting jump intact in 全部资料', async () => {
+    const questionTitle = '是否采用 **原有** 编号（[组别 A]）？'
+    const content = '# ' + questionTitle + '\n\n引用《' + title + '》。' + supportingLink
+    const jump = vi.fn()
+    render(<MaterialsView meetings={[meeting]} materials={[{ id: 'doc-1',
+      meeting_id: 'local', question_id: 'q-1', title: questionTitle, state: 'saved',
+    }]} searchQuery="" fetchArtifact={vi.fn().mockResolvedValue({ content })} onOpenInMeeting={jump} />)
+    expect(await screen.findByRole('heading', { name: questionTitle, level: 1 })).toBeVisible()
+    expect(screen.getByText('引用《' + title + '》。', { exact: false })).toBeVisible()
+    expect(screen.getByRole('link', { name: '公开说明' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '在会议中打开' }))
+    expect(jump).toHaveBeenCalledWith('local', 'q-1')
+    fireEvent.click(screen.getByRole('button', { name: '查看 Markdown' }))
+    expect(screen.queryByRole('link', { name: '公开说明' })).toBeNull()
+    expect(screen.getByText(supportingLink, { exact: false, selector: 'pre' })).toBeVisible()
+  })
+
+  it('keeps a matched source title and normal link in the rendered dossier answer', () => {
+    const sourceTitle = '标准 **条文**（第 [A] 篇）'
+    const q: QuestionRecord = { id: 'q-literal', meeting_id: 'local', generation: 1,
+      version: 1, title: '以何为准？', state: 'completed',
+      result: { evidence_status: 'supported', answer: '详见《' + sourceTitle + '》。' + supportingLink,
+        sources: [{ id: 's1', title: sourceTitle, url: 'https://example.invalid/spec' }] },
+    }
+    const actual = { ...snapshot, questions: [q] }
+    render(<MeetingView {...buildMeetingViewProps(actual, null, {
+      selectedQuestionId: q.id, evidenceCurrent: () => true, authGeneration: 1, localApi: vi.fn(),
+    })} />)
+    expect(screen.getByText('详见《' + sourceTitle + '》。', { exact: false })).toBeVisible()
+    expect(screen.getByRole('link', { name: '公开说明' })).toBeVisible()
   })
 })
 

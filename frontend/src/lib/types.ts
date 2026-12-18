@@ -93,6 +93,7 @@ export interface SummaryStatusInfo {
   updated_at?: number
   version?: string
   visible_hash?: string
+  visible_title?: string
   latest_fingerprint?: string
   [key: string]: unknown
 }

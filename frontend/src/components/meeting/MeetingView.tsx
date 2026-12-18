@@ -1463,7 +1463,9 @@ export function MeetingView(props: MeetingViewProps) {
               {summaryLoading && !summaryContent ? (
                 <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
               ) : summaryContent ? (
-                <MarkdownView content={summaryContent} />
+                <MarkdownView content={summaryContent} generatedHeading={{
+                  titles: [meeting.title, meeting.summary?.visible_title], suffix: ' · 会议纪要',
+                }} />
               ) : props.summaryLoadError ? (
                 <div
                   id="summary-load-error"
@@ -1565,6 +1567,7 @@ export function MeetingView(props: MeetingViewProps) {
           <DossierPane
             key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
+            meetingTitle={meeting.title}
             document={selectedDoc}
             detailTab={detailTab}
             showBackButton={layout === 'a' && Boolean(selectedQuestion)}

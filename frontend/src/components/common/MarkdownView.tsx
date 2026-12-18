@@ -2,11 +2,17 @@ import React from 'react'
 import { safeURL } from '../../lib/format'
 
 type LiteralRange = [number, number]
+type GeneratedHeading = { titles: Array<string | undefined>; suffix?: string }
 
 // Mark data (for example a local meeting title) before parsing Markdown,
 // then restore it only in JSX text nodes. This also protects legacy answers
 // when a known title is present but no stored range marker is available.
-function protectLiterals(content: string, ranges: LiteralRange[], knownText: string[]) {
+function protectLiterals(
+  content: string,
+  ranges: LiteralRange[],
+  knownText: Array<string | undefined>,
+  generatedHeading?: GeneratedHeading,
+) {
   const offsets = [0]
   if (ranges.length > 0) {
     for (const char of content) offsets.push(offsets[offsets.length - 1] + char.length)
@@ -20,7 +26,26 @@ function protectLiterals(content: string, ranges: LiteralRange[], knownText: str
       add(offsets[start], offsets[end])
     }
   }
-  for (const value of [...new Set(knownText.filter(Boolean))].sort((a, b) => b.length - a.length)) {
+  if (generatedHeading) {
+    // Meeting files may have a local read-status note before the generated
+    // heading. Do not reinterpret similarly named user headings in the body.
+    const prefix = content.match(/^(?:> [^\r\n]*\r?\n\r?\n)?# /)
+    if (prefix) {
+      const start = prefix[0].length
+      for (const title of generatedHeading.titles) {
+        if (!title) continue
+        const heading = title + (generatedHeading.suffix ?? '')
+        if (!content.startsWith(heading, start)) continue
+        const tail = content.slice(start + heading.length)
+        if (!tail || /^(\r?\n)/.test(tail)) {
+          add(start, start + title.length)
+          break
+        }
+      }
+    }
+  }
+  const titles = knownText.filter((value): value is string => !!value)
+  for (const value of [...new Set(titles)].sort((a, b) => b.length - a.length)) {
     const linkShapedTitle = /\[[^\]]+\]\([^)]+\)/.test(value)
     let start = content.indexOf(value)
     while (start >= 0) {
@@ -92,14 +117,15 @@ function renderInline(text: string, literal: (value: string) => string): React.R
 }
 
 export function MarkdownView({
-  content, className = '', literalRanges = [], literalText = [],
+  content, className = '', literalRanges = [], literalText = [], generatedHeading,
 }: {
   content: string
   className?: string
   literalRanges?: LiteralRange[]
-  literalText?: string[]
+  literalText?: Array<string | undefined>
+  generatedHeading?: GeneratedHeading
 }) {
-  const masked = protectLiterals(content || '', literalRanges, literalText)
+  const masked = protectLiterals(content || '', literalRanges, literalText, generatedHeading)
   const inline = (value: string) => renderInline(value, masked.text)
   const lines = masked.source.replace(/\r\n/g, '\n').split('\n')
   const blocks: React.ReactNode[] = []

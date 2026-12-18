@@ -19,6 +19,7 @@ import { downloadMarkdownFile } from '../../lib/nativeBridge'
 
 export interface DossierPaneProps {
   question: QuestionRecord | null
+  meetingTitle?: string
   document: DocumentRecord | null
   detailTab: DetailTabKey
   showBackButton: boolean
@@ -66,6 +67,7 @@ export function computeResearchElapsedLabel(
 
 export function DossierPane({
   question,
+  meetingTitle,
   document,
   detailTab,
   showBackButton,
@@ -364,7 +366,10 @@ export function DossierPane({
             {/* Full Answer body */}
             {answerText && (
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4">
-                <MarkdownView content={answerText} />
+                <MarkdownView content={answerText} literalText={[
+                  meetingTitle, question.title, result?.original_evidence?.title,
+                  ...(result?.sources ?? []).map((source) => source.title),
+                ]} />
               </div>
             )}
 
