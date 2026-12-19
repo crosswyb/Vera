@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import select
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1037,6 +1038,8 @@ struct W04DesktopEnvProbeMain {
                         proc = subprocess.Popen(
                             [
                                 sys.executable,
+                                "-X",
+                                "faulthandler",
                                 "-m",
                                 "live.workbench_cli",
                                 "serve",
@@ -1052,14 +1055,30 @@ struct W04DesktopEnvProbeMain {
                             ],
                             cwd=str(ROOT),
                             env=child_env,
+                            stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             text=True,
                         )
                         try:
                             ready = select.select([proc.stdout], [], [], 20)[0]
-                            self.assertTrue(ready, proc.stderr.read() if proc.poll() is not None else "timeout")
-                            handshake = json.loads(proc.stdout.readline())
+                            if not ready:
+                                if proc.poll() is None:
+                                    proc.send_signal(signal.SIGABRT)
+                                try:
+                                    out, err = proc.communicate(timeout=5)
+                                except subprocess.TimeoutExpired:
+                                    proc.kill()
+                                    out, err = proc.communicate(timeout=5)
+                                self.fail(
+                                    f"serve handshake timeout (rc={proc.returncode}, stdout={out[-400:]!r}):\n"
+                                    f"{err[-2000:]}"
+                                )
+                            line = proc.stdout.readline()
+                            if not line:
+                                _, err = proc.communicate(timeout=5)
+                                self.fail(f"serve exited before ready (rc={proc.returncode}):\n{err[-2000:]}")
+                            handshake = json.loads(line)
                             self.assertEqual(handshake["type"], "ready")
                             mem_settings, ask_body = self._probe_running_server(
                                 handshake["port"], owner_token, question
