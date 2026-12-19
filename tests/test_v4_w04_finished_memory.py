@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import select
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -926,6 +927,25 @@ struct W04DesktopEnvProbeMain {
         )
         self.assertEqual(st_ask, 200, ask_body)
         return mem_settings, ask_body
+
+    def test_loopback_wsgi_server_bind_skips_reverse_dns(self):
+        """Loopback WSGI server bind must never block on socket.getfqdn reverse DNS lookups."""
+        from live.workbench_cli import make_loopback_server
+
+        def _forbid_getfqdn(*_args, **_kwargs):
+            raise AssertionError("socket.getfqdn must not be called when binding 127.0.0.1")
+
+        def _noop_wsgi(_environ, start_response):
+            start_response("200 OK", [("Content-Type", "text/plain")])
+            return [b"ok"]
+
+        with patch.object(socket, "getfqdn", side_effect=_forbid_getfqdn):
+            server = make_loopback_server(0, _noop_wsgi)
+            try:
+                self.assertEqual(server.server_name, "127.0.0.1")
+                self.assertGreater(server.server_port, 0)
+            finally:
+                server.server_close()
 
     def test_t04_6_unit_validator_and_swift_audio_helper_isolation(self):
         """Verify AudioHelper never receives VERA_DISABLE_FINISHED_MEMORY_ASK and existing whitelist is not widened."""

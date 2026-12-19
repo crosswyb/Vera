@@ -6,19 +6,34 @@ import os
 import secrets
 import shutil
 import signal
+import socketserver
 import sqlite3
 import sys
 from pathlib import Path
 
 from dotenv import load_dotenv
 from filelock import FileLock, Timeout, __version__ as filelock_version
-from werkzeug.serving import make_server
+from werkzeug.serving import ThreadedWSGIServer
 
 from live.local_files import StateDirectoryError, private_write, require_private_state_directory
 from live.store import GHOST_REFERENCE_TABLES, LiveStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+class LoopbackWSGIServer(ThreadedWSGIServer):
+    """Loopback-only WSGI server that skips reverse-DNS lookups during bind."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        host, port = self.server_address[:2]
+        self.server_name = host
+        self.server_port = port
+
+
+def make_loopback_server(port, app):
+    return LoopbackWSGIServer("127.0.0.1", port, app)
 
 
 def _resolve_env_path(names, default):
@@ -328,7 +343,7 @@ def _main():
         selected_state_dir, desktop=args.desktop, synthetic_network=args.synthetic_network,
     )
     runtime = WorkbenchRuntime.configured(wb).start(maintain_attachment_index=startup_index_maintenance)
-    server = make_server("127.0.0.1", args.port, app, threaded=True)
+    server = make_loopback_server(args.port, app)
     feishu_worker = app.extensions["feishu_worker"]
     feishu_worker.start()
     if args.desktop:
