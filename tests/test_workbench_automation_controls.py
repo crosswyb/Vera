@@ -42,6 +42,26 @@ class AutomationControlsTest(unittest.TestCase):
         work = self.wb.coordinator_work(self.agent)
         self.wb.commit_decisions(self.agent, work, self.decisions(work, titles))
 
+    def test_priority_does_not_approve_a_different_version_during_pause(self):
+        self.discover(1, "合成版本一")
+        qid = self.wb.snapshot(self.owner, self.mid)["questions"][0]["id"]
+        self.wb.action(self.owner, qid, QuestionAction(action="prioritize", expected_version=1))
+        self.say(2)
+        work = self.wb.coordinator_work(self.agent)
+        segment = work["segments"][-1]
+        self.wb.control(self.owner, self.mid, "pause_research")
+        self.wb.commit_decisions(self.agent, work, Decisions.model_validate({"actions": [dict(
+            kind="revise_question", question_id=qid, expected_version=1, scope_changed=True,
+            title="合成版本二", public_query="new subject",
+            source_refs=[dict(segment_id=segment["id"], revision=segment["revision"])],
+        )]}))
+        snapshot = self.wb.snapshot(self.owner, self.mid)
+        self.assertEqual(snapshot["questions"][0]["version"], 2)
+        self.assertEqual(snapshot["automation_progress"]["held_questions"], 1)
+        self.assertIsNone(self.wb.claim(self.agent))
+        self.wb.action(self.owner, qid, QuestionAction(action="prioritize", expected_version=2))
+        self.assertEqual(self.wb.claim(self.agent)["question"]["version"], 2)
+
     def test_manual_retry_executes_while_automation_is_paused(self):
         question = self.wb.question(self.owner, self.mid, NewQuestion(title="合成手动查证"))
         work = self.wb.claim(self.agent)

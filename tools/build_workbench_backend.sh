@@ -42,6 +42,17 @@ task_runtime_data=()
 if [[ -n "$task_ssl_policy" ]]; then
   task_runtime_data+=(--add-data "$task_ssl_policy:.")
 fi
+mkdir -p "$task_project_dir/native/build"
+task_backend_revision_file="$task_project_dir/native/build/BACKEND_REVISION"
+rm -f "$task_backend_revision_file"
+task_backend_rev="$(git -C "$task_project_dir" rev-parse HEAD 2>/dev/null || true)"
+if [[ "$task_backend_rev" =~ ^[0-9a-f]{40}$ ]]; then
+  if [[ -n "$(git -C "$task_project_dir" status --porcelain 2>/dev/null || true)" ]]; then
+    task_backend_rev="${task_backend_rev}-dirty"
+  fi
+  print -r -- "$task_backend_rev" > "$task_backend_revision_file"
+  task_runtime_data+=(--add-data "$task_backend_revision_file:.")
+fi
 "$task_python" -m PyInstaller --noconfirm --clean --onedir \
   --name zsjh-workbench-backend \
   --paths "$task_project_dir" \

@@ -9,17 +9,27 @@ import {
   MoreHorizontal,
 } from 'lucide-react'
 import { EvidenceNavigator } from './EvidenceNavigator'
-import { evidenceScope, questionPresentation, type EvidenceContext } from './questionPresentation'
+import {
+  evidenceScope,
+  findRelatedDiscussionQuestions,
+  hasActiveSummaryTermCorrection,
+  loaded,
+  questionPresentation,
+  validAnchorRef,
+  type EvidenceContext,
+} from './questionPresentation'
 import { GlassTabs } from '../liquid-glass'
 import { EvidenceStatusBadge, QuestionStateBadge } from '../common/EvidenceBadge'
 import { MarkdownView } from '../common/MarkdownView'
-import type { DetailTabKey, DocumentRecord, QuestionRecord } from '../../lib/types'
+import type { DetailTabKey, DocumentRecord, QuestionRecord, SummaryStatusInfo } from '../../lib/types'
 import { isWorkingQuestion, meetingClock, safeURL } from '../../lib/format'
 import { downloadMarkdownFile } from '../../lib/nativeBridge'
 
 export interface DossierPaneProps {
   question: QuestionRecord | null
+  allQuestions?: QuestionRecord[]
   meetingTitle?: string
+  meetingSummary?: SummaryStatusInfo | null
   document: DocumentRecord | null
   detailTab: DetailTabKey
   showBackButton: boolean
@@ -29,7 +39,11 @@ export interface DossierPaneProps {
   onBack: () => void
   onDetailTabChange: (tab: DetailTabKey) => void
   evidenceContext?: EvidenceContext
+  isOwner?: boolean
   questionFeedback?: string
+  onOpenFeishuSettings?: () => void
+  onSelectQuestion?: (questionId: string) => void
+  onLocateSegment?: (segmentId: string) => void
   onQuestionAction: (
     q: QuestionRecord,
     action: 'approve' | 'retry' | 'prioritize' | 'cancel',
@@ -67,7 +81,9 @@ export function computeResearchElapsedLabel(
 
 export function DossierPane({
   question,
+  allQuestions,
   meetingTitle,
+  meetingSummary,
   document,
   detailTab,
   showBackButton,
@@ -77,7 +93,11 @@ export function DossierPane({
   onBack,
   onDetailTabChange,
   evidenceContext,
+  isOwner = false,
   questionFeedback,
+  onOpenFeishuSettings,
+  onSelectQuestion,
+  onLocateSegment,
   onQuestionAction,
   onEditQuestion,
   onSetPublicQuery,
@@ -106,8 +126,18 @@ export function DossierPane({
     )
   }
 
-  const { state, answer: result, evidenceStatus, shortAnswer, invalid, pending, progress, readable } =
-    questionPresentation(evidenceContext, question)
+  const {
+    state,
+    answer: result,
+    evidenceStatus,
+    shortAnswer,
+    invalid,
+    pending,
+    progress,
+    readable,
+    feishuPendingStatus,
+    feishuPendingJobs,
+  } = questionPresentation(evidenceContext, question)
   const working = isWorkingQuestion(state)
   const brief = result?.brief
   const answerText = result?.answer
@@ -120,11 +150,43 @@ export function DossierPane({
   const originalLabel = result?.original_evidence?.label ?? '查看原文'
   const canApprove = ['candidate', 'needs_approval'].includes(question.state)
   const canSetQuery = ['candidate', 'needs_approval', 'needs_query', 'failed'].includes(question.state)
-  const canPrioritize = ['queued', 'candidate', 'needs_approval'].includes(question.state)
+  const canPrioritize =
+    !invalid &&
+    !question.basis_stale &&
+    ['backlog', 'queued', 'candidate', 'needs_approval', 'needs_query'].includes(question.state)
   const canRetry = ['failed', 'cancelled', 'paused', 'answered', 'completed', 'done', 'insufficient', 'outcome_unknown'].includes(
     question.state,
   )
   const canCancel = !['cancelled', 'answered', 'completed', 'done', 'insufficient'].includes(question.state)
+  const anchorRef = validAnchorRef(evidenceContext, question)
+  const canLocateAnchor = Boolean(
+    readable &&
+      !pending &&
+      anchorRef &&
+      evidenceContext &&
+      loaded(evidenceContext, anchorRef) &&
+      onLocateSegment,
+  )
+  const hasFeishuUnknownJob = feishuPendingJobs.some((job) => job.state === 'unknown')
+  const relatedQuestionRows =
+    readable && allQuestions?.length
+      ? findRelatedDiscussionQuestions(allQuestions, question, evidenceContext?.segments ?? []).map(
+          (sibling) => ({
+            q: sibling,
+            state: questionPresentation(evidenceContext, sibling).state,
+          }),
+        )
+      : []
+  const showRelatedQuestions =
+    Boolean(onSelectQuestion) &&
+    relatedQuestionRows.length > 0 &&
+    ((question.version ?? 1) > 1 ||
+      relatedQuestionRows.some(
+        (item) =>
+          ['insufficient', 'needs_query', 'failed', 'needs_review', 'outcome_unknown'].includes(
+            item.state,
+          ) || (item.q.version ?? 1) > 1,
+      ))
 
   const runAction = async (action: 'approve' | 'retry' | 'prioritize' | 'cancel') => {
     setBusyAction(action)
@@ -241,6 +303,15 @@ export function DossierPane({
                 提问出处 {question.source_refs.length}
               </button>
             )}
+            {canLocateAnchor && anchorRef && (
+              <button
+                type="button"
+                onClick={() => onLocateSegment?.(anchorRef.segment_id)}
+                className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
+              >
+                定位原话
+              </button>
+            )}
 
             <div className="relative ml-auto">
               <button
@@ -300,6 +371,89 @@ export function DossierPane({
 
           {pending && <p role="status" className="text-[13px] text-[var(--muted)]">等待确认本轮查证状态，未自动重试。</p>}
           {invalid && <p role="status" className="text-[13px] text-[var(--muted)]">原回答依据已变化或无法确认，请重新核对。</p>}
+          {isOwner && readable && feishuPendingJobs.length > 0 && (
+            <div
+              role="status"
+              className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+            >
+              <span className="text-[var(--warning)]">
+                {hasFeishuUnknownJob
+                  ? '本题存在飞书同步结果待核对，请前往飞书设置确认。'
+                  : '本题存在待确认的飞书发送任务，请前往飞书设置核对后再发送。'}
+              </span>
+              {onOpenFeishuSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenFeishuSettings}
+                  className="text-[var(--accent-ink)] font-medium hover:underline shrink-0 cursor-pointer"
+                >
+                  前往飞书设置
+                </button>
+              )}
+            </div>
+          )}
+          {isOwner && readable && feishuPendingJobs.length === 0 && feishuPendingStatus === 'unknown' && (
+            <div
+              role="status"
+              className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3 py-2 flex items-center justify-between gap-2 text-[12px]"
+            >
+              <span className="text-[var(--warning)]">
+                飞书待确认状态暂时无法读取，请前往飞书设置核对。
+              </span>
+              {onOpenFeishuSettings && (
+                <button
+                  type="button"
+                  onClick={onOpenFeishuSettings}
+                  className="text-[var(--accent-ink)] font-medium hover:underline shrink-0 cursor-pointer"
+                >
+                  前往飞书设置
+                </button>
+              )}
+            </div>
+          )}
+          {isOwner && readable && feishuPendingJobs.length === 0 && feishuPendingStatus !== 'unknown' && question.feishu_review_required && (
+            <p className="text-[12px] text-[var(--muted)]">
+              本题结果需人工复核后才会发送到飞书。
+            </p>
+          )}
+          {isOwner && readable && hasActiveSummaryTermCorrection(question, state) && (
+            <p
+              id="summary-term-correction-notice"
+              className="text-[12px] text-[var(--muted)]"
+            >
+              {meetingSummary?.term_corrections?.some(
+                (item) => item.question_id === question.id && item.version === question.version,
+              )
+                ? '本次生成已向模型提供该术语更正，请核对正文（保留原始转写与录音）。'
+                : meetingSummary?.state === 'completed' || meetingSummary?.visible_hash
+                  ? '术语更正已保存，将在重新生成本场纪要时提供给模型（请核对正文，保留原始转写与录音）。'
+                  : '术语更正已保存，将在下次生成本场纪要时提供给模型（请核对正文，保留原始转写与录音）。'}
+            </p>
+          )}
+          {showRelatedQuestions && onSelectQuestion && (
+            <div
+              id="related-discussion-questions"
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2 text-[11.5px]">
+                <span className="font-medium text-[var(--body-ink)]">同段讨论关联问题</span>
+                <span className="text-[var(--muted)]">可跳转核对、重查或取消</span>
+              </div>
+              <div className="space-y-1">
+                {relatedQuestionRows.map(({ q: sibling, state: siblingState }) => (
+                  <button
+                    key={sibling.id}
+                    type="button"
+                    onClick={() => onSelectQuestion(sibling.id)}
+                    className="w-full text-left rounded-lg px-2 py-1.5 hover:bg-[var(--nav-hover)] transition-colors flex items-center gap-2 text-[12px] cursor-pointer"
+                  >
+                    <QuestionStateBadge state={siblingState} />
+                    <span className="truncate text-[var(--text)]">{sibling.title}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Structured Failure Panel (supports PR #43 local LiveError label/message + legacy heading/error) */}

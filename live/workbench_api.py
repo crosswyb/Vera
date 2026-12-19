@@ -111,7 +111,8 @@ def register_workbench(app, store):
             "audio_enabled": enabled("ZSJH_WB_AUDIO_APPROVED"), "retention_days": None,
             "model_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT") or os.getenv("ZSJH_LIVE_MODEL_REQUEST_LIMIT", "6")),
             "search_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10")),
-            "research_slots": 2, "native_audio_status": "development_build", "tencent_voice_status": "not_verified"}
+            "research_slots": 2, "native_audio_status": "development_build", "tencent_voice_status": "not_verified",
+            "topics_enabled": False, "topic_ask_enabled": False}
     caps.update(app.config.get("WORKBENCH_CAPABILITIES", {}))
     root = app.config.get("WORKBENCH_ROOT") or os.getenv("ZSJH_WB_OUTPUT_ROOT") or store.path.parent / "workbench-meetings"
     wb = Workbench(store, root, caps)
@@ -497,13 +498,21 @@ def register_workbench(app, store):
     def workbench_page():
         return render_template("workbench.html")
 
+    def _verified_etag(etag_before, scope, mid=None):
+        try:
+            etag_after = wb.state_etag(g.member, scope, mid)
+        except LiveError:
+            return None
+        return etag_before if etag_after == etag_before else None
+
     @app.get("/live/v2/home")
     def workbench_home():
-        etag = wb.state_etag(g.member, "home")
-        if request.headers.get("If-None-Match") == etag:
-            return "", 304, {"ETag": etag}
+        etag_before = wb.state_etag(g.member, "home")
+        if request.headers.get("If-None-Match") == etag_before:
+            return "", 304, {"ETag": etag_before}
         response = jsonify(wb.home(g.member))
-        response.headers["ETag"] = etag
+        if etag := _verified_etag(etag_before, "home"):
+            response.headers["ETag"] = etag
         return response
 
     @app.get("/live/v2/update-readiness")
@@ -560,11 +569,14 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
-        etag = wb.state_etag(g.member, "snapshot", mid)
-        if request.headers.get("If-None-Match") == etag:
-            return "", 304, {"ETag": etag}
-        response = jsonify(wb.snapshot(g.member, mid, include_document_content=False))
-        response.headers["ETag"] = etag
+        etag_before = wb.state_etag(g.member, "snapshot", mid)
+        if request.headers.get("If-None-Match") == etag_before:
+            return "", 304, {"ETag": etag_before}
+        payload = wb.snapshot(g.member, mid, include_document_content=False)
+        response = jsonify(payload)
+        if (payload.get("feishu_pending_status") != "unknown"
+                and (etag := _verified_etag(etag_before, "snapshot", mid))):
+            response.headers["ETag"] = etag
         return response
 
     @app.get("/live/v2/meetings/<mid>/segments")

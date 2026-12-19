@@ -54,13 +54,17 @@ def register_feishu(app, wb):
         return value
 
     def snapshot():
-        settings = sync.settings(g.member)
+        with sync.store.read_transaction() as db:
+            settings = sync.public_settings(db, g.member)
+            recent = sync.recent(g.member, for_display=True, db=db)
+            pending = sync.pending(g.member, 0, db=db)
+            receipts = list_receipts(sync.store, g.member, db=db)
         labels = {'awaiting': '待确认', 'queued': '等待同步', 'running': '正在同步', 'sent': '已同步', 'failed': '同步失败',
                   'unknown': '结果待核对', 'cancelled': '已取消'}
         notification = {'queued': '通知待发', 'running': '通知发送中', 'failed': '通知失败',
                         'unknown': '通知待核对', 'cancelled': '通知已停止'}
         jobs = []
-        for item in sync.recent(g.member, for_display=True):
+        for item in recent:
             public = {k: item.get(k) for k in ('id', 'title', 'state', 'stage', 'error', 'url')}
             public['state_label'] = labels.get(item['state'], item['state'])
             if item.get('stage') == 'message' and item.get('url') and item['state'] in notification:
@@ -69,10 +73,7 @@ def register_feishu(app, wb):
             public['approvals'] = [{key: event.get(key) for key in ('kind', 'stage', 'at', 'actor')}
                                    for event in item.get('approvals', [])]
             jobs.append(public)
-        public_settings = {k: v for k, v in settings.items() if k not in {'account_key', 'authorized_by'}}
-        public_settings['needs_confirmation'] = settings['enabled'] and settings.get('authorized_by') != g.member['id']
-        return jsonify(settings=public_settings, jobs=jobs, pending=sync.pending(g.member, 0),
-                       deleted_receipts=list_receipts(sync.store, g.member))
+        return jsonify(settings=settings, jobs=jobs, pending=pending, deleted_receipts=receipts)
 
     @api.get('/settings')
     def get_settings():

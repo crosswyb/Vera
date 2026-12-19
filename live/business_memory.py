@@ -37,6 +37,27 @@ class LearningPaused(LiveError):
     """The meeting gate returned the lease to the queue before sending."""
 
 
+FINISHED_MEMORY_ASK_DISABLE_ENV = "VERA_DISABLE_FINISHED_MEMORY_ASK"
+
+
+def validate_finished_memory_ask_env(environ=None):
+    """Validate VERA_DISABLE_FINISHED_MEMORY_ASK ('0', '1', or unset).
+
+    Returns True when finished-artifact Ask reuse is disabled ('1'), False when
+    normal authorization applies ('0' or unset), and raises ValueError on any
+    other explicit value so malformed configuration never silently opens egress.
+    """
+    source = os.environ if environ is None else environ
+    raw = source.get(FINISHED_MEMORY_ASK_DISABLE_ENV)
+    if raw is None or raw == "0":
+        return False
+    if raw == "1":
+        return True
+    raise ValueError(
+        f"配置错误：{FINISHED_MEMORY_ASK_DISABLE_ENV} 仅接受精确值 0 或 1。"
+    )
+
+
 _SETTINGS = "wb_business_memory_settings"
 _SOURCE = "wb_business_memory_source"
 _JOB = "wb_business_memory_job"
@@ -3483,7 +3504,8 @@ class BusinessMemory:
     @staticmethod
     def _artifact_ask_available():
         # Local operator rollback: remove this egress route, not owners' cards or unrelated permissions.
-        return os.environ.get("VERA_DISABLE_FINISHED_MEMORY_ASK") != "1"
+        # Malformed explicit values fail closed rather than silently enabling finished-artifact Ask.
+        return os.environ.get(FINISHED_MEMORY_ASK_DISABLE_ENV) in (None, "0")
 
     def artifact_selection(self, db, project, recipient_id, question):
         """Select finished project rules for global Ask only. No history anchors, transcript, or jobs."""

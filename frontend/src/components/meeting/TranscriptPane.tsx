@@ -1,7 +1,17 @@
-import { questionPresentation, type EvidenceContext } from './questionPresentation'
+import {
+  computeAutoExpandTriggers,
+  isAutoExpandActive,
+  questionPresentation,
+  selectCurrentQuestions,
+  type AutoExpandTriggers,
+  type EvidenceContext,
+  type PresentedQuestionRow,
+} from './questionPresentation'
 import React, { useEffect, useRef, useState } from 'react'
 import {
   ArrowDown,
+  ChevronDown,
+  ChevronRight,
   ChevronUp,
   FileAudio2,
   MessageSquarePlus,
@@ -29,6 +39,8 @@ export interface TranscriptPaneProps {
   focusedSegmentId: string | null
   focusRequestSeq?: number
   selectedQuestionId: string | null
+  isOwner?: boolean
+  searchQuery?: string
   isListening: boolean
   isImporting?: boolean
   onFollowLatestChange: (follow: boolean) => void
@@ -54,6 +66,8 @@ export function TranscriptPane({
   focusedSegmentId,
   focusRequestSeq = 0,
   selectedQuestionId,
+  isOwner = false,
+  searchQuery = '',
   isListening,
   isImporting = false,
   onFollowLatestChange,
@@ -68,9 +82,51 @@ export function TranscriptPane({
   const [draft, setDraft] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const [expandedSegments, setExpandedSegments] = useState<Set<string>>(() => new Set())
+  const [dismissedAutoBySegment, setDismissedAutoBySegment] = useState<
+    Record<string, AutoExpandTriggers>
+  >({})
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const lastScrolledFocusRef = useRef<string | null>(null)
   const isEnded = meeting.state === 'ended'
+  const trimmedSearch = searchQuery.trim()
+
+  useEffect(() => {
+    setExpandedSegments(new Set())
+    setDismissedAutoBySegment({})
+  }, [meeting.id])
+
+  useEffect(() => {
+    setDismissedAutoBySegment((prev) => {
+      let changed = false
+      const next: Record<string, AutoExpandTriggers> = {}
+      for (const [segKey, entry] of Object.entries(prev)) {
+        if (entry.sel) {
+          changed = true
+          if (entry.search) next[segKey] = { sel: '', search: entry.search }
+        } else {
+          next[segKey] = entry
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [selectedQuestionId])
+
+  useEffect(() => {
+    setDismissedAutoBySegment((prev) => {
+      let changed = false
+      const next: Record<string, AutoExpandTriggers> = {}
+      for (const [segKey, entry] of Object.entries(prev)) {
+        if (entry.search) {
+          changed = true
+          if (entry.sel) next[segKey] = { sel: entry.sel, search: '' }
+        } else {
+          next[segKey] = entry
+        }
+      }
+      return changed ? next : prev
+    })
+  }, [trimmedSearch])
   const lastSegment = segments.length > 0 ? segments[segments.length - 1] : null
   const lastSegmentSig = lastSegment
     ? `${lastSegment.segment_id || lastSegment.id || ''}:${lastSegment.revision ?? 0}:${lastSegment.text.length}`
@@ -102,9 +158,10 @@ export function TranscriptPane({
     }
   }, [focusKey, focusedSegmentId, segments])
 
-  // Map segment_id -> attached questions
+  // Map segment_id -> attached current questions (deduplicated by (meeting_id, question_id))
+  const currentQuestions = selectCurrentQuestions(questions)
   const questionsBySegment = new Map<string, QuestionRecord[]>()
-  for (const q of questions) {
+  for (const q of currentQuestions) {
     const anchor = q.anchor_ref
     if (!anchor || q.meeting_id !== meeting.id || q.basis_stale ||
         (anchor.meeting_id !== undefined && anchor.meeting_id !== meeting.id) ||
@@ -114,6 +171,37 @@ export function TranscriptPane({
     const list = questionsBySegment.get(anchor.segment_id) ?? []
     list.push(q)
     questionsBySegment.set(anchor.segment_id, list)
+  }
+
+  const toggleSegmentCollapsed = (
+    segId: string,
+    currentlyExpanded: boolean,
+    triggers: AutoExpandTriggers,
+  ) => {
+    if (currentlyExpanded) {
+      setExpandedSegments((prev) => {
+        if (!prev.has(segId)) return prev
+        const next = new Set(prev)
+        next.delete(segId)
+        return next
+      })
+      if (triggers.sel || triggers.search) {
+        setDismissedAutoBySegment((prev) => ({ ...prev, [segId]: triggers }))
+      }
+    } else {
+      setExpandedSegments((prev) => {
+        if (prev.has(segId)) return prev
+        const next = new Set(prev)
+        next.add(segId)
+        return next
+      })
+      setDismissedAutoBySegment((prev) => {
+        if (!Object.hasOwn(prev, segId)) return prev
+        const next = { ...prev }
+        delete next[segId]
+        return next
+      })
+    }
   }
 
   const handleSubmitUtterance = async (e?: React.FormEvent) => {
@@ -317,39 +405,117 @@ export function TranscriptPane({
                 </p>
 
                 {/* Inline verification cards attached to this turn */}
-                {attached.length > 0 && (
-                  <div className="mt-3 space-y-2">
-                    {attached.map((q) => {
-                      const { state, shortAnswer } = questionPresentation(evidenceContext, q)
-                      const active = selectedQuestionId === q.id
-                      return (
-                        <button
-                          key={q.id}
-                          type="button"
-                          onClick={() => onSelectQuestion(q.id)}
-                          className={`w-full text-left rounded-[10px] border p-3 transition-colors duration-150 cursor-pointer ${
-                            active
-                              ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
-                              : 'border-[var(--line)] bg-[var(--panel)] hover:border-[var(--border)]'
-                          }`}
-                        >
-                          <div className="flex items-center justify-between gap-2 mb-1">
+                {attached.length > 0 && (() => {
+                  const presented: PresentedQuestionRow[] = attached.map((q) => ({
+                    q,
+                    ...questionPresentation(evidenceContext, q),
+                  }))
+                  const visibleAttached = presented.filter((row) => !row.canCollapse)
+                  const collapsedAttached = presented.filter((row) => row.canCollapse)
+                  const collapsedFailed = collapsedAttached.filter((row) => row.state === 'failed').length
+                  const collapsedNeedsQuery = collapsedAttached.filter((row) => row.state === 'needs_query').length
+                  const autoTriggers = computeAutoExpandTriggers(
+                    `${meeting.id}:${segId}`,
+                    collapsedAttached,
+                    selectedQuestionId,
+                    trimmedSearch,
+                  )
+                  const manualExpanded = expandedSegments.has(segId)
+                  const tempExpanded = isAutoExpandActive(
+                    autoTriggers,
+                    dismissedAutoBySegment[segId],
+                  )
+                  const segExpanded = manualExpanded || tempExpanded
+
+                  const renderInlineCard = (row: PresentedQuestionRow) => {
+                    const { q, state, shortAnswer, feishuPendingJobs } = row
+                    const active = selectedQuestionId === q.id
+                    const hasFeishuUnknown = feishuPendingJobs.some((job) => job.state === 'unknown')
+                    return (
+                      <button
+                        key={`${q.meeting_id ?? ''}:${q.id}`}
+                        type="button"
+                        data-transcript-question-id={q.id}
+                        onClick={() => onSelectQuestion(q.id)}
+                        className={`w-full text-left rounded-[10px] border p-3 transition-colors duration-150 cursor-pointer ${
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)]'
+                            : 'border-[var(--line)] bg-[var(--panel)] hover:border-[var(--border)]'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-1">
+                          <div className="flex items-center gap-1.5 flex-wrap">
                             <QuestionStateBadge state={state} />
-                            <span className="text-[12px] text-[var(--accent-ink)]">
-                              {active ? '右侧已展开案卷' : '查看案卷 →'}
-                            </span>
+                            {isOwner && feishuPendingJobs.length > 0 && (
+                              <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)] whitespace-nowrap">
+                                {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
+                              </span>
+                            )}
                           </div>
-                          <div className="text-[13px] font-medium text-[var(--text)]">{q.title}</div>
-                          {shortAnswer && (
-                            <p className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-1">
-                              {shortAnswer}
-                            </p>
-                          )}
-                        </button>
-                      )
-                    })}
-                  </div>
-                )}
+                          <span className="text-[12px] text-[var(--accent-ink)]">
+                            {active ? '右侧已展开案卷' : '查看案卷 →'}
+                          </span>
+                        </div>
+                        <div className="text-[13px] font-medium text-[var(--text)]">{q.title}</div>
+                        {shortAnswer && (
+                          <p className="text-[13px] text-[var(--body-ink)] line-clamp-2 mt-1">
+                            {shortAnswer}
+                          </p>
+                        )}
+                      </button>
+                    )
+                  }
+
+                  return (
+                    <div className="mt-3 space-y-2">
+                      {visibleAttached.map(renderInlineCard)}
+                      {collapsedAttached.length > 0 && (
+                        <div
+                          className="space-y-2"
+                          data-segment-collapsed-group={segId}
+                          data-expanded={segExpanded ? 'true' : 'false'}
+                        >
+                          <button
+                            type="button"
+                            aria-expanded={segExpanded}
+                            onClick={() => toggleSegmentCollapsed(segId, segExpanded, autoTriggers)}
+                            className="w-full rounded-[9px] border border-[var(--line)] bg-[var(--panel)] hover:bg-[var(--nav-hover)] px-3 py-1.5 flex items-center justify-between gap-2 text-[12px] transition-colors duration-150 cursor-pointer"
+                          >
+                            <span className="inline-flex items-center gap-1.5 text-[var(--muted)] font-medium">
+                              {segExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span>
+                                系统推断查证{' '}
+                                <span className="mono-num tabular-nums">{collapsedAttached.length}</span>
+                              </span>
+                              {collapsedFailed > 0 && (
+                                <span className="inline-flex items-center rounded-full border border-[var(--danger-line)] bg-[var(--danger-bg)] px-1.5 py-0.5 text-[11px] text-[var(--danger)] mono-num tabular-nums">
+                                  失败 {collapsedFailed}
+                                </span>
+                              )}
+                              {collapsedNeedsQuery > 0 && (
+                                <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-1.5 py-0.5 text-[11px] text-[var(--warning)] mono-num tabular-nums">
+                                  待填词 {collapsedNeedsQuery}
+                                </span>
+                              )}
+                            </span>
+                            <span className="text-[11.5px] text-[var(--accent-ink)] shrink-0">
+                              {segExpanded
+                                ? tempExpanded && !manualExpanded
+                                  ? '已临时展开 · 收起'
+                                  : '收起'
+                                : '展开'}
+                            </span>
+                          </button>
+                          {segExpanded && collapsedAttached.map(renderInlineCard)}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })()}
               </div>
             )
           })

@@ -7,13 +7,14 @@ from pydantic import ValidationError
 
 FIELDS = {"actions", "title", "question_id", "expected_version", "source_refs", "segment_id", "revision", "public_query",
           "answer", "claims", "text", "source_id", "quote", "uncertainty", "evidence_status", "overview", "topics",
-          "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points", "caveat", "kind", "claim_indices",
+          "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points",
+          "caveat", "follow_up_questions", "kind", "claim_indices", "analysis", "layout", "items",
           "evidence_ids", "entries", "subject", "key", "aliases", "effective_on", "scope", "confidence", "change",
           "verdict", "entry", "details", "meeting_evidence", "status", "gap"}
 LABELS = {"actions": "问题识别动作", "title": "问题标题", "source_refs": "发言依据", "public_query": "公开检索词",
           "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答",
-          "meeting_evidence": "会中引文", "status": "回答状态", "short_answer": "简短回答", "gap": "缺口说明",
-          "evidence_ids": "原话编号"}
+          "analysis": "完整分析", "meeting_evidence": "会中引文", "status": "回答状态", "short_answer": "简短回答",
+          "gap": "缺口说明", "evidence_ids": "原话编号"}
 MEETING_EVIDENCE_CODES = {
     "quote_not_in_transcript",
     "invalid_segment_revision",
@@ -101,6 +102,8 @@ def failure_message(details):
                 "quote_id_not_found": "引用的原文片段编号不存在", "quote_id_wrong_source": "原文片段与来源编号不一致", "quote_id_conflict": "原文片段与手写引文不一致",
                 "claims_required": "回答标记为有证据，但缺少原文佐证", "sources_required": "没有原文却标记为已有证据",
                 "claim_reference_not_found": "关键依据引用了不存在的佐证编号",
+                "invalid_claim_indices": "要点关联的佐证编号重复或超出有效范围",
+                "factual_point_requires_claims": "事实或来源主张类要点必须关联有效佐证编号",
                 "output_incomplete": "模型输出未完成或被输出上限截断", "invalid_json": "模型未返回完整 JSON",
                 "quote_not_in_new_segment": "问题依据未匹配所引用的新发言原话",
                 "source_not_in_new_segment": "问题引用的发言编号或版本不在本批新发言中",

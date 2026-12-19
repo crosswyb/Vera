@@ -24,9 +24,13 @@ from live.source_reader import needs_internal_records, restricted_meeting_contex
 
 
 SETTING = 'wb_feishu_settings'
+SETTING_REVISION = 'wb_feishu_settings_revision'
+MAX_REVISION = (1 << 53) - 1  # The desktop client round-trips revisions as JavaScript numbers.
 JOB = 'wb_feishu_job'
 DELIVERY_VERSION = 2  # Earlier jobs did not bind the evidence and the creation receipt.
 DEFAULT = dict(revision=0, enabled=False, folder_token='', folder_name='', chat_id='', chat_name='', account_key='', account_name='')
+_STRING_SETTING_KEYS = ('folder_token', 'folder_name', 'chat_id', 'chat_name', 'account_key', 'account_name')
+_ALLOWED_SETTING_KEYS = frozenset({*DEFAULT.keys(), 'authorized_by'})
 # Keep the body solely in the existing saved document. A correction or deletion
 # invalidates the reference, and an old version cannot leak through the queue.
 TEST_TITLE = '真实交互 · 飞书同步测试'
@@ -38,8 +42,44 @@ def _row(db, kind, key):
     return json.loads(row[0]) if row else None
 
 
+def _recovery_settings(db, pid, *, missing=False):
+    # Keep the revision outside the damaged payload. A repair form itself must
+    # not accept a draft from before corruption (including an initial revision 0).
+    row = db.execute('SELECT data FROM records WHERE kind=? AND id=?', (SETTING_REVISION, pid)).fetchone()
+    if row is None and missing:
+        return DEFAULT.copy(), False
+    try:
+        last = json.loads(row[0])["revision"] if row else None
+    except (TypeError, ValueError, KeyError):
+        last = None
+    if type(last) is not int or not 0 < last < MAX_REVISION:
+        # Older installations have only the broken row and small sequential versions.
+        last = 1 << 40
+    return dict(DEFAULT, revision=last + 1), True
+
+
+def _parse_settings_row(db, pid):
+    """Parse wb_feishu_settings safely, returning (normalized_dict, is_corrupted)."""
+    row = db.execute('SELECT data FROM records WHERE kind=? AND id=?', (SETTING, pid)).fetchone()
+    if row is None:
+        return _recovery_settings(db, pid, missing=True)
+    try:
+        raw = json.loads(row[0])
+    except (ValueError, TypeError):
+        return _recovery_settings(db, pid)
+    if (not isinstance(raw, dict)
+            or not (DEFAULT.keys() <= raw.keys() <= _ALLOWED_SETTING_KEYS)
+            or type(raw.get('revision')) is not int or not 0 <= raw['revision'] <= MAX_REVISION
+            or type(raw.get('enabled')) is not bool
+            or not all(isinstance(raw.get(k), str) for k in _STRING_SETTING_KEYS)
+            or ('authorized_by' in raw and raw['authorized_by'] is not None and not isinstance(raw['authorized_by'], str))):
+        return _recovery_settings(db, pid)
+    return dict(raw), False
+
+
 def _settings(db, pid):
-    return _row(db, SETTING, pid) or DEFAULT.copy()
+    settings, _ = _parse_settings_row(db, pid)
+    return settings
 
 
 def _result_signature(question):
@@ -54,7 +94,8 @@ def _result_signature(question):
 
 def _automatic(question):
     # manual_requested also changes on edit/retry; request_kind also changes on deduplication.
-    if (question.get('feishu_review_required') or question.get('initial_request_kind') != 'explicit'
+    if (question.get('defer_research') or question.get('feishu_review_required')
+            or question.get('initial_request_kind') != 'explicit'
             or question.get('request_kind') != 'explicit'):
         return False
     if question.get('origin') == 'manual':
@@ -65,8 +106,53 @@ def _automatic(question):
             and bool(question.get('source_refs')))
 
 
-def _basis_hash(db, meeting, question):
+class _SnapshotProjectionCache:
+    """Per-snapshot read-only cache reusing segments and document hashes without altering validation."""
+
+    def __init__(self, db, meeting, questions_by_id, settings, authorized):
+        self.db = db
+        self.meeting = meeting
+        self.questions_by_id = questions_by_id
+        self.settings = settings
+        self.authorized = bool(authorized)
+        self.target_hash = digest(encode(settings))
+        self.docs = {}
+        self.segments_loaded = False
+        self.final_segments = []
+        self.segments_by_key = {}
+        self.basis_hashes = {}
+        self.shareable_results = {}
+
+    def ensure_segments(self):
+        if not self.segments_loaded:
+            rows = self.db.execute(
+                """SELECT sm.id, s.data FROM wb_segment_meta AS sm
+                   JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                   WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
+                (self.meeting['id'],),
+            ).fetchall()
+            self.final_segments = [json.loads(raw) for _, raw in rows]
+            self.segments_by_key = {rec_id: seg for (rec_id, _), seg in zip(rows, self.final_segments)}
+            self.segments_loaded = True
+
+    def segment(self, key):
+        self.ensure_segments()
+        return self.segments_by_key.get(key)
+
+    def document(self, doc_id):
+        if doc_id not in self.docs:
+            doc = _row(self.db, 'wb_document', doc_id)
+            content = doc.get('content') if isinstance(doc, dict) else None
+            hash_ok = bool(isinstance(doc, dict) and isinstance(content, str) and digest(content) == doc.get('hash'))
+            self.docs[doc_id] = (doc, hash_ok)
+        return self.docs[doc_id]
+
+
+def _basis_hash(db, meeting, question, *, _cache=None):
     """Bind the evidence actually used, not later mentions or unrelated minutes."""
+    cache_key = (question.get('id'), question.get('version'), question.get('generation'))
+    if _cache is not None and cache_key in _cache.basis_hashes:
+        return _cache.basis_hashes[cache_key]
     fields = ('origin', 'initial_request_kind', 'request_kind', 'feishu_review_required',
               'state', 'original_target', 'evidence_need', 'public_query', 'public_query_origin',
               'web_search_requested', 'anchor_ref', 'source_refs', 'transcript_dependencies',
@@ -81,14 +167,22 @@ def _basis_hash(db, meeting, question):
     for ref in refs:
         sid = ref.get('segment_id')
         if not sid or not ref.get('revision'):
+            if _cache is not None:
+                _cache.basis_hashes[cache_key] = None
             return None
-        segment = _row(db, 'wb_segment', f"{meeting['id']}:{sid}")
+        seg_key = f"{meeting['id']}:{sid}"
+        segment = _cache.segment(seg_key) if _cache is not None else _row(db, 'wb_segment', seg_key)
         if (not segment or segment.get('meeting_id') != meeting['id'] or segment.get('id') != sid
                 or segment.get('type') != 'transcript.final' or segment.get('transcript_disputed')
                 or segment.get('revision') != ref['revision'] or not segment.get('text')):
+            if _cache is not None:
+                _cache.basis_hashes[cache_key] = None
             return None
         texts[sid] = segment['text']
-    return digest(encode([basis, texts]))
+    computed = digest(encode([basis, texts]))
+    if _cache is not None:
+        _cache.basis_hashes[cache_key] = computed
+    return computed
 
 
 def _valid_document(remote_id, url):
@@ -140,35 +234,118 @@ def _authorized(db, settings, pid):
             and owner.get('project_id') == pid)
 
 
-class FeishuSync:
-    def _shareable(self, db, meeting, question):
-        if (question.get('memory_used') or question.get('detection_context') == 'memory'
-                or question.get('answer_context') == 'memory' or has_local_material(question)):
-            return False
+def project_home_confirmation(db, principal):
+    """Distinguish 'self_needs_confirmation' from 'system_cannot_send' for an owner."""
+    return _confirmation(db, principal, *_parse_settings_row(db, principal['project_id']))
+
+
+def _confirmation(db, principal, settings, corrupted):
+    pid = principal['project_id']
+    if corrupted:
+        return dict(status='system_cannot_send', self_needs_confirmation=False, system_cannot_send=True)
+    if not settings.get('enabled'):
+        return dict(status='none', self_needs_confirmation=False, system_cannot_send=False)
+    if not _authorized(db, settings, pid):
+        return dict(status='system_cannot_send', self_needs_confirmation=False, system_cannot_send=True)
+    if settings.get('authorized_by') != principal['id']:
+        return dict(status='self_needs_confirmation', self_needs_confirmation=True, system_cannot_send=False)
+    return dict(status='none', self_needs_confirmation=False, system_cannot_send=False)
+
+
+def _shareable_question(db, meeting, question, *, _cache=None):
+    cache_key = (question.get('id'), question.get('version'), question.get('generation'))
+    if _cache is not None and cache_key in _cache.shareable_results:
+        return _cache.shareable_results[cache_key]
+    if (question.get('memory_used') or question.get('detection_context') == 'memory'
+            or question.get('answer_context') == 'memory' or has_local_material(question)):
+        result_ok = False
+    else:
         title = meeting.get('title', '')
         if restrict_public_query(title) or restricted_speech(title):
-            return False
-        if meeting.get('data_scope') == 'synthetic':
-            return True
-        # Older real-scope cards did not record memory input at every boundary.
-        # Absence of a marker isn't evidence that the existing result is public.
-        if (meeting.get('data_scope') != 'real' or question.get('detection_context') != 'meeting'
-                or question.get('answer_context') != 'no_memory'):
-            return False
-        result = question.get('result') or {}
-        if (question.get('evidence_need') != 'public' or result.get('evidence_status') not in {'supported', 'mixed'}
-                or not result.get('claims') or result.get('meeting_evidence')
-                or needs_internal_records({**question, 'evidence_need': None})
-                or restrict_public_query(question.get('public_query', ''))
-                or restrict_public_query(question.get('title', '')) or question.get('defer_research')):
-            return False
-        segments = [json.loads(row[0]) for row in db.execute(
-            """SELECT s.data FROM wb_segment_meta AS sm
-               JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-               WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
-            (meeting['id'],),
-        )]
-        return not restricted_meeting_context(segments, question.get('source_refs', []))
+            result_ok = False
+        elif meeting.get('data_scope') == 'synthetic':
+            result_ok = True
+        elif (meeting.get('data_scope') != 'real' or question.get('detection_context') != 'meeting'
+              or question.get('answer_context') != 'no_memory'):
+            result_ok = False
+        else:
+            result = question.get('result') or {}
+            if (question.get('evidence_need') != 'public' or result.get('evidence_status') not in {'supported', 'mixed'}
+                    or not result.get('claims') or result.get('meeting_evidence')
+                    or needs_internal_records({**question, 'evidence_need': None})
+                    or restrict_public_query(question.get('public_query', ''))
+                    or restrict_public_query(question.get('title', '')) or question.get('defer_research')):
+                result_ok = False
+            else:
+                if _cache is not None:
+                    _cache.ensure_segments()
+                    segments = _cache.final_segments
+                else:
+                    segments = [json.loads(row[0]) for row in db.execute(
+                        """SELECT s.data FROM wb_segment_meta AS sm
+                           JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                           WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
+                        (meeting['id'],),
+                    )]
+                result_ok = not restricted_meeting_context(segments, question.get('source_refs', []))
+    if _cache is not None:
+        _cache.shareable_results[cache_key] = result_ok
+    return result_ok
+
+
+def project_meeting_pending(db, meeting, questions_by_id, sync=None):
+    """Project valid awaiting/unknown Feishu jobs for one meeting in a single read snapshot."""
+    pid = meeting['project_id']
+    mid = meeting['id']
+    rows = db.execute(
+        """SELECT data FROM records
+           WHERE kind='wb_feishu_job'
+             AND json_extract(data,'$.meeting_id')=?
+             AND json_extract(data,'$.project_id')=?
+             AND json_extract(data,'$.state') IN ('awaiting','unknown')
+           ORDER BY json_extract(data,'$.created_at') DESC, id ASC""",
+        (mid, pid),
+    ).fetchall()
+    if not rows:
+        return {}
+    candidates = []
+    for (raw_job,) in rows:
+        job = json.loads(raw_job)
+        if not isinstance(job, dict):
+            raise ValueError('invalid feishu job payload')
+        if (job.get('project_id') != pid or job.get('meeting_id') != mid
+                or job.get('state') not in {'awaiting', 'unknown'}):
+            continue
+        q = questions_by_id.get(job.get('question_id'))
+        if (not q or q.get('version') != job.get('version')
+                or q.get('generation') != job.get('generation')):
+            continue
+        candidates.append(job)
+    if not candidates:
+        return {}
+    settings, settings_corrupted = _parse_settings_row(db, pid)
+    if settings_corrupted:
+        raise ValueError('invalid feishu settings payload')
+    authorized = _authorized(db, settings, pid)
+    if not authorized:
+        return {}
+    cache = _SnapshotProjectionCache(db, meeting, questions_by_id, settings, authorized)
+    validator = sync if isinstance(sync, FeishuSync) else FeishuSync.__new__(FeishuSync)
+    by_question = {}
+    for job in candidates:
+        if validator._payload(db, job, preview=True, _cache=cache):
+            by_question.setdefault(job['question_id'], []).append({
+                'job_id': job['id'],
+                'state': job['state'],
+                'version': job['version'],
+                'generation': job['generation'],
+            })
+    return by_question
+
+
+class FeishuSync:
+    def _shareable(self, db, meeting, question, *, _cache=None):
+        return _shareable_question(db, meeting, question, _cache=_cache)
 
     def __init__(self, store, cli):
         self.store, self.cli = store, cli
@@ -181,13 +358,23 @@ class FeishuSync:
     def _pin_account(self):
         return self.cli.pin_account() if isinstance(self.cli, FeishuCLI) else nullcontext()
 
+    def public_settings(self, db, principal):
+        self.store._acl(db, principal, principal['project_id'], {'owner'})
+        settings, corrupted = _parse_settings_row(db, principal['project_id'])
+        confirmation = _confirmation(db, principal, settings, corrupted)
+        public = {k: v for k, v in settings.items() if k not in {'account_key', 'authorized_by'}}
+        return dict(public, confirmation=confirmation, needs_confirmation=confirmation['status'] != 'none')
+
     def settings(self, principal):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
             return _settings(db, principal['project_id'])
 
     def save(self, principal, value):
-        original = self.settings(principal)
+        pid = principal['project_id']
+        with self.store.read_transaction() as db:
+            self.store._acl(db, principal, pid, {'owner'})
+            original, orig_corrupted = _parse_settings_row(db, pid)
         require(isinstance(value, dict) and set(value) <= {'revision', 'enabled', 'folder', 'chat_id'} and
                 type(value.get('enabled')) is bool and type(value.get('revision')) is int, '飞书同步设置不完整', 400)
         require(value['revision'] == original['revision'], '设置已更新，请刷新后重试', 409)
@@ -204,13 +391,16 @@ class FeishuSync:
                 chat = self.cli.validate_chat(chat_input) if chat_input else {'name': '', 'id': ''}
                 settings.update(authorized_by=principal['id'], account_key=account['account_key'], account_name=account.get('account_name') or '',
                                 folder_token=folder['token'], folder_name=folder['name'], chat_id=chat['id'], chat_name=chat['name'])
-        pid = principal['project_id']
         with self.store.transaction() as db:
             self.store._acl(db, principal, pid, {'owner'})
-            require(_settings(db, pid)['revision'] == original['revision'], '设置已更新，请刷新后重试', 409)
-            if settings != original:
+            current, current_corrupted = _parse_settings_row(db, pid)
+            require(current['revision'] == original['revision'] and current_corrupted == orig_corrupted,
+                    '设置已更新，请刷新后重试', 409)
+            if settings != original or current_corrupted:
+                require(settings['revision'] < MAX_REVISION, '设置版本超出范围，无法保存', 409)
                 settings['revision'] += 1
                 self.store._put(db, SETTING, pid, settings)
+                self.store._put(db, SETTING_REVISION, pid, {'revision': settings['revision']})
                 db.execute("""UPDATE records SET data=json_set(data,'$.state','cancelled','$.error',?, '$.updated_at',?)
                               WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state') IN ('awaiting','queued','failed')""",
                            ('飞书同步已关闭或目标已变更', time.time(), JOB, pid))
@@ -291,8 +481,8 @@ class FeishuSync:
             require(_authorized(db, settings, pid), '请先启用并保存飞书同步设置', 409)
             return self._insert(db, settings, pid, uid('test'), TEST_TITLE, test=True)
 
-    def recent(self, principal, *, for_display=False):
-        with self.store.read_transaction() as db:
+    def recent(self, principal, *, for_display=False, db=None):
+        with self.store.read_transaction() if db is None else nullcontext(db) as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
             jobs = [json.loads(row[0]) for row in db.execute("""SELECT data FROM records WHERE kind=?
                     AND json_extract(data,'$.project_id')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50""",
@@ -304,8 +494,8 @@ class FeishuSync:
                         job['retryable'] = bool(self._payload(db, job))
             return jobs
 
-    def pending(self, principal, offset):
-        with self.store.read_transaction() as db:
+    def pending(self, principal, offset, *, db=None):
+        with self.store.read_transaction() if db is None else nullcontext(db) as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
             rows = db.execute("""SELECT id, json_extract(data,'$.title') FROM records WHERE kind='wb_feishu_job'
                     AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='awaiting'
@@ -313,12 +503,19 @@ class FeishuSync:
                     (principal['project_id'], offset)).fetchall()
             return dict(items=[dict(id=row[0], title=row[1]) for row in rows[:20]], more=len(rows) > 20)
 
-    def _payload(self, db, job, *, preview=False):
+    def _payload(self, db, job, *, preview=False, _cache=None):
         pid = job['project_id']
-        settings = _settings(db, pid)
-        if (job.get('delivery_version') != DELIVERY_VERSION or not _authorized(db, settings, pid)
-                or settings['revision'] != job['revision']
-                or digest(encode(settings)) != job.get('target_hash')):
+        if _cache is not None and pid == _cache.meeting['project_id']:
+            settings = _cache.settings
+            authorized = _cache.authorized
+            target_hash = _cache.target_hash
+        else:
+            settings = _settings(db, pid)
+            authorized = bool(_authorized(db, settings, pid))
+            target_hash = digest(encode(settings))
+        if (job.get('delivery_version') != DELIVERY_VERSION or not authorized
+                or settings['revision'] != job.get('revision')
+                or target_hash != job.get('target_hash')):
             return None
         if job.get('stage') not in ('document', 'message') or job.get('message_id'):
             return None
@@ -327,7 +524,7 @@ class FeishuSync:
         if job.get('test') is True:
             payload = settings, TEST_TITLE, TEST_BODY, '合成查证结果已生成。'
         else:
-            payload = self._card_payload(db, settings, job, preview)
+            payload = self._card_payload(db, settings, job, preview, _cache=_cache)
         if not payload:
             return None
         if job['stage'] == 'message':
@@ -342,29 +539,38 @@ class FeishuSync:
                 return None
         return payload
 
-    def _card_payload(self, db, settings, job, preview):
+    def _card_payload(self, db, settings, job, preview, *, _cache=None):
         pid = job['project_id']
-        doc = _row(db, 'wb_document', job['doc_id'])
-        question = _row(db, 'wb_question', job['question_id'])
-        meeting = _row(db, 'wb_meeting', job['meeting_id'])
+        doc_id = job.get('doc_id')
+        if not doc_id:
+            return None
+        if _cache is not None and job.get('meeting_id') == _cache.meeting['id']:
+            doc, doc_hash_ok = _cache.document(doc_id)
+            question = _cache.questions_by_id.get(job.get('question_id'))
+            meeting = _cache.meeting
+        else:
+            doc = _row(db, 'wb_document', doc_id)
+            doc_hash_ok = bool(doc and isinstance(doc.get('content'), str) and digest(doc['content']) == doc.get('hash'))
+            question = _row(db, 'wb_question', job.get('question_id'))
+            meeting = _row(db, 'wb_meeting', job.get('meeting_id'))
         if (not doc or not meeting or not question or meeting['state'] not in {'active', 'ended'}
-                or (meeting['id'], question['id'], doc['id']) != (job['meeting_id'], job['question_id'], job['doc_id'])
+                or (meeting['id'], question['id'], doc['id']) != (job.get('meeting_id'), job.get('question_id'), doc_id)
                 or meeting['project_id'] != pid or question.get('project_id') != pid
                 or question.get('meeting_id') != meeting['id'] or doc.get('meeting_id') != meeting['id']
                 or doc.get('question_id') != question['id'] or question.get('artifact_id') != doc['id']
                 or question['state'] not in {'completed', 'insufficient'} or doc['state'] != 'saved'
-                or question['version'] != job['version'] or doc.get('question_version') != job['version']
-                or question['generation'] != job['generation'] or doc.get('question_generation') != job['generation']
+                or question['version'] != job.get('version') or doc.get('question_version') != job.get('version')
+                or question['generation'] != job.get('generation') or doc.get('question_generation') != job.get('generation')
                 or doc.get('meeting_generation') != job.get('meeting_generation')
                 # Normal meeting end bumps generation once, without changing existing saved answers.
-                or meeting.get('generation') != job['meeting_generation'] + int(
+                or meeting.get('generation') != job.get('meeting_generation', 0) + int(
                     job.get('meeting_state') == 'active' and meeting['state'] == 'ended')
                 or digest(encode(meeting.get('permissions'))) != job.get('permissions_hash')
-                or question.get('basis_stale') or doc.get('basis_stale') or doc['hash'] != job['doc_hash']
-                or digest(doc['content']) != doc['hash'] or not question.get('result')
-                or question['title'] != job['title'] or _result_signature(question) != job['signature']
-                or not job.get('basis_hash') or _basis_hash(db, meeting, question) != job['basis_hash']
-                or not self._shareable(db, meeting, question)):
+                or question.get('basis_stale') or doc.get('basis_stale') or doc.get('hash') != job.get('doc_hash')
+                or not doc_hash_ok or not question.get('result')
+                or question['title'] != job.get('title') or _result_signature(question) != job.get('signature')
+                or not job.get('basis_hash') or _basis_hash(db, meeting, question, _cache=_cache) != job.get('basis_hash')
+                or not self._shareable(db, meeting, question, _cache=_cache)):
             return None
         if job.get('mode') == 'auto':
             if not _automatic(question) or digest(meeting['title']) != job.get('meeting_title_hash'):

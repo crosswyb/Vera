@@ -8,7 +8,19 @@ import { NativeRecoveryBanner } from './components/common/NativeRecoveryBanner'
 import { LoginView } from './components/views/LoginView'
 import { MeetingsView } from './components/views/MeetingsView'
 import { MaterialsView } from './components/views/MaterialsView'
-import { projectMeetingSearch } from './components/meeting/questionPresentation'
+import { AlertTriangle } from 'lucide-react'
+import {
+  countOtherActiveSummaryTermCorrections,
+  feishuConfirmationNotice,
+  hasActiveSummaryTermCorrection,
+  loaded,
+  matchesQuestionTab,
+  projectMeetingSearch,
+  questionPresentation,
+  selectCurrentQuestionById,
+  selectCurrentQuestions,
+  validAnchorRef,
+} from './components/meeting/questionPresentation'
 import { MeetingView } from './components/meeting/MeetingView'
 import { VeraChatView } from './components/views/VeraChatView'
 import { GuideView } from './components/views/GuideView'
@@ -342,7 +354,12 @@ type QuestionWrite = {
   action: 'approve' | 'retry' | 'prioritize' | 'cancel'
   public_query?: string
   web_search_requested?: boolean
-} | { title: string; public_query: string; web_search_requested: boolean }
+} | {
+  title: string
+  public_query: string
+  web_search_requested: boolean
+  apply_terms_to_summary?: boolean
+}
 
 function confirmedQuestionRejection(error: unknown): error is ApiError {
   // A generic 400 may be raised while publishing the index *after* a commit.
@@ -397,6 +414,8 @@ export function App() {
   const [detailTab, setDetailTab] = useState<DetailTabKey>(initialHash.detailTab)
   const [queueFilter, setQueueFilter] = useState<QueueFilterKind>('all')
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(initialHash.questionId)
+  const [questionLocateSeq, setQuestionLocateSeq] = useState<number>(() => (initialHash.questionId ? 1 : 0))
+  const handledLocateSeqRef = useRef(0)
   const selectedQuestionIdRef = useRef(selectedQuestionId)
   selectedQuestionIdRef.current = selectedQuestionId
   const [recentIds, setRecentIds] = useState<string[]>([])
@@ -475,7 +494,7 @@ export function App() {
   }
   function canActOnQuestion(mid: string, q: QuestionRecord) {
     const snap = snapshotRef.current
-    const current = snap?.questions.find(item => item.id === q.id)
+    const current = selectCurrentQuestionById(snap?.questions ?? [], q.id, mid)
     return evidenceReadyRef.current && routeRef.current === 'meeting' &&
       authGenRef.current === authGeneration && activeMeetingIdRef.current === mid &&
       snap?.meeting.id === mid && ['active', 'ended'].includes(snap.meeting.state) &&
@@ -523,11 +542,17 @@ export function App() {
         const status = error instanceof ApiError ? error.status : 0
         let message = '操作结果未确认，正在核对状态，未自动重试。'
         if (rejected) {
-          if (status === 409) message = '问题状态已变化，未提交修改，请重新打开后确认。'
-          else if (status === 403) message = '请求来源校验失败，未提交修改。'
+          if (status === 409) {
+            message =
+              !action && change.apply_terms_to_summary && String(error.details.error || '').includes('术语更正')
+                ? String(error.details.error)
+                : '问题状态已变化，未提交修改，请重新打开后确认。'
+          } else if (status === 403) message = '请求来源校验失败，未提交修改。'
           else if (status === 413) message = '提交内容过长，未提交修改。'
           else if (status === 400 && change.web_search_requested && !change.public_query?.trim()) {
             message = '未提交修改。必须联网查证时，请填写公开检索词。'
+          } else if (status === 400 && !action && change.apply_terms_to_summary && String(error.details.error || '').trim()) {
+            message = String(error.details.error)
           } else message = '请求内容或格式不符合要求，未提交修改。'
         } else if (status === 403) message = '当前权限不可用，操作结果未确认。'
         else if (status === 404) message = '问题或会议已不可用，操作结果未确认。'
@@ -776,6 +801,9 @@ export function App() {
         setMeetingTab(nextTab)
         setDetailTab(nextDetailTab)
         setSelectedQuestionId(nextQuestionId)
+        if (nextQuestionId) {
+          setQuestionLocateSeq((n) => n + 1)
+        }
         if (isSwitchingMeeting) {
           summaryReqSeqRef.current += 1
           summaryInFlightRef.current = null
@@ -904,6 +932,9 @@ export function App() {
         setMeetingTab(parsed.meetingTab)
         setDetailTab(parsed.detailTab)
         setSelectedQuestionId(parsed.questionId)
+        if (parsed.questionId) {
+          setQuestionLocateSeq((n) => n + 1)
+        }
         if (parsed.meetingId && parsed.meetingId !== activeMeetingIdRef.current) {
           activeMeetingIdRef.current = parsed.meetingId
           setActiveMeetingId(parsed.meetingId)
@@ -1191,8 +1222,8 @@ export function App() {
         }
         if (settled.length) {
           for (const [key, token] of settled) {
-            const question = data.questions.find(q => q.id === token.id && q.meeting_id === mid)
-            if (questionRefresh.current.get(key) === token && question &&
+            const question = selectCurrentQuestionById(data.questions, token.id, mid)
+            if (questionRefresh.current.get(key) === token && question && question.meeting_id === mid &&
                 Number.isSafeInteger(question.version) && question.version >= token.minVersion &&
                 Number.isSafeInteger(question.generation) && question.generation! >= token.minGeneration) {
               questionRefresh.current.delete(key)
@@ -1386,7 +1417,7 @@ export function App() {
     activeSnapshot &&
       (activeSnapshot.meeting.state === 'active' ||
         activeSnapshot.meeting.merged_audio?.state === 'merging' ||
-        activeSnapshot.questions.some((q) => isWorkingQuestion(q.state)) ||
+        selectCurrentQuestions(activeSnapshot.questions).some((q) => isWorkingQuestion(q.state)) ||
         isCapturingViewedMeeting),
   )
 
@@ -1407,7 +1438,7 @@ export function App() {
         activeSnapshot.segments.some(
           (s) => s.asr_state === 'pending_refinement' || s.code === 'pending_refinement',
         ) ||
-        activeSnapshot.questions.some((q) => ['queued', 'running'].includes(q.state)) ||
+        selectCurrentQuestions(activeSnapshot.questions).some((q) => ['queued', 'running'].includes(q.state)) ||
         activeSnapshot.documents.some((d) => d.state === 'pending')),
   )
 
@@ -1426,7 +1457,7 @@ export function App() {
   const needsClockTick = Boolean(
     home?.meetings.some((m) => m.state === 'active') ||
       activeSnapshot?.meeting.state === 'active' ||
-      activeSnapshot?.questions.some((q) => isWorkingQuestion(q.state)),
+      (activeSnapshot ? selectCurrentQuestions(activeSnapshot.questions).some((q) => isWorkingQuestion(q.state)) : false),
   )
   useEffect(() => {
     if (!needsClockTick) return
@@ -1976,6 +2007,83 @@ export function App() {
     return mergeDeduplicatedSegments(activeOlderPage.segments, latest, retractedSet)
   }, [activeSnapshot?.segments, activeSnapshot?.transcript_page?.retracted_ids, activeOlderPage])
 
+  const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&
+    routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGenRef.current === generation
+  const awaitingRefresh = (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))
+  const currentSnapshotQuestions = useMemo(
+    () => selectCurrentQuestions(activeSnapshot?.questions ?? []),
+    [activeSnapshot?.questions],
+  )
+  const selectedCurrentQuestion = useMemo(
+    () => selectCurrentQuestionById(currentSnapshotQuestions, selectedQuestionId, activeMeetingId),
+    [currentSnapshotQuestions, selectedQuestionId, activeMeetingId],
+  )
+  const deepLinkReadScope = activeSnapshot && route === 'meeting' ? {
+    meetingId: activeMeetingId,
+    page: activeSnapshot.transcript_page,
+    segments: visibleSegments,
+    available: evidenceReady && !snapshotFailed && ['active', 'ended'].includes(activeSnapshot.meeting.state),
+    authGeneration,
+    current: evidenceCurrent,
+    awaitingRefresh,
+    feishuPendingStatus: activeSnapshot.feishu_pending_status,
+    feishuPendingByQuestion: activeSnapshot.feishu_pending_by_question,
+  } : undefined
+  const snapshotReadyForLocate = Boolean(
+    route === 'meeting' &&
+      activeMeetingId &&
+      activeSnapshot?.meeting.id === activeMeetingId &&
+      evidenceReady &&
+      !snapshotFailed,
+  )
+  const selectedAnchorSegmentId = (() => {
+    if (!selectedCurrentQuestion || !deepLinkReadScope || !deepLinkReadScope.available) return null
+    const anchor = validAnchorRef(deepLinkReadScope, selectedCurrentQuestion)
+    return anchor && loaded(deepLinkReadScope, anchor) ? anchor.segment_id : null
+  })()
+  const selectedNormalizedState = selectedCurrentQuestion && deepLinkReadScope
+    ? questionPresentation(deepLinkReadScope, selectedCurrentQuestion).state
+    : ''
+  // Read latest normalized state and loaded anchor from a ref so polling or later
+  // manual older-page loads never re-trigger an already-consumed locate request.
+  const latestLocatePayloadRef = useRef<{ state: string; anchorSegmentId: string | null }>({
+    state: '',
+    anchorSegmentId: null,
+  })
+  latestLocatePayloadRef.current = {
+    state: selectedNormalizedState,
+    anchorSegmentId: selectedAnchorSegmentId,
+  }
+
+  // Deep link or search jump consumes questionLocateSeq strictly once when the target snapshot is ready.
+  useEffect(() => {
+    if (
+      !snapshotReadyForLocate ||
+      !selectedQuestionId ||
+      questionLocateSeq === 0 ||
+      handledLocateSeqRef.current === questionLocateSeq
+    ) {
+      return
+    }
+    handledLocateSeqRef.current = questionLocateSeq
+    const { state, anchorSegmentId } = latestLocatePayloadRef.current
+    if (state) {
+      setQueueFilter((prev) => (matchesQuestionTab(state, prev) ? prev : 'all'))
+    }
+    if (anchorSegmentId) {
+      setFollowLatest(false)
+      setFocusedSegmentId(anchorSegmentId)
+      setFocusRequestSeq((n) => n + 1)
+    }
+  }, [
+    snapshotReadyForLocate,
+    activeMeetingId,
+    selectedQuestionId,
+    questionLocateSeq,
+  ])
+
+  const feishuConfirmation = feishuConfirmationNotice(isOwner, home?.feishu_needs_confirmation)
+
   if (!authed) {
     if (authLoading || bootstrapRef.current?.isDesktopBootstrap) {
       return (
@@ -1991,8 +2099,6 @@ export function App() {
     meetingSearch.authGeneration === authGeneration && meetingSearch.query === searchQuery.trim() &&
     activeSnapshot && ['active', 'ended'].includes(activeSnapshot.meeting.state) && evidenceReady && !snapshotFailed
     ? meetingSearch.result : null
-  const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&
-    routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGenRef.current === generation
   const detectionPending = !!activeSnapshot && (!evidenceReady || pendingControls.has(activeMeetingId))
   async function controlDetection(action: 'pause_research' | 'resume_research' | 'retry_coordinator') {
     const mid = activeMeetingId
@@ -2014,11 +2120,12 @@ export function App() {
       }
     }
   }
-  const awaitingRefresh = (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))
   const activeMeetingSearchResult = searchPage && activeSnapshot ? projectMeetingSearch({
     meetingId: activeMeetingId, page: activeSnapshot.transcript_page, segments: visibleSegments,
     available: true, authGeneration, current: evidenceCurrent, awaitingRefresh,
-  }, searchPage, searchQuery, activeSnapshot.questions) : null
+    feishuPendingStatus: activeSnapshot.feishu_pending_status,
+    feishuPendingByQuestion: activeSnapshot.feishu_pending_by_question,
+  }, searchPage, searchQuery, currentSnapshotQuestions) : null
   const canSelectHit = (id: string) => evidenceCurrent(activeMeetingId, authGeneration) &&
     snapshotRef.current === activeSnapshot && activeMeetingSearchResult?.questions.some(hit => hit.id === id)
 
@@ -2101,6 +2208,7 @@ export function App() {
             setFullSearchOpen(false)
             setSelectedQuestionId(qid)
             setDetailTab('answer')
+            setQuestionLocateSeq((n) => n + 1)
           }}
           onOpenFullMeetingSearch={() => {
             setFullSearchOpen(true)
@@ -2115,6 +2223,42 @@ export function App() {
         />
 
         <NativeRecoveryBanner nativeState={nativeState} />
+
+        {feishuConfirmation && !(route === 'settings' && settingsTab === 'feishu') && (
+          <div
+            id="feishu-confirmation-banner"
+            data-feishu-confirmation={feishuConfirmation.kind}
+            role="status"
+            className={`mx-5 mt-2.5 rounded-[12px] border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px] shrink-0 ${
+              feishuConfirmation.kind === 'system_cannot_send'
+                ? 'border-[var(--danger-line)] bg-[var(--danger-bg)]'
+                : 'border-[var(--warning-line)] bg-[var(--warning-bg)]'
+            }`}
+          >
+            <div className="min-w-0 flex-1 space-y-0.5">
+              <div
+                className={`flex items-center gap-1.5 font-semibold ${
+                  feishuConfirmation.kind === 'system_cannot_send'
+                    ? 'text-[var(--danger)]'
+                    : 'text-[var(--warning)]'
+                }`}
+              >
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                <span>{feishuConfirmation.title}</span>
+              </div>
+              <p className="text-[12px] text-[var(--body-ink)] leading-snug">
+                {feishuConfirmation.detail}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigateTo('settings', 'feishu')}
+              className="mac-btn-secondary !h-[28px] !px-3 text-[12px] shrink-0"
+            >
+              {feishuConfirmation.actionLabel}
+            </button>
+          </div>
+        )}
 
         <main id="main" className="flex-1 min-h-0 overflow-hidden">
           {route === 'meetings' && (
@@ -2324,7 +2468,11 @@ export function App() {
                 setPublicQueryTarget(q)
               }}
               onQuestionAction={async (q, action) => {
-                await updateAttempt(activeMeetingId, q, { action })
+                const hadSummaryTerm = hasActiveSummaryTermCorrection(q)
+                const settled = await updateAttempt(activeMeetingId, q, { action })
+                if (settled && action === 'cancel' && hadSummaryTerm) {
+                  notify('已取消查证，并移除该题的本场纪要术语确认；如需使用请重新编辑确认')
+                }
               }}
               onMemoryEntryAction={async (entryId, action, questionId) => {
                 try {
@@ -2414,6 +2562,12 @@ export function App() {
               onOpenMicrophoneSettings={() => postNative({ action: 'openMicrophoneSettings' })}
               onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
+              onOpenFeishuSettings={() => navigateTo('settings', 'feishu')}
+              onFocusSegmentOnly={(sid) => {
+                setFollowLatest(false)
+                setFocusedSegmentId(sid)
+                setFocusRequestSeq((n) => n + 1)
+              }}
               onOpenFilePreview={openFilePreview}
               onCloseFilePreview={() => updatePreview(null)}
               onDownloadTranscript={async () => {
@@ -2560,6 +2714,9 @@ export function App() {
               onSettingsUpdated={setServiceSettings}
               onReloadSettings={async () => {
                 await loadSettings()
+              }}
+              onFeishuSettingsSaved={() => {
+                void loadHome().catch(() => setHomeRefreshFailed(true))
               }}
               onThemePreferenceChange={handleThemeChange}
               onLayoutPreferenceChange={handleLayoutChange}
@@ -2796,15 +2953,40 @@ export function App() {
         onOpenChange={(open) => setQuestionDialogState((s) => ({ ...s, open }))}
         prefill={questionDialogState.prefill}
         editingQuestion={questionDialogState.editing}
-        onSubmit={async ({ title, publicQuery, forceWeb }) => {
+        isOwner={isOwner}
+        otherConfirmedTermCount={countOtherActiveSummaryTermCorrections(
+          snapshot?.questions ?? [],
+          questionDialogState.editing?.id,
+        )}
+        hasExistingSummary={Boolean(
+          snapshot?.meeting.summary?.state === 'completed' ||
+            snapshot?.meeting.summary?.visible_hash,
+        )}
+        onSubmit={async ({ title, publicQuery, forceWeb, applyTermsToSummary }) => {
           const mid = questionDialogState.meetingId || activeMeetingId
           if (!mid) return
           if (questionDialogState.editing) {
             const q = questionDialogState.editing
+            const hasSummary = Boolean(
+              snapshotRef.current?.meeting.id === mid &&
+                (snapshotRef.current.meeting.summary?.state === 'completed' ||
+                  snapshotRef.current.meeting.summary?.visible_hash),
+            )
             const current = await updateAttempt(mid, q, {
-              title, public_query: publicQuery, web_search_requested: forceWeb,
+              title,
+              public_query: publicQuery,
+              web_search_requested: forceWeb,
+              apply_terms_to_summary: applyTermsToSummary,
             })
-            if (current) notify('查证问题已更新')
+            if (current) {
+              notify(
+                applyTermsToSummary
+                  ? hasSummary
+                    ? '查证问题已更新，术语更正已保存，重新生成本场纪要时将提供给模型'
+                    : '查证问题已更新，术语更正已保存，下次生成本场纪要时将提供给模型'
+                  : '查证问题已更新',
+              )
+            }
             return
           } else {
             const created = await api<QuestionRecord>(

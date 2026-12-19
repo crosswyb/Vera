@@ -252,15 +252,62 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         defaultRelativePath: "Documents/ZSJH/Meetings"
     )
 
-    private var childEnvironment: [String: String] {
+    private static func makeChildEnvironment(
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
         let systemKeys = Set([
             "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
             "VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR",
             "VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT",
         ])
-        var values = ProcessInfo.processInfo.environment.filter { systemKeys.contains($0.key) }
+        var values = hostEnvironment.filter { systemKeys.contains($0.key) }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         return values
+    }
+
+    private nonisolated static let finishedMemoryAskOptOutKey = "VERA_DISABLE_FINISHED_MEMORY_ASK"
+    private nonisolated static let configurationExitStatus: Int32 = 2
+    private nonisolated static let invalidFinishedMemoryAskOptOutMessage =
+        "配置错误：VERA_DISABLE_FINISHED_MEMORY_ASK 仅接受精确值 0 或 1。"
+    private nonisolated static let invalidInitializationConfigError =
+        "配置错误：VERA_DISABLE_FINISHED_MEMORY_ASK 仅接受精确值 0 或 1，请检查 workbench.env 或启动环境变量。"
+
+    private nonisolated static func parseDiagnosticFailureKind(_ line: String) -> String? {
+        // Keep only exception classes; tracebacks may contain private data.
+        let kinds = [
+            "PermissionError", "sqlite3.OperationalError", "sqlite3.DatabaseError",
+            "FileNotFoundError", "ImportError", "ModuleNotFoundError",
+            "RuntimeError", "ValueError", "TypeError", "KeyError", "OSError",
+        ]
+        return kinds.first(where: { line.hasPrefix($0 + ":") })
+            ?? (line.contains("Failed to load Python shared library") ? "Python runtime load failed" : nil)
+    }
+
+    private static func makeBackendEnvironment(
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        baseEnvironment: [String: String],
+        bundleValue: (String) -> String? = { Bundle.main.object(forInfoDictionaryKey: $0) as? String }
+    ) throws -> [String: String] {
+        var backendEnvironment = baseEnvironment
+        // Only recognized opt-outs go to the local backend, never to the audio helper.
+        for key in ["VERA_DISABLE_SUMMARY_REGENERATION", "VERA_DISABLE_SUMMARY_DIAGNOSTICS"]
+            where hostEnvironment[key] == "1" {
+            backendEnvironment[key] = "1"
+        }
+        if let raw = hostEnvironment[finishedMemoryAskOptOutKey] {
+            guard raw == "0" || raw == "1" else {
+                throw DesktopError(message: invalidFinishedMemoryAskOptOutMessage)
+            }
+            backendEnvironment[finishedMemoryAskOptOutKey] = raw
+        }
+        for key in ["CFBundleShortVersionString", "CFBundleVersion", "ZSJHSourceRevision"] {
+            backendEnvironment["VERA_RUNTIME_" + key] = bundleValue(key) ?? "unknown"
+        }
+        return backendEnvironment
+    }
+
+    private var childEnvironment: [String: String] {
+        Self.makeChildEnvironment()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -792,27 +839,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func bootBackend() async throws {
+        let backendEnvironment: [String: String]
+        do {
+            backendEnvironment = try Self.makeBackendEnvironment(baseEnvironment: childEnvironment)
+        } catch {
+            backendFailureKind = "ValueError"
+            FileHandle.standardError.write(Data((Self.invalidFinishedMemoryAskOptOutMessage + "\n").utf8))
+            throw error
+        }
         guard let resources = Bundle.main.resourceURL else { throw DesktopError(message: "请从已打包的真实交互 App 启动。") }
         let executable = resources.appendingPathComponent("backend/zsjh-workbench-backend")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DesktopError(message: "应用包缺少本机服务，请重新构建。") }
         if !FileManager.default.fileExists(atPath: stateDirectory.appendingPathComponent("credentials.json").path) {
             showStartupProgress("正在创建本机工作区…")
-            try await runInitialization(executable)
+            try await runInitialization(executable, environment: backendEnvironment)
         }
         showStartupProgress("正在启动本机服务…")
         let process = Process()
         let output = Pipe()
         let diagnostic = Pipe()
         process.executableURL = executable
-        var backendEnvironment = childEnvironment
-        // Only recognized opt-outs go to the local backend, never to the audio helper.
-        for key in ["VERA_DISABLE_SUMMARY_REGENERATION", "VERA_DISABLE_SUMMARY_DIAGNOSTICS"]
-            where ProcessInfo.processInfo.environment[key] == "1" {
-            backendEnvironment[key] = "1"
-        }
-        for key in ["CFBundleShortVersionString", "CFBundleVersion", "ZSJHSourceRevision"] {
-            backendEnvironment["VERA_RUNTIME_" + key] = (Bundle.main.object(forInfoDictionaryKey: key) as? String) ?? "unknown"
-        }
         process.environment = backendEnvironment
         process.arguments = ["serve"] + arguments() + ["--port", "0", "--desktop", "--audio"]
         process.standardInput = FileHandle.nullDevice
@@ -827,12 +873,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             do {
                 try process.run()
                 LineReader(diagnostic.fileHandleForReading).start(line: { [weak self, weak process] data in
-                    // Keep only exception classes; tracebacks may contain private data.
                     let line = String(data: data, encoding: .utf8) ?? ""
-                    let kinds = ["PermissionError", "sqlite3.OperationalError", "sqlite3.DatabaseError", "FileNotFoundError", "ImportError", "ModuleNotFoundError", "RuntimeError", "ValueError", "TypeError", "KeyError", "OSError"]
-                    let kind = kinds.first(where: { line.hasPrefix($0 + ":") })
-                        ?? (line.contains("Failed to load Python shared library") ? "Python runtime load failed" : nil)
-                    if let kind {
+                    if let kind = Self.parseDiagnosticFailureKind(line) {
                         deliverToMain {
                             guard let self, let process, self.backend === process else { return }
                             self.backendFailureKind = kind
@@ -861,28 +903,97 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private nonisolated static let privateStateExitStatus: Int32 = 78
     private nonisolated static let privateStateError = "Vera 无法使用当前状态目录。请使用仅自己可写的本地目录，并检查上级目录权限。"
 
-    private func runInitialization(_ executable: URL) async throws {
+    private func makeInitializationProcess(
+        _ executable: URL,
+        environment: [String: String],
+        standardError: Any = FileHandle.nullDevice
+    ) -> Process {
         let process = Process()
         process.executableURL = executable; process.arguments = ["init"] + arguments()
-        process.environment = childEnvironment
+        process.environment = environment
         process.standardInput = FileHandle.nullDevice
-        process.standardOutput = FileHandle.nullDevice; process.standardError = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice; process.standardError = standardError
+        return process
+    }
+
+    private func runInitialization(_ executable: URL, environment: [String: String]) async throws {
+        let diagnostic = Pipe()
+        let process = makeInitializationProcess(executable, environment: environment, standardError: diagnostic)
         backend = process
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            process.terminationHandler = { result in
-                if result.terminationStatus == 0 {
+            final class InitOutcomeBox: @unchecked Sendable {
+                let lock = NSLock()
+                var detectedKind: String?
+                var terminationStatus: Int32?
+                var pipeEnded = false
+                var resumed = false
+            }
+            let box = InitOutcomeBox()
+
+            @Sendable func settleIfReady(forcePipeEnd: Bool = false) {
+                var decision: (Int32, String?)?
+                box.lock.lock()
+                if forcePipeEnd { box.pipeEnded = true }
+                if !box.resumed, let status = box.terminationStatus, box.pipeEnded {
+                    box.resumed = true
+                    decision = (status, box.detectedKind)
+                }
+                box.lock.unlock()
+                guard let (status, kind) = decision else { return }
+                if status == 0 {
                     continuation.resume()
-                } else if result.terminationStatus == Self.privateStateExitStatus {
-                    Task { @MainActor in
-                        if self.backend === result { self.rejectPrivateState() }
+                    return
+                }
+                Task { @MainActor in
+                    if status == Self.privateStateExitStatus {
+                        if self.backend === process { self.rejectPrivateState() }
                         continuation.resume(throwing: DesktopError(message: Self.privateStateError))
+                    } else if status == Self.configurationExitStatus || kind == "ValueError" {
+                        if self.backend === process { self.backendFailureKind = kind ?? "ValueError" }
+                        continuation.resume(throwing: DesktopError(message: Self.invalidInitializationConfigError))
+                    } else {
+                        if let kind, self.backend === process { self.backendFailureKind = kind }
+                        continuation.resume(throwing: DesktopError(message: "无法初始化私有工作区，请检查目录权限。"))
                     }
-                } else {
-                    continuation.resume(throwing: DesktopError(message: "无法初始化私有工作区，请检查目录权限。"))
                 }
             }
-            do { try process.run() }
-            catch { continuation.resume(throwing: DesktopError(message: "无法运行工作区初始化。")) }
+
+            process.terminationHandler = { result in
+                box.lock.lock()
+                box.terminationStatus = result.terminationStatus
+                box.lock.unlock()
+                settleIfReady()
+                Task {
+                    try? await Task.sleep(for: .milliseconds(200))
+                    settleIfReady(forcePipeEnd: true)
+                }
+            }
+            do {
+                try process.run()
+                LineReader(diagnostic.fileHandleForReading).start(line: { data in
+                    let line = String(data: data, encoding: .utf8) ?? ""
+                    if let kind = Self.parseDiagnosticFailureKind(line) {
+                        box.lock.lock()
+                        if box.detectedKind == nil { box.detectedKind = kind }
+                        box.lock.unlock()
+                    }
+                }, ended: {
+                    box.lock.lock()
+                    box.pipeEnded = true
+                    box.lock.unlock()
+                    settleIfReady()
+                })
+            } catch {
+                try? diagnostic.fileHandleForWriting.close()
+                try? diagnostic.fileHandleForReading.close()
+                box.lock.lock()
+                let shouldResume = !box.resumed
+                box.resumed = true
+                box.lock.unlock()
+                if shouldResume {
+                    continuation.resume(throwing: DesktopError(message: "无法运行工作区初始化。"))
+                }
+            }
             Task {
                 try? await Task.sleep(for: .seconds(30))
                 if process.isRunning { process.terminate() }

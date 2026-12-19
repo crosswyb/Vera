@@ -267,6 +267,8 @@ def _main():
         parser.error("--check-provider requires doctor")
     if args.dry_run and args.command not in {"compact", "maintain-local-materials"}:
         parser.error("--dry-run requires a maintenance command")
+    from live.business_memory import validate_finished_memory_ask_env
+    validate_finished_memory_ask_env(os.environ)
     if args.command == "maintain-local-materials":
         database = args.state_dir.expanduser() / "workbench.sqlite3"
         print(json.dumps(maintain_local_material_index(database, dry_run=args.dry_run), ensure_ascii=False))
@@ -276,6 +278,7 @@ def _main():
     require_private_state_directory(selected_state_dir)
     args.state_dir = selected_state_dir.resolve()
     load_dotenv(args.env_file, override=False)
+    validate_finished_memory_ask_env(os.environ)
     os.environ["ZSJH_LIVE_MODEL_USAGE_DB"] = str(args.state_dir / "model-usage.sqlite3")
     os.environ["ZSJH_WB_SEARCH_USAGE_DB"] = str(args.state_dir / "search-usage.sqlite3")
     os.environ.setdefault("ZSJH_LIVE_MODEL_REQUEST_LIMIT", "6")
@@ -356,6 +359,11 @@ def main():
     except StateDirectoryError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(os.EX_CONFIG) from None
+    except ValueError as exc:
+        if "VERA_DISABLE_FINISHED_MEMORY_ASK" in str(exc):
+            print(f"ValueError: {exc}", file=sys.stderr)
+            raise SystemExit(2) from None
+        raise
 
 
 if __name__ == "__main__":

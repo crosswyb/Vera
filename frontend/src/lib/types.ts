@@ -31,6 +31,8 @@ export interface CapabilitiesInfo {
   feishu?: boolean
   business_memory?: boolean
   memory_learning_quality_trial?: boolean
+  topics_enabled?: boolean
+  topic_ask_enabled?: boolean
   [key: string]: unknown
 }
 
@@ -83,6 +85,14 @@ export interface AudioImportInfo {
   [key: string]: unknown
 }
 
+export interface SummaryTermCorrectionRecord {
+  question_id: string
+  version: number
+  original_title: string
+  confirmed_title: string
+  source_refs?: TranscriptReference[]
+}
+
 export interface SummaryStatusInfo {
   state?: string
   generation?: number
@@ -95,6 +105,7 @@ export interface SummaryStatusInfo {
   visible_hash?: string
   visible_title?: string
   latest_fingerprint?: string
+  term_corrections?: SummaryTermCorrectionRecord[]
   [key: string]: unknown
 }
 
@@ -230,6 +241,26 @@ export interface MaterialItem {
   [key: string]: unknown
 }
 
+export type FeishuPendingStatus = 'ok' | 'unknown'
+
+export interface FeishuPendingJob {
+  job_id: string
+  state: 'awaiting' | 'unknown' | string
+  version: number
+  generation: number
+}
+
+export type FeishuConfirmationStatus =
+  | 'none'
+  | 'self_needs_confirmation'
+  | 'system_cannot_send'
+
+export interface FeishuNeedsConfirmation {
+  status: FeishuConfirmationStatus
+  self_needs_confirmation: boolean
+  system_cannot_send: boolean
+}
+
 export interface HomeResponse {
   member: MemberInfo
   project?: {
@@ -242,6 +273,7 @@ export interface HomeResponse {
   deletion_status?: MeetingRecord[]
   materials: MaterialItem[]
   capabilities: CapabilitiesInfo
+  feishu_needs_confirmation?: FeishuNeedsConfirmation
   update_readiness?: { can_install: boolean; reason: string }
   server_time?: number
 }
@@ -371,6 +403,14 @@ export interface QuestionResultPayload {
   [key: string]: unknown
 }
 
+export interface SummaryTermCorrectionInfo {
+  enabled: boolean
+  from_title?: string
+  confirmed_title?: string
+  version?: number
+  confirmed_at?: number
+}
+
 export interface QuestionRecord {
   meeting_id?: string
   generation?: number
@@ -379,8 +419,17 @@ export interface QuestionRecord {
   id: string
   version: number
   title: string
+  original_title?: string
+  summary_term_correction?: SummaryTermCorrectionInfo | null
   state: string
   stage?: string
+  origin?: 'manual' | 'coordinator' | string
+  manual_requested?: boolean
+  priority?: number
+  request_kind?: 'explicit' | 'inferred' | string
+  initial_request_kind?: 'explicit' | 'inferred' | string
+  defer_research?: boolean
+  feishu_review_required?: boolean
   evidence_status?: string
   trigger_text?: string
   trigger_quote?: string
@@ -515,6 +564,8 @@ export interface MeetingSnapshot {
     [key: string]: number | undefined
   }
   capabilities?: CapabilitiesInfo
+  feishu_pending_status?: FeishuPendingStatus
+  feishu_pending_by_question?: Record<string, FeishuPendingJob[]>
   output_directory?: string
 }
 
@@ -982,6 +1033,7 @@ export interface FeishuSettingsPayload {
     revision: number
     enabled: boolean
     needs_confirmation?: boolean
+    confirmation?: FeishuNeedsConfirmation
     folder_token?: string
     folder_name?: string
     chat_id?: string

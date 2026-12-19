@@ -27,6 +27,7 @@ import type {
   TranscriptSourceDetail,
 } from '../../lib/types'
 import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { hasActiveSummaryTermCorrection } from '../meeting/questionPresentation'
 import { postNative } from '../../lib/nativeBridge'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
 
@@ -769,6 +770,9 @@ export function QuestionDialog({
   onOpenChange,
   prefill,
   editingQuestion,
+  isOwner = true,
+  otherConfirmedTermCount = 0,
+  hasExistingSummary = false,
   onSubmit,
 }: {
   open: boolean
@@ -776,11 +780,20 @@ export function QuestionDialog({
   onOpenChange: (open: boolean) => void
   prefill: string
   editingQuestion: QuestionRecord | null
-  onSubmit: (opts: { title: string; publicQuery: string; forceWeb: boolean }) => Promise<void>
+  isOwner?: boolean
+  otherConfirmedTermCount?: number
+  hasExistingSummary?: boolean
+  onSubmit: (opts: {
+    title: string
+    publicQuery: string
+    forceWeb: boolean
+    applyTermsToSummary: boolean
+  }) => Promise<void>
 }) {
   const [title, setTitle] = useState('')
   const [publicQuery, setPublicQuery] = useState('')
   const [forceWeb, setForceWeb] = useState(false)
+  const [applyTermsToSummary, setApplyTermsToSummary] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const focusRef = useQuietDialogFocus(open)
@@ -790,9 +803,27 @@ export function QuestionDialog({
       setTitle(editingQuestion?.title ?? prefill ?? '')
       setPublicQuery(editingQuestion?.public_query ?? '')
       setForceWeb(Boolean(editingQuestion?.web_search_requested))
+      setApplyTermsToSummary(hasActiveSummaryTermCorrection(editingQuestion))
       setError('')
     }
-  }, [open, prefill, editingQuestion?.id])
+  }, [open, prefill, editingQuestion?.id, editingQuestion?.version])
+
+  const originTitle = (editingQuestion?.original_title ?? editingQuestion?.title ?? '').trim()
+  const titleChangedFromOrigin = Boolean(editingQuestion) && title.trim() !== '' && title.trim() !== originTitle
+  const hasTranscriptBasis = Boolean(
+    editingQuestion &&
+      Array.isArray(editingQuestion.source_refs) &&
+      editingQuestion.source_refs.length > 0 &&
+      !editingQuestion.basis_stale,
+  )
+  const hasActiveTermCorrection = hasActiveSummaryTermCorrection(editingQuestion)
+  const atTermLimit = !hasActiveTermCorrection && otherConfirmedTermCount >= 12
+  const canToggleSummaryTerm = Boolean(
+    isOwner && editingQuestion && titleChangedFromOrigin && hasTranscriptBasis && !atTermLimit,
+  )
+  const showSummaryTermOption = Boolean(
+    isOwner && editingQuestion && (titleChangedFromOrigin || applyTermsToSummary),
+  )
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
@@ -800,7 +831,12 @@ export function QuestionDialog({
     setBusy(true)
     setError('')
     try {
-      await onSubmit({ title: title.trim(), publicQuery: publicQuery.trim(), forceWeb })
+      await onSubmit({
+        title: title.trim(),
+        publicQuery: publicQuery.trim(),
+        forceWeb,
+        applyTermsToSummary: canToggleSummaryTerm ? applyTermsToSummary : false,
+      })
       onOpenChange(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : '提交问题失败')
@@ -864,6 +900,43 @@ export function QuestionDialog({
                 />
                 <span>本次必须联网查证</span>
               </label>
+              {showSummaryTermOption && (
+                <div className="space-y-1 rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5">
+                  <label
+                    className={`flex items-center gap-2.5 text-[12.5px] select-none ${
+                      canToggleSummaryTerm
+                        ? 'text-[var(--body-ink)] cursor-pointer'
+                        : 'text-[var(--muted)] cursor-not-allowed'
+                    }`}
+                  >
+                    <input
+                      id="apply-terms-to-summary"
+                      type="checkbox"
+                      disabled={!canToggleSummaryTerm}
+                      checked={canToggleSummaryTerm ? applyTermsToSummary : false}
+                      onChange={(e) => setApplyTermsToSummary(e.target.checked)}
+                      className="mac-checkbox"
+                    />
+                    <span>
+                      将修正后的术语/型号用于本场纪要
+                      {hasTranscriptBasis && otherConfirmedTermCount > 0 && (
+                        <span className="ml-1 text-[11.5px] text-[var(--muted)] mono-num">
+                          （本场已有 {otherConfirmedTermCount}/12 条）
+                        </span>
+                      )}
+                    </span>
+                  </label>
+                  <p className="pl-6 text-[11.5px] text-[var(--muted)] leading-relaxed">
+                    {!hasTranscriptBasis
+                      ? '仅关联本场有效原话的问题支持同步到本场纪要；无原话来源的手动问题不会进入纪要。'
+                      : atTermLimit
+                        ? '本场已确认 12 条纪要术语更正（已达上限），请先取消其他问题上的确认后再启用。'
+                        : hasExistingSummary
+                          ? '已保存的纪要不会自动改写；确认后将在下次重新生成本场纪要时提供给模型参考（请核对正文），保留原始转写与录音，不写入全局记忆。'
+                          : '仅在下次生成本场纪要时提供给模型参考（请核对正文），保留原始转写与录音，不写入全局记忆。'}
+                  </p>
+                </div>
+              )}
               {error && <p className="text-[12.5px] text-[var(--danger)]">{error}</p>}
             </div>
             <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-[var(--line)]">

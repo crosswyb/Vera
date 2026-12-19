@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import threading
@@ -19,8 +20,8 @@ from pathlib import Path
 
 from live.artifact_writer import digest, render_document
 from live.business_memory import BusinessMemory
-from live.meeting_archive import MeetingArchive, SUMMARY_REVISION_RECORD, distinct_utterances
-from live.meeting_references import MeetingReferences, remove_materials
+from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _summary_refs_current, distinct_utterances, final_segments
+from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
 from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
@@ -28,6 +29,7 @@ from live.output_validation import failure_message, output_presentation
 from live.failure_diagnostics import historical_question_details, read_historical_ledger, request_details
 from live.source_reader import is_grounded_explanation, is_internal_team_evaluation, is_open_methodology_comparison, needs_internal_records, relevance_terms, restricted_meeting_context, restrict_public_query, validate_result
 from live.feishu_receipts import fence_deleted_meeting
+from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
@@ -40,6 +42,8 @@ ACTIVE = {"queued", "running"}
 UNSTARTED = {"candidate", "queued", "backlog", "needs_query"}
 RESEARCH_MEETING_STATES = {"active", "ended"}
 DELETION_FENCED_STATES = {"deleting", "delete_failed"}
+SCHEDULE_V2_KIND = "wb_schedule_v2"
+SCHEDULE_V2_STREAKS = ("realtime_p1_streak", "bg_p1_streak", "realtime_auto_streak")
 COORDINATOR_CONTEXT_SEGMENTS = 6
 COORDINATOR_MIN_CONTEXT_CHARACTERS = 450
 COORDINATOR_MAX_CONTEXT_SEGMENTS = 18
@@ -215,7 +219,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.memory_preferences = MemoryPreferences(store)
         self.business_memory = BusinessMemory(self)
         self._init_storage(root)
+        self.boot_id = secrets.token_hex(16)
         self.capabilities = capabilities or {}
+        self.capabilities.setdefault("topics_enabled", False)
+        self.capabilities.setdefault("topic_ask_enabled", False)
         self.on_work_available = None
         self._ephemeral_lock = threading.Lock()
         self._ephemeral_seq = {}
@@ -461,8 +468,55 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _event(self, db, m, kind, payload):
         self.store._append(db, m, uid("wb-event"), kind, "workbench", payload)
 
+    @staticmethod
+    def _redact_meeting_for_role(meeting, role):
+        row = dict(meeting)
+        if role != "owner":
+            if isinstance(row.get("permissions"), dict):
+                row["permissions"] = {k: v for k, v in row["permissions"].items()
+                                      if k not in {"search_recipient", "search_grant_id"}}
+            if isinstance(row.get("summary"), dict) and "term_corrections" in row["summary"]:
+                row["summary"] = {k: v for k, v in row["summary"].items() if k != "term_corrections"}
+        return row
+
+    @staticmethod
+    def _redact_question_for_role(question, role):
+        if role == "owner" or not isinstance(question, dict) or "summary_term_correction" not in question:
+            return question
+        copy = dict(question)
+        copy.pop("summary_term_correction", None)
+        return copy
+
     def _items(self, db, kind, mid):
         return self.store._all_by_meeting(db, kind, mid)
+
+    @staticmethod
+    def _question_summaries(db, meeting_ids, *, readiness_only=False):
+        # Avoid reading full question results for the home page and the updater.
+        placeholders = ",".join("?" for _ in meeting_ids)
+        state_filter = ("AND qm.state IN ('running','queued','backlog','waiting_dependency','candidate')"
+                        if readiness_only else "")
+        rows = db.execute(
+            f"""SELECT qm.id, qm.meeting_id, qm.title, qm.state, qm.created_at, qm.updated_at,
+                       qm.origin, qm.manual_requested, json_extract(r.data, '$.priority'),
+                       json_extract(r.data, '$.basis_stale'), json_extract(r.data, '$.evidence_need'),
+                       json_extract(r.data, '$.public_query'), json_extract(r.data, '$.public_query_origin'),
+                       json_extract(r.data, '$.auto_query_pending')
+                FROM wb_question_meta AS qm
+                LEFT JOIN records AS r ON r.kind='wb_question'
+                    AND r.id=CASE WHEN qm.state IN ('queued','backlog','candidate') THEN qm.id END
+                WHERE qm.meeting_id IN ({placeholders}) {state_filter}""", meeting_ids)
+        for (qid, mid, title, state, created, updated, origin, manual, priority, stale,
+             need, query, query_origin, pending) in rows:
+            q = dict(id=qid, meeting_id=mid, state=state, origin=origin, priority=int(priority or 0))
+            if not readiness_only:
+                q.update(title=title, created_at=created, updated_at=updated)
+            if manual is not None:
+                q["manual_requested"] = bool(manual)
+            if state == "candidate":
+                q.update(basis_stale=bool(stale), evidence_need=need, public_query=query,
+                         public_query_origin=query_origin, auto_query_pending=bool(pending))
+            yield q
 
     def home(self, principal):
         with self.store.read_transaction() as db:
@@ -477,15 +531,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             for offset in range(0, len(mid_list), 200):
                 chunk = mid_list[offset:offset + 200]
                 placeholders = ",".join("?" for _ in chunk)
-                for (qid, mid, title, state, created_at, updated_at, origin, manual_req) in db.execute(
-                    f"SELECT id, meeting_id, title, state, created_at, updated_at, origin, manual_requested FROM wb_question_meta WHERE meeting_id IN ({placeholders})",
-                    chunk,
-                ):
-                    q = {"id": qid, "meeting_id": mid, "title": title, "state": state,
-                         "created_at": created_at, "updated_at": updated_at, "origin": origin}
-                    if manual_req is not None:
-                        q["manual_requested"] = bool(manual_req)
-                    questions[qid] = q
+                for q in self._question_summaries(db, chunk):
+                    questions[q["id"]] = q
                 for (did, mid, qid, qver, state, basis_stale, created_at) in db.execute(
                     f"SELECT id, meeting_id, question_id, question_version, state, basis_stale, created_at FROM wb_document_meta WHERE meeting_id IN ({placeholders})",
                     chunk,
@@ -514,10 +561,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 ds = ds_by_mid.get(m["id"], ())
                 base_count = sum(f["state"] == "saved" for f in m.get("base_files", {}).values())
                 audio_count = sum(r["state"] in {"saved", "partial"} for r in m.get("recordings", []))
-                row = dict(m)
-                if principal["role"] != "owner":
-                    row["permissions"] = {k: v for k, v in (m.get("permissions") or {}).items()
-                                          if k not in {"search_recipient", "search_grant_id"}}
+                row = self._redact_meeting_for_role(m, member["role"])
                 if isinstance(row.get("summary"), dict) and ("result" in row["summary"] or "result_hash" in row["summary"]):
                     row["summary"] = {k: v for k, v in row["summary"].items() if k not in {"result", "result_hash"}}
                 row["question_count"] = len(qs)
@@ -527,12 +571,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     + [q["updated_at"] if q.get("updated_at") is not None else q["created_at"] for q in qs]
                 )
                 rows.append(row)
-            return {"member": principal, "project": self.store._get(db, "project", principal["project_id"]),
-                    "meetings": sorted(rows, key=lambda m: m["updated_at"], reverse=True),
-                    "materials": sorted(materials, key=lambda d: d["created_at"], reverse=True),
-                    "deletion_status": sorted(deletion_status, key=lambda m: m["created_at"], reverse=True),
-                    "capabilities": self._public_capabilities(principal),
-                    "update_readiness": self._update_readiness(all_meetings, questions.values(), documents)}
+            payload = {"member": member, "project": self.store._get(db, "project", principal["project_id"]),
+                       "meetings": sorted(rows, key=lambda m: m["updated_at"], reverse=True),
+                       "materials": sorted(materials, key=lambda d: d["created_at"], reverse=True),
+                       "deletion_status": sorted(deletion_status, key=lambda m: m["created_at"], reverse=True),
+                       "capabilities": self._public_capabilities(member),
+                       "update_readiness": self._update_readiness(all_meetings, questions.values(), documents)}
+            if member["role"] == "owner":
+                payload["feishu_needs_confirmation"] = project_home_confirmation(db, member)
+            return payload
 
     def update_readiness(self, principal):
         with self.store.read_transaction() as db:
@@ -544,14 +591,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             for offset in range(0, len(mid_list), 200):
                 chunk = mid_list[offset:offset + 200]
                 placeholders = ",".join("?" for _ in chunk)
-                for (mid, state, origin, manual_req) in db.execute(
-                    f"SELECT meeting_id, state, origin, manual_requested FROM wb_question_meta WHERE meeting_id IN ({placeholders})",
-                    chunk,
-                ):
-                    q = {"meeting_id": mid, "state": state, "origin": origin}
-                    if manual_req is not None:
-                        q["manual_requested"] = bool(manual_req)
-                    questions.append(q)
+                questions.extend(self._question_summaries(db, chunk, readiness_only=True))
                 documents.extend(
                     {"state": state}
                     for (state,) in db.execute(
@@ -588,17 +628,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             with self._ephemeral_lock:
                 ephem = self._ephemeral_seq.get(mid, 0)
         caps = self.capabilities
+        public_caps = self._public_capabilities(principal)
+        caps_sig = digest(encode(public_caps))[:16]
         return (
-            f'"{scope}:{mid or ""}:{ver}:{ephem}:'
+            f'"{scope}:{mid or ""}:{self.boot_id}:{ver}:{ephem}:'
             f'{caps.get("settings_revision", 0)}:{int(bool(caps.get("model_enabled")))}:'
             f'{int(bool(caps.get("search_enabled")))}:{caps.get("speech_provider", "")}:'
-            f'{caps.get("speech_file_provider", "")}:{principal["id"]}:{principal["role"]}"'
+            f'{caps.get("speech_file_provider", "")}:{caps_sig}:{principal["id"]}:{principal["role"]}"'
         )
 
     def _public_capabilities(self, principal):
-        # Search target paths and approval tokens are useful only to the owner.
-        return (self.capabilities if principal["role"] == "owner"
-                else {k: v for k, v in self.capabilities.items() if k not in {"search_consent", "search_destination"}})
+        # Search target paths, approval tokens, and experimental topic flags are owner-only.
+        if principal["role"] == "owner":
+            topics_on = bool(self.capabilities.get("topics_enabled", False))
+            topic_ask_on = bool(topics_on and self.capabilities.get("topic_ask_enabled", False))
+            return {**self.capabilities, "topics_enabled": topics_on, "topic_ask_enabled": topic_ask_on}
+        return {k: v for k, v in self.capabilities.items()
+                if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features"}}
 
     def _update_readiness(self, meetings, questions, documents):
         reason = ""
@@ -611,8 +657,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 not m.get('research_paused') and m.get('coordinator_state') in {'pending', 'retry_wait'})
                 or m.get('summary', {}).get('state') in {'pending', 'running'} for m in meetings):
             reason = "问题识别或会议总结尚未完成，请完成后再安装更新。"
-        elif any(q['state'] == 'running' or (q['state'] in {'queued', 'backlog', 'waiting_dependency'}
-                 and not self._automation_held(by_id[q['meeting_id']], q)) for q in questions):
+        elif any(q['state'] == 'running' or self._candidate_ready(by_id[q['meeting_id']], q)
+                 or (q['state'] in {'queued', 'backlog', 'waiting_dependency'}
+                     and not self._automation_held(by_id[q['meeting_id']], q)) for q in questions):
             reason = "查证任务尚未完成，请完成或暂停后再安装更新。"
         elif any(d['state'] in {'pending', 'save_failed'} for d in documents):
             reason = "还有文档未保存，请保存后再安装更新。"
@@ -646,7 +693,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             from live.meeting_archive import runtime_identity
             created = {"data_scope": m["data_scope"]}
             if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") != "1":
-                created["runtime"] = runtime_identity()
+                created["input_kind"] = m["input_kind"]
+                created["runtime"] = runtime_identity(include_backend=True)
             self._event(db, m, "meeting.created", created)
             self._save(db, m)
         self.publish_index(m["id"])
@@ -847,7 +895,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def snapshot(self, principal, mid, *, include_document_content=True):
         with self.store.read_transaction() as db:
-            m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid))
+            raw_meeting = self._meeting(db, principal, mid)
+            actor = self.store._acl(db, principal, raw_meeting["project_id"])
+            raw_meeting_for_feishu = dict(raw_meeting) if actor["role"] == "owner" else None
+            m = self._hydrate_meeting_summary(db, raw_meeting)
             with self._ephemeral_lock:
                 lvl = self._ephemeral_levels.get(mid)
             if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
@@ -899,6 +950,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             processed = int(agg[3] or 0)
             pending_chars = int(agg[4] or 0)
             questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
+            raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
+                                        if actor["role"] == "owner" else None)
             for question in questions:
                 self._apply_ephemeral_question(question, consume=False)
                 if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
@@ -908,7 +961,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if question.get("memory_used"):
                     selection = question["memory_used"]
                     question["memory_used"] = (self.business_memory.public_entries(db, m["project_id"], selection)
-                                               if principal["role"] == "owner" else [])
+                                               if actor["role"] == "owner" else [])
+                if actor["role"] != "owner":
+                    question.pop("summary_term_correction", None)
             self._snapshot_failure_diagnostics(db, mid, questions)
             if include_document_content:
                 docs = self._items(db, "wb_document", mid)
@@ -939,28 +994,41 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if (m["data_scope"] == "real" and permissions.get("model")
                     and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
                 m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
-            if principal["role"] != "owner":
-                m["permissions"] = {k: v for k, v in (m.get("permissions") or {}).items()
-                                    if k not in {"search_recipient", "search_grant_id"}}
-            return {"server_time": time.time(), "meeting": m, "segments": segments,
-                    "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
-                                        "revision_epoch": m.get('transcript_revision_epoch', 0),
-                                        "changes": m.get('transcript_revision_changes', []),
-                                        "retracted_ids": retracted_ids},
-                    "segment_count": visible_count,
-                    "questions": questions, "documents": docs,
-                    "detection_tasks": recovery,
-                    "automation_progress": {"processed": processed, "pending": final_total - processed,
-                                            "pending_characters": pending_chars,
-                                            "strategy": "import" if m.get("input_kind") == "audio_file" else "live",
-                                            "recovering": sum(t['state'] in {'pending', 'running'} for t in recovery),
-                                            "needs_review": sum(t['state'] == 'needs_review' for t in recovery),
-                                            "dismissed": dismissed,
-                                            "complete": processed == final_total and not recovery and not dismissed,
-                                            "held_questions": sum(self._automation_held(m, q) for q in questions)},
-                    "activity": activity, "speech_gaps": self._speech_gaps(db, m),
-                    "counts": counts, "capabilities": self._public_capabilities(principal),
-                    "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
+            m = self._redact_meeting_for_role(m, actor["role"])
+            payload = {"server_time": time.time(), "meeting": m, "segments": segments,
+                       "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
+                                           "revision_epoch": m.get('transcript_revision_epoch', 0),
+                                           "changes": m.get('transcript_revision_changes', []),
+                                           "retracted_ids": retracted_ids},
+                       "segment_count": visible_count,
+                       "questions": questions, "documents": docs,
+                       "detection_tasks": recovery,
+                       "automation_progress": {"processed": processed, "pending": final_total - processed,
+                                               "pending_characters": pending_chars,
+                                               "strategy": "import" if m.get("input_kind") == "audio_file" else "live",
+                                               "recovering": sum(t['state'] in {'pending', 'running'} for t in recovery),
+                                               "needs_review": sum(t['state'] == 'needs_review' for t in recovery),
+                                               "dismissed": dismissed,
+                                               "complete": processed == final_total and not recovery and not dismissed,
+                                               "held_questions": sum(self._automation_held(m, q) for q in questions)},
+                       "activity": activity, "speech_gaps": self._speech_gaps(db, m),
+                       "counts": counts, "capabilities": self._public_capabilities(actor),
+                       "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
+            if actor["role"] == "owner":
+                try:
+                    feishu_pending = project_meeting_pending(
+                        db, raw_meeting_for_feishu, raw_questions_for_feishu,
+                        sync=getattr(self, "feishu_sync", None),
+                    )
+                    feishu_status = "ok"
+                except Exception:
+                    feishu_pending = {}
+                    feishu_status = "unknown"
+                    with self._ephemeral_lock:
+                        self._bump_ephemeral(mid)
+                payload["feishu_pending_status"] = feishu_status
+                payload["feishu_pending_by_question"] = feishu_pending
+            return payload
 
     @staticmethod
     def _public_utterance(segment):
@@ -1508,6 +1576,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             stage="原话专名已自动更正，重新识别查证",
                             updated_at=time.time(),
                         )
+                        question.pop("summary_term_correction", None)
                         self._clear_ephemeral_question(question["id"], meeting["id"])
                         question.pop("progress", None)
                         docs_staled = self._mark_document_stale(db, question) or docs_staled
@@ -1516,6 +1585,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._clear_ephemeral_question(question["id"], meeting["id"])
             question.update(state="needs_review", generation=question["generation"] + 1, basis_stale=True,
                             stage="原话已更正，正在重新判断", updated_at=time.time())
+            question.pop("summary_term_correction", None)
             if reconsider and question["origin"] != "manual" and not automatic:
                 question.update(state="superseded", stage="原话已更正，重新识别问题")
             question.pop("progress", None)
@@ -1659,7 +1729,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.store._put(db, "wb_question", q["id"], q)
             m.update(generation=m["generation"] + 1, coordinator_error=None, coordinator_continuations=0)
             m["coordinator_state"] = "pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle"
-            self._event(db, m, "meeting.permissions", value.model_dump())
+            from live.meeting_archive import runtime_identity
+            perm_event = value.model_dump()
+            if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") != "1":
+                perm_event["phase"] = "permissions_updated"
+                perm_event["runtime"] = runtime_identity(include_backend=True)
+            self._event(db, m, "meeting.permissions", perm_event)
             old_model = (previous.get("model"), previous.get("model_recipient"))
             new_model = (m["permissions"].get("model"), m["permissions"].get("model_recipient"))
             if old_model == new_model and previous.get("updated_at") is not None:
@@ -2087,20 +2162,62 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._notify_work()
         return q
 
+    def _question_basis_valid(self, db, m, q):
+        if q.get("basis_stale"):
+            return False
+        for ref in q.get("source_refs") or ():
+            sid = ref.get("segment_id")
+            rev = ref.get("revision")
+            if not sid or type(rev) is not int:
+                return False
+            row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (m["id"] + ":" + sid,)).fetchone()
+            if not row:
+                return False
+            seg = json.loads(row[0])
+            if seg.get("type") != "transcript.final" or seg.get("transcript_disputed") or seg.get("revision") != rev:
+                return False
+        return True
+
     def edit(self, principal, qid, value):
         with self.store.transaction() as db:
             q = self.store._get(db, "wb_question", qid)
             m = self._meeting(db, principal, q["meeting_id"], True)
+            actor = self.store._acl(db, principal, m["project_id"], {"owner", "member", "agent"})
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409, write_status="not_applied")
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409, write_status="not_applied")
-            require(bool(value.title.strip()), "问题不能为空", 400, write_status="not_applied")
+            new_title = value.title.strip()
+            require(bool(new_title), "问题不能为空", 400, write_status="not_applied")
             query = value.public_query.strip()
             require(not value.web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400, write_status="not_applied")
+            # Rebuild surviving final refs before checking term-correction eligibility.
+            refs = []
+            for ref in q["source_refs"]:
+                s = self.store._get(db, "wb_segment", m["id"] + ":" + ref["segment_id"])
+                if s["type"] == "transcript.final":
+                    refs.append({"segment_id": s["id"], "revision": s["revision"]})
+            origin_title = (q.get("original_title") or "").strip()
+            if value.apply_terms_to_summary:
+                require(actor["role"] == "owner", "仅工作区主持人可确认将修正术语用于本场纪要", 403, write_status="not_applied")
+                require(not has_local_material(q), "包含本地参考资料的问题不可将术语更正用于本场纪要", 400, write_status="not_applied")
+                current_segments = final_segments(self, db, m)
+                current_by_id = {s["id"]: s for s in current_segments}
+                require(_summary_refs_current(refs, current_by_id),
+                        "仅关联本场有效原话的问题可将修正术语用于本场纪要", 400, write_status="not_applied")
+                require(bool(origin_title) and new_title != origin_title,
+                        "请先修改问题标题中的术语或型号，再确认用于本场纪要", 400, write_status="not_applied")
+                require(_bounded_term_diff_pair(origin_title, new_title, limit=120) is not None,
+                        "标题修改部分无法识别为有效术语差异", 400, write_status="not_applied")
+                active_terms = self._summary_term_corrections(db, m, current_segments)
+                other_active = [item for item in active_terms if item["question_id"] != qid]
+                require(len(other_active) < MAX_SUMMARY_TERM_CORRECTIONS,
+                        f"每场会议最多确认 {MAX_SUMMARY_TERM_CORRECTIONS} 条本场纪要术语更正，请先取消其他问题上的确认后再试",
+                        409, write_status="not_applied")
+            was_deferred = bool(q.get("defer_research"))
             stored_meeting_evidence = (q.get("result") or {}).get("meeting_evidence")
             q["history"].append({"version": q["version"], "title": q["title"], "state": q["state"], "result": q["result"]})
-            q.update(title=value.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
+            q.update(title=new_title, version=q["version"] + 1, generation=q["generation"] + 1,
                      state="queued", stage="范围已更新，等待研究", result=None, error=None, error_details=None,
-                     manual_requested=True,
+                     manual_requested=True, priority=0,
                      updated_at=time.time())
             q.pop("progress", None)
             if not q.get("detection_context"):
@@ -2122,11 +2239,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 q["public_query"] = ""
                 q["public_query_origin"] = ""
             # Update basis to the latest surviving final; retracted evidence needs manual confirmation.
-            refs = []
-            for ref in q["source_refs"]:
-                s = self.store._get(db, "wb_segment", m["id"] + ":" + ref["segment_id"])
-                if s["type"] == "transcript.final":
-                    refs.append({"segment_id": s["id"], "revision": s["revision"]})
             q.update(source_refs=refs, basis_stale=False)
             if q.get("anchor_ref"):
                 q["anchor_ref"] = next((ref for ref in refs if ref["segment_id"] == q["anchor_ref"]["segment_id"]), refs[0] if refs else None)
@@ -2135,36 +2247,69 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     q["auto_query_pending"] = True
                 else:
                     q.update(state="needs_query", stage="请补充允许公开发送的检索词，再开始查证")
+            if q["state"] in {"queued", "backlog"}:
+                q["defer_research"] = False
+                if was_deferred:
+                    q["feishu_review_required"] = True
+            if value.apply_terms_to_summary:
+                q["summary_term_correction"] = {
+                    "enabled": True,
+                    "from_title": origin_title,
+                    "confirmed_title": new_title,
+                    "version": q["version"],
+                    "confirmed_at": time.time(),
+                }
+            else:
+                q.pop("summary_term_correction", None)
             db.execute("PRAGMA secure_delete=ON")
             db.execute("DELETE FROM records WHERE kind='wb_question_source_text' AND id=?", (qid,))
             self._clear_ephemeral_question(qid, m["id"])
             self._mark_document_stale(db, q)
             self.store._put(db, "wb_question", qid, q)
-            self._event(db, m, "question.revised", {"question_id": qid, "version": q["version"]})
+            self._event(db, m, "question.revised", {
+                "question_id": qid,
+                "version": q["version"],
+                "apply_terms_to_summary": bool(q.get("summary_term_correction")),
+            })
             self._save(db, m)
             if m["state"] == "ended" and stored_meeting_evidence:
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
         self._notify_work()
-        return q
+        return self._redact_question_for_role(q, actor["role"])
 
     def action(self, principal, qid, value):
         with self.store.transaction() as db:
             q = self.store._get(db, "wb_question", qid)
             m = self._meeting(db, principal, q["meeting_id"], True)
+            actor = self.store._acl(db, principal, m["project_id"], {"owner", "member", "agent"})
             require(q["version"] == value.expected_version, "问题已有新版本，请刷新", 409, write_status="not_applied")
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409, write_status="not_applied")
             was_completed = q["state"] == "completed"
+            was_inactive = q["state"] in {"cancelled", "superseded"}
+            term_correction_cleared = False
             if value.web_search_requested:
                 require(value.action == "approve" and value.public_query.strip(), "请确认允许外发的检索词后再联网查证", 400, write_status="not_applied")
             if value.action == "prioritize":
-                q["priority"] = 1
+                require(q["state"] in UNSTARTED, "只有尚未开始的问题可以优先查证", 409, write_status="not_applied")
+                require(self._question_basis_valid(db, m, q), "先修改问题并确认更正后的依据", 409, write_status="not_applied")
+                was_deferred = bool(q.get("defer_research"))
+                q["priority"] = max(1, int(q.get("priority") or 0))
+                if was_deferred and self._can_reexecute_question(m, q):
+                    q["defer_research"] = False
+                    q["feishu_review_required"] = True
             elif value.action == "cancel":
                 q.update(state="cancelled", stage="已取消", generation=q["generation"] + 1)
                 q.pop("auto_query_pending", None)
+                if q.pop("summary_term_correction", None):
+                    term_correction_cleared = True
             else:
-                require(not q["basis_stale"], "先修改问题并确认更正后的依据", 409, write_status="not_applied")
+                require(self._question_basis_valid(db, m, q), "先修改问题并确认更正后的依据", 409, write_status="not_applied")
                 require(q["state"] != "running", "问题正在执行", 409, write_status="not_applied")
+                was_deferred = bool(q.get("defer_research"))
+                if was_inactive and q.pop("summary_term_correction", None):
+                    # Legacy cancelled/superseded records never silently resurrect term confirmations on retry.
+                    term_correction_cleared = True
                 q.update(state="queued", stage="等待研究", generation=q["generation"] + 1, error=None, error_details=None,
                          manual_requested=True)
                 q.pop("resume_queued", None)
@@ -2175,21 +2320,29 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     q["public_query_origin"] = "owner"
                     q["web_search_requested"] = value.web_search_requested
                     q.pop("auto_query_pending", None)
+                if self._can_reexecute_question(m, q):
+                    q["defer_research"] = False
+                    if was_deferred:
+                        q["feishu_review_required"] = True
             if value.action != "prioritize":
                 self._clear_ephemeral_question(qid, m["id"])
             q["updated_at"] = time.time()
             self.store._put(db, "wb_question", qid, q)
-            self._event(db, m, "question." + value.action, {"question_id": qid})
+            event_payload = {"question_id": qid}
+            if term_correction_cleared:
+                event_payload["summary_term_correction_cleared"] = True
+            self._event(db, m, "question." + value.action, event_payload)
             self._save(db, m)
             if (m["state"] == "ended" and was_completed and q["state"] != "completed"
                     and (q.get("result") or {}).get("meeting_evidence")):
                 self.business_memory.refresh_learning_sources(db, m)
         self._notify_work()
-        return q
+        return self._redact_question_for_role(q, actor["role"])
 
     def control(self, principal, mid, action):
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
+            actor = self.store._acl(db, principal, m["project_id"], {"owner", "member", "agent"})
             require(action in {"pause_research", "resume_research", "retry_coordinator", "end"}, "未知会议操作", 400)
             require(m["state"] in RESEARCH_MEETING_STATES, "会议数据已清理，无法查证", 409)
             if action == "end":
@@ -2222,7 +2375,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             else:
                 paused = action == "pause_research"
                 if m["research_paused"] == paused:
-                    return m
+                    return self._redact_meeting_for_role(m, actor["role"])
                 # Scheduling controls do not invalidate paid work already in
                 # flight, its publication fence, or its committed input cursor.
                 m["research_paused"] = paused
@@ -2255,17 +2408,47 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if action == "end":
             result = self.archive_meeting(mid)
             self._notify_work()
-            return result
+            return self._redact_meeting_for_role(result, actor["role"])
         if action in {"resume_research", "retry_coordinator"}:
             self._notify_work()
-        return m
+        return self._redact_meeting_for_role(m, actor["role"])
+
+    @staticmethod
+    def _diag_attempt_fields(version, generation):
+        if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") == "1":
+            return {}
+        return {"version": version, "generation": generation}
+
+    @staticmethod
+    def _can_reexecute_question(meeting, question):
+        runnable_state = question["state"] in {"queued", "backlog"} or (
+            question["state"] == "candidate" and bool(meeting.get("permissions", {}).get("auto_search"))
+        )
+        if not runnable_state:
+            return False
+        return not (
+            meeting["data_scope"] == "real"
+            and question.get("evidence_need") in {"public", "mixed"}
+            and not question.get("auto_query_pending")
+            and (not question.get("public_query") or (
+                question.get("public_query_origin") == "model"
+                and restrict_public_query(question["public_query"])))
+        )
+
+    @classmethod
+    def _candidate_ready(cls, meeting, question):
+        return (question["state"] == "candidate" and question["origin"] == "coordinator"
+                and not question["basis_stale"] and meeting["state"] in RESEARCH_MEETING_STATES
+                and (not meeting["research_paused"] or int(question.get("priority") or 0) > 0)
+                and cls._can_reexecute_question(meeting, question))
 
     @staticmethod
     def _automation_held(meeting, question):
         manual = question.get("manual_requested", question.get("origin") == "manual")
+        prioritized = int(question.get("priority") or 0) > 0
         pending = question["state"] in {"queued", "backlog"} or (
             question["state"] == "candidate" and meeting.get("permissions", {}).get("auto_search"))
-        return bool(meeting["research_paused"] and pending and not manual)
+        return bool(meeting["research_paused"] and pending and not manual and not prioritized)
 
     def _mark_document_stale(self, db, q):
         if q.get("artifact_id"):
@@ -2278,6 +2461,49 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 return True
         return False
 
+    def _load_schedule_v2(self, db, project_id):
+        default = {"boot_id": self.boot_id, "realtime_p1_streak": 0, "bg_p1_streak": 0, "realtime_auto_streak": 0}
+        row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (SCHEDULE_V2_KIND, project_id)).fetchone()
+        if not row:
+            return default, False
+        try:
+            parsed = json.loads(row[0])
+        except (ValueError, TypeError):
+            return default, True
+        if (not isinstance(parsed, dict)
+                or parsed.get("boot_id") != self.boot_id
+                or any(type(parsed.get(k)) is not int or not (0 <= parsed[k] <= 3) for k in SCHEDULE_V2_STREAKS)):
+            return default, True
+        return {"boot_id": self.boot_id, **{k: parsed[k] for k in SCHEDULE_V2_STREAKS}}, False
+
+    @staticmethod
+    def _lane_auto_order(lane_qs, p1_streak, now):
+        p1 = sorted((q for q in lane_qs if research_priority(q) == 1), key=lambda q: (q["created_at"], q["id"]))
+        p2_aged = sorted((q for q in lane_qs if research_priority(q) == 2 and now - q["created_at"] >= 120),
+                         key=lambda q: (q["created_at"], q["id"]))
+        p2_fresh = sorted((q for q in lane_qs if research_priority(q) == 2 and now - q["created_at"] < 120),
+                          key=lambda q: (q["created_at"], q["id"]))
+        if p1_streak >= 3 and p2_aged:
+            return p2_aged + p1 + p2_fresh
+        return p1 + p2_aged + p2_fresh
+
+    @classmethod
+    def _order_claim_candidates(cls, qs, meetings, schedule_v2, now):
+        p0 = sorted((q for q in qs if research_priority(q) == 0),
+                    key=lambda q: (-int(q.get("priority") or 0), q["created_at"], q["id"]))
+        rt_auto = [q for q in qs if research_priority(q) != 0 and coordinator_lane(meetings[q["meeting_id"]]) == "realtime"]
+        bg_auto = [q for q in qs if research_priority(q) != 0 and coordinator_lane(meetings[q["meeting_id"]]) == "background"]
+        rt_ordered = cls._lane_auto_order(rt_auto, schedule_v2["realtime_p1_streak"], now)
+        bg_ordered = cls._lane_auto_order(bg_auto, schedule_v2["bg_p1_streak"], now)
+        if schedule_v2["realtime_auto_streak"] >= 3:
+            bg_aged = sorted((q for q in bg_auto if now - q["created_at"] >= 120),
+                             key=lambda q: (q["created_at"], q["id"]))
+            if bg_aged:
+                bg_aged_ids = {q["id"] for q in bg_aged}
+                bg_rest = [q for q in bg_ordered if q["id"] not in bg_aged_ids]
+                return p0 + bg_aged + rt_ordered + bg_rest
+        return p0 + rt_ordered + bg_ordered
+
     def claim(self, principal):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"agent"})
@@ -2288,6 +2514,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 return None
         with self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"agent"})
+            schedule_v2, reset_schedule = self._load_schedule_v2(db, principal["project_id"])
+            if reset_schedule:
+                self.store._put(db, SCHEDULE_V2_KIND, principal["project_id"], schedule_v2)
             active_questions = [
                 json.loads(r[0]) for r in db.execute(
                     "SELECT data FROM records WHERE kind='wb_question' AND json_extract(data,'$.state') IN ('running','queued','backlog','candidate')"
@@ -2306,8 +2535,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     wait_for_public_query(m, q)
                     if q['state'] == 'needs_query':
                         self.store._put(db, 'wb_question', q['id'], q)
-                if (q["state"] == "candidate" and q["origin"] == "coordinator" and not q["basis_stale"]
-                        and m["state"] in RESEARCH_MEETING_STATES and not m["research_paused"] and m.get("permissions", {}).get("auto_search")):
+                if self._candidate_ready(m, q):
                     q.update(state="backlog", stage="等待研究", updated_at=time.time())
                     self.store._put(db, "wb_question", q["id"], q)
                     self._event(db, m, "question.auto_queued", {"question_id": q["id"]})
@@ -2315,7 +2543,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             eligible = [q for q in candidates if meetings[q["meeting_id"]]["state"] in RESEARCH_MEETING_STATES
                         and not self._automation_held(meetings[q["meeting_id"]], q)]
             queued_count = sum(q["state"] == "queued" for q in eligible)
-            for q in sorted((q for q in eligible if q["state"] == "backlog"), key=lambda q: q["created_at"]):
+            for q in sorted((q for q in eligible if q["state"] == "backlog"), key=lambda q: (q["created_at"], q["id"])):
                 if queued_count >= 20:
                     break
                 q["state"] = "queued"
@@ -2323,32 +2551,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 queued_count += 1
             if len(running) >= 2:
                 return None
+            now = time.time()
             # Backlog is a display bound, not a barrier for an urgent request.
-            qs = [q for q in eligible if q["state"] in {"queued", "backlog"}]
-            qs.sort(key=lambda q: (research_priority(q) != 0,
-                                  coordinator_lane(meetings[q["meeting_id"]]) != "realtime" if research_priority(q) else False,
-                                  research_priority(q), -q["priority"], q["created_at"]))
-            schedule_row = db.execute("SELECT data FROM records WHERE kind='wb_schedule' AND id=?", (principal["project_id"],)).fetchone()
-            schedule = json.loads(schedule_row[0]) if schedule_row else {"priority_streak": 0}
-            aged = [q for q in qs if research_priority(q) == 2 and time.time() - q["created_at"] >= 120]
-            if schedule["priority_streak"] >= 3 and aged:
-                aged.sort(key=lambda q: q["created_at"])
-                aged_ids = {q["id"] for q in aged}
-                qs = aged + [q for q in qs if q["id"] not in aged_ids]
-            background_aged = [q for q in qs if research_priority(q) != 0
-                               and coordinator_lane(meetings[q["meeting_id"]]) == "background"
-                               and time.time() - q["created_at"] >= 120]
-            if schedule.get("realtime_streak", 0) >= 3 and background_aged:
-                oldest = min(background_aged, key=lambda q: q["created_at"])
-                qs = [q for q in qs if research_priority(q) == 0] + [oldest] + [q for q in qs if research_priority(q) != 0 and q["id"] != oldest["id"]]
+            qs = self._order_claim_candidates(
+                [q for q in eligible if q["state"] in {"queued", "backlog"}],
+                meetings,
+                schedule_v2,
+                now,
+            )
             realtime_open = any(coordinator_lane(m) == "realtime" and not m["research_paused"]
                                 and not self.blocked_reason(m, db=db) for m in meetings.values())
             background_running = sum(coordinator_lane(meetings[q["meeting_id"]]) == "background" for q in running)
             for q in qs:
                 m = meetings[q["meeting_id"]]
+                prio = research_priority(q)
+                lane = coordinator_lane(m)
                 # While a live meeting is open, imported automatic research may
-                # occupy only one slot. Manual requests remain explicit overrides.
-                if realtime_open and coordinator_lane(m) == "background" and background_running >= 1 and research_priority(q) != 0:
+                # occupy only one slot. Manual/prioritized requests remain explicit overrides.
+                if realtime_open and lane == "background" and background_running >= 1 and prio != 0:
                     continue
                 reason = self.blocked_reason(m, q, db=db)
                 if reason:
@@ -2374,15 +2594,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     q.pop('auto_query_pending', None)
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
-                schedule["priority_streak"] = min(3, schedule["priority_streak"] + 1) if research_priority(q) < 2 else 0
-                schedule["realtime_streak"] = min(3, schedule.get("realtime_streak", 0) + 1) if coordinator_lane(m) == "realtime" else 0
-                self.store._put(db, "wb_schedule", principal["project_id"], schedule)
+                if prio != 0:
+                    if lane == "realtime":
+                        schedule_v2["realtime_auto_streak"] = min(3, schedule_v2["realtime_auto_streak"] + 1)
+                        schedule_v2["realtime_p1_streak"] = min(3, schedule_v2["realtime_p1_streak"] + 1) if prio == 1 else 0
+                    else:
+                        schedule_v2["realtime_auto_streak"] = 0
+                        schedule_v2["bg_p1_streak"] = min(3, schedule_v2["bg_p1_streak"] + 1) if prio == 1 else 0
+                    self.store._put(db, SCHEDULE_V2_KIND, principal["project_id"], schedule_v2)
                 self._clear_ephemeral_question(q["id"], m["id"])
                 q.update(state="running", stage="searching", started_at=time.time(), lease_id=uid("lease"), error=None, error_details=None)
                 q["progress"] = {"generation": q["generation"], "version": q["version"],
                     "started_at": q["started_at"], "updated_at": q["started_at"], "events": [], "sources": []}
                 self.store._put(db, "wb_question", q["id"], q)
-                self._event(db, m, "research.started", {"question_id": q["id"]})
+                self._event(db, m, "research.started", {
+                    "question_id": q["id"],
+                    **self._diag_attempt_fields(q["version"], q["generation"]),
+                })
                 self._save(db, m)
                 context = self._discussion_context(db, m, q, segments=segments)
                 local = needs_internal_records(q) and not q.get('web_search_requested')
@@ -2441,7 +2669,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             progress.update(updated_at=now, stage_started_at=now)
             progress["events"] = (progress.get("events", []) + [{"kind": stage, "at": now}])[-16:]
             self.store._put(db, "wb_question", q["id"], q)
-            self._event(db, m, "research." + stage, {"question_id": q["id"]})
+            self._event(db, m, "research." + stage, {
+                "question_id": q["id"],
+                **(self._diag_attempt_fields(q["version"], q["generation"]) if stage == "synthesizing" else {}),
+            })
             self._save(db, m)
 
     def progress(self, principal, work, kind, details):
@@ -2651,7 +2882,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             q["artifact_id"] = did
             self.store._put(db, "wb_document", did, doc)
             self.store._put(db, "wb_question", q["id"], q)
-            self._event(db, m, "research.completed", {"question_id": q["id"], "evidence_status": result["evidence_status"]})
+            self._event(db, m, "research.completed", {
+                "question_id": q["id"],
+                "evidence_status": result["evidence_status"],
+                **self._diag_attempt_fields(q["version"], q["generation"]),
+            })
             self._save(db, m)
             if m["state"] == "ended" and q["state"] == "completed" and not q.get("memory_used") and refs:
                 self.business_memory.refresh_learning_sources(db, m)
@@ -2662,6 +2897,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def _release_stale_running_lease(self, db, m, q, *, allow_requeue=False, terminal_code="outcome_unknown", details=None):
         """Release an active `running` lease cleanly without leaving a zombie record or replaying unknown paid work."""
+        attempt_version, attempt_generation = q["version"], q["generation"]
         q.pop("lease_id", None)
         q.pop("transcript_dependencies", None)
         if not allow_requeue and terminal_code == "outcome_unknown":
@@ -2677,7 +2913,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if q.get("progress"):
                 q["progress"].update(finished_at=time.time(), updated_at=time.time())
             self.store._put(db, "wb_question", q["id"], q)
-            self._event(db, m, "research.failed", {"question_id": q["id"], "code": "outcome_unknown", **({"error_details": details} if details else {})})
+            self._event(db, m, "research.failed", {
+                "question_id": q["id"],
+                "code": "outcome_unknown",
+                **({"error_details": details} if details else {}),
+                **self._diag_attempt_fields(attempt_version, attempt_generation),
+            })
             self._save(db, m)
             return False
         surviving_refs = []
@@ -2722,7 +2963,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if q.get("progress"):
                 q["progress"].update(finished_at=time.time(), updated_at=time.time())
             self.store._put(db, "wb_question", q["id"], q)
-            self._event(db, m, "research.failed", {"question_id": q["id"], "code": final_code, **({"error_details": details} if details else {})})
+            self._event(db, m, "research.failed", {
+                "question_id": q["id"],
+                "code": final_code,
+                **({"error_details": details} if details else {}),
+                **self._diag_attempt_fields(attempt_version, attempt_generation),
+            })
             self._save(db, m)
             return False
         retries = int(q.get("asr_drift_retries", 0))
@@ -2753,7 +2999,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         if q.get("progress"):
             q["progress"].update(finished_at=time.time(), updated_at=time.time())
         self.store._put(db, "wb_question", q["id"], q)
-        self._event(db, m, "research.failed", {"question_id": q["id"], "code": "context_invalid", **({"error_details": details} if details else {})})
+        self._event(db, m, "research.failed", {
+            "question_id": q["id"],
+            "code": "context_invalid",
+            **({"error_details": details} if details else {}),
+            **self._diag_attempt_fields(attempt_version, attempt_generation),
+        })
         self._save(db, m)
         return False
 
@@ -2862,7 +3113,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if q.get("progress"):
                         q["progress"].update(finished_at=time.time(), updated_at=time.time())
                     self.store._put(db, "wb_question", q["id"], q)
-                    self._event(db, m, "research.failed", {"question_id": q["id"], "code": code, **({"error_details": details} if details else {})})
+                    self._event(db, m, "research.failed", {
+                        "question_id": q["id"],
+                        "code": code,
+                        **({"error_details": details} if details else {}),
+                        **self._diag_attempt_fields(q["version"], q["generation"]),
+                    })
                     self._save(db, m)
         self._clear_ephemeral_question(expected["id"])
         if requeued:
@@ -2924,7 +3180,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.store._put(db, "wb_document", did, doc)
             q["stage"] = "已保存" if doc["state"] == "saved" else doc["error"]
             self.store._put(db, "wb_question", q["id"], q)
-            self._event(db, m, "document." + doc["state"], {"document_id": did, "question_id": q["id"]})
+            self._event(db, m, "document." + doc["state"], {
+                "document_id": did,
+                "question_id": q["id"],
+                **(self._diag_attempt_fields(q["version"], q["generation"]) if doc["state"] in {"saved", "save_failed"} else {}),
+            })
             if doc["state"] == "saved" and (sync := getattr(self, "feishu_sync", None)) is not None:
                 sync.enqueue_saved(db, m, q, doc)
             self._save(db, m)
@@ -3515,6 +3775,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self.publish_index(m["id"])
         self._notify_work()
 
+    def _promote_duplicate_question(self, db, m, question, decision):
+        if (decision.kind == "create_question" and not decision.defer_research
+                and question.get("state") in UNSTARTED and self._question_basis_valid(db, m, question)):
+            if question.get("defer_research") or question.get("request_kind") != "explicit":
+                question["defer_research"] = False
+                question["request_kind"] = "explicit"
+                question["feishu_review_required"] = True
+                question["updated_at"] = time.time()
+
     def _commit_detection_actions(self, db, m, work, decisions):
         refresh_index = False
         refresh_memory = False
@@ -3558,8 +3827,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if recent_dup is not None:
                     if memory_assisted and recent_dup.get("detection_context") != "memory":
                         continue  # Never change a previously independent card with an optional hint.
-                    if decision.kind == "create_question" and recent_dup.get("request_kind") != "explicit":
-                        recent_dup["request_kind"] = "explicit"
+                    self._promote_duplicate_question(db, m, recent_dup, decision)
                     progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
                     continue
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
@@ -3581,8 +3849,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 elif (created["origin"] == "coordinator" and not created["basis_stale"]
                       and created["state"] in UNSTARTED | {"running", "completed", "insufficient"}
                       and created["public_query"] == query):
-                    if decision.kind == "create_question":
-                        created["request_kind"] = "explicit"
+                    self._promote_duplicate_question(db, m, created, decision)
                     progress += self._mention_question(db, m, created, refs, decision.evidence_need, grounding)
             else:
                 q = self.store._get(db, "wb_question", decision.question_id)
@@ -3601,6 +3868,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if decision.kind == "cancel_candidate":
                     require(q["state"] == "candidate", "模型只能直接取消尚未批准的候选", 409)
                     q.update(state="cancelled", generation=q["generation"] + 1)
+                    q.pop("summary_term_correction", None)
                 else:
                     if not decision.scope_changed:
                         query = decision.public_query.strip() if m["data_scope"] == "synthetic" or m.get("permissions", {}).get("auto_search") else ""
@@ -3613,37 +3881,55 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 and not q.get('web_search_requested')
                                 and q['state'] in {'candidate', 'queued', 'backlog', 'running', 'completed', 'insufficient'}
                                 and anchor not in q['source_refs']):
+                            prev_version = q['version']
+                            prev_refs = list(q['source_refs'])
                             q['history'].append({k: q[k] for k in ('title', 'version', 'result', 'source_refs', 'public_query')})
                             origin = q.get('anchor_ref') or q['source_refs'][0]
                             combined = q['source_refs'] + [ref for ref in refs if ref not in q['source_refs']]
                             recent = [ref for ref in combined if ref != origin][-11:]
                             q.update(version=q['version'] + 1, generation=q['generation'] + 1, source_refs=[origin, *recent],
                                      last_mention_refs=refs, state='queued', stage='核对会中答复',
+                                     manual_requested=False, priority=0,
                                      evidence_need='internal', public_query='',
                                      result=None, error=None, error_details=None, updated_at=time.time())
+                            cleared_term = self._sync_summary_term_correction_on_auto_update(
+                                db, m, q, previous_version=prev_version, previous_refs=prev_refs, scope_changed=False,
+                            )
                             self._clear_ephemeral_question(q['id'], m['id'])
                             q.pop('progress', None)
                             refresh_index = self._mark_document_stale(db, q) or refresh_index
                             self.store._put(db, 'wb_question', q['id'], q)
-                            self._event(db, m, 'question.answered_in_meeting', {'question_id': q['id'], 'source_refs': refs})
+                            event_payload = {'question_id': q['id'], 'source_refs': refs}
+                            if cleared_term:
+                                event_payload['summary_term_correction_cleared'] = True
+                            self._event(db, m, 'question.answered_in_meeting', event_payload)
                             refresh_memory |= had_meeting_evidence
                             progress += 1
                             continue
                         if (decision.recheck_meeting and q.get('evidence_need') == decision.evidence_need == 'internal'
                                 and not q.get('web_search_requested') and q['state'] in {'running', 'completed', 'insufficient'}
                                 and anchor not in q['source_refs']):
+                            prev_version = q['version']
+                            prev_refs = list(q['source_refs'])
                             q['history'].append({k: q[k] for k in ('title', 'version', 'result', 'source_refs', 'public_query')})
                             origin = q.get('anchor_ref') or q['source_refs'][0]
                             combined = q['source_refs'] + [ref for ref in refs if ref not in q['source_refs']]
                             recent = [ref for ref in combined if ref != origin][-11:]
                             q.update(version=q['version'] + 1, generation=q['generation'] + 1, source_refs=[origin, *recent],
                                      last_mention_refs=refs, state='queued', stage='核对新的会中证据',
+                                     manual_requested=False, priority=0,
                                      result=None, error=None, error_details=None, updated_at=time.time())
+                            cleared_term = self._sync_summary_term_correction_on_auto_update(
+                                db, m, q, previous_version=prev_version, previous_refs=prev_refs, scope_changed=False,
+                            )
                             self._clear_ephemeral_question(q['id'], m['id'])
                             q.pop('progress', None)
                             refresh_index = self._mark_document_stale(db, q) or refresh_index
                             self.store._put(db, 'wb_question', q['id'], q)
-                            self._event(db, m, 'question.meeting_evidence_added', {'question_id': q['id'], 'source_refs': refs})
+                            event_payload = {'question_id': q['id'], 'source_refs': refs}
+                            if cleared_term:
+                                event_payload['summary_term_correction_cleared'] = True
+                            self._event(db, m, 'question.meeting_evidence_added', event_payload)
                             refresh_memory |= had_meeting_evidence
                             progress += 1
                             continue
@@ -3669,15 +3955,20 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         if new_entities <= old_entities:
                             progress += self._mention_question(db, m, q, refs, decision.evidence_need, grounding, query)
                             continue
+                    prev_version = q["version"]
+                    prev_refs = list(q["source_refs"])
                     q["history"].append({"title": q["title"], "version": q["version"], "result": q["result"],
                                          "source_refs": q["source_refs"], "public_query": q["public_query"]})
                     q.update(title=decision.title.strip(), version=q["version"] + 1, generation=q["generation"] + 1,
                              source_refs=refs, anchor_ref=anchor, original_target=target, evidence_need=decision.evidence_need,
                              state="candidate" if q["state"] == "candidate" and not m.get("permissions", {}).get("auto_search") else "queued",
                              basis_stale=False, result=None, error=None, error_details=None,
-                             manual_requested=False, feishu_review_required=True,
+                             manual_requested=False, priority=0, feishu_review_required=True,
                              updated_at=time.time(),
                              public_query=decision.public_query if m["data_scope"] == "synthetic" or m.get("permissions", {}).get("auto_search") else "")
+                    self._sync_summary_term_correction_on_auto_update(
+                        db, m, q, previous_version=prev_version, previous_refs=prev_refs, scope_changed=True,
+                    )
                     self._clear_ephemeral_question(q["id"], m["id"])
                     q.pop("progress", None)
                     q.pop("grounding_quote", None)
@@ -3790,6 +4081,48 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if shared / min(len(new_grams), len(q_grams)) >= 0.45 or shared / len(new_grams | q_grams) >= 0.35:
                         return q
         return None
+
+    def _sync_summary_term_correction_on_auto_update(
+        self, db, meeting, question, *, previous_version, previous_refs, scope_changed
+    ):
+        """Carry a verified owner term correction across same-scope version bumps; clear on scope/basis drift."""
+        term_corr = question.get("summary_term_correction")
+        if not isinstance(term_corr, dict):
+            return False
+        if scope_changed:
+            question.pop("summary_term_correction", None)
+            return True
+        origin_title = (question.get("original_title") or "").strip()
+        current_title = (question.get("title") or "").strip()
+        prev_ref_keys = {(r["segment_id"], r["revision"]) for r in (previous_refs or [])}
+        new_ref_keys = {(r["segment_id"], r["revision"]) for r in (question.get("source_refs") or [])}
+        current_segments = final_segments(self, db, meeting)
+        current_by_id = {s["id"]: s for s in current_segments}
+        other_active = [
+            item for item in self._summary_term_corrections(db, meeting, current_segments)
+            if item["question_id"] != question["id"]
+        ]
+        can_carry = (
+            term_corr.get("enabled") is True
+            and term_corr.get("version") == previous_version
+            and question.get("state") not in {"cancelled", "superseded"}
+            and not question.get("basis_stale")
+            and not has_local_material(question)
+            and bool(origin_title)
+            and term_corr.get("from_title") == origin_title
+            and term_corr.get("confirmed_title") == current_title
+            and current_title != origin_title
+            and bool(prev_ref_keys)
+            and prev_ref_keys <= new_ref_keys
+            and _summary_refs_current(question.get("source_refs") or [], current_by_id)
+            and _bounded_term_diff_pair(term_corr.get("from_title"), term_corr.get("confirmed_title"), limit=120) is not None
+            and len(other_active) < MAX_SUMMARY_TERM_CORRECTIONS
+        )
+        if can_carry:
+            question["summary_term_correction"] = {**term_corr, "version": question["version"]}
+            return False
+        question.pop("summary_term_correction", None)
+        return True
 
     def _mention_question(self, db, meeting, question, refs, evidence_need=None, grounding=None, public_query=''):
         """Link a same-scope mention without invalidating a paid in-flight run.

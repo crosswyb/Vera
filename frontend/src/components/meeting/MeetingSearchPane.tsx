@@ -1,7 +1,8 @@
 import { ArrowLeft, Search } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
 import { QuestionStateBadge } from '../common/EvidenceBadge'
-import type { MeetingSearchResult } from '../../lib/types'
+import { questionPresentation, selectCurrentQuestionById, type EvidenceContext } from './questionPresentation'
+import type { MeetingSearchResult, QuestionRecord } from '../../lib/types'
 import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 
 export type SearchFilterKind = 'all' | 'segments' | 'questions'
@@ -10,6 +11,9 @@ export interface MeetingSearchPaneProps {
   query: string
   filter: SearchFilterKind
   result: MeetingSearchResult | null
+  questions?: QuestionRecord[]
+  evidenceContext?: EvidenceContext
+  isOwner?: boolean
   loading: boolean
   effectiveTheme: 'light' | 'dark'
   onFilterChange: (filter: SearchFilterKind) => void
@@ -23,6 +27,9 @@ export function MeetingSearchPane({
   query,
   filter,
   result,
+  questions = [],
+  evidenceContext,
+  isOwner = false,
   loading,
   effectiveTheme,
   onFilterChange,
@@ -54,7 +61,7 @@ export function MeetingSearchPane({
               本场搜索
             </h2>
           </div>
-          <p className="text-[12.5px] text-[var(--muted)] truncate mt-0.5">
+          <p className="text-[12.5px] text-[var(--muted)] truncate mt-0.5 tabular-nums">
             关键词：「{query}」 · 共 {total} 条匹配
           </p>
         </div>
@@ -99,20 +106,39 @@ export function MeetingSearchPane({
         {showQuestions && (result?.questions ?? []).length > 0 && (
           <div className="space-y-2">
             <div className="text-[11.5px] font-medium text-[var(--muted)] px-1">查证问题</div>
-            {result!.questions.map((q) => (
-              <button
-                key={q.id}
-                type="button"
-                onClick={() => onSelectQuestion(q.id)}
-                className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition"
-              >
-                <div className="flex items-center justify-between gap-2 mb-1">
-                  <QuestionStateBadge state={q.state} />
-                  <span className="text-[11.5px] text-[var(--accent-ink)]">打开案卷 →</span>
-                </div>
-                <div className="text-[13.5px] font-medium text-[var(--text)]">{q.title}</div>
-              </button>
-            ))}
+            {result!.questions.map((q) => {
+              const fullCard = selectCurrentQuestionById(questions, q.id, evidenceContext?.meetingId) ?? q
+              const presented = evidenceContext ? questionPresentation(evidenceContext, fullCard) : null
+              const displayState = presented ? presented.state : q.state
+              const feishuJobs = presented?.feishuPendingJobs ?? []
+              const hasFeishuUnknown = feishuJobs.some((job) => job.state === 'unknown')
+              return (
+                <button
+                  key={`${q.meeting_id ?? ''}:${q.id}`}
+                  type="button"
+                  onClick={() => onSelectQuestion(q.id)}
+                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition cursor-pointer"
+                >
+                  <div className="flex items-center justify-between gap-2 mb-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <QuestionStateBadge state={displayState} />
+                      {presented?.canCollapse && (
+                        <span className="inline-flex items-center rounded-full border border-[var(--line)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--muted)]">
+                          系统推断
+                        </span>
+                      )}
+                      {isOwner && feishuJobs.length > 0 && (
+                        <span className="inline-flex items-center rounded-full border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--warning)]">
+                          {hasFeishuUnknown ? '飞书待核对' : '飞书待确认'}
+                        </span>
+                      )}
+                    </div>
+                    <span className="text-[11.5px] text-[var(--accent-ink)]">打开案卷 →</span>
+                  </div>
+                  <div className="text-[13.5px] font-medium text-[var(--text)]">{q.title}</div>
+                </button>
+              )
+            })}
           </div>
         )}
 

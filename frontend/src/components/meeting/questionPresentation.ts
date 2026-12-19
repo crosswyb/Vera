@@ -1,6 +1,20 @@
 import type { createApiClient } from '../../lib/api'
-import type { MeetingSearchResult, MeetingSnapshot, QuestionRecord, QuestionResultPayload, TranscriptReference, TranscriptSegment } from '../../lib/types'
-import { isWorkingQuestion } from '../../lib/format'
+import type {
+  CapabilitiesInfo,
+  FeishuNeedsConfirmation,
+  FeishuPendingJob,
+  FeishuPendingStatus,
+  MeetingSearchResult,
+  MeetingSnapshot,
+  QuestionRecord,
+  QuestionResultPayload,
+  ResearchProgressInfo,
+  TranscriptReference,
+  TranscriptSegment,
+} from '../../lib/types'
+import { isActionableQuestion, isWorkingQuestion } from '../../lib/format'
+
+export type QuestionTabKey = 'all' | 'action' | 'working' | 'done'
 
 export type EvidenceContext = {
   api: ReturnType<typeof createApiClient>
@@ -13,13 +27,172 @@ export type EvidenceContext = {
   accessDenied?: () => void
   awaitingRefresh?: (id: string) => boolean
   revealTranscript: () => void
+  feishuPendingStatus?: FeishuPendingStatus
+  feishuPendingByQuestion?: Record<string, FeishuPendingJob[]>
 }
 
-type ReadScope = Omit<EvidenceContext, 'api' | 'revealTranscript' | 'accessDenied'>
+export type ReadScope = Omit<EvidenceContext, 'api' | 'revealTranscript' | 'accessDenied'>
 
 export type Kind = 'meeting_evidence' | 'source_refs'
-function positive(value: unknown) {
+
+export interface PresentedQuestion {
+  answer: QuestionResultPayload | null
+  pending: boolean
+  readable: boolean
+  state: string
+  invalid: boolean
+  progress: ResearchProgressInfo | undefined
+  shortAnswer: string | undefined
+  evidenceStatus: string | undefined
+  feishuPendingStatus: FeishuPendingStatus | undefined
+  feishuPendingJobs: FeishuPendingJob[]
+  hasPendingJob: boolean
+  canCollapse: boolean
+}
+
+export interface PresentedQuestionRow extends PresentedQuestion {
+  q: QuestionRecord
+}
+
+export interface QuestionQueueView {
+  allRows: PresentedQuestionRow[]
+  counts: {
+    all: number
+    action: number
+    working: number
+    done: number
+  }
+  filtered: PresentedQuestionRow[]
+  visible: PresentedQuestionRow[]
+  collapsed: PresentedQuestionRow[]
+  collapsedFailedCount: number
+  collapsedNeedsQueryCount: number
+  collapsedWorkingCount: number
+  collapsedDoneCount: number
+}
+
+export interface FeishuConfirmationBannerInfo {
+  kind: 'self_needs_confirmation' | 'system_cannot_send'
+  title: string
+  detail: string
+  actionLabel: string
+}
+
+const COLLAPSIBLE_STATES = new Set([
+  'backlog',
+  'queued',
+  'running',
+  'searching',
+  'synthesizing',
+  'completed',
+  'insufficient',
+  'failed',
+  'needs_query',
+])
+
+const NORMALIZED_DONE_STATES = new Set([
+  'completed',
+  'insufficient',
+  'superseded',
+  'cancelled',
+])
+
+function positive(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+function versionRank(value: unknown): number {
+  return positive(value) ? value : -1
+}
+
+function isNewerQuestionRecord(candidate: QuestionRecord, existing: QuestionRecord): boolean {
+  const cVer = versionRank(candidate.version)
+  const eVer = versionRank(existing.version)
+  if (cVer !== eVer) return cVer > eVer
+  const cGen = versionRank(candidate.generation)
+  const eGen = versionRank(existing.generation)
+  if (cGen !== eGen) return cGen > eGen
+  const cUpdated = typeof candidate.updated_at === 'number' && Number.isFinite(candidate.updated_at) ? candidate.updated_at : -1
+  const eUpdated = typeof existing.updated_at === 'number' && Number.isFinite(existing.updated_at) ? existing.updated_at : -1
+  return cUpdated > eUpdated
+}
+
+/**
+ * Deduplicate question records by (meeting_id, question_id), keeping only the
+ * current highest (version, generation) so older attempts never overwrite newer ones.
+ */
+export function selectCurrentQuestions(questions: QuestionRecord[]): QuestionRecord[] {
+  const order: string[] = []
+  const byKey = new Map<string, QuestionRecord>()
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i]
+    const key = q.id ? `${q.meeting_id ?? ''}\0${q.id}` : `__anon:${i}`
+    const prev = byKey.get(key)
+    if (!prev) {
+      order.push(key)
+      byKey.set(key, q)
+    } else if (isNewerQuestionRecord(q, prev)) {
+      byKey.set(key, q)
+    }
+  }
+  return order.map((key) => byKey.get(key)!)
+}
+
+export function selectCurrentQuestionById(
+  questions: QuestionRecord[],
+  questionId: string | null | undefined,
+  meetingId?: string,
+): QuestionRecord | null {
+  if (!questionId) return null
+  const current = selectCurrentQuestions(questions)
+  if (meetingId) {
+    const exact = current.find((q) => q.id === questionId && q.meeting_id === meetingId)
+    if (exact) return exact
+  }
+  return current.find((q) => q.id === questionId) ?? null
+}
+
+export function hasTopicCapability(
+  capabilities: CapabilitiesInfo | undefined,
+  key: 'topics_enabled' | 'topic_ask_enabled',
+): boolean {
+  return capabilities?.[key] === true
+}
+
+export function feishuConfirmationNotice(
+  isOwner: boolean,
+  info: FeishuNeedsConfirmation | undefined,
+): FeishuConfirmationBannerInfo | null {
+  if (!isOwner || !info || typeof info !== 'object') return null
+  if (info.status === 'system_cannot_send' || info.system_cannot_send === true) {
+    return {
+      kind: 'system_cannot_send',
+      title: '飞书自动同步不可发送',
+      detail: '当前飞书授权人无效或已停用，系统自动发送已阻断。请前往飞书设置核对账号、文件夹与群聊后重新保存，旧任务不会自动补发。',
+      actionLabel: '前往飞书设置',
+    }
+  }
+  if (info.status === 'self_needs_confirmation' || info.self_needs_confirmation === true) {
+    return {
+      kind: 'self_needs_confirmation',
+      title: '飞书同步待本人确认',
+      detail: '当前由工作区另一位有效主持人授权，原有自动同步仍可继续运行；如需由本人接管或调整目标，请前往飞书设置核对并保存（不会补发旧任务）。',
+      actionLabel: '查看飞书设置',
+    }
+  }
+  return null
+}
+
+/**
+ * Tab classification strictly on the normalized display state returned by
+ * `questionPresentation`. Pure `format.ts` classifiers keep raw legacy behavior,
+ * whereas UI tabs must never bypass `questionPresentation`.
+ */
+export function matchesQuestionTab(presentedState: string, tab: QuestionTabKey): boolean {
+  if (tab === 'all') return true
+  if (tab === 'action') return isActionableQuestion(presentedState)
+  if (tab === 'working') return isWorkingQuestion(presentedState)
+  return NORMALIZED_DONE_STATES.has(presentedState)
 }
 
 export function loaded(ctx: ReadScope, ref: TranscriptReference) {
@@ -48,6 +221,27 @@ export function issue(ctx: ReadScope | undefined, q: QuestionRecord, kind: Kind,
   return ''
 }
 
+export function validAnchorRef(
+  ctx: ReadScope | undefined,
+  q: QuestionRecord,
+): TranscriptReference | null {
+  const anchor = q.anchor_ref
+  if (!ctx || !anchor || q.meeting_id !== ctx.meetingId || q.basis_stale) return null
+  if (anchor.meeting_id !== undefined && anchor.meeting_id !== ctx.meetingId) return null
+  if (!positive(anchor.revision) || typeof anchor.segment_id !== 'string' || !anchor.segment_id.trim()) {
+    return null
+  }
+  const listed = q.source_refs?.some(
+    (r) =>
+      r.segment_id === anchor.segment_id &&
+      r.revision === anchor.revision &&
+      (r.meeting_id === undefined || r.meeting_id === ctx.meetingId),
+  )
+  if (!listed) return null
+  if (issue(ctx, q, 'source_refs', anchor) !== '') return null
+  return anchor
+}
+
 function matchesAttempt(q: QuestionRecord, data: Record<string, unknown>) {
   return (data.meeting_id === undefined || data.meeting_id === q.meeting_id) &&
     (data.question_id === undefined || data.question_id === q.id) &&
@@ -57,9 +251,67 @@ function matchesAttempt(q: QuestionRecord, data: Record<string, unknown>) {
     (data.question_generation === undefined || data.question_generation === q.generation)
 }
 
+function feishuPendingForQuestion(
+  ctx: ReadScope | undefined,
+  q: QuestionRecord,
+): { status: FeishuPendingStatus | undefined; jobs: FeishuPendingJob[]; hasPendingJob: boolean } {
+  const rawStatus = ctx?.feishuPendingStatus
+  if (rawStatus !== 'ok') {
+    return {
+      status: rawStatus === 'unknown' ? 'unknown' : undefined,
+      jobs: [],
+      hasPendingJob: false,
+    }
+  }
+  const byQuestion = ctx?.feishuPendingByQuestion
+  if (byQuestion !== undefined && (typeof byQuestion !== 'object' || byQuestion === null || Array.isArray(byQuestion))) {
+    return { status: 'unknown', jobs: [], hasPendingJob: false }
+  }
+  const rawList = byQuestion && q.id && Object.hasOwn(byQuestion, q.id) ? byQuestion[q.id] : undefined
+  if (rawList === undefined) {
+    return { status: 'ok', jobs: [], hasPendingJob: false }
+  }
+  if (!Array.isArray(rawList)) {
+    return { status: 'ok', jobs: [], hasPendingJob: true }
+  }
+  const jobs: FeishuPendingJob[] = []
+  let ambiguous = false
+  for (const job of rawList) {
+    if (
+      !job ||
+      typeof job !== 'object' ||
+      typeof job.job_id !== 'string' ||
+      !job.job_id.trim() ||
+      !positive(job.version) ||
+      !positive(job.generation)
+    ) {
+      ambiguous = true
+      continue
+    }
+    const validState = job.state === 'awaiting' || job.state === 'unknown'
+    if (job.version === q.version && job.generation === q.generation) {
+      if (validState) {
+        jobs.push(job)
+      } else {
+        ambiguous = true
+      }
+    } else if (
+      job.version > versionRank(q.version) ||
+      (job.version === versionRank(q.version) && job.generation > versionRank(q.generation))
+    ) {
+      ambiguous = true
+    }
+  }
+  return {
+    status: 'ok',
+    jobs,
+    hasPendingJob: jobs.length > 0 || ambiguous,
+  }
+}
+
 // A retry advances generation but retains both result and artifact_id. Never
 // authorize individual fields independently, or mix payloads from two attempts.
-export function questionPresentation(ctx: ReadScope | undefined, q: QuestionRecord) {
+export function questionPresentation(ctx: ReadScope | undefined, q: QuestionRecord): PresentedQuestion {
   const pending = !!ctx?.awaitingRefresh?.(q.id)
   const readable = !!ctx?.available && ctx.current(ctx.meetingId, ctx.authGeneration)
   const sameMeeting = readable && !!ctx.meetingId && q.meeting_id === ctx.meetingId && !!q.id &&
@@ -101,17 +353,134 @@ export function questionPresentation(ctx: ReadScope | undefined, q: QuestionReco
   }
   const state = pending ? 'outcome_unknown' : invalid && terminal ? 'needs_review' :
     (terminal && !answer) || ['answered', 'done'].includes(q.state) ? 'outcome_unknown' : q.state
+  const feishu = feishuPendingForQuestion(ctx, q)
+  const canCollapse =
+    sameMeeting &&
+    !pending &&
+    !invalid &&
+    !q.basis_stale &&
+    q.origin === 'coordinator' &&
+    q.request_kind === 'inferred' &&
+    q.initial_request_kind === 'inferred' &&
+    q.manual_requested === false &&
+    q.priority === 0 &&
+    COLLAPSIBLE_STATES.has(state) &&
+    !q.feishu_review_required &&
+    feishu.status === 'ok' &&
+    !feishu.hasPendingJob
   return {
-    answer, pending, readable: sameMeeting, state, invalid, progress,
+    answer,
+    pending,
+    readable: sameMeeting,
+    state,
+    invalid,
+    progress,
     shortAnswer: answer?.brief?.short_answer ?? answer?.short_answer,
     evidenceStatus: q.state === 'insufficient' ? undefined : answer?.evidence_status,
+    feishuPendingStatus: feishu.status,
+    feishuPendingJobs: feishu.jobs,
+    hasPendingJob: feishu.hasPendingJob,
+    canCollapse,
   }
+}
+
+export function buildQuestionQueueView(
+  ctx: ReadScope | undefined,
+  questions: QuestionRecord[],
+  filter: QuestionTabKey,
+): QuestionQueueView {
+  const current = selectCurrentQuestions(questions)
+  const allRows: PresentedQuestionRow[] = current.map((q) => ({ q, ...questionPresentation(ctx, q) }))
+  const counts = {
+    all: allRows.length,
+    action: allRows.filter((row) => matchesQuestionTab(row.state, 'action')).length,
+    working: allRows.filter((row) => matchesQuestionTab(row.state, 'working')).length,
+    done: allRows.filter((row) => matchesQuestionTab(row.state, 'done')).length,
+  }
+  const filtered = allRows.filter((row) => matchesQuestionTab(row.state, filter))
+  const visible: PresentedQuestionRow[] = []
+  const collapsed: PresentedQuestionRow[] = []
+  let collapsedFailedCount = 0
+  let collapsedNeedsQueryCount = 0
+  let collapsedWorkingCount = 0
+  let collapsedDoneCount = 0
+  for (const row of filtered) {
+    if (row.canCollapse) {
+      collapsed.push(row)
+      if (row.state === 'failed') collapsedFailedCount += 1
+      if (row.state === 'needs_query') collapsedNeedsQueryCount += 1
+      if (matchesQuestionTab(row.state, 'working')) collapsedWorkingCount += 1
+      if (matchesQuestionTab(row.state, 'done')) collapsedDoneCount += 1
+    } else {
+      visible.push(row)
+    }
+  }
+  return {
+    allRows,
+    counts,
+    filtered,
+    visible,
+    collapsed,
+    collapsedFailedCount,
+    collapsedNeedsQueryCount,
+    collapsedWorkingCount,
+    collapsedDoneCount,
+  }
+}
+
+export interface AutoExpandTriggers {
+  sel: string
+  search: string
+}
+
+export function computeAutoExpandTriggers(
+  scopeKey: string,
+  rows: PresentedQuestionRow[],
+  selectedQuestionId: string | null,
+  trimmedSearch: string,
+): AutoExpandTriggers {
+  const sel =
+    selectedQuestionId && rows.some((row) => row.q.id === selectedQuestionId)
+      ? `${scopeKey}:sel:${selectedQuestionId}`
+      : ''
+  const searchHits = trimmedSearch
+    ? rows
+        .filter((row) => matchesQuestionSearchNeedle(row, trimmedSearch))
+        .map((row) => row.q.id)
+        .join(',')
+    : ''
+  const search = searchHits ? `${scopeKey}:q:${trimmedSearch}:${searchHits}` : ''
+  return { sel, search }
+}
+
+export function isAutoExpandActive(
+  triggers: AutoExpandTriggers,
+  dismissed: AutoExpandTriggers | undefined,
+): boolean {
+  return (
+    (triggers.sel !== '' && dismissed?.sel !== triggers.sel) ||
+    (triggers.search !== '' && dismissed?.search !== triggers.search)
+  )
+}
+
+export function matchesQuestionSearchNeedle(row: PresentedQuestionRow, rawQuery: string): boolean {
+  const needle = rawQuery.trim().toLowerCase()
+  if (!needle) return false
+  if (row.q.title?.toLowerCase().includes(needle)) return true
+  if (row.shortAnswer?.toLowerCase().includes(needle)) return true
+  return false
 }
 
 // Search pages identify candidate IDs only: titles and badges can change
 // independently while the popover or the full search panel is open.
 export function projectMeetingSearch(ctx: ReadScope, page: MeetingSearchResult, query: string, cards: QuestionRecord[]) {
-  const candidates = new Map(cards.map(card => [card.id, card]))
+  const currentCards = selectCurrentQuestions(cards)
+  const candidates = new Map<string, QuestionRecord>()
+  for (const card of currentCards) {
+    if (card.meeting_id === ctx.meetingId || !candidates.has(card.id)) {
+      candidates.set(card.id, card)
+    }
+  }
   const questions: QuestionRecord[] = []
   const needle = query.trim().toLowerCase()
   for (const hit of page.questions) {
@@ -123,10 +492,133 @@ export function projectMeetingSearch(ctx: ReadScope, page: MeetingSearchResult, 
     const current = questionPresentation(ctx, card)
     if (!current.readable) continue
     candidates.delete(hit.id)
-    questions.push({ id: card.id, version: card.version, title: card.title, state: current.state })
+    questions.push({
+      id: card.id,
+      meeting_id: card.meeting_id,
+      version: card.version,
+      generation: card.generation,
+      title: card.title,
+      state: current.state,
+      anchor_ref: card.anchor_ref,
+      origin: card.origin,
+      request_kind: card.request_kind,
+      initial_request_kind: card.initial_request_kind,
+      manual_requested: card.manual_requested,
+      priority: card.priority,
+      feishu_review_required: card.feishu_review_required,
+    })
   }
   const remaining = Math.max(0, page.question_total - page.questions.length)
   return { ...page, questions, question_total: questions.length + remaining }
+}
+
+function questionTermTokens(q: QuestionRecord): Set<string> {
+  const combined = `${q.original_title ?? ''} ${q.title ?? ''}`.toLowerCase()
+  const tokens = new Set<string>()
+  for (const match of combined.matchAll(/[a-z0-9][a-z0-9._-]{1,}|[\u4e00-\u9fff]{2,}/g)) {
+    const token = match[0]
+    if (token.length >= 2) tokens.add(token)
+  }
+  return tokens
+}
+
+function hasSharedTerm(a: Set<string>, b: Set<string>): boolean {
+  for (const token of a) {
+    if (b.has(token)) return true
+    if (token.length >= 3) {
+      for (const other of b) {
+        if (other.length >= 3 && (token.includes(other) || other.includes(token))) return true
+      }
+    }
+  }
+  return false
+}
+
+/**
+ * Find non-cancelled sibling questions from the same discussion span so users
+ * who corrected a misheard model/term on one card can review or recheck related
+ * cards without auto-deleting any question.
+ */
+export function findRelatedDiscussionQuestions(
+  questions: QuestionRecord[],
+  target: QuestionRecord | null | undefined,
+  segments: TranscriptSegment[] = [],
+): QuestionRecord[] {
+  if (!target?.id || !target.meeting_id) return []
+  const current = selectCurrentQuestions(questions)
+  const targetSegIds = new Set((target.source_refs ?? []).map((r) => r.segment_id).filter(Boolean))
+  const segIndexById = new Map<string, number>()
+  for (let i = 0; i < segments.length; i++) {
+    const sid = segments[i]?.segment_id
+    if (sid) segIndexById.set(sid, i)
+  }
+  const targetIndices = [...targetSegIds]
+    .map((id) => segIndexById.get(id))
+    .filter((idx): idx is number => idx !== undefined)
+  const targetTokens = questionTermTokens(target)
+  const targetCreated = typeof target.created_at === 'number' ? target.created_at : null
+
+  const scored: Array<{ q: QuestionRecord; priority: number; distance: number }> = []
+  for (const q of current) {
+    if (q.id === target.id || q.meeting_id !== target.meeting_id) continue
+    if (q.state === 'cancelled' || q.state === 'superseded') continue
+    const qSegIds = (q.source_refs ?? []).map((r) => r.segment_id).filter(Boolean)
+    const sharesSegment = qSegIds.some((id) => targetSegIds.has(id))
+    let nearSegments = false
+    if (!sharesSegment && targetIndices.length > 0) {
+      for (const sid of qSegIds) {
+        const idx = segIndexById.get(sid)
+        if (idx !== undefined && targetIndices.some((tIdx) => Math.abs(tIdx - idx) <= 5)) {
+          nearSegments = true
+          break
+        }
+      }
+    }
+    const timeDelta =
+      targetCreated !== null && typeof q.created_at === 'number'
+        ? Math.abs(q.created_at - targetCreated)
+        : Number.POSITIVE_INFINITY
+    const closeInTime = timeDelta <= 90
+    const sharesTerm = hasSharedTerm(targetTokens, questionTermTokens(q))
+    if (!sharesSegment && !(nearSegments && (closeInTime || sharesTerm)) && !(closeInTime && sharesTerm)) {
+      continue
+    }
+    const needsAttention = ['insufficient', 'needs_query', 'failed'].includes(q.state)
+    const priority = (needsAttention ? 0 : 1) * 10 + (sharesSegment ? 0 : nearSegments ? 1 : 2)
+    scored.push({ q, priority, distance: Number.isFinite(timeDelta) ? timeDelta : 9999 })
+  }
+  scored.sort((a, b) => a.priority - b.priority || a.distance - b.distance)
+  return scored.slice(0, 3).map((item) => item.q)
+}
+
+export function hasActiveSummaryTermCorrection(
+  question: Pick<
+    QuestionRecord,
+    'state' | 'version' | 'basis_stale' | 'source_refs' | 'summary_term_correction'
+  > | null | undefined,
+  normalizedState?: string,
+): boolean {
+  if (!question) return false
+  const effectiveState = normalizedState ?? question.state
+  if (effectiveState === 'cancelled' || effectiveState === 'superseded') return false
+  if (question.basis_stale) return false
+  if (!Array.isArray(question.source_refs) || question.source_refs.length === 0) return false
+  const tc = question.summary_term_correction
+  return Boolean(
+    tc &&
+      tc.enabled === true &&
+      typeof tc.version === 'number' &&
+      tc.version === question.version,
+  )
+}
+
+export function countOtherActiveSummaryTermCorrections(
+  questions: readonly QuestionRecord[],
+  excludeQuestionId?: string | null,
+): number {
+  return questions.filter(
+    (item) => item.id !== excludeQuestionId && hasActiveSummaryTermCorrection(item),
+  ).length
 }
 
 // Scope the whole reader, including pending responses and focus handles. Revisions

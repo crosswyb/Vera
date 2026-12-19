@@ -24,7 +24,15 @@ import {
   GlassDropdownMenuTrigger,
 } from '../liquid-glass/glass-dropdown-menu'
 import { TranscriptPane } from './TranscriptPane'
-import { projectMeetingSearch } from './questionPresentation'
+import {
+  loaded,
+  matchesQuestionTab,
+  projectMeetingSearch,
+  questionPresentation,
+  selectCurrentQuestionById,
+  selectCurrentQuestions,
+  validAnchorRef,
+} from './questionPresentation'
 import { MeetingSearchPane, type SearchFilterKind } from './MeetingSearchPane'
 import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
@@ -292,6 +300,8 @@ export interface MeetingViewProps {
   onOpenMicrophoneSettings?: () => void
   onOpenSystemAudioSettings?: () => void
   onOpenSettings: () => void
+  onOpenFeishuSettings?: () => void
+  onFocusSegmentOnly?: (segmentId: string) => void
   onOpenFilePreview: (kind: 'transcript' | 'summary') => Promise<void>
   onCloseFilePreview: () => void
   onDownloadTranscript: () => Promise<void>
@@ -419,7 +429,8 @@ export function MeetingView(props: MeetingViewProps) {
           ? '继续收听'
           : '开始收听'
   const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
-  const selectedQuestion = questions.find((q) => q.id === selectedQuestionId) ?? null
+  const currentQuestions = selectCurrentQuestions(questions)
+  const selectedQuestion = selectCurrentQuestionById(currentQuestions, selectedQuestionId, meeting.id)
   const selectedDoc: DocumentRecord | null = selectedQuestion?.artifact_id
     ? documents.find(d => d.id === selectedQuestion.artifact_id && d.meeting_id === meeting.id &&
         d.question_id === selectedQuestion.id && d.question_version === selectedQuestion.version) ?? null
@@ -429,6 +440,8 @@ export function MeetingView(props: MeetingViewProps) {
     authGeneration: props.authGeneration, current: props.evidenceCurrent,
     accessDenied: props.onEvidenceDenied, awaitingRefresh: props.awaitingRefresh,
     available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
+    feishuPendingStatus: snapshot.feishu_pending_status,
+    feishuPendingByQuestion: snapshot.feishu_pending_by_question,
     revealTranscript: () => {
       props.onFollowLatestChange(false)
       props.onClearFocusedSegment?.()
@@ -1298,7 +1311,7 @@ export function MeetingView(props: MeetingViewProps) {
             { value: 'transcript' as MeetingTabKey, label: `实时转写 ${snapshot.segment_count ?? segments.length}` },
             { value: 'summary' as MeetingTabKey, label: '会议纪要' },
             ...(layout === 'a'
-              ? [{ value: 'questions' as MeetingTabKey, label: `查证问题 ${questions.length}` }]
+              ? [{ value: 'questions' as MeetingTabKey, label: `查证问题 ${currentQuestions.length}` }]
               : []),
             { value: 'files' as MeetingTabKey, label: '会议文件' },
           ]}
@@ -1356,14 +1369,28 @@ export function MeetingView(props: MeetingViewProps) {
               query={searchQuery}
               filter={searchFilter}
               result={searchResult && evidenceContext
-                ? projectMeetingSearch(evidenceContext, searchResult, searchQuery, questions)
+                ? projectMeetingSearch(evidenceContext, searchResult, searchQuery, currentQuestions)
                 : null}
+              questions={currentQuestions}
+              evidenceContext={evidenceContext}
+              isOwner={isOwner}
               loading={searchLoading}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onSearchFilterChange}
               onLoadMore={props.onLoadMoreSearch}
               onSelectSegment={props.onLocateSegment}
               onSelectQuestion={(qid) => {
+                const target = selectCurrentQuestionById(currentQuestions, qid, meeting.id)
+                if (target && evidenceContext) {
+                  const presented = questionPresentation(evidenceContext, target)
+                  if (!matchesQuestionTab(presented.state, queueFilter)) {
+                    props.onQueueFilterChange('all')
+                  }
+                  const anchor = validAnchorRef(evidenceContext, target)
+                  if (anchor && loaded(evidenceContext, anchor)) {
+                    ;(props.onFocusSegmentOnly ?? props.onLocateSegment)(anchor.segment_id)
+                  }
+                }
                 props.onCloseFullSearch()
                 props.onSelectQuestion(qid)
               }}
@@ -1374,8 +1401,10 @@ export function MeetingView(props: MeetingViewProps) {
               meeting={meeting}
               effectiveTheme={effectiveTheme}
               segments={segments}
-              questions={questions}
+              questions={currentQuestions}
               evidenceContext={evidenceContext}
+              isOwner={isOwner}
+              searchQuery={searchQuery}
               hasMoreOlder={hasMoreOlder}
               showingOlderPage={showingOlderPage}
               loadingOlder={loadingOlder}
@@ -1502,15 +1531,25 @@ export function MeetingView(props: MeetingViewProps) {
             </div>
           ) : effectiveTab === 'questions' ? (
             <QuestionsPane
-              questions={questions}
+              questions={currentQuestions}
+              meetingId={meeting.id}
               evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
               filter={queueFilter}
               isEnded={isEnded}
+              isOwner={isOwner}
+              isListening={isListeningThis}
+              isStarting={isStartingThis}
+              isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+              isAudioFile={isAudioFileMeeting}
+              researchPaused={Boolean(meeting.research_paused)}
+              snapshotFailed={Boolean(props.snapshotFailed)}
+              searchQuery={searchQuery}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
               onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
               onAddQuestion={() => props.onOpenQuestionDialog()}
+              onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           ) : (
             <MeetingFilesPane
@@ -1545,15 +1584,25 @@ export function MeetingView(props: MeetingViewProps) {
         {layout === 'b' && (
           <div className="w-[26%] min-w-[296px] min-h-0 border-r border-[var(--line)]">
             <QuestionsPane
-              questions={questions}
+              questions={currentQuestions}
+              meetingId={meeting.id}
               evidenceContext={evidenceContext}
               selectedQuestionId={selectedQuestionId}
               filter={queueFilter}
               isEnded={isEnded}
+              isOwner={isOwner}
+              isListening={isListeningThis}
+              isStarting={isStartingThis}
+              isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+              isAudioFile={isAudioFileMeeting}
+              researchPaused={Boolean(meeting.research_paused)}
+              snapshotFailed={Boolean(props.snapshotFailed)}
+              searchQuery={searchQuery}
               effectiveTheme={effectiveTheme}
               onFilterChange={props.onQueueFilterChange}
               onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
               onAddQuestion={() => props.onOpenQuestionDialog()}
+              onOpenFeishuSettings={props.onOpenFeishuSettings}
             />
           </div>
         )}
@@ -1567,7 +1616,9 @@ export function MeetingView(props: MeetingViewProps) {
           <DossierPane
             key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
+            allQuestions={questions}
             meetingTitle={meeting.title}
+            meetingSummary={meeting.summary}
             document={selectedDoc}
             detailTab={detailTab}
             showBackButton={layout === 'a' && Boolean(selectedQuestion)}
@@ -1580,7 +1631,11 @@ export function MeetingView(props: MeetingViewProps) {
             }}
             onDetailTabChange={props.onDetailTabChange}
             evidenceContext={evidenceContext}
+            isOwner={isOwner}
             questionFeedback={props.questionFeedback}
+            onOpenFeishuSettings={props.onOpenFeishuSettings}
+            onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
+            onLocateSegment={props.onLocateSegment}
             onQuestionAction={props.onQuestionAction}
             onEditQuestion={(q) => props.onOpenQuestionDialog(undefined, q)}
             onSetPublicQuery={props.onOpenPublicQueryDialog}

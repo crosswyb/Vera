@@ -2,6 +2,7 @@
 
 import json
 import time
+from contextlib import nullcontext
 
 from live.store import encode, require
 
@@ -64,8 +65,8 @@ def expire(db):
     db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.expires_at')<=?", (RECEIPT, time.time()))
 
 
-def list_receipts(store, principal):
-    with store.read_transaction() as db:
+def list_receipts(store, principal, *, db=None):
+    with store.read_transaction() if db is None else nullcontext(db) as db:
         pid = principal['project_id']
         store._acl(db, principal, pid, {'owner'})
         rows = db.execute("""SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?

@@ -128,6 +128,7 @@ class EditQuestion(Contract):
     title: str = Field(min_length=1, max_length=300)
     public_query: str = Field(default="", max_length=128)
     web_search_requested: bool = False
+    apply_terms_to_summary: bool = False
 
 
 class QuestionAction(Contract):
@@ -306,9 +307,9 @@ class AnswerPoint(Contract):
     @model_validator(mode="after")
     def evidence_links(self):
         if any(index < 1 or index > 12 for index in self.claim_indices) or len(set(self.claim_indices)) != len(self.claim_indices):
-            raise ValueError("claim indices must be unique, one-based evidence references")
+            raise PydanticCustomError("invalid_claim_indices", "claim indices must be unique, one-based evidence references")
         if self.kind in {"fact", "source_claim"} and not self.claim_indices:
-            raise ValueError("factual key points require evidence references")
+            raise PydanticCustomError("factual_point_requires_claims", "factual key points require evidence references")
         return self
 
 

@@ -32,6 +32,7 @@ export interface SettingsViewProps {
   onTabChange: (tab: SettingsTabKey) => void
   onSettingsUpdated: (s: ServiceSettingsResponse) => void
   onReloadSettings: () => Promise<void>
+  onFeishuSettingsSaved?: () => void
   onThemePreferenceChange: (pref: ThemePreference) => void
   onLayoutPreferenceChange: (pref: LayoutPreference) => void
   onDensityPreferenceChange: (pref: DensityPreference) => void
@@ -266,7 +267,9 @@ export function SettingsView(props: SettingsViewProps) {
 
         {activeTab === 'output' && isOwner && <OutputSettingsTab api={api} isOwner={isOwner} />}
 
-        {activeTab === 'feishu' && isOwner && <FeishuSettingsTab api={api} />}
+        {activeTab === 'feishu' && isOwner && (
+          <FeishuSettingsTab api={api} onSettingsSaved={props.onFeishuSettingsSaved} />
+        )}
 
         {activeTab === 'general' && (
           <GeneralSettingsTab

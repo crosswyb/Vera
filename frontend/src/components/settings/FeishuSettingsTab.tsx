@@ -1,6 +1,12 @@
 import React, { useEffect, useState } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'
-import type { FeishuPending, FeishuPreview, FeishuSettingsPayload, FeishuStatusPayload } from '../../lib/types'
+import type {
+  FeishuConfirmationStatus,
+  FeishuPending,
+  FeishuPreview,
+  FeishuSettingsPayload,
+  FeishuStatusPayload,
+} from '../../lib/types'
 import { safeURL } from '../../lib/format'
 
 const receiptLabel = { unknown: '可能已发，结果待核对', received: '已获回执', stopped: '未发或已停止', failed: '发送失败' }
@@ -22,10 +28,31 @@ function accountScope(status: FeishuStatusPayload | null) {
   return status ? JSON.stringify([Boolean(status.authorized), status.user_name || '']) : null
 }
 
+function resolveFeishuSettingsConfirmation(
+  settings?: FeishuSettingsPayload['settings'],
+): FeishuConfirmationStatus {
+  if (!settings) return 'none'
+  const conf = settings.confirmation
+  if (conf && typeof conf === 'object') {
+    if (conf.status === 'system_cannot_send' || conf.system_cannot_send === true) {
+      return 'system_cannot_send'
+    }
+    if (conf.status === 'self_needs_confirmation' || conf.self_needs_confirmation === true) {
+      return 'self_needs_confirmation'
+    }
+    if (conf.status === 'none') {
+      return 'none'
+    }
+  }
+  return settings.needs_confirmation ? 'system_cannot_send' : 'none'
+}
+
 export function FeishuSettingsTab({
   api,
+  onSettingsSaved,
 }: {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  onSettingsSaved?: () => void
 }) {
   const [payload, setPayload] = useState<FeishuSettingsPayload | null>(null)
   const [status, setStatus] = useState<FeishuStatusPayload | null>(null)
@@ -46,7 +73,7 @@ export function FeishuSettingsTab({
   const draftConflict = dirty && (
     accountChanged || refreshUnverified ||
     draftBasis.settings.revision !== payload?.settings.revision ||
-    Boolean(draftBasis.settings.needs_confirmation) !== Boolean(payload?.settings.needs_confirmation) ||
+    resolveFeishuSettingsConfirmation(draftBasis.settings) !== resolveFeishuSettingsConfirmation(payload?.settings) ||
     draftBasis.account !== accountScope(status)
   )
   const markDirty = () => {
@@ -246,9 +273,12 @@ export function FeishuSettingsTab({
     }
   }
 
+  const confirmationState = resolveFeishuSettingsConfirmation(payload?.settings)
+  const needsConfirmation = confirmationState !== 'none'
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!payload || busy || draftConflict || (!dirty && !payload.settings.needs_confirmation) ||
+    if (!payload || busy || draftConflict || (!dirty && !needsConfirmation) ||
         (enabled && !status?.authorized)) return
     setBusy(true)
     try {
@@ -272,6 +302,7 @@ export function FeishuSettingsTab({
       resetReview()
       setOffset(0)
       setFeedback('飞书同步设置已保存。')
+      onSettingsSaved?.()
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '保存飞书设置失败')
     } finally {
@@ -311,8 +342,25 @@ export function FeishuSettingsTab({
     }
   }
 
-  const needsConfirmation = payload?.settings.needs_confirmation
   const pending = payload?.pending
+  const badgeTone =
+    confirmationState === 'system_cannot_send'
+      ? 'bg-[var(--danger-bg)] text-[var(--danger)]'
+      : confirmationState === 'self_needs_confirmation'
+        ? 'bg-[var(--warning-bg)] text-[var(--warning)]'
+        : payload?.settings.enabled
+          ? 'bg-[var(--success-bg)] text-[var(--success)]'
+          : 'bg-[var(--panel)] text-[var(--muted)]'
+  const badgeLabel =
+    confirmationState === 'self_needs_confirmation'
+      ? '待本人确认'
+      : confirmationState === 'system_cannot_send'
+        ? '待重新授权'
+        : payload?.settings.enabled
+          ? dirty
+            ? '已开启 · 未保存'
+            : '已开启'
+          : '未开启'
 
   return (
     <section
@@ -325,13 +373,11 @@ export function FeishuSettingsTab({
           <p className="text-[12.5px] text-[var(--muted)]">推断、来源不明或系统改过范围的查证结果，需逐条核对后才能发送。</p>
         </div>
         <span
-          className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${
-            payload?.settings.enabled && !needsConfirmation
-              ? 'bg-[var(--success-bg)] text-[var(--success)]'
-              : 'bg-[var(--panel)] text-[var(--muted)]'
-          }`}
+          id="feishu-status-badge"
+          data-confirmation-status={confirmationState}
+          className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium ${badgeTone}`}
         >
-          {needsConfirmation ? '待重新授权' : payload?.settings.enabled ? (dirty ? '已开启 · 未保存' : '已开启') : '未开启'}
+          {badgeLabel}
         </span>
       </div>
 
@@ -387,9 +433,24 @@ export function FeishuSettingsTab({
         </div>
       </div>
 
-      {needsConfirmation && (
-        <p role="status" className="text-[13px] text-[var(--warning)]">
-          旧设置未绑定当前主持人，自动同步已暂停。请核对账号、文件夹和群聊后重新保存，旧任务不会补发。
+      {confirmationState === 'self_needs_confirmation' && (
+        <p
+          id="feishu-confirmation-status"
+          data-confirmation-status="self_needs_confirmation"
+          role="status"
+          className="text-[13px] text-[var(--warning)]"
+        >
+          当前由工作区另一位有效主持人授权，原有自动同步仍可继续运行；如需以本人账号接管或调整配置，请核对后重新保存，旧任务不会补发。
+        </p>
+      )}
+      {confirmationState === 'system_cannot_send' && (
+        <p
+          id="feishu-confirmation-status"
+          data-confirmation-status="system_cannot_send"
+          role="status"
+          className="text-[13px] text-[var(--danger)]"
+        >
+          自动同步已暂停，请核对账号、文件夹和群聊后重新保存，旧任务不会补发。
         </p>
       )}
 

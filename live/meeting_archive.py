@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 from datetime import datetime
@@ -251,15 +252,157 @@ def _current_summary(meeting, segments):
     return digest(encode([summary["fingerprint"], result])), result
 
 
-def runtime_identity():
+_GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
+_BACKEND_REV_RE = re.compile(r"[0-9a-f]{40}(?:-dirty)?")
+_SUMMARY_REQUEST_PHASES = {"extract", "review", "overview"}
+MAX_SUMMARY_TERM_CORRECTIONS = 12
+
+
+def _bounded_term_diff_pair(from_title, confirmed_title, limit=120):
+    """Preserve the differing term and surrounding context within `limit` code points."""
+    src = (from_title or "").strip()
+    dst = (confirmed_title or "").strip()
+    if not src or not dst or src == dst:
+        return None
+    if len(src) <= limit and len(dst) <= limit:
+        return src, dst
+    min_len = min(len(src), len(dst))
+    prefix = 0
+    while prefix < min_len and src[prefix] == dst[prefix]:
+        prefix += 1
+    max_suffix = min_len - prefix
+    suffix = 0
+    while suffix < max_suffix and src[len(src) - 1 - suffix] == dst[len(dst) - 1 - suffix]:
+        suffix += 1
+    src_end = len(src) - suffix
+    dst_end = len(dst) - suffix
+
+    def _window(text, diff_start, diff_end):
+        if len(text) <= limit:
+            return text
+        diff_len = diff_end - diff_start
+        if diff_len >= limit:
+            lead = "…" if diff_start > 0 else ""
+            tail = "…" if diff_start + limit - len(lead) < len(text) else ""
+            budget = limit - len(lead) - len(tail)
+            return lead + text[diff_start:diff_start + budget] + tail
+        spare = limit - diff_len
+        ctx_left = min(diff_start, spare // 2)
+        ctx_right = min(len(text) - diff_end, spare - ctx_left)
+        ctx_left = min(diff_start, spare - ctx_right)
+        start = diff_start - ctx_left
+        end = diff_end + ctx_right
+        need_left = start > 0
+        need_right = end < len(text)
+        trim = int(need_left) + int(need_right)
+        if trim:
+            trim_left = min(ctx_left, trim)
+            start += trim_left
+            trim -= trim_left
+            if trim:
+                trim_right = min(ctx_right, trim)
+                end -= trim_right
+                trim -= trim_right
+            if trim:
+                end -= trim
+        return ("…" if need_left else "") + text[start:end] + ("…" if need_right else "")
+
+    bounded_src = _window(src, prefix, src_end)
+    bounded_dst = _window(dst, prefix, dst_end)
+    if not bounded_src or not bounded_dst or bounded_src == bounded_dst:
+        return None
+    return bounded_src[:limit], bounded_dst[:limit]
+
+
+def _resolve_git_revision(repo_root):
+    try:
+        dot_git = Path(repo_root) / ".git"
+        if dot_git.is_symlink():
+            return "未知"
+        if dot_git.is_file():
+            first_line = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+            if not first_line.startswith("gitdir:"):
+                return "未知"
+            git_dir = (dot_git.parent / first_line[7:].strip()).resolve()
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file() and not commondir_file.is_symlink():
+                common_rel = commondir_file.read_text(encoding="utf-8").strip()
+                common_dir = (git_dir / common_rel).resolve() if common_rel else git_dir
+            else:
+                common_dir = git_dir
+        elif dot_git.is_dir():
+            git_dir = common_dir = dot_git.resolve()
+        else:
+            return "未知"
+        head_file = git_dir / "HEAD"
+        if not head_file.is_file() or head_file.is_symlink():
+            return "未知"
+        head = head_file.read_text(encoding="utf-8").strip()
+        if _GIT_SHA_RE.fullmatch(head):
+            return head
+        if not head.startswith("ref:"):
+            return "未知"
+        ref_rel = head[4:].strip()
+        ref_parts = Path(ref_rel).parts
+        if not ref_rel.startswith("refs/") or ".." in ref_parts:
+            return "未知"
+        for base in (git_dir, common_dir):
+            ref_path = base / ref_rel
+            if ref_path.is_file() and not ref_path.is_symlink():
+                candidate = ref_path.read_text(encoding="utf-8").strip()
+                if _GIT_SHA_RE.fullmatch(candidate):
+                    return candidate
+        packed = common_dir / "packed-refs"
+        if packed.is_file() and not packed.is_symlink():
+            for raw_line in packed.read_text(encoding="utf-8").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or line.startswith("^"):
+                    continue
+                parts = line.split(None, 1)
+                if len(parts) == 2 and parts[1] == ref_rel and _GIT_SHA_RE.fullmatch(parts[0]):
+                    return parts[0]
+    except (OSError, UnicodeError, IndexError, ValueError):
+        return "未知"
+    return "未知"
+
+
+def _backend_revision(*, frozen=None, repo_root=None, bundle_root=None):
+    is_frozen = bool(getattr(sys, "frozen", False)) if frozen is None else bool(frozen)
+    if is_frozen:
+        if bundle_root is not None:
+            roots = (Path(bundle_root),)
+        else:
+            meipass = getattr(sys, "_MEIPASS", None)
+            exe_dir = Path(sys.executable).resolve().parent
+            roots = (Path(meipass), exe_dir) if meipass else (exe_dir,)
+        for base in roots:
+            manifest = base / "BACKEND_REVISION"
+            try:
+                if manifest.is_file() and not manifest.is_symlink():
+                    candidate = manifest.read_text(encoding="utf-8").strip()
+                    if _BACKEND_REV_RE.fullmatch(candidate):
+                        return candidate
+            except (OSError, UnicodeError):
+                continue
+        return "未知"
+    source_root = Path(repo_root) if repo_root is not None else Path(__file__).resolve().parents[1]
+    return _resolve_git_revision(source_root)
+
+
+def runtime_identity(*, include_backend=False):
     # DesktopHost supplies only fields from the running bundle, never the checkout.
     def field(key, pattern):
         value = os.environ.get("VERA_RUNTIME_" + key, "")
         return value if re.fullmatch(pattern, value) else "unknown"
 
-    return {"version": field("CFBundleShortVersionString", r"[0-9]{1,5}(?:\.[0-9]{1,5}){1,3}"),
-            "build": field("CFBundleVersion", r"[0-9]{1,10}"),
-            "source": field("ZSJHSourceRevision", r"[0-9a-f]{40}")}
+    identity = {"version": field("CFBundleShortVersionString", r"[0-9]{1,5}(?:\.[0-9]{1,5}){1,3}"),
+                "build": field("CFBundleVersion", r"[0-9]{1,10}"),
+                "source": field("ZSJHSourceRevision", r"[0-9a-f]{40}")}
+    if include_backend:
+        frozen = bool(getattr(sys, "frozen", False))
+        identity["backend_mode"] = "frozen" if frozen else "source"
+        identity["backend_revision"] = _backend_revision(frozen=frozen)
+    return identity
 
 
 def _grant_version(meeting):
@@ -354,6 +497,10 @@ class MeetingArchive(RecordingArchive):
         # Allowlist only. Do not copy request IDs, exception messages, inputs or grants.
         payload = {key: attempt.get(key, "unknown") for key in (
             "trigger", "input_epoch", "dispatch", "file_state", "accepted", "model", "sources", "request_no")}
+        if attempt.get("request_phase") in _SUMMARY_REQUEST_PHASES:
+            payload["request_phase"] = attempt["request_phase"]
+        if isinstance(attempt.get("is_correction"), bool):
+            payload["is_correction"] = attempt["is_correction"]
         payload.update(stage=stage, generation=summary.get("generation"),
                        visible_generation=summary.get("visible_generation"), runtime=runtime_identity())
         self._event(db, meeting, "summary.attempt", payload)
@@ -893,6 +1040,39 @@ class MeetingArchive(RecordingArchive):
         self._notify_work()
         return m
 
+    def _summary_term_corrections(self, db, meeting, segments):
+        """Full ordered set of owner-confirmed term corrections valid for this meeting."""
+        current = {s["id"]: s for s in segments}
+        term_corrections = []
+        questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
+        for question in questions:
+            if len(term_corrections) >= MAX_SUMMARY_TERM_CORRECTIONS:
+                break
+            if (question.get("project_id") != meeting["project_id"] or question.get("meeting_id") != meeting["id"]
+                    or question.get("basis_stale") or has_local_material(question)):
+                continue
+            term_corr = question.get("summary_term_correction")
+            if not (isinstance(term_corr, dict) and term_corr.get("enabled") is True
+                    and term_corr.get("version") == question.get("version")
+                    and question.get("state") not in {"cancelled", "superseded"}
+                    and _summary_refs_current(question.get("source_refs") or [], current)):
+                continue
+            bounded = _bounded_term_diff_pair(term_corr.get("from_title"), term_corr.get("confirmed_title"), limit=120)
+            if not bounded:
+                continue
+            bounded_from, bounded_confirmed = bounded
+            term_corrections.append({
+                "question_id": question["id"],
+                "version": question["version"],
+                "original_title": bounded_from,
+                "confirmed_title": bounded_confirmed,
+                "source_refs": [
+                    {"segment_id": r["segment_id"], "revision": r["revision"]}
+                    for r in question.get("source_refs") or []
+                ],
+            })
+        return term_corrections
+
     def _summary_card_hints(self, db, meeting, segments, selected=None):
         """Hints from this meeting only; freeze the exact inputs across requests."""
         current = {s["id"]: s for s in segments}
@@ -928,14 +1108,19 @@ class MeetingArchive(RecordingArchive):
                     contributed = True
             if contributed:
                 inputs[qid] = [question["version"], question["generation"]]
-        return {"verified_references": references, "follow_ups": follow_ups, "summary_card_inputs": inputs}
+        term_corrections = self._summary_term_corrections(db, meeting, segments)
+        return {"verified_references": references, "follow_ups": follow_ups,
+                "owner_term_corrections": term_corrections, "summary_card_inputs": inputs}
 
     def _summary_card_hints_current(self, db, meeting, work, segments):
+        if "owner_term_corrections" in work:
+            if self._summary_term_corrections(db, meeting, segments) != work.get("owner_term_corrections"):
+                return False
         selected = work.get("summary_card_inputs", {})
         if not selected:
             return True
         fresh = self._summary_card_hints(db, meeting, segments, selected)
-        return all(fresh[key] == work.get(key) for key in fresh)
+        return all(fresh[key] == work.get(key) for key in ("verified_references", "follow_ups", "summary_card_inputs"))
 
     def summary_work(self, principal):
         with self.store.read_transaction() as db:
@@ -976,15 +1161,28 @@ class MeetingArchive(RecordingArchive):
                         "preference_rules": [rule for rule in rules if rule["kind"] == "style"],
                         "summary_presentation": presentation}
                 if summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
+                    current_terms = self._summary_term_corrections(db, m, segments)
+                    prior_terms = summary.get("term_corrections") or []
+                    if current_terms != prior_terms:
+                        self._end_attempt(db, m, "failed", "context_changed", {
+                            "category": "request",
+                            "stage": "summarizing",
+                            "code": "summary_reference_changed",
+                            "message": "本场纪要术语更正已变更，请明确选择完整重新生成纪要。",
+                        })
+                        self._save(db, m)
+                        continue
                     work["overview_draft"] = summary["result"]  # For a local merge only.
                     work["summary_presentation"] = summary.get("presentation", {})
+                    work["owner_term_corrections"] = prior_terms
                 else:
                     work.update(self._summary_card_hints(db, m, segments))
                 self._save(db, m)
                 return work
         return None
 
-    def check_summary_work(self, principal, work, *, dispatch=None, model=None):
+    def check_summary_work(self, principal, work, *, dispatch=None, model=None,
+                           request_phase=None, is_correction=None):
         """Recheck immediately before every outbound summary request."""
         with self.store.transaction() as db:
             m = self._meeting(db, principal, work["meeting"]["id"], True)
@@ -1008,6 +1206,14 @@ class MeetingArchive(RecordingArchive):
                 if dispatch == "unknown":
                     attempt["request_no"] = attempt.get("request_no", 0) + 1
                     attempt["model"] = model if model in {"deepseek", "openai_compatible"} else "unknown"
+                    if request_phase in _SUMMARY_REQUEST_PHASES:
+                        attempt["request_phase"] = request_phase
+                    else:
+                        attempt.pop("request_phase", None)
+                    if isinstance(is_correction, bool):
+                        attempt["is_correction"] = is_correction
+                    else:
+                        attempt.pop("is_correction", None)
                 attempt["dispatch"] = dispatch
                 self._summary_event(db, m, "request")
                 self._save(db, m)
@@ -1050,6 +1256,10 @@ class MeetingArchive(RecordingArchive):
                                    latest_fingerprint=work["fingerprint"], basis_stale=False,
                                    visible_generation=summary["generation"], incomplete=False,
                                    overview_needs_review=needs_review, presentation=presentation)
+                    if applied_terms := work.get("owner_term_corrections"):
+                        summary["term_corrections"] = applied_terms
+                    else:
+                        summary.pop("term_corrections", None)
             if result is not None:
                 state = "completed"
             else:
@@ -1083,6 +1293,11 @@ class MeetingArchive(RecordingArchive):
                 require(regenerate or (old.get("overview_needs_review") and not old.get("basis_stale")
                                        and old.get("fingerprint") == fingerprint),
                         "请明确选择按最新转写重新生成", 409)
+                if not regenerate:
+                    current_terms = self._summary_term_corrections(db, m, segments)
+                    prior_terms = old.get("term_corrections") or []
+                    require(current_terms == prior_terms,
+                            "本场纪要术语更正已变更，请明确选择完整重新生成纪要", 409)
                 old.setdefault("visible_generation", old.get("generation"))
                 old["regenerate"] = regenerate
             else:
