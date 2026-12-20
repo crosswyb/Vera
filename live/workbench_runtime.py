@@ -2342,6 +2342,36 @@ class WorkbenchRuntime:
                     self.wb.check_claim_audit_work(actor, work, dispatch=dispatch)
 
             authorize()
+            if work.get("needs_scene_gate"):
+                gate_mode = "work"
+                matched_opt = None
+                try:
+                    sg_work = {
+                        "meeting": {**work["meeting"], "coordinator_cursor": 0},
+                        "segments": work["segments"],
+                        "cursor": max((int(s.get("event_seq") or 0) for s in work["segments"]), default=0),
+                        "lane": "post_meeting",
+                    }
+                    gate_decision, sg_options = service.scene_gate(
+                        sg_work,
+                        before_request=authorize,
+                        before_dispatch=lambda: authorize("unknown"),
+                    )
+                    if gate_decision.mode == "listen" and gate_decision.quote_id:
+                        matched_opt = next(
+                            (opt for opt in sg_options if opt["id"] == gate_decision.quote_id),
+                            None,
+                        )
+                        if matched_opt is not None:
+                            gate_mode = "listen"
+                except LiveError:
+                    raise
+                except Exception:
+                    gate_mode = "work"
+                    matched_opt = None
+                gate_state = self.wb.commit_post_meeting_scene_gate(actor, work, gate_mode, matched_opt)
+                if gate_state.get("mode") == "listen":
+                    return
             result = run_claim_audit_pipeline(
                 service,
                 work["segments"],

@@ -139,12 +139,22 @@ export function ClaimAuditPane({
     }
   }, [confirmReplaceOpen])
 
-  const state = doc?.state ?? meeting.claim_audit?.state ?? 'idle'
+  const state = meeting.claim_audit?.state ?? doc?.state ?? 'idle'
   const items = doc?.items ?? []
   const p0Items = items.filter((item) => item.tier === 'P0')
   const p1Items = items.filter((item) => item.tier === 'P1')
   const hasDisposedItems = items.some((item) => item.disposition !== 'open')
-  const basisStale = Boolean(doc?.basis_stale ?? meeting.claim_audit?.basis_stale)
+  const basisStale = Boolean(doc?.basis_stale || meeting.claim_audit?.basis_stale)
+  const snapshotDocGen =
+    meeting.claim_audit?.doc_generation ??
+    (meeting.claim_audit?.state === 'completed' ? meeting.claim_audit?.generation : undefined)
+  const docVersionBehind =
+    Boolean(doc) &&
+    typeof snapshotDocGen === 'number' &&
+    snapshotDocGen > 0 &&
+    (doc!.doc_generation ?? doc!.generation) !== snapshotDocGen
+  const docStaleUnsynced = Boolean(doc && meeting.claim_audit?.basis_stale && !doc.basis_stale)
+  const exportBlocked = Boolean(error) || loading || docVersionBehind || docStaleUnsynced
   const listenSkipped = state === 'idle' && meeting.scene_gate?.mode === 'listen'
   const bodyHasPrimaryRunCta =
     state === 'idle' ||
@@ -178,6 +188,10 @@ export function ClaimAuditPane({
 
   const handleCopyMarkdown = async () => {
     if (!doc) return
+    if (exportBlocked) {
+      onNotify?.('风险审校详情尚未刷新同步，请先重试读取后再复制')
+      return
+    }
     const md = formatClaimAuditMarkdown(meeting.title, doc)
     try {
       if (navigator.clipboard?.writeText) {
@@ -191,6 +205,10 @@ export function ClaimAuditPane({
 
   const handleExportMarkdown = () => {
     if (!doc) return
+    if (exportBlocked) {
+      onNotify?.('风险审校详情尚未刷新同步，请先重试读取后再导出')
+      return
+    }
     const md = formatClaimAuditMarkdown(meeting.title, doc)
     downloadMarkdownFile(sanitizeAuditFilename(meeting.title), md)
     onNotify?.('已导出风险审校 Markdown')
@@ -374,6 +392,8 @@ export function ClaimAuditPane({
               <>
                 <button
                   type="button"
+                  disabled={exportBlocked}
+                  title={exportBlocked ? '风险审校详情尚未刷新同步，请先重试读取后再复制' : undefined}
                   onClick={() => void handleCopyMarkdown()}
                   className="mac-btn-secondary !h-[28px] !px-2.5 text-[11.5px]"
                 >
@@ -382,6 +402,8 @@ export function ClaimAuditPane({
                 </button>
                 <button
                   type="button"
+                  disabled={exportBlocked}
+                  title={exportBlocked ? '风险审校详情尚未刷新同步，请先重试读取后再导出' : undefined}
                   onClick={handleExportMarkdown}
                   className="mac-btn-secondary !h-[28px] !px-2.5 text-[11.5px]"
                 >

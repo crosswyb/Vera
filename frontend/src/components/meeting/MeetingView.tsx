@@ -1494,8 +1494,12 @@ export function MeetingView(props: MeetingViewProps) {
                 meeting.claim_audit?.unresolved_p0_count ??
                 0
               const auditGen =
-                props.claimAuditDoc?.generation ?? meeting.claim_audit?.generation ?? 1
-              const auditState = props.claimAuditDoc?.state ?? meeting.claim_audit?.state ?? 'idle'
+                props.claimAuditDoc?.doc_generation ??
+                props.claimAuditDoc?.generation ??
+                meeting.claim_audit?.doc_generation ??
+                meeting.claim_audit?.generation ??
+                1
+              const auditState = meeting.claim_audit?.state ?? props.claimAuditDoc?.state ?? 'idle'
               const auditSubtitle =
                 auditState === 'completed'
                   ? '已审校 · 可逐条核对或转查证'

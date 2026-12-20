@@ -603,6 +603,408 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
         finally:
             runtime.close()
 
+    def test_failed_and_unknown_reruns_keep_old_cards_actionable_while_blocking_running_and_stale(self):
+        mid, seg_ids = self._create_real_meeting_with_utterances(count=2)
+        self.wb.control(self.owner, mid, "end")
+        self._seed_completed_audit(mid, seg_ids[0], route="internal", tier="P0")
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            m["summary"]["state"] = "completed"
+            m["claim_audit"]["doc_generation"] = 1
+            self.wb.store._put(db, "wb_meeting", mid, m)
+
+        # Start rerun gen=2 -> while pending/running, actions on old gen=1 must be rejected (409)
+        self.wb.run_claim_audit(self.owner, mid, confirm_replace=True)
+        resp_pending = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/action",
+            headers=self._hdr(self.owner_token),
+            json={"action": "ack", "expected_generation": 1},
+        )
+        self.assertEqual(resp_pending.status_code, 409)
+
+        work2 = self.wb.claim_audit_work(self.agent)
+        self.assertIsNotNone(work2)
+        self.assertEqual(work2["generation"], 2)
+        resp_running = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/action",
+            headers=self._hdr(self.owner_token),
+            json={"action": "ack", "expected_generation": 1},
+        )
+        self.assertEqual(resp_running.status_code, 409)
+
+        # Fail gen=2 -> old gen=1 doc remains intact and actionable with expected_generation=1
+        self.wb.finish_claim_audit(self.agent, work2, error="request_failed")
+        get_after_fail = self.client.get(
+            f"/live/v2/meetings/{mid}/claim-audit",
+            headers=self._hdr(self.owner_token),
+        )
+        self.assertEqual(get_after_fail.status_code, 200)
+        body = get_after_fail.get_json()
+        self.assertEqual(body["state"], "failed")
+        self.assertEqual(body["generation"], 1)
+        self.assertEqual(body["doc_generation"], 1)
+        self.assertEqual(body["run_generation"], 2)
+
+        # Wrong run generation (2) still rejected 409; valid doc generation (1) succeeds
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/action",
+                headers=self._hdr(self.owner_token),
+                json={"action": "ack", "expected_generation": 2},
+            ).status_code,
+            409,
+        )
+        resp_ack = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/action",
+            headers=self._hdr(self.owner_token),
+            json={"action": "ack", "expected_generation": 1},
+        )
+        self.assertEqual(resp_ack.status_code, 200)
+        self.assertEqual(resp_ack.get_json()["item"]["disposition"], "ack")
+
+        # Rerun gen=3 -> outcome_unknown -> dismiss & promote still succeed on doc_generation=1
+        self.wb.run_claim_audit(self.owner, mid, confirm_replace=True)
+        work3 = self.wb.claim_audit_work(self.agent)
+        self.wb.finish_claim_audit(self.agent, work3, error="outcome_unknown")
+        resp_dismiss = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/action",
+            headers=self._hdr(self.owner_token),
+            json={"action": "dismiss", "expected_generation": 1},
+        )
+        self.assertEqual(resp_dismiss.status_code, 200)
+        self.assertEqual(resp_dismiss.get_json()["item"]["disposition"], "dismissed")
+
+        # Transcript edit invalidates basis -> promote must still reject stale source ref (409)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="seg-1", revision=2, text="已更正的新原话内容"))
+        resp_stale_promote = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-01/promote",
+            headers=self._hdr(self.owner_token),
+            json={"expected_generation": 1, "title": "核对星桥网关压测"},
+        )
+        self.assertEqual(resp_stale_promote.status_code, 409)
+        self.assertEqual(resp_stale_promote.get_json().get("code"), "claim_audit_source_stale")
+
+        # Rerun gen=4 succeeds -> old doc_generation=1 rejected 409, new generation=4 succeeds
+        self.wb.run_claim_audit(self.owner, mid, confirm_replace=True)
+        work4 = self.wb.claim_audit_work(self.agent)
+        self.wb.finish_claim_audit(
+            self.agent,
+            work4,
+            result={
+                "truncated_scope_note": None,
+                "items": [{
+                    "id": "ca-new",
+                    "tier": "P0",
+                    "title": "新版审校条目",
+                    "impact": "影响上线判断",
+                    "route": "internal",
+                    "needed_evidence": "最新测试报告",
+                    "origins": ["open_claims"],
+                    "source_refs": [{"segment_id": seg_ids[0], "revision": 2}],
+                    "number_warnings": [],
+                    "disposition": "open",
+                    "promoted_question_id": None,
+                    "updated_at": time.time(),
+                }],
+            },
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/claim-audit/items/ca-new/action",
+                headers=self._hdr(self.owner_token),
+                json={"action": "ack", "expected_generation": 1},
+            ).status_code,
+            409,
+        )
+        resp_promote_new = self.client.post(
+            f"/live/v2/meetings/{mid}/claim-audit/items/ca-new/promote",
+            headers=self._hdr(self.owner_token),
+            json={"expected_generation": 4, "title": "核对新版审校条目"},
+        )
+        self.assertEqual(resp_promote_new.status_code, 201)
+
+    def test_discovery_and_adjudicate_missing_required_keys_trigger_repair_and_preserve_old_doc(self):
+        from live.provider_settings import ModelService
+        from live.workbench_runtime import TextModel
+
+        mid, seg_ids = self._create_real_meeting_with_utterances(count=2)
+        self.wb.control(self.owner, mid, "end")
+        self._seed_completed_audit(mid, seg_ids[0], route="internal", tier="P0")
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            m["summary"]["state"] = "completed"
+            m["claim_audit"]["doc_generation"] = 1
+            self.wb.store._put(db, "wb_meeting", mid, m)
+
+        # Branch A: missing items once -> triggers 1 repair call -> succeeds
+        model_repair = TextModel(None, ModelService())
+        responses_a = iter([
+            {"claims": [{"s": "S1", "title": "错键输出"}]},
+            {"items": [{
+                "s": "S1",
+                "related_s": [],
+                "severity": "high",
+                "object": "星桥网关",
+                "title": "星桥网关延迟口径缺少压测依据",
+                "impact": "影响性能承诺",
+                "route": "internal",
+                "needed_evidence": "压测报告",
+            }]},
+            {"items": []},
+            {"groups": [{
+                "primary": "C1",
+                "members": ["C1"],
+                "tier": "P0",
+                "title": "星桥网关延迟口径缺少压测依据",
+                "impact": "影响性能承诺",
+                "route": "internal",
+                "needed_evidence": "压测报告",
+            }], "dropped_ids": []},
+        ])
+        with patch.object(model_repair, "call", side_effect=lambda *a, **kw: next(responses_a)) as mocked_a:
+            res_a = run_claim_audit_pipeline(
+                model_repair,
+                [{"id": seg_ids[0], "revision": 1, "event_seq": 1, "text": "星桥网关对外宣称延迟低于十毫秒。"}],
+                meeting_id=mid,
+            )
+            self.assertEqual(mocked_a.call_count, 4)  # 1 fail + 1 repair + 1 gap + 1 stage3
+            self.assertEqual(len(res_a["items"]), 1)
+
+        # Branch B: missing items twice -> fails runtime _claim_audit and preserves Gen 1 old cards!
+        self.wb.run_claim_audit(self.owner, mid, confirm_replace=True)
+        work_b = self.wb.claim_audit_work(self.agent)
+        model_bad = TextModel(None, ModelService())
+        runtime = WorkbenchRuntime(self.wb, model=model_bad)
+        try:
+            with patch.object(model_bad, "call", return_value={"claims": [{"s": "S1"}]}) as mocked_b, \
+                 patch.object(runtime, "_check_meeting_client", return_value=None):
+                runtime._claim_audit(self.agent, work_b, model_bad)
+                self.assertEqual(mocked_b.call_count, 2)  # attempt 1 + 1 repair, then fails
+        finally:
+            runtime.close()
+
+        doc_after_bad = self.wb.get_claim_audit(self.owner, mid)
+        self.assertEqual(doc_after_bad["state"], "failed")
+        self.assertEqual(doc_after_bad["doc_generation"], 1)
+        self.assertEqual(len(doc_after_bad["items"]), 1)
+        self.assertEqual(doc_after_bad["items"][0]["id"], "ca-01")
+
+        # Branch C: explicit legal empty array {"items": []} completes with zero repair calls
+        model_empty = TextModel(None, ModelService())
+        with patch.object(model_empty, "call", return_value={"items": []}) as mocked_c:
+            res_c = run_claim_audit_pipeline(
+                model_empty,
+                [{"id": seg_ids[0], "revision": 1, "event_seq": 1, "text": "今天按既定计划推进。"}],
+                meeting_id=mid,
+            )
+            self.assertEqual(mocked_c.call_count, 2)
+            self.assertEqual(res_c["items"], [])
+
+        # Branch D: Stage 3 missing groups key twice raises instead of silently completing empty
+        model_bad_s3 = TextModel(None, ModelService())
+        s3_responses = iter([
+            {"items": [{
+                "s": "S1",
+                "related_s": [],
+                "severity": "high",
+                "object": "星桥网关",
+                "title": "星桥网关延迟缺少实测",
+                "impact": "影响上线判断",
+                "route": "internal",
+                "needed_evidence": "压测报告",
+            }]},
+            {"items": []},
+            {"wrong_key": []},
+            {"still_wrong": []},
+        ])
+        with patch.object(model_bad_s3, "call", side_effect=lambda *a, **kw: next(s3_responses)):
+            with self.assertRaises(ValueError):
+                run_claim_audit_pipeline(
+                    model_bad_s3,
+                    [{"id": seg_ids[0], "revision": 1, "event_seq": 1, "text": "星桥网关对外宣称延迟低于十毫秒。"}],
+                    meeting_id=mid,
+                )
+
+    def test_source_ref_cap_reserves_primary_anchors_before_related_segments(self):
+        from live.provider_settings import ModelService
+        from live.workbench_runtime import TextModel
+
+        segments = [
+            {"id": f"seg-{i}", "revision": 1, "event_seq": i, "text": f"背景铺垫第{i}段讨论常规安排。"}
+            for i in range(1, 13)
+        ] + [
+            {"id": "seg-13", "revision": 1, "event_seq": 13, "text": "核心承诺：星桥网关吞吐提升 45%，下周正式交付。"},
+            {"id": "seg-14", "revision": 1, "event_seq": 14, "text": "补充承诺：延迟同步下降 30%，待补齐压测记录。"},
+        ]
+
+        model = TextModel(None, ModelService())
+        responses = iter([
+            {"items": [
+                {
+                    "s": "S13",
+                    "related_s": [f"S{i}" for i in range(1, 13)],
+                    "severity": "high",
+                    "object": "星桥网关吞吐",
+                    "title": "星桥网关吞吐提升45%缺少压测依据",
+                    "impact": "误导容量评估",
+                    "route": "internal",
+                    "needed_evidence": "压测报告",
+                },
+                {
+                    "s": "S14",
+                    "related_s": [f"S{i}" for i in range(1, 13)],
+                    "severity": "high",
+                    "object": "星桥网关吞吐",
+                    "title": "星桥网关延迟下降30%缺少压测依据",
+                    "impact": "误导性能验收",
+                    "route": "internal",
+                    "needed_evidence": "压测报告",
+                },
+            ]},
+            {"items": []},
+            {"groups": [{
+                "primary": "C1",
+                "members": ["C1", "C2"],
+                "tier": "P0",
+                "title": "星桥网关吞吐提升45%且延迟下降30%缺少压测依据",
+                "impact": "误导上线性能验收",
+                "route": "internal",
+                "needed_evidence": "压测报告",
+            }], "dropped_ids": []},
+        ])
+        with patch.object(model, "call", side_effect=lambda *a, **kw: next(responses)):
+            res = run_claim_audit_pipeline(model, segments, meeting_id="m-cap")
+
+        self.assertEqual(len(res["items"]), 1)
+        item = res["items"][0]
+        ref_ids = [r["segment_id"] for r in item["source_refs"]]
+        self.assertEqual(len(ref_ids), 12)
+        self.assertIn("seg-13", ref_ids)
+        self.assertIn("seg-14", ref_ids)
+        # Chronological order preserved
+        self.assertEqual(ref_ids, sorted(ref_ids, key=lambda sid: int(sid.split("-")[1])))
+        self.assertEqual(item["number_warnings"], [])
+
+    def test_short_ended_meeting_runs_post_meeting_scene_gate_for_listen_work_and_failure(self):
+        from live.detection import quote_options
+        from live.provider_settings import ModelService
+        from live.workbench_runtime import TextModel
+
+        # Branch A: Short podcast ended immediately -> scene_gate decides listen -> skips auto audit, 0 audit calls!
+        mid_listen, _ = self._create_real_meeting_with_utterances(count=1)
+        self.wb.control(self.owner, mid_listen, "end")
+        # Ordinary coordinator_work must stay idle/paused on ended meeting
+        self.assertIsNone(self.wb.coordinator_work(self.agent))
+        with self.wb.store.transaction() as db:
+            ml = self.wb.store._get(db, "wb_meeting", mid_listen)
+            ml["summary"]["state"] = "completed"
+            self.wb.store._put(db, "wb_meeting", mid_listen, ml)
+
+        work_l = self.wb.claim_audit_work(self.agent)
+        self.assertIsNotNone(work_l)
+        self.assertTrue(work_l["needs_scene_gate"])
+        opts_l = quote_options(work_l["segments"], 0)
+        qid_l = opts_l[0]["id"]
+
+        model_l = TextModel(None, ModelService())
+        runtime_l = WorkbenchRuntime(self.wb, model=model_l)
+        try:
+            with patch.object(model_l, "call", return_value={"mode": "listen", "quote_id": qid_l}) as call_l, \
+                 patch.object(runtime_l, "_check_meeting_client", return_value=None):
+                runtime_l._claim_audit(self.agent, work_l, model_l)
+                self.assertEqual(call_l.call_count, 1)  # Only scene_gate ran; 0 claim audit calls!
+        finally:
+            runtime_l.close()
+
+        snap_l = self.wb.snapshot(self.owner, mid_listen)
+        self.assertEqual(snap_l["meeting"]["scene_gate"]["mode"], "listen")
+        self.assertIsNone(snap_l["meeting"].get("claim_audit"))
+        # Manual audit trigger afterwards bypasses scene_gate and works cleanly
+        self.wb.run_claim_audit(self.owner, mid_listen)
+        work_manual = self.wb.claim_audit_work(self.agent)
+        self.assertIsNotNone(work_manual)
+        self.assertFalse(work_manual["needs_scene_gate"])
+
+        # Branch B: Short work meeting ended immediately -> scene_gate decides work -> audit runs & completes
+        mid_work, _ = self._create_real_meeting_with_utterances(count=1)
+        self.wb.control(self.owner, mid_work, "end")
+        with self.wb.store.transaction() as db:
+            mw = self.wb.store._get(db, "wb_meeting", mid_work)
+            mw["summary"]["state"] = "completed"
+            self.wb.store._put(db, "wb_meeting", mid_work, mw)
+        work_w = self.wb.claim_audit_work(self.agent)
+        self.assertTrue(work_w["needs_scene_gate"])
+        model_w = TextModel(None, ModelService())
+        runtime_w = WorkbenchRuntime(self.wb, model=model_w)
+        responses_w = iter([
+            {"mode": "work", "quote_id": None},
+            {"items": []},
+            {"items": []},
+        ])
+        try:
+            with patch.object(model_w, "call", side_effect=lambda *a, **kw: next(responses_w)) as call_w, \
+                 patch.object(runtime_w, "_check_meeting_client", return_value=None):
+                runtime_w._claim_audit(self.agent, work_w, model_w)
+                self.assertEqual(call_w.call_count, 3)  # scene_gate + open + gap
+        finally:
+            runtime_w.close()
+        snap_w = self.wb.snapshot(self.owner, mid_work)
+        self.assertEqual(snap_w["meeting"]["scene_gate"]["mode"], "work")
+        self.assertEqual(snap_w["meeting"]["claim_audit"]["state"], "completed")
+
+        # Branch C: Short meeting where scene_gate fails -> fail-open to work -> audit completes
+        mid_err, _ = self._create_real_meeting_with_utterances(count=1)
+        self.wb.control(self.owner, mid_err, "end")
+        with self.wb.store.transaction() as db:
+            me = self.wb.store._get(db, "wb_meeting", mid_err)
+            me["summary"]["state"] = "completed"
+            self.wb.store._put(db, "wb_meeting", mid_err, me)
+        work_e = self.wb.claim_audit_work(self.agent)
+        model_e = TextModel(None, ModelService())
+        runtime_e = WorkbenchRuntime(self.wb, model=model_e)
+        responses_e = iter([
+            {"items": []},
+            {"items": []},
+        ])
+        try:
+            with patch.object(model_e, "scene_gate", side_effect=RuntimeError("transient gate error")), \
+                 patch.object(model_e, "call", side_effect=lambda *a, **kw: next(responses_e)), \
+                 patch.object(runtime_e, "_check_meeting_client", return_value=None):
+                runtime_e._claim_audit(self.agent, work_e, model_e)
+        finally:
+            runtime_e.close()
+        snap_e = self.wb.snapshot(self.owner, mid_err)
+        self.assertEqual(snap_e["meeting"]["scene_gate"]["mode"], "work")
+        self.assertEqual(snap_e["meeting"]["claim_audit"]["state"], "completed")
+
+    def test_listen_mode_explicit_delegation_accepts_punctuation_and_delivers_batch(self):
+        from live.claim_audit import is_explicit_delegation_text
+
+        for positive in (
+            "Vera，查一下这个标准的实施日期。",
+            "Vera，核实这个数据。",
+            "Vera, 核对一下最新政策。",
+            "维拉：请帮我确认一下这个规格。",
+            "助手，搜一下官方文档。",
+        ):
+            self.assertTrue(is_explicit_delegation_text(positive), f"should match: {positive}")
+
+        for negative in (
+            "小李，帮我发到群里并核对一下附件。",
+            "上次老板让我核实过那个数。",
+            "周老师，您觉得过去十年制造业有哪些变化？",
+        ):
+            self.assertFalse(is_explicit_delegation_text(negative), f"should reject: {negative}")
+
+        # End-to-end coordinator_work in listen mode delivers punctuated delegation batch
+        self.wb.capabilities["debounce_seconds"] = 0
+        mid, _ = self._create_real_meeting_with_utterances(count=1, listen=True)
+        self.wb.utterance(self.owner, mid, Utterance(segment_id="seg-del", text="Vera，查一下这个标准的实施日期。"))
+        work = self.wb.coordinator_work(self.agent)
+        self.assertIsNotNone(work)
+        self.assertTrue(work["listen_delegation_only"])
+        self.assertTrue(any("实施日期" in s["text"] for s in work["segments"]))
+
 
 if __name__ == "__main__":
     unittest.main()

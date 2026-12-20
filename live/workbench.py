@@ -3375,7 +3375,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if not (summary.get("result") or summary.get("has_result")):
                         from live.meeting_archive import final_segments, render_summary
                         self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status="outcome_unknown"), "03-会议纪要-状态")
-                if m.get("claim_audit", {}).get("state") == "running":
+                if (m.get("claim_audit") or {}).get("state") == "running":
                     audit = m["claim_audit"]
                     audit.update(
                         state="outcome_unknown",
@@ -4421,14 +4421,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return False
         if not self._summary_allowed(db, m):
             return False
-        self._queue_claim_audit(db, m, fingerprint)
+        self._queue_claim_audit(db, m, fingerprint, trigger="auto")
         return True
 
-    def _queue_claim_audit(self, db, m, fingerprint, *, owner=None):
+    def _queue_claim_audit(self, db, m, fingerprint, *, owner=None, trigger="manual"):
         old = m.get("claim_audit") or {}
+        existing_doc_gen = old.get("doc_generation")
+        if existing_doc_gen is None:
+            doc_row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, m["id"])).fetchone()
+            if doc_row:
+                existing_doc_gen = int(json.loads(doc_row[0]).get("generation", 0))
+            else:
+                existing_doc_gen = 0
         m["claim_audit"] = {
             "state": "pending",
             "generation": int(old.get("generation", 0)) + 1,
+            "doc_generation": int(existing_doc_gen),
+            "trigger": trigger,
             "fingerprint": old.get("fingerprint"),
             "target": fingerprint,
             "grant_version": _grant_version(m),
@@ -4515,11 +4524,28 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     code="claim_audit_confirm_replace_required",
                 )
             fingerprint = transcript_fingerprint(final_segments(self, db, m, include_disputed=False))
-            self._queue_claim_audit(db, m, fingerprint, owner=principal["id"])
+            self._queue_claim_audit(db, m, fingerprint, owner=principal["id"], trigger="manual")
             self._save(db, m)
             meta = dict(m["claim_audit"])
         self._notify_work()
         return meta
+
+    @staticmethod
+    def _validate_claim_audit_doc_generation(doc, audit, expected_generation):
+        require(
+            audit.get("state") not in {"pending", "running"},
+            "风险审校正在重新执行，请完成后再操作",
+            409,
+        )
+        doc_gen = doc.get("generation")
+        meta_doc_gen = audit.get("doc_generation")
+        require(
+            doc_gen == expected_generation
+            and (meta_doc_gen is None or meta_doc_gen == expected_generation)
+            and (audit.get("state") != "completed" or audit.get("generation") == expected_generation),
+            "风险审校结果已更新，请刷新后重试",
+            409,
+        )
 
     def claim_audit_item_action(self, principal, mid, item_id, action, expected_generation):
         require(action in {"ack", "dismiss"}, "不支持的审校处置动作", 400)
@@ -4531,8 +4557,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(row is not None, "风险审校结果不存在", 404)
             doc = json.loads(row[0])
             audit = m.get("claim_audit") or {}
-            require(doc.get("generation") == expected_generation and audit.get("generation") == expected_generation,
-                    "风险审校结果已更新，请刷新后重试", 409)
+            self._validate_claim_audit_doc_generation(doc, audit, expected_generation)
             target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
             require(target_item is not None, "审校条目不存在", 404)
             require(target_item.get("disposition") != "promoted", "已转为查证的条目不可修改处置状态", 409)
@@ -4557,8 +4582,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(row is not None, "风险审校结果不存在", 404)
             doc = json.loads(row[0])
             audit = m.get("claim_audit") or {}
-            require(doc.get("generation") == value.expected_generation and audit.get("generation") == value.expected_generation,
-                    "风险审校结果已更新，请刷新后重试", 409)
+            self._validate_claim_audit_doc_generation(doc, audit, value.expected_generation)
             target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
             require(target_item is not None, "审校条目不存在", 404)
 
@@ -4665,14 +4689,74 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 audit.update(state="running", lease_id=lease_id, updated_at=time.time())
                 self._event(db, m, "claim_audit.attempt", {"phase": "started"})
                 self._save(db, m)
+                needs_scene_gate = (
+                    bool(self.capabilities.get("scene_gate_enabled", False))
+                    and m.get("scene_gate") is None
+                    and m.get("mode") != "demo"
+                    and m.get("data_scope") != "synthetic"
+                    and audit.get("trigger", "auto") == "auto"
+                )
                 return {
                     "meeting": m,
                     "segments": segments,
                     "fingerprint": target,
                     "lease_id": lease_id,
                     "generation": audit["generation"],
+                    "needs_scene_gate": needs_scene_gate,
                 }
         return None
+
+    def commit_post_meeting_scene_gate(self, principal, work, mode, quote_option=None):
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, work["meeting"]["id"], True)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            audit = m.get("claim_audit") or {}
+            segments = final_segments(self, db, m, include_disputed=False)
+            require(
+                m["state"] == "ended"
+                and audit.get("state") == "running"
+                and audit.get("lease_id") == work["lease_id"]
+                and audit.get("target") == work["fingerprint"]
+                and transcript_fingerprint(segments) == work["fingerprint"],
+                "风险审校上下文已变化，忽略场景分流结果",
+                409,
+            )
+            if m.get("scene_gate") is None:
+                checked_seq = max((int(s.get("event_seq") or 0) for s in segments), default=0)
+                if mode == "listen" and isinstance(quote_option, dict) and quote_option.get("segment_id"):
+                    gate = {
+                        "mode": "listen",
+                        "segment_id": quote_option["segment_id"],
+                        "revision": int(quote_option["revision"]),
+                        "quote_id": quote_option["id"],
+                        "checked_event_seq": checked_seq,
+                        "silenced_from_event_seq": 0,
+                        "checked_at": time.time(),
+                    }
+                else:
+                    gate = {
+                        "mode": "work",
+                        "segment_id": None,
+                        "revision": None,
+                        "quote_id": None,
+                        "checked_event_seq": checked_seq,
+                        "silenced_from_event_seq": None,
+                        "checked_at": time.time(),
+                    }
+                m["scene_gate"] = gate
+                self._event(db, m, "scene_gate.decided", {"mode": gate["mode"]})
+            gate_state = dict(m["scene_gate"])
+            if gate_state.get("mode") == "listen" and audit.get("trigger", "auto") == "auto":
+                has_doc = db.execute("SELECT 1 FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, m["id"])).fetchone()
+                if not has_doc:
+                    m.pop("claim_audit", None)
+                else:
+                    audit.update(state="idle", updated_at=time.time(), error_details=None)
+                    for key in ("lease_id", "target", "grant_version", "requested_by"):
+                        audit.pop(key, None)
+                self._event(db, m, "claim_audit.skipped", {"reason": "scene_gate_listen"})
+            self._save(db, m)
+            return gate_state
 
     def check_claim_audit_work(self, principal, work, *, dispatch=None):
         ctx = self.store.transaction() if dispatch else self.store.read_transaction()
@@ -4739,6 +4823,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.store._put(db, CLAIM_AUDIT_RECORD, m["id"], doc)
                 audit.update(
                     state="completed",
+                    doc_generation=audit["generation"],
                     fingerprint=work["fingerprint"],
                     basis_stale=False,
                     p0_count=p0,

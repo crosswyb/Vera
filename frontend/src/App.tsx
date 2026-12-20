@@ -1129,16 +1129,21 @@ export function App() {
     if (questionDialogState.editing && !canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) {
       setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
     }
-    if (
-      questionDialogState.auditPromoteContext &&
-      (!authed ||
+    if (questionDialogState.auditPromoteContext) {
+      const snapAudit = activeSnapshot?.meeting.claim_audit
+      const activeDocGen = snapAudit ? (snapAudit.doc_generation ?? snapAudit.generation) : null
+      const auditRunning = snapAudit?.state === 'pending' || snapAudit?.state === 'running'
+      if (
+        !authed ||
         !isOwnerForAudit ||
-        !activeSnapshot?.meeting.claim_audit ||
+        !snapAudit ||
+        auditRunning ||
         questionDialogState.meetingId !== activeMeetingId ||
         route !== 'meeting' ||
-        activeSnapshot.meeting.claim_audit.generation !== questionDialogState.auditPromoteContext.generation)
-    ) {
-      setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
+        activeDocGen !== questionDialogState.auditPromoteContext.generation
+      ) {
+        setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
+      }
     }
     if (publicQueryTarget && !canActOnQuestion(activeMeetingId || '', publicQueryTarget)) setPublicQueryTarget(null)
   }, [
@@ -2626,7 +2631,15 @@ export function App() {
                     { method: 'POST', body: { confirm_replace: confirmReplace } },
                   )
                   setClaimAuditDoc((prev) =>
-                    prev && prev.meeting_id === activeMeetingId ? { ...prev, ...meta } : prev,
+                    prev && prev.meeting_id === activeMeetingId
+                      ? {
+                          ...prev,
+                          ...meta,
+                          generation: meta.doc_generation ?? prev.doc_generation ?? prev.generation,
+                          doc_generation: meta.doc_generation ?? prev.doc_generation ?? prev.generation,
+                          run_generation: meta.generation,
+                        }
+                      : prev,
                   )
                   notify('已提交会后风险审校')
                   await loadSnapshot(activeMeetingId, false)
@@ -2637,7 +2650,11 @@ export function App() {
               onClaimAuditItemAction={async (item, action) => {
                 if (!activeMeetingId) return
                 const gen =
-                  claimAuditDoc?.generation ?? activeSnapshot?.meeting.claim_audit?.generation ?? 1
+                  claimAuditDoc?.doc_generation ??
+                  claimAuditDoc?.generation ??
+                  activeSnapshot?.meeting.claim_audit?.doc_generation ??
+                  activeSnapshot?.meeting.claim_audit?.generation ??
+                  1
                 try {
                   const res = await api<{ item: ClaimAuditItem; claim_audit: ClaimAuditSummary }>(
                     `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit/items/${encodeURIComponent(item.id)}/action`,
@@ -2648,6 +2665,9 @@ export function App() {
                       ? {
                           ...prev,
                           ...res.claim_audit,
+                          generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                          doc_generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                          run_generation: res.claim_audit.generation,
                           items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
                         }
                       : prev,
@@ -3212,6 +3232,9 @@ export function App() {
                 ? {
                     ...prev,
                     ...res.claim_audit,
+                    generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                    doc_generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                    run_generation: res.claim_audit.generation,
                     items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
                   }
                 : prev,

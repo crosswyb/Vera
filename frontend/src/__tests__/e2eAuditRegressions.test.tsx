@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../App'
 import { ClaimAuditPane } from '../components/meeting/ClaimAuditPane'
 import { DossierPane } from '../components/meeting/DossierPane'
@@ -14,6 +14,7 @@ import type { ClaimAuditDocument, MeetingRecord, QuestionRecord } from '../lib/t
 
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
   window.sessionStorage.clear()
@@ -364,5 +365,264 @@ describe('E2E visual & ordering regression fixes', () => {
     const quoteEl = screen.getByText('合成关联原话摘录内容')
     expect(quoteEl.className).toContain('leading-[20px]')
     expect(quoteEl.parentElement?.className).toContain('pb-1.5')
+  })
+
+  it('shows basis_stale immediately, blocks stale export on detail 500, and recovers with fresh quote on retry', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    window.sessionStorage.setItem('wb_access', 'synthetic')
+    window.history.replaceState(null, '', '#meeting/m-reg?view=summary')
+
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    let phase: 'initial' | 'stale_fail' | 'recovered' = 'initial'
+    const baseMeeting = makeMeeting({
+      state: 'ended',
+      data_scope: 'real',
+      summary: { state: 'completed' },
+      claim_audit: {
+        state: 'completed',
+        generation: 1,
+        doc_generation: 1,
+        basis_stale: false,
+        p0_count: 1,
+        p1_count: 0,
+        unresolved_p0_count: 1,
+        updated_at: 1797750010,
+      },
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL) => {
+        const url = String(input)
+        if (url.endsWith('/home')) {
+          return Promise.resolve(Response.json({ member: { role: 'owner' }, meetings: [baseMeeting], materials: [] }))
+        }
+        if (url.includes('/meetings/m-reg/snapshot')) {
+          const isStale = phase !== 'initial'
+          return Promise.resolve(
+            Response.json({
+              meeting: {
+                ...baseMeeting,
+                claim_audit: {
+                  ...baseMeeting.claim_audit!,
+                  basis_stale: isStale,
+                  updated_at: isStale ? 1797750099 : 1797750010,
+                },
+              },
+              capabilities: { model_enabled: true, claim_audit_enabled: true },
+              segments: [{ id: 'f1', segment_id: 'f1', revision: isStale ? 2 : 1, event_seq: 4, source: 'file', text: isStale ? '更正后新原话二百毫秒' : '旧原话一百八十毫秒' }],
+              transcript_page: { has_more: false, next_before: null, revision_epoch: isStale ? 1 : 0 },
+              documents: [],
+              questions: [],
+              activity: [],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-reg/claim-audit')) {
+          if (phase === 'stale_fail') {
+            return Promise.resolve(new Response(JSON.stringify({ error: '服务器暂时不可用' }), { status: 500 }))
+          }
+          const recovered = phase === 'recovered'
+          return Promise.resolve(
+            Response.json({
+              meeting_id: 'm-reg',
+              state: 'completed',
+              generation: 1,
+              doc_generation: 1,
+              run_generation: 1,
+              basis_stale: recovered,
+              p0_count: 1,
+              p1_count: 0,
+              unresolved_p0_count: 1,
+              items: [{
+                id: 'ca-1',
+                tier: 'P0',
+                route: 'internal',
+                disposition: 'open',
+                origins: ['open_claims'],
+                title: '延迟压测口径冲突',
+                impact: '影响容量规划',
+                needed_evidence: '原始压测报告',
+                source_refs: [{
+                  segment_id: 'f1',
+                  revision: 1,
+                  audio_start_ms: 0,
+                  quote: recovered ? '更正后新原话二百毫秒' : '旧原话一百八十毫秒',
+                  segment_stale: recovered,
+                }],
+              }],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-reg/summary')) {
+          return Promise.resolve(Response.json({ content: '# 纪要正文' }))
+        }
+        return Promise.resolve(Response.json({}))
+      }),
+    )
+
+    render(<App />)
+    const switchGroup = await screen.findByLabelText('纪要与风险审校切换')
+    fireEvent.click(within(switchGroup).getByText(/风险审校/))
+    await screen.findByText('旧原话一百八十毫秒')
+
+    // Simulate transcript edit + detail refresh 500 on next snapshot poll
+    phase = 'stale_fail'
+    await vi.advanceTimersByTimeAsync(5200)
+
+    await screen.findByText('本场转写原话已更新，当前风险审校结果可能已过时。')
+    await screen.findByText(/读取风险审校失败/)
+    expect(screen.getByRole('button', { name: '复制 Markdown' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: '导出 Markdown' })).toBeDisabled()
+
+    // Recover detail endpoint and click Retry
+    phase = 'recovered'
+    fireEvent.click(screen.getByRole('button', { name: '重试读取' }))
+    await screen.findByText('更正后新原话二百毫秒')
+
+    const copyBtn = screen.getByRole('button', { name: '复制 Markdown' })
+    expect(copyBtn).not.toBeDisabled()
+    fireEvent.click(copyBtn)
+    await waitFor(() => expect(writeText).toHaveBeenCalledTimes(1))
+    expect(writeText.mock.calls[0][0]).toContain('更正后新原话二百毫秒')
+    expect(writeText.mock.calls[0][0]).toContain('（原话已更正）')
+    expect(writeText.mock.calls[0][0]).not.toContain('旧原话一百八十毫秒')
+  })
+
+  it('keeps old cards actionable and promote dialog open after a failed rerun using doc_generation', async () => {
+    window.sessionStorage.setItem('wb_access', 'synthetic')
+    window.history.replaceState(null, '', '#meeting/m-reg?view=summary')
+
+    const postedBodies: Array<{ url: string; body: Record<string, unknown> }> = []
+    const meeting = makeMeeting({
+      state: 'ended',
+      data_scope: 'real',
+      summary: { state: 'completed' },
+      claim_audit: {
+        state: 'failed',
+        generation: 2,
+        doc_generation: 1,
+        basis_stale: false,
+        p0_count: 1,
+        p1_count: 0,
+        unresolved_p0_count: 1,
+        updated_at: 1797750050,
+      },
+    })
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((input: string | URL, init?: RequestInit) => {
+        const url = String(input)
+        if (init?.method === 'POST' && init.body) {
+          postedBodies.push({ url, body: JSON.parse(String(init.body)) })
+        }
+        if (url.endsWith('/home')) {
+          return Promise.resolve(Response.json({ member: { role: 'owner' }, meetings: [meeting], materials: [] }))
+        }
+        if (url.includes('/meetings/m-reg/snapshot')) {
+          return Promise.resolve(
+            Response.json({
+              meeting,
+              capabilities: { model_enabled: true, claim_audit_enabled: true },
+              segments: [{ id: 'f1', segment_id: 'f1', revision: 1, event_seq: 4, source: 'file', text: '测试原话' }],
+              documents: [],
+              questions: [],
+              activity: [],
+            }),
+          )
+        }
+        if (url.includes('/claim-audit/items/ca-1/action')) {
+          return Promise.resolve(
+            Response.json({
+              item: {
+                id: 'ca-1',
+                tier: 'P0',
+                route: 'internal',
+                disposition: 'ack',
+                origins: ['open_claims'],
+                title: '旧版未处理高危卡',
+                impact: '影响判断',
+                needed_evidence: '原始记录',
+                source_refs: [{ segment_id: 'f1', revision: 1, quote: '测试原话' }],
+              },
+              claim_audit: meeting.claim_audit,
+            }),
+          )
+        }
+        if (url.includes('/claim-audit/items/ca-1/promote')) {
+          return Promise.resolve(
+            Response.json({
+              question: { id: 'q-promoted', title: '旧版未处理高危卡', state: 'queued', version: 1, generation: 1, source_refs: [] },
+              item: {
+                id: 'ca-1',
+                tier: 'P0',
+                route: 'internal',
+                disposition: 'promoted',
+                promoted_question_id: 'q-promoted',
+                origins: ['open_claims'],
+                title: '旧版未处理高危卡',
+                impact: '影响判断',
+                needed_evidence: '原始记录',
+                source_refs: [{ segment_id: 'f1', revision: 1, quote: '测试原话' }],
+              },
+              claim_audit: meeting.claim_audit,
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-reg/claim-audit')) {
+          return Promise.resolve(
+            Response.json({
+              meeting_id: 'm-reg',
+              state: 'failed',
+              generation: 1,
+              doc_generation: 1,
+              run_generation: 2,
+              basis_stale: false,
+              p0_count: 1,
+              p1_count: 0,
+              unresolved_p0_count: 1,
+              items: [{
+                id: 'ca-1',
+                tier: 'P0',
+                route: 'internal',
+                disposition: 'open',
+                origins: ['open_claims'],
+                title: '旧版未处理高危卡',
+                impact: '影响判断',
+                needed_evidence: '原始记录',
+                source_refs: [{ segment_id: 'f1', revision: 1, quote: '测试原话' }],
+              }],
+            }),
+          )
+        }
+        if (url.includes('/meetings/m-reg/summary')) {
+          return Promise.resolve(Response.json({ content: '# 纪要正文' }))
+        }
+        return Promise.resolve(Response.json({}))
+      }),
+    )
+
+    render(<App />)
+    const switchGroup = await screen.findByLabelText('纪要与风险审校切换')
+    fireEvent.click(within(switchGroup).getByText(/风险审校/))
+    await screen.findByText('旧版未处理高危卡')
+
+    // Ack sends doc_generation=1 (NOT run_generation=2)
+    fireEvent.click(screen.getByRole('button', { name: '已核对' }))
+    await waitFor(() => expect(postedBodies.some((p) => p.url.includes('/action'))).toBe(true))
+    expect(postedBodies.find((p) => p.url.includes('/action'))?.body.expected_generation).toBe(1)
+
+    // Promote dialog stays open (not auto-closed by generation=2 vs doc_generation=1) and submits expected_generation=1
+    fireEvent.click(screen.getByRole('button', { name: '转为查证' }))
+    const confirmBtn = await screen.findByRole('button', { name: '确认转为查证' })
+    fireEvent.click(confirmBtn)
+    await waitFor(() => expect(postedBodies.some((p) => p.url.includes('/promote'))).toBe(true))
+    expect(postedBodies.find((p) => p.url.includes('/promote'))?.body.expected_generation).toBe(1)
   })
 })

@@ -46,9 +46,12 @@ LISTEN_DELEGATION_ONLY_INSTRUCTION = (
     "对主持人向嘉宾的提问、嘉宾个人经历、转述他人过去的要求、节目背景事实及同事发文件/发群/拉日程/写纪要，一律忽略不建题，无真实委托时返回 {\"actions\":[]}。"
 )
 
+_DELEGATION_SEP = r"[\s,，:：、!！]*"
+
 _EXPLICIT_DELEGATION_RE = re.compile(
-    r"(?:vera|维拉|助手|小助手|帮我|帮忙|麻烦你|请你|你帮我)\s*(?:去|立即|马上|现在)?\s*(?:查一下|查一查|查证|核实|核对|确认一下|搜一下|检索一下|验证一下)"
-    r"|(?:帮我|帮忙|请你)\s*(?:查|搜|核实|核对|验证|查证)[^，。！？?!]{1,24}(?:一下|下|标准|编号|日期|政策|规格|价格|真假|原文|出处)"
+    rf"(?:vera|维拉|助手|小助手|帮我|帮忙|麻烦你|请你|你帮我){_DELEGATION_SEP}(?:帮我|帮忙|麻烦你|请你|请|去|立即|马上|现在)?\s*(?:查一下|查一查|查证|核实|核对|确认一下|搜一下|检索一下|验证一下)"
+    rf"|(?:vera|维拉|助手|小助手){_DELEGATION_SEP}(?:帮我|帮忙|麻烦你|请你|请)?\s*(?:查|搜|核实|核对|验证|查证)[^，。！？?!]{{1,24}}(?:一下|下|标准|编号|日期|政策|规格|价格|真假|原文|出处|数据|资料|来源)"
+    rf"|(?:帮我|帮忙|请你){_DELEGATION_SEP}(?:查|搜|核实|核对|验证|查证)[^，。！？?!]{{1,24}}(?:一下|下|标准|编号|日期|政策|规格|价格|真假|原文|出处)"
     r"|(?:查证一下|核实一下|确认一下)[^，。！？?!]{1,20}(?:标准|编号|实施日期|发布日期|政策|原文|官方|规格)",
     re.IGNORECASE,
 )
@@ -155,7 +158,7 @@ class AuditCandidate(BaseModel):
 
 class AuditDiscoveryOutput(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    items: list[AuditCandidate] = Field(default_factory=list, max_length=24)
+    items: list[AuditCandidate] = Field(..., max_length=24)
 
 
 class AuditGroup(BaseModel):
@@ -172,7 +175,7 @@ class AuditGroup(BaseModel):
 
 class AuditAdjudicateOutput(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    groups: list[AuditGroup] = Field(default_factory=list, max_length=32)
+    groups: list[AuditGroup] = Field(..., max_length=32)
     dropped_ids: list[str] = Field(default_factory=list, max_length=80)
 
     @field_validator("dropped_ids", mode="before")
@@ -834,17 +837,28 @@ def run_claim_audit_pipeline(
             tier = group.tier if (len(subclusters) == 1 or has_high) else "P1"
 
             origins: list[str] = []
-            seg_sids: list[str] = []
+            primary_sids: list[str] = []
+            related_sids: list[str] = []
             for m in sub:
                 for orig in cand_map[m].get("origins", [cand_map[m]["origin"]]):
                     if orig not in origins:
                         origins.append(orig)
-                for sid in [cand_map[m]["s"], *cand_map[m].get("related_s", [])]:
-                    if sid in s_to_seg and sid not in seg_sids:
-                        seg_sids.append(sid)
+                p_sid = cand_map[m]["s"]
+                if p_sid in s_to_seg and p_sid not in primary_sids:
+                    primary_sids.append(p_sid)
+                for sid in cand_map[m].get("related_s", []):
+                    if sid in s_to_seg and sid not in related_sids:
+                        related_sids.append(sid)
 
-            seg_sids.sort(key=lambda sid: timeline[sid]["idx"])
-            seg_sids = seg_sids[:MAX_SOURCE_REFS]
+            primary_sids.sort(key=lambda sid: timeline[sid]["idx"])
+            primary_set = set(primary_sids)
+            related_sids = [sid for sid in related_sids if sid not in primary_set]
+            related_sids.sort(key=lambda sid: timeline[sid]["idx"])
+            selected_sids = primary_sids[:MAX_SOURCE_REFS]
+            remaining_slots = MAX_SOURCE_REFS - len(selected_sids)
+            if remaining_slots > 0:
+                selected_sids.extend(related_sids[:remaining_slots])
+            seg_sids = sorted(selected_sids, key=lambda sid: timeline[sid]["idx"])
             source_refs = [
                 {"segment_id": s_to_seg[sid]["id"], "revision": int(s_to_seg[sid]["revision"])}
                 for sid in seg_sids
@@ -1024,11 +1038,15 @@ def hydrate_claim_audit_document(
         hydrated_items.append({**item, "source_refs": hydrated_refs})
 
     p0, p1, unresolved_p0 = recompute_audit_counts(hydrated_items)
+    doc_gen = int(doc.get("generation", meta.get("doc_generation", meta.get("generation", 0))) or 0)
+    run_gen = int(meta.get("generation", doc_gen) or 0)
     return {
         **meta,
         "meeting_id": meeting["id"],
         "project_id": meeting["project_id"],
-        "generation": doc.get("generation", meta.get("generation", 0)),
+        "generation": doc_gen,
+        "doc_generation": doc_gen,
+        "run_generation": run_gen,
         "truncated_scope_note": doc.get("truncated_scope_note"),
         "p0_count": p0,
         "p1_count": p1,

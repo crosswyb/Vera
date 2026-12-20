@@ -205,6 +205,8 @@ export interface ClaimAuditSummary {
     | 'cancelled'
     | string
   generation: number
+  doc_generation?: number
+  run_generation?: number
   fingerprint?: string | null
   basis_stale?: boolean
   p0_count?: number
