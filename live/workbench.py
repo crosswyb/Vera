@@ -2083,7 +2083,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _discussion_context(self, db, meeting, question, *, segments=None):
         """Pin relevant final utterances to this run without sending the whole meeting."""
         if segments is None:
-            segments = self._final_utterances(db, meeting)
+            segments = self._ordered_final_utterances(db, meeting)
         basis_ids = {r["segment_id"] for r in question["source_refs"]}
         positions = [i for i, s in enumerate(segments) if s["id"] in basis_ids]
         if not positions:
@@ -2098,6 +2098,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             limit = basis_limit if is_basis else 1000
             context.append({"segment_id": segment["id"], "revision": segment["revision"],
                             "text": segment["text"][:limit], "is_basis": is_basis, "event_seq": segment["event_seq"],
+                            "transcript_order": segment.get("transcript_order", segment["event_seq"]),
                             "truncated": len(segment["text"]) > limit})
         return context
 
@@ -2105,6 +2106,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         return sorted((s for s in self._items(db, "wb_segment", meeting["id"])
                        if s["type"] == "transcript.final" and not s.get("transcript_disputed")),
                       key=lambda s: s["event_seq"])
+
+    def _ordered_final_utterances(self, db, meeting):
+        return sorted((s for s in self._items(db, "wb_segment", meeting["id"])
+                       if s["type"] == "transcript.final" and not s.get("transcript_disputed")),
+                      key=lambda s: (s.get("transcript_order", s["event_seq"]), s["event_seq"]))
 
     def _related_utterances(self, question, segments, context):
         terms = relevance_terms(question['title'] + ' ' + (question.get('grounding_quote') or ''))
@@ -2117,6 +2123,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if rank:
                 matches.append((rank, s['event_seq'], s))
         return [{'segment_id': s['id'], 'revision': s['revision'], 'event_seq': s['event_seq'],
+                 'transcript_order': s.get('transcript_order', s['event_seq']),
                  'text': s['text'][:1000], 'truncated': len(s['text']) > 1000}
                 for _, _, s in sorted(matches, key=lambda row: row[:2], reverse=True)[:5]]
 
@@ -2604,7 +2611,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     self.store._put(db, "wb_question", q["id"], q)
                     continue
                 self._refs(db, m, q["source_refs"])
-                segments = self._final_utterances(db, m)
+                segments = self._ordered_final_utterances(db, m)
                 restricted = m['data_scope'] == 'real' and restricted_meeting_context(segments, q['source_refs'])
                 if ((q.get('public_query_origin') == 'model' or q.get('auto_query_pending'))
                         and not q.get('web_search_requested')

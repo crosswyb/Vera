@@ -131,8 +131,12 @@ class _SnapshotProjectionCache:
                    WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
                 (self.meeting['id'],),
             ).fetchall()
-            self.final_segments = [json.loads(raw) for _, raw in rows]
-            self.segments_by_key = {rec_id: seg for (rec_id, _), seg in zip(rows, self.final_segments)}
+            parsed = [(rec_id, json.loads(raw)) for rec_id, raw in rows]
+            self.segments_by_key = {rec_id: seg for rec_id, seg in parsed}
+            self.final_segments = sorted(
+                (seg for _, seg in parsed),
+                key=lambda s: (s.get('transcript_order', s.get('event_seq', 0)), s.get('event_seq', 0)),
+            )
             self.segments_loaded = True
 
     def segment(self, key):
@@ -281,12 +285,18 @@ def _shareable_question(db, meeting, question, *, _cache=None):
                     _cache.ensure_segments()
                     segments = _cache.final_segments
                 else:
-                    segments = [json.loads(row[0]) for row in db.execute(
-                        """SELECT s.data FROM wb_segment_meta AS sm
-                           JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-                           WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
-                        (meeting['id'],),
-                    )]
+                    segments = sorted(
+                        (
+                            json.loads(row[0])
+                            for row in db.execute(
+                                """SELECT s.data FROM wb_segment_meta AS sm
+                                   JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                                   WHERE sm.meeting_id=? AND sm.type='transcript.final' ORDER BY sm.event_seq""",
+                                (meeting['id'],),
+                            )
+                        ),
+                        key=lambda s: (s.get('transcript_order', s.get('event_seq', 0)), s.get('event_seq', 0)),
+                    )
                 result_ok = not restricted_meeting_context(segments, question.get('source_refs', []))
     if _cache is not None:
         _cache.shareable_results[cache_key] = result_ok

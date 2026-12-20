@@ -143,6 +143,29 @@ export function DossierPane({
   const answerText = result?.answer
   const claims = result?.claims ?? []
   const uncertainty = result?.uncertainty ?? []
+  const normalizeDisplayText = (value?: string | null) => (value ?? '').replace(/\s+/g, ' ').trim()
+  const shortAnswerNorm = normalizeDisplayText(shortAnswer)
+  const uncertaintyNorms = new Set(uncertainty.map((item) => normalizeDisplayText(item)).filter(Boolean))
+  const briefCaveatNorm = normalizeDisplayText(brief?.caveat)
+  const showBriefCaveat = Boolean(brief?.caveat && briefCaveatNorm && !uncertaintyNorms.has(briefCaveatNorm))
+  const seenKeyPoints = new Set<string>()
+  const isTruncatedPrefixOf = (candidate: string, full: string) =>
+    candidate.length >= 138 && full.length > candidate.length && full.startsWith(candidate)
+  const briefKeyPoints = (brief?.key_points ?? []).filter((pt) => {
+    const pointNorm = normalizeDisplayText(pt.text)
+    if (!pointNorm || seenKeyPoints.has(pointNorm)) return false
+    const duplicatesKnown =
+      pointNorm === shortAnswerNorm ||
+      pointNorm === briefCaveatNorm ||
+      uncertaintyNorms.has(pointNorm) ||
+      isTruncatedPrefixOf(pointNorm, shortAnswerNorm) ||
+      isTruncatedPrefixOf(pointNorm, briefCaveatNorm) ||
+      Array.from(uncertaintyNorms).some((u) => isTruncatedPrefixOf(pointNorm, u))
+    if (duplicatesKnown) return false
+    seenKeyPoints.add(pointNorm)
+    return true
+  })
+  const showFullAnswerBody = Boolean(answerText && normalizeDisplayText(answerText) !== shortAnswerNorm)
   const failureInfo = question.error_details ?? question.failure ?? null
   const usedMemory = result ? question.memory_used ?? [] : []
   const elapsedLabel = progress || result ? computeResearchElapsedLabel(question, serverOffsetMs, nowMs) : ''
@@ -502,14 +525,14 @@ export function DossierPane({
                 <p className="text-[14.5px] font-medium text-[var(--text)] leading-relaxed">
                   {shortAnswer}
                 </p>
-                {brief?.key_points && brief.key_points.length > 0 && (
+                {briefKeyPoints.length > 0 && (
                   <ul className="space-y-1.5 text-[13px] text-[var(--body-ink)] list-disc pl-4">
-                    {brief.key_points.map((pt, idx) => (
+                    {briefKeyPoints.map((pt, idx) => (
                       <li key={idx}>{pt.text}</li>
                     ))}
                   </ul>
                 )}
-                {brief?.caveat && (
+                {showBriefCaveat && brief?.caveat && (
                   <p className="text-[12px] text-[var(--warning)] bg-[var(--warning-bg)] border border-[var(--warning-line)] rounded-xl px-3 py-1.5">
                     {brief.caveat}
                   </p>
@@ -518,7 +541,7 @@ export function DossierPane({
             )}
 
             {/* Full Answer body */}
-            {answerText && (
+            {showFullAnswerBody && answerText && (
               <div className="rounded-2xl border border-[var(--line)] bg-[var(--surface)] p-4">
                 <MarkdownView content={answerText} literalText={[
                   meetingTitle, question.title, result?.original_evidence?.title,

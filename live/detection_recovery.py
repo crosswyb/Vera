@@ -708,7 +708,7 @@ class DetectionRecovery:
                 require(question and question['version'] == proposal.get('expected_version', 1) and not question['basis_stale']
                         and question['state'] not in {'cancelled', 'paused', 'outcome_unknown'},
                         '关联问题版本或状态已变化。请打开最新问题核对范围，旧操作不能重试。', 409)
-            current = self._final_utterances(db, m)
+            current = self._ordered_final_utterances(db, m)
             target_refs = {(ref['segment_id'], ref['revision']) for ref in task['source_refs']}
             positions = [i for i, s in enumerate(current) if (s['id'], s['revision']) in target_refs]
             require(positions, '原发言已更正或撤回，请在转写中查看最新版本', 409)

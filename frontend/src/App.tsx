@@ -2127,16 +2127,8 @@ export function App() {
   const visibleSegments = useMemo(() => {
     const latest = activeSnapshot?.segments ?? []
     const retractedSet = new Set(activeSnapshot?.transcript_page?.retracted_ids ?? [])
-    if (!activeOlderPage || activeOlderPage.segments.length === 0) {
-      return retractedSet.size > 0
-        ? latest.filter((s) => {
-            if (s.retracted || s.type === 'transcript.retracted') return false
-            const key = segmentKey(s)
-            return !key || !retractedSet.has(key)
-          })
-        : latest
-    }
-    return mergeDeduplicatedSegments(activeOlderPage.segments, latest, retractedSet)
+    const older = activeOlderPage?.segments ?? []
+    return mergeDeduplicatedSegments(older, latest, retractedSet)
   }, [activeSnapshot?.segments, activeSnapshot?.transcript_page?.retracted_ids, activeOlderPage])
 
   const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&

@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Check,
@@ -131,6 +131,13 @@ export function ClaimAuditPane({
   const [confirmReplaceOpen, setConfirmReplaceOpen] = useState(false)
   const [runBusy, setRunBusy] = useState(false)
   const [busyItemId, setBusyItemId] = useState<string | null>(null)
+  const confirmReplaceRef = useRef<HTMLDivElement | null>(null)
+
+  useEffect(() => {
+    if (confirmReplaceOpen) {
+      confirmReplaceRef.current?.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    }
+  }, [confirmReplaceOpen])
 
   const state = doc?.state ?? meeting.claim_audit?.state ?? 'idle'
   const items = doc?.items ?? []
@@ -211,7 +218,7 @@ export function ClaimAuditPane({
         data-testid={`claim-audit-card-${item.id}`}
         className={`rounded-2xl border px-4 py-3.5 space-y-2.5 transition-colors ${
           isDismissed
-            ? 'border-[var(--line)] bg-[var(--panel)]/55 opacity-65'
+            ? 'border-[var(--line)] bg-[var(--panel)]/55'
             : item.tier === 'P0'
               ? 'border-[var(--danger-line)] bg-[var(--surface)]'
               : 'border-[var(--line)] bg-[var(--surface)]'
@@ -292,11 +299,11 @@ export function ClaimAuditPane({
           </div>
         </div>
 
-        <h3 className="text-[13.5px] font-semibold leading-snug text-[var(--text)]">
+        <h3 className={`text-[13.5px] font-semibold leading-snug text-[var(--text)] ${isDismissed ? 'opacity-70' : ''}`}>
           {item.title}
         </h3>
 
-        <div className="grid grid-cols-1 gap-1 text-[12px] text-[var(--body-ink)]">
+        <div className={`grid grid-cols-1 gap-1 text-[12px] text-[var(--body-ink)] ${isDismissed ? 'opacity-75' : ''}`}>
           <p>
             <span className="text-[var(--muted)]">不核实影响：</span>
             {item.impact}
@@ -325,7 +332,7 @@ export function ClaimAuditPane({
                   key={`${ref.segment_id}-${ref.revision}-${idx}`}
                   className="px-3 py-2 flex items-start justify-between gap-2.5 text-[12px]"
                 >
-                  <div className="min-w-0 space-y-0.5">
+                  <div className={`min-w-0 space-y-0.5 ${isDismissed ? 'opacity-75' : ''}`}>
                     <div className="flex items-center gap-1.5 text-[11px] text-[var(--body-ink)]/80 mono-num">
                       {ts && <span>{ts}</span>}
                       {ref.segment_stale && (
@@ -400,6 +407,7 @@ export function ClaimAuditPane({
 
       {confirmReplaceOpen && (
         <div
+          ref={confirmReplaceRef}
           role="alertdialog"
           aria-label="确认替换已有风险审校"
           className="rounded-xl border border-[var(--accent-line,var(--line))] bg-[var(--surface)] shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"

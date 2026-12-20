@@ -1277,7 +1277,10 @@ class TextModel:
         context = question['discussion_context']
         reply, evidence = run(context)
         if reply.status == 'missing' and question.get('related_context'):
-            expanded = sorted(context + question['related_context'], key=lambda s: s['event_seq'])
+            expanded = sorted(
+                context + question['related_context'],
+                key=lambda s: (s.get('transcript_order', s['event_seq']), s['event_seq']),
+            )
             reply, evidence = run(expanded)
         return validate_result({'answer': reply.short_answer, 'meeting_resolution': reply.status,
             'evidence_status': 'insufficient' if reply.status == 'missing' else 'meeting_context',

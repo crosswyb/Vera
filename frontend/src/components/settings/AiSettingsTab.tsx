@@ -391,7 +391,7 @@ export function AiSettingsTab({
         </div>
 
         <div className="space-y-1">
-          <label htmlFor="service-model-detection" className="text-[12.5px] text-[var(--body-ink)]">
+          <label htmlFor="service-model-detection" className="block text-[12.5px] text-[var(--body-ink)]">
             问题识别模式
           </label>
           <select

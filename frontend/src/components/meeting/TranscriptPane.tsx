@@ -244,7 +244,17 @@ export function TranscriptPane({
                 : isEnded
                   ? '会议已结束'
                   : meeting.input_kind === 'audio_file'
-                    ? '等待音频转写'
+                    ? meeting.audio_import?.state === 'completed'
+                      ? '音频转写已完成'
+                      : meeting.audio_import?.state === 'paused'
+                        ? '音频导入已暂停'
+                        : meeting.audio_import?.state === 'failed'
+                          ? '音频转写失败'
+                          : meeting.audio_import?.state === 'interrupted'
+                            ? '音频转写已中断'
+                            : meeting.audio_import?.state === 'cancelled'
+                              ? '音频转写已停止'
+                              : '等待音频转写'
                     : '等待收听'}
           </span>
           {(hasMoreOlder || showingOlderPage) && (
