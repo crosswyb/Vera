@@ -2883,11 +2883,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         code='invalid_segment_state',
                     )
             self._refs(db, m, refs)
+            evidence_segments = {}
             for ref in refs:
                 segment = self.store._get(db, 'wb_segment', m['id'] + ':' + ref['segment_id'])
                 require(ref['quote'] in segment['text'], '会中引文未在转写中找到', 409, code='quote_not_in_transcript')
+                evidence_segments[ref['segment_id']] = segment
             result = with_original_evidence(q, result)
-            rendered_markdown = render_document(m, q, result)
+            rendered_markdown = render_document(m, q, result, segments=evidence_segments)
             db.execute("DELETE FROM records WHERE kind='wb_question_source_text' AND id=?", (q["id"],))
             if result.get("sources"):
                 result = {**result, "sources": [{k: v for k, v in s.items() if k != "text"} for s in result["sources"]]}

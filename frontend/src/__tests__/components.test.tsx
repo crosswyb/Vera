@@ -1351,7 +1351,7 @@ describe('Audio-file import startup race fence and MeetingView lifecycle parity'
     expect(container.textContent).not.toContain('processing')
 
     const stopButtons = screen.getAllByRole('button', { name: '停止导入' })
-    expect(stopButtons.length).toBeGreaterThanOrEqual(1)
+    expect(stopButtons).toHaveLength(1)
     fireEvent.click(stopButtons[0])
     expect(onStopListening).toHaveBeenCalledTimes(1)
   })

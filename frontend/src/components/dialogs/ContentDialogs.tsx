@@ -905,9 +905,9 @@ export function QuestionDialog({
               {auditPromoteContext && auditPromoteContext.sourceRefs.length > 0 && (
                 <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 space-y-1.5">
                   <p className="text-[11.5px] font-medium text-[var(--body-ink)]/85">关联原话依据（只读）</p>
-                  <div className="max-h-[112px] overflow-y-auto vera-scroll space-y-1 text-[12px] text-[var(--body-ink)]">
+                  <div className="max-h-[128px] overflow-y-auto vera-scroll space-y-2 pr-1.5 pb-1.5 text-[12px] text-[var(--body-ink)]">
                     {auditPromoteContext.sourceRefs.map((ref, idx) => (
-                      <p key={`${ref.segment_id}-${idx}`} className="leading-relaxed">
+                      <p key={`${ref.segment_id}-${idx}`} className="border-l-2 border-[var(--line)] pl-2.5 leading-[20px]">
                         {ref.quote || '（无原话摘录）'}
                       </p>
                     ))}

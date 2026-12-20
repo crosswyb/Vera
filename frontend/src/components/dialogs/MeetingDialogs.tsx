@@ -134,13 +134,13 @@ function CloudUploadConsentBox({
 }
 
 function ModelDestination({ recipient }: { recipient?: ModelConsent }) {
-  return <p className="break-all text-xs text-[var(--muted)]">
+  return <p className="break-words text-xs text-[var(--muted)]">
     {recipient ? `文字接收方：${recipient.name} · ${recipient.base_url}` : '文字模型未启用或接收方尚未确认。'}
   </p>
 }
 
 function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
-  return <p className="break-all text-xs text-[var(--muted)]">
+  return <p className="break-words text-xs text-[var(--muted)]">
     {recipient ? `公开检索词接收方：${recipient.name} · ${recipient.base_url}` : '搜索服务未启用或接收方尚未确认。'}
   </p>
 }

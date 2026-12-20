@@ -517,7 +517,7 @@ export function FeishuSettingsTab({
         </div>
 
         <div className="space-y-1.5">
-          <label htmlFor="feishu-delivery" className="text-[12.5px] text-[var(--body-ink)]">
+          <label htmlFor="feishu-delivery" className="block text-[12.5px] text-[var(--body-ink)]">
             接收方式
           </label>
           <select

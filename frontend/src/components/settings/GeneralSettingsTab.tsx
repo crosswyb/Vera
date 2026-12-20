@@ -39,7 +39,7 @@ export function describeUpdateStatus(updates?: NativeState['updates']): string {
   }
   if (updates.error) return updates.error
   if (updates.available) return `发现新版本 ${updates.latestVersion || ''}。`
-  return `当前已是最新版本（build ${updates.currentBuild ?? '—'}）。`
+  return `当前已是最新版本（build ${updates.currentBuild ?? '—'}）`
 }
 
 export function GeneralSettingsTab({

@@ -249,6 +249,43 @@ class AnswerBriefTest(unittest.TestCase):
         self.assertIn(QUOTE, content)
         self.assertIn(SOURCES[0]["url"], content)
 
+    def test_markdown_formats_meeting_evidence_with_clock_and_hides_composite_uuid(self):
+        composite_id = "6E9B2F1A-D214-4CF5-AEE5-A1B710EE95D9:file-6E9B2F1A-D214-4CF5-AEE5-A1B710EE95D9:chunk-0-0"
+        meeting_result = {
+            **ANSWER,
+            "evidence_status": "meeting_context",
+            "sources": [],
+            "claims": [],
+            "meeting_evidence": [
+                {"segment_id": composite_id, "revision": 1, "quote": "测试原话第一段"},
+                {"segment_id": "seg-note-only", "revision": 2, "quote": "测试原话第二段"},
+            ],
+        }
+        segments = {
+            composite_id: {"segment_id": composite_id, "audio_start_ms": 75000, "event_seq": 3},
+            "seg-note-only": {"segment_id": "seg-note-only", "audio_start_ms": None, "transcript_order": 5, "event_seq": 8},
+        }
+        content = render_document(
+            {"mode": "live"},
+            {"id": "q-1", "title": "合成核对问题", "version": 1, "source_refs": []},
+            meeting_result,
+            segments=segments,
+        )
+        section = content.split("## 会中原话", 1)[1].split("## 关键依据", 1)[0]
+        self.assertIn("会中原话 01:15 · 修订 1", section)
+        self.assertIn("会中原话 #5 · 修订 2", section)
+        self.assertNotIn("6E9B2F1A", section)
+        self.assertNotIn("chunk-0-0", section)
+
+        fallback = render_document(
+            {"mode": "live"},
+            {"id": "q-1", "title": "合成核对问题", "version": 1, "source_refs": []},
+            meeting_result,
+        )
+        fallback_section = fallback.split("## 会中原话", 1)[1].split("## 关键依据", 1)[0]
+        self.assertIn("会中原话 #1 · 修订 1", fallback_section)
+        self.assertNotIn("6E9B2F1A", fallback_section)
+
 
 class AnswerContextTest(unittest.TestCase):
     def test_model_direct_decision_publishes_without_search_or_citations(self):

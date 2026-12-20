@@ -692,7 +692,7 @@ export function MeetingView(props: MeetingViewProps) {
         <div className="flex items-center gap-2 shrink-0">
           {!isEnded && !isSynthetic && (
             isAudioFileMeeting ? (
-              isImportingThis ? (
+              isImportingThis && !showImportProgress ? (
                 <button
                   type="button"
                   disabled={isStoppingImportThis}

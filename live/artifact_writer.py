@@ -165,7 +165,29 @@ class ArtifactWriter:
                 os.unlink(temporary)
 
 
-def render_document(meeting, question, result):
+def _format_audio_clock(ms):
+    total_seconds = max(0, int(ms // 1000))
+    hours, rem = divmod(total_seconds, 3600)
+    mins, secs = divmod(rem, 60)
+    return f"{hours:02d}:{mins:02d}:{secs:02d}" if hours else f"{mins:02d}:{secs:02d}"
+
+
+def _meeting_evidence_label(ref, segment=None, index=1):
+    rev = ref.get("revision", 1)
+    if isinstance(segment, dict):
+        audio_ms = segment.get("audio_start_ms")
+        if isinstance(audio_ms, (int, float)) and not isinstance(audio_ms, bool) and audio_ms >= 0:
+            return f"会中原话 {_format_audio_clock(audio_ms)} · 修订 {rev}"
+        order = segment.get("transcript_order") or segment.get("event_seq")
+        if isinstance(order, int) and order > 0:
+            return f"会中原话 #{order} · 修订 {rev}"
+    sid = str(ref.get("segment_id") or "")
+    if sid and ":" not in sid and len(sid) <= 16:
+        return f"片段 {sid} · 修订 {rev}"
+    return f"会中原话 #{index} · 修订 {rev}"
+
+
+def render_document(meeting, question, result, segments=None):
     synthetic = "\n> 合成测试材料，来源与回答用于验证程序；不代表真实检索或事实核验。\n" if meeting["mode"] == "demo" else ""
     lines = [f"# {question['title']}", synthetic]
     if question.get("detection_context") == "memory" or question.get("answer_context") == "memory":
@@ -188,9 +210,11 @@ def render_document(meeting, question, result):
         lines += ["## 适用范围", "", brief['caveat'], ""]
         if result.get("meeting_evidence"):
             lines += ["## 会中原话", ""]
-            for ref in result["meeting_evidence"]:
+            segment_map = segments if isinstance(segments, dict) else {}
+            for idx, ref in enumerate(result["meeting_evidence"], 1):
+                label = _meeting_evidence_label(ref, segment_map.get(ref["segment_id"]), idx)
                 lines += [*(f"> {line}" for line in ref["quote"].splitlines()),
-                          "", f"片段 {ref['segment_id']} · 修订 {ref['revision']}", ""]
+                          "", label, ""]
         lines += ["## 关键依据", ""]
         kinds = {"fact": "资料事实", "source_claim": "来源主张", "inference": "模型推断", "explanation": "参考说明"}
         for point in brief["key_points"]:

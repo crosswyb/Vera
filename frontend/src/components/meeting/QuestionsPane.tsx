@@ -240,7 +240,7 @@ export function QuestionsPane({
             {formatShortClock(q.created_at)}
           </span>
         </div>
-        <div className="text-[13px] font-medium text-[var(--text)] leading-snug text-balance">
+        <div className="text-[13px] font-medium text-[var(--text)] leading-snug">
           {q.title}
         </div>
         {shortAnswer && (

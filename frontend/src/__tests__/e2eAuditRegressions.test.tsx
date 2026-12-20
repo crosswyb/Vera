@@ -3,7 +3,12 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { App } from '../App'
 import { ClaimAuditPane } from '../components/meeting/ClaimAuditPane'
 import { DossierPane } from '../components/meeting/DossierPane'
+import { QuestionsPane } from '../components/meeting/QuestionsPane'
 import { TranscriptPane } from '../components/meeting/TranscriptPane'
+import { describeUpdateStatus } from '../components/settings/GeneralSettingsTab'
+import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
+import { ImportAudioDialog } from '../components/dialogs/MeetingDialogs'
+import { QuestionDialog } from '../components/dialogs/ContentDialogs'
 import type { EvidenceContext } from '../components/meeting/questionPresentation'
 import type { ClaimAuditDocument, MeetingRecord, QuestionRecord } from '../lib/types'
 
@@ -267,5 +272,97 @@ describe('E2E visual & ordering regression fixes', () => {
         delete (HTMLElement.prototype as unknown as Record<string, unknown>).scrollIntoView
       }
     }
+  })
+
+  it('keeps question card title full-width without text-balance and avoids break-all on consent URLs', () => {
+    const q: QuestionRecord = {
+      id: 'q-width',
+      meeting_id: 'm-reg',
+      title: '这是一个较长的合成问题标题用于检验卡片宽度与自然换行行为',
+      state: 'completed',
+      version: 1,
+      generation: 1,
+      created_at: 1797750000,
+      updated_at: 1797750010,
+      source_refs: [],
+    }
+    render(
+      <QuestionsPane
+        questions={[q]}
+        meetingId="m-reg"
+        selectedQuestionId={null}
+        filter="all"
+        isEnded={true}
+        effectiveTheme="light"
+        onFilterChange={() => {}}
+        onSelectQuestion={() => {}}
+        onAddQuestion={() => {}}
+      />,
+    )
+    const titleEl = screen.getByText(q.title)
+    expect(titleEl.className).not.toContain('text-balance')
+
+    cleanup()
+
+    render(
+      <ImportAudioDialog
+        open={true}
+        effectiveTheme="light"
+        onOpenChange={() => {}}
+        settings={null}
+        recipient={{ name: 'Synthetic Model', base_url: 'https://model.invalid/v1', recipient_id: 'm1' }}
+        searchRecipient={{ name: 'Synthetic Search', base_url: 'https://search.invalid/v1/tools/search', recipient_id: 's1' }}
+        nativeAvailable={true}
+        nativeState={null}
+        onImport={async () => {}}
+      />,
+    )
+    const dest = screen.getByText(/公开检索词接收方：Synthetic Search/)
+    expect(dest.className).not.toContain('break-all')
+    expect(dest.className).toContain('break-words')
+  })
+
+  it('stacks Feishu delivery label, cleans up latest-build punctuation, and pads promote quotes', async () => {
+    expect(describeUpdateStatus({ currentBuild: 79 })).toBe('当前已是最新版本（build 79）')
+
+    const api = vi.fn().mockImplementation((path: string) => {
+      if (path.includes('status')) {
+        return Promise.resolve({ authorized: true, cli_available: true, user_name: '测试成员' })
+      }
+      if (path.includes('pending')) {
+        return Promise.resolve({ items: [], total: 0, limit: 20, offset: 0 })
+      }
+      return Promise.resolve({
+        settings: { enabled: true, delivery: 'folder', folder_token: 'fld_1', folder_name: '测试目录' },
+        jobs: [],
+      })
+    })
+    render(<FeishuSettingsTab api={api} />)
+    const deliveryLabel = await screen.findByText('接收方式')
+    expect(deliveryLabel.tagName).toBe('LABEL')
+    expect(deliveryLabel.className).toContain('block')
+    await waitFor(() => expect(api).toHaveBeenCalled())
+
+    cleanup()
+
+    render(
+      <QuestionDialog
+        open={true}
+        prefill=""
+        editingQuestion={null}
+        onOpenChange={() => {}}
+        onSubmit={async () => {}}
+        auditPromoteContext={{
+          itemId: 'item-1',
+          generation: 1,
+          initialTitle: '测试查证问题',
+          route: 'internal',
+          sourceRefs: [{ segment_id: 'f1', revision: 1, quote: '合成关联原话摘录内容' }],
+        }}
+      />,
+    )
+    const quoteEl = screen.getByText('合成关联原话摘录内容')
+    expect(quoteEl.className).toContain('leading-[20px]')
+    expect(quoteEl.parentElement?.className).toContain('pb-1.5')
   })
 })
