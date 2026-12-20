@@ -246,7 +246,8 @@ describe('E2E visual & ordering regression fixes', () => {
 
       render(
         <ClaimAuditPane
-          meeting={makeMeeting({ state: 'ended' })}
+          meeting={makeMeeting({ state: 'ended', data_scope: 'synthetic', permissions: { model: true, search: false, auto_search: false } })}
+          capabilities={{ model_enabled: true }}
           doc={doc}
           loading={false}
           error={null}
@@ -502,6 +503,7 @@ describe('E2E visual & ordering regression fixes', () => {
     const meeting = makeMeeting({
       state: 'ended',
       data_scope: 'real',
+      permissions: { model: true, model_recipient: 'model-test-a', search: false, auto_search: false },
       summary: { state: 'completed' },
       claim_audit: {
         state: 'failed',
@@ -529,7 +531,11 @@ describe('E2E visual & ordering regression fixes', () => {
           return Promise.resolve(
             Response.json({
               meeting,
-              capabilities: { model_enabled: true, claim_audit_enabled: true },
+              capabilities: {
+                model_enabled: true,
+                claim_audit_enabled: true,
+                model_consent: { recipient_id: 'model-test-a', name: 'Synthetic model A', base_url: 'http://localhost:9000/v1' },
+              },
               segments: [{ id: 'f1', segment_id: 'f1', revision: 1, event_seq: 4, source: 'file', text: '测试原话' }],
               documents: [],
               questions: [],

@@ -64,7 +64,7 @@ import {
   matchesAuthorizedSpeechScope,
   type SpeechUploadScope,
 } from './lib/speechConsent'
-import { formatTime, isWorkingQuestion } from './lib/format'
+import { formatTime, isWorkingQuestion, meetingModelActionAllowed } from './lib/format'
 import {
   isActiveCaptureState,
   resolveBackgroundLiveMeeting,
@@ -1123,6 +1123,8 @@ export function App() {
   }
 
   const isOwnerForAudit = home?.member?.role === 'owner'
+  const canRequestAuditModel = Boolean(activeSnapshot &&
+    meetingModelActionAllowed(activeSnapshot.meeting, activeSnapshot.capabilities))
 
   // A stale dialog may never submit against a different card/session.
   useLayoutEffect(() => {
@@ -1136,6 +1138,7 @@ export function App() {
       if (
         !authed ||
         !isOwnerForAudit ||
+        !canRequestAuditModel ||
         !snapAudit ||
         auditRunning ||
         questionDialogState.meetingId !== activeMeetingId ||
@@ -1149,6 +1152,7 @@ export function App() {
   }, [
     authed,
     isOwnerForAudit,
+    canRequestAuditModel,
     activeMeetingId,
     selectedQuestionId,
     route,
@@ -2586,7 +2590,7 @@ export function App() {
                 await loadSnapshot(activeMeetingId, false)
               }}
               onOpenQuestionDialog={(prefill = '', editQuestion, auditPromoteContext) => {
-                if (!activeMeetingId) return
+                if (!activeMeetingId || (auditPromoteContext && !canRequestAuditModel)) return
                 if (editQuestion) clearQuestionFeedback()
                 setQuestionDialogState({
                   open: true,
@@ -2624,7 +2628,7 @@ export function App() {
                 }
               }}
               onRunClaimAudit={async (confirmReplace) => {
-                if (!activeMeetingId) return
+                if (!activeMeetingId || !canRequestAuditModel) return
                 try {
                   const meta = await api<ClaimAuditSummary>(
                     `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit/run`,
@@ -3184,6 +3188,7 @@ export function App() {
           (!questionDialogState.auditPromoteContext ||
             (authed &&
               isOwner &&
+              canRequestAuditModel &&
               Boolean(activeSnapshot?.meeting.claim_audit) &&
               questionDialogState.meetingId === activeMeetingId &&
               route === 'meeting'))
@@ -3210,6 +3215,7 @@ export function App() {
           const mid = questionDialogState.meetingId || activeMeetingId
           if (!mid) return
           if (questionDialogState.auditPromoteContext) {
+            if (!canRequestAuditModel) return
             const ctx = questionDialogState.auditPromoteContext
             const res = await api<{
               question: QuestionRecord

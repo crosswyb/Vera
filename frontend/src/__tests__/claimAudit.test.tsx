@@ -91,6 +91,11 @@ function makeDoc(overrides: Partial<ClaimAuditDocument> = {}): ClaimAuditDocumen
   }
 }
 
+const auditCapabilities = {
+  model_enabled: true,
+  model_consent: { recipient_id: 'model-test-a', name: 'Synthetic model A', base_url: 'http://localhost:9000/v1' },
+}
+
 function makeMeeting(overrides: Partial<MeetingRecord> = {}): MeetingRecord {
   return {
     id: 'wb-synth-1',
@@ -98,7 +103,7 @@ function makeMeeting(overrides: Partial<MeetingRecord> = {}): MeetingRecord {
     state: 'ended',
     data_scope: 'real',
     input_kind: 'live',
-    permissions: { model: true, search: true, auto_search: true },
+    permissions: { model: true, model_recipient: 'model-test-a', search: true, auto_search: true },
     summary: { state: 'completed' },
     claim_audit: {
       state: 'completed',
@@ -132,16 +137,18 @@ describe('ClaimAuditPane & Markdown export', () => {
     ['idle_listen_skipped', 'idle', true, '已跳过自动风险审校', false],
     ['pending', 'pending', true, '等待纪要完成后自动运行风险审校', false],
     ['running', 'running', true, '正在审校本场主张与隐含前提', false],
-    ['permission_revoked', 'permission_revoked', true, '模型授权已关闭', false],
+    ['permission_revoked', 'permission_revoked', true, '当前模型授权未生效', false],
     ['failed', 'failed', true, '风险审校未完成', false],
     ['outcome_unknown', 'outcome_unknown', true, '上次风险审校状态未知', false],
   ])('renders %s state cleanly', (_name, state, hasTranscript, expectedText, expectDisabled) => {
     const meeting = makeMeeting({
       scene_gate: _name === 'idle_listen_skipped' ? { mode: 'listen' } : { mode: 'work' },
       claim_audit: { state, generation: 1 },
+      ...(state === 'permission_revoked' ? { permissions: { model: false, search: false, auto_search: false } } : {}),
     })
     render(
       <ClaimAuditPane
+        capabilities={auditCapabilities}
         meeting={meeting}
         doc={makeDoc({ state, items: [] })}
         loading={false}
@@ -171,13 +178,13 @@ describe('ClaimAuditPane & Markdown export', () => {
     const run = vi.fn().mockResolvedValue(undefined)
     const props = {
       doc: makeDoc({ state: 'permission_revoked', items: hasCards ? [makeItem({ disposition: 'ack' })] : [] }),
-      loading: false, error: null, hasTranscript: true, modelEnabled: true,
+      loading: false, error: null, hasTranscript: true, capabilities: auditCapabilities,
       onRunAudit: run, onItemAction: vi.fn(), onPromoteItem: vi.fn(), onInspectSource: vi.fn(),
       onSelectQuestion: vi.fn(), onRetryLoad: vi.fn(), onOpenPermissions: vi.fn(),
     }
     const meeting = makeMeeting({ claim_audit: { state: 'permission_revoked', generation: 2, doc_generation: 1 } })
     const view = (allowed: boolean, changed = false) => <ClaimAuditPane {...props} meeting={{ ...meeting,
-      permissions: { model: allowed, search: false, auto_search: false, model_recipient_changed: changed },
+      permissions: { model: allowed, model_recipient: auditCapabilities.model_consent.recipient_id, search: false, auto_search: false, model_recipient_changed: changed },
     }} />
     const { rerender } = render(view(false))
     expect(Boolean(screen.queryByText('星桥网关延迟低于10毫秒缺少压测依据'))).toBe(hasCards)
@@ -199,9 +206,48 @@ describe('ClaimAuditPane & Markdown export', () => {
     expect(run).toHaveBeenCalledWith(hasCards)
   })
 
+  it.each(['revoked', 'recipient-changed', 'disabled'] as const)(
+    'closes stale rerun confirmation for a completed audit (%s) but keeps the saved card',
+    (reason) => {
+      const onRunAudit = vi.fn()
+      const meeting = makeMeeting()
+      const props = {
+        meeting, capabilities: auditCapabilities,
+        doc: makeDoc({ items: [makeItem({ disposition: 'ack' })] }),
+        loading: false, error: null, hasTranscript: true, onRunAudit,
+        onItemAction: vi.fn(), onPromoteItem: vi.fn(), onInspectSource: vi.fn(),
+        onSelectQuestion: vi.fn(), onRetryLoad: vi.fn(),
+      }
+      const { rerender } = render(<ClaimAuditPane {...props} />)
+      fireEvent.click(screen.getByRole('button', { name: '重新审校' }))
+      expect(screen.getByRole('alertdialog')).toBeTruthy()
+      rerender(<ClaimAuditPane {...props}
+        meeting={reason === 'revoked' ? { ...meeting, permissions: { ...meeting.permissions!, model: false } } : meeting}
+        capabilities={{
+          ...auditCapabilities,
+          model_enabled: reason !== 'disabled',
+          model_consent: {
+            ...auditCapabilities.model_consent,
+            recipient_id: reason === 'recipient-changed' ? 'model-test-b' : 'model-test-a',
+          },
+        }}
+      />)
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      expect(screen.getByRole('button', { name: '重新审校' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: '转为查证' })).toBeDisabled()
+      expect(screen.getByRole('button', { name: '导出 Markdown' })).toBeEnabled()
+      expect(screen.getByTestId('claim-audit-card-ca-01')).toBeTruthy()
+      rerender(<ClaimAuditPane {...props} />)
+      expect(screen.queryByRole('alertdialog')).toBeNull()
+      expect(screen.getByRole('button', { name: '重新审校' })).toBeEnabled()
+      expect(onRunAudit).not.toHaveBeenCalled()
+    },
+  )
+
   it('uses 重新审校 with single top action in completed empty state', () => {
     render(
       <ClaimAuditPane
+        capabilities={auditCapabilities}
         meeting={makeMeeting({ claim_audit: { state: 'completed', generation: 1, p0_count: 0, p1_count: 0 } })}
         doc={makeDoc({ state: 'completed', items: [], p0_count: 0, p1_count: 0, unresolved_p0_count: 0 })}
         loading={false}
@@ -231,6 +277,7 @@ describe('ClaimAuditPane & Markdown export', () => {
     })
     render(
       <ClaimAuditPane
+        capabilities={auditCapabilities}
         meeting={makeMeeting()}
         doc={doc}
         loading={false}
@@ -269,6 +316,7 @@ describe('ClaimAuditPane & Markdown export', () => {
     (state) => {
       render(
         <ClaimAuditPane
+        capabilities={auditCapabilities}
           meeting={makeMeeting({ claim_audit: { state, generation: 1, p0_count: 1, p1_count: 1 } })}
           doc={makeDoc({
             state,
@@ -298,6 +346,7 @@ describe('ClaimAuditPane & Markdown export', () => {
   it('keeps a single retry CTA when basis_stale coincides with inline failure retry banner', () => {
     render(
       <ClaimAuditPane
+        capabilities={auditCapabilities}
         meeting={makeMeeting({
           claim_audit: { state: 'failed', generation: 1, basis_stale: true, p0_count: 1, p1_count: 1 },
         })}
@@ -533,7 +582,7 @@ describe('App claim-audit integration', () => {
       state: 'ended',
       data_scope: 'real',
       input_kind: 'live',
-      permissions: { model: true, search: true, auto_search: true },
+      permissions: { model: true, model_recipient: 'model-test-a', search: true, auto_search: true },
       summary: { state: 'completed', generation: 1 },
       ...(includeAudit
         ? {
@@ -754,11 +803,12 @@ describe('App claim-audit integration', () => {
     expect(await screen.findByDisplayValue('超120段早期原话正文内容')).toBeTruthy()
   })
 
-  it('closes open audit promote dialog immediately when session demotes from owner to member', async () => {
+  it.each(['member', 'recipient'] as const)('closes an open promote dialog on %s change', async (changed) => {
     window.sessionStorage.setItem('wb_access', 'synthetic')
     window.history.replaceState(null, '', '#meeting/m-a?view=summary')
 
     let role: 'owner' | 'member' = 'owner'
+    let recipient = 'model-test-a'
     vi.stubGlobal(
       'fetch',
       vi.fn((input: string | URL) => {
@@ -776,6 +826,7 @@ describe('App claim-audit integration', () => {
           return Promise.resolve(
             Response.json({
               meeting: appMeeting('m-a', '权限降级关窗测试', role === 'owner'),
+              capabilities: { ...auditCapabilities, model_consent: { ...auditCapabilities.model_consent, recipient_id: recipient } },
               segments: [{ id: 'seg-1', segment_id: 'seg-1', revision: 1, source: 'microphone', text: '原话', event_seq: 1 }],
               documents: [],
               questions: [],
@@ -798,11 +849,15 @@ describe('App claim-audit integration', () => {
     fireEvent.click(await screen.findByRole('button', { name: '转为查证' }))
     expect(await screen.findByText('转为查证问题')).toBeTruthy()
 
-    // Demote to non-owner (claim_audit redacted to undefined on snapshot)
-    role = 'member'
+    if (changed === 'member') role = 'member'
+    else recipient = 'model-test-b'
     await act(async () => {
       fireEvent(window, new CustomEvent('zsjh-meeting-dirty'))
     })
     await waitFor(() => expect(screen.queryByText('转为查证问题')).toBeNull())
+    if (changed === 'recipient') {
+      expect(screen.getByRole('button', { name: '转为查证' })).toBeDisabled()
+      expect(screen.getByTestId('claim-audit-card-ca-01')).toBeTruthy()
+    }
   })
 })

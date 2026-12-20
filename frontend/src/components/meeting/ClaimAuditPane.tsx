@@ -14,11 +14,13 @@ import {
   Sparkles,
 } from 'lucide-react'
 import type {
+  CapabilitiesInfo,
   ClaimAuditDocument,
   ClaimAuditItem,
   MeetingRecord,
 } from '../../lib/types'
 import { downloadMarkdownFile } from '../../lib/nativeBridge'
+import { meetingModelActionAllowed } from '../../lib/format'
 
 const ROUTE_LABELS: Record<ClaimAuditItem['route'], string> = {
   internal: '需核内部记录',
@@ -102,7 +104,7 @@ export interface ClaimAuditPaneProps {
   loading: boolean
   error: string | null
   hasTranscript: boolean
-  modelEnabled?: boolean
+  capabilities?: CapabilitiesInfo
   onRunAudit: (confirmReplace: boolean) => Promise<void>
   onItemAction: (item: ClaimAuditItem, action: 'ack' | 'dismiss') => Promise<void>
   onPromoteItem: (item: ClaimAuditItem) => void
@@ -119,7 +121,7 @@ export function ClaimAuditPane({
   loading,
   error,
   hasTranscript,
-  modelEnabled = false,
+  capabilities,
   onRunAudit,
   onItemAction,
   onPromoteItem,
@@ -144,8 +146,11 @@ export function ClaimAuditPane({
   const doc = fetchedDoc?.meeting_id === meeting.id ? fetchedDoc : null
   const state = meeting.claim_audit?.state ?? doc?.state ?? 'idle'
   const interruptedByRevocation = state === 'permission_revoked'
-  const grantRestored = Boolean(modelEnabled && meeting.permissions?.model && !meeting.permissions.model_recipient_changed)
-  const modelActionBlocked = interruptedByRevocation && !grantRestored
+  const modelActionBlocked = !meetingModelActionAllowed(meeting, capabilities)
+
+  useEffect(() => {
+    if (modelActionBlocked) setConfirmReplaceOpen(false)
+  }, [modelActionBlocked])
   const items = doc?.items ?? []
   const p0Items = items.filter((item) => item.tier === 'P0')
   const p1Items = items.filter((item) => item.tier === 'P1')
@@ -421,7 +426,7 @@ export function ClaimAuditPane({
             {showHeaderRunButton && (
               <button
                 type="button"
-                disabled={runBusy || !hasTranscript}
+                disabled={modelActionBlocked || runBusy || !hasTranscript}
                 onClick={() => void triggerRun(false)}
                 className="mac-btn-secondary !h-[28px] !px-2.5 text-[11.5px]"
               >
@@ -500,7 +505,7 @@ export function ClaimAuditPane({
           {!confirmReplaceOpen && (
             <button
               type="button"
-              disabled={runBusy || !hasTranscript}
+              disabled={modelActionBlocked || runBusy || !hasTranscript}
               onClick={() => void triggerRun(false)}
               className="mac-btn-primary !h-[28px] !px-3 text-[12px] shrink-0"
             >
@@ -525,7 +530,7 @@ export function ClaimAuditPane({
             state !== 'running' && (
             <button
               type="button"
-              disabled={runBusy || !hasTranscript}
+              disabled={modelActionBlocked || runBusy || !hasTranscript}
               onClick={() => void triggerRun(false)}
               className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]"
             >
@@ -541,19 +546,19 @@ export function ClaimAuditPane({
         </div>
       )}
 
-      {interruptedByRevocation && (
+      {(!loading || doc) && (interruptedByRevocation || modelActionBlocked) && (
         <div className="rounded-2xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-5 py-5 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <p className="text-[13.5px] font-medium text-[var(--warning)]">
-              {grantRestored ? '本场模型授权已恢复，上次风险审校已停止' : '本场模型授权已关闭，风险审校已停止'}
+              {modelActionBlocked ? '当前模型授权未生效，无法发起风险审校' : '本场模型授权已恢复，上次风险审校已停止'}
             </p>
             <p className="text-[12px] text-[var(--body-ink)]">
               {items.length > 0 ? '下方是本机保存的上次结果。' : '暂无已保存的审校卡。'}
-              {grantRestored ? '只有手动重试才会再次请求模型。' : '重新授权前不会发起审校。'}
+              {modelActionBlocked ? '确认当前文字模型和本场授权前，不会发起审校。' : '只有手动重试才会再次请求模型。'}
             </p>
           </div>
-          {grantRestored ? (
-            !confirmReplaceOpen && <button type="button" disabled={runBusy || !hasTranscript} onClick={() => void triggerRun(false)} className="mac-btn-primary !h-[30px] !px-3 text-[12px]">
+          {!modelActionBlocked ? (
+            !confirmReplaceOpen && <button type="button" disabled={modelActionBlocked || runBusy || !hasTranscript} onClick={() => void triggerRun(false)} className="mac-btn-primary !h-[30px] !px-3 text-[12px]">
               重试风险审校
             </button>
           ) : onOpenPermissions && (
@@ -588,7 +593,7 @@ export function ClaimAuditPane({
           </div>
           <button
             type="button"
-            disabled={runBusy || !hasTranscript}
+            disabled={modelActionBlocked || runBusy || !hasTranscript}
             onClick={() => void triggerRun(false)}
             className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
           >
@@ -616,7 +621,7 @@ export function ClaimAuditPane({
           </div>
           <button
             type="button"
-            disabled={runBusy || !hasTranscript}
+            disabled={modelActionBlocked || runBusy || !hasTranscript}
             onClick={() => void triggerRun(false)}
             className="mac-btn-primary !h-[32px] !px-4 text-[12.5px]"
           >

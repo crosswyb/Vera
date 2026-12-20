@@ -405,6 +405,14 @@ export function summaryStateLabel(state?: string): string {
 }
 
 // The archived error describes the previous attempt, not the current grant.
+// The currently configured recipient, not the historical state of a model job.
+export function meetingModelActionAllowed(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
+  const grant = meeting.permissions
+  const recipient = capabilities?.model_consent?.recipient_id
+  return Boolean(capabilities?.model_enabled && grant?.model && (meeting.data_scope === 'synthetic' ||
+    (recipient && !grant.model_recipient_changed && grant.model_recipient === recipient)))
+}
+
 // Both the summary tab and the file card must use the live, scoped receipt.
 export function summaryPresentation(meeting: MeetingRecord, capabilities?: CapabilitiesInfo) {
   const state = meeting.summary?.state || meeting.summary_state
@@ -430,8 +438,7 @@ export function summaryPresentation(meeting: MeetingRecord, capabilities?: Capab
       confirmationKey: null,
     } as const
   }
-  const allowed = synthetic ||
-    (!needsSettings && grant?.model && !grant.model_recipient_changed && grant.model_recipient === recipient)
+  const allowed = meetingModelActionAllowed(meeting, capabilities)
 
   if (!allowed) {
     const instruction = needsSettings

@@ -23,7 +23,7 @@ from live.business_memory import (
     LearningNomination, LearningPaused, LearningQuote, LearningResult, learning_spans,
 )
 from live.meeting_references import has_local_material
-from live.model_budget import ModelBudget
+from live.model_budget import ModelBudget, ModelBudgetExhausted
 from live.model_transport import ModelHTTPError, ModelSessions, model_headers, model_http_error, retry_after_seconds
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
@@ -2348,6 +2348,11 @@ class WorkbenchRuntime:
                 matched_opt = None
                 handed_off = False
 
+                def gate_preflight():
+                    nonlocal handed_off
+                    handed_off = False  # _structured calls this before each attempt, including repair.
+                    authorize()
+
                 def gate_handoff():
                     nonlocal handed_off
                     authorize("unknown")
@@ -2362,7 +2367,7 @@ class WorkbenchRuntime:
                     }
                     gate_decision, sg_options = service.scene_gate(
                         sg_work,
-                        before_request=authorize,
+                        before_request=gate_preflight,
                         before_dispatch=gate_handoff,
                         on_response=lambda: authorize("dispatched"),
                     )
@@ -2373,7 +2378,7 @@ class WorkbenchRuntime:
                         )
                         if matched_opt is not None:
                             gate_mode = "listen"
-                except (LiveError, RequestOutcomeUnknown):
+                except (LiveError, RequestOutcomeUnknown, ModelBudgetExhausted):
                     # A missing reply is not a work classification or permission to send more.
                     raise
                 except (ModelHTTPError, OutputValidationError):
@@ -2381,7 +2386,7 @@ class WorkbenchRuntime:
                 except Exception:
                     if handed_off:
                         raise OutcomeUnknown() from None
-                    # Local gate failure before any model handoff: retain work fallback.
+                    raise  # Local failure is neither a classification nor an unknown handoff.
                 gate_state = self.wb.commit_post_meeting_scene_gate(actor, work, gate_mode, matched_opt)
                 if gate_state.get("mode") == "listen":
                     return
@@ -2402,7 +2407,7 @@ class WorkbenchRuntime:
                 "outcome_unknown"
                 if isinstance(exc, RequestOutcomeUnknown)
                 else "budget_exhausted"
-                if isinstance(exc, RuntimeError) and "limit reached" in str(exc)
+                if isinstance(exc, ModelBudgetExhausted)
                 else "model_contract_invalid"
                 if isinstance(exc, (ValueError, ValidationError))
                 else "context_invalid"

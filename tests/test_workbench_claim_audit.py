@@ -27,6 +27,7 @@ from live.claim_audit import (
 )
 from live.failure_diagnostics import STAGES, describe_failure
 from live.output_validation import OutputValidationError, issues_for
+from live.model_budget import ModelBudgetExhausted
 from live.model_transport import ModelHTTPError
 from live.provider_settings import ModelService
 from live.reference_index_maintenance import _startup_scope_safe
@@ -54,7 +55,7 @@ class _FakeAuditModel:
         from contextlib import nullcontext
         return nullcontext()
 
-    def _structured(self, system, content, contract, *, usage_stage=None, before_request=None,
+    def _structured(self, system, content, contract, *, validate=None, usage_stage=None, before_request=None,
                     before_dispatch=None, on_response=None, **kwargs):
         if before_request:
             before_request()
@@ -69,7 +70,8 @@ class _FakeAuditModel:
             raw = self.gap_responses.pop(0)
         else:
             raise AssertionError(f"unexpected stage {usage_stage}")
-        return contract.model_validate(raw)
+        parsed = contract.model_validate(raw)
+        return validate(parsed) if validate else parsed
 
     def call(self, system, content, *, audit=False, before_request=None, before_dispatch=None,
              on_response=None, **kwargs):
@@ -1024,12 +1026,49 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
                 self.assertEqual(after["items"], before["items"])
                 self.assertIsNone(self.wb.claim_audit_work(self.agent))
 
+    def test_scene_gate_budget_before_handoff_does_not_record_work_or_unknown(self):
+        for exhausted_on_repair in (False, True):
+            with self.subTest(exhausted_on_repair=exhausted_on_repair):
+                mid, _ = self._create_real_meeting_with_utterances(count=1)
+                self.wb.control(self.owner, mid, "end")
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, "wb_meeting", mid)
+                    m["summary"]["state"] = "completed"
+                    self.wb._save(db, m)
+                work = self.wb.claim_audit_work(self.agent)
+                emitted = []
+                model = TextModel(None, ModelService())
+                runtime = WorkbenchRuntime(self.wb, model=model)
+
+                def model_call(*args, before_dispatch, on_response, **kwargs):
+                    if exhausted_on_repair and not emitted:
+                        before_dispatch()
+                        emitted.append(True)
+                        on_response()
+                        return {"mode": "invalid"}
+                    raise ModelBudgetExhausted("model request limit reached")
+
+                try:
+                    with patch.object(model, "call", side_effect=model_call) as calls, \
+                         patch.object(runtime, "_check_meeting_client", return_value=None):
+                        runtime._claim_audit(self.agent, work, model)
+                        self.assertEqual(calls.call_count, 1 + int(exhausted_on_repair))
+                finally:
+                    runtime.close()
+                self.assertEqual(len(emitted), int(exhausted_on_repair))
+                snap = self.wb.snapshot(self.owner, mid)["meeting"]
+                self.assertIsNone(snap.get("scene_gate"))
+                self.assertEqual(snap["claim_audit"]["state"], "failed")
+                self.assertEqual(snap["claim_audit"]["error_details"]["code"], "budget_exhausted")
+                self.assertIsNone(self.wb.claim_audit_work(self.agent))
+
     def test_rerun_grounded_drop_all_is_empty_but_unusable_groups_preserve_old_document(self):
         candidate = {"s": "S1", "severity": "high", "object": "交付依据", "title": "交付时间缺少证据",
                      "impact": "工期判断失误", "route": "internal", "needed_evidence": "签单"}
         group = {"primary": "C99", "members": ["C99"], "tier": "P0", "title": "交付时间缺少证据",
                  "impact": "工期判断失误", "route": "internal", "needed_evidence": "签单"}
-        for outcome in ("unusable", "invalid_source", "drop_all"):
+        for outcome in ("unusable", "invalid_source", "mixed_source", "corrected_source",
+                        "invalid_primary", "keep_and_drop", "double_group", "drop_all"):
             with self.subTest(outcome=outcome):
                 mid, segs = self._create_real_meeting_with_utterances(count=1)
                 self.wb.control(self.owner, mid, "end")
@@ -1041,12 +1080,26 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
                     m = self.wb.store._get(db, "wb_meeting", mid)
                     m["summary"]["state"] = "completed"
                     self.wb._save(db, m)
-                replies = [{"items": [dict(candidate, s="S999" if outcome == "invalid_source" else "S1")]},
-                           {"items": []}]
-                if outcome == "unusable":
-                    replies.extend([{"groups": [group], "dropped_ids": []}, {"bad": []}])
-                elif outcome == "drop_all":
-                    replies.append({"groups": [], "dropped_ids": ["C1"]})
+                invalid = dict(candidate, s="S999")
+                valid_group = dict(group, primary="C1", members=["C1"])
+                if outcome == "invalid_source":
+                    replies = [{"items": [invalid]}, {"items": [invalid]}]
+                elif outcome == "mixed_source":
+                    replies = [{"items": [candidate, invalid]}, {"items": [candidate, invalid]}]
+                else:
+                    replies = [{"items": [candidate]}, {"items": []}]
+                    if outcome == "corrected_source":
+                        replies.insert(0, {"items": [candidate, invalid]})
+                    bad_groups = {
+                        "unusable": {"groups": [group], "dropped_ids": []},
+                        "invalid_primary": {"groups": [dict(group, members=["C1"])], "dropped_ids": []},
+                        "keep_and_drop": {"groups": [valid_group], "dropped_ids": ["C1"]},
+                        "double_group": {"groups": [valid_group, valid_group], "dropped_ids": []},
+                    }
+                    if outcome in bad_groups:
+                        replies.extend([bad_groups[outcome], {"bad": []}])
+                    else:
+                        replies.append({"groups": [], "dropped_ids": ["C1"]})
                 work = self.wb.claim_audit_work(self.agent)
                 model = TextModel(None, ModelService())
                 runtime = WorkbenchRuntime(self.wb, model=model)
@@ -1058,7 +1111,7 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
                 finally:
                     runtime.close()
                 new = self.wb.get_claim_audit(self.owner, mid)
-                if outcome == "drop_all":
+                if outcome in {"drop_all", "corrected_source"}:
                     self.assertEqual((new["state"], new["doc_generation"], new["items"]), ("completed", 2, []))
                 else:
                     self.assertEqual((new["state"], new["doc_generation"], new["items"]), ("failed", 1, old["items"]))

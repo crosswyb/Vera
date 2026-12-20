@@ -1602,7 +1602,7 @@ export function MeetingView(props: MeetingViewProps) {
                       doc={props.claimAuditDoc ?? null}
                       loading={Boolean(props.claimAuditLoading)}
                       error={props.claimAuditError ?? null}
-                      modelEnabled={Boolean(snapshot.capabilities?.model_enabled)}
+                      capabilities={snapshot.capabilities}
                       hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
                       onRunAudit={async (confirmReplace) => {
                         await props.onRunClaimAudit?.(confirmReplace)

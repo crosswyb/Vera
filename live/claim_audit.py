@@ -506,14 +506,15 @@ def build_stage3_transcript_context(
     return {ordered_sids[p]: s_to_text[ordered_sids[p]] for p in sorted(keep_positions)}
 
 
-def validate_stage3_coverage(parsed: AuditAdjudicateOutput, valid_cids: set[str]) -> None:
-    """Reject missing or duplicate real candidate IDs; tolerate harmless unknown placeholders."""
+def validate_stage3_coverage(
+    parsed: AuditAdjudicateOutput, valid_cids: set[str], *, allow_missing: bool = False,
+) -> None:
+    """Require real primary anchors and unambiguous assignments; ignore extra member placeholders."""
     assigned: list[str] = []
     for group in parsed.groups:
-        seen_in_group = {m for m in group.members if m in valid_cids}
-        if group.primary in valid_cids:
-            seen_in_group.add(group.primary)
-        assigned.extend(seen_in_group)
+        if group.primary not in valid_cids:
+            raise OutputValidationError([{"field": "primary", "code": "invalid_candidate_reference"}])
+        assigned.extend({group.primary, *(m for m in group.members if m in valid_cids)})
     for cid in parsed.dropped_ids:
         if cid in valid_cids:
             assigned.append(cid)
@@ -521,11 +522,10 @@ def validate_stage3_coverage(parsed: AuditAdjudicateOutput, valid_cids: set[str]
     counts = Counter(assigned)
     dups = sorted(cid for cid, cnt in counts.items() if cnt > 1)
     missing = sorted(valid_cids - set(counts.keys()))
-    if dups or missing:
-        raise ValueError(
-            f"C# 归属完整性校验未通过: missing={missing}, duplicate={dups}。"
-            "每个有效候选 C# 必须恰好出现一次（进 groups[].members 或 dropped_ids），严禁遗漏或重复。"
-        )
+    if dups:
+        raise OutputValidationError([{"field": "groups", "code": "conflicting_candidate_assignment"}])
+    if missing and not allow_missing:
+        raise ValueError(f"C# 归属完整性校验未通过: missing={missing}。每个有效候选必须恰好出现一次。")
 
 
 def _anchor_distance(sid_a: str, sid_b: str, timeline: dict[str, dict[str, Any]]) -> tuple[bool, int]:
@@ -721,7 +721,6 @@ def run_claim_audit_pipeline(
     valid_sids = set(s_to_seg.keys())
     multi_window = len(windows) > 1
     raw_candidates: list[dict[str, Any]] = []
-    saw_discovery_items = False
 
     discovery_correction = (
         "仅返回符合 Schema 的 JSON 对象，包含 items 数组（最多 10 条）。"
@@ -735,6 +734,11 @@ def run_claim_audit_pipeline(
         }
         win_valid_sids = {row["sid"] for row in win_rows}
 
+        def require_window_anchors(output: AuditDiscoveryOutput) -> AuditDiscoveryOutput:
+            if any(item.s not in win_valid_sids for item in output.items):
+                raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
+            return output
+
         for origin_key, system_prompt, stage_name in (
             ("open_claims", AUDIT_OPEN_SYSTEM, "audit_open"),
             ("adversarial_gaps", AUDIT_GAP_SYSTEM, "audit_gap"),
@@ -743,6 +747,7 @@ def run_claim_audit_pipeline(
                 system_prompt,
                 win_payload,
                 AuditDiscoveryOutput,
+                validate=require_window_anchors,
                 conversation_id=meeting_id,
                 audit=True,
                 correction_instruction=discovery_correction,
@@ -751,14 +756,7 @@ def run_claim_audit_pipeline(
                 on_response=on_response,
                 usage_stage=stage_name,
             )
-            saw_discovery_items |= bool(parsed.items)
-            kept = 0
-            for item in parsed.items:
-                if item.s not in win_valid_sids:
-                    continue
-                if kept >= PER_WINDOW_ITEM_LIMIT:
-                    break
-                kept += 1
+            for item in parsed.items[:PER_WINDOW_ITEM_LIMIT]:
                 raw_candidates.append(
                     {
                         "s": item.s,
@@ -776,8 +774,6 @@ def run_claim_audit_pipeline(
 
     consolidated = consolidate_candidates(raw_candidates, valid_sids, max_candidates=STAGE3_MAX_CANDIDATES)
     if not consolidated:
-        if saw_discovery_items:
-            raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
         return {"truncated_scope_note": truncated_scope_note, "items": []}
 
     cand_map: dict[str, dict[str, Any]] = {}
@@ -938,14 +934,11 @@ def _run_stage3_with_fallback(
                     on_response=on_response,
                 )
             parsed = AuditAdjudicateOutput.model_validate(decode_json_object(raw))
-            grounded_groups = [
-                group for group in parsed.groups
-                if any(cid in valid_cids for cid in (group.primary, *group.members))
-            ]
-            if parsed.groups and not grounded_groups:
-                raise ValueError("没有任何分组引用本次真实候选编号。")
-            if attempt == 0 and grounded_groups:
-                attempt1_parsed = parsed.model_copy(update={"groups": grounded_groups})
+            # Only omission (not hallucinated anchors or contradictory assignments)
+            # is recoverable from the first attempt if repair itself fails.
+            if attempt == 0 and parsed.groups:
+                validate_stage3_coverage(parsed, valid_cids, allow_missing=True)
+                attempt1_parsed = parsed
             validate_stage3_coverage(parsed, valid_cids)
             return parsed
         except (ValueError, ValidationError) as exc:
