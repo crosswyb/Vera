@@ -72,7 +72,11 @@ import {
 } from './lib/navigation'
 import { useNativeState } from './hooks/useNativeState'
 import type {
+  AuditPromoteContext,
   AudioSourceKind,
+  ClaimAuditDocument,
+  ClaimAuditItem,
+  ClaimAuditSummary,
   DensityPreference,
   DetailTabKey,
   HomeResponse,
@@ -84,6 +88,7 @@ import type {
   NativeState,
   QuestionRecord,
   RouteKind,
+  SceneGateState,
   ServiceSettingsResponse,
   SettingsTabKey,
   ThemePreference,
@@ -641,7 +646,15 @@ export function App() {
     meetingId: string
     prefill: string
     editing: QuestionRecord | null
-  }>({ open: false, meetingId: '', prefill: '', editing: null })
+    auditPromoteContext?: AuditPromoteContext | null
+  }>({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
+  const [summarySubTab, setSummarySubTab] = useState<'summary' | 'claim_audit'>('summary')
+  const [returnToClaimAudit, setReturnToClaimAudit] = useState(false)
+  const [claimAuditDoc, setClaimAuditDoc] = useState<ClaimAuditDocument | null>(null)
+  const [claimAuditLoading, setClaimAuditLoading] = useState(false)
+  const [claimAuditError, setClaimAuditError] = useState<string | null>(null)
+  const [claimAuditRetryNonce, setClaimAuditRetryNonce] = useState(0)
+  const claimAuditReqSeqRef = useRef(0)
   const [publicQueryTarget, setPublicQueryTarget] = useState<QuestionRecord | null>(null)
   const [memoryFeedbackTarget, setMemoryFeedbackTarget] = useState<{
     meetingId: string
@@ -1009,7 +1022,13 @@ export function App() {
     setSummaryRevState((view) => view.meetingId === mid ? { open: false, meetingId: '' } : view)
     setSourceDialogState((view) => view.meetingId === mid ? { open: false, meetingId: '', segmentId: '' } : view)
     setQuestionDialogState((view) => view.meetingId === mid
-      ? { open: false, meetingId: '', prefill: '', editing: null } : view)
+      ? { open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null } : view)
+    setClaimAuditDoc((doc) => doc?.meeting_id === mid ? null : doc)
+    setClaimAuditError(null)
+    setClaimAuditLoading(false)
+    setSummarySubTab('summary')
+    setReturnToClaimAudit(false)
+    claimAuditReqSeqRef.current += 1
     setMemoryFeedbackTarget((view) => view?.meetingId === mid || view?.sourceMeetingId === mid ? null : view)
     setPublicQueryTarget((view) => view?.meeting_id === mid ? null : view)
     setRenameTarget((view) => view?.id === mid ? null : view)
@@ -1103,13 +1122,40 @@ export function App() {
     })
   }
 
+  const isOwnerForAudit = home?.member?.role === 'owner'
+
   // A stale dialog may never submit against a different card/session.
   useLayoutEffect(() => {
     if (questionDialogState.editing && !canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) {
-      setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null })
+      setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
+    }
+    if (
+      questionDialogState.auditPromoteContext &&
+      (!authed ||
+        !isOwnerForAudit ||
+        !activeSnapshot?.meeting.claim_audit ||
+        questionDialogState.meetingId !== activeMeetingId ||
+        route !== 'meeting' ||
+        activeSnapshot.meeting.claim_audit.generation !== questionDialogState.auditPromoteContext.generation)
+    ) {
+      setQuestionDialogState({ open: false, meetingId: '', prefill: '', editing: null, auditPromoteContext: null })
     }
     if (publicQueryTarget && !canActOnQuestion(activeMeetingId || '', publicQueryTarget)) setPublicQueryTarget(null)
-  }, [activeMeetingId, selectedQuestionId, route, evidenceReady, pendingQuestions, snapshot, authGeneration, questionDialogState.editing, publicQueryTarget])
+  }, [
+    authed,
+    isOwnerForAudit,
+    activeMeetingId,
+    selectedQuestionId,
+    route,
+    evidenceReady,
+    pendingQuestions,
+    snapshot,
+    authGeneration,
+    questionDialogState.editing,
+    questionDialogState.auditPromoteContext,
+    questionDialogState.meetingId,
+    publicQueryTarget,
+  ])
 
   // Navigation invalidates reads even when returning to the same meeting ID.
   useLayoutEffect(() => {
@@ -1417,6 +1463,7 @@ export function App() {
     activeSnapshot &&
       (activeSnapshot.meeting.state === 'active' ||
         activeSnapshot.meeting.merged_audio?.state === 'merging' ||
+        ['pending', 'running'].includes(activeSnapshot.meeting.claim_audit?.state || '') ||
         selectCurrentQuestions(activeSnapshot.questions).some((q) => isWorkingQuestion(q.state)) ||
         isCapturingViewedMeeting),
   )
@@ -1537,6 +1584,91 @@ export function App() {
     setSummaryError(null)
     void loadSummaryMarkdown(activeMeetingId, currentSummaryRevisionKey, true)
   }, [activeMeetingId, currentSummaryRevisionKey, loadSummaryMarkdown])
+
+  // Reset claim audit sub-view when switching meetings or leaving meeting route.
+  useEffect(() => {
+    setSummarySubTab('summary')
+    setReturnToClaimAudit(false)
+    setClaimAuditDoc(null)
+    setClaimAuditError(null)
+    setClaimAuditLoading(false)
+    claimAuditReqSeqRef.current += 1
+  }, [activeMeetingId, authGeneration, route])
+
+  const claimAuditState = activeSnapshot?.meeting.claim_audit?.state ?? ''
+  const claimAuditGeneration = activeSnapshot?.meeting.claim_audit?.generation ?? 0
+  const claimAuditBasisStale = Boolean(activeSnapshot?.meeting.claim_audit?.basis_stale)
+  const claimAuditUpdatedAt = activeSnapshot?.meeting.claim_audit?.updated_at ?? 0
+  const transcriptRevisionEpoch = activeSnapshot?.transcript_page?.revision_epoch ?? 0
+
+  useEffect(() => {
+    if (
+      !authed ||
+      !isOwnerForAudit ||
+      route !== 'meeting' ||
+      meetingTab !== 'summary' ||
+      summarySubTab !== 'claim_audit' ||
+      !activeMeetingId
+    ) {
+      return
+    }
+    const controller = new AbortController()
+    const seq = ++claimAuditReqSeqRef.current
+    setClaimAuditLoading(true)
+    setClaimAuditError(null)
+    void api<ClaimAuditDocument>(
+      `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit`,
+      {
+        fresh: true,
+        signal: controller.signal,
+        isCurrent: () =>
+          claimAuditReqSeqRef.current === seq && activeMeetingIdRef.current === activeMeetingId,
+      },
+    )
+      .then((doc) => {
+        if (
+          controller.signal.aborted ||
+          claimAuditReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== activeMeetingId
+        ) {
+          return
+        }
+        setClaimAuditDoc(doc)
+        setClaimAuditError(null)
+      })
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof DOMException && err.name === 'AbortError') ||
+          claimAuditReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== activeMeetingId
+        ) {
+          return
+        }
+        setClaimAuditError(err instanceof Error ? err.message : '读取风险审校失败')
+      })
+      .finally(() => {
+        if (claimAuditReqSeqRef.current === seq) {
+          setClaimAuditLoading(false)
+        }
+      })
+    return () => controller.abort()
+  }, [
+    api,
+    authed,
+    isOwnerForAudit,
+    authGeneration,
+    route,
+    meetingTab,
+    summarySubTab,
+    activeMeetingId,
+    claimAuditState,
+    claimAuditGeneration,
+    claimAuditBasisStale,
+    claimAuditUpdatedAt,
+    transcriptRevisionEpoch,
+    claimAuditRetryNonce,
+  ])
 
   useEffect(() => {
     if (
@@ -2354,6 +2486,7 @@ export function App() {
               onMeetingTabChange={(tab) => {
                 searchSeqRef.current += 1
                 setFullSearchOpen(false)
+                setReturnToClaimAudit(false)
                 setMeetingTab(tab)
                 if (activeMeetingIdRef.current) {
                   const nextHash = buildMeetingHash(activeMeetingIdRef.current, {
@@ -2425,6 +2558,7 @@ export function App() {
                 setLoadingOlder(false)
                 setOlderPage(null)
                 setFocusedSegmentId(null)
+                setReturnToClaimAudit(false)
                 setFollowLatest(true)
               }}
               onInspectSegment={(seg) => {
@@ -2440,6 +2574,7 @@ export function App() {
               evidenceCurrent={evidenceCurrent}
               onLocateSegment={(sid) => {
                 setFullSearchOpen(false)
+                setReturnToClaimAudit(false)
                 setMeetingTab('transcript')
                 setFollowLatest(false)
                 setFocusedSegmentId(sid)
@@ -2453,7 +2588,7 @@ export function App() {
                 })
                 await loadSnapshot(activeMeetingId, false)
               }}
-              onOpenQuestionDialog={(prefill = '', editQuestion) => {
+              onOpenQuestionDialog={(prefill = '', editQuestion, auditPromoteContext) => {
                 if (!activeMeetingId) return
                 if (editQuestion) clearQuestionFeedback()
                 setQuestionDialogState({
@@ -2461,8 +2596,91 @@ export function App() {
                   meetingId: activeMeetingId,
                   prefill,
                   editing: editQuestion ?? null,
+                  auditPromoteContext: auditPromoteContext ?? null,
                 })
               }}
+              summarySubTab={summarySubTab}
+              onSummarySubTabChange={(sub) => {
+                setSummarySubTab(sub)
+                if (sub === 'claim_audit') setReturnToClaimAudit(false)
+              }}
+              claimAuditDoc={claimAuditDoc?.meeting_id === activeMeetingId ? claimAuditDoc : null}
+              claimAuditLoading={claimAuditLoading}
+              claimAuditError={claimAuditError}
+              returnToClaimAuditVisible={returnToClaimAudit && meetingTab === 'transcript'}
+              onReturnToClaimAudit={() => {
+                setReturnToClaimAudit(false)
+                setMeetingTab('summary')
+                setSummarySubTab('claim_audit')
+              }}
+              onOverrideSceneGate={async () => {
+                if (!activeMeetingId) return
+                try {
+                  await api<SceneGateState>(
+                    `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/scene-gate/override`,
+                    { method: 'POST', body: {} },
+                  )
+                  notify('已切换为工作会议模式')
+                  await loadSnapshot(activeMeetingId, false)
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '切换工作会议模式失败')
+                }
+              }}
+              onRunClaimAudit={async (confirmReplace) => {
+                if (!activeMeetingId) return
+                try {
+                  const meta = await api<ClaimAuditSummary>(
+                    `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit/run`,
+                    { method: 'POST', body: { confirm_replace: confirmReplace } },
+                  )
+                  setClaimAuditDoc((prev) =>
+                    prev && prev.meeting_id === activeMeetingId ? { ...prev, ...meta } : prev,
+                  )
+                  notify('已提交会后风险审校')
+                  await loadSnapshot(activeMeetingId, false)
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '启动风险审校失败')
+                }
+              }}
+              onClaimAuditItemAction={async (item, action) => {
+                if (!activeMeetingId) return
+                const gen =
+                  claimAuditDoc?.generation ?? activeSnapshot?.meeting.claim_audit?.generation ?? 1
+                try {
+                  const res = await api<{ item: ClaimAuditItem; claim_audit: ClaimAuditSummary }>(
+                    `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit/items/${encodeURIComponent(item.id)}/action`,
+                    { method: 'POST', body: { action, expected_generation: gen } },
+                  )
+                  setClaimAuditDoc((prev) =>
+                    prev && prev.meeting_id === activeMeetingId
+                      ? {
+                          ...prev,
+                          ...res.claim_audit,
+                          items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
+                        }
+                      : prev,
+                  )
+                  await loadSnapshot(activeMeetingId, false)
+                } catch (err) {
+                  notify(err instanceof Error ? err.message : '更新审校状态失败')
+                }
+              }}
+              onInspectAuditSource={(sid) => {
+                if (!activeMeetingId) return
+                const inLoadedSegments = visibleSegments.some((s) => (s.segment_id || s.id) === sid)
+                if (inLoadedSegments) {
+                  setReturnToClaimAudit(true)
+                  setFullSearchOpen(false)
+                  setMeetingTab('transcript')
+                  setFollowLatest(false)
+                  setFocusedSegmentId(sid)
+                  setFocusRequestSeq((n) => n + 1)
+                } else {
+                  setSourceDialogState({ open: true, meetingId: activeMeetingId, segmentId: sid })
+                }
+              }}
+              onRetryClaimAuditLoad={() => setClaimAuditRetryNonce((n) => n + 1)}
+              onNotify={notify}
               onOpenPublicQueryDialog={(q) => {
                 clearQuestionFeedback()
                 setPublicQueryTarget(q)
@@ -2947,12 +3165,26 @@ export function App() {
       />
 
       <QuestionDialog
-        open={questionDialogState.open && (!questionDialogState.editing ||
-          canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing))}
+        open={
+          questionDialogState.open &&
+          (!questionDialogState.editing ||
+            canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) &&
+          (!questionDialogState.auditPromoteContext ||
+            (authed &&
+              isOwner &&
+              Boolean(activeSnapshot?.meeting.claim_audit) &&
+              questionDialogState.meetingId === activeMeetingId &&
+              route === 'meeting'))
+        }
         effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => setQuestionDialogState((s) => ({ ...s, open }))}
+        onOpenChange={(open) =>
+          setQuestionDialogState((s) =>
+            open ? { ...s, open } : { ...s, open: false, auditPromoteContext: null },
+          )
+        }
         prefill={questionDialogState.prefill}
         editingQuestion={questionDialogState.editing}
+        auditPromoteContext={questionDialogState.auditPromoteContext ?? null}
         isOwner={isOwner}
         otherConfirmedTermCount={countOtherActiveSummaryTermCorrections(
           snapshot?.questions ?? [],
@@ -2965,6 +3197,37 @@ export function App() {
         onSubmit={async ({ title, publicQuery, forceWeb, applyTermsToSummary }) => {
           const mid = questionDialogState.meetingId || activeMeetingId
           if (!mid) return
+          if (questionDialogState.auditPromoteContext) {
+            const ctx = questionDialogState.auditPromoteContext
+            const res = await api<{
+              question: QuestionRecord
+              item: ClaimAuditItem
+              claim_audit: ClaimAuditSummary
+            }>(
+              `/live/v2/meetings/${encodeURIComponent(mid)}/claim-audit/items/${encodeURIComponent(ctx.itemId)}/promote`,
+              {
+                method: 'POST',
+                body: {
+                  expected_generation: ctx.generation,
+                  title,
+                  public_query: publicQuery,
+                  web_search_requested: forceWeb,
+                },
+              },
+            )
+            setClaimAuditDoc((prev) =>
+              prev && prev.meeting_id === mid
+                ? {
+                    ...prev,
+                    ...res.claim_audit,
+                    items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
+                  }
+                : prev,
+            )
+            notify('已转为查证问题并加入队列')
+            if (mid === activeMeetingId) await loadSnapshot(mid, false)
+            return
+          }
           if (questionDialogState.editing) {
             const q = questionDialogState.editing
             const hasSummary = Boolean(

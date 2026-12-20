@@ -27,6 +27,20 @@ def create_app(database=None, config=None):
         capabilities["detection_triage"] = not app.config.get("TESTING", False)
     if "memory_live_enrichment" not in capabilities:
         capabilities["memory_live_enrichment"] = not app.config.get("TESTING", False)
+    if "scene_gate_enabled" not in capabilities:
+        raw_sg = os.getenv("VERA_WB_SCENE_GATE")
+        capabilities["scene_gate_enabled"] = (
+            raw_sg.lower() not in {"0", "false", "no"}
+            if raw_sg is not None
+            else not app.config.get("TESTING", False)
+        )
+    if "claim_audit_enabled" not in capabilities:
+        raw_ca = os.getenv("VERA_WB_CLAIM_AUDIT")
+        capabilities["claim_audit_enabled"] = (
+            raw_ca.lower() not in {"0", "false", "no"}
+            if raw_ca is not None
+            else not app.config.get("TESTING", False)
+        )
     app.config["WORKBENCH_CAPABILITIES"] = capabilities
     store = LiveStore(Path(app.config["LIVE_DB"]))
     app.extensions["live_store"] = store

@@ -129,25 +129,27 @@ class ModelService(BaseModel):
             return "max_completion_tokens"
         return "max_tokens"
 
-    def payload(self, system, content, *, summary=False, detection=False, routing=False, memory_phase=None):
-        fast = memory_phase == "collect" or (detection or routing) and self.detection_mode == "fast"
+    def payload(self, system, content, *, summary=False, detection=False, routing=False, memory_phase=None, audit=False):
+        fast = audit or memory_phase == "collect" or (detection or routing) and self.detection_mode == "fast"
         thinking = "disabled" if fast else self.thinking
         effort = self.reasoning_effort
         model_name = self.name.rsplit("/", 1)[-1].lower()
         deepseek_protocol = self.provider == "deepseek" or (
             model_name.startswith("deepseek-") and origin(self.base_url) == ("https", "opencode.ai", 443)
             and urlsplit(self.base_url).path in {"/zen/go/v1", "/inference/go/openai/v1"})
-        if memory_phase == "collect":
+        if audit or memory_phase == "collect":
             effort = "none" if self.reasoning_model else "default"
         elif memory_phase == "review" and (deepseek_protocol or self.reasoning_model):
             thinking = "enabled"
             effort = "high"
-        if fast and detection and effort in {"high", "xhigh", "max"}:
+        if fast and not audit and detection and effort in {"high", "xhigh", "max"}:
             effort = "medium"
-        elif fast and routing and effort in {"medium", "high", "xhigh", "max"}:
+        elif fast and not audit and routing and effort in {"medium", "high", "xhigh", "max"}:
             effort = "low"
         tokens = self.max_tokens
-        if tokens is None:
+        if audit:
+            tokens = min(tokens or 8192, 8192)
+        elif tokens is None:
             tokens = 8192
             if not fast:
                 if deepseek_protocol and thinking == "enabled":

@@ -58,6 +58,9 @@ def _startup_scope_safe(db, database):
             OR (json_type(data,'$.summary') IS NOT NULL AND (
                 json_type(data,'$.summary.state') IS NOT 'text'
                 OR json_extract(data,'$.summary.state')='running'))
+            OR (json_type(data,'$.claim_audit') IS NOT NULL AND (
+                json_type(data,'$.claim_audit.state') IS NOT 'text'
+                OR json_extract(data,'$.claim_audit.state')='running'))
             OR (json_type(data,'$.audio_import') IS NOT NULL AND (
                 json_type(data,'$.audio_import.state') IS NOT 'text'
                 OR json_extract(data,'$.audio_import.state')='processing'))

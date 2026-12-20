@@ -257,6 +257,40 @@ def _claim_text(value):
     return _clean(folded(value))
 
 
+_CN_PCT_BODY = r"(?:[零〇一二两三四五六七八九十千万]|百(?!分之))+"
+_PERCENT_TOKEN = re.compile(
+    rf"百分之\s*(?:(\d+(?:\.\d+)?)|({_CN_PCT_BODY}(?:点[零〇一二三四五六七八九]+)?))|(\d+(?:\.\d+)?)\s*[%％]"
+)
+
+
+def extract_percentage_tokens(value):
+    """Return ordered list of (raw_token, normalized_float) for % / 百分之 expressions."""
+    norm = unicodedata.normalize("NFKC", value or "")
+    out = []
+    seen = set()
+    for match in _PERCENT_TOKEN.finditer(norm):
+        raw = match.group(0).strip()
+        num = match.group(1) or match.group(2) or match.group(3)
+        if not num:
+            continue
+        if re.fullmatch(r"\d+(?:\.\d+)?", num):
+            vals = [float(num)]
+        else:
+            vals = [float(p) for p in _parse_cn_numeral(num)]
+        for val in vals:
+            rounded = round(val, 4)
+            key = (raw, rounded)
+            if key not in seen:
+                seen.add(key)
+                out.append((raw, rounded))
+    return out
+
+
+def extract_percentages(value):
+    """Return normalized numeric percentage values (e.g., 80.0 for '80%' / '百分之八十')."""
+    return {val for _, val in extract_percentage_tokens(value)}
+
+
 def _measured_quantities(value):
     items = set()
     norm = unicodedata.normalize("NFKC", value)
@@ -270,7 +304,7 @@ def _measured_quantities(value):
                 items.add((norm_rel, parsed, norm_unit))
     for relation, number in re.findall(
         r"(大于等于|小于等于|不低于|不高于|不少于|不超过|低于|高于|超过|小于|大于|等于|至少|至多|[<>≤≥=]{1,2})?"
-        r"\s*百分之\s*(\d+(?:\.\d+)?|[零〇一二两三四五六七八九十百千万]+(?:点[零〇一二三四五六七八九]+)?)",
+        rf"\s*百分之\s*(\d+(?:\.\d+)?|{_CN_PCT_BODY}(?:点[零〇一二三四五六七八九]+)?)",
         norm,
     ):
         norm_rel = _RELATION_EQUIV.get(relation, relation)

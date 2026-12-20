@@ -41,10 +41,17 @@ from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
 from live.source_reader import DeepSeekSearch, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, TavilySearch, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
 from live.store import LiveError, require
+from live.claim_audit import (
+    LISTEN_DELEGATION_ONLY_INSTRUCTION,
+    SCENE_GATE_SYSTEM,
+    decode_json_object,
+    run_claim_audit_pipeline,
+    slice_listen_delegation_segments,
+)
 from live.workbench_contracts import (
     AnalysisItem, AnalysisSection, AnswerBrief, AnswerPoint, CitationChoice, Decisions,
     AskArtifactReply, AskMeetingReply, MeetingOverview, MeetingReply, MeetingSummaryDraft, MemoryVerification,
-    PublicQueryDraft, ResearchDraft, SearchDecision, SUMMARY_SECTIONS, TriageDecision,
+    PublicQueryDraft, ResearchDraft, SceneGateDecision, SearchDecision, SUMMARY_SECTIONS, TriageDecision,
 )
 
 
@@ -59,7 +66,7 @@ COORDINATOR_SYSTEM = """你是会议查证协调器。输入的转写、meeting_
 - 以下四类禁止新建问题，直接跳过：
   1) 现场指屏/界面找入口：问当前工具或演示页面“在哪看”“点哪里”“图谱/MCP/数据管道入口在哪里”等界面操作问，严禁建题；
   2) 当场已答出或已拍板：同批或紧邻后文已有同事当场给出答案、演示指明或拍板确认（含“行，还是用内网吧”这类口语收口句，不得因ASR误带问号而建题），严禁建题；
-  3) 纯内部同事口头确认/排期进度：仅仅是问某位同事私人进度或口头约定（无外部产品、模型或方法论查证需求）时不建题；但即使发生在内部测试复盘、排名讨论或口语讨论中，只要发言人点名了外部模型、产品或选型候选（如新模型名称/版本对比、模型能力或排名核实、即使是听写存疑的新型号名），必须按【1】建独立查证问题（public/mixed），不得因为上下文涉及内部测试而跳过；
+  3) 纯内部同事口头确认/排期进度：仅仅是问某位同事私人进度、口头约定、或让同事发示例表/发接口文档到群里（归入纪要actions，不建查证问题；无外部产品、模型或方法论查证需求）时不建题；但即使发生在内部测试复盘、排名讨论或口语讨论中，只要发言人点名了外部模型、产品或选型候选（如新模型名称/版本对比、模型能力或排名核实、即使是听写存疑的新型号名），必须按【1】建独立查证问题（public/mixed），不得因为上下文涉及内部测试而跳过；
   4) 脱离全会行业语境的单句孤立ASR同音错词：若全会（recent_segments、meeting_state、existing_questions）一直在围绕某一明确领域概念展开（如围绕企业“业务图谱”讨论），而单句新发言突然飘出与全会行业完全跨界且音近的孤立词（如突然变成医药领域的“药物图谱”），严禁按该跨界错词盲目建题或发起偏离主题的公网检索；若仅是承接已知概念的口语过渡则直接跳过，若确有针对原领域概念的未决疑问，须还原为上下文已确立的领域词后再判断。
 - 培训或录屏回放中的陈述默认留在纪要。确实值得核验但不会影响当前决定的补充调研可建题，设defer_research=true。source为采音来源，仅作识别播放内容的线索。
 
@@ -591,12 +598,14 @@ class TextModel:
             local.stage = prev_stage
             local.correction = prev_corr
 
-    def _usage_meta(self, started, *, is_summary=False, detection=False, routing=False, memory_phase=None):
+    def _usage_meta(self, started, *, is_summary=False, detection=False, routing=False, memory_phase=None, audit=False):
         local = getattr(self, "_usage_local", None)
         stage = getattr(local, "stage", None) if local is not None else None
         correction = bool(getattr(local, "correction", False)) if local is not None else False
         if not stage:
-            if memory_phase:
+            if audit:
+                stage = "claim_audit"
+            elif memory_phase:
                 stage = f"learning_{memory_phase}"
             elif is_summary:
                 stage = "summary"
@@ -614,7 +623,7 @@ class TextModel:
 
     def call(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
              before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None,
-             on_response=None):
+             on_response=None, audit=False):
         if has_local_material(content):
             raise ValueError("本机资料不可用于模型请求")
         endpoint = self.config.base_url
@@ -625,7 +634,8 @@ class TextModel:
                 before_request()
             is_summary = system.startswith(SUMMARY_ROLE)
             payload = self.config.payload(system, content, summary=is_summary,
-                                          detection=detection, routing=routing, memory_phase=memory_phase)
+                                          detection=detection, routing=routing, memory_phase=memory_phase,
+                                          audit=audit)
             headers = model_headers(self.config, conversation_id or self.probe_session_id)
             started = time.monotonic()
             timeout = self.config.timeout_seconds
@@ -634,7 +644,7 @@ class TextModel:
                 progress('model_dispatch_check', {})  # Recheck lease after waiting for a model slot, before reserving quota.
                 if not routing:
                     payload["stream"] = True
-            elif is_summary and not routing:
+            elif (is_summary or audit) and not routing:
                 payload["stream"] = True
             reservation = self.budget.reserve()
             if progress:
@@ -675,7 +685,7 @@ class TextModel:
                             if retry_after is not None:
                                 error.diagnostic["retry_after_seconds"] = retry_after
                             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
-                                                          routing=routing, memory_phase=memory_phase)
+                                                          routing=routing, memory_phase=memory_phase, audit=audit)
                             self.budget.record(reservation, {**usage_meta, "http_status": response.status_code, "diagnostic": error.diagnostic})
                             raise error
                         streaming = "text/event-stream" in getattr(response, "headers", {}).get("Content-Type", "").lower()
@@ -691,7 +701,7 @@ class TextModel:
                                     diagnostic.update(limit_kind="wire" if streaming else "buffered", limit_bytes=wire_limit,
                                                       message=f"模型服务响应超过应用的 {wire_limit // 1_000_000} MB {'流式传输' if streaming else '接收'}上限。")
                                 usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
-                                                              routing=routing, memory_phase=memory_phase)
+                                                              routing=routing, memory_phase=memory_phase, audit=audit)
                                 self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                                 raise OutcomeUnknown(diagnostic=diagnostic)
                         result = read_completion(response, check, None if routing else progress)
@@ -701,7 +711,7 @@ class TextModel:
                     diagnostic.update(limit_kind=exc.kind, limit_bytes=exc.limit, received_bytes=size, http_status=200,
                         message="模型服务解码内容或单个流式事件超过应用的 1 MB 上限。")
                     usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
-                                                  routing=routing, memory_phase=memory_phase)
+                                                  routing=routing, memory_phase=memory_phase, audit=audit)
                     self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                     raise OutcomeUnknown(diagnostic=diagnostic) from None
                 except requests.RequestException as exc:
@@ -713,7 +723,7 @@ class TextModel:
                     if response_received:
                         diagnostic.update(http_status=200, received_bytes=size)
                     usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
-                                                  routing=routing, memory_phase=memory_phase)
+                                                  routing=routing, memory_phase=memory_phase, audit=audit)
                     self.budget.record(reservation, {**usage_meta, "state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
                     raise OutcomeUnknown(diagnostic=diagnostic) from None
             if not isinstance(result, dict):
@@ -722,7 +732,7 @@ class TextModel:
             usage = {k: usage[k] for k in ("prompt_tokens", "completion_tokens", "total_tokens")
                      if isinstance(usage, dict) and type(usage.get(k)) is int}
             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
-                                          routing=routing, memory_phase=memory_phase)
+                                          routing=routing, memory_phase=memory_phase, audit=audit)
             self.budget.record(reservation, {**usage, **usage_meta})
             try:
                 choice = result["choices"][0]
@@ -735,6 +745,11 @@ class TextModel:
                     raise OutputValidationError([{"field": "response", "code": code}], response=metadata, terminal=True)
                 if not isinstance(answer, str):
                     raise ValueError("model output incomplete")
+                if audit:
+                    try:
+                        return decode_json_object(answer)
+                    except ValueError:
+                        raise json.JSONDecodeError("malformed audit json", answer[:4000], 0) from None
                 answer = answer.strip()
                 if answer.startswith("```") and answer.endswith("```"):
                     answer = answer.split("\n", 1)[1][:-3].strip()
@@ -744,7 +759,8 @@ class TextModel:
 
     def _structured(self, system, content, contract, validate=None, *, parse=None, conversation_id=None, progress=None,
                     detection=False, routing=False, before_request=None, before_dispatch=None, realtime=False,
-                    observe_dispatch=None, on_correction=None, memory_phase=None, on_response=None, usage_stage=None):
+                    observe_dispatch=None, on_correction=None, memory_phase=None, on_response=None, usage_stage=None,
+                    audit=False, correction_instruction=None):
         system += "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n" + json.dumps(contract.model_json_schema(), ensure_ascii=False)
         prompt = content
         for attempt in range(2):
@@ -756,12 +772,13 @@ class TextModel:
                     raw = self.call(system, prompt, **({"conversation_id": conversation_id} if conversation_id else {}),
                                     **({"progress": progress} if progress else {}), **({"detection": True} if detection else {}),
                                     **({"routing": True} if routing else {}),
+                                    **({"audit": True} if audit else {}),
                                     **({"memory_phase": memory_phase} if memory_phase else {}),
                                     **({"realtime": True} if realtime else {}),
                                     **({"before_dispatch": before_dispatch} if before_dispatch else {}),
                                     **({"observe_dispatch": observe_dispatch} if observe_dispatch else {}),
                                     **({"on_response": on_response} if on_response else {}),
-                                    **({"before_request": before_request} if before_request else {}))
+                                    **({"before_request": before_request} if before_request and not before_dispatch else {}))
                 if progress:
                     progress("model_validating", {})
                 if contract is MeetingSummaryDraft:
@@ -787,8 +804,10 @@ class TextModel:
                     progress("model_correcting", {})
                 # A received, rejected response gets one changed correction
                 # request. Unknown network outcomes never enter this branch.
-                correction = "根据全部校验错误修正输出，仅返回符合Schema的JSON。"
-                if detection:
+                correction = correction_instruction or "根据全部校验错误修正输出，仅返回符合Schema的JSON。"
+                if correction_instruction:
+                    pass
+                elif detection:
                     correction += "保持原 actions 的数量和顺序，仅修正标记的项目。grounding_quote 必须从所引新发言中逐字复制。"
                 elif contract is ResearchDraft:
                     correction += ("只从 quote_options 已有 id 中选择 quote_id，不要输出 Schema 以外的额外字段；"
@@ -818,7 +837,33 @@ class TextModel:
                         correction += REVIEW_REPAIR_HINTS.get(code, "")
                 prompt = {**content, "validation_feedback": issues, "correction_instruction": correction}
                 if contract not in {LearningResult, TopicEvidenceAssessment, AskArtifactReply} and not issubclass(contract, LearningReview):
-                    prompt["previous_response"] = raw
+                    prev_raw = raw if raw is not None else getattr(exc, "doc", None)
+                    if prev_raw is not None:
+                        prompt["previous_response"] = prev_raw
+
+    def scene_gate(self, work, *, before_request=None, before_dispatch=None):
+        """Lightweight Track 1 scene gate: classify work vs listen using verifiable quote_id."""
+        options = quote_options(work["segments"], work["meeting"]["coordinator_cursor"])
+        content = {
+            "segments": [
+                {"segment_id": s["id"], "source": s.get("source"), "text": s["text"]}
+                for s in work["segments"]
+            ],
+            "quote_options": [{"id": opt["id"], "quote": opt["quote"]} for opt in options],
+        }
+        decision = self._structured(
+            SCENE_GATE_SYSTEM,
+            content,
+            SceneGateDecision,
+            conversation_id=work.get("meeting", {}).get("id"),
+            routing=True,
+            realtime=work.get("lane") == "realtime",
+            before_request=before_request,
+            before_dispatch=before_dispatch,
+            correction_instruction='仅返回 {"mode":"work"或"listen","quote_id":null或quote_options中已有id}。',
+            usage_stage="scene_gate",
+        )
+        return decision, options
 
     def triage_detection(self, work, *, before_request=None):
         """Fast Stage-A semantic gate: skip idle chatter batches while preserving preceding context."""
@@ -907,6 +952,8 @@ class TextModel:
                 correction_instruction='只修正 previous_proposal 对应的一个问题，逐字保留已有的有效标题、类型和范围。选择正确原话编号，不得输出空列表或换题；不能修正则保留错误供人工核对。')
             content['action_limit'] = 1
         system = COORDINATOR_SYSTEM + '\nJSON Schema：\n' + json.dumps(Decisions.model_json_schema(), ensure_ascii=False)
+        if work.get("listen_delegation_only") or ((work.get("meeting") or {}).get("scene_gate") or {}).get("mode") == "listen":
+            system += "\n" + LISTEN_DELEGATION_ONLY_INSTRUCTION
         if memory := work.get('memory_context'):
             content['relevant_memory'] = memory['entries']
             system += ('\nrelevant_memory 仅提供历史术语和查证口径，不能补写这场会没有出现的判断。'
@@ -1887,7 +1934,8 @@ class WorkbenchRuntime:
             if self.wb.reap_orphan_research_leases(active_research_leases, self._claimed_research_leases):
                 submitted = True
             self._claimed_research_leases = set(active_research_leases)
-        for actor in self.principals():
+        principals = list(self.principals())
+        for actor in principals:
             if self.model is not None and (self.summary_job is None or self.summary_job.done()):
                 work = self.wb.summary_work(actor)
                 if work:
@@ -1919,13 +1967,22 @@ class WorkbenchRuntime:
                 if work:
                     self.refiner_job = self._submit_worker(self.refiner_pool, "refiner", self._refine_transcript, actor, work, self.model)
                     submitted = True
+        if self.model is not None and (self.summary_job is None or self.summary_job.done()):
+            for actor in principals:
+                work = self.wb.claim_audit_work(actor)
+                if work:
+                    self.summary_job = self._submit_worker(self.summary_pool, "claim_audit", self._claim_audit, actor, work, self.model)
+                    submitted = True
+                    break
         if submitted or (self.audio_job is not None and not self.audio_job.done()):
             return True
         with self.wb.store.read_transaction() as db:
             return db.execute(
                 """SELECT 1 FROM records WHERE kind='wb_meeting'
                    AND (json_extract(data,'$.state')='active'
-                        OR json_extract(data,'$.coordinator_state') IN ('pending','retry_wait'))
+                        OR json_extract(data,'$.coordinator_state') IN ('pending','retry_wait')
+                        OR (json_extract(data,'$.state')='ended'
+                            AND json_extract(data,'$.claim_audit.state')='pending'))
                    LIMIT 1"""
             ).fetchone() is not None
 
@@ -1954,6 +2011,8 @@ class WorkbenchRuntime:
                         self.wb.coordinator_failed(actor, work, unknown=True, code="outcome_unknown", details=details)
                     elif kind == "summary":
                         self.wb.finish_summary(actor, work, error="outcome_unknown")
+                    elif kind == "claim_audit":
+                        self.wb.finish_claim_audit(actor, work, error="outcome_unknown")
                     elif kind == "learning":
                         # Use the claimed recipient. The database lease also
                         # checks the current permission, source and generation.
@@ -2070,11 +2129,43 @@ class WorkbenchRuntime:
                             self._check_meeting_client(service, work)
                             self.wb.validate_coordinator_request(actor, work)
                     check_detection()
+                    if work.get("needs_scene_gate") and not work.get("detection_task"):
+                        gate_mode = "work"
+                        matched_opt = None
+                        try:
+                            gate_decision, sg_options = service.scene_gate(
+                                work, before_request=check_detection, before_dispatch=check_detection
+                            )
+                            if gate_decision.mode == "listen" and gate_decision.quote_id:
+                                matched_opt = next(
+                                    (opt for opt in sg_options if opt["id"] == gate_decision.quote_id),
+                                    None,
+                                )
+                                if matched_opt is not None:
+                                    gate_mode = "listen"
+                        except LiveError:
+                            raise
+                        except Exception:
+                            gate_mode = "work"
+                            matched_opt = None
+                        gate_state = self.wb.commit_scene_gate(actor, work, gate_mode, matched_opt)
+                        work = {**work, "meeting": {**work["meeting"], "scene_gate": gate_state}}
+                        if gate_state.get("mode") == "listen":
+                            sliced = slice_listen_delegation_segments(
+                                work["segments"], work["meeting"]["coordinator_cursor"]
+                            )
+                            if not sliced:
+                                if not self.stop_event.is_set():
+                                    saving = True
+                                    self.wb.commit_decisions(actor, work, Decisions(actions=[]))
+                                return
+                            work = {**work, "segments": sliced, "listen_delegation_only": True}
                     exp_mem = os.getenv("VERA_EXPERIMENTAL_MEMORY_DETECTION")
                     if (self.wb.capabilities.get("detection_triage", False)
                             and work["meeting"].get("data_scope") == "real"
                             and work.get("lane") == "realtime"
                             and not work.get("detection_task")
+                            and not work.get("listen_delegation_only")
                             and hasattr(service, "triage_detection")):
                         try:
                             triage = service.triage_detection(
@@ -2091,6 +2182,7 @@ class WorkbenchRuntime:
                         except Exception:
                             pass  # Fail open to full decisions if triage fails.
                     if (work.get("lane") == "realtime" and not work.get("detection_task")
+                            and not work.get("listen_delegation_only")
                             and (exp_mem == "1" or (exp_mem is None
                                  and self.wb.capabilities.get("memory_live_enrichment", False)
                                  and work["meeting"].get("data_scope") == "real"))):
@@ -2232,6 +2324,51 @@ class WorkbenchRuntime:
                     self.wb.finish_summary(actor, work, error=code, error_details=details)
                 except LiveError:
                     pass  # A corrected/expired transcript invalidates late output.
+
+    def _claim_audit(self, actor, work, model=None):
+        if self.stop_event.is_set():
+            return
+        try:
+            service = model or self.model
+            if not isinstance(service, TextModel):
+                raise ValueError("claim audit requires configured TextModel")
+
+            def authorize(dispatch=None):
+                with self.wb.provider_settings.lock:
+                    self._check_meeting_client(service, work)
+                    self.wb.check_claim_audit_work(actor, work, dispatch=dispatch)
+
+            authorize()
+            result = run_claim_audit_pipeline(
+                service,
+                work["segments"],
+                meeting_id=work["meeting"]["id"],
+                before_request=authorize,
+                before_dispatch=lambda: authorize("unknown"),
+                on_response=lambda: authorize("dispatched"),
+            )
+            if not self.stop_event.is_set():
+                with self.wb.provider_settings.lock:
+                    self._check_meeting_client(service, work)
+                    self.wb.finish_claim_audit(actor, work, result=result)
+        except Exception as exc:
+            code = (
+                "outcome_unknown"
+                if isinstance(exc, OutcomeUnknown)
+                else "budget_exhausted"
+                if isinstance(exc, RuntimeError) and "limit reached" in str(exc)
+                else "model_contract_invalid"
+                if isinstance(exc, (ValueError, ValidationError))
+                else "context_invalid"
+                if isinstance(exc, LiveError)
+                else "request_failed"
+            )
+            details = describe_failure(exc, "claim_audit")
+            if not self.stop_event.is_set():
+                try:
+                    self.wb.finish_claim_audit(actor, work, error=code, error_details=details)
+                except LiveError:
+                    pass  # A revoked/corrected/deleted meeting invalidates late output.
 
     def _research(self, actor, work, researcher=None):
         current_stage = "searching"

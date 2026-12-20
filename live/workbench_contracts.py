@@ -419,3 +419,28 @@ class ResearchDraft(ResearchContent):
     claims: list[CitationChoice] = Field(default_factory=list, max_length=12)
     evidence_status: ResearchEvidenceStatus
     brief: AnswerBrief
+
+
+class SceneGateDecision(Contract):
+    mode: Literal["work", "listen"] = "work"
+    quote_id: str | None = Field(default=None, max_length=120)
+
+
+class SceneGateOverride(Contract):
+    pass
+
+
+class ClaimAuditRunRequest(Contract):
+    confirm_replace: bool = False
+
+
+class ClaimAuditItemAction(Contract):
+    action: Literal["ack", "dismiss"]
+    expected_generation: int = Field(ge=1)
+
+
+class ClaimAuditPromoteRequest(Contract):
+    expected_generation: int = Field(ge=1)
+    title: str = Field(min_length=1, max_length=300)
+    public_query: str = Field(default="", max_length=128)
+    web_search_requested: bool = False

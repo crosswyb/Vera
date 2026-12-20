@@ -20,6 +20,7 @@ import {
   GlassDialogTitle,
 } from '../liquid-glass/glass-dialog'
 import type {
+  AuditPromoteContext,
   MeetingSnapshot,
   MemoryPreferencesResponse,
   QuestionRecord,
@@ -43,12 +44,15 @@ function SheetHeader({
 }) {
   return (
     <div className="flex items-start justify-between gap-3">
-      <div className="min-w-0">
+      <div className="min-w-0 flex-1">
         <GlassDialogTitle className="text-[16px] leading-[22px] font-semibold text-[var(--text)]">
           {title}
         </GlassDialogTitle>
         {description && (
-          <GlassDialogDescription className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100">
+          <GlassDialogDescription
+            style={{ textWrap: 'wrap' }}
+            className="!mt-1 text-[13px] leading-[1.55] text-[var(--muted)] !opacity-100"
+          >
             {description}
           </GlassDialogDescription>
         )}
@@ -770,6 +774,7 @@ export function QuestionDialog({
   onOpenChange,
   prefill,
   editingQuestion,
+  auditPromoteContext = null,
   isOwner = true,
   otherConfirmedTermCount = 0,
   hasExistingSummary = false,
@@ -780,6 +785,7 @@ export function QuestionDialog({
   onOpenChange: (open: boolean) => void
   prefill: string
   editingQuestion: QuestionRecord | null
+  auditPromoteContext?: AuditPromoteContext | null
   isOwner?: boolean
   otherConfirmedTermCount?: number
   hasExistingSummary?: boolean
@@ -800,13 +806,32 @@ export function QuestionDialog({
 
   useEffect(() => {
     if (open) {
-      setTitle(editingQuestion?.title ?? prefill ?? '')
-      setPublicQuery(editingQuestion?.public_query ?? '')
-      setForceWeb(Boolean(editingQuestion?.web_search_requested))
-      setApplyTermsToSummary(hasActiveSummaryTermCorrection(editingQuestion))
+      if (auditPromoteContext) {
+        setTitle(auditPromoteContext.initialTitle)
+        setPublicQuery('')
+        setForceWeb(false)
+        setApplyTermsToSummary(false)
+      } else {
+        setTitle(editingQuestion?.title ?? prefill ?? '')
+        setPublicQuery(editingQuestion?.public_query ?? '')
+        setForceWeb(Boolean(editingQuestion?.web_search_requested))
+        setApplyTermsToSummary(hasActiveSummaryTermCorrection(editingQuestion))
+      }
       setError('')
     }
-  }, [open, prefill, editingQuestion?.id, editingQuestion?.version])
+  }, [
+    open,
+    prefill,
+    editingQuestion?.id,
+    editingQuestion?.version,
+    auditPromoteContext?.itemId,
+    auditPromoteContext?.generation,
+  ])
+
+  const publicQueryRequired = Boolean(
+    auditPromoteContext &&
+      (auditPromoteContext.route === 'public' || auditPromoteContext.route === 'mixed' || forceWeb),
+  )
 
   const originTitle = (editingQuestion?.original_title ?? editingQuestion?.title ?? '').trim()
   const titleChangedFromOrigin = Boolean(editingQuestion) && title.trim() !== '' && title.trim() !== originTitle
@@ -828,6 +853,10 @@ export function QuestionDialog({
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault()
     if (!title.trim() || busy) return
+    if (publicQueryRequired && !publicQuery.trim()) {
+      setError('请先填写允许发往搜索服务的脱敏公开检索词')
+      return
+    }
     setBusy(true)
     setError('')
     try {
@@ -858,11 +887,33 @@ export function QuestionDialog({
           <form id="question-form" onSubmit={handleSubmit} className="flex flex-col gap-4">
             <SheetHeader
               icon={<HelpCircle className="w-5 h-5" strokeWidth={1.75} />}
-              title={editingQuestion ? '修改查证问题' : '添加查证问题'}
-              description="提交后 Vera 会检索可靠依据并整理带出处的参考回答"
+              title={
+                auditPromoteContext
+                  ? '转为查证问题'
+                  : editingQuestion
+                    ? '修改查证问题'
+                    : '添加查证问题'
+              }
+              description={
+                auditPromoteContext
+                  ? '核对问题标题与可公开检索词后，将作为独立查证任务加入队列'
+                  : '提交后 Vera 会检索可靠依据并整理带出处的参考回答'
+              }
               onClose={() => onOpenChange(false)}
             />
             <div className="space-y-3.5 text-[13px]">
+              {auditPromoteContext && auditPromoteContext.sourceRefs.length > 0 && (
+                <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 space-y-1.5">
+                  <p className="text-[11.5px] font-medium text-[var(--body-ink)]/85">关联原话依据（只读）</p>
+                  <div className="max-h-[112px] overflow-y-auto vera-scroll space-y-1 text-[12px] text-[var(--body-ink)]">
+                    {auditPromoteContext.sourceRefs.map((ref, idx) => (
+                      <p key={`${ref.segment_id}-${idx}`} className="leading-relaxed">
+                        {ref.quote || '（无原话摘录）'}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
               <div className="space-y-1.5">
                 <label htmlFor="question-input" className="block text-[12.5px] font-medium text-[var(--body-ink)]">
                   想查证什么？
@@ -875,20 +926,39 @@ export function QuestionDialog({
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder="例如：当前对工作流有哪些定义？请给出可靠来源和适用范围。"
-                  className="mac-textarea"
+                  className="mac-textarea !bg-[var(--surface)]"
                 />
               </div>
               <div className="space-y-1.5">
-                <label htmlFor="new-public-query" className="block text-[12.5px] text-[var(--muted)]">
-                  可公开的搜索词（可选，仅填写允许外发的内容）
+                <label
+                  htmlFor="new-public-query"
+                  className={`block text-[12.5px] ${
+                    publicQueryRequired
+                      ? 'font-medium text-[var(--body-ink)]'
+                      : 'text-[var(--body-ink)]/85'
+                  }`}
+                >
+                  可公开的搜索词
+                  <span className="font-normal text-[var(--muted)]">
+                    {publicQueryRequired
+                      ? '（必填，仅填写允许外发的脱敏内容）'
+                      : '（可选，仅填写允许外发的内容）'}
+                  </span>
                 </label>
                 <input
                   id="new-public-query"
                   maxLength={128}
+                  required={publicQueryRequired}
                   value={publicQuery}
                   onChange={(e) => setPublicQuery(e.target.value)}
-                  placeholder="留空则按会议权限自动处理"
-                  className="mac-field"
+                  placeholder={
+                    publicQueryRequired
+                      ? '请填写允许发往搜索服务的脱敏公开检索词'
+                      : auditPromoteContext
+                        ? '勾选下方「本次必须联网查证」后填写，留空则按内部记录核验'
+                        : '留空则按会议权限自动处理'
+                  }
+                  className="mac-field !bg-[var(--surface)]"
                 />
               </div>
               <label className="flex items-center gap-2.5 text-[12.5px] text-[var(--body-ink)] cursor-pointer select-none">
@@ -949,10 +1019,16 @@ export function QuestionDialog({
               </button>
               <button
                 type="submit"
-                disabled={busy || !title.trim()}
-                className="mac-btn-primary !px-4"
+                disabled={busy || !title.trim() || (publicQueryRequired && !publicQuery.trim())}
+                className="mac-btn-primary !px-4 disabled:!bg-[var(--accent-soft)] disabled:!text-[var(--accent-ink)]/70 disabled:!border-[var(--accent-line,var(--line))]"
               >
-                {busy ? '提交中…' : editingQuestion ? '保存修改' : '开始查证'}
+                {busy
+                  ? '提交中…'
+                  : auditPromoteContext
+                    ? '确认转为查证'
+                    : editingQuestion
+                      ? '保存修改'
+                      : '开始查证'}
               </button>
             </div>
           </form>

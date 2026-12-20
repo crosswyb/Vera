@@ -530,6 +530,7 @@ class DetectionRecovery:
                 if not s.get('is_new', s.get('event_seq', work['cursor']) > work['meeting']['coordinator_cursor']):
                     s['event_seq'] = -1
             rejected = list(result.failures)
+            blocked_count = 0
             if task and task['kind'] == 'correction' and not result.actions and not rejected:
                 rejected.append({'issues': [{'field': 'actions', 'code': 'missing_proposal'}], 'proposal': task['proposal']})
             for index, action in enumerate(result.actions):
@@ -583,8 +584,11 @@ class DetectionRecovery:
                 action_work = {**target_work, 'detection_memory_inputs': memory_inputs}
                 db.execute('SAVEPOINT detection_item')
                 before = copy.deepcopy(m)
+                blocked_actions = []
                 try:
-                    _, changed = self._commit_detection_actions(db, m, action_work, Decisions(actions=[action]))
+                    _, changed = self._commit_detection_actions(
+                        db, m, action_work, Decisions(actions=[action]), blocked_out=blocked_actions
+                    )
                 except LiveError as exc:
                     db.execute('ROLLBACK TO detection_item')
                     m.clear()
@@ -597,18 +601,25 @@ class DetectionRecovery:
                         # for a later correction task.
                         rejected.append({'issues': [{'field': f'actions.{index}', 'code': code}], 'proposal': action.model_dump()})
                 else:
-                    refresh |= changed
-                    self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
-                        'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
-                        'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
-                        'grounding_quote': action.grounding_quote, 'bounded_context': True,
-                        **({'memory_inputs': memory_inputs['entries']} if memory_inputs else {})})
+                    if blocked_actions:
+                        blocked_count += len(blocked_actions)
+                    else:
+                        refresh |= changed
+                        self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
+                            'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
+                            'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
+                            'grounding_quote': action.grounding_quote, 'bounded_context': True,
+                            **({'memory_inputs': memory_inputs['entries']} if memory_inputs else {})})
                 finally:
                     db.execute('RELEASE detection_item')
+            effective_saturated = result.saturated and (
+                blocked_count == 0
+                or max(0, result.raw_count - blocked_count) >= work.get('action_limit', 4)
+            )
             if task:
                 if task['kind'] == 'scan':
                     rejected = self._scan_failures(db, m, work, task, result, rejected)
-                incomplete = bool(rejected) or (result.saturated and task['kind'] != 'correction')
+                incomplete = bool(rejected) or (effective_saturated and task['kind'] != 'correction')
                 state = 'completed'
                 if incomplete:
                     state = 'pending' if task['attempts'] < task['max_attempts'] else 'needs_review'
@@ -619,13 +630,13 @@ class DetectionRecovery:
                 self.store._put(db, 'wb_detection_task', task['id'], task)
                 self._event(db, m, 'detection.' + task['state'], {'task_id': task['id'], 'action_count': len(result.actions)})
             else:
-                self._defer_detection(db, m, work, DetectionBatch(result.actions, rejected, result.raw_count, result.saturated))
+                self._defer_detection(db, m, work, DetectionBatch(result.actions, rejected, result.raw_count, effective_saturated))
                 m.update(coordinator_cursor=work['cursor'], coordinator_state='pending' if m['semantic_seq'] > work['cursor'] else 'idle',
                     coordinator_error=None, coordinator_error_details=None, coordinator_error_message=None, coordinator_continuations=0,
                     detection_protocol=1)
                 m.pop('coordinator_retry', None)
                 self._event(db, m, 'coordinator.processed', {'cursor': work['cursor'], 'action_count': len(result.actions),
-                    'raw_action_count': result.raw_count, 'deferred': len(rejected), 'continuation_required': result.saturated})
+                    'raw_action_count': result.raw_count, 'deferred': len(rejected), 'continuation_required': effective_saturated})
             if hasattr(self, '_update_rolling_state'):
                 self._update_rolling_state(m, work, result.actions)
             self._save(db, m)

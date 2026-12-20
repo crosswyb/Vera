@@ -20,7 +20,15 @@ from pathlib import Path
 
 from live.artifact_writer import digest, render_document
 from live.business_memory import BusinessMemory
-from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _summary_refs_current, distinct_utterances, final_segments
+from live.claim_audit import (
+    CLAIM_AUDIT_RECORD,
+    hydrate_claim_audit_document,
+    is_explicit_delegation_text,
+    recompute_audit_counts,
+    route_to_evidence_need,
+    slice_listen_delegation_segments,
+)
+from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _grant_version, _summary_refs_current, distinct_utterances, final_segments, transcript_fingerprint
 from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
 from live.memory_preferences import MemoryPreferences
@@ -477,6 +485,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                       if k not in {"search_recipient", "search_grant_id"}}
             if isinstance(row.get("summary"), dict) and "term_corrections" in row["summary"]:
                 row["summary"] = {k: v for k, v in row["summary"].items() if k != "term_corrections"}
+            row.pop("claim_audit", None)
+            if isinstance(row.get("scene_gate"), dict):
+                row["scene_gate"] = {"mode": row["scene_gate"].get("mode", "work")}
         return row
 
     @staticmethod
@@ -644,7 +655,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             topic_ask_on = bool(topics_on and self.capabilities.get("topic_ask_enabled", False))
             return {**self.capabilities, "topics_enabled": topics_on, "topic_ask_enabled": topic_ask_on}
         return {k: v for k, v in self.capabilities.items()
-                if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features"}}
+                if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features",
+                             "scene_gate_enabled", "claim_audit_enabled"}}
 
     def _update_readiness(self, meetings, questions, documents):
         reason = ""
@@ -655,8 +667,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             reason = "正在清理会议，请等待删除完成后再安装更新。"
         elif any(m.get('coordinator_state') == 'running' or (
                 not m.get('research_paused') and m.get('coordinator_state') in {'pending', 'retry_wait'})
-                or m.get('summary', {}).get('state') in {'pending', 'running'} for m in meetings):
-            reason = "问题识别或会议总结尚未完成，请完成后再安装更新。"
+                or m.get('summary', {}).get('state') in {'pending', 'running'}
+                or m.get('claim_audit', {}).get('state') in {'pending', 'running'} for m in meetings):
+            reason = "问题识别、会议总结或风险审校尚未完成，请完成后再安装更新。"
         elif any(q['state'] == 'running' or self._candidate_ready(by_id[q['meeting_id']], q)
                  or (q['state'] in {'queued', 'backlog', 'waiting_dependency'}
                      and not self._automation_held(by_id[q['meeting_id']], q)) for q in questions):
@@ -786,6 +799,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._clear_ephemeral_meeting(mid, deleted_qids)
             if m.get("summary", {}).get("state") in {"pending", "running"}:
                 m["summary"]["state"] = "cancelled"
+            if m.get("claim_audit", {}).get("state") in {"pending", "running"}:
+                m["claim_audit"]["state"] = "cancelled"
+            db.execute("DELETE FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid))
             self._save(db, m)
         # Ask holds its in-memory lock before opening Store transactions. Invalidate
         # only after the fence commits, including when filesystem cleanup fails.
@@ -977,6 +993,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     )
                 ]
             activity = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40", (mid,))][::-1]
+            if actor["role"] != "owner":
+                activity = [ev for ev in activity if not str(ev.get("type", "")).startswith("claim_audit.")]
             counts = dict(Counter(q["state"] for q in questions))
             counts["documents"] = sum(d["state"] == "saved" for d in docs)
             recovery = self.detection_task_snapshot(db, m)
@@ -1500,6 +1518,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
         meeting["transcript_archive_pending"] = True
         self._invalidate_summary(db, meeting)
+        self._invalidate_claim_audit(db, meeting)
         if transcript := meeting.get("base_files", {}).get("transcript"):
             transcript["state"] = "stale"
         if meeting.get("audio_import", {}).get("transcript_path"):
@@ -1546,7 +1565,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     ]
                 should_reconsider = (
                     reconsider
-                    and question.get("origin") != "manual"
+                    and question.get("origin") not in {"manual", "claim_audit"}
                     and question.get("state") in {"insufficient", "completed"}
                     and (question.get("result") or {}).get("evidence_status") == "insufficient"
                     and not question.get("auto_reconsidered_after_asr")
@@ -1586,7 +1605,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             question.update(state="needs_review", generation=question["generation"] + 1, basis_stale=True,
                             stage="原话已更正，正在重新判断", updated_at=time.time())
             question.pop("summary_term_correction", None)
-            if reconsider and question["origin"] != "manual" and not automatic:
+            if reconsider and question["origin"] not in {"manual", "claim_audit"} and not automatic:
                 question.update(state="superseded", stage="原话已更正，重新识别问题")
             question.pop("progress", None)
             docs_staled = self._mark_document_stale(db, question) or docs_staled
@@ -1709,6 +1728,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
             if changed or (previous.get("model") and not value.model):
                 self._stop_pending_summary(db, m)
+                self._stop_pending_claim_audit(db, m)
             if changed:
                 for task in self._detection_tasks(db, mid):
                     if task["state"] in {"pending", "running"}:
@@ -2103,34 +2123,35 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _new_question(self, db, m, title, refs, origin="manual", public_query="", candidate=False,
                       original_target=None, anchor_ref=None, evidence_need=None, grounding=None, web_search_requested=False,
                       defer_research=False):
-        require(m["state"] == "active" or (origin == "coordinator" and m["state"] == "ended"), "会议已结束", 409)
+        require(m["state"] == "active" or (origin in {"coordinator", "claim_audit"} and m["state"] == "ended"), "会议已结束", 409)
         self._refs(db, m, refs)
         title = title.strip()
         require(bool(title), "问题不能为空", 400)
         query = public_query.strip()
         require(not web_search_requested or query, "请填写允许发往搜索服务的公开检索词", 400)
         scope = target_key(target_for({"title": title, "public_query": query, "original_target": original_target}))
-        for q in self._items(db, "wb_question", m["id"]):
-            # Only ignore sentence-ending question marks for automatic proposals with the same nonempty query.
-            if q["title"] != title and not (origin == "coordinator" and query and q["public_query"] == query
-                    and q["title"].rstrip("?？") == title.rstrip("?？")):
-                continue
-            if origin == "coordinator" and scope != target_key(target_for(q)):
-                continue
-            if web_search_requested and not (q.get("web_search_requested") and q["public_query"] == query):
-                continue  # A prior model answer does not satisfy an explicit request for sources.
-            if (origin == "coordinator" and q["state"] in {"cancelled", "paused", "outcome_unknown"}
-                    and q["public_query"] == query):
-                return q  # New model output cannot override a user's stop or retry decision.
-            if (q["state"] not in {"cancelled", "superseded"}
-                    and (origin != "coordinator" or q["public_query"] == query)):
-                return q
+        if origin != "claim_audit":
+            for q in self._items(db, "wb_question", m["id"]):
+                # Only ignore sentence-ending question marks for automatic proposals with the same nonempty query.
+                if q["title"] != title and not (origin == "coordinator" and query and q["public_query"] == query
+                        and q["title"].rstrip("?？") == title.rstrip("?？")):
+                    continue
+                if origin == "coordinator" and scope != target_key(target_for(q)):
+                    continue
+                if web_search_requested and not (q.get("web_search_requested") and q["public_query"] == query):
+                    continue  # A prior model answer does not satisfy an explicit request for sources.
+                if (origin == "coordinator" and q["state"] in {"cancelled", "paused", "outcome_unknown"}
+                        and q["public_query"] == query):
+                    return q  # New model output cannot override a user's stop or retry decision.
+                if (q["state"] not in {"cancelled", "superseded"}
+                        and (origin != "coordinator" or q["public_query"] == query)):
+                    return q
         waiting = sum(q["state"] == "queued" for q in self._items(db, "wb_question", m["id"]))
         needs_approval = candidate and not m.get("permissions", {}).get("auto_search")
         state = "candidate" if needs_approval else ("backlog" if waiting >= 20 else "queued")
         q = {"id": uid("question"), "meeting_id": m["id"], "project_id": m["project_id"], "title": title,
              "original_title": title, "detection_context": "meeting", "version": 1, "generation": 1, "state": state, "stage": "等待研究",
-             "origin": origin, "manual_requested": origin == "manual", "request_kind": "inferred" if candidate else "explicit",
+             "origin": origin, "manual_requested": origin in {"manual", "claim_audit"}, "request_kind": "inferred" if candidate else "explicit",
              "defer_research": defer_research,
              "source_refs": refs, "public_query": public_query.strip(),
              "public_query_origin": "model" if public_query.strip() and origin == "coordinator" else "owner" if public_query.strip() else "", "priority": 0,
@@ -2406,7 +2427,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "meeting." + action, {})
             self._save(db, m)
         if action == "end":
-            result = self.archive_meeting(mid)
+            result = self.archive_meeting(mid, trigger_claim_audit=True)
             self._notify_work()
             return self._redact_meeting_for_role(result, actor["role"])
         if action in {"resume_research", "retry_coordinator"}:
@@ -3345,6 +3366,21 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if not (summary.get("result") or summary.get("has_result")):
                         from live.meeting_archive import final_segments, render_summary
                         self._archive_file(db, m, "summary", render_summary(m, final_segments(self, db, m), status="outcome_unknown"), "03-会议纪要-状态")
+                if m.get("claim_audit", {}).get("state") == "running":
+                    audit = m["claim_audit"]
+                    audit.update(
+                        state="outcome_unknown",
+                        updated_at=time.time(),
+                        error_details={
+                            "stage": "claim_audit",
+                            "code": "outcome_unknown",
+                            "label": "上次风险审校被中断",
+                            "suggestion": "上次执行状态未知，请确认后手动重试风险审校。",
+                        },
+                    )
+                    for key in ("lease_id", "target", "grant_version", "requested_by"):
+                        audit.pop(key, None)
+                    self._event(db, m, "claim_audit.outcome_unknown", {})
                 if m.get("audio_import", {}).get("state") == "processing":
                     m["audio_import"].update(state="interrupted", failed_at_ms=m["audio_import"]["processed_ms"], error="应用退出中断了导入；已有转写保留，可重新导入为一场新会议。")
                 if m.get("audio_retranscription", {}).get("state") == "processing":
@@ -3503,6 +3539,35 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 and now_ts - oldest_unread_ts < max_coalesce_wait
                             ):
                                 continue
+                needs_scene_gate = (
+                    bool(self.capabilities.get("scene_gate_enabled", False))
+                    and m.get("scene_gate") is None
+                    and m.get("mode") != "demo"
+                    and m.get("data_scope") != "synthetic"
+                    and bool(unread)
+                )
+                if needs_scene_gate:
+                    now_sg = time.time()
+                    total_sg_chars = sum(len(s["text"]) for s in segments)
+                    has_explicit_del = any(is_explicit_delegation_text(s["text"]) for s in unread)
+                    if importing:
+                        import_done = m.get("audio_import", {}).get("state") != "processing"
+                        if not (len(segments) >= 24 or total_sg_chars >= 4000 or import_done or has_explicit_del):
+                            continue
+                    else:
+                        first_seg_ts = min(
+                            min(s.get("first_received_at", s["received_at"]), s["received_at"])
+                            for s in segments
+                        )
+                        if not (
+                            len(segments) >= 6
+                            or total_sg_chars >= 350
+                            or (now_sg - first_seg_ts) >= 15.0
+                            or has_explicit_del
+                            or not capture_open
+                            or m["state"] == "ended"
+                        ):
+                            continue
                 # Reserve recent context before filling a catch-up batch. Only
                 # background may be shortened; unread input is never skipped.
                 context, context_size = [], 0
@@ -3561,6 +3626,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         m.update(coordinator_cursor=cursor, coordinator_state='pending' if m['semantic_seq'] > cursor else 'idle')
                         self._save(db, m)
                         continue
+                work_segments = context[::-1] + batch
+                listen_delegation_only = False
+                if (m.get("scene_gate") or {}).get("mode") == "listen" and m["mode"] != "demo":
+                    sliced = slice_listen_delegation_segments(work_segments, m["coordinator_cursor"])
+                    if not sliced:
+                        m.update(
+                            coordinator_cursor=cursor,
+                            coordinator_state="pending" if m["semantic_seq"] > cursor else "idle",
+                            coordinator_error=None,
+                            coordinator_error_details=None,
+                            coordinator_error_message=None,
+                            coordinator_continuations=0,
+                        )
+                        m.pop("coordinator_retry", None)
+                        self._save(db, m)
+                        continue
+                    work_segments = sliced
+                    listen_delegation_only = True
                 if m["coordinator_state"] == "retry_wait":
                     self._event(db, m, "coordinator.retrying", {"attempt": retry["attempts"], "max_attempts": len(COORDINATOR_RETRY_DELAYS)})
                     retry["state"] = "running"
@@ -3573,9 +3656,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     or (len(_DENSE_DISCUSSION_RE.findall(batch_text)) >= 2 and len(batch_text) >= 80)
                 )
                 action_limit = 12 if (importing or len(batch) > live_batch_cap or (dual_pass_live and len(batch) > COORDINATOR_BATCH_SEGMENTS and len(batch_text) >= 260)) else (8 if dense_discussion else 4)
-                return {"meeting": m, "cursor": cursor, "segments": context[::-1] + batch,
+                return {"meeting": m, "cursor": cursor, "segments": work_segments,
                         "lane": coordinator_lane(m),
                         "action_limit": action_limit,
+                        "needs_scene_gate": needs_scene_gate,
+                        "listen_delegation_only": listen_delegation_only,
                         "questions": sorted(self._items(db, "wb_question", m["id"]), key=lambda q: q["updated_at"])}
         return None
 
@@ -3755,10 +3840,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if m["coordinator_cursor"] >= work["cursor"]:
                 return  # This exact input was already committed.
             action_limit = work.get("action_limit", 4)
-            progress, refresh_index = self._commit_detection_actions(db, m, work, decisions)
+            blocked_actions = []
+            progress, refresh_index = self._commit_detection_actions(db, m, work, decisions, blocked_out=blocked_actions)
             # A full response may have more actions to emit for the same input.
             # Preserve its cursor and supply the newly created questions next time.
-            saturated = sum(a.kind != "no_action" for a in decisions.actions) >= action_limit
+            effective_non_noop = max(0, sum(a.kind != "no_action" for a in decisions.actions) - len(blocked_actions))
+            saturated = effective_non_noop >= action_limit
             next_cursor = m["coordinator_cursor"] if saturated else work["cursor"]
             continuations = m.get("coordinator_continuations", 0) + 1 if saturated else 0
             blocked = saturated and (progress == 0 or continuations >= 3)
@@ -3784,10 +3871,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 question["feishu_review_required"] = True
                 question["updated_at"] = time.time()
 
-    def _commit_detection_actions(self, db, m, work, decisions):
+    def _commit_detection_actions(self, db, m, work, decisions, *, blocked_out=None):
         refresh_index = False
         refresh_memory = False
         memory_assisted = bool(work.get("detection_memory_inputs"))
+        scene_mode = (m.get("scene_gate") or {}).get("mode")
         action_limit = work.get("action_limit", 4)
         require(len(decisions.actions) <= action_limit, "问题识别动作超过本批上限", 400)
         visible = {(s["id"], s["revision"]) for s in work["segments"]}
@@ -3829,6 +3917,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         continue  # Never change a previously independent card with an optional hint.
                     self._promote_duplicate_question(db, m, recent_dup, decision)
                     progress += self._mention_question(db, m, recent_dup, refs, evidence_need, grounding, query)
+                    continue
+                if decision.kind == "candidate" and (
+                    scene_mode == "listen"
+                    or (
+                        self.capabilities.get("scene_gate_enabled", False)
+                        and m["state"] == "active"
+                        and evidence_need == "internal"
+                        and not memory_assisted
+                    )
+                ):
+                    if blocked_out is not None:
+                        blocked_out.append(decision)
                     continue
                 created = self._new_question(db, m, decision.title, refs, origin="coordinator", public_query=query,
                     candidate=decision.kind == "candidate", original_target=target, anchor_ref=anchor,
@@ -4223,3 +4323,443 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.utterance(principal, mid, Utterance(segment_id="demo-request", text="查一下工作流和智能体的区别，整理佐证即可。"))
         self.utterance(principal, mid, Utterance(segment_id="demo-ordinary", text="我先把下一页的方案展示一下。"))
         return self.snapshot(principal, mid)
+
+    # --- Track 1: Scene Gate Commit & Override ---
+
+    def commit_scene_gate(self, principal, work, mode, quote_option=None):
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, work["meeting"]["id"], True)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            require(m["state"] in RESEARCH_MEETING_STATES
+                    and m["generation"] == work["meeting"]["generation"], "场景分流上下文已失效", 409)
+            if m.get("scene_gate") is not None:
+                return dict(m["scene_gate"])
+            if mode == "listen" and isinstance(quote_option, dict) and quote_option.get("segment_id"):
+                gate = {
+                    "mode": "listen",
+                    "segment_id": quote_option["segment_id"],
+                    "revision": int(quote_option["revision"]),
+                    "quote_id": quote_option["id"],
+                    "checked_event_seq": int(work["cursor"]),
+                    "silenced_from_event_seq": int(work["meeting"]["coordinator_cursor"]),
+                    "checked_at": time.time(),
+                }
+            else:
+                gate = {
+                    "mode": "work",
+                    "segment_id": None,
+                    "revision": None,
+                    "quote_id": None,
+                    "checked_event_seq": int(work["cursor"]),
+                    "silenced_from_event_seq": None,
+                    "checked_at": time.time(),
+                }
+            m["scene_gate"] = gate
+            self._event(db, m, "scene_gate.decided", {"mode": gate["mode"]})
+            self._save(db, m)
+            return dict(gate)
+
+    def override_scene_gate(self, principal, mid):
+        notify = False
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期，无法切换模式", 409)
+            old = dict(m.get("scene_gate") or {})
+            silenced_from = old.get("silenced_from_event_seq")
+            m["generation"] += 1
+            m["scene_gate"] = {
+                **old,
+                "mode": "user_override_work",
+                "overridden_at": time.time(),
+            }
+            if m["state"] == "active" and not m.get("research_paused"):
+                if silenced_from is not None:
+                    finals = self._final_utterances(db, m)
+                    if finals:
+                        min_cursor = finals[-40]["event_seq"] - 1 if len(finals) > 40 else 0
+                        rewind_to = max(int(silenced_from), min_cursor)
+                        if rewind_to < m["coordinator_cursor"]:
+                            m["coordinator_cursor"] = rewind_to
+                m.update(
+                    coordinator_state="pending" if m["semantic_seq"] > m["coordinator_cursor"] else "idle",
+                    coordinator_error=None,
+                    coordinator_error_details=None,
+                    coordinator_error_message=None,
+                    coordinator_continuations=0,
+                )
+                m.pop("coordinator_retry", None)
+                notify = True
+            self._event(db, m, "scene_gate.overridden", {"mode": "user_override_work"})
+            self._save(db, m)
+            result = dict(m["scene_gate"])
+        if notify:
+            self._notify_work()
+        return result
+
+    # --- Track 2: Post-Meeting Claim Audit Lifecycle & API ---
+
+    def _maybe_queue_auto_claim_audit(self, db, m, segments, fingerprint):
+        if not self.capabilities.get("claim_audit_enabled", False):
+            return False
+        if m.get("claim_audit") is not None:
+            return False
+        if (m.get("scene_gate") or {}).get("mode") == "listen":
+            return False
+        if m.get("data_scope") == "synthetic":
+            return False
+        if not distinct_utterances(segments):
+            return False
+        if not self._summary_allowed(db, m):
+            return False
+        self._queue_claim_audit(db, m, fingerprint)
+        return True
+
+    def _queue_claim_audit(self, db, m, fingerprint, *, owner=None):
+        old = m.get("claim_audit") or {}
+        m["claim_audit"] = {
+            "state": "pending",
+            "generation": int(old.get("generation", 0)) + 1,
+            "fingerprint": old.get("fingerprint"),
+            "target": fingerprint,
+            "grant_version": _grant_version(m),
+            "requested_by": owner or (m.get("permissions") or {}).get("actor_id"),
+            "lease_id": "",
+            "basis_stale": bool(old.get("basis_stale", False)),
+            "p0_count": int(old.get("p0_count", 0)),
+            "p1_count": int(old.get("p1_count", 0)),
+            "unresolved_p0_count": int(old.get("unresolved_p0_count", 0)),
+            "updated_at": time.time(),
+            "error_details": None,
+        }
+        self._event(db, m, "claim_audit.pending", {})
+
+    def _stop_pending_claim_audit(self, db, m):
+        audit = m.get("claim_audit") or {}
+        if audit.get("state") not in {"pending", "running"}:
+            return
+        audit.update(
+            state="permission_revoked",
+            updated_at=time.time(),
+            error_details={
+                "stage": "claim_audit",
+                "code": "permission_revoked",
+                "label": "模型授权已关闭",
+                "suggestion": "重新开启本场模型授权后可手动重试风险审校。",
+            },
+        )
+        for key in ("lease_id", "target", "grant_version", "requested_by"):
+            audit.pop(key, None)
+        self._event(db, m, "claim_audit.permission_revoked", {})
+
+    def _invalidate_claim_audit(self, db, m):
+        audit = m.get("claim_audit") or {}
+        if not audit:
+            return
+        if audit.get("state") in {"pending", "running"}:
+            audit.update(
+                state="failed",
+                updated_at=time.time(),
+                error_details={
+                    "stage": "claim_audit",
+                    "code": "context_changed",
+                    "label": "原话已更新，审校已中止",
+                    "suggestion": "请基于最新转写重新运行风险审校。",
+                },
+            )
+            for key in ("lease_id", "target", "grant_version", "requested_by"):
+                audit.pop(key, None)
+            self._event(db, m, "claim_audit.failed", {})
+        if db.execute("SELECT 1 FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, m["id"])).fetchone():
+            audit["basis_stale"] = True
+            audit["updated_at"] = time.time()
+
+    def get_claim_audit(self, principal, mid):
+        with self.store.read_transaction() as db:
+            m = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            doc = json.loads(row[0]) if row else None
+            return hydrate_claim_audit_document(self, db, m, doc)
+
+    def run_claim_audit(self, principal, mid, *, confirm_replace=False):
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            require(m["state"] == "ended", "请先结束会议后再运行会后风险审校", 409)
+            segments = distinct_utterances(final_segments(self, db, m, include_disputed=False))
+            require(bool(segments), "本场会议没有有效转写内容，无法运行风险审校", 409)
+            require(self.capabilities.get("model_enabled"), "请先在设置中配置并启用文字模型", 409)
+            require(self._summary_allowed(db, m), "请先开启本场文字模型授权后再运行风险审校", 409)
+            audit = m.get("claim_audit") or {}
+            require(audit.get("state") not in {"pending", "running"}, "风险审校已在排队或执行中", 409)
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            if row and not confirm_replace:
+                existing = json.loads(row[0])
+                has_disposed = any(item.get("disposition", "open") != "open" for item in existing.get("items") or [])
+                require(
+                    not has_disposed,
+                    "当前风险审校包含已处置条目，重新审校将替换旧结果，请确认后重试",
+                    409,
+                    code="claim_audit_confirm_replace_required",
+                )
+            fingerprint = transcript_fingerprint(final_segments(self, db, m, include_disputed=False))
+            self._queue_claim_audit(db, m, fingerprint, owner=principal["id"])
+            self._save(db, m)
+            meta = dict(m["claim_audit"])
+        self._notify_work()
+        return meta
+
+    def claim_audit_item_action(self, principal, mid, item_id, action, expected_generation):
+        require(action in {"ack", "dismiss"}, "不支持的审校处置动作", 400)
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            require(row is not None, "风险审校结果不存在", 404)
+            doc = json.loads(row[0])
+            audit = m.get("claim_audit") or {}
+            require(doc.get("generation") == expected_generation and audit.get("generation") == expected_generation,
+                    "风险审校结果已更新，请刷新后重试", 409)
+            target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
+            require(target_item is not None, "审校条目不存在", 404)
+            require(target_item.get("disposition") != "promoted", "已转为查证的条目不可修改处置状态", 409)
+            target_item["disposition"] = "ack" if action == "ack" else "dismissed"
+            target_item["updated_at"] = time.time()
+            p0, p1, unresolved_p0 = recompute_audit_counts(doc.get("items") or [])
+            audit.update(p0_count=p0, p1_count=p1, unresolved_p0_count=unresolved_p0, updated_at=time.time())
+            self.store._put(db, CLAIM_AUDIT_RECORD, mid, doc)
+            self._event(db, m, "claim_audit.item_action", {"action": action})
+            self._save(db, m)
+            hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            updated_item = next(item for item in hydrated["items"] if item["id"] == item_id)
+            return {"item": updated_item, "claim_audit": dict(audit)}
+
+    def promote_claim_audit_item(self, principal, mid, item_id, value):
+        created_new = False
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, m["project_id"], {"owner"})
+            require(m["state"] != "expired", "会议已过期", 409)
+            row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
+            require(row is not None, "风险审校结果不存在", 404)
+            doc = json.loads(row[0])
+            audit = m.get("claim_audit") or {}
+            require(doc.get("generation") == value.expected_generation and audit.get("generation") == value.expected_generation,
+                    "风险审校结果已更新，请刷新后重试", 409)
+            target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
+            require(target_item is not None, "审校条目不存在", 404)
+
+            if target_item.get("disposition") == "promoted" and target_item.get("promoted_question_id"):
+                q = self.store._get(db, "wb_question", target_item["promoted_question_id"])
+                hydrated = hydrate_claim_audit_document(self, db, m, doc)
+                hydrated_item = next(item for item in hydrated["items"] if item["id"] == item_id)
+                return {"question": q, "item": hydrated_item, "claim_audit": dict(audit)}, 200
+
+            source_refs = list(target_item.get("source_refs") or [])
+            if audit.get("basis_stale"):
+                for ref in source_refs:
+                    seg_row = db.execute(
+                        "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                        (mid + ":" + ref["segment_id"],),
+                    ).fetchone()
+                    seg = json.loads(seg_row[0]) if seg_row else None
+                    valid_seg = bool(
+                        seg
+                        and seg.get("type") == "transcript.final"
+                        and not seg.get("transcript_disputed")
+                        and seg.get("revision") == ref["revision"]
+                    )
+                    require(valid_seg, "该条目关联的原话已更正或撤回，请先重新审校后再转为查证", 409,
+                            code="claim_audit_source_stale")
+
+            route = target_item.get("route", "clarify")
+            evidence_need = route_to_evidence_need(route)
+            query = value.public_query.strip()
+            needs_public = route in {"public", "mixed"} or bool(value.web_search_requested)
+            if needs_public:
+                require(bool(query), "请填写允许发往搜索服务的公开检索词", 400)
+                require(not restrict_public_query(query), "公开检索词包含内部敏感信息，请脱敏后重试", 400)
+                require(self._summary_allowed(db, m), "请先开启本场文字模型授权后再转为查证", 409)
+                require(
+                    bool((m.get("permissions") or {}).get("search")) and self.meeting_search_allowed(db, m),
+                    "请先开启本场联网搜索授权后再转为联网查证",
+                    409,
+                )
+            else:
+                if query:
+                    require(not restrict_public_query(query), "公开检索词包含内部敏感信息，请脱敏后重试", 400)
+                require(self._summary_allowed(db, m), "请先开启本场文字模型授权后再转为查证", 409)
+
+            q = self._new_question(
+                db,
+                m,
+                value.title,
+                source_refs,
+                origin="claim_audit",
+                public_query=query,
+                candidate=False,
+                evidence_need=evidence_need,
+                web_search_requested=value.web_search_requested,
+            )
+            target_item["disposition"] = "promoted"
+            target_item["promoted_question_id"] = q["id"]
+            target_item["updated_at"] = time.time()
+            p0, p1, unresolved_p0 = recompute_audit_counts(doc.get("items") or [])
+            audit.update(p0_count=p0, p1_count=p1, unresolved_p0_count=unresolved_p0, updated_at=time.time())
+            self.store._put(db, CLAIM_AUDIT_RECORD, mid, doc)
+            self._event(db, m, "claim_audit.promoted", {"question_id": q["id"]})
+            self._save(db, m)
+            hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            hydrated_item = next(item for item in hydrated["items"] if item["id"] == item_id)
+            created_new = True
+            payload = {"question": q, "item": hydrated_item, "claim_audit": dict(audit)}
+        if created_new:
+            self._notify_work()
+        return payload, 201
+
+    def claim_audit_work(self, principal):
+        with self.store.read_transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"agent"})
+            has_pending = db.execute(
+                """SELECT 1 FROM records WHERE kind='wb_meeting'
+                   AND json_extract(data,'$.state')='ended'
+                   AND json_extract(data,'$.claim_audit.state')='pending' LIMIT 1"""
+            ).fetchone()
+            if not has_pending:
+                return None
+        with self.store.transaction() as db:
+            self.store._acl(db, principal, principal["project_id"], {"agent"})
+            for (raw,) in db.execute(
+                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended'"
+            ):
+                m = json.loads(raw)
+                audit = m.get("claim_audit") or {}
+                if m["project_id"] != principal["project_id"] or m["state"] != "ended" or audit.get("state") != "pending":
+                    continue
+                if (m.get("summary") or {}).get("state") in {"pending", "running"}:
+                    continue
+                if not self._grant_current(db, m, slot_key="claim_audit"):
+                    self._stop_pending_claim_audit(db, m)
+                    self._save(db, m)
+                    continue
+                segments = final_segments(self, db, m, include_disputed=False)
+                target = audit.get("target") or transcript_fingerprint(segments)
+                if not distinct_utterances(segments) or target != transcript_fingerprint(segments):
+                    self._invalidate_claim_audit(db, m)
+                    self._save(db, m)
+                    continue
+                lease_id = uid("audit")
+                audit.update(state="running", lease_id=lease_id, updated_at=time.time())
+                self._event(db, m, "claim_audit.attempt", {"phase": "started"})
+                self._save(db, m)
+                return {
+                    "meeting": m,
+                    "segments": segments,
+                    "fingerprint": target,
+                    "lease_id": lease_id,
+                    "generation": audit["generation"],
+                }
+        return None
+
+    def check_claim_audit_work(self, principal, work, *, dispatch=None):
+        ctx = self.store.transaction() if dispatch else self.store.read_transaction()
+        with ctx as db:
+            m = self._meeting(db, principal, work["meeting"]["id"], True)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            audit = m.get("claim_audit") or {}
+            require(
+                self._grant_current(db, m, work["meeting"], slot_key="claim_audit"),
+                "本场模型授权已关闭，已停止后续风险审校请求",
+                409,
+                code="claim_audit_permission_revoked",
+            )
+            segments = final_segments(self, db, m, include_disputed=False)
+            require(
+                m["state"] == "ended"
+                and audit.get("state") == "running"
+                and audit.get("lease_id") == work["lease_id"]
+                and audit.get("target") == work["fingerprint"]
+                and transcript_fingerprint(segments) == work["fingerprint"],
+                "风险审校上下文已变化，已停止后续请求",
+                409,
+            )
+            if dispatch:
+                self._event(db, m, "claim_audit.attempt", {"dispatch": dispatch})
+                self._save(db, m)
+
+    def finish_claim_audit(self, principal, work, *, result=None, error=None, error_details=None):
+        with self.store.transaction() as db:
+            m = self._meeting(db, principal, work["meeting"]["id"], True)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            audit = m.get("claim_audit") or {}
+            if audit.get("state") in {"permission_revoked", "cancelled"}:
+                return
+            segments = final_segments(self, db, m, include_disputed=False)
+            require(
+                m["state"] == "ended"
+                and audit.get("state") == "running"
+                and audit.get("lease_id") == work["lease_id"]
+                and audit.get("target") == work["fingerprint"]
+                and transcript_fingerprint(segments) == work["fingerprint"],
+                "风险审校上下文已变化，忽略旧结果",
+                409,
+            )
+            if not self._grant_current(db, m, work["meeting"], slot_key="claim_audit"):
+                result, error, error_details = None, "permission_revoked", {
+                    "stage": "claim_audit",
+                    "code": "permission_revoked",
+                    "label": "模型授权已关闭",
+                    "suggestion": "重新开启本场模型授权后可手动重试风险审校。",
+                }
+
+            now_ts = time.time()
+            if result is not None:
+                items = list(result.get("items") or [])[:25]
+                p0, p1, unresolved_p0 = recompute_audit_counts(items)
+                doc = {
+                    "meeting_id": m["id"],
+                    "project_id": m["project_id"],
+                    "generation": audit["generation"],
+                    "truncated_scope_note": result.get("truncated_scope_note"),
+                    "items": items,
+                }
+                self.store._put(db, CLAIM_AUDIT_RECORD, m["id"], doc)
+                audit.update(
+                    state="completed",
+                    fingerprint=work["fingerprint"],
+                    basis_stale=False,
+                    p0_count=p0,
+                    p1_count=p1,
+                    unresolved_p0_count=unresolved_p0,
+                    updated_at=now_ts,
+                    error_details=None,
+                )
+                for key in ("lease_id", "target", "grant_version", "requested_by"):
+                    audit.pop(key, None)
+                self._event(db, m, "claim_audit.completed", {})
+            else:
+                state = (
+                    "permission_revoked"
+                    if error == "permission_revoked"
+                    else "outcome_unknown"
+                    if error == "outcome_unknown"
+                    else "failed"
+                )
+                audit.update(
+                    state=state,
+                    updated_at=now_ts,
+                    error_details=error_details or {
+                        "stage": "claim_audit",
+                        "code": error or "request_failed",
+                        "label": "风险审校未完成",
+                        "suggestion": "请稍后重试风险审校。",
+                    },
+                )
+                for key in ("lease_id", "target", "grant_version", "requested_by"):
+                    audit.pop(key, None)
+                self._event(db, m, "claim_audit." + state, {})
+            self._save(db, m)

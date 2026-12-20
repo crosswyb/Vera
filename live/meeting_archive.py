@@ -517,11 +517,11 @@ class MeetingArchive(RecordingArchive):
         summary.pop("finished_at", None)
         self._summary_event(db, meeting, "queued")
 
-    def _grant_current(self, db, meeting, claimed=None):
-        summary = meeting["summary"]
-        if summary.get("grant_version") and summary["grant_version"] != _grant_version(meeting):
+    def _grant_current(self, db, meeting, claimed=None, *, slot_key="summary"):
+        slot = meeting.get(slot_key) or {}
+        if slot.get("grant_version") and slot["grant_version"] != _grant_version(meeting):
             return False
-        if requester := summary.get("requested_by"):
+        if requester := slot.get("requested_by"):
             try:
                 self.store._acl(db, {"id": requester}, meeting["project_id"], {"owner"})
             except LiveError:
@@ -986,7 +986,7 @@ class MeetingArchive(RecordingArchive):
         return bool((meeting.get("permissions") or {}).get("model")
                     and self.meeting_model_allowed(db, meeting, claimed))
 
-    def archive_meeting(self, mid):
+    def archive_meeting(self, mid, *, trigger_claim_audit=False):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
@@ -1033,6 +1033,9 @@ class MeetingArchive(RecordingArchive):
                 m.pop("transcript_archive_pending", None)
                 self._save(db, m)
             if m["state"] == "ended":
+                if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
+                    if self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint):
+                        self._save(db, m)
                 if self.store.sync_dirty_segment_fts(db):
                     self.store.optimize_segment_fts(db)
                 self.business_memory.schedule(db, m)

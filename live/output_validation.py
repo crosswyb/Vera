@@ -10,11 +10,14 @@ FIELDS = {"actions", "title", "question_id", "expected_version", "source_refs", 
           "decisions", "open_questions", "sources", "response", "quote_id", "brief", "short_answer", "key_points",
           "caveat", "follow_up_questions", "kind", "claim_indices", "analysis", "layout", "items",
           "evidence_ids", "entries", "subject", "key", "aliases", "effective_on", "scope", "confidence", "change",
-          "verdict", "entry", "details", "meeting_evidence", "status", "gap"}
+          "verdict", "entry", "details", "meeting_evidence", "status", "gap",
+          "mode", "groups", "primary", "members", "tier", "impact", "route", "needed_evidence", "dropped_ids",
+          "s", "related_s", "object", "severity", "live_research_worthy"}
 LABELS = {"actions": "问题识别动作", "title": "问题标题", "source_refs": "发言依据", "public_query": "公开检索词",
           "answer": "参考回答", "claims": "佐证", "quote": "原文引用", "uncertainty": "限制说明", "brief": "会中短答",
           "analysis": "完整分析", "meeting_evidence": "会中引文", "status": "回答状态", "short_answer": "简短回答",
-          "gap": "缺口说明", "evidence_ids": "原话编号"}
+          "gap": "缺口说明", "evidence_ids": "原话编号", "groups": "审校分组", "dropped_ids": "剔除编号",
+          "items": "审校条目", "mode": "场景模式"}
 MEETING_EVIDENCE_CODES = {
     "quote_not_in_transcript",
     "invalid_segment_revision",
@@ -64,7 +67,7 @@ def issues_for(exc):
 def failure_details(exc, stage):
     details = output_presentation({"stage": stage, "issues": issues_for(exc), "correction_attempts": getattr(exc, "corrections", 0),
             **({"response": exc.response} if isinstance(exc, OutputValidationError) and exc.response else {})})
-    if stage == "summarizing":
+    if stage in {"summarizing", "claim_audit"}:
         details["message"] = failure_message(details)
     return details
 
@@ -77,7 +80,7 @@ def output_presentation(details):
 
 
 def failure_message(details):
-    stage = {"detecting": "问题识别", "synthesizing": "整理回答", "searching": "搜索资料", "reading": "读取原文", "summarizing": "生成纪要"}.get(details["stage"], "返回内容")
+    stage = {"detecting": "问题识别", "synthesizing": "整理回答", "searching": "搜索资料", "reading": "读取原文", "summarizing": "生成纪要", "claim_audit": "风险审校", "scene_gate": "场景分流"}.get(details["stage"], "返回内容")
     if details.get("category") == "request":
         return stage + "失败：" + details["message"]
     reasons = []

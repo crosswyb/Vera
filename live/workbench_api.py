@@ -19,9 +19,10 @@ from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.store import LiveError, require
 from live.workbench import Workbench
-from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, Contract, DeleteMeeting,
+from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
+    ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
     EditQuestion, MeetingControl, MeetingPermissions, NewMeeting, NewQuestion, QuestionAction, RecordingStart,
-    RenameMeeting, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
+    RenameMeeting, SceneGateOverride, SpeechAuthorization, SpeechSessionRequest, SummaryRetry, SummaryRevisionEdit,
     SummaryRevisionVersion, Utterance, AudioImportResume, TranscriptCorrection)
 
 
@@ -778,6 +779,31 @@ def register_workbench(app, store):
     def workbench_demo(mid):
         require(request.get_json(silent=True) == {}, "演示不接收额外参数", 400)
         return jsonify(wb.demo(g.member, mid))
+
+    @app.get("/live/v2/meetings/<mid>/claim-audit")
+    def workbench_get_claim_audit(mid):
+        return jsonify(wb.get_claim_audit(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/claim-audit/run")
+    def workbench_run_claim_audit(mid):
+        req = body(ClaimAuditRunRequest)
+        return jsonify(wb.run_claim_audit(g.member, mid, confirm_replace=req.confirm_replace)), 202
+
+    @app.post("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/action")
+    def workbench_claim_audit_item_action(mid, item_id):
+        req = body(ClaimAuditItemAction)
+        return jsonify(wb.claim_audit_item_action(g.member, mid, item_id, req.action, req.expected_generation))
+
+    @app.post("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/promote")
+    def workbench_claim_audit_item_promote(mid, item_id):
+        req = body(ClaimAuditPromoteRequest)
+        payload, status = wb.promote_claim_audit_item(g.member, mid, item_id, req)
+        return jsonify(payload), status
+
+    @app.post("/live/v2/meetings/<mid>/scene-gate/override")
+    def workbench_override_scene_gate(mid):
+        body(SceneGateOverride)
+        return jsonify(wb.override_scene_gate(g.member, mid))
 
     @app.get("/live/v2/artifacts/<did>")
     def workbench_artifact(did):

@@ -182,6 +182,88 @@ export interface DetectionRetry {
   max_attempts?: number
 }
 
+export interface SceneGateState {
+  mode: 'work' | 'listen' | 'user_override_work' | string
+  segment_id?: string | null
+  revision?: number | null
+  quote_id?: string | null
+  checked_event_seq?: number
+  silenced_from_event_seq?: number | null
+  checked_at?: number
+  overridden_at?: number
+}
+
+export interface ClaimAuditSummary {
+  state:
+    | 'idle'
+    | 'pending'
+    | 'running'
+    | 'completed'
+    | 'failed'
+    | 'permission_revoked'
+    | 'outcome_unknown'
+    | 'cancelled'
+    | string
+  generation: number
+  fingerprint?: string | null
+  basis_stale?: boolean
+  p0_count?: number
+  p1_count?: number
+  unresolved_p0_count?: number
+  updated_at?: number | null
+  error_details?: {
+    stage?: string
+    code?: string
+    label?: string
+    suggestion?: string
+    message?: string
+  } | null
+}
+
+export interface ClaimAuditSourceRef {
+  segment_id: string
+  revision: number
+  audio_start_ms?: number | null
+  occurred_at?: number | null
+  quote: string
+  segment_stale?: boolean
+}
+
+export interface ClaimAuditNumberWarning {
+  value: string
+  reason: string
+}
+
+export interface ClaimAuditItem {
+  id: string
+  tier: 'P0' | 'P1'
+  title: string
+  impact: string
+  route: 'internal' | 'clarify' | 'public' | 'mixed'
+  needed_evidence: string
+  origins: string[]
+  source_refs: ClaimAuditSourceRef[]
+  number_warnings?: ClaimAuditNumberWarning[]
+  disposition: 'open' | 'ack' | 'dismissed' | 'promoted'
+  promoted_question_id?: string | null
+  updated_at?: number
+}
+
+export interface ClaimAuditDocument extends ClaimAuditSummary {
+  meeting_id: string
+  project_id?: string
+  truncated_scope_note?: string | null
+  items: ClaimAuditItem[]
+}
+
+export interface AuditPromoteContext {
+  itemId: string
+  generation: number
+  route: ClaimAuditItem['route']
+  sourceRefs: ClaimAuditSourceRef[]
+  initialTitle: string
+}
+
 export interface MeetingRecord {
   mode?: string
   id: string
@@ -202,6 +284,8 @@ export interface MeetingRecord {
   audio_retranscription?: AudioImportInfo
   summary?: SummaryStatusInfo
   summary_state?: string
+  scene_gate?: SceneGateState | null
+  claim_audit?: ClaimAuditSummary | null
   base_files?: Record<string, BaseFileRecord>
   capture?: CaptureStatusInfo
   speech_authorization?: SpeechAuthorizationInfo

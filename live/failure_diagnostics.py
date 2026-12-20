@@ -8,7 +8,8 @@ import requests
 
 
 STAGES = {"detecting": "问题识别", "synthesizing": "整理回答", "searching": "搜索资料",
-          "reading": "读取原文", "summarizing": "生成纪要", "publishing": "保存文档"}
+          "reading": "读取原文", "summarizing": "生成纪要", "publishing": "保存文档",
+          "claim_audit": "风险审校", "scene_gate": "场景分流"}
 REASONS = {
     "read_timeout": ("响应超时", "等待服务响应时发生读取超时，未收到完整结果。", "对照实际耗时检查网络和服务状态；读取超时不等同于上游限流。"),
     "connect_timeout": ("连接超时", "在 {timeout} 秒连接时限内未能建立服务连接。", "检查网络和服务地址后重试。"),
