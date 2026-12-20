@@ -27,6 +27,7 @@ from live.claim_audit import (
 )
 from live.failure_diagnostics import STAGES, describe_failure
 from live.output_validation import OutputValidationError, issues_for
+from live.model_transport import ModelHTTPError
 from live.provider_settings import ModelService
 from live.reference_index_maintenance import _startup_scope_safe
 from live.workbench_contracts import (
@@ -36,7 +37,7 @@ from live.workbench_contracts import (
     TranscriptCorrection,
     Utterance,
 )
-from live.workbench_runtime import TextModel, WorkbenchRuntime
+from live.workbench_runtime import OutcomeUnknown, TextModel, WorkbenchRuntime
 from tests.workbench_search_fixture import create_app
 
 
@@ -962,20 +963,130 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
         work_e = self.wb.claim_audit_work(self.agent)
         model_e = TextModel(None, ModelService())
         runtime_e = WorkbenchRuntime(self.wb, model=model_e)
-        responses_e = iter([
-            {"items": []},
-            {"items": []},
-        ])
+        responses_e = iter([ModelHTTPError(500), {"items": []}, {"items": []}])
+
+        def explicit_responses(*args, before_dispatch, on_response, **kwargs):
+            before_dispatch()
+            on_response()
+            reply = next(responses_e)
+            if isinstance(reply, Exception):
+                raise reply
+            return reply
+
         try:
-            with patch.object(model_e, "scene_gate", side_effect=RuntimeError("transient gate error")), \
-                 patch.object(model_e, "call", side_effect=lambda *a, **kw: next(responses_e)), \
+            with patch.object(model_e, "call", side_effect=explicit_responses) as calls, \
                  patch.object(runtime_e, "_check_meeting_client", return_value=None):
                 runtime_e._claim_audit(self.agent, work_e, model_e)
+                self.assertEqual(calls.call_count, 3)
         finally:
             runtime_e.close()
         snap_e = self.wb.snapshot(self.owner, mid_err)
         self.assertEqual(snap_e["meeting"]["scene_gate"]["mode"], "work")
         self.assertEqual(snap_e["meeting"]["claim_audit"]["state"], "completed")
+
+    def test_gate_unknown_or_revocation_stops_after_one_handoff(self):
+        for mode in ("lost", "unclassified-after-handoff", "revoked"):
+            with self.subTest(mode=mode):
+                mid, seg_ids = self._create_real_meeting_with_utterances(count=1)
+                ended = self.wb.control(self.owner, mid, "end")
+                self._seed_completed_audit(mid, seg_ids[0])
+                self.wb.claim_audit_item_action(self.owner, mid, "ca-01", "ack", 1)
+                before = self.wb.get_claim_audit(self.owner, mid)
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, "wb_meeting", mid)
+                    m["summary"]["state"] = "completed"
+                    self.wb._queue_claim_audit(db, m, ended["claim_audit"]["target"], trigger="auto")
+                    self.wb._save(db, m)
+                work = self.wb.claim_audit_work(self.agent)
+                self.assertTrue(work["needs_scene_gate"])
+                model = TextModel(None, ModelService())
+                runtime = WorkbenchRuntime(self.wb, model=model)
+
+                def model_call(*args, before_dispatch, on_response, **kwargs):
+                    before_dispatch()
+                    if mode == "revoked":
+                        self.wb.permissions(self.owner, mid, MeetingPermissions(model=False, search=False, auto_search=False))
+                        on_response()  # current grant is checked again
+                    if mode == "unclassified-after-handoff":
+                        raise RuntimeError("transport unavailable")
+                    raise OutcomeUnknown()
+
+                try:
+                    with patch.object(model, "call", side_effect=model_call) as calls, \
+                         patch.object(runtime, "_check_meeting_client", return_value=None):
+                        runtime._claim_audit(self.agent, work, model)
+                    self.assertEqual(calls.call_count, 1)
+                finally:
+                    runtime.close()
+                after = self.wb.get_claim_audit(self.owner, mid)
+                self.assertEqual(after["state"], "permission_revoked" if mode == "revoked" else "outcome_unknown")
+                self.assertEqual(after["doc_generation"], 1)
+                self.assertEqual(after["items"], before["items"])
+                self.assertIsNone(self.wb.claim_audit_work(self.agent))
+
+    def test_rerun_grounded_drop_all_is_empty_but_unusable_groups_preserve_old_document(self):
+        candidate = {"s": "S1", "severity": "high", "object": "交付依据", "title": "交付时间缺少证据",
+                     "impact": "工期判断失误", "route": "internal", "needed_evidence": "签单"}
+        group = {"primary": "C99", "members": ["C99"], "tier": "P0", "title": "交付时间缺少证据",
+                 "impact": "工期判断失误", "route": "internal", "needed_evidence": "签单"}
+        for outcome in ("unusable", "invalid_source", "drop_all"):
+            with self.subTest(outcome=outcome):
+                mid, segs = self._create_real_meeting_with_utterances(count=1)
+                self.wb.control(self.owner, mid, "end")
+                self._seed_completed_audit(mid, segs[0])
+                self.wb.claim_audit_item_action(self.owner, mid, "ca-01", "ack", 1)
+                old = self.wb.get_claim_audit(self.owner, mid)
+                self.wb.run_claim_audit(self.owner, mid, confirm_replace=True)
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, "wb_meeting", mid)
+                    m["summary"]["state"] = "completed"
+                    self.wb._save(db, m)
+                replies = [{"items": [dict(candidate, s="S999" if outcome == "invalid_source" else "S1")]},
+                           {"items": []}]
+                if outcome == "unusable":
+                    replies.extend([{"groups": [group], "dropped_ids": []}, {"bad": []}])
+                elif outcome == "drop_all":
+                    replies.append({"groups": [], "dropped_ids": ["C1"]})
+                work = self.wb.claim_audit_work(self.agent)
+                model = TextModel(None, ModelService())
+                runtime = WorkbenchRuntime(self.wb, model=model)
+                try:
+                    with patch.object(model, "call", side_effect=replies) as calls, \
+                         patch.object(runtime, "_check_meeting_client", return_value=None):
+                        runtime._claim_audit(self.agent, work, model)
+                        self.assertEqual(calls.call_count, len(replies))
+                finally:
+                    runtime.close()
+                new = self.wb.get_claim_audit(self.owner, mid)
+                if outcome == "drop_all":
+                    self.assertEqual((new["state"], new["doc_generation"], new["items"]), ("completed", 2, []))
+                else:
+                    self.assertEqual((new["state"], new["doc_generation"], new["items"]), ("failed", 1, old["items"]))
+
+    def test_reauthorizing_does_not_start_an_audit_until_owner_requests_it(self):
+        for has_old in (True, False):
+            with self.subTest(has_old=has_old):
+                mid, segs = self._create_real_meeting_with_utterances(count=1)
+                self.wb.control(self.owner, mid, "end")
+                if has_old:
+                    self._seed_completed_audit(mid, segs[0])
+                    self.wb.run_claim_audit(self.owner, mid)
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, "wb_meeting", mid)
+                    m["summary"]["state"] = "completed"
+                    self.wb._save(db, m)
+                self.wb.permissions(self.owner, mid, MeetingPermissions(model=False, search=False, auto_search=False))
+                prior = self.wb.get_claim_audit(self.owner, mid)
+                self.assertEqual(prior["state"], "permission_revoked")
+                self.assertEqual(bool(prior["items"]), has_old)
+                path = f"/live/v2/meetings/{mid}/claim-audit"
+                self.assertEqual(self.client.get(path, headers=self._hdr(self.member_token)).status_code, 403)
+                self.assertEqual(self.client.post(path + "/run", json={}, headers=self._hdr(self.owner_token)).status_code, 409)
+                self.wb.permissions(self.owner, mid, MeetingPermissions(model=True, search=False, auto_search=False))
+                self.assertIsNone(self.wb.claim_audit_work(self.agent))
+                self.assertEqual(self.wb.get_claim_audit(self.owner, mid)["items"], prior["items"])
+                self.wb.run_claim_audit(self.owner, mid)
+                self.assertEqual(self.wb.claim_audit_work(self.agent)["meeting"]["id"], mid)
 
     def test_listen_mode_explicit_delegation_accepts_punctuation_and_delivers_batch(self):
         from live.claim_audit import is_explicit_delegation_text

@@ -721,6 +721,7 @@ def run_claim_audit_pipeline(
     valid_sids = set(s_to_seg.keys())
     multi_window = len(windows) > 1
     raw_candidates: list[dict[str, Any]] = []
+    saw_discovery_items = False
 
     discovery_correction = (
         "仅返回符合 Schema 的 JSON 对象，包含 items 数组（最多 10 条）。"
@@ -750,6 +751,7 @@ def run_claim_audit_pipeline(
                 on_response=on_response,
                 usage_stage=stage_name,
             )
+            saw_discovery_items |= bool(parsed.items)
             kept = 0
             for item in parsed.items:
                 if item.s not in win_valid_sids:
@@ -774,6 +776,8 @@ def run_claim_audit_pipeline(
 
     consolidated = consolidate_candidates(raw_candidates, valid_sids, max_candidates=STAGE3_MAX_CANDIDATES)
     if not consolidated:
+        if saw_discovery_items:
+            raise OutputValidationError([{"field": "items", "code": "invalid_source_reference"}])
         return {"truncated_scope_note": truncated_scope_note, "items": []}
 
     cand_map: dict[str, dict[str, Any]] = {}
@@ -934,8 +938,14 @@ def _run_stage3_with_fallback(
                     on_response=on_response,
                 )
             parsed = AuditAdjudicateOutput.model_validate(decode_json_object(raw))
-            if attempt == 0:
-                attempt1_parsed = parsed
+            grounded_groups = [
+                group for group in parsed.groups
+                if any(cid in valid_cids for cid in (group.primary, *group.members))
+            ]
+            if parsed.groups and not grounded_groups:
+                raise ValueError("没有任何分组引用本次真实候选编号。")
+            if attempt == 0 and grounded_groups:
+                attempt1_parsed = parsed.model_copy(update={"groups": grounded_groups})
             validate_stage3_coverage(parsed, valid_cids)
             return parsed
         except (ValueError, ValidationError) as exc:

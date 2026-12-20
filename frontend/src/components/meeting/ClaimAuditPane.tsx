@@ -102,6 +102,7 @@ export interface ClaimAuditPaneProps {
   loading: boolean
   error: string | null
   hasTranscript: boolean
+  modelEnabled?: boolean
   onRunAudit: (confirmReplace: boolean) => Promise<void>
   onItemAction: (item: ClaimAuditItem, action: 'ack' | 'dismiss') => Promise<void>
   onPromoteItem: (item: ClaimAuditItem) => void
@@ -114,10 +115,11 @@ export interface ClaimAuditPaneProps {
 
 export function ClaimAuditPane({
   meeting,
-  doc,
+  doc: fetchedDoc,
   loading,
   error,
   hasTranscript,
+  modelEnabled = false,
   onRunAudit,
   onItemAction,
   onPromoteItem,
@@ -139,7 +141,11 @@ export function ClaimAuditPane({
     }
   }, [confirmReplaceOpen])
 
+  const doc = fetchedDoc?.meeting_id === meeting.id ? fetchedDoc : null
   const state = meeting.claim_audit?.state ?? doc?.state ?? 'idle'
+  const interruptedByRevocation = state === 'permission_revoked'
+  const grantRestored = Boolean(modelEnabled && meeting.permissions?.model && !meeting.permissions.model_recipient_changed)
+  const modelActionBlocked = interruptedByRevocation && !grantRestored
   const items = doc?.items ?? []
   const p0Items = items.filter((item) => item.tier === 'P0')
   const p1Items = items.filter((item) => item.tier === 'P1')
@@ -172,7 +178,7 @@ export function ClaimAuditPane({
   const runActionLabel = state === 'completed' || items.length > 0 ? '重新审校' : '运行风险审校'
 
   const triggerRun = async (forceReplace = false) => {
-    if (runBusy) return
+    if (runBusy || modelActionBlocked) return
     if (hasDisposedItems && !forceReplace) {
       setConfirmReplaceOpen(true)
       return
@@ -283,7 +289,7 @@ export function ClaimAuditPane({
               <>
                 <button
                   type="button"
-                  disabled={itemBusy}
+                  disabled={itemBusy || modelActionBlocked}
                   onClick={() => onPromoteItem(item)}
                   className="mac-btn-primary !h-[26px] !px-2.5 text-[11.5px]"
                 >
@@ -427,7 +433,7 @@ export function ClaimAuditPane({
         )}
       </div>
 
-      {confirmReplaceOpen && (
+      {confirmReplaceOpen && !modelActionBlocked && (
         <div
           ref={confirmReplaceRef}
           role="alertdialog"
@@ -483,13 +489,12 @@ export function ClaimAuditPane({
         >
           <div className="space-y-0.5 min-w-0 flex-1">
             <p className="font-medium text-[var(--danger)]">
-              {doc?.error_details?.label ||
-                (state === 'outcome_unknown' ? '上次重新审校状态未知' : '上次重新审校未完成')}
+              {state === 'outcome_unknown' ? '上次重新审校状态未知' : (doc?.error_details?.label || '上次重新审校未完成')}
             </p>
             <p className="text-[12px] text-[var(--body-ink)]">
-              {doc?.error_details?.message ||
-                doc?.error_details?.suggestion ||
+              {doc?.error_details?.message || doc?.error_details?.suggestion ||
                 '当前仍展示旧版审校结果，确认网络与模型配置后可手动重试。'}
+              {state === 'outcome_unknown' && ' 模型可能已处理请求，未自动重试；手动重试可能再次计费。'}
             </p>
           </div>
           {!confirmReplaceOpen && (
@@ -515,6 +520,7 @@ export function ClaimAuditPane({
           </span>
           {!confirmReplaceOpen &&
             !hasInlineFailureRetryBanner &&
+            !interruptedByRevocation &&
             state !== 'pending' &&
             state !== 'running' && (
             <button
@@ -535,6 +541,29 @@ export function ClaimAuditPane({
         </div>
       )}
 
+      {interruptedByRevocation && (
+        <div className="rounded-2xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-5 py-5 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-[13.5px] font-medium text-[var(--warning)]">
+              {grantRestored ? '本场模型授权已恢复，上次风险审校已停止' : '本场模型授权已关闭，风险审校已停止'}
+            </p>
+            <p className="text-[12px] text-[var(--body-ink)]">
+              {items.length > 0 ? '下方是本机保存的上次结果。' : '暂无已保存的审校卡。'}
+              {grantRestored ? '只有手动重试才会再次请求模型。' : '重新授权前不会发起审校。'}
+            </p>
+          </div>
+          {grantRestored ? (
+            !confirmReplaceOpen && <button type="button" disabled={runBusy || !hasTranscript} onClick={() => void triggerRun(false)} className="mac-btn-primary !h-[30px] !px-3 text-[12px]">
+              重试风险审校
+            </button>
+          ) : onOpenPermissions && (
+            <button type="button" onClick={onOpenPermissions} className="mac-btn-secondary !h-[30px] !px-3 text-[12px]">
+              查看本场授权
+            </button>
+          )}
+        </div>
+      )}
+
       {loading && !doc ? (
         <p className="text-[13px] text-[var(--muted)] py-8">正在加载风险审校…</p>
       ) : state === 'pending' ? (
@@ -547,30 +576,14 @@ export function ClaimAuditPane({
           <p className="text-[13.5px] font-medium text-[var(--text)]">正在审校本场主张与隐含前提…</p>
           <p className="text-[12px] text-[var(--muted)]">长会议将按分段窗口审校后综合去重，请稍候。</p>
         </div>
-      ) : state === 'permission_revoked' ? (
-        <div className="rounded-2xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-5 py-5 flex flex-wrap items-center justify-between gap-3">
-          <div className="space-y-1">
-            <p className="text-[13.5px] font-medium text-[var(--warning)]">
-              {doc?.error_details?.label || '本场模型授权已关闭，风险审校已停止'}
-            </p>
-            <p className="text-[12px] text-[var(--body-ink)]">
-              {doc?.error_details?.suggestion || '重新开启本场文字模型授权后，可手动重试风险审校。'}
-            </p>
-          </div>
-          {onOpenPermissions && (
-            <button type="button" onClick={onOpenPermissions} className="mac-btn-secondary !h-[30px] !px-3 text-[12px]">
-              查看本场授权
-            </button>
-          )}
-        </div>
       ) : (state === 'failed' || state === 'outcome_unknown' || state === 'cancelled') && items.length === 0 ? (
         <div className="rounded-2xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-5 py-5 flex flex-wrap items-center justify-between gap-3">
           <div className="space-y-1">
             <p className="text-[13.5px] font-medium text-[var(--danger)]">
-              {doc?.error_details?.label || (state === 'outcome_unknown' ? '上次风险审校状态未知' : '风险审校未完成')}
+              {state === 'outcome_unknown' ? '上次风险审校状态未知' : (doc?.error_details?.label || '风险审校未完成')}
             </p>
             <p className="text-[12px] text-[var(--body-ink)]">
-              {doc?.error_details?.suggestion || '请确认网络与模型配置后手动重试风险审校。'}
+              {state === 'outcome_unknown' ? '模型可能已处理请求，未自动重试。手动重试可能再次计费。' : doc?.error_details?.suggestion || '请确认网络与模型配置后手动重试风险审校。'}
             </p>
           </div>
           <button
@@ -610,7 +623,7 @@ export function ClaimAuditPane({
             {runBusy ? '启动中…' : '运行风险审校'}
           </button>
         </div>
-      ) : items.length === 0 ? (
+      ) : interruptedByRevocation && items.length === 0 ? null : items.length === 0 ? (
         <div className="rounded-2xl border border-[var(--line)] bg-[var(--panel)]/50 px-5 py-8 text-center space-y-1.5">
           <p className="text-[13.5px] font-medium text-[var(--text)]">本场未发现高风险待核验主张</p>
           <p className="text-[12px] text-[var(--body-ink)]/80">如需再次复核，可点击上方「重新审校」。</p>

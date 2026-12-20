@@ -167,6 +167,38 @@ describe('ClaimAuditPane & Markdown export', () => {
     }
   })
 
+  it.each([true, false])('shows saved cards independently of the model grant; only manual retry dispatches (hasCards=%s)', (hasCards) => {
+    const run = vi.fn().mockResolvedValue(undefined)
+    const props = {
+      doc: makeDoc({ state: 'permission_revoked', items: hasCards ? [makeItem({ disposition: 'ack' })] : [] }),
+      loading: false, error: null, hasTranscript: true, modelEnabled: true,
+      onRunAudit: run, onItemAction: vi.fn(), onPromoteItem: vi.fn(), onInspectSource: vi.fn(),
+      onSelectQuestion: vi.fn(), onRetryLoad: vi.fn(), onOpenPermissions: vi.fn(),
+    }
+    const meeting = makeMeeting({ claim_audit: { state: 'permission_revoked', generation: 2, doc_generation: 1 } })
+    const view = (allowed: boolean, changed = false) => <ClaimAuditPane {...props} meeting={{ ...meeting,
+      permissions: { model: allowed, search: false, auto_search: false, model_recipient_changed: changed },
+    }} />
+    const { rerender } = render(view(false))
+    expect(Boolean(screen.queryByText('星桥网关延迟低于10毫秒缺少压测依据'))).toBe(hasCards)
+    if (hasCards) expect(screen.getByRole('button', { name: '转为查证' })).toBeDisabled()
+    else expect(screen.getByText(/暂无已保存的审校卡/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: '重试风险审校' })).toBeNull()
+    expect(screen.getByRole('button', { name: '查看本场授权' })).toBeTruthy()
+    rerender(view(true, true))
+    expect(screen.queryByRole('button', { name: '重试风险审校' })).toBeNull()
+    rerender(view(true))
+    expect(screen.getByText(/本场模型授权已恢复/)).toBeTruthy()
+    expect(run).not.toHaveBeenCalled()
+    fireEvent.click(screen.getByRole('button', { name: '重试风险审校' }))
+    if (hasCards) {
+      expect(run).not.toHaveBeenCalled()
+      fireEvent.click(screen.getByRole('button', { name: '确认替换并重审' }))
+    }
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(run).toHaveBeenCalledWith(hasCards)
+  })
+
   it('uses 重新审校 with single top action in completed empty state', () => {
     render(
       <ClaimAuditPane

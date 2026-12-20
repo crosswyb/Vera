@@ -1506,7 +1506,7 @@ export function MeetingView(props: MeetingViewProps) {
                   : auditState === 'running' || auditState === 'pending'
                     ? '审校进行中 · 完成后自动展示'
                     : auditState === 'permission_revoked'
-                      ? '模型授权已关闭 · 审校已停止'
+                      ? '上次审校因授权变更而停止'
                       : meeting.scene_gate?.mode === 'listen'
                         ? '已按外部节目静默 · 可手动触发'
                         : '可按需梳理本场高风险主张'
@@ -1602,6 +1602,7 @@ export function MeetingView(props: MeetingViewProps) {
                       doc={props.claimAuditDoc ?? null}
                       loading={Boolean(props.claimAuditLoading)}
                       error={props.claimAuditError ?? null}
+                      modelEnabled={Boolean(snapshot.capabilities?.model_enabled)}
                       hasTranscript={(snapshot.segment_count ?? segments.length) > 0}
                       onRunAudit={async (confirmReplace) => {
                         await props.onRunClaimAudit?.(confirmReplace)

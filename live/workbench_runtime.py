@@ -24,7 +24,7 @@ from live.business_memory import (
 )
 from live.meeting_references import has_local_material
 from live.model_budget import ModelBudget
-from live.model_transport import ModelSessions, model_headers, model_http_error, retry_after_seconds
+from live.model_transport import ModelHTTPError, ModelSessions, model_headers, model_http_error, retry_after_seconds
 from live.model_stream import CompletionLimit, STREAM_WIRE_LIMIT, read_completion
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.detection import DetectionBatch, normalize_question_reference, parse_detection, quote_options, utterance_spans
@@ -841,7 +841,7 @@ class TextModel:
                     if prev_raw is not None:
                         prompt["previous_response"] = prev_raw
 
-    def scene_gate(self, work, *, before_request=None, before_dispatch=None):
+    def scene_gate(self, work, *, before_request=None, before_dispatch=None, on_response=None):
         """Lightweight Track 1 scene gate: classify work vs listen using verifiable quote_id."""
         options = quote_options(work["segments"], work["meeting"]["coordinator_cursor"])
         content = {
@@ -860,6 +860,7 @@ class TextModel:
             realtime=work.get("lane") == "realtime",
             before_request=before_request,
             before_dispatch=before_dispatch,
+            on_response=on_response,
             correction_instruction='仅返回 {"mode":"work"或"listen","quote_id":null或quote_options中已有id}。',
             usage_stage="scene_gate",
         )
@@ -2345,6 +2346,13 @@ class WorkbenchRuntime:
             if work.get("needs_scene_gate"):
                 gate_mode = "work"
                 matched_opt = None
+                handed_off = False
+
+                def gate_handoff():
+                    nonlocal handed_off
+                    authorize("unknown")
+                    handed_off = True
+
                 try:
                     sg_work = {
                         "meeting": {**work["meeting"], "coordinator_cursor": 0},
@@ -2355,7 +2363,8 @@ class WorkbenchRuntime:
                     gate_decision, sg_options = service.scene_gate(
                         sg_work,
                         before_request=authorize,
-                        before_dispatch=lambda: authorize("unknown"),
+                        before_dispatch=gate_handoff,
+                        on_response=lambda: authorize("dispatched"),
                     )
                     if gate_decision.mode == "listen" and gate_decision.quote_id:
                         matched_opt = next(
@@ -2364,11 +2373,15 @@ class WorkbenchRuntime:
                         )
                         if matched_opt is not None:
                             gate_mode = "listen"
-                except LiveError:
+                except (LiveError, RequestOutcomeUnknown):
+                    # A missing reply is not a work classification or permission to send more.
                     raise
+                except (ModelHTTPError, OutputValidationError):
+                    pass  # Explicit rejection or unusable, complete reply: normal work fallback.
                 except Exception:
-                    gate_mode = "work"
-                    matched_opt = None
+                    if handed_off:
+                        raise OutcomeUnknown() from None
+                    # Local gate failure before any model handoff: retain work fallback.
                 gate_state = self.wb.commit_post_meeting_scene_gate(actor, work, gate_mode, matched_opt)
                 if gate_state.get("mode") == "listen":
                     return
@@ -2387,7 +2400,7 @@ class WorkbenchRuntime:
         except Exception as exc:
             code = (
                 "outcome_unknown"
-                if isinstance(exc, OutcomeUnknown)
+                if isinstance(exc, RequestOutcomeUnknown)
                 else "budget_exhausted"
                 if isinstance(exc, RuntimeError) and "limit reached" in str(exc)
                 else "model_contract_invalid"
