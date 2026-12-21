@@ -264,7 +264,7 @@ def _existing_speaker_cleanup_config(args, database):
     # Narrow maintenance mode for the exact prior speaker QA workspace layout,
     # never reinterpret another installation's profile/paths as trusted roots.
     workspace = args.state_dir.parent
-    match = re.fullmatch(r"vera-speaker-app-qa-([A-Za-z0-9_-]{5,64})", workspace.name)
+    match = re.fullmatch(r"vera-speaker-app-qa-([A-Za-z0-9-]{5,64})", workspace.name)
     if not match or workspace.parent != Path("/private/tmp") or args.state_dir.name != "state":
         raise StateDirectoryError("仅能清理原先隔离工作区中的发言人资料。")
     if args.output_root != workspace / "meetings":

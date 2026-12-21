@@ -71,8 +71,8 @@ actor SpeakerQACleanupOnly {
         let suffix = resolved.lastPathComponent
         let opaque = String(suffix.dropFirst(prefix.count))
         guard workspace.isFileURL, workspace.deletingLastPathComponent().path == "/private/tmp",
-              suffix.hasPrefix(prefix), (1...64).contains(opaque.utf8.count),
-              opaque.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || ($0 == 45 || $0 == 95) }),
+              suffix.hasPrefix(prefix), (5...64).contains(opaque.utf8.count),
+              opaque.utf8.allSatisfy({ (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 }),
               workspace.path == "/private/tmp/" + suffix else {
             throw Failure.rejected
         }

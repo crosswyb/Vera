@@ -345,8 +345,32 @@ def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_m
         time.sleep(0.2)
     else:
         fail("normal archive did not produce synthetic HTML")
+    # Pre-seed two neutral cards for the real, offline A38 screen. They are
+    # fixture input, not a claim that a model ran or that a person was linked.
+    # QA must link a current PERSON/source and bind the card through the UI.
+    from live.claim_audit import CLAIM_AUDIT_RECORD
     from live.local_files import private_write
+    audit_ids = ("qa-risk-speaker-source", "qa-risk-ordinary-source")
+    with wb.store.transaction() as db:
+        meeting = wb.store._get(db, "wb_meeting", archived_mid)
+        meeting["claim_audit"] = {"state": "completed", "generation": 1, "doc_generation": 1}
+        wb.store._put(db, "wb_meeting", archived_mid, meeting)
+        wb.store._put(db, CLAIM_AUDIT_RECORD, archived_mid, {"generation": 1, "items": [
+            {"id": audit_ids[0], "tier": "P0", "route": "internal", "disposition": "open",
+             "title": "合成 QA：可复核的人物原话（初始未关联）",
+             "source_refs": [{"segment_id": "qa-track:microphone-qa-track:aac-window", "revision": 1}]},
+            {"id": audit_ids[1], "tier": "P1", "route": "clarify", "disposition": "open",
+             "title": "合成 QA：普通风险卡（无需人物归属）",
+             "source_refs": [{"segment_id": "qa-track:microphone-qa-track:sample1", "revision": 1}]},
+        ]})
+    audit_base = f"/live/v2/meetings/{archived_mid}/claim-audit"
+    document = client.get(audit_base, headers=owner)
+    panel = client.get(f"{audit_base}/items/{audit_ids[0]}/speaker-binding", headers=owner)
+    if (document.status_code != 200 or {row.get("id") for row in document.json["items"]} != set(audit_ids)
+            or panel.status_code != 200 or panel.json["candidates"]):
+        fail("the A38 QA archive must expose both neutral cards before any manual person binding")
     receipt = {"revision": revision, "cases": {"review": review_mid, "archived": archived_mid},
+               "claim_audit_cards": list(audit_ids),
                "segments": {"review": 5, "archived": 6},
                "eligible_archive_window": {"start_ms": 4000, "end_ms": 8000, "sample_rate": 48000},
                "input": "dev-only synthetic labels / silent or digitally generated tones; not speaker inference"}

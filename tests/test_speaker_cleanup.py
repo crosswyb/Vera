@@ -26,8 +26,11 @@ NATIVE = "/internal" + REST
 class CleanupTests(unittest.TestCase):
     def setUp(self):
         import tempfile
-        workspace = tempfile.mkdtemp(prefix="vera-speaker-app-qa-", dir="/private/tmp" if sys.platform == "darwin" else None)
-        self.workspace = Path(workspace).resolve()
+        parent = Path("/private/tmp") if sys.platform == "darwin" else Path(tempfile.gettempdir()).resolve()
+        # The native builder uses a 24-hex suffix. tempfile's default suffix
+        # may contain underscores, intentionally disallowed by the App shell.
+        self.workspace = parent / ("vera-speaker-app-qa-" + secrets.token_hex(12))
+        self.workspace.mkdir(mode=0o700)
         self.addCleanup(shutil.rmtree, self.workspace, True)
         suffix = self.workspace.name.removeprefix("vera-speaker-app-qa-")
         self.authority = self.workspace.with_name("vera-speaker-authority-qa-" + suffix)
@@ -196,7 +199,9 @@ class CleanupTests(unittest.TestCase):
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
         try:
             self.assertTrue(select.select([process.stdout],[],[],12)[0], "backend handshake timeout")
-            ready = json.loads(process.stdout.readline())
+            first_line = process.stdout.readline()
+            self.assertTrue(first_line, "cleanup-only backend exited before readiness")
+            ready = json.loads(first_line)
             self.assertIsNone(ready["speech_token"])
             opener = build_opener(ProxyHandler({}))
             def call(path, payload=None, *, method=None, status=200):
