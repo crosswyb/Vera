@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import sys
 
-from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_model, verify_signing
+from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_model, verify_enrollment, verify_signing
 
 
 def check(root):
@@ -38,6 +38,11 @@ def check(root):
     if receipt.get("pinned_local_model"):
         private_node(model,0o700,True);verify_model(model)
     else: require(not model.exists(), "Unexpected lab model")
+    enrollment=root/"tmp/pinned-enrollment"
+    if receipt.get("pinned_enrollment"):
+        require(receipt.get("vault_lab") is True, "Unscoped enrollment graphs")
+        private_node(enrollment,0o700,True);verify_enrollment(enrollment,copied=True)
+    else: require(not os.path.lexists(enrollment), "Unexpected enrollment graph directory")
     src=build_root/"source"
     require(src.resolve()==src and run(GIT,"-C",src,"rev-parse","HEAD",capture=True).stdout.strip()==revision and
             run(GIT,"-C",src,"status","--porcelain","--untracked-files=no",capture=True).stdout=="",

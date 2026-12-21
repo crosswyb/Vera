@@ -122,26 +122,49 @@ PINNED_MODEL = {
 }
 
 
-def verify_model(model):
+PINNED_ENROLLMENT = {'Embedding.mlmodelc': {'analytics/coremldata.bin': (243, '8d6706436639b53830b4dbe8aaf9c9a843f7f582d63e16f3cb8bb7c6ccd58682'),
+                        'coremldata.bin': (704, '4a705bac27d151d9642f37609296042a15602a42253039e0921dc9e75da7e004'),
+                        'metadata.json': (2818, '1854371eb6b438fb8aeac96afb45c999af7902581c06afdfcd7ff3cb1ce66be5'),
+                        'model.mil': (78432, '22fa958aef72a561c21f874a07cbdcd30fdf40ee961c0bc2fb67c119273b46d3'),
+                        'weights/weight.bin': (13412288, '99356b2985b8d43880a657024d941d450b38820451ccff903f76ed4e52d1868b')},
+ 'FBank.mlmodelc': {'analytics/coremldata.bin': (243, '0e8bd3a8b82ac123580989f490e4d9245127c535857630b543311268accc3f0a'),
+                    'coremldata.bin': (853, '57ac436bb0671cbb5527a339134d695f752eb77f7a18966b93c6835335595759'),
+                    'metadata.json': (3409, '2623785f5d186893b82d01e84aa33a7704ef763c3309e02055f22dc9d871ce9a'),
+                    'model.mil': (15667, '27aaeb21569e81bdbe2eef87789f50a37cfea800039bd134448a9417de2f30ed'),
+                    'weights/weight.bin': (1776896, '9e83fdd3ea78064b078069e4d9141603c61c47a27fd19e7e3142ff7476f8db36')}}
+
+
+def verify_model(model,pins=PINNED_MODEL):
     require(model.is_absolute() and model.resolve() == model and model.is_dir(), "Use only a fixed, local model directory")
+    top=model.lstat();require(top.st_uid==os.geteuid() and not top.st_mode & 0o022, 'Unowned or writable model directory')
     files = {}
     for p in model.rglob("*"):
         rel = str(p.relative_to(model)); info = p.lstat()
         require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "Unowned or writable model fixture")
         if rel in ("analytics", "weights") and stat.S_ISDIR(info.st_mode): continue
-        require(rel in PINNED_MODEL and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected model file")
-        length, expected = PINNED_MODEL[rel]
+        require(rel in pins and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected model file")
+        length, expected = pins[rel]
         require(info.st_size == length and sha(p) == expected, "Model file differs from the accepted local fixture")
         files[rel] = expected
-    require(set(files) == set(PINNED_MODEL), "Missing pinned lab model files")
+    require(set(files) == set(pins), "Missing pinned lab model files")
     return files
 
 
-def build(origin, revision, python, worker_lab=False, model=None):
+def verify_enrollment(root,*,copied=False):
+    require(root.is_absolute() and root.resolve()==root and root.is_dir(), "Expected explicitly selected local Community-1 graph directory")
+    info=root.lstat(); require(info.st_uid==os.geteuid() and not info.st_mode & 0o022, "Unowned or writable graph directory")
+    if copied:
+        require({p.name for p in root.iterdir()}==set(PINNED_ENROLLMENT), "Unexpected isolated enrollment contents")
+    return {part:verify_model(root/part,pins) for part,pins in PINNED_ENROLLMENT.items()}
+
+
+def build(origin, revision, python, worker_lab=False, model=None, vault_lab=False, enrollment=None):
     require(sys.platform == "darwin", "macOS is required")
     require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK), "Pass an absolute local, prepared Python executable")
     require(re.fullmatch("[0-9a-f]{40}", revision), "Pass an exact commit")
     require(not model or worker_lab, "A lab model may only be used with the isolated lab worker")
+    require(not enrollment or vault_lab, "Selected enrollment graphs require the explicit isolated vault lab")
+    if enrollment: verify_enrollment(enrollment)
     if model: verify_model(model)
     os.umask(0o077)
     root = Path("/private/tmp") / ("vera-speaker-app-qa-" + secrets.token_hex(12))
@@ -165,6 +188,10 @@ def build(origin, revision, python, worker_lab=False, model=None):
     scratch = build_root / "swift-build"
     flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release",
              "-Xswiftc", "-DVERA_SPEAKER_QA"]
+    if vault_lab:
+        require("SpeakerQAVaultCoordinator" in native_sources and "VERA_SPEAKER_VAULT_LAB" in native_sources,
+                "Candidate lacks the internal QA-only vault coordinator")
+        flags+=["-Xswiftc","-DVERA_SPEAKER_VAULT_LAB"]
     if worker_lab:
         require("SpeakerQACaptureHarness" in native_sources, "Candidate needs the checked-in native capture harness")
         flags += ["-Xswiftc", "-DVERA_SPEAKER_WORKER_LAB"]
@@ -199,6 +226,13 @@ def build(origin, revision, python, worker_lab=False, model=None):
             dst=target / rel; dst.parent.mkdir(mode=0o700, exist_ok=True)
             shutil.copyfile(model / rel,dst); dst.chmod(0o600)
         verify_model(target)
+    if enrollment:
+        dest=root/"tmp/pinned-enrollment";dest.mkdir(mode=0o700)
+        for part,pins in PINNED_ENROLLMENT.items():
+            for name in pins:
+                leaf=dest/part/name;leaf.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
+                shutil.copyfile(enrollment/part/name,leaf);leaf.chmod(0o600)
+        verify_enrollment(dest,copied=True)
     run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID, app)
     signing = verify_signing(app)
     scope = ["--state-dir", root / "state", "--env-file", root / "state/workbench.env", "--output-root", root / "meetings"]
@@ -208,7 +242,7 @@ def build(origin, revision, python, worker_lab=False, model=None):
     require(fixture_info.get("revision") == revision, "Fixture receipt does not match the candidate")
     private_write(root / RECEIPT, json.dumps({"revision":revision, "app":APP_NAME, "bundle_id":APP_ID, "build":0,
         "host_sha256":sha(host), "adapter_sha256":sha(adapter), "fixture_sha256":sha(fixture),
-        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
+        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "vault_lab":bool(vault_lab), "pinned_enrollment":bool(enrollment), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
         indent=2, ensure_ascii=False)+"\n")
     return root
 
@@ -228,6 +262,8 @@ if __name__ == "__main__":
     parser.add_argument("--python",type=Path,required=True,help="Absolute path to a local venv with the Vera backend requirements")
     parser.add_argument("--worker-lab",action="store_true",help="Add only a QA-compiled synthetic capture menu and lab worker")
     parser.add_argument("--pinned-local-model",type=Path,help="Optional existing fixed lab fixture; never downloaded or put inside the app")
+    parser.add_argument("--vault-lab",action="store_true",help="Compile the isolated real native selected-sample vault handoff. No release credential or real meeting.")
+    parser.add_argument("--pinned-local-enrollment",type=Path,help="Optional existing approved Community-1 graph parent; no download. Copied only under the private QA data root.")
     args=parser.parse_args()
-    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model))
+    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model,args.vault_lab,args.pinned_local_enrollment))
     except (ValueError,OSError,subprocess.CalledProcessError) as e: sys.exit(str(e))

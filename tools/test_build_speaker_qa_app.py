@@ -8,7 +8,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write, verify_model
+from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write, verify_model, verify_enrollment, PINNED_ENROLLMENT
 
 
 @unittest.skipUnless(sys.platform=="darwin","QA workspace uses the macOS canonical /private/tmp")
@@ -40,6 +40,15 @@ class QARootTests(unittest.TestCase):
         self.assertNotEqual(build_workspace(root),root)
         (root / ROOT_MARKER).write_bytes(b"b"*40)
         with self.assertRaises(ValueError): build_workspace(root)
+
+    def test_enrollment_graphs_are_both_pinned_and_never_accept_a_symlink(self):
+        root=self.make(); staging=root/"tmp"/"pinned-enrollment";staging.mkdir(mode=0o700)
+        self.assertEqual(sorted(PINNED_ENROLLMENT),["Embedding.mlmodelc","FBank.mlmodelc"])
+        self.assertEqual([len(p) for p in PINNED_ENROLLMENT.values()],[5,5])
+        with self.assertRaises(ValueError):verify_enrollment(staging,copied=True)
+        for part in PINNED_ENROLLMENT:(staging/part).mkdir(mode=0o700)
+        (staging/"FBank.mlmodelc"/"metadata.json").symlink_to(root/ROOT_MARKER)
+        with self.assertRaises(ValueError):verify_enrollment(staging,copied=True)
 
     def test_new_configuration_disallows_environment_overrides(self):
         root=self.make()
