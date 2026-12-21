@@ -8,7 +8,7 @@ import { MemorySettingsTab } from './MemorySettingsTab'
 import { OutputSettingsTab } from './OutputSettingsTab'
 import { FeishuSettingsTab } from './FeishuSettingsTab'
 import { GeneralSettingsTab } from './GeneralSettingsTab'
-import { SpeakerProfileSettings } from './SpeakerProfileSettings'
+import { SpeakerSettingsSession } from './SpeakerProfileSettings'
 import { postNative } from '../../lib/nativeBridge'
 import type {
   DensityPreference,
@@ -160,7 +160,7 @@ export function SettingsView(props: SettingsViewProps) {
         </header>
 
         {activeTab === 'speaker' && (isOwner && nativeAvailable && props.speakerProfiles?.current() ?
-          <SpeakerViewFence api={api}><SpeakerProfileSettings key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : <p>当前无可用的本机发言人档案权限。</p>)}
+          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : <p>当前无可用的本机发言人档案权限。</p>)}
         {activeTab === 'start' && (
           <div className="space-y-3">
             <div>

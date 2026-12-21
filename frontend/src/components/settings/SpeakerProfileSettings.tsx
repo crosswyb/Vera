@@ -1,4 +1,6 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import {SpeakerEpoch} from '../meeting/SpeakerViewFence'
+import {SpeakerProfileDetails} from './SpeakerProfileDetails'
+import { useContext, useLayoutEffect, useRef, useState } from 'react'
 import type { LocalApi } from '../meeting/LocalMeetingMaterials'
 
 export const speakerToolsButton='mac-btn-secondary !h-auto min-h-[28px] !px-2.5 py-1 text-xs'
@@ -7,7 +9,7 @@ const states={available:'可管理',paused:'已暂停',forgotten:'已忘记声�
 const actions={pause:'暂停档案',resume:'恢复档案',forget_voice:'忘记声音'}
 type Action=keyof typeof actions
 const stages={waiting_vault:'待原生保管',prepared:'准备中',active:'已保管',cleanup_pending:'待清理',removed:'已删除'}
-type Item={profile_id:string;version:number;state:keyof typeof states;samples:Record<keyof typeof stages,number>;matching_available:false}
+type Item={display_name?:string|null;identity_version?:number;current_valid_sample_count?:number;source_meeting_count?:number;next_expiry?:number|null;profile_id:string;version:number;state:keyof typeof states;samples:Record<keyof typeof stages,number>;matching_available:false}
 type List={voice_matching:string;profiles:Item[]}
 function validList(r:List) {
   return r&&r.voice_matching==='not_validated'&&Array.isArray(r.profiles)&&r.profiles.every(p=>p&&
@@ -15,7 +17,12 @@ function validList(r:List) {
     p.matching_available===false&&p.samples&&Object.keys(stages).every(s=>Number.isSafeInteger(p.samples[s as keyof typeof stages])&&p.samples[s as keyof typeof stages]>=0))
 }
 // Parent unmounts on home capability loss, role change or API auth generation change.
-export function SpeakerProfileSettings({api,current}:{api:LocalApi;current:()=>boolean}) {
+type SettingsProps={api:LocalApi;current:()=>boolean;openSource?:(mid:string,sid:string)=>void}
+export function SpeakerSettingsSession(p:SettingsProps){
+  const epoch=useContext(SpeakerEpoch),inspected=useRef(false)
+  return <SpeakerProfileSettings {...p} resume={inspected.current} onInspect={()=>{inspected.current=true}} key={epoch}/>
+}
+export function SpeakerProfileSettings({api,current,openSource,resume,onInspect}:SettingsProps&{resume?:boolean;onInspect?:()=>void}) {
   const [items,setItems]=useState<Item[]|null>(null), [status,setStatus]=useState(''),[busy,setBusy]=useState(false)
   const [pending,setPending]=useState<{id:string;version:number;action:Action}|null>(null)
   const inFlight=useRef<AbortController|null>(null),active=useRef(true), can=useRef(current);can.current=current
@@ -27,6 +34,7 @@ export function SpeakerProfileSettings({api,current}:{api:LocalApi;current:()=>b
     window.addEventListener('blur',clear);document.addEventListener('visibilitychange',hidden)
     return ()=>{active.current=false;clear();window.removeEventListener('blur',clear);document.removeEventListener('visibilitychange',hidden)}
   },[])
+  useLayoutEffect(()=>{if(resume)void refresh()},[])
   async function refresh(change=false) {
     if(inFlight.current||!can.current()||document.hidden||change&&!pending)return
     const c=new AbortController(), n=generation.current; inFlight.current=c
@@ -46,13 +54,16 @@ export function SpeakerProfileSettings({api,current}:{api:LocalApi;current:()=>b
   }
   return <section aria-label="发言人记忆管理" className="space-y-3 rounded-xl border border-[var(--line)] bg-[var(--raised)] p-4">
     <h2 className="font-semibold">发言人记忆 · 本机</h2>
-    <p className="text-sm">本场填写称呼不会建立声音档案。档案保管与本场使用是两次不同的授权；当前未开放声音比对。</p>
-    <button className={speakerToolsButton} disabled={busy} onClick={()=>void refresh()}>查看本机档案状态</button>
+    <p className="text-sm">本场填写称呼不会建立声音档案。档案保管与本场使用是两次不同的授权；普通应用未开放声音比对。</p>
+    <button className={speakerToolsButton} disabled={busy} onClick={()=>{onInspect?.();void refresh()}}>查看本机档案状态</button>
     {status&&<p role="status" className="text-xs text-[var(--muted)]">{status}</p>}
     {items&&current()&& <div className="space-y-2">{!items.length&&<p>尚无声音档案。</p>}
-      {items.map(p=><section key={p.profile_id} className="space-y-2 rounded border border-[var(--line)] p-3">
-        <strong>本机档案 {p.profile_id.slice(0,8)} · {states[p.state]}</strong>
+      {items.map((p,i)=><section key={p.profile_id} className="space-y-2 rounded border border-[var(--line)] p-3">
+        <strong>{typeof p.display_name==='string'&&p.display_name.trim()?p.display_name:'未命名档案'} · 档案 {i+1} · {states[p.state]}</strong>
         <p className="text-xs">{Object.entries(stages).map(([s,label])=>label+' '+p.samples[s as keyof typeof stages]).join(' · ')}</p>
+        {Number.isSafeInteger(p.identity_version)&&p.identity_version!>=0&&<>
+          <p className="text-xs">{Number.isSafeInteger(p.current_valid_sample_count)?'当前有效样本 '+p.current_valid_sample_count+' · ':''}{Number.isSafeInteger(p.source_meeting_count)?'可核对来源会议 '+p.source_meeting_count+' 场':''}{p.next_expiry&&Number.isFinite(p.next_expiry)?' · 最近到期 '+new Date(p.next_expiry*1000).toLocaleString():''}</p>
+          <SpeakerProfileDetails key={JSON.stringify([p.profile_id,p.identity_version,p.version])} api={api} id={p.profile_id} current={current} openSource={openSource}/></>}
         <div className="flex flex-wrap gap-2">{p.state!=='forgotten'&&[p.state==='paused'?'resume':'pause','forget_voice'].map(value=>{
           const action=value as Action
           return <button key={action} className={speakerToolsButton} onClick={()=>setPending({id:p.profile_id,version:p.version,action})}>{actions[action]}</button>

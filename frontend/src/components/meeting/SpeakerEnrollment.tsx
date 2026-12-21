@@ -6,7 +6,7 @@ import { speakerToolsButton as btn } from '../settings/SpeakerProfileSettings'
 type Source={item:ReviewItem;text:string}
 type Props={api:LocalApi;meetingId:string;grant:number;current:()=>boolean;sources:Source[];matchSelections?:boolean;receipt?:(notice:string)=>void}
 type Draft={target:string;targetMeeting?:string;proof:string;expires:string;environment:'desk'|'room'|'remote'}
-type Profile={profile_id:string;state:string;version:number;matching_available:boolean}
+type Profile={display_name?:string|null;source_meeting_count?:number;profile_id:string;state:string;version:number;matching_available:boolean}
 const results:Record<string,string>={waiting_vault:'已登记，待本机保管',not_selected:'未选，不保留',unavailable:'无可用授权',needs_review:'依据已变或未满足条件，请重新核对',not_completed:'未完成，请检查原话及同意依据'}
 const empty=():Draft=>({target:'',proof:'',expires:'',environment:'desk'})
 export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,matchSelections}:Props) {
@@ -18,6 +18,10 @@ export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,m
   useEffect(()=>{live.current=true;return()=>{live.current=false;pending.current?.abort()}},[])
   function update(fn:(old:Record<string,Draft>)=>Record<string,Draft>) {setRows(fn);setPreview(false);setStatus('')}
   function change(id:string,patch:Partial<Draft>){update(prev=>({...prev,[id]:{...prev[id],...patch}}))}
+  function profileLabel(id:string){
+    const n=profiles.findIndex(p=>p.profile_id===id),v=profiles[n];if(!v)return '无可用档案'
+    return (typeof v.display_name==='string'&&v.display_name.trim()?v.display_name:'未命名档案')+' · 档案 '+(n+1)+(Number.isSafeInteger(v.source_meeting_count)?' · '+v.source_meeting_count+' 场来源':'')
+  }
   const chosen=sources.filter(s=>rows[s.item.segment_id])
   const expiry=(d:Draft)=>Math.floor(Date.parse(d.expires)/1000)
   const can=chosen.length>0&&chosen.length<=12&&chosen.every(s=>{const d=rows[s.item.segment_id],t=expiry(d),now=Date.now()/1000
@@ -76,7 +80,7 @@ export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,m
           aria-label={'保留来源：'+text} checked={!!d} onChange={()=>update(old=>{const copy={...old};if(copy[id])delete copy[id];else copy[id]=empty();return copy})}/> {label} · {text}</label>
           {d&&<div className="flex flex-wrap items-center gap-2">
             <label>保存到 <select value={d.target} onChange={e=>change(id,{target:e.target.value})}><option value="">请选择</option><option value="new">新建独立档案</option>
-              {profiles.map(p=><option key={p.profile_id} value={p.profile_id}>已有档案 {p.profile_id.slice(0,8)}</option>)}</select></label>
+              {profiles.map(p=><option key={p.profile_id} value={p.profile_id}>{profileLabel(p.profile_id)}</option>)}</select></label>
             <label>本人同意的本地凭据编号 <input value={d.proof} maxLength={70} placeholder="local-…" autoComplete="off" onChange={e=>change(id,{proof:e.target.value})}/></label>
             <label>保管截至 <input type="datetime-local" value={d.expires} onChange={e=>change(id,{expires:e.target.value})}/></label>
             {matchSelections&&<div>{!targets?<button type="button" className={btn} disabled={busy} onClick={()=>void loadTargets()}>查看可另行授权的会议</button>:targets.length>0?
@@ -86,7 +90,7 @@ export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,m
             <label>录音环境 <select value={d.environment} onChange={e=>change(id,{environment:e.target.value as Draft['environment']})}><option value="desk">桌前</option><option value="room">会议室</option><option value="remote">远程</option></select></label></div>}
         </fieldset>})}
       {preview ? <div className="space-y-1"><strong>请核对以下 {chosen.length} 项的保管与比对范围；不自动识人</strong>
-        {chosen.map(({item})=><p key={item.segment_id}>{item.display_name} · {rows[item.segment_id].target==='new'?'新档案':'已有档案 '+rows[item.segment_id].target.slice(0,8)} · {rows[item.segment_id].targetMeeting?'另准单次目标：'+(targets?.find(x=>x.meeting_id===rows[item.segment_id].targetMeeting)?.title||'需重新核对'):'只保管，不比对'} · 至 {rows[item.segment_id].expires.replace('T',' ')}</p>)}
+        {chosen.map(({item})=><p key={item.segment_id}>{item.display_name} · {rows[item.segment_id].target==='new'?'新档案':profileLabel(rows[item.segment_id].target)} · {rows[item.segment_id].targetMeeting?'另准单次目标：'+(targets?.find(x=>x.meeting_id===rows[item.segment_id].targetMeeting)?.title||'需重新核对'):'只保管，不比对'} · 至 {rows[item.segment_id].expires.replace('T',' ')}</p>)}
         <button className={btn} disabled={!can||busy} onClick={()=>void perform(true)}>{chosen.some(x=>rows[x.item.segment_id]?.targetMeeting)?'确认所选样本及指定会议权限':'确认仅保管所选样本'}</button></div>:
         <button className={btn} disabled={!can||busy} onClick={()=>setPreview(true)}>核对所选保管范围</button>}
       <button className={btn} disabled={busy} onClick={()=>{start(false);setRows({});setPreview(false)}}>取消保管登记</button></>}
