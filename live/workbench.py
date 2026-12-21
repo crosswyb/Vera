@@ -483,6 +483,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def _redact_meeting_for_role(meeting, role):
         row = dict(meeting)
         row.pop("transcript_reading", None)
+        if any("verified_track_archive" in track for track in row.get("recordings", ())):
+            row["recordings"] = [{k: v for k, v in track.items() if k != "verified_track_archive"}
+                                 for track in row["recordings"]]
         if role == "owner" and (reading := public_reading(meeting)):
             row["transcript_reading"] = reading
         if role != "owner":

@@ -9,6 +9,7 @@ import json
 from pathlib import Path
 import secrets
 import sqlite3
+import stat
 import time
 from typing import Literal
 
@@ -16,6 +17,7 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
+from live.recording_archive import VERIFIED_TRACK_AAC
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.store import LiveError, require
 
@@ -139,16 +141,50 @@ class SpeakerProfiles:
         require(len(matches)==1 and epoch.get("state")=="complete" and not epoch.get("gaps"),
                 "本段录音尚未封口或未完全保存",409)
         recording = matches[0]
-        path = Path(recording["path"])
-        require(not path.is_absolute() and ".." not in path.parts and meeting.get("directory")
-                and path.is_relative_to(meeting["directory"]) and self.wb._recording_still_present(meeting,recording),
-                "本段原录音身份已变化",409)
+        self._track_representation(db, meeting, recording)
         require(item and 0 <= item["audio_start_ms"] < item["audio_end_ms"] <= recording.get("duration_ms",0),
                 "本段无可信样本区间",409)
         return {"meeting_id": mid, "segment_id": ref.segment_id, "revision": ref.revision,
                 "scope": [row["epoch"],row["source"],row.get("manual_group") or row["group"]],
                 "grant": grant["version"], "source_range": [item["audio_start_ms"], item["audio_end_ms"]],
+                "recording_id": recording["id"],
                 "sealed_source":_hash(json.dumps(recording["closed_identity"],separators=(",",":")))}
+
+    def _track_representation(self, db, meeting, recording):
+        """Verify the concrete single track; no paths/receipts reach owner JSON."""
+        rel = Path(recording["path"])
+        source, epoch = recording.get("source"), recording.get("epoch")
+        require(source in {"microphone", "system"} and epoch and recording["id"] == f"{epoch}:{source}"
+                and not rel.is_absolute() and ".." not in rel.parts
+                and rel.parent == Path(meeting.get("directory") or "")
+                and rel.name == f"01-原始音频-{source}-{epoch}{rel.suffix}",
+                "本段原录音身份已变化",409)
+        try:
+            directory = self.wb._deletion_directory(db, meeting)
+            path = self.wb.writer_for(meeting).path(str(rel))
+            info = path.lstat()
+            actual = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+            require(directory == path.parent and stat.S_ISREG(info.st_mode) and info.st_size > 0,
+                    "本段原录音身份已变化",409)
+            if rel.suffix == ".caf":
+                require(actual == recording["closed_identity"], "本段原录音身份已变化",409)
+                return None  # Existing isolated CAF lab contract. No AAC substitution.
+            receipt = recording.get("verified_track_archive") or {}
+            shape = receipt.get("representation") or {}
+            rate, frames = shape.get("sample_rate"), shape.get("frames")
+            require(rel.suffix == ".m4a" and recording.get("archive_state") == "saved"
+                    and shape.get("kind") == VERIFIED_TRACK_AAC and shape.get("recording_id") == recording["id"]
+                    and shape.get("epoch") == epoch and shape.get("source") == source
+                    and receipt.get("original_identity") == recording["closed_identity"]
+                    and actual == shape.get("identity")
+                    and type(rate) is int and 8000 <= rate <= 96000 and shape.get("channels") == 1
+                    and type(frames) is int and frames > 0 and frames == recording.get("frames_received")
+                    and frames * 1000 // rate == recording.get("duration_ms"),
+                    "本段 M4A 无当前分轨归档凭证",409)
+            return {key: shape[key] for key in ("kind", "recording_id", "epoch", "source",
+                                                "identity", "sample_rate", "channels", "frames")}
+        except OSError as exc:
+            raise LiveError("本段原录音身份已变化",409) from exc
 
     def enroll_batch(self, actor, batch):
         with self.wb.store.read_transaction() as db:
@@ -376,7 +412,15 @@ class SpeakerProfiles:
             result={"sample_id":sid,"profile_id":sample["profile_id"],"sample_version":sample["version"],
                     "purpose":claim.purpose,"lease":lease}
             if claim.purpose=="store":
-                result["source"]=sample["source"]
+                source = dict(sample["source"])
+                meeting = _get(db, "wb_meeting", sample["meeting_id"])
+                track = next((r for r in meeting.get("recordings", ()) if r["id"] == source["recording_id"]), None)
+                require(track, "本段原录音不存在",409)
+                if representation := self._track_representation(db, meeting, track):
+                    source["representation"] = representation
+                # No path, raw original identity or kernel locator is ever
+                # inherited from the renderer's preview or request body.
+                result["source"] = source
             return result
 
     def receive(self, actor, sid, receipt):

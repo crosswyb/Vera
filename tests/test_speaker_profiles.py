@@ -1,5 +1,9 @@
 """Only synthetic metadata and fictional receipts; no actual vault is used."""
+from pathlib import Path
+import subprocess
+import tempfile
 import unittest
+import wave
 from unittest.mock import patch
 
 from live.speaker_profiles import SAMPLE, _get
@@ -76,6 +80,62 @@ class SpeakerProfilesTest(unittest.TestCase):
         other = self.wb.store.seed(synthetic=True)["members"][0]["token"]
         self.assertEqual(self.enroll(request[-1],headers={"Authorization":"Bearer "+other})["results"],
                          [{"state":"unavailable"}])
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires local macOS Core Audio")
+    def test_real_archive_track_receipt_binds_selected_segment_and_is_host_only(self):
+        def write_track(caf):
+            with tempfile.TemporaryDirectory() as directory:
+                wav = Path(directory) / "synth.wav"
+                with wave.open(str(wav), "wb") as pcm:
+                    pcm.setparams((1, 2, 48000, 0, "NONE", ""))
+                    pcm.writeframes((b"\x70\x17" * 40 + b"\x90\xe8" * 40) * 2400)
+                subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEF32", wav, caf], check=True)
+        refs, _, _ = self.qa._archived_named_fixture(write_track=write_track, track_frames=192000)
+        row = self.enroll(self.entry(refs[0], selected=True))["results"][0]
+        prior = self.advance(row)
+        self.assertNotIn("representation", prior["source"])
+        job = (self.qa.mid, "track:microphone")
+        self.assertEqual(self.wb.next_audio_archive(), job)
+        self.wb.archive_recording(*job)
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.qa.mid)
+        saved = meeting["recordings"][0]
+        self.assertEqual(saved["archive_state"], "saved", saved.get("archive_error_code"))
+        self.assertNotIn("raw_path", saved)
+        actual = Path(meeting["output_root"]) / saved["path"]
+        stat = actual.stat()
+        identity = [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+        self.assertEqual(saved["verified_track_archive"]["original_identity"], saved["closed_identity"])
+        self.assertNotEqual(identity, saved["closed_identity"])
+        self.assertNotIn("verified_track_archive", self.qa.call(self.qa.base + "/snapshot")["meeting"]["recordings"][0])
+        self.assertNotIn("verified_track_archive", self.qa.call(self.qa.base + "/snapshot", headers=self.qa.member)["meeting"]["recordings"][0])
+        claim = self.advance(row)
+        self.assertEqual(claim["source"]["sealed_source"], prior["source"]["sealed_source"])
+        self.assertEqual(claim["source"]["source_range"], [0, 1000])
+        self.assertEqual(claim["source"]["representation"], {
+            "kind": "verified_track_aac_v1", "recording_id": job[1], "source": "microphone",
+            "epoch": "track", "identity": identity, "sample_rate": 48000, "channels": 1, "frames": 192000,
+        })
+        self.assertNotIn("path", str(claim))
+        self.receipt(row, prior, "prepared", status=409)
+        self.receipt(row, claim, "prepared")
+        disabled = self.qa.enable(expected=1, enabled=False)
+        self.assertEqual(disabled["state"], "off")
+        self.receipt(row, claim, "activated", status=409)
+        self.assertEqual(self.lookup(row)["state"], "cleanup_pending")
+
+    def test_ordinary_legacy_archive_without_track_receipt_cannot_become_a_sample(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        # Old playable archives lack a single-track codec/identity receipt.
+        # Preserve the ordinary archive behavior but do not admit it to a vault.
+        with patch("live.recording_archive.encode_caf", side_effect=lambda _src, dst: dst.write_bytes(b"legacy fixture")):
+            self.wb.archive_recording(self.qa.mid, "track:microphone")
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.qa.mid)
+        saved = meeting["recordings"][0]
+        self.assertEqual(saved["archive_state"], "saved")
+        self.assertNotIn("verified_track_archive", saved)
+        self.assertEqual(self.enroll(self.entry(refs[0], selected=True))["results"], [{"state": "needs_review"}])
 
     def test_native_receipt_must_follow_prepare_in_this_boot_and_not_generic_audio_token(self):
         refs, _, _ = self.qa._archived_named_fixture()

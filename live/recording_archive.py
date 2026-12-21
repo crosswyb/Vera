@@ -5,12 +5,16 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 import time
 from pathlib import Path
 
 from live.store import LiveError, require
 from live.workbench_audio_codec import AudioCodecError, encode_caf, merge_audio_tracks, verify_caf_archive
+
+
+VERIFIED_TRACK_AAC = 'verified_track_aac_v1'
 
 
 def identity(path):
@@ -144,18 +148,29 @@ class RecordingArchive:
                     self._save(db, m)
             if not cleanup:
                 if not staged.exists():
-                    encode_caf(src, staged)
+                    verified = encode_caf(src, staged)
+                    staged_id = identity(staged)
                 else:  # Staging recovered after an interrupted publication.
-                    verify_caf_archive(src, staged)
+                    staged_id = identity(staged)
+                    verified = verify_caf_archive(src, staged)
                 with self.store.transaction() as db:
                     m, r = self._archive_track(db, mid, rid)
-                    require(r.get('archive_stage') == stage and identity(src) == stage['source'] and not staged.is_symlink(),
+                    require(r.get('archive_stage') == stage and identity(src) == stage['source']
+                            and not staged.is_symlink() and identity(staged) == staged_id,
                             '录音在归档期间已变化', 409)
                     # A crash between the link and commit can leave our own inode at dst.
                     if not (dst.exists() and dst.samefile(staged)):
                         os.link(staged, dst)
                     r.update(raw_path=r['path'], path=str(dst.relative_to(self.writer_for(m).root)), bytes=dst.stat().st_size,
                              archive_state='cleanup', archive_identity=identity(dst))
+                    # This receipt is internal and deliberately unavailable for
+                    # historical/unsealed inputs, partial captures and mixed audio.
+                    # The exact staged inode was decoded before publishing.
+                    receipt = self._verified_track_receipt(db, m, r, stage, verified, dst, staged_id)
+                    if receipt:
+                        r['verified_track_archive'] = receipt
+                    else:
+                        r.pop('verified_track_archive', None)
                     self._event(db, m, 'recording.archived', {'recording_id': rid})
                     self._save(db, m)
             # Only after the playback path is durably committed may we remove the CAF.
@@ -203,6 +218,36 @@ class RecordingArchive:
                 self._event(db, m, 'recording.archive_failed', {'recording_id': rid, 'code': error_code})
                 self._save(db, m)
             self.publish_index(mid)
+
+    def _verified_track_receipt(self, db, meeting, row, stage, checked, dst, staged_id):
+        if (checked is None or not hasattr(checked, 'frames') or row.get('state') != 'saved'
+                or meeting.get('input_kind', 'live') != 'live'):
+            return None
+        source, epoch, rid = row.get('source'), row.get('epoch'), row.get('id')
+        sealed = (meeting.get('capture_epochs') or {}).get(epoch) or {}
+        rate = int(checked.rate)
+        if (source not in ('microphone', 'system') or not epoch or rid != f'{epoch}:{source}'
+                or sealed.get('state') != 'complete' or sealed.get('gaps')
+                or source not in sealed.get('sources', ())
+                or checked.rate != rate or not 8000 <= rate <= 96000 or checked.channels != 1
+                or type(checked.frames) is not int or checked.frames <= 0
+                or row.get('frames_received') != checked.frames
+                or row.get('duration_ms') != checked.frames * 1000 // rate
+                or row.get('closed_identity') != stage['source']
+                or dst.name != f'01-原始音频-{source}-{epoch}.m4a'):
+            return None
+        try:
+            directory = self._deletion_directory(db, meeting)
+            if (directory != dst.parent or not stat.S_ISREG(dst.lstat().st_mode)
+                    or identity(dst) != staged_id):
+                return None
+        except (OSError, LiveError):
+            # A missing speaker receipt must not change ordinary playback/archival.
+            return None
+        return {'original_identity': stage['source'], 'representation': {
+            'kind': VERIFIED_TRACK_AAC, 'recording_id': rid, 'source': source, 'epoch': epoch,
+            'identity': staged_id, 'sample_rate': rate, 'channels': checked.channels,
+            'frames': checked.frames}}
 
     @staticmethod
     def _cleanup_deferred_cafs(writer, meeting):

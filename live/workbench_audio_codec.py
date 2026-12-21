@@ -177,9 +177,10 @@ def verify_caf_archive(src, encoded):
     if _track(encoded, 'm4af', 'aac') != source:
         raise AudioCodecError('AAC sample rate, channel count or valid frame count changed', code='track_metadata_mismatch')
     _check_decoded(encoded, source)
+    return source
 
 
-def encode_caf(src: Path, dest: Path) -> None:
+def encode_caf(src: Path, dest: Path) -> _Track:
     """Publish verified AAC at dest without replacement. Both paths remain on success.
 
     All scratch is private and beneath dest.parent. Pass a new target even on
@@ -195,13 +196,14 @@ def encode_caf(src: Path, dest: Path) -> None:
         _run(['/usr/bin/afconvert', '-f', 'm4af', '-d', f'aac@{source.rate:g}', '-b',
               str(64000 * source.channels), '-s', '0', src, encoded],
              timeout=max(120, source.frames / source.rate * 2 + 60))
-        verify_caf_archive(src, encoded)
+        verified = verify_caf_archive(src, encoded)
         with encoded.open('rb') as checked:
             os.fchmod(checked.fileno(), 0o600)
             os.fsync(checked.fileno())
         if _identity(src) != identity:
             raise AudioCodecError('Source changed during encoding', code='source_changed')
         os.link(encoded, dest)  # Atomic no-replace, even if a rival publisher just won.
+        return verified
 
 
 def _float_ptr(buf, offset=0):

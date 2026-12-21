@@ -287,7 +287,7 @@ class AttributionTest(unittest.TestCase):
         self.apply(self.preview([second], label="合成乙"), "label-local-0000002")
         self.preview([first,second], action="merge", status=409)
 
-    def _archived_named_fixture(self, *, label=True):
+    def _archived_named_fixture(self, *, label=True, write_track=None, track_frames=64000):
         self.enable()
         self.start()
         lease = self.session()["lease"]
@@ -306,8 +306,11 @@ class AttributionTest(unittest.TestCase):
         with self.wb.store.read_transaction() as db:
             meeting = self.wb.store._get(db,"wb_meeting",self.mid)
             path = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
-        path.write_bytes(b"synthetic media placeholder used only to seal an archive")
-        for seq, kind, extra in [(8,"audio.recording",{"state":"saved","frames_received":64000,"audio_end_ms":4000}),
+        if write_track:
+            write_track(path)
+        else:
+            path.write_bytes(b"synthetic media placeholder used only to seal an archive")
+        for seq, kind, extra in [(8,"audio.recording",{"state":"saved","frames_received":track_frames,"audio_end_ms":4000}),
                                  (9,"audio.status",{"state":"stopped"})]:
             self.call("/internal"+self.base+"/audio-events",
                       {"meeting_id":self.mid,"capture_epoch":"track","source":"microphone","stream_id":"microphone-track",
