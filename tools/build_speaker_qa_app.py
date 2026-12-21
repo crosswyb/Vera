@@ -11,12 +11,12 @@ import os
 from pathlib import Path
 import plistlib
 import re
+import secrets
 import shlex
 import shutil
 import stat
 import subprocess
 import sys
-import tempfile
 
 APP_ID = "dev.vera.speaker-qa"
 APP_NAME = "Vera 发言人隔离验收.app"
@@ -110,7 +110,8 @@ def build(origin, revision, python):
     require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK), "Pass an absolute local, prepared Python executable")
     require(re.fullmatch("[0-9a-f]{40}", revision), "Pass an exact commit")
     os.umask(0o077)
-    root = Path(tempfile.mkdtemp(prefix="vera-speaker-app-qa-", dir="/private/tmp"))
+    root = Path("/private/tmp") / ("vera-speaker-app-qa-" + secrets.token_hex(12))
+    root.mkdir(mode=0o700)
     for name in ("state","meetings","home","tmp"):
         (root / name).mkdir(mode=0o700)
     private_write(root / ROOT_MARKER, revision + "\n")
