@@ -4,6 +4,7 @@ The native outcome is a fixed receipt fixture here. AAC is used ONLY for
 independently authorized enrolled A; B never ends/archives before matching.
 """
 from pathlib import Path
+import tempfile
 import time
 import unittest
 from unittest.mock import patch
@@ -179,3 +180,24 @@ class LiveSpeakerMatchQAIntegrationTest(unittest.TestCase):
         self.start(epoch="replacement")
         self.claim(epoch="replacement", status=409)
         self.assertNotIn("display_name", self.owner("status"))
+
+
+class LiveMatchReleaseGateTest(unittest.TestCase):
+    def test_release_default_and_vault_only_qa_never_mount_active_speaker_routes(self):
+        from live_api import create_app
+
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp).resolve()
+            defaults = {"TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
+                        "WORKBENCH_SPEAKER_MATCH_QA_TEST": True,
+                        "WORKBENCH_SPEAKER_AUTHORITY_ROOT": folder / "control",
+                        "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": "not-a-real-secret"}
+            with patch("live.workbench_api.register_speaker_attribution", side_effect=install):
+                for name, configuration in (
+                        ("vault-only", defaults),
+                        ("ordinary", {**defaults, "TESTING": False, "WORKBENCH_SPEAKER_LIVE_MATCH_QA_TEST": True})):
+                    app = create_app(folder / name / "db.sqlite3", {
+                        **configuration, "WORKBENCH_SPEAKER_BACKUP_ROOT": folder / name})
+                    self.assertTrue(all("speaker-live-match" not in rule.rule for rule in app.url_map.iter_rules()))
+                    self.assertNotIn("speaker_live_match_qa", app.extensions)
+                    app.extensions["workbench"].store.close()
