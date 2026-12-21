@@ -164,6 +164,12 @@ class RestoreFenceTest(unittest.TestCase):
             self.store._put(db, "wb_segment", key, {**segment, "revision": 2})
         self.assertNotEqual(self.anchor.read_bytes(), marker)
         self.check_current()
+        with patch.object(self.fence, "_write", side_effect=OSError("commit marker could not be written")):
+            with self.assertRaises(LiveError):
+                with self.store.transaction() as db:
+                    self.store._put(db, "wb_segment", key, {**segment, "revision": 3})
+        with self.store.read_transaction() as db:
+            self.assertEqual(self.store._get(db, "wb_segment", key)["revision"], 2)
         self.anchor.unlink()
         with self.store.transaction() as db:
             self.store._put(db, "wb_segment", key, {**segment, "revision": 3})

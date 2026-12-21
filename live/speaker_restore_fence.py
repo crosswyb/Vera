@@ -238,18 +238,28 @@ class SpeakerRestoreFence:
         after = _marker(db)
         if after == initial:
             return
-        # Ordinary source changes remain usable when sidecar is inaccessible.
-        # They advance the DB marker but cannot repair an unavailable authority.
-        # Private speaker writes may never report success in that state.
         protected_write = after is None or after[1] != initial[1]
+        started_writing = False
         try:
             with self._directory(lock=True) as directory:
-                if after is None or self._read(directory) != initial[0]:
-                    raise OSError("speaker authority changed")
+                older = self._read(directory)
+                if after is None or older != initial[0]:
+                    # The DB is already quarantined. A normal referenced-source
+                    # change must not repair it or touch the independent marker.
+                    if protected_write:
+                        raise LiveError(_DENIED, 409)
+                    return
+                # Once the trusted predecessor is known, *every* covered
+                # change must advance it or fail. Silently committing on an
+                # fsync failure would let an older DB match the leftover anchor.
+                started_writing = True
                 self._write(directory, after[0])
-        except OSError as exc:
-            if protected_write:
+        except FileNotFoundError as exc:
+            # Missing control record never authorizes old DBs; don't create it.
+            if protected_write or started_writing:
                 raise LiveError(_DENIED, 409) from exc
+        except OSError as exc:
+            raise LiveError(_DENIED, 409) from exc
 
     def end(self, db):
         getattr(self._local, "active", {}).pop(db, None)
