@@ -530,7 +530,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 try encoder.encode(results).write(to:report,options:.withoutOverwriting)
                 try manager.setAttributes([.posixPermissions:0o600],ofItemAtPath:report.path)
                 let dialog = NSAlert()
-                dialog.messageText = results.modelMode == "pinned_coreml" ? "合成录音与本机分人验收完成" : "模型不可用，合成录音已完成"
+                if results.acousticPathPassed {
+                    dialog.messageText = "合成录音与本机分人验收通过"
+                } else if results.originalPreserved && results.modelMode == "model_unavailable" {
+                    dialog.messageText = "模型不可用，仅通过原录音保全"
+                } else {
+                    dialog.alertStyle = .warning
+                    dialog.messageText = "合成录音验收未通过"
+                }
                 dialog.informativeText = """
                 本机合成录音：\(results.activeFrames) 帧，和不启用分人时的录音尾部\(results.identicalTail ? "相同" : "不同")。
                 正常封存后的补尾：\(results.authorizedTailWindows) 段；撤权后的新结果：\(results.windowsAfterWithdrawal) 段。

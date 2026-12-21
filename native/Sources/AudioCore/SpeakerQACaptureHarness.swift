@@ -24,6 +24,16 @@ public enum SpeakerQACaptureHarness {
         public let noMicrophoneRequested: Bool
         public let baselineStopMS: Int64
         public let activeStopMS: Int64
+
+        public var originalPreserved: Bool {
+            baselineFrames == 19_200 && activeFrames == baselineFrames && withdrawnFrames == baselineFrames
+                && identicalTail && recordingEvents == [1,1,1] && noIdentityOutput && noMicrophoneRequested
+        }
+        public var acousticPathPassed: Bool {
+            originalPreserved && modelMode == "pinned_coreml" && windowsBeforeStop == 15
+                && authorizedTailWindows == 9 && finalFrame == 19_200
+                && windowsBeforeWithdrawal > 0 && windowsAfterWithdrawal == 0
+        }
     }
     private enum Failure: Error { case invalidFixture, sealedAudio }
     private enum Trial { case baseline, normal, withdraw }
