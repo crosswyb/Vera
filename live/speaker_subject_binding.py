@@ -59,7 +59,7 @@ def bind_enrollment(db, wb, owner, mid, segment_id, profile_id):
         if person["profile_id"] is None:
             # The owner explicitly selected both this already-linked source and
             # this vault profile. No display-name or voice-template comparison.
-            person["profile_id"] = profile_id
+            person.update(profile_id=profile_id, version=person["version"] + 1)
             wb.store._put(db, _PERSON, person_id, person)
     return _write(db, wb, owner["project_id"], owner["id"], mid, segment_id,
                   person=person_id, profile=profile_id)

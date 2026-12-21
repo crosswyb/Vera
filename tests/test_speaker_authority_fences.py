@@ -277,11 +277,11 @@ class SubjectBindingTest(unittest.TestCase):
     def test_explicit_enrollment_of_linked_person_without_profile_has_one_owner(self):
         with self.store.transaction() as db:
             self.store._put(db, "wb_speaker_evidence_person", "owner-chosen-person",
-                {"owner_id": "owner", "project_id": "p", "state": "active", "profile_id": None})
+                {"owner_id": "owner", "project_id": "p", "state": "active", "profile_id": None, "version": 1})
             bind_person(db, self.wb, self.owner, "m", "one", "owner-chosen-person", None)
             accepted = bind_enrollment(db, self.wb, self.owner, "m", "one", "profile-a")
             self.assertEqual(current_voice_binding(db, self.owner, "m", "one", "profile-a"), accepted)
-            self.assertEqual(self.store._get(db, "wb_speaker_evidence_person", "owner-chosen-person")["profile_id"],
-                             "profile-a")
+            person = self.store._get(db, "wb_speaker_evidence_person", "owner-chosen-person")
+            self.assertEqual((person["profile_id"], person["version"]), ("profile-a", 2))
             with self.assertRaises(LiveError):
                 bind_enrollment(db, self.wb, {"id": "not-owner", "project_id": "p"}, "m", "one", "profile-a")
