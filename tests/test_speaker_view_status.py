@@ -59,3 +59,22 @@ class ViewStatusTest(unittest.TestCase):
     def test_unavailable_for_other_role_nonloopback_and_production_no_listing(self):
         self.assertEqual(self.qa.client.get(ROUTE,headers=self.qa.member).status_code,404)
         self.assertEqual(self.qa.client.get(ROUTE,headers=self.qa.owner,environ_overrides={"REMOTE_ADDR":"192.0.2.1"}).status_code,404)
+
+
+    def test_long_owned_meeting_does_not_require_transcript_or_scan_window_data_to_refresh(self):
+        self.case.link(1)
+        wb=self.qa.wb;mid=self.qa.mid
+        with wb.store.transaction() as db:
+            grant=_get(db,"wb_speaker_local_grant",mid)
+            # Windows strictly after this confirmed range: realistic histories exceed 2048.
+            for offset in range(2200):
+                wb.store._put(db,"wb_speaker_stable_window",f"{mid}:later:{offset}",{"project_id":grant["project_id"],"capture_epoch":"qa-later",
+                     "source":"microphone","start_ms":offset*1000+10000,"end_ms":offset*1000+11000})
+        self.value()
+        with wb.store.read_transaction() as db:
+            principal=_get(db,"member",_get(db,"wb_speaker_local_grant",mid)["owner_id"])
+            seen=[]
+            db.set_trace_callback(seen.append)
+            try:wb.speaker_view_status.stamp(db,principal)
+            finally:db.set_trace_callback(None)
+            self.assertFalse(any("wb_speaker_stable_window" in sql or "wb_segment" in sql for sql in seen))
