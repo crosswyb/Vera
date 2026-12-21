@@ -295,6 +295,9 @@ def register_workbench(app, store):
             raise LiveError("请求必须是 JSON 对象", **invalid_body_details)
         return contract.model_validate(data)
     register_speaker_attribution(app, wb, body)
+    from live.speaker_cleanup import register_speaker_cleanup
+
+    register_speaker_cleanup(app, wb, body)
 
     def question_write_body(contract):
         # Keep this strictly outside wb.edit/action. A later index export may
@@ -513,9 +516,16 @@ def register_workbench(app, store):
     @app.get("/live/v2/home")
     def workbench_home():
         profiles = getattr(wb, "speaker_profiles", None)
-        if profiles and request.remote_addr in LOCAL_CLIENTS and profiles.can_review(g.member):
+        local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
+        review = bool(local_owner and profiles and profiles.can_review(g.member))
+        cleanup = getattr(wb, "speaker_cleanup", None)
+        cleanup_available = bool(local_owner and cleanup and cleanup.owner_available(g.member))
+        if review or cleanup_available:
             payload = wb.home(g.member)
-            payload["capabilities"]["speaker_profiles_review"] = True
+            if review:
+                payload["capabilities"]["speaker_profiles_review"] = True
+            if cleanup_available:
+                payload["capabilities"]["speaker_cleanup_available"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "home")
         if request.headers.get("If-None-Match") == etag_before:
@@ -582,15 +592,22 @@ def register_workbench(app, store):
         # This QA-only capability has a different authority boundary from the
         # ordinary snapshot and must not be copied into a cacheable response.
         speaker_qa = app.extensions.get("speaker_attribution_synthetic")
-        if speaker_qa and request.remote_addr in LOCAL_CLIENTS and (speaker_version := speaker_qa.review_version(g.member, mid)) is not None:
+        local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
+        speaker_version = speaker_qa.review_version(g.member, mid) if local_owner and speaker_qa else None
+        cleanup = getattr(wb, "speaker_cleanup", None)
+        cleanup_available = bool(local_owner and cleanup and cleanup.meeting_available(g.member, mid))
+        if speaker_version is not None or cleanup_available:
             payload = wb.snapshot(g.member, mid, include_document_content=False)
-            payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
-            if app.extensions.get("speaker_confirmed_evidence_synthetic"):
-                payload["capabilities"]["speaker_confirmed_evidence_review"] = True
-            if getattr(wb, "speaker_audit_binding", None):
-                payload["capabilities"]["speaker_audit_binding_review"] = True
-            if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
-                payload["capabilities"]["speaker_match_review"] = True
+            if cleanup_available:
+                payload["capabilities"]["speaker_cleanup_available"] = True
+            if speaker_version is not None:
+                payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
+                if app.extensions.get("speaker_confirmed_evidence_synthetic"):
+                    payload["capabilities"]["speaker_confirmed_evidence_review"] = True
+                if getattr(wb, "speaker_audit_binding", None):
+                    payload["capabilities"]["speaker_audit_binding_review"] = True
+                if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
+                    payload["capabilities"]["speaker_match_review"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:

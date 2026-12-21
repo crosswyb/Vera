@@ -52,6 +52,8 @@ def main():
                                                            sys.executable, str(ROOT)]),
                          ("native_speaker_qa_vault_inventory", ["/bin/zsh", "native/scripts/test-speaker-qa-vault.sh",
                                                                  sys.executable, str(ROOT)]),
+                         ("native_speaker_cleanup_only", ["/bin/zsh", "native/scripts/test-speaker-cleanup-only.sh",
+                                                          sys.executable, str(ROOT)]),
                          ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
                          ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
                          ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])

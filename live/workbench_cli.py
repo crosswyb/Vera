@@ -3,11 +3,13 @@
 import argparse
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
 import socketserver
 import sqlite3
+import stat
 import sys
 from pathlib import Path
 
@@ -257,6 +259,42 @@ def compact_database(database, *, dry_run=False):
             lock.release()
 
 
+def _existing_speaker_cleanup_config(args, database):
+    # Narrow maintenance mode for the exact prior speaker QA workspace layout,
+    # never reinterpret another installation's profile/paths as trusted roots.
+    workspace = args.state_dir.parent
+    match = re.fullmatch(r"vera-speaker-app-qa-([A-Za-z0-9-]{1,64})", workspace.name)
+    if not match or workspace.parent != Path("/private/tmp") or args.state_dir.name != "state":
+        raise StateDirectoryError("仅能清理原先隔离工作区中的发言人资料。")
+    if args.output_root != workspace / "meetings":
+        raise StateDirectoryError("发言人清理须使用原隔离工作区。")
+    try:
+        for folder in (workspace, args.state_dir, args.output_root):
+            info = folder.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise OSError("untrusted workspace")
+        marker = workspace / ".vera-speaker-qa-v1"
+        with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1
+                    or stat.S_IMODE(info.st_mode) != 0o600 or not re.fullmatch(rb"[0-9a-f]{40}\n", stream.read(42))):
+                raise OSError("untrusted marker")
+        info = database.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1 or info.st_mode & 0o077:
+            raise OSError("untrusted database")
+    except OSError as exc:
+        raise StateDirectoryError("无法核对原隔离工作区；未读取或清理发言人资料。") from exc
+    suffix = match.group(1)
+    return {"WORKBENCH_SPEAKER_AUTHORITY_ROOT": workspace.with_name("vera-speaker-authority-qa-" + suffix),
+            "WORKBENCH_SPEAKER_BACKUP_ROOT": workspace,
+            "WORKBENCH_SPEAKER_READING_ROOT": workspace.with_name("vera-speaker-reading-qa-" + suffix),
+            "WORKBENCH_SPEAKER_CLEANUP_TOKEN": secrets.token_urlsafe(32),
+            "WORKBENCH_SETTINGS_PATH": None,
+            "WORKBENCH_CAPABILITIES": {"audio_enabled": False, "model_enabled": False, "search_enabled": False,
+                                       "live_asr_refinement": False, "memory_live_enrichment": False,
+                                       "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
+
+
 def _main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "serve", "doctor", "compact", "maintain-local-materials"])
@@ -275,9 +313,14 @@ def _main():
     parser.add_argument("--synthetic-network", action="store_true", help="Explicit finite synthetic model/search probe, using the persisted 6/10 request ceilings")
     parser.add_argument("--audio", action="store_true", help="Allow authenticated local AudioCore events; does not itself start capture")
     parser.add_argument("--desktop", action="store_true", help="Private parent-process handshake on stdout; never use as an ordinary log")
+    parser.add_argument("--existing-speaker-cleanup", action="store_true",
+                        help="Resume only removal of previously managed speaker data from a dedicated local workspace")
     parser.add_argument("--check-provider", action="store_true", help="With doctor only: read-only configured /models connectivity check; no model/search calls")
     parser.add_argument("--dry-run", action="store_true", help="With compact or maintain-local-materials: report pending maintenance without modifying the database")
     args = parser.parse_args()
+    if args.existing_speaker_cleanup and (args.command != "serve" or not args.desktop
+                                          or args.audio or args.synthetic_network):
+        parser.error("--existing-speaker-cleanup requires local desktop serve without audio/network options")
     if args.check_provider and args.command != "doctor":
         parser.error("--check-provider requires doctor")
     if args.dry_run and args.command not in {"compact", "maintain-local-materials"}:
@@ -289,10 +332,14 @@ def _main():
         print(json.dumps(maintain_local_material_index(database, dry_run=args.dry_run), ensure_ascii=False))
         return
     selected_state_dir = args.state_dir.expanduser()
-    selected_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not args.existing_speaker_cleanup:
+        selected_state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    elif selected_state_dir.is_symlink() or selected_state_dir.absolute() != selected_state_dir.resolve():
+        raise StateDirectoryError("发言人清理须使用原隔离工作区。")
     require_private_state_directory(selected_state_dir)
     args.state_dir = selected_state_dir.resolve()
-    load_dotenv(args.env_file, override=False)
+    if not args.existing_speaker_cleanup:
+        load_dotenv(args.env_file, override=False)
     validate_finished_memory_ask_env(os.environ)
     os.environ["ZSJH_LIVE_MODEL_USAGE_DB"] = str(args.state_dir / "model-usage.sqlite3")
     os.environ["ZSJH_WB_SEARCH_USAGE_DB"] = str(args.state_dir / "search-usage.sqlite3")
@@ -320,10 +367,11 @@ def _main():
         print(json.dumps(compact_database(database, dry_run=args.dry_run), ensure_ascii=False))
         return
     from live_api import create_app
-    speech_token = secrets.token_urlsafe(32) if args.desktop else None
+    speech_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
+    local_cleanup = _existing_speaker_cleanup_config(args, database) if args.existing_speaker_cleanup else {}
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,
                               "WORKBENCH_SETTINGS_PATH": args.state_dir / "providers.json",
-                              "WORKBENCH_SPEECH_TOKEN": speech_token})
+                              "WORKBENCH_SPEECH_TOKEN": speech_token, **local_cleanup})
     wb = app.extensions["workbench"]
     if args.command == "doctor":
         import certifi
@@ -342,16 +390,24 @@ def _main():
     startup_index_maintenance = attachment_index_maintenance_enabled(
         selected_state_dir, desktop=args.desktop, synthetic_network=args.synthetic_network,
     )
-    runtime = WorkbenchRuntime.configured(wb).start(maintain_attachment_index=startup_index_maintenance)
+    runtime = None
+    if local_cleanup:
+        wb.speaker_cleanup.recover()
+    else:
+        runtime = WorkbenchRuntime.configured(wb).start(maintain_attachment_index=startup_index_maintenance)
     server = make_loopback_server(args.port, app)
     feishu_worker = app.extensions["feishu_worker"]
-    feishu_worker.start()
+    if runtime is not None:
+        feishu_worker.start()
     if args.desktop:
         credentials = json.loads(credentials_path.read_text())
         owner = next(m for m in credentials["members"] if m["role"] == "owner")
         agent = next(m for m in credentials["members"] if m["role"] == "agent")
-        print(json.dumps({"type": "ready", "port": server.server_port, "owner_token": owner["token"], "agent_token": agent["token"],
-                          "speech_token": speech_token}), flush=True)
+        ready = {"type": "ready", "port": server.server_port, "owner_token": owner["token"], "agent_token": agent["token"],
+                 "speech_token": speech_token}
+        if local_cleanup:
+            ready["speaker_cleanup_token"] = local_cleanup["WORKBENCH_SPEAKER_CLEANUP_TOKEN"]
+        print(json.dumps(ready), flush=True)
     else:
         print(f"Workbench: http://127.0.0.1:{server.server_port}/workbench", flush=True)
         print("成员访问码保存在私有 credentials.json；不会输出到日志。", flush=True)
@@ -363,8 +419,9 @@ def _main():
     except KeyboardInterrupt:
         pass
     finally:
-        feishu_worker.close()
-        runtime.close()
+        if runtime is not None:
+            feishu_worker.close()
+            runtime.close()
         server.server_close()
 
 

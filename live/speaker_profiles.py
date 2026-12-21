@@ -266,23 +266,9 @@ class SpeakerProfiles:
                     "sample_id":sid,"sample_version":1}
 
     def _freeze(self,db,sid,sample):
-        if sample["state"] in {"cleanup_pending","removed"}:
-            return
-        sample.update(state="cleanup_pending", version=sample["version"]+1)
-        sample.pop("lease",None)
-        if sample.get("vault_store_issued") is False:
-            # An unreachable host claim means no authorized write was ever
-            # started. Unknown old records and issued claims still need a
-            # positively verified native removal receipt.
-            for name in tuple(sample):
-                if name not in ("profile_id","project_id","owner_id","meeting_id","version","state"):
-                    del sample[name]
-            sample.update(state="removed", physical_cleanup="never_issued")
-        self.wb.store._put(db,SAMPLE,sid,sample)
-        if profile := _get(db,PROFILE,sample["profile_id"]):
-            if profile["project_id"] == sample["project_id"] and profile["owner_id"] == sample["owner_id"]:
-                profile["inventory_version"] = profile.get("inventory_version",0) + 1
-                self.wb.store._put(db,PROFILE,sample["profile_id"],profile)
+        from live.speaker_cleanup import freeze_speaker_sample
+
+        freeze_speaker_sample(db, self.wb, sid, sample)
 
     def _source_current(self, db, sample):
         owner = _get(db,"member",sample["owner_id"])
@@ -401,7 +387,8 @@ class SpeakerProfiles:
                     UNAVAILABLE,404)
             require(sample["version"]==change.expected_sample_version,"样本状态已变更",409)
             self._freeze(db,sid,sample)
-            return {"sample_id":sid,"sample_version":sample["version"],"state":sample["state"]}
+            current = _get(db, SAMPLE, sid)
+            return {"sample_id":sid,"sample_version":current["version"],"state":current["state"]}
 
     def meeting_permission_status(self,actor,mid):
         with self.wb.store.read_transaction() as db:

@@ -78,3 +78,47 @@ The native decoder binds the receipt to the same recording ID, source, capture e
 Test fixture: genuine 8-second, 48 kHz synthetic single-track CAF and genuine archived AAC from Vera normal capture/worker. Both declared and returned 384,000 valid source frames. The authorized 1.25–5.25 s cut mapped exactly to `60000..<252000`, returning 64,000 normalized 16 kHz samples. CAF-to-AAC comparison and independent analytic-clock comparison both peaked at **0 samples** of offset; interior PCM cosine between encodings was approximately **0.99999978**. The model-free run proves codec/range behavior without loading weights. With the independently pinned graphs, a real typed loopback host claim went through archived AAC selection, native encrypted template staging, backend active acknowledgement, revocation and durable removal. Python and WebKit saw no template or sample bytes carried by that API.
 
 Missing archive, corrupt replacement, old source-only evidence, the genuine merged playback file, old template generation, old authorization and revocation during decode are denied. The fixture does not qualify real microphones, real speakers, mixed-room acoustics, original-versus-archive identity accuracy, signed Keychain interoperability or any G0/G2 production gate. This harness is an offline QA command, not a menu activation of A32.
+
+### Revocation after the processor has been turned off
+
+The owner-only removal service is independent of feature grants and model
+availability. Existing local consent and current checkpoint are required, not a
+new grant. An owner can revoke one meeting or selected stored material. Meeting
+deletion freezes its registered assets in the original transaction before
+touching the filesystem. A missing authority checkpoint blocks removal of
+affected assets and leaves a retryable pending status. With a valid checkpoint
+but a missing vault, the anonymous meeting can be removed while the exact
+encrypted erasure stays pending and the managed reading can be removed
+independently. New processing and reading routes are not started by cleanup.
+
+The former QA installation can boot the same private workspace in an isolated
+maintenance mode with the normal Workbench serve entry point and
+`--desktop --existing-speaker-cleanup`. This mode requires the verified existing
+QA root and state; it starts no model, search, audio or delivery workers. The
+trusted native parent receives a distinct temporary removal capability; WebKit
+and the old vault/audio tokens cannot use it. No input supplies a filesystem path
+for deletion. Only the two known QA vault generations are addressed, from an
+opaque project, owner, sample and exact physical generation in the still-current
+authorization ledger. The eraser does not initialize storage, invoke any key
+provider or read template contents. It opens the native vault in erase-only mode
+and requires the exact inode registration, or existing reservation proof for a
+genuinely unallocated address. A missing directory, replaced asset or interrupted
+receipt is reported as pending rather than nonexistent or removed.
+
+The managed HTML eraser uses the existing private-directory/inode check and
+streams its digest solely to decline unlinking an externally changed file. It
+does not render, parse or return the document. Copied/exported files and external
+backups are not affected. Never-issued samples are marked separately from
+physically removed samples. To rerun the real isolated native/backend transition:
+
+```sh
+/bin/zsh native/scripts/test-speaker-cleanup-only.sh /path/to/vera-python "$PWD"
+```
+
+This test stages temporary synthetic ciphertext and managed readings with the
+isolated old approved flow, restarts the ordinary backend with processing closed,
+revokes and deletes two meetings, checks the unavailable-vault status, restores
+the same original synthetic directory, and verifies actual inode removals and an
+unaffected meeting. It is also wired into the offline native verifier. It does
+not demonstrate a signed two-build, real-voice, second-account, or production
+Keychain workflow.

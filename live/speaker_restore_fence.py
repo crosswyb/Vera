@@ -214,6 +214,13 @@ class SpeakerRestoreFence:
         except (OSError, sqlite3.Error):
             return False
 
+    def schema_present(self, db):
+        """Check an existing ledger without creating or repairing it."""
+        try:
+            return bool(_schema_ready(db) and _marker(db))
+        except sqlite3.Error:
+            return False
+
     def begin(self, db):
         if not self.initialized:
             return

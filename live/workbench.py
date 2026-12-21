@@ -40,7 +40,6 @@ from live.feishu_receipts import fence_deleted_meeting
 from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
-from live.speaker_attribution import remove_meeting_attributions
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.transcript_reading_archive import (LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
     enroll_reading, invalidate_reading, public_reading)
@@ -796,20 +795,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
             fence_deleted_meeting(db, mid, m["project_id"])
-            from live.speaker_restore_fence import speaker_state_current
-            from live.speaker_subject_binding import remove_meeting_bindings
-            if not getattr(self.store, "_speaker_restore_fence", None) or speaker_state_current(self.store, db):
-                remove_meeting_attributions(db, mid, m["project_id"])
-                if profiles := getattr(self, "speaker_profiles", None):
-                    profiles.delete_meeting(db, mid, m["project_id"])
-                remove_meeting_bindings(db, m["project_id"], mid)
-                from live.speaker_audit_binding import remove_meeting_audit_bindings
-
-                remove_meeting_audit_bindings(db, mid, m["project_id"])
-                if getattr(self, "speaker_match_qa", None):
-                    from live.speaker_match_qa import remove_match_qa_meeting
-
-                    remove_match_qa_meeting(db, mid, m["project_id"])
+            cleanup = getattr(self, "speaker_cleanup", None)
+            speaker_owned = bool(cleanup and cleanup.fence_meeting_deletion(db, mid, m["project_id"], principal["id"]))
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
@@ -829,8 +816,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["claim_audit"]["state"] = "cancelled"
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid))
             self._save(db, m)
-        named = getattr(self, "speaker_named_reading", None)
-        named_cleanup_pending = bool(named and named.deletion_cleanup(mid))
+        speaker_detail = {}
+        if speaker_owned:
+            cleanup_status = cleanup.after_meeting_deletion(mid, m["project_id"])
+            if cleanup_status["state"] == "cleanup_pending":
+                speaker_detail = {"speaker_cleanup_pending": True,
+                                  "named_reading_cleanup_pending": bool(cleanup_status.get("pending_readings")
+                                                                        or cleanup_status.get("reason"))}
         # Ask holds its in-memory lock before opening Store transactions. Invalidate
         # only after the fence commits, including when filesystem cleanup fails.
         if ask is not None:
@@ -866,11 +858,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
-        named_detail = {"named_reading_cleanup_pending": True} if named_cleanup_pending else {}
         require(error is None,
                 (error or "") + " 部分文件可能已清理；会议内容已停止访问，剩余文件可重试清理。",
-                409, code="meeting_deletion_fenced", deletion_state="delete_failed", **named_detail)
-        return {"deleted": True, "id": mid, **named_detail}
+                409, code="meeting_deletion_fenced", deletion_state="delete_failed", **speaker_detail)
+        return {"deleted": True, "id": mid, **speaker_detail}
 
     def earlier_segments(self, principal, mid, before, after=0):
         require(isinstance(after, int) and not isinstance(after, bool) and 0 <= after < before,
@@ -3347,6 +3338,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 profiles.sweep()
             if named := getattr(self, "speaker_named_reading", None):
                 named.sweep()
+            if cleanup := getattr(self, "speaker_cleanup", None):
+                cleanup.recover()
             self._recover_revision_exports()
             with self.store.read_transaction() as db:
                 pending = [r[0] for r in db.execute(
