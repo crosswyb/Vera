@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import { SpeakerReadingPreview } from './SpeakerReadingPreview'
 import { ApiError } from '../../lib/api'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { matchesRefs, type Ref, type ReviewView } from './speakerReviewModel'
@@ -56,7 +57,7 @@ export function SpeakerEvidenceName(props: Scope & {source:Ref}) {
         {method:'POST',body:{refs:[props.source]},signal,fresh:true,isCurrent:props.current})
       if(response.state!=='meeting_only' || response.authorization_version!==props.grantVersion || !matchesRefs(response.items,[props.source])) throw new Error('stale')
       const item=response.items[0]
-      return item.state==='confirmed' ? '本场人工确认：'+item.display_name : '没有可用的本场人工署名。'
+      return item.state==='confirmed' && !item.review_required && item.basis_state!=='awaiting_coverage' ? '本场人工确认：'+item.display_name : '没有可用的本场人工署名。'
     })}>核对本场署名</button>
     {notice && <p role="status" className="text-xs text-[var(--muted)]">{notice}</p>}
   </div>
@@ -99,6 +100,7 @@ export function SpeakerNamedReading(props:Scope & {canGenerate:boolean}) {
           setConfirm(true); return '请确认是否另行保存本机实名稿。'
         })}>另生成已确认署名稿…</button>)}
     </div>
+    {props.canGenerate && <SpeakerReadingPreview key={route+props.grantVersion} api={props.api} route={route} version={props.grantVersion} current={props.current}/>}
     {notice && <p role="status" className="break-all text-[var(--muted)]">{notice}</p>}
   </div>
 }

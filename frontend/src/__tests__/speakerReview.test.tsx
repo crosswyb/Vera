@@ -132,3 +132,35 @@ it('requires a second explicit choice to generate a separate local reading, neve
   expect(api.mock.calls[1][1].body).toEqual({expected_authorization_version:1})
   expect(screen.queryByRole('link')).toBeNull()
 })
+
+it('does not allow an incomplete or invalidated speaker basis to be selected',async()=>{
+  const api=vi.fn().mockResolvedValue(view([{...item(a),state:'unresolved',basis_state:'awaiting_coverage'},{...item(b),state:'unresolved',review_required:true}]))
+  render(<SpeakerReview {...props(api)}/>);open()
+  await screen.findByText(/等待分人覆盖/); expect(screen.getByText(/原依据已变化/)).toBeInTheDocument()
+  expect(screen.getAllByRole('checkbox').every(e=>(e as HTMLInputElement).disabled)).toBe(true)
+})
+
+import { SpeakerReadingPreview } from '../components/meeting/SpeakerReadingPreview'
+const namedFile='3'.repeat(32)+'.html'
+const namedDoc={filename:namedFile,authorization_version:1,sha256:'4'.repeat(64),title:'本机复核',notice:'仅限本次复核',
+  blocks:[{kind:'speech',name:'合成甲',time:'00:03',paragraphs:[{ordinal:1,text:'<b>这里是原话</b>'}]}]}
+const readingStatus={state:'ready',ready:true,cleanup_pending:false,filename:namedFile}
+it('reads a registered physical artifact as text only; blur immediately clears it',async()=>{
+  const api=vi.fn().mockResolvedValueOnce(readingStatus).mockResolvedValueOnce(namedDoc)
+  render(<SpeakerReadingPreview api={api as LocalApi} route="/owned/named-reading" version={1} current={()=>true}/>)
+  expect(api).not.toHaveBeenCalled();click('在本机阅读实名稿')
+  const para=await screen.findByText('<b>这里是原话</b>')
+  expect(para.querySelector('b')).toBeNull();expect(screen.queryByRole('link')).toBeNull()
+  expect(api.mock.calls[1][0]).toBe('/owned/named-reading/read');expect(api.mock.calls[1][1].body).toEqual({filename:namedFile,expected_authorization_version:1})
+  fireEvent(window,new Event('blur'));expect(screen.queryByText('合成甲')).toBeNull()
+})
+it('does not load an unknown path, stale response or withdrawn reading',async()=>{
+  let finish!:(v:typeof namedDoc)=>void
+  const api=vi.fn().mockResolvedValueOnce({...readingStatus,filename:'other-file'}).mockResolvedValueOnce(readingStatus)
+    .mockImplementationOnce(()=>new Promise(r=>{finish=r}))
+  render(<SpeakerReadingPreview api={api as LocalApi} route="/owned/named-reading" version={1} current={()=>true}/>)
+  click('在本机阅读实名稿');await screen.findByText(/没有可阅读的有效实名稿/)
+  expect(api).toHaveBeenCalledTimes(1);click('在本机阅读实名稿')
+  await waitFor(()=>expect(finish).toBeTypeOf('function'));fireEvent(window,new Event('blur'));await act(async()=>finish(namedDoc))
+  expect(screen.queryByText('合成甲')).toBeNull();expect(screen.queryByRole('article')).toBeNull()
+})

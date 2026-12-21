@@ -8,7 +8,7 @@ export const actionLabels: Record<ReviewAction, string> = {
 export type ReviewItem = Ref & {
   state: 'anonymous' | 'confirmed' | 'multiple' | 'stale' | 'unavailable' | 'unresolved'
   attribution_version: number; display_name?: string; group?: string; manual_group?: string
-  source?: string; epoch?: string
+  source?: string; epoch?: string; basis_state?: string; review_required?: boolean
 }
 export type ReviewView = { state: 'off' | 'meeting_only'; authorization_version: number; items: ReviewItem[] }
 export type Preview = Omit<ReviewView, 'state'> & { preview_id: string; action: ReviewAction; display_name?: string | null }
@@ -27,8 +27,10 @@ export function matchesRefs(items: ReviewItem[], refs: Ref[]) {
       (row.state !== 'confirmed' || (typeof row.display_name === 'string' && !!row.display_name.trim()))
   })
 }
-export const isEditable = (item: ReviewItem) => item.state === 'anonymous' || item.state === 'confirmed'
+export const isEditable = (item: ReviewItem) => !item.review_required && item.basis_state !== 'awaiting_coverage' && (item.state === 'anonymous' || item.state === 'confirmed')
 export function identityText(item: ReviewItem): string {
+  if (item.review_required) return '原依据已变化 · 需重新核对'
+  if (item.basis_state === 'awaiting_coverage') return '等待分人覆盖 · 暂不可署名'
   if (item.state === 'confirmed') return item.display_name + ' · 已确认'
   if (item.state === 'anonymous') return item.manual_group ? '本场手动分组' :
     (/^g[1-9]\d{0,3}$/.test(item.group || '') ? '声音组 ' + item.group!.slice(1) : '本场匿名')
