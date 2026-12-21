@@ -102,17 +102,27 @@ class SpeakerNamedReading:
         return (os.path.samestat(self.path.lstat(), info)
                 and self.path.parent.resolve() == self.path.parent)
 
-    def _verify(self, folder, entry):
+    def _verify(self, folder, entry, *, stage=False, links=1):
+        filename = entry.get("stage") if stage else entry["filename"]
+        expected_stage = "." + entry["filename"].removesuffix(".html") + ".part"
         if (_identity(os.fstat(folder)) != entry["directory_id"] or not SAFE_FILENAME.fullmatch(entry["filename"])
-                or not self._named_folder(os.fstat(folder))):
+                or (stage and filename != expected_stage) or not self._named_folder(os.fstat(folder))):
             raise OSError("managed directory changed")
-        fd = os.open(entry["filename"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
         try:
             info = os.fstat(fd)
-            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != links or info.st_uid != os.geteuid()
                     or stat.S_IMODE(info.st_mode) != 0o600 or _identity(info) != entry["file_id"]
                     or info.st_size > MAX_BYTES):
                 raise OSError("managed file changed")
+            current = os.stat(filename, dir_fd=folder, follow_symlinks=False)
+            if not os.path.samestat(info, current) or current.st_nlink != links:
+                raise OSError("managed file changed while opening")
+            if stage and entry.get("unfinished"):
+                # This separately named, never-delivered file is our registered
+                # scratch inode. A partial write is recoverable even if its
+                # digest has never matched the planned final article.
+                return current
             digest = hashlib.sha256()
             remaining = info.st_size
             while remaining:
@@ -121,16 +131,55 @@ class SpeakerNamedReading:
                     raise OSError("managed file incomplete")
                 digest.update(chunk)
                 remaining -= len(chunk)
-            current = os.stat(entry["filename"], dir_fd=folder, follow_symlinks=False)
+            current = os.stat(filename, dir_fd=folder, follow_symlinks=False)
             after = os.fstat(fd)
-            if (os.read(fd, 1) or digest.hexdigest() not in
-                    ({entry["sha256"], _sha(b"")} if entry.get("unfinished") else {entry["sha256"]})
-                    or not os.path.samestat(after, current) or after.st_size != info.st_size
-                    or after.st_mtime_ns != info.st_mtime_ns or current.st_nlink != 1):
+            if (os.read(fd, 1) or digest.hexdigest() != entry["sha256"] or not os.path.samestat(after, current)
+                    or after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns or current.st_nlink != links):
                 raise OSError("managed file modified")
             return current
         finally:
             os.close(fd)
+
+    @staticmethod
+    def _known_unlink(folder, filename, identity, *, links=1):
+        current = os.stat(filename, dir_fd=folder, follow_symlinks=False)
+        if not os.path.samestat(identity, current) or current.st_nlink != links or not stat.S_ISREG(current.st_mode):
+            raise OSError("managed file changed before cleanup")
+        os.unlink(filename, dir_fd=folder)
+
+    def _cleanup_entry(self, folder, entry):
+        now = os.fstat(folder)
+        if (_identity(now) != entry["directory_id"] or not self._named_folder(now)
+                or not SAFE_FILENAME.fullmatch(entry["filename"])):
+            raise OSError("managed directory changed")
+        filename, stage = entry["filename"], entry.get("stage")
+        if stage and stage != "." + filename.removesuffix(".html") + ".part":
+            raise OSError("unexpected staging registration")
+
+        def exists(name):
+            try:
+                os.stat(name, dir_fd=folder, follow_symlinks=False)
+                return True
+            except FileNotFoundError:
+                return False
+
+        has_final, has_stage = exists(filename), bool(stage and exists(stage))
+        if has_final and has_stage:
+            # An interrupted no-clobber publish may have exactly two app-owned
+            # links to one identity. Verify *both* registered names; never
+            # mistake an independently saved link for this transient state.
+            a = self._verify(folder, entry, stage=True, links=2)
+            b = self._verify(folder, entry, links=2)
+            if not os.path.samestat(a, b):
+                raise OSError("registered staging and publication differ")
+            self._known_unlink(folder, stage, a, links=2)
+            has_stage = False
+        if has_final:
+            self._known_unlink(folder, filename, self._verify(folder, entry))
+        if has_stage:
+            self._known_unlink(folder, stage, self._verify(folder, entry, stage=True))
+        # Also sync when an earlier attempt unlinked but died before syncing.
+        os.fsync(folder)
 
     def _retire(self, db, key, entry):
         if entry["state"] != "retired":
@@ -166,20 +215,7 @@ class SpeakerNamedReading:
             for key, entry in cleanup:
                 try:
                     with self._folder() as folder:
-                        try:
-                            identity = self._verify(folder, entry)
-                        except FileNotFoundError:
-                            # Absence is actionable only in the registered and
-                            # still attached physical directory.
-                            now = os.fstat(folder)
-                            if _identity(now) != entry["directory_id"] or not self._named_folder(now):
-                                raise OSError("managed directory changed")
-                        else:
-                            current = os.stat(entry["filename"], dir_fd=folder, follow_symlinks=False)
-                            if not os.path.samestat(identity, current) or current.st_nlink != 1:
-                                raise OSError("managed file changed before cleanup")
-                            os.unlink(entry["filename"], dir_fd=folder)
-                            os.fsync(folder)
+                        self._cleanup_entry(folder, entry)
                 except OSError:
                     continue  # Wait for the real directory; never scan for a replacement.
                 with self.wb.store.transaction() as db:
@@ -246,19 +282,22 @@ class SpeakerNamedReading:
             content = render_reading_html(meeting, records, version=version, sound_offsets=offsets,
                                           incomplete=incomplete, confirmed_tags=tags).encode("utf-8")
             require(len(content) <= MAX_BYTES, "实名稿超过本机存储上限", 409)
-            name = f"{secrets.token_hex(16)}.html"
+            file_id = secrets.token_hex(16)
+            name, stage = f"{file_id}.html", f".{file_id}.part"
             key = mid + ":" + name
             try:
                 with self._folder(create=True) as folder:
-                    # Reserve an empty file first. It contains no names until a
-                    # durable record exists to identify it at recovery.
-                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    # No user-visible output name exists while writing. Scratch
+                    # is sensitive only after the inode registration commits.
+                    fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
                                  0o600, dir_fd=folder)
+                    registered = False
+                    created = os.fstat(fd)
                     try:
                         entry = {"state": "pending", "meeting_id": mid, "owner_id": actor["id"],
                                  "project_id": meeting["project_id"], "manifest": manifest, "filename": name,
-                                 "version": version, "sha256": _sha(content), "unfinished": True,
-                                 "directory_id": _identity(os.fstat(folder)), "file_id": _identity(os.fstat(fd))}
+                                 "version": version, "sha256": _sha(content), "unfinished": True, "stage": stage,
+                                 "directory_id": _identity(os.fstat(folder)), "file_id": _identity(created)}
                         with self.wb.store.transaction() as db:
                             current, grant = self.speaker._owner_grant(db, actor, mid)
                             require(self._snapshot(db, actor, current, grant)[0] == manifest, "所选原话或标注已变更", 409)
@@ -266,25 +305,35 @@ class SpeakerNamedReading:
                             require(old == counter, "本场版本已更新，请刷新", 409)
                             self.wb.store._put(db, NAMED_READING, key, entry)
                             self.wb.store._put(db, NAMED_VERSION, mid, {"project_id": meeting["project_id"], "version": version})
-                        with os.fdopen(os.dup(fd), "wb") as target:
-                            target.write(content)
-                            target.flush()
-                            os.fsync(target.fileno())
-                        entry["unfinished"] = False
-                        self._verify(folder, entry)
-                        os.fsync(folder)
+                        registered = True
+                        self._write_staging(fd, content)
+                        finished = {**entry, "unfinished": False}
+                        completed_stage = self._verify(folder, finished, stage=True)
                         with self.wb.store.transaction() as db:
                             current, grant = self.speaker._owner_grant(db, actor, mid)
                             require(self._snapshot(db, actor, current, grant)[0] == manifest,
                                     "所选原话或标注已变更", 409)
                             require((_get(db, NAMED_READING, key) or {}).get("state") == "pending",
                                     "实名稿发布已取消", 409)
+                            os.link(stage, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
+                            self._known_unlink(folder, stage, completed_stage, links=2)
+                            self._verify(folder, finished)
+                            os.fsync(folder)
                             for old_key, old in _records(db, mid):
                                 if old_key != key and old["project_id"] == meeting["project_id"]:
                                     self._retire(db, old_key, old)
-                            self.wb.store._put(db, NAMED_READING, key, {**entry, "state": "ready"})
+                            self.wb.store._put(db, NAMED_READING, key, {**finished, "state": "ready"})
                     finally:
                         os.close(fd)
+                        if not registered:
+                            # Ordinary pre-registration failure: delete only
+                            # the empty scratch inode this attempt created.
+                            try:
+                                if os.stat(stage, dir_fd=folder, follow_symlinks=False).st_size == 0:
+                                    self._known_unlink(folder, stage, created)
+                                    os.fsync(folder)
+                            except OSError:
+                                pass
             except (OSError, ValueError) as exc:
                 self.sweep(mid)
                 raise LiveError("实名稿未保存，请检查本机目录及清理状态", 409) from exc
@@ -292,3 +341,11 @@ class SpeakerNamedReading:
                 self.sweep(mid)
                 raise
             return self.status(actor, mid, require_current=True)
+
+
+    @staticmethod
+    def _write_staging(fd, content):
+        with os.fdopen(os.dup(fd), "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())

@@ -397,8 +397,8 @@ class AttributionTest(unittest.TestCase):
         disk_verify = named._verify
         interrupted = []
 
-        def revoke_once(folder, record):
-            info = disk_verify(folder, record)
+        def revoke_once(folder, record, **kwargs):
+            info = disk_verify(folder, record, **kwargs)
             if not interrupted:
                 interrupted.append(True)
                 from live.speaker_attribution import AttributionPermission
@@ -410,4 +410,92 @@ class AttributionTest(unittest.TestCase):
         self.assertEqual(interrupted,[True])
         self.assertEqual(self.call(route)["state"], "not_generated")
         self.assertFalse(list(named.path.glob("*.html")))
+        self.assertTrue(anonymous.is_file())
+
+    def test_named_partial_staging_recovers_without_publishing_semi_written_data(self):
+        import os
+        _, route, anonymous = self._archived_named_fixture()
+        before = anonymous.read_bytes()
+        named = self.wb.speaker_named_reading
+        owner = self.wb.store.authenticate(self.owner["Authorization"].removeprefix("Bearer "))
+        from live.speaker_named_reading import NamedReadingRequest
+
+        class InterruptedDuringWrite(BaseException):
+            pass
+
+        def partial_write(fd, content):
+            os.write(fd, content[: max(1, len(content) // 2)])
+            os.fsync(fd)
+            raise InterruptedDuringWrite
+
+        with patch.object(named, "_write_staging", side_effect=partial_write):
+            with self.assertRaises(InterruptedDuringWrite):
+                named.generate(owner, self.mid, NamedReadingRequest(expected_authorization_version=1))
+        scratch = list(named.path.glob(".*.part"))
+        self.assertEqual(len(scratch), 1)
+        self.assertGreater(scratch[0].stat().st_size,0)
+        self.assertFalse(list(named.path.glob("*.html")))
+        self.wb.recover()
+        self.assertFalse(scratch[0].exists())
+        self.assertEqual(self.call(route)["state"],"not_generated")
+        self.assertEqual(anonymous.read_bytes(), before)
+
+    def test_named_reservation_failure_does_not_leave_an_unregistered_slot(self):
+        from live.speaker_named_reading import NAMED_READING
+        _, route, anonymous = self._archived_named_fixture()
+        named = self.wb.speaker_named_reading
+        original_put = self.wb.store._put
+
+        def fail_reserve(db, kind, key, entry):
+            if kind == NAMED_READING and entry["state"] == "pending":
+                raise OSError("controlled failure saving reservation")
+            return original_put(db, kind, key, entry)
+
+        with patch.object(self.wb.store, "_put", side_effect=fail_reserve):
+            self.call(route, {"expected_authorization_version":1}, status=409)
+        self.assertEqual(list(named.path.iterdir()),[])
+        self.assertTrue(anonymous.is_file())
+
+    def test_unlink_without_directory_sync_retains_retriable_cleanup_record(self):
+        import os
+        import stat
+        _, route, anonymous = self._archived_named_fixture()
+        before = anonymous.read_bytes()
+        named = self.wb.speaker_named_reading
+        path = named.path / self.call(route, {"expected_authorization_version":1})["filename"]
+        keep = named.path.parent / "outside-library-saved-copy.html"
+        keep.write_bytes(path.read_bytes())
+        fsync = os.fsync
+
+        def sync_controlled(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError("directory sync denied for this recovery attempt")
+            fsync(fd)
+
+        with patch("live.speaker_named_reading.os.fsync", side_effect=sync_controlled):
+            self.enable(expected=1, enabled=False)
+            self.assertFalse(path.exists())
+            self.assertEqual(self.call(route)["state"],"cleanup_pending")
+        self.wb.recover()
+        self.assertEqual(self.call(route)["state"],"not_generated")
+        self.assertIn("合成人 &lt;同名&gt;",keep.read_text())
+        self.assertEqual(anonymous.read_bytes(), before)
+
+    def test_interrupted_publish_recognizes_two_registered_temporary_links(self):
+        _, route, anonymous = self._archived_named_fixture()
+        named = self.wb.speaker_named_reading
+        owner = self.wb.store.authenticate(self.owner["Authorization"].removeprefix("Bearer "))
+        from live.speaker_named_reading import NamedReadingRequest
+
+        class InterruptedAfterLink(BaseException):
+            pass
+
+        with patch.object(named, "_known_unlink", side_effect=InterruptedAfterLink):
+            with self.assertRaises(InterruptedAfterLink):
+                named.generate(owner, self.mid, NamedReadingRequest(expected_authorization_version=1))
+        self.assertEqual(len(list(named.path.glob(".*.part"))),1)
+        self.assertEqual(len(list(named.path.glob("*.html"))),1)
+        self.wb.recover()
+        self.assertEqual(list(named.path.iterdir()),[])
+        self.assertFalse(self.call(route)["ready"])
         self.assertTrue(anonymous.is_file())
