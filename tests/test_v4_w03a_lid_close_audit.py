@@ -325,8 +325,10 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
         self.runtime = WorkbenchRuntime(self.wb, model=self.model, researcher=self.researcher)
         self.addCleanup(self.runtime.close)
 
-    def _create_f10_meeting(self, *, data_scope="synthetic", end=False):
-        m = self.wb.create(self.owner, NewMeeting(title="F10合成验收会", data_scope=data_scope))
+    def _create_f10_meeting(self, *, data_scope="synthetic", end=False, permissions=None):
+        m = self.wb.create(self.owner, NewMeeting(
+            title="F10合成验收会", data_scope=data_scope, permissions=permissions
+        ))
         mid = m["id"]
         if data_scope == "real":
             self.wb.permissions(self.owner, mid, MeetingPermissions(model=True, search=False))
@@ -869,16 +871,19 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
     # ------------------------------------------------------------------
     def test_w03a_http_ask_feishu_worker_and_runtime_health_degradation(self):
         # HTTP Ask: dispatched + dropped connection -> 502, 1 wire arrival, 0 automatic retries.
-        mid = self._create_f10_meeting(data_scope="synthetic", end=True)
+        # History Ask has its own grant. Keep this meeting local-only so End
+        # does not queue an unrelated automatic summary for the health tick.
+        mid = self._create_f10_meeting(data_scope="synthetic", end=True, permissions=MeetingPermissions())
         self.wb.meeting_ask.sync_recipient()
         rid = self.wb.meeting_ask.current_recipient()["recipient_id"]
         client = self.app.test_client()
         headers = {"Authorization": "Bearer fixture-owner-0"}
-        client.put(
+        grant = client.put(
             f"/live/v2/settings/memory/history/{mid}",
             headers=headers,
             json={"recipient_id": rid, "allowed": True},
         )
+        self.assertEqual(grant.status_code, 200)
         sid = client.post("/live/v2/ask/session", headers=headers, json={}).get_json()["session_id"]
         self.loopback.reset()
         self.loopback.queue({"kind": "drop_connection"})
@@ -942,11 +947,17 @@ class W03aLidCloseAndReplayAuditTests(unittest.TestCase):
         self.runtime.thread.is_alive.return_value = True
         self.runtime.last_success_at = time.monotonic() - 35
         self.assertEqual(self.runtime.health()["status"], "degraded")
+        self.model.reset_counters()
         self.loopback.reset()
         self.runtime.tick()
+        # The real runtime submits work asynchronously. Observe any such
+        # worker before checking that this idle recovery did not dispatch.
+        for future in tuple(self.runtime.worker_tasks):
+            future.result(timeout=self.service_cfg.timeout_seconds)
         self.runtime.last_success_at = time.monotonic()
         self.assertEqual(self.runtime.health()["status"], "ok")
         self.assertEqual(len(self.loopback.received_requests), 0)
+        self.assertEqual(self.model.handoffs, 0)
 
 
 if __name__ == "__main__":
