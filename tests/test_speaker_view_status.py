@@ -56,6 +56,23 @@ class ViewStatusTest(unittest.TestCase):
             self.qa.wb.store.seed(synthetic=True)
             self.assertEqual(base,self.value())
 
+    def test_audit_only_fences_owner_after_a_real_binding_exists(self):
+        self.case.link(1)
+        wb=self.qa.wb;mid=self.qa.mid
+        base=self.value()
+        with wb.store.transaction() as db:
+            wb.store._put(db,"wb_claim_audit",mid,{"generation":1})
+        self.assertEqual(base,self.value())
+        with wb.store.transaction() as db:
+            wb.store._put(db,"wb_speaker_audit_binding",mid+":qa-item",{"meeting_id":mid,"binding_version":1})
+        bound=self.value();self.assertNotEqual(base,bound)
+        with wb.store.transaction() as db:
+            wb.store._put(db,"wb_claim_audit",mid,{"generation":2})
+        regenerated=self.value();self.assertNotEqual(bound,regenerated)
+        with wb.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind='wb_speaker_audit_binding' AND id=?",(mid+":qa-item",))
+        self.assertNotEqual(regenerated,self.value())
+
     def test_unavailable_for_other_role_nonloopback_and_production_no_listing(self):
         self.assertEqual(self.qa.client.get(ROUTE,headers=self.qa.member).status_code,404)
         self.assertEqual(self.qa.client.get(ROUTE,headers=self.qa.owner,environ_overrides={"REMOTE_ADDR":"192.0.2.1"}).status_code,404)

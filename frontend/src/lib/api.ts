@@ -52,7 +52,7 @@ export function createApiClient(config: ApiClientConfig) {
   return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
     if (config.isSessionRetired?.()) throw new DOMException('工作区连接已失效', 'AbortError')
     const localMaterial = /^\/live\/v2\/meetings\/[^/]+\/references(?:\/|$)/.test(path)
-    const speakerReview = path===statusPath || /^\/live\/v2\/(?:speaker-profiles|meetings\/[^/]+\/(?:speaker-attribution|speaker-evidence|speaker-match))(?:\/|$)/.test(path)
+    const speakerReview = path===statusPath || /^\/live\/v2\/meetings\/[^/]+\/claim-audit\/items\/[^/]+\/speaker-binding$/.test(path) || /^\/live\/v2\/(?:speaker-cleanup|speaker-profiles|meetings\/[^/]+\/(?:speaker-cleanup|speaker-attribution|speaker-evidence|speaker-match))(?:\/|$)/.test(path)
     if ((localMaterial || speakerReview) && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }

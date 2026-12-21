@@ -861,3 +861,38 @@ describe('App claim-audit integration', () => {
     }
   })
 })
+
+it('excludes whole locally bound cards from Markdown, blocks stale source jumps and promotion',()=>{
+  const local=makeItem({title:'合成私下核定卡',local_speaker_evidence:{state:'needs_review',binding_version:2}})
+  const doc=makeDoc({items:[local,makeItem({id:'unrelated',title:'普通卡无关',source_refs:[]})]})
+  const md=formatClaimAuditMarkdown('合成会议',doc)
+  expect(md).not.toContain(local.title);expect(md).not.toContain(local.source_refs[0].quote);expect(md).toContain('普通卡无关');expect(md).toContain('已省略')
+  render(<ClaimAuditPane meeting={makeMeeting()} doc={makeDoc({items:[local]})} loading={false} error={null} hasTranscript capabilities={auditCapabilities}
+    onRunAudit={vi.fn()} onItemAction={vi.fn()} onPromoteItem={vi.fn()} onInspectSource={vi.fn()} onSelectQuestion={vi.fn()} onRetryLoad={vi.fn()}/>)
+  expect(screen.getByRole('button',{name:'转为查证'})).toBeDisabled()
+  expect(screen.getByRole('button',{name:'已核对'})).toBeDisabled()
+  expect(screen.queryByRole('button',{name:'查看转写'})).toBeNull()
+  expect(screen.queryByRole('button',{name:'核对本机原话关联'})).toBeNull()
+})
+it('only shows person on opt-in, performs an exact versioned binding, hides it when access ends',async()=>{
+  const {statusPath}=await import('../lib/speakerViewLease')
+  const c={display_name:'合成人甲',reference:{segment_id:'seg-1',revision:1},authorization_version:3,attribution_version:4,link_version:2}
+  let off=false
+  const callback=vi.fn()
+  const api=vi.fn(async (p:string,o?:{method?:string;body?:unknown})=>{
+    if(p===statusPath)return {available:!off,stamp:'a'.repeat(64)}
+    if(o?.method==='POST')return {state:'bound_locally',binding_version:1}
+    return {binding:null,candidates:[c],generation:1}
+  })
+  render(<ClaimAuditPane meeting={makeMeeting()} doc={makeDoc({items:[makeItem()]})} loading={false} error={null} hasTranscript capabilities={auditCapabilities}
+    speakerScope={{api:api as never,current:()=>true,meetingId:'wb-synth-1'}}
+    onRunAudit={vi.fn()} onItemAction={vi.fn()} onPromoteItem={vi.fn()} onInspectSource={vi.fn()} onSelectQuestion={vi.fn()} onRetryLoad={callback}/>)
+  expect(api).not.toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button',{name:'核对本机原话关联'}))
+  const candidate=await screen.findByRole('radio',{name:/合成人甲/})
+  expect(screen.getByRole('button',{name:'确认仅关联本卡'})).toBeDisabled()
+  fireEvent.click(candidate);fireEvent.click(screen.getByRole('button',{name:'确认仅关联本卡'}))
+  await waitFor(()=>expect(callback).toHaveBeenCalled())
+  expect(api.mock.calls.find(([,o])=>o?.method==='POST')?.[1]?.body).toEqual({reference:c.reference,expected_authorization_version:3,expected_attribution_version:4,expected_link_version:2,expected_generation:1,expected_binding_version:0,confirmed:true})
+  off=true;await waitFor(()=>expect(screen.queryByRole('radio',{name:/合成人甲/})).toBeNull(),{timeout:1900})
+})

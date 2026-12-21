@@ -68,6 +68,24 @@ def _install(db):
               AND json_extract(s.data,'$.audio_start_ms')<json_extract(NEW.data,'$.end_ms')))"""
         action=bump(side)+(bump("OLD","AND ("+scope("OLD")+") IS NOT ("+scope("NEW")+")") if op=="update" else "")
         db.execute(f"CREATE TRIGGER IF NOT EXISTS {TRIGGER_PREFIX}{op} AFTER {op} ON records WHEN {condition} BEGIN {action} END")
+    # A risk card's private association is independent of general audit churn. Watch only
+    # the affected meeting, including removal of the last association and recreation.
+    for op,side in (("insert","NEW"),("update","NEW"),("delete","OLD")):
+        def audit_scope(r):
+            return f"""CASE {r}.kind WHEN 'wb_claim_audit' THEN {r}.id ELSE json_extract({r}.data,'$.meeting_id') END"""
+        def audit_effect(r):
+            m=audit_scope(r)
+            return f"""INSERT INTO {TABLE}(scope,generation) SELECT 'm:'||({m}),1
+               WHERE ({m}) IS NOT NULL AND ({r}.kind='wb_speaker_audit_binding' OR
+                ({r}.kind='wb_claim_audit' AND EXISTS(SELECT 1 FROM records b
+                 WHERE b.kind='wb_speaker_audit_binding' AND b.id>={r}.id||':' AND b.id<{r}.id||';')))
+               ON CONFLICT(scope) DO UPDATE SET generation=generation+1;"""
+        condition=f"{side}.kind IN ('wb_claim_audit','wb_speaker_audit_binding')"
+        action=audit_effect(side)
+        if op=="update":
+            condition=f"({condition} OR OLD.kind IN ('wb_claim_audit','wb_speaker_audit_binding')) AND (OLD.data IS NOT NEW.data OR OLD.kind!=NEW.kind OR OLD.id!=NEW.id)"
+            action+=audit_effect("OLD")
+        db.execute(f"CREATE TRIGGER IF NOT EXISTS {TRIGGER_PREFIX}audit_{op} AFTER {op} ON records WHEN {condition} BEGIN {action} END")
     db.execute(f"""CREATE INDEX IF NOT EXISTS {TRIGGER_PREFIX}owner_grants ON records(
         json_extract(data,'$.project_id'),json_extract(data,'$.owner_id'),id) WHERE kind='wb_speaker_local_grant'""")
     # Indexed clock transitions, without scanning old audio windows or ordinary meetings.
@@ -100,8 +118,8 @@ class SpeakerViewStatus:
                 and member["project_id"]==actor.get("project_id"),UNAVAILABLE,404)
         pid,owner=member["project_id"],member["id"];project=_get(db,"project",pid)
         require(project and project.get("data_scope")=="synthetic",UNAVAILABLE,404)
-        require(db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?)",
-                tuple(TRIGGER_PREFIX+op for op in ("insert","update","delete"))).fetchone()[0]==3,UNAVAILABLE,409)
+        require(db.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND name IN (?,?,?,?,?,?)",
+                tuple(TRIGGER_PREFIX+x+op for x in ("","audit_") for op in ("insert","update","delete"))).fetchone()[0]==6,UNAVAILABLE,409)
         digest=hmac.new(self.key,digestmod=hashlib.sha256)
         def put(*parts):
             raw=json.dumps(parts,separators=(",",":")).encode()

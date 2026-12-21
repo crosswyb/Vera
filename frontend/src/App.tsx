@@ -2669,7 +2669,7 @@ export function App() {
                 try {
                   const res = await api<{ item: ClaimAuditItem; claim_audit: ClaimAuditSummary }>(
                     `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit/items/${encodeURIComponent(item.id)}/action`,
-                    { method: 'POST', body: { action, expected_generation: gen } },
+                    { method: 'POST', body: { action, expected_generation: gen, ...(item.local_speaker_evidence?{expected_speaker_binding_version:item.local_speaker_evidence.binding_version}:{}) } },
                   )
                   setClaimAuditDoc((prev) =>
                     prev && prev.meeting_id === activeMeetingId

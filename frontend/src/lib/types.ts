@@ -34,6 +34,8 @@ export interface CapabilitiesInfo {
   speaker_attribution_review?: boolean
   speaker_profiles_review?: boolean
   speaker_match_review?: boolean
+  speaker_audit_binding_review?: boolean
+  speaker_cleanup_available?: boolean
   speaker_confirmed_evidence_review?: boolean
   memory_learning_quality_trial?: boolean
   topics_enabled?: boolean
@@ -247,6 +249,7 @@ export interface ClaimAuditNumberWarning {
 }
 
 export interface ClaimAuditItem {
+  local_speaker_evidence?:{state:'bound_locally'|'needs_review';binding_version:number}
   id: string
   tier: 'P0' | 'P1'
   title: string

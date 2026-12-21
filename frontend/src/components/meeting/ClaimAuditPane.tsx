@@ -1,3 +1,4 @@
+import {SpeakerAuditBinding,type AuditSpeakerScope} from './SpeakerAuditBinding'
 import { useEffect, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -56,7 +57,7 @@ export function formatClaimAuditMarkdown(
   meetingTitle: string,
   doc: ClaimAuditDocument,
 ): string {
-  const visibleItems = (doc.items || []).filter((item) => item.disposition !== 'dismissed')
+  const visibleItems = (doc.items || []).filter((item) => item.disposition !== 'dismissed' && !item.local_speaker_evidence)
   const p0 = visibleItems.filter((item) => item.tier === 'P0')
   const p1 = visibleItems.filter((item) => item.tier === 'P1')
   const lines: string[] = [
@@ -65,6 +66,7 @@ export function formatClaimAuditMarkdown(
     '> 仅基于本场有效转写整理；风险审校不会自动发起外网检索，也不修改原始转写或全局记忆。',
     '',
   ]
+  if (doc.items?.some(item=>item.local_speaker_evidence)) lines.push('> 已省略仅限本机的发言人关联卡。','')
   if (doc.truncated_scope_note) {
     lines.push(`> 覆盖范围提示：${doc.truncated_scope_note}`, '')
   }
@@ -100,6 +102,7 @@ export function formatClaimAuditMarkdown(
 
 export interface ClaimAuditPaneProps {
   meeting: MeetingRecord
+  speakerScope?: AuditSpeakerScope
   doc: ClaimAuditDocument | null
   loading: boolean
   error: string | null
@@ -117,6 +120,7 @@ export interface ClaimAuditPaneProps {
 
 export function ClaimAuditPane({
   meeting,
+  speakerScope,
   doc: fetchedDoc,
   loading,
   error,
@@ -197,13 +201,25 @@ export function ClaimAuditPane({
     }
   }
 
+  async function checkedExport(){
+    if(!doc)return null
+    if(!speakerScope)return formatClaimAuditMarkdown(meeting.title,doc)
+    try{
+      const current=speakerScope.current
+      if(!current()||document.hidden)return null
+      const latest=await speakerScope.api<ClaimAuditDocument>('/live/v2/meetings/'+encodeURIComponent(meeting.id)+'/claim-audit',{fresh:true,isCurrent:current})
+      if(!current()||document.hidden||latest.meeting_id!==meeting.id||!Array.isArray(latest.items)||(latest.doc_generation??latest.generation)!==(doc.doc_generation??doc.generation))throw Error()
+      return formatClaimAuditMarkdown(meeting.title,latest)
+    }catch{onNotify?.('无法核对当前可导出范围，请重新读取。');return null}
+  }
   const handleCopyMarkdown = async () => {
     if (!doc) return
     if (exportBlocked) {
       onNotify?.('风险审校详情尚未刷新同步，请先重试读取后再复制')
       return
     }
-    const md = formatClaimAuditMarkdown(meeting.title, doc)
+    const md = speakerScope ? await checkedExport() : formatClaimAuditMarkdown(meeting.title, doc)
+    if(md===null)return
     try {
       if (navigator.clipboard?.writeText) {
         await navigator.clipboard.writeText(md)
@@ -214,13 +230,14 @@ export function ClaimAuditPane({
     }
   }
 
-  const handleExportMarkdown = () => {
+  const handleExportMarkdown = async () => {
     if (!doc) return
     if (exportBlocked) {
       onNotify?.('风险审校详情尚未刷新同步，请先重试读取后再导出')
       return
     }
-    const md = formatClaimAuditMarkdown(meeting.title, doc)
+    const md = speakerScope ? await checkedExport() : formatClaimAuditMarkdown(meeting.title, doc)
+    if(md===null)return
     downloadMarkdownFile(sanitizeAuditFilename(meeting.title), md)
     onNotify?.('已导出风险审校 Markdown')
   }
@@ -235,11 +252,25 @@ export function ClaimAuditPane({
     }
   }
 
+  const inspect = async (item:ClaimAuditItem,id:string) => {
+    if(!speakerScope){if(item.local_speaker_evidence?.state!=='needs_review')onInspectSource(id);return}
+    const current=speakerScope.current
+    if(!current()||!doc||document.hidden)return
+    try{
+      const fresh=await speakerScope.api<ClaimAuditDocument>('/live/v2/meetings/'+encodeURIComponent(meeting.id)+'/claim-audit',{fresh:true,isCurrent:current})
+      const card=fresh.items?.find(v=>v.id===item.id)
+      if(!current()||document.hidden||fresh.meeting_id!==meeting.id||(fresh.doc_generation??fresh.generation)!==(doc.doc_generation??doc.generation)||
+        !card||card.local_speaker_evidence?.state==='needs_review'||!card.source_refs.some(v=>v.segment_id===id&&!v.segment_stale))throw Error()
+      onInspectSource(id)
+    }catch{onNotify?.('原话关联状态已变化，请重新读取。')}
+  }
   const renderCard = (item: ClaimAuditItem) => {
     const isDismissed = item.disposition === 'dismissed'
     const isAck = item.disposition === 'ack'
     const isPromoted = item.disposition === 'promoted'
     const itemBusy = busyItemId === item.id
+    const bound=!!item.local_speaker_evidence
+    const unavailable=bound&&item.local_speaker_evidence?.state!=='bound_locally'
 
     return (
       <article
@@ -281,7 +312,7 @@ export function ClaimAuditPane({
           </div>
 
           <div className="flex items-center gap-1.5">
-            {isPromoted && item.promoted_question_id ? (
+            {isPromoted && item.promoted_question_id && !bound ? (
               <button
                 type="button"
                 onClick={() => onSelectQuestion(item.promoted_question_id!)}
@@ -294,7 +325,7 @@ export function ClaimAuditPane({
               <>
                 <button
                   type="button"
-                  disabled={itemBusy || modelActionBlocked}
+                  disabled={bound || itemBusy || modelActionBlocked}
                   onClick={() => onPromoteItem(item)}
                   className="mac-btn-primary !h-[26px] !px-2.5 text-[11.5px]"
                 >
@@ -304,7 +335,7 @@ export function ClaimAuditPane({
                 {!isAck && (
                   <button
                     type="button"
-                    disabled={itemBusy}
+                    disabled={unavailable || itemBusy}
                     onClick={() => void handleAction(item, 'ack')}
                     className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]"
                   >
@@ -352,7 +383,9 @@ export function ClaimAuditPane({
           </div>
         )}
 
-        {item.source_refs.length > 0 && (
+        {bound&&<p className="text-xs text-[var(--muted)]">{unavailable?'本机原话关联待复核，不能据此核定或跳转。':'仅本机：已关联原话，不参与转查证或 Markdown 导出。'}</p>}
+        {speakerScope&&doc&&!isPromoted&&<SpeakerAuditBinding scope={speakerScope} id={item.id} generation={doc.doc_generation??doc.generation} onChange={onRetryLoad}/>}
+        {!unavailable&&item.source_refs.length > 0 && (
           <div className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/70 divide-y divide-[var(--line)]">
             {item.source_refs.map((ref, idx) => {
               const ts = formatAudioMs(ref.audio_start_ms)
@@ -374,7 +407,7 @@ export function ClaimAuditPane({
                   </div>
                   <button
                     type="button"
-                    onClick={() => onInspectSource(ref.segment_id)}
+                    onClick={() => void inspect(item,ref.segment_id)}
                     className="mac-btn-secondary !h-[24px] !px-2 text-[11px] shrink-0"
                   >
                     查看转写

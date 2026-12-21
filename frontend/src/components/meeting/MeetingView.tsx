@@ -1624,6 +1624,8 @@ export function MeetingView(props: MeetingViewProps) {
                   </div>
                   {activeSummarySubTab === 'claim_audit' ? (
                     <ClaimAuditPane
+                      speakerScope={props.localApi&&speakerReviewVersion!==undefined&&snapshot.capabilities?.speaker_audit_binding_review===true ?
+                        {api:props.localApi,meetingId:meeting.id,current:()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}:undefined}
                       meeting={meeting}
                       doc={props.claimAuditDoc ?? null}
                       loading={Boolean(props.claimAuditLoading)}
