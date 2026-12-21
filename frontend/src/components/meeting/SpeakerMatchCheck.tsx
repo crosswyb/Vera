@@ -12,7 +12,11 @@ function matches(s:Status,r:Ref){
   if(!s||!Object.hasOwn(labels,s.state)||!Number.isSafeInteger(s.match_version)||s.match_version<0)return false
   if(s.reference&&(r.segment_id!==s.reference.segment_id||r.revision!==s.reference.revision))return false
   if(s.state==='unavailable'||s.state==='idle')return s.display_name===undefined
-  if(!s.reference||typeof s.task_id!=='string'||!opaque.test(s.task_id))return false
+  if(!s.reference)return false
+  // Terminal projections intentionally drop the job identity and never carry a name.
+  if(['unknown','accepted','rejected','withdrawn'].includes(s.state))
+    return s.display_name===undefined&&(s.task_id===undefined||opaque.test(s.task_id))
+  if(typeof s.task_id!=='string'||!opaque.test(s.task_id))return false
   return s.state==='suggested'?typeof s.display_name==='string'&&s.display_name.trim().length>0&&s.display_name.length<=80&&digest.test(s.decision_version||''):s.display_name===undefined
 }
 export function SpeakerMatchCheck({api,meetingId,reference,startMs,endMs,current}:Props){

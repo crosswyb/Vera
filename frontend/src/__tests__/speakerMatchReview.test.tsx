@@ -12,7 +12,7 @@ const start='试比对归档选段（合成验收）'
 it('requires a server-authorized scoped candidate after explicit request; rejection is not postponement',async()=>{
   const api=vi.fn().mockResolvedValueOnce(idle).mockResolvedValueOnce({state:'waiting',task_id:task})
     .mockResolvedValueOnce(suggest).mockResolvedValueOnce(suggest)
-    .mockResolvedValueOnce({state:'rejected'}).mockResolvedValueOnce({state:'rejected',reference:ref,task_id:task,match_version:4})
+    .mockResolvedValueOnce({state:'rejected'}).mockResolvedValueOnce({state:'rejected',reference:ref,match_version:4})
   render(<SpeakerMatchCheck {...common} api={api as LocalApi}/>)
   expect(api).not.toHaveBeenCalled();click(start);await screen.findByText('还没有核对这句。')
   click('使用已授权样本核对这句');expect(api).toHaveBeenCalledTimes(1);click('同意，仅比对这个归档区间');await screen.findByText('建议：合成午')
@@ -51,7 +51,7 @@ it('sends a second, explicit purpose only for the selected source and separately
 })
 it('withdraws one pending post-meeting request without deciding a person',async()=>{
  const api=vi.fn().mockResolvedValueOnce({state:'waiting',reference:ref,task_id:task,match_version:2})
-   .mockResolvedValueOnce({state:'withdrawn'}).mockResolvedValueOnce({state:'withdrawn',reference:ref,task_id:task,match_version:3})
+   .mockResolvedValueOnce({state:'withdrawn'}).mockResolvedValueOnce({state:'withdrawn',reference:ref,match_version:3})
  render(<SpeakerMatchCheck {...common} api={api as LocalApi}/>);click(start);await screen.findByText('等待本机核对。')
  click('撤回这句的会后比对授权');await screen.findByText('已撤回这句的会后比对授权。')
  expect(api.mock.calls[1][0]).toBe('/live/v2/meetings/B/speaker-match/withdraw')
