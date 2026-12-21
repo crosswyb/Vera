@@ -134,7 +134,29 @@ struct SpeakerMatcher {
                                    automaticFloor: 0.93, suggestionMargin: 0.12,
                                    automaticMargin: 0.20, g2: g2, g3: g3))
     }
+    #endif
+
     private init(point: OperatingPoint) { self.point = point }
+
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA
+    /// Checked-in QA thresholds for digital room-mic fixture signals only.
+    /// No product calibration is granted by this flag. The coordinator must
+    /// obtain a fresh, separate synthetic claim before reading any samples.
+    static func qaArchiveEncoder(repeated: Bool) -> Encoder {
+        Encoder(generation: repeated ? SpeakerSelectedEmbeddingLab.archiveRepeatedGeneration :
+                    SpeakerSelectedEmbeddingLab.archiveFullGeneration,
+                family: "qa-community1-offline",
+                weightsDigest: "qa-community1-7eab74f3-verified-by-loader",
+                preprocessingDigest: repeated ? "verified-aac-repeated-selected-window" : "verified-aac-full-window",
+                dimension: 256, inputRate: 16000)
+    }
+
+    static func qaArchive(repeated: Bool) -> Self {
+        Self(point: OperatingPoint(encoder: qaArchiveEncoder(repeated: repeated), scene: .roomMic,
+                                  maxProfiles: 8, singletonCalibrated: true, suggestionFloor: 0.95,
+                                  automaticFloor: 1.0, suggestionMargin: 0.10, automaticMargin: 0.20,
+                                  g2: true, g3: false))
+    }
     #endif
 
     /// Synchronously invoke at the final native projection boundary. Do not queue
