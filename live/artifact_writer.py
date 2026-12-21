@@ -78,14 +78,18 @@ class ArtifactWriter:
             db = self._conn()
             db.execute("INSERT INTO temporary_files VALUES(?,?,?)", (str(Path(path).relative_to(self.root)), stat.st_dev, stat.st_ino))
 
-    def clean_temporaries(self, directory, only=None):
+    def clean_temporaries(self, directory, only=None, *, durable_unlink=False):
         removed = 0
         with self._registry_lock:
             db = self._conn()
             db.execute("PRAGMA secure_delete=ON")
             db.execute("BEGIN IMMEDIATE")
             try:
-                for relative, device, inode in db.execute("SELECT path,device,inode FROM temporary_files").fetchall():
+                rows = db.execute(
+                    "SELECT path,device,inode FROM temporary_files" + (" WHERE path=?" if only is not None else ""),
+                    (only,) if only is not None else (),
+                ).fetchall()
+                for relative, device, inode in rows:
                     if str(Path(relative).parent) != directory:
                         continue
                     if only is not None and relative != only:
@@ -100,6 +104,14 @@ class ArtifactWriter:
                             continue
                         path.unlink()
                         removed += 1
+                    if durable_unlink:
+                        # Keep the registry owner until the removal survives a
+                        # crash; a prior attempt could already have unlinked it.
+                        fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        try:
+                            os.fsync(fd)
+                        finally:
+                            os.close(fd)
                     db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
                 db.execute("COMMIT")
             except BaseException:

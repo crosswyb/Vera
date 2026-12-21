@@ -139,7 +139,7 @@ export interface MeetingPermissions {
 export type TranscriptReading =
   | { state: 'ready'; filename: string; version: number; segment_count: number }
   | { state: 'pending' | 'empty' }
-  | { state: 'save_failed'; failure?: 'original' | 'html' }
+  | { state: 'save_failed'; failure?: 'original' | 'html' | 'content' }
 
 export interface BaseFileRecord {
   path?: string

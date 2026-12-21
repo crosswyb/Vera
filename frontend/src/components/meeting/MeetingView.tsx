@@ -328,6 +328,7 @@ export interface MeetingViewProps {
   onCloseFilePreview: () => void
   onDownloadTranscript: () => Promise<void>
   onTranscriptReading?: ReadingAction
+  readingEvidenceReady?: boolean
   onRetryArchive: () => Promise<void>
   onRegenerateSummary: (regenerate: boolean) => Promise<void>
   onMergeAudio: () => Promise<void>
@@ -960,7 +961,8 @@ export function MeetingView(props: MeetingViewProps) {
               )}
               {isOwner && meeting.transcript_reading && props.onTranscriptReading && (
                 <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
-                  nativeAvailable={nativeAvailable} onAction={props.onTranscriptReading} compact />
+                  nativeAvailable={nativeAvailable} onAction={props.onTranscriptReading}
+                  evidenceReady={props.readingEvidenceReady} compact />
               )}
               <button
                 type="button"
@@ -1750,6 +1752,7 @@ export function MeetingView(props: MeetingViewProps) {
               onClosePreview={props.onCloseFilePreview}
               onDownloadTranscript={props.onDownloadTranscript}
               onTranscriptReading={props.onTranscriptReading}
+              readingEvidenceReady={props.readingEvidenceReady}
               onRetryArchive={props.onRetryArchive}
               onRegenerateSummary={props.onRegenerateSummary}
               onMergeAudio={props.onMergeAudio}

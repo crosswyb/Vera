@@ -29,11 +29,15 @@ def _assets():
     )
 
 
+class ReadingTextError(ValueError):
+    """The HTML serialization cannot faithfully preserve this character."""
+
+
 def _text(value):
     # HTML tokenization otherwise normalizes carriage return characters.
     # NUL cannot be accurately represented by an HTML text node.
     if "\x00" in value:
-        raise ValueError("transcript cannot preserve a NUL character in HTML")
+        raise ReadingTextError("transcript cannot preserve a NUL character in HTML")
     return escape(value, quote=True).replace("\r", "&#13;")
 
 
@@ -71,6 +75,7 @@ def render_reading_html(meeting, segments, *, version, sound_offsets=None, incom
     count = len(segments)
     sections, links = [], []
     visible_second = -1
+    latest_proven_offset = -1
     # Keep a section about the size of the approved sample; very long meetings
     # should not fill the first screen with dozens of navigation links.
     section_size = max(30, (count + 19) // 20)
@@ -86,6 +91,9 @@ def render_reading_html(meeting, segments, *, version, sound_offsets=None, incom
         for block in _blocks(zip(range(first, stop + 1), segments[start:stop])):
             utterances = [f'<p class="utterance">{_text(record["text"])}</p>' for _, record in block]
             number, first_record = block[0]
+            earlier_offset = latest_proven_offset
+            block_offsets = [sound_offsets.get(index - 1) for index, _ in block]
+            latest_proven_offset = max([earlier_offset] + [value for value in block_offsets if value is not None])
             manual = first_record.get("capture_epoch") == "manual"
             disputed = bool(first_record.get("transcript_disputed"))
             if manual or disputed:
@@ -96,10 +104,10 @@ def render_reading_html(meeting, segments, *, version, sound_offsets=None, incom
                 continue
 
             lead = sound_offsets.get(number - 1)
-            block_offsets = [sound_offsets.get(index - 1) for index, _ in block]
             clock = ""
-            if (lead is not None and all(value is not None and value >= lead for value in block_offsets)
-                    and lead // 1000 > visible_second):
+            if (lead is not None and lead >= earlier_offset and lead // 1000 > visible_second
+                    and all(value is not None for value in block_offsets)
+                    and all(first <= second for first, second in zip(block_offsets, block_offsets[1:]))):
                 clock = f'<p class="reading-clock"><time aria-label="录音相对时间 {_clock(lead)}">{_clock(lead)}</time></p>'
                 visible_second = lead // 1000
             sections.append('<div class="cluster">' + clock + "".join(utterances) + "</div>")

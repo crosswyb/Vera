@@ -40,6 +40,7 @@ export interface MeetingFilesPaneProps {
   onClosePreview: () => void
   onDownloadTranscript: () => Promise<void>
   onTranscriptReading?: ReadingAction
+  readingEvidenceReady?: boolean
   onRetryArchive: () => Promise<void>
   onRegenerateSummary: (regenerate: boolean) => Promise<void>
   onMergeAudio: () => Promise<void>
@@ -67,6 +68,7 @@ export function MeetingFilesPane({
   onClosePreview,
   onDownloadTranscript,
   onTranscriptReading,
+  readingEvidenceReady,
   onRetryArchive,
   onRegenerateSummary,
   onMergeAudio,
@@ -239,7 +241,7 @@ export function MeetingFilesPane({
           </div>
           {isOwner && meeting.transcript_reading && onTranscriptReading && (
             <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
-              nativeAvailable={nativeAvailable} onAction={onTranscriptReading} />
+              nativeAvailable={nativeAvailable} onAction={onTranscriptReading} evidenceReady={readingEvidenceReady} />
           )}
           <p className="text-[12.5px] text-[var(--muted)]">
             原始转写含时间戳、音源标记及已保存的原话更正。

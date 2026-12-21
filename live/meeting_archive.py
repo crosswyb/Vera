@@ -13,7 +13,7 @@ from live.artifact_writer import digest
 from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
-from live.transcript_reading_archive import TranscriptReadingArchive
+from live.transcript_reading_archive import TranscriptReadingArchive, reading_source_signature
 from live.store import LiveError, encode, require, uid
 from live import summary_revision_export as rev_export
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
@@ -966,6 +966,19 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             m["base_file_paths"].append(path)
         return record
 
+    def _write_original_transcript(self, db, meeting, segments, *, reading_source=None):
+        record = self._archive_file(db, meeting, "transcript", render_transcript(meeting, segments), "02-全量转录")
+        reading = meeting.get("transcript_reading")
+        if reading and record.get("state") == "saved":
+            # Register the exact canonical file/hash and the prose set it
+            # contains. Later recording metadata need not match archived labels.
+            source = reading_source if reading_source is not None else reading_source_signature(segments)
+            reading["original_basis"] = {"source": source, "hash": record["hash"]}
+            reading.pop("needs_original_pass", None)
+            if reading.get("state") == "save_failed" and reading.get("failure") == "original":
+                reading.update(state="pending")
+        return record
+
     def _saved_file_exists(self, meeting, record):
         try:
             return record.get("state") == "saved" and self.writer_for(meeting).path(record["path"]).is_file()
@@ -987,10 +1000,15 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         return bool((meeting.get("permissions") or {}).get("model")
                     and self.meeting_model_allowed(db, meeting, claimed))
 
-    def archive_meeting(self, mid, *, trigger_claim_audit=False):
+    def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
+            if reading_refresh and not self._reading_folder_ready(db, m):
+                reading = m["transcript_reading"]
+                reading.update(state="save_failed", failure="html")
+                self._save(db, m)
+                return m
             transcript_segments = final_segments(self, db, m, include_disputed=True)
             segments = [s for s in transcript_segments if not s.get("transcript_disputed")]
             refresh = m.get("transcript_archive_pending")
@@ -998,9 +1016,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             old = m.get("summary", {})
             transcript = m.get("base_files", {}).get("transcript", {})
             summary_file = m.get("base_files", {}).get("summary", {})
-            if (refresh or old.get("latest_fingerprint", old.get("fingerprint")) != fingerprint
-                    or not self._saved_file_exists(m, transcript)):
-                self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
+            reading = m.get("transcript_reading")
+            reading_source = reading_source_signature(transcript_segments) if reading else None
+            normal_archive_write = (refresh or old.get("latest_fingerprint", old.get("fingerprint")) != fingerprint
+                                    or not self._saved_file_exists(m, transcript))
+            reading_basis_needed = (reading and reading.get("needs_original_pass") and
+                                    (reading.get("original_basis") or {}).get("source") != reading_source)
+            if normal_archive_write or (reading_basis_needed and self._reading_folder_ready(db, m)):
+                self._write_original_transcript(db, m, transcript_segments, reading_source=reading_source)
 
             # A passive archive is not consent to regenerate a delivered or attempted summary.
             if old.get("state") in {"pending", "running"} and old.get("target", old.get("fingerprint")) != fingerprint:
@@ -1314,7 +1337,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             else:
                 old["fingerprint"] = fingerprint
                 transcript_segments = final_segments(self, db, m, include_disputed=True)
-                self._archive_file(db, m, "transcript", render_transcript(m, transcript_segments), "02-全量转录")
+                self._write_original_transcript(db, m, transcript_segments)
                 self._archive_file(db, m, "summary", render_summary(m, segments, status="pending"), "03-会议纪要-状态")
             old["generation"] = old.get("generation", 0) + 1
             old["latest_fingerprint"] = fingerprint
@@ -1348,7 +1371,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 transcript = m.get("base_files", {}).get("transcript", {})
                 if m.get("transcript_archive_pending") or not self._saved_file_exists(m, transcript):
                     segments = final_segments(self, db, m, include_disputed=True)
-                    transcript = self._archive_file(db, m, "transcript", render_transcript(m, segments), "02-全量转录")
+                    transcript = self._write_original_transcript(db, m, segments)
                     if job := m.get("audio_import"):
                         job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                     if transcript.get("state") == "saved":

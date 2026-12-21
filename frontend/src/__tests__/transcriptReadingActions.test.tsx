@@ -19,11 +19,21 @@ it('requests Finder verification for the exact current name and permits only a n
   render(<TranscriptReadingActions nativeAvailable onAction={action}
     reading={{ state: 'ready', filename: '02-转写阅读版-v2.html', version: 2, segment_count: 87 }} />)
   expect(screen.getByRole('status')).toHaveTextContent('02-转写阅读版-v2.html')
-  fireEvent.click(screen.getByRole('button', { name: '在 Finder 中查看阅读版' }))
+  fireEvent.click(screen.getByRole('button', { name: '在 Finder 打开本场文件夹' }))
   const retry = await screen.findByRole('button', { name: '重试保存阅读版' })
   expect(action).toHaveBeenNthCalledWith(1, 'open', '02-转写阅读版-v2.html')
   expect(screen.getByRole('status')).toHaveTextContent('在应用外修改')
   fireEvent.click(retry)
   expect(action).toHaveBeenNthCalledWith(2, 'retry', undefined)
   await screen.findByRole('button', { name: '重试保存阅读版' })
+})
+
+it('compact import shows non-anonymization guidance only when current authority is available', () => {
+  const reading = { state: 'ready', filename: '02-转写阅读版.html', version: 1, segment_count: 3 } as const
+  const action = vi.fn()
+  const { rerender } = render(<TranscriptReadingActions nativeAvailable compact reading={reading} onAction={action} />)
+  expect(screen.getByText('HTML 未脱敏，转发前请核对。')).toBeInTheDocument()
+  rerender(<TranscriptReadingActions nativeAvailable compact reading={reading} onAction={action} evidenceReady={false} />)
+  expect(screen.queryByText(reading.filename)).toBeNull()
+  expect(screen.queryByRole('button')).toBeNull()
 })

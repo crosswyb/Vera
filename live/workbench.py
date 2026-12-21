@@ -732,7 +732,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if summary.get("state") in {"pending", "running"}:
                 self._end_attempt(db, m, "failed", "context_changed")
             if m["title"] != title:
-                invalidate_reading(m)
+                invalidate_reading(m, source_changed=False)
             m.update(title=title, renamed_at=time.time())
             if summary.get("error") == "context_changed" and not (summary.get("has_result") or summary.get("result")):
                 from live.meeting_archive import final_segments, render_summary
@@ -2046,7 +2046,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     (previous_segment is None or previous_segment["type"] == "transcript.interim")):
                 invalidate_reading(m)
             if value.type == "audio.recording" and m["state"] == "ended":
-                invalidate_reading(m)
+                invalidate_reading(m, source_changed=False)
             self._save(db, m)
             if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
                 new_revs = {sid: segment["revision"]}
@@ -2079,12 +2079,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
                     refresh_index = bool(staled) or value.type != "transcript.retracted"
                 self._save(db, m)
-            if is_transcript and value.type != "transcript.interim" and m.get("transcript_reading"):
-                refresh_index = True  # Stop indexing the previous copy as current during refresh.
         if refresh_index or value.type == "audio.recording":
             self.publish_index(mid)
-        if is_transcript and value.type != "transcript.interim" and m["state"] == "ended":
-            self.archive_meeting(mid)
+        reading_import = (m.get("transcript_reading") and m.get("input_kind") == "audio_file"
+                          and m.get("audio_import", {}).get("state") == "completed")
+        if is_transcript and value.type != "transcript.interim" and (m["state"] == "ended" or reading_import):
+            # For an already-completed import still open for notes, normal
+            # source publication updates the raw archive before any new HTML.
+            self.archive_meeting(mid, reading_refresh=bool(reading_import and m["state"] == "active"))
         elif value.type == "audio.status" and value.state == "stopped":
             self.archive_meeting(mid)
         if is_transcript and value.type != "transcript.interim":
@@ -3258,8 +3260,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lines += [f"- [{label} · {recording['source']}]({quote(recording['path'].split('/')[-1])}) · {recording['state']}"]
                 if recording.get('raw_path') and recording.get('keep_original_caf'):
                     lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
-            if (reading := public_reading(m)) and reading["state"] == "ready":
-                lines += [f"- [转写阅读版（HTML，本次当前稿）]({quote(reading['filename'])})"]
             for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
                 base = m.get("base_files", {}).get(kind)
                 if (kind == "summary" and base and base["state"] == "save_failed"
@@ -3330,6 +3330,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._ephemeral_model_deltas.clear()
             self._ephemeral_seq.clear()
         interrupted = []
+        reading_interrupted_mids = set()
         merged_indices = []
         with self.store.transaction() as db:
             self.business_memory.recover(db)
@@ -3377,8 +3378,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if encode(m) != before:
                         self._save(db, m)
                     continue
-                if m.get("transcript_archive_pending") and m["state"] in RESEARCH_MEETING_STATES:
-                    interrupted.append(m["id"])
+                reading = m.get("transcript_reading", {})
+                if m["state"] in RESEARCH_MEETING_STATES:
+                    if publish and reading:
+                        self._recover_reading_stages(db, m)
+                    if m.get("transcript_archive_pending"):
+                        interrupted.append(m["id"])
+                    elif reading.get("state") == "pending" and reading.get("needs_original_pass"):
+                        reading_interrupted_mids.add(m["id"])
                 m["capture"] = {"status": "disconnected"}
                 for recording in m.get("recordings", []):
                     if recording["state"] in {"recording", "copying", "unavailable"}:
@@ -3448,9 +3455,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     m.update(research_paused=True, generation=m["generation"] + 1)
                 if encode(m) != before:
                     self._save(db, m)
-        for mid in set(interrupted):
-            if publish:
+        if publish:
+            for mid in set(interrupted):
                 self.archive_meeting(mid)
+            for mid in reading_interrupted_mids.difference(interrupted):
+                self.archive_meeting(mid, reading_refresh=True)
         if publish:
             for mid in merged_indices:
                 self.finalize_merged_audio(mid)
@@ -3833,7 +3842,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m["refiner_cursor"] = max(m.get("refiner_cursor", 0), work["cursor"])
             self._save(db, m)
         if changed_ids:
-            self.publish_index(mid)
+            if m.get("transcript_reading"):
+                self.archive_meeting(mid, reading_refresh=True)
+            else:
+                self.publish_index(mid)
             self._notify_work()
         return changed_ids
 

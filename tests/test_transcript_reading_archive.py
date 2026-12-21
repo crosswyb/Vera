@@ -4,6 +4,7 @@ import hashlib
 import os
 import tempfile
 import unittest
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
@@ -140,7 +141,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertNotIn('S0001', code)
         index = self.meeting(mid)
         self.assertEqual(index['index_state'], 'saved')
-        self.assertIn('转写阅读版（HTML，本次当前稿）', (self.root / 'meetings' / index['index_path']).read_text())
+        self.assertNotIn('02-转写阅读版', (self.root / 'meetings' / index['index_path']).read_text())
         self.assertEqual(result.stat().st_mode & 0o777, 0o600)
         self.assertFalse(self.make_due(mid))
 
@@ -161,6 +162,28 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertNotIn("不可继续转发的合成旧字句", text)
         self.assertNotIn("旧版将会更新。", text)
         self.assertNotIn('aria-label="录音相对时间', text)
+
+    def test_legacy_late_recording_length_does_not_require_a_different_raw_file(self):
+        mid = self.new()
+        self.recording(mid, tracked=False)
+        self.event(mid, 1, text='第一轮记录不变。')
+        self.event(mid, 8, 'audio.recording', state='saved', frames_received=16000, audio_end_ms=1200)
+        self.post('/internal' + self.base(mid) + '/recordings', {
+            'recording_id': 'late', 'sources': ['microphone'], 'provider': 'apple_local'}, headers=self.speech)
+        second = next(r for r in self.meeting(mid)['recordings'] if r['epoch'] == 'late')
+        (self.root / 'meetings' / second['path']).write_bytes(b'synthetic second track data')
+        self.event(mid, 1, epoch='late', text='第二轮不伪造累计时钟。')
+        self.event(mid, 8, 'audio.recording', epoch='late', state='saved', frames_received=32000, audio_end_ms=2300)
+        self.end(mid)
+        raw = self.get(self.base(mid) + '/files/transcript')['content']
+        self.assertIn('00:00:01', raw)
+        self.event(mid, 9, 'audio.recording', state='saved', frames_received=40000, audio_end_ms=4000)
+        self.assertIn('00:00:04', self.get(self.base(mid) + '/transcript')['content'])
+        self.assertTrue(self.make_due(mid))
+        html = self.current(mid).read_text()
+        self.assertIn('第二轮不伪造累计时钟。', html)
+        self.assertNotIn('aria-label="录音相对时间', html)
+        self.assertEqual(self.get(self.base(mid) + '/files/transcript')['content'], raw)
 
     def test_audio_import_produces_ready_in_active_and_never_on_failed_manual_end(self):
         mid = self.new(kind='audio_file')
@@ -210,10 +233,12 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.event(mid, 1, source='file', epoch='import')
         self.finish(mid)
         old = self.current(mid).read_bytes()
+        original = self.folder(mid) / '02-全量转录.md'
+        prior_raw = original.read_bytes()
         self.manual(mid, '附言：原文里说的是 12/120。')
-        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'pending')
-        self.get(self.base(mid) + '/transcript-reading', expected=409)
-        self.wb.publish_due_transcript_readings()
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'ready')
+        self.assertIn('附言：原文里说的是 12/120。', self.get(self.base(mid) + '/files/transcript')['content'])
+        self.assertEqual(original.read_bytes(), prior_raw)
         new = self.current(mid).read_text()
         self.assertNotEqual(new.encode(), old)
         self.assertIn('附言：原文里说的是 12/120。', new)
@@ -260,8 +285,13 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         new = self.current(mid)
         self.assertEqual(new.name, '02-转写阅读版-v2.html')
         self.assertEqual(occupied.read_bytes(), '用户已经有的文件'.encode())
+        index_path = self.root / 'meetings' / self.meeting(mid)['index_path']
+        index_before = index_path.read_bytes()
+        self.assertNotIn('转写阅读版'.encode(), index_before)
         new.write_text('用户在应用外手改')
         self.get(self.base(mid) + '/transcript-reading', expected=409)
+        self.wb.publish_index(mid)
+        self.assertEqual(index_path.read_bytes(), index_before)
         with patch('live.transcript_reading_archive.time.time', return_value=due):
             self.post(self.base(mid) + '/transcript-reading/retry', {})
         self.assertEqual(self.current(mid).name, '02-转写阅读版-v3.html')
@@ -281,6 +311,90 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertTrue(self.make_due(mid))
         self.assertEqual(list(self.folder(mid).glob('*.html')), files)
         self.assertEqual(self.current(mid).stat().st_ino, original_inode)
+
+    def test_interruption_before_cleanup_recovers_only_the_registered_temporary(self):
+        from live.transcript_reading_archive import _discard_stage
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        folder = self.folder(mid)
+
+        def fail_if_written(writer, directory, name):
+            temp = directory / name
+            if temp.is_file() and temp.stat().st_size:
+                raise InterruptedPublication
+            return _discard_stage(writer, directory, name)
+
+        with patch('live.transcript_reading_archive._discard_stage', side_effect=fail_if_written):
+            with self.assertRaises(InterruptedPublication):
+                self.make_due(mid)
+        owned, = folder.glob('.zsjh-reading-*.tmp')
+        self.assertIn('本条是合成文字补充。', owned.read_text())
+        self.assertEqual(owned.stat().st_mode & 0o777, 0o600)
+        public, = folder.glob('*.html')
+        self.assertTrue(public.samefile(owned))
+        unregistered = folder / ('.zsjh-reading-' + '0' * 32 + '.tmp')
+        unregistered.write_text('应保留的非登记合成测试文件')
+        self.wb.recover(publish=False)
+        self.assertTrue(owned.is_file())
+        self.wb.recover()
+        self.assertFalse(owned.exists())
+        self.assertEqual(unregistered.read_text(), '应保留的非登记合成测试文件')
+        inode = public.stat().st_ino
+        self.assertTrue(self.make_due(mid))
+        self.assertEqual(self.current(mid).stat().st_ino, inode)
+
+    def test_new_authoritative_title_fences_old_plan_between_two_commits(self):
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        original = self.wb.store.transaction
+        owner = self.wb.store.authenticate(self.owner['Authorization'].split()[-1])
+        intervened = False
+
+        @contextmanager
+        def between_commits():
+            nonlocal intervened
+            with original() as db:
+                yield db
+            if not intervened:
+                intervened = True
+                self.wb.rename_meeting(owner, mid, '这才是当前标题')
+
+        due = self.meeting(mid)['ended_at'] + 16
+        with patch('live.transcript_reading_archive.time.time', return_value=due):
+            with patch.object(self.wb.store, 'transaction', side_effect=between_commits):
+                self.wb.publish_transcript_reading(mid)
+        self.assertTrue(intervened)
+        self.assertEqual(list(self.folder(mid).glob('*.html')), [])
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'pending')
+        self.assertTrue(self.make_due(mid))
+        self.assertIn('这才是当前标题', self.current(mid).read_text())
+
+    def test_deletion_between_job_commits_does_not_recreate_the_meeting(self):
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        directory = self.folder(mid)
+        original = self.wb.store.transaction
+        intervened = False
+
+        @contextmanager
+        def between_commits():
+            nonlocal intervened
+            with original() as db:
+                yield db
+            if not intervened:
+                intervened = True
+                deleted = self.client.delete(self.base(mid), json={'confirmation': mid}, headers=self.owner)
+                self.assertEqual(deleted.status_code, 200)
+
+        due = self.meeting(mid)['ended_at'] + 16
+        with patch('live.transcript_reading_archive.time.time', return_value=due):
+            with patch.object(self.wb.store, 'transaction', side_effect=between_commits):
+                self.wb.publish_transcript_reading(mid)
+        self.assertTrue(intervened)
+        self.assertFalse(directory.exists())
 
     def test_approved_deletion_removes_current_share_and_fences_old_work(self):
         mid = self.new(kind='audio_file')
@@ -312,6 +426,22 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertTrue(self.current(m).is_file())
         self.assertNotIn('transcript_reading', self.meeting(plain))
 
+    def test_crash_before_original_archive_resumes_only_at_startup_not_close(self):
+        mid = self.new()
+        self.manual(mid)
+        with patch.object(self.wb, 'archive_meeting', side_effect=InterruptedPublication):
+            with self.assertRaises(InterruptedPublication):
+                self.end(mid)
+        self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'pending')
+        self.assertEqual(list(self.folder(mid).glob('02-*')), [])
+        with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('shutdown never publishes')):
+            self.wb.recover(publish=False)
+        self.assertEqual(list(self.folder(mid).glob('02-*')), [])
+        self.wb.recover()
+        self.assertTrue((self.folder(mid) / '02-全量转录.md').is_file())
+        self.assertTrue(self.make_due(mid))
+        self.assertIn('本条是合成文字补充。', self.current(mid).read_text())
+
     def test_no_complete_html_if_original_failed_or_all_rows_absent(self):
         no_text = self.new()
         self.end(no_text)
@@ -325,8 +455,82 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
             self.finish(m)
         self.assertEqual(self.meeting(m)['transcript_reading'], {'state':'save_failed','failure':'original'})
         self.assertEqual(list(self.folder(m).glob('*.html')), [])
-        self.post(self.base(m) + '/transcript-reading/retry', {})
+        with patch.object(self.wb, '_archive_file', side_effect=AssertionError('HTML retry is read-only on originals')):
+            response = self.post(self.base(m) + '/transcript-reading/retry', {})
+        self.assertEqual(response, {'state': 'save_failed', 'failure': 'original'})
+        self.assertEqual(list(self.folder(m).glob('02-全量转录*')), [])
+        self.wb.archive_meeting(m)
         self.assertTrue(self.current(m).is_file())
+
+    def test_unrepresentable_literal_does_not_change_raw_or_offer_disk_retry(self):
+        mid = self.new()
+        self.manual(mid, '原始转写继续保留，这里有\0一个需要更正的合成字符。')
+        self.end(mid)
+        original = self.folder(mid) / '02-全量转录.md'
+        prior = original.read_bytes()
+        self.make_due(mid)
+        self.assertEqual(self.meeting(mid)['transcript_reading'], {'state': 'save_failed', 'failure': 'content'})
+        self.post(self.base(mid) + '/transcript-reading/retry', {}, expected=409)
+        self.assertIn(b'\0', prior)
+        self.assertEqual(original.read_bytes(), prior)
+        self.assertEqual(list(self.folder(mid).glob('*.html')), [])
+
+    def test_shared_directory_registry_withholds_reading_before_opening_original(self):
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        other = self.new('合成重复归档位置')
+        with self.wb.store.transaction() as db:
+            owner = self.wb.store._get(db, 'wb_meeting', mid)
+            duplicate = self.wb.store._get(db, 'wb_meeting', other)
+            duplicate['directory'] = owner['directory']  # An inconsistent folder assignment, not a different source.
+            self.wb._save(db, duplicate)
+        with patch.object(self.wb, '_current_original', side_effect=AssertionError('shared ownership failed first')):
+            self.make_due(mid)
+        self.assertEqual(self.meeting(mid)['transcript_reading'], {'state': 'save_failed', 'failure': 'html'})
+        self.assertEqual(list(self.folder(mid).glob('*.html')), [])
+
+    def test_disconnected_directory_stops_before_reading_original(self):
+        mid = self.new()
+        self.manual(mid)
+        self.end(mid)
+        directory = self.folder(mid)
+        moved = directory.with_name(directory.name + '-moved-for-test')
+        directory.rename(moved)
+        with patch.object(self.wb, '_current_original', side_effect=AssertionError('directory failed before original')):
+            self.make_due(mid)
+        self.assertEqual(self.meeting(mid)['transcript_reading'], {'state': 'save_failed', 'failure': 'html'})
+        self.assertFalse(directory.exists())
+        self.assertEqual(list(moved.glob('*.html')), [])
+
+    def test_rename_prepares_new_html_without_changing_original_heading_or_bytes(self):
+        mid = self.new(kind='audio_file')
+        self.begin_import(mid)
+        self.event(mid, 1, source='file', epoch='import')
+        self.finish(mid)
+        prior = self.current(mid)
+        original = self.folder(mid) / '02-全量转录.md'
+        raw = original.read_bytes()
+        with patch.object(self.wb, '_archive_file', side_effect=AssertionError('rename must not rewrite any raw file')):
+            owner = self.wb.store.authenticate(self.owner['Authorization'].split()[-1])
+            self.wb.rename_meeting(owner, mid, '改名后只刷新可读稿')
+            self.wb.publish_due_transcript_readings()
+        self.assertNotEqual(prior, self.current(mid))
+        self.assertIn('改名后只刷新可读稿', self.current(mid).read_text())
+        self.assertEqual(original.read_bytes(), raw)
+        self.assertEqual(list(self.folder(mid).glob('02-全量转录*.md')), [original])
+
+    def test_an_unlabelled_earlier_block_still_fences_later_clock(self):
+        meeting = {'title':'较晚的时点先入库','created_at':datetime(2026,12,21,12).timestamp()}
+        segments = [{'text':'一段比较长的合成原话。'*16} for _ in range(3)]
+        segments[0]['transcript_disputed'] = True  # Still a proven offset; no clock displayed on its annotation.
+        out = render_reading_html(meeting, segments, version=1, sound_offsets={0:90_000, 1:10_000, 2:95_000})
+        self.assertNotIn('录音相对时间 00:00:10', out)
+        self.assertNotIn('录音相对时间 00:01:30', out)
+        self.assertIn('录音相对时间 00:01:35', out)
+        short = [{'text': f'原话{i}。'} for i in range(4)]
+        out = render_reading_html(meeting, short, version=1, sound_offsets={0:0, 1:2000, 2:1000, 3:3000})
+        self.assertNotIn('class="reading-clock"', out)
 
     def test_time_binding_rejects_other_tracks_and_escaping_is_literal(self):
         job = {'input_kind':'live','recordings':[{'state':'saved','source':'microphone','epoch':'e1',

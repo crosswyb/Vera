@@ -471,6 +471,7 @@ export function App() {
   const [pendingControls, setPendingControls] = useState(new Set<string>())
   const questionRefresh = useRef(new Map<string, QuestionAttempt>())
   const [pendingQuestions, setPendingQuestions] = useState(new Set<string>())
+  const readingActionRef = useRef<object | null>(null)
   const evidenceReadyRef = useRef(false)
   evidenceReadyRef.current = evidenceReady
   const authGeneration = authGenRef.current
@@ -491,6 +492,7 @@ export function App() {
     // A snapshot that began before this local read was denied cannot restore
     // access. The next authorized poll may reopen it; do not retry the action.
     snapshotInFlightRef.current = null
+    readingActionRef.current = null
     evidenceReadyRef.current = false
     setEvidenceReady(false)
     searchSeqRef.current += 1
@@ -1200,7 +1202,10 @@ export function App() {
 
   useLayoutEffect(() => {
     updatePreview(null)
-    return () => { filePreviewRef.current = null }
+    return () => {
+      filePreviewRef.current = null
+      readingActionRef.current = null
+    }
   }, [activeMeetingId, authed, route, meetingTab, fullSearchOpen, updatePreview])
 
   const openFilePreview = async (kind: FilePreview['kind']) => {
@@ -2819,24 +2824,36 @@ export function App() {
                   notify(err instanceof Error ? err.message : '导出转写失败')
                 }
               }}
+              readingEvidenceReady={evidenceReady && !snapshotFailed}
               onTranscriptReading={async (action, expectedName) => {
                 const mid = activeMeetingId
                 const authGeneration = authGenRef.current
-                const isCurrent = () => activeMeetingIdRef.current === mid &&
-                  routeRef.current === 'meeting' && authGenRef.current === authGeneration
-                if (!mid || !isCurrent()) return
+                const request = {}
+                readingActionRef.current = request
+                const isCurrent = () => readingActionRef.current === request &&
+                  activeMeetingIdRef.current === mid && routeRef.current === 'meeting' &&
+                  authGenRef.current === authGeneration
+                if (!mid || !isCurrent() || !evidenceReadyRef.current) return
                 const path = `/live/v2/meetings/${encodeURIComponent(mid)}/transcript-reading`
+                const retire = () => {
+                  denyEvidenceAccess()
+                  updatePreview(null)
+                }
+                const onAccessDenied = () => { if (isCurrent()) retire() }
                 try {
                   if (action === 'retry') {
-                    const result = await api<TranscriptReading>(`${path}/retry`, { method: 'POST', body: {}, isCurrent })
+                    const result = await api<TranscriptReading>(`${path}/retry`, {
+                      method: 'POST', body: {}, isCurrent, onAccessDenied,
+                    })
                     if (!isCurrent()) return
-                    if (result.state === 'save_failed') notify('阅读版仍未保存，请检查本机会议文件夹。')
+                    if (result.state === 'save_failed') notify(result.failure === 'original'
+                      ? '请先完成原始转写归档，再保存阅读版。' : '阅读版仍未保存，请检查本机会议文件夹。')
                     else if (result.state === 'ready') notify('已保存转写阅读版。')
                     await loadSnapshot(mid, false)
                     return
                   }
-                  const result = await api<TranscriptReading>(path, { fresh: true, isCurrent })
-                  if (!isCurrent()) return
+                  const result = await api<TranscriptReading>(path, { fresh: true, isCurrent, onAccessDenied })
+                  if (!isCurrent() || !evidenceReadyRef.current) return
                   if (result.state !== 'ready' || result.filename !== expectedName) {
                     await loadSnapshot(mid, false)
                     if (isCurrent()) notify('阅读版已更新，请再打开一次。')
@@ -2846,7 +2863,14 @@ export function App() {
                 } catch (error) {
                   if (!isCurrent()) return
                   notify(error instanceof Error ? error.message : '无法读取阅读版。')
-                  if (error instanceof ApiError && error.details.code === 'reading_file_changed') return 'file_changed'
+                  if (error instanceof ApiError && [401, 403, 404, 409].includes(error.status)) {
+                    retire()
+                    // Only a new authorized snapshot may enable the UI. The old
+                    // response is retired and the reading action is never replayed.
+                    void loadSnapshot(mid, true)
+                    if (error.details.code === 'reading_file_changed') return 'file_changed'
+                    return
+                  }
                   await loadSnapshot(mid, false)
                 }
               }}
