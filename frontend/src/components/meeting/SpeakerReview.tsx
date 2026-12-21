@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import { SpeakerMeetingScope } from './SpeakerMeetingScope'
 import { SpeakerPersonEvidence } from './SpeakerPersonEvidence'
 import { SpeakerEnrollment } from './SpeakerEnrollment'
 import { ApiError } from '../../lib/api'
@@ -228,6 +229,7 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
         <ol className="my-1 max-h-32 overflow-y-auto">{chosen.map(s => <li key={s.segment_id} className="break-words">
           {intervalText(s)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {s.text}</li>)}</ol>
         <button className={button} onClick={() => change(false)}>确认更改这 {chosen.length} 段</button></div>}
+      {profilesAvailable && !ended && <SpeakerMeetingScope key={view.authorization_version} api={api} meetingId={meetingId} current={permissionCurrent}/>}
       {profilesAvailable && <SpeakerEnrollment key={JSON.stringify([view.authorization_version, view.items.map(i=>[i.segment_id,i.revision,i.state,i.attribution_version])])} api={api} meetingId={meetingId} grant={view.authorization_version} current={permissionCurrent} sources={rows.flatMap((s,i)=>{const item=view.items[i];return item&&item.state==='confirmed'&&isEditable(item)?[{item,text:s.text}]:[]})}/>}
       {undoId && <button className={button} onClick={() => change(true)}>撤销上一次标注</button>}
     </fieldset>}

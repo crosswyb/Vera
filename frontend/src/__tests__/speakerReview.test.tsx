@@ -234,3 +234,14 @@ it('rejects an unexpected cross-meeting result and never requests historical or 
   await screen.findByText(/版本、授权或原话已变/);expect(screen.queryByText(/不显示别场原话/)).toBeNull()
   expect(api).toHaveBeenCalledTimes(1);expect(api.mock.calls[0][1].body).toEqual({exact_name:'合成乙'})
 })
+
+import { SpeakerMeetingScope } from '../components/meeting/SpeakerMeetingScope'
+it('requires independently scoped meeting authorization and never presents matching as active',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({version:4,scope:'recorded',available:false,may_enable:false})
+    .mockResolvedValueOnce({scope:'off',version:5,available:false})
+    .mockResolvedValueOnce({version:5,scope:'off',available:false,may_enable:true})
+  render(<SpeakerMeetingScope api={api as LocalApi} meetingId="m" current={()=>true}/>)
+  expect(api).not.toHaveBeenCalled();click('核对本场使用档案的授权');await screen.findByText(/已登记。当前不执行声音比对/)
+  click('撤回本场授权…');expect(api).toHaveBeenCalledTimes(1);click('确认撤回本场范围');await screen.findByText(/未登记。当前不执行声音比对/)
+  expect(api.mock.calls[1][1].body).toEqual({enabled:false,expected_version:4})
+})
