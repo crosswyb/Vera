@@ -29,6 +29,10 @@ class SpeakerViewStatus:
         self.wb, self.key, self.now = wb, secrets.token_bytes(32), time.time
 
     def stamp(self, db, actor):
+        # Reject old/copy/restored SQLite before inspecting or releasing a view permission.
+        # This is a boolean freshness fence, not material for a project-scoped stamp.
+        from live.speaker_restore_fence import require_current_speaker_state
+        require_current_speaker_state(self.wb.store, db)
         member = _get(db, "member", actor["id"])
         require(actor.get("role") == "owner" and member and member.get("enabled")
                 and member.get("role") == "owner" and member["project_id"] == actor.get("project_id"), UNAVAILABLE, 404)
