@@ -500,3 +500,69 @@ class AttributionTest(unittest.TestCase):
         self.assertEqual(list(named.path.iterdir()),[])
         self.assertFalse(self.call(route)["ready"])
         self.assertTrue(anonymous.is_file())
+
+    def test_incomplete_tail_cannot_be_turned_into_an_early_name(self):
+        self.enable()
+        self.start()
+        lease=self.session()["lease"]
+        ref,_=self.event(end=10_000)
+        self.window(lease,end=8_600)
+        awaiting=self.view(ref)["items"][0]
+        self.assertEqual(awaiting["state"],"unresolved")
+        self.assertEqual(awaiting["basis_state"],"awaiting_coverage")
+        self.assertNotIn("group",awaiting)
+        self.preview([ref],label="不能提前确认",status=409)
+        self.window(lease,n=2,start=8_600,end=10_000)
+        self.assertEqual(self.view(ref)["items"][0]["state"],"anonymous")
+        self.apply(self.preview([ref],label="完整覆盖后的称呼"),"full-coverage-00001")
+        self.assertEqual(self.view(ref)["items"][0]["state"],"confirmed")
+
+    def test_short_second_speaker_still_blocks_whole_utterance_confirmation(self):
+        self.enable()
+        self.start()
+        lease=self.session()["lease"]
+        ref,_=self.event(end=10_000)
+        self.window(lease,end=8_600)
+        self.preview([ref],label="不能提前确认",status=409)
+        self.window(lease,n=2,start=8_600,end=10_000,ranges=[
+            {"quality":"speech","start_ms":8_600,"end_ms":10_000,"anonymous_group":"g2"}])
+        self.assertEqual(self.view(ref)["items"][0]["state"],"multiple")
+        self.preview([ref],label="不能替两个人署名",status=409)
+
+    def test_only_explicit_verified_silence_closes_the_gap(self):
+        self.enable()
+        self.start()
+        lease=self.session()["lease"]
+        ref,_=self.event(end=10_000)
+        self.window(lease,end=10_000,ranges=[
+            {"quality":"speech","start_ms":0,"end_ms":7_500,"anonymous_group":"g1"},
+            {"quality":"silence","start_ms":7_500,"end_ms":10_000},
+        ])
+        self.assertEqual(self.view(ref)["items"][0]["state"],"anonymous")
+        unknown,_=self.event(seq=2,start=10_000,end=20_000,sid="has-hole")
+        self.window(lease,n=2,start=10_000,end=20_000,ranges=[
+            {"quality":"speech","start_ms":10_000,"end_ms":18_600,"anonymous_group":"g1"}])
+        # The window envelope reaches the end but its time analysis doesn't.
+        self.assertEqual(self.view(unknown)["items"][0]["basis_state"],"awaiting_coverage")
+        self.preview([unknown],label="覆盖不够",status=409)
+
+    def test_late_trusted_audio_gap_invalidates_label_as_evidence_without_erasing_original(self):
+        self.enable()
+        self.start()
+        lease=self.session()["lease"]
+        ref,_=self.event(end=10_000)
+        self.window(lease,end=10_000)
+        self.apply(self.preview([ref],label="已锁称呼"),"confirmed-before-gap1")
+        self.assertEqual(self.view(ref)["items"][0]["state"],"confirmed")
+        before=self.call(self.base+"/transcript")
+        gap={**self.scope(),"seq":2,"meeting_id":self.mid,
+             "type":"audio.gap","occurred_at":"2026-12-21T09:00:01Z","audio_start_ms":8_600,"audio_end_ms":10_000,
+             "code":"capture_interrupted"}
+        gap.pop("authorization_version")
+        self.call("/internal"+self.base+"/audio-events",gap,headers=self.agent)
+        revised=self.view(ref)["items"][0]
+        self.assertEqual(revised["state"],"unresolved")
+        self.assertTrue(revised["review_required"])
+        self.assertNotIn("display_name",revised)
+        self.preview([ref],label="不能作为新证据",status=409)
+        self.assertEqual(self.call(self.base+"/transcript"),before)

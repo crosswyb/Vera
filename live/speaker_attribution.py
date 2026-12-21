@@ -53,7 +53,7 @@ class NativeAttributionScope(Contract):
 class StableInterval(Contract):
     start_ms: int = Field(ge=0, lt=MAX_CAPTURE_MS)
     end_ms: int = Field(gt=0, le=MAX_CAPTURE_MS)
-    quality: Literal["speech", "overlap", "gap", "echo", "unconfirmed"]
+    quality: Literal["speech", "silence", "overlap", "gap", "echo", "unconfirmed"]
     anonymous_group: str | None = Field(default=None, pattern=r"^g[1-9][0-9]{0,3}$")
 
     @model_validator(mode="after")
@@ -339,12 +339,14 @@ class SpeakerAttribution:
             item = items[ref.segment_id, ref.revision]
             label = self._label(db, meeting, ref)
             item["attribution_version"] = label["version"] if label else 0
-            if (label and label["revision"] == ref.revision and label["authorization_version"] == grant["version"]
-                    and item["state"] == "anonymous"):
-                if label["manual_group"]:
-                    item["manual_group"] = label["manual_group"]
-                if label.get("display_name") is not None:
-                    item.update(state="confirmed", display_name=label["display_name"])
+            if label and label["revision"] == ref.revision and label["authorization_version"] == grant["version"]:
+                if item["state"] == "anonymous" and label.get("acoustic_basis") == self._acoustic_basis(item):
+                    if label["manual_group"]:
+                        item["manual_group"] = label["manual_group"]
+                    if label.get("display_name") is not None:
+                        item.update(state="confirmed", display_name=label["display_name"])
+                elif label.get("manual_group") or label.get("display_name") is not None:
+                    item["review_required"] = True  # no name from an invalidated or incomplete basis
             result["items"].append(item)
         return result
 
@@ -412,10 +414,14 @@ class SpeakerAttribution:
         })
         return result
 
-    def _write_attribution(self, db, meeting, grant, ref, before, *, display_name, manual_group):
+    @staticmethod
+    def _acoustic_basis(item):
+        return [item.get("epoch"), item.get("source"), item.get("group")]
+
+    def _write_attribution(self, db, meeting, grant, ref, before, *, display_name, manual_group, basis):
         updated = {"project_id": meeting["project_id"], "revision": ref.revision,
                    "authorization_version": grant["version"], "version": (before or {}).get("version", 0) + 1,
-                   "display_name": display_name, "manual_group": manual_group}
+                   "display_name": display_name, "manual_group": manual_group, "acoustic_basis": self._acoustic_basis(basis)}
         self.wb.store._put(db, SPEAKER_LABEL, meeting["id"] + ":" + ref.segment_id, updated)
         return updated
 
@@ -443,7 +449,7 @@ class SpeakerAttribution:
                     display_name = None
                 applied_group = group or item.get("manual_group")
                 updates.append(self._write_attribution(db, meeting, grant, ref, prior,
-                                                       display_name=display_name, manual_group=applied_group))
+                                                       display_name=display_name, manual_group=applied_group, basis=item))
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (SPEAKER_PREVIEW, mid + ":" + application.preview_id))
             return self._save_operation(db, actor, meeting, grant, application.operation_id, request,
                                         change.refs, before, updates)
@@ -464,13 +470,14 @@ class SpeakerAttribution:
                     "所选原话已有后续标注，不能覆盖更新", 409)
             current = [self._label(db, meeting, ref) for ref in refs]
             updates = []
-            for ref, old, row in zip(refs, prior["prior"], current):
+            for ref, old, row, item in zip(refs, prior["prior"], current, basis):
                 old = old or {}
                 # Only restore a label from this exact still-authorized source.
-                old_is_current = old.get("revision") == ref.revision and old.get("authorization_version") == grant["version"]
+                old_is_current = (old.get("revision") == ref.revision and old.get("authorization_version") == grant["version"]
+                                  and old.get("acoustic_basis") == self._acoustic_basis(item))
                 updates.append(self._write_attribution(db, meeting, grant, ref, row,
                     display_name=old.get("display_name") if old_is_current else None,
-                    manual_group=old.get("manual_group") if old_is_current else None))
+                    manual_group=old.get("manual_group") if old_is_current else None, basis=item))
             return self._save_operation(db, actor, meeting, grant, operation.operation_id, request, refs, current, updates)
 
 
@@ -483,7 +490,7 @@ def _display(segment, windows, gaps):
         if type(left) is not int or type(right) is not int or (left < end and start < right):
             return {"state": "unresolved"}
     unreliable = False
-    groups, clipped = set(), []
+    groups, analyzed = set(), []
     for window in windows:
         if window["stream_id"] != segment["stream_id"]:
             continue
@@ -493,21 +500,37 @@ def _display(segment, windows, gaps):
             left, right = max(part["start_ms"], start), min(part["end_ms"], end)
             if left >= right:
                 continue
-            if part["quality"] == "overlap":
+            quality = part["quality"]
+            if quality == "overlap":
                 return {"state": "multiple"}
-            if part["quality"] != "speech":
+            if quality not in {"speech","silence"}:
                 unreliable = True
                 continue
-            groups.add(part["anonymous_group"])
-            clipped.append((left, right))
-    # A dominant speaker is not enough if there is credible turn-taking.
+            if quality == "speech":
+                groups.add(part["anonymous_group"])
+            analyzed.append((left,right,quality))
+    # Credible turn-taking excludes a whole-utterance name even if it occupies
+    # only the final fraction; an unknown or unreceived tail isn't silence.
     if len(groups) > 1:
         return {"state": "multiple"}
-    covered, prior = 0, start
-    for left, right in sorted(clipped):
-        covered += max(0, right - max(prior, left))
-        prior = max(prior, right)
-    if not unreliable and len(groups) == 1 and covered * 100 >= (end - start) * 85:
+    if unreliable:
+        return {"state": "unresolved"}
+    seen_until = start
+    by_quality = {"speech":start,"silence":start}
+    awaiting = False
+    for left,right,quality in sorted(analyzed):
+        other = "silence" if quality=="speech" else "speech"
+        if by_quality[other] > left:
+            return {"state": "unresolved"}  # conflicting analyzed time
+        awaiting |= left > seen_until
+        seen_until = max(seen_until,right)
+        by_quality[quality] = max(by_quality[quality],right)
+    if awaiting or seen_until < end:
+        return {"state": "unresolved","basis_state":"awaiting_coverage"}
+    # Only verified silence is excluded from the voiced denominator. With no
+    # unresolved evidence and exactly one group, all effective speech belongs
+    # to that group; silence alone cannot establish a speaker.
+    if len(groups) == 1:
         return {"state": "anonymous", "group": next(iter(groups))}
     return {"state": "unresolved"}
 
