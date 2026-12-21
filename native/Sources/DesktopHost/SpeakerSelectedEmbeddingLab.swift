@@ -120,8 +120,19 @@ enum SpeakerSelectedEmbeddingLab {
 
     static func withSealedTemplate(for source:ApprovedSource, graphs:URL, current:() -> Bool,
                                    store: (Data) throws -> Void) throws {
+        try withNativeFeatures(for:source,graphs:graphs,current:current) { values,_ in
+            try values.withUnsafeBytes { try store(Data($0)) }
+        }
+    }
+
+    /// Used for native-only enrollment and the synthetic match rehearsal. The
+    /// authorized interval and actual decoded clock are kept separate; repeating
+    /// an approved short cut to feed CoreML does not create more evidence turns.
+    static func withNativeFeatures(for source:ApprovedSource,graphs:URL,current:() -> Bool,
+                                   use: ([Float],SpeakerSealedTrackAudio.VerifiedCut) throws -> Void) throws {
         guard current() else { throw Failure.sourceUnavailable }
-        let pcm = try selectedAudio(source,current:current).pcm
+        let cut = try selectedAudio(source,current:current)
+        let pcm = cut.pcm
         // CoreML can create runtime metadata inside a compiled bundle. Only
         // this fresh disposable private worker copy may see those writes.
         var temp = Array("/private/tmp/vera-speaker-selected-model-XXXXXX".utf8CString)
@@ -160,7 +171,7 @@ enum SpeakerSelectedEmbeddingLab {
         guard feature.count == 256, current() else { throw Failure.encoderUnavailable }
         let values = (0..<256).map { feature[$0].floatValue }
         guard values.allSatisfy(\.isFinite), values.contains(where:{ $0 != 0 }) else { throw Failure.encoderUnavailable }
-        try values.withUnsafeBytes { try store(Data($0)) }
+        try use(values,cut)
     }
 }
 #endif

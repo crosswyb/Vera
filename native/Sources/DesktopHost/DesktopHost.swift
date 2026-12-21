@@ -1047,7 +1047,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
                 if let vaultInput, let token = speakerQAVaultToken {
                     do {
-                        try vaultInput.fileHandleForWriting.write(contentsOf:Data((token + "\n").utf8))
+                        #if VERA_SPEAKER_MATCH_QA
+                        let request = token + "\nmatch-qa-v1\n"
+                        #else
+                        let request = token + "\n"
+                        #endif
+                        try vaultInput.fileHandleForWriting.write(contentsOf:Data(request.utf8))
                         try vaultInput.fileHandleForWriting.close()
                     } catch {
                         try? vaultInput.fileHandleForWriting.close()

@@ -180,6 +180,14 @@ actor SpeakerQAVaultCoordinator {
                     do { try await run(item,scope:scope) }
                     catch { if Task.isCancelled { return } }
                 }
+                #if VERA_SPEAKER_MATCH_QA
+                // Cleanup always takes priority over the optional synthetic
+                // comparison lane. Do not block AppKit or run two vault jobs.
+                for task in try await bridge.pendingMatches().prefix(2) {
+                    do { try await match(task,queue:queue,scope:scope) }
+                    catch { if Task.isCancelled { return } }
+                }
+                #endif
             } catch {
                 if Task.isCancelled { return }
             }
@@ -187,4 +195,115 @@ actor SpeakerQAVaultCoordinator {
         }
     }
 }
+
+#if VERA_SPEAKER_MATCH_QA
+extension SpeakerQAVaultCoordinator {
+    private func match(_ task:String, queue:SpeakerVaultLabBridge.Queue, scope:SpeakerVaultScope) async throws {
+        let began = ContinuousClock.now
+        let lease = try await bridge.claimMatch(task)
+        guard lease.projectID == queue.projectID, lease.ownerID == queue.ownerID else {
+            throw SpeakerVaultError.unauthorized
+        }
+        let dateLimit = Date(timeIntervalSince1970:lease.authorizationExpiresAt)
+        var deadline = began + .seconds(lease.ttlSeconds)
+        func live() -> Bool {
+            !Task.isCancelled && ContinuousClock.now < deadline && Date() < dateLimit
+        }
+        func recheck() async throws {
+            guard live() else { throw SpeakerVaultError.unauthorized }
+            let from = ContinuousClock.now
+            let check = try await bridge.claimMatch(task,previous:lease)
+            deadline = min(deadline,from + .seconds(check.ttlSeconds))
+            guard live() else { throw SpeakerVaultError.unauthorized }
+        }
+        var suggestion: String?
+        do {
+            // Only authorized, archived, single microphone-source laboratory
+            // signals. Existing storage permission cannot manufacture a match.
+            guard lease.source.scope[1] == "microphone", !lease.templates.isEmpty else {
+                throw SpeakerVaultError.unauthorized
+            }
+            let source = try selected(lease.source,scope:scope)
+            let repeated = source.modelGeneration == SpeakerSelectedEmbeddingLab.archiveRepeatedGeneration
+            let encoder = SpeakerMatcher.qaArchiveEncoder(repeated:repeated)
+            guard encoder.generation == source.modelGeneration,
+                  lease.templates.allSatisfy({ $0.repeated == repeated && $0.sampleVersion > 0
+                         && $0.grantVersion > 0 && $0.expiresAt.isFinite && Date(timeIntervalSince1970:$0.expiresAt) > Date() }) else {
+                throw SpeakerVaultError.unauthorized
+            }
+            let samples: [SpeakerMatcher.Sample] = try lease.templates.map { item in
+                let profile = try SpeakerVaultLabBridge.opaqueID(item.profileID)
+                let sample = try SpeakerVaultLabBridge.opaqueID(item.sampleID)
+                let ref = SpeakerSampleVersion(scope:scope,profile:profile,source:sample,
+                                                modelGeneration:encoder.generation,version:item.sampleVersion)
+                return .init(ref:ref,enrollment:.authorized(grantVersion:item.grantVersion),
+                             encoder:encoder,scene:.roomMic,expires:Date(timeIntervalSince1970:item.expiresAt))
+            }
+            try await recheck()
+            var query: [Float] = []
+            var clock: (Range<UInt64>,UInt64,UInt64)?
+            try SpeakerSelectedEmbeddingLab.withNativeFeatures(for:source,graphs:graphs,current:live) { vector,cut in
+                guard let mono = cut.pcm.floatChannelData?[0] else { throw SpeakerVaultError.unavailable }
+                // Fixed conservative digitized-signal gate for this QA fixture
+                // only. It cannot distinguish a human, overlap, or silence in
+                // field data, and does not extend an authorized window.
+                let count = Int(cut.pcm.frameLength)
+                let active = stride(from:0,to:count,by:160).reduce(0) { frames, start in
+                    let end = min(start + 160,count)
+                    let rms2 = (start..<end).reduce(0.0) { sum,idx in
+                        let value = Double(mono[idx])
+                        return sum + value * value
+                    } / Double(end - start)
+                    return frames + (rms2.isFinite && rms2 >= 0.000081 ? end - start : 0)
+                }
+                let limited = min(cut.inputFrames.upperBound - cut.inputFrames.lowerBound,
+                                  UInt64(active) * cut.inputRate / 16000)
+                guard limited >= 2 * cut.inputRate else { throw SpeakerVaultError.unavailable }
+                clock = (cut.inputFrames,cut.inputRate,limited)
+                query = vector
+            }
+            guard let (range,rate,voiced) = clock,
+                  let library = UInt64(lease.libraryVersion.prefix(16),radix:16), library > 0 else {
+                throw SpeakerVaultError.unavailable
+            }
+            try await recheck()
+            try validateRoot(create:false)
+            let grantID = Self.identifier(["qa-match-purpose",queue.projectID,queue.ownerID,lease.source.meetingID,task,
+                                          String(lease.source.grant),String(lease.matchVersion)])
+            let lineage = Self.identifier(["qa-match-turn",lease.source.meetingID,lease.streamID,lease.source.segmentID])
+            let auth = SpeakerMatcher.Scope(vault:scope,meeting:lease.source.meetingID,stream:lease.streamID,
+                epoch:lease.source.scope[0],track:.microphone,grantID:grantID,grantVersion:lease.matchVersion,
+                sourceRate:Int(rate),allowedFrames:range)
+            let ticket = SpeakerMatcher.Ticket(scope:auth,lineage:lineage,evidenceVersion:lease.source.revision,
+                libraryVersion:library,encoder:encoder,scene:.roomMic)
+            let status = SpeakerMatcher.Snapshot(ticket:ticket,recognitionAllowed:true,leaseEnd:deadline,
+                                                grantEnd:dateLimit,samples:samples)
+            let refs = samples.map(\.ref)
+            let vault = try SpeakerVault(parent:root,scope:scope,mode:.use,keys:keys,ownerSessionActive:live) { ref,op in
+                op == .read && refs.contains(ref) && live()
+            }
+            let window = SpeakerMatcher.Window(ticket:ticket,turn:lineage,frames:range,voicedFrames:voiced,
+                                               quality:.cleanSingleVoice,embedding:query)
+            let result = SpeakerMatcher.qaArchive(repeated:repeated).decide(ticket,windows:[window],
+                        current:{ live() ? status : nil },read: { ref in
+                guard live(), let sealed = try? vault.read(ref), sealed.count == encoder.dimension * MemoryLayout<Float>.size else {
+                    return nil
+                }
+                return sealed.withUnsafeBytes { bytes in
+                    (0..<encoder.dimension).map { bytes.loadUnaligned(fromByteOffset:$0*MemoryLayout<Float>.size,as:Float.self) }
+                }
+            })
+            if case .suggestion(let id) = result {
+                suggestion = id.uuidString.replacingOccurrences(of:"-",with:"").lowercased()
+            }
+            // An automatic/native-conflict result cannot be projected through
+            // this contract. Suggestions remain opaque and do not update names.
+        } catch {
+            suggestion = nil
+        }
+        try await recheck()
+        try await bridge.completeMatch(task,claim:lease,profile:suggestion)
+    }
+}
+#endif
 #endif

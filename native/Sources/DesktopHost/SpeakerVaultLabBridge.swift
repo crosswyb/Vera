@@ -9,7 +9,7 @@ final class SpeakerVaultLabBridge {
     enum Failure: Error {
         case invalid, http(Int), inactive
     }
-    struct Source: Decodable {
+    struct Source: Decodable, Equatable {
         let meetingID: String
         let segmentID: String
         let revision: UInt64
@@ -121,8 +121,8 @@ final class SpeakerVaultLabBridge {
         return uuid
     }
 
-    private func request<R:Decodable>(_ path:String, body:Data? = nil) async throws -> R {
-        let url = URL(string:"http://127.0.0.1:\(port)/internal/live/v2/speaker-profiles/\(path)")!
+    private func request<R:Decodable>(_ path:String, body:Data? = nil, resource:String = "speaker-profiles") async throws -> R {
+        let url = URL(string:"http://127.0.0.1:\(port)/internal/live/v2/\(resource)/\(path)")!
         var request = URLRequest(url:url)
         request.setValue("Bearer " + agent,forHTTPHeaderField:"Authorization")
         request.setValue(token,forHTTPHeaderField:"X-Vera-Speaker-Vault-Token")
@@ -244,4 +244,103 @@ final class SpeakerVaultLabBridge {
         return removed.state
     }
 }
+
+#if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA
+extension SpeakerVaultLabBridge {
+    struct MatchTemplate: Decodable, Equatable {
+        let profileID: String
+        let sampleID: String
+        let sampleVersion: UInt64
+        let grantVersion: UInt64
+        let expiresAt: Double
+        let repeated: Bool
+        private enum CodingKeys: String, CodingKey {
+            case profileID = "profile_id", sampleID = "sample_id", sampleVersion = "sample_version"
+            case grantVersion = "grant_version", expiresAt = "expires_at", repeated
+        }
+    }
+    struct MatchClaim: Decodable {
+        let lease: String
+        let ttlSeconds: Double
+        let projectID: String
+        let ownerID: String
+        let libraryVersion: String
+        let matchVersion: UInt64
+        let streamID: String
+        let authorizationExpiresAt: Double
+        let source: Source
+        let templates: [MatchTemplate]
+        private enum CodingKeys: String, CodingKey {
+            case lease, source, templates, ttlSeconds = "ttl_seconds", projectID = "project_id", ownerID = "owner_id"
+            case libraryVersion = "library_version", matchVersion = "match_version"
+            case streamID = "stream_id", authorizationExpiresAt = "authorization_expires_at"
+        }
+        func pinned(to earlier: Self) -> Bool {
+            lease == earlier.lease && projectID == earlier.projectID && ownerID == earlier.ownerID
+                && libraryVersion == earlier.libraryVersion && matchVersion == earlier.matchVersion && streamID == earlier.streamID
+                && authorizationExpiresAt == earlier.authorizationExpiresAt && source == earlier.source
+                && templates == earlier.templates
+        }
+    }
+    private struct TaskRef: Decodable {
+        let taskID: String
+        private enum CodingKeys: String, CodingKey { case taskID = "task_id" }
+    }
+    private struct MatchQueue: Decodable { let items: [TaskRef] }
+    private struct MatchReport: Encodable {
+        let lease: String
+        let state: String?
+        let profileID: String?
+        enum CodingKeys: String, CodingKey {
+            case lease, state, profileID = "profile_id"
+        }
+        func encode(to encoder: Encoder) throws {
+            var values = encoder.container(keyedBy:CodingKeys.self)
+            try values.encode(lease,forKey:.lease)
+            if let state {
+                try values.encode(state,forKey:.state)
+                if let profileID { try values.encode(profileID,forKey:.profileID) }
+                else { try values.encodeNil(forKey:.profileID) }
+            }
+        }
+    }
+    private struct MatchStatus: Decodable { let state: String }
+
+    func pendingMatches() async throws -> [String] {
+        let queue: MatchQueue = try await request("pending",resource:"speaker-match")
+        let ids = queue.items.map(\.taskID)
+        guard ids.count <= 20, Set(ids).count == ids.count else { throw Failure.invalid }
+        for id in ids { _ = try Self.opaqueID(id) }
+        return ids
+    }
+    func claimMatch(_ task:String, previous: MatchClaim? = nil) async throws -> MatchClaim {
+        _ = try Self.opaqueID(task)
+        let phase = previous == nil ? "claim" : "current"
+        let body: Data
+        if let previous {
+            body = try JSONEncoder().encode(MatchReport(lease:previous.lease,state:nil,profileID:nil))
+        } else { body = Data("{}".utf8) }
+        let reply: MatchClaim = try await request("\(task)/\(phase)",body:body,resource:"speaker-match")
+        guard reply.lease.utf8.count == 43, reply.lease.utf8.allSatisfy({
+                  (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+              }), reply.ttlSeconds.isFinite, reply.ttlSeconds > 0, reply.ttlSeconds <= 60,
+              (1...128).contains(reply.streamID.utf8.count), reply.matchVersion > 0,
+              reply.libraryVersion.utf8.count == 64,
+              reply.libraryVersion.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              reply.authorizationExpiresAt.isFinite && reply.authorizationExpiresAt > Date().timeIntervalSince1970,
+              reply.source.valid, reply.templates.count <= 40,
+              Set(reply.templates.map(\.sampleID)).count == reply.templates.count,
+              previous.map({reply.pinned(to:$0)}) ?? true else { throw Failure.invalid }
+        return reply
+    }
+    func completeMatch(_ task:String, claim:MatchClaim, profile:String?) async throws {
+        _ = try Self.opaqueID(task)
+        if let profile { _ = try Self.opaqueID(profile) }
+        let state = profile == nil ? "unknown" : "suggested"
+        let body = try JSONEncoder().encode(MatchReport(lease:claim.lease,state:state,profileID:profile))
+        let reply: MatchStatus = try await request("\(task)/complete",body:body,resource:"speaker-match")
+        guard reply.state == state || (profile != nil && reply.state == "unknown") else { throw Failure.inactive }
+    }
+}
+#endif
 #endif
