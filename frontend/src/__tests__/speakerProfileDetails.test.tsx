@@ -34,3 +34,12 @@ it('declines malformed details, never shows a stale historical purpose or identi
  await waitFor(()=>expect(screen.getByText(/无法核对身份或来源/)).toBeVisible())
  expect(screen.queryByText(/所有者手工填写/)).toBeNull();expect(screen.queryByRole('button',{name:'定位到已授权原话'})).toBeNull()
 })
+
+it('withdraws one sample via its server version; shows partial inventory honestly',async()=>{
+ const api=vi.fn().mockResolvedValueOnce({...valid,sources_partial:true}).mockResolvedValueOnce({sample_id:'a',sample_version:2,state:'cleanup_pending'})
+   .mockResolvedValueOnce({...valid,sources:[{...valid.sources[1],state:'cleanup_pending'}]})
+ render(<SpeakerProfileDetails api={api as LocalApi} id={id} current={()=>true}/>);click('核对身份和样本来源');await screen.findByText(/前 20 项/)
+ click('撤回样本 1…');expect(api).toHaveBeenCalledTimes(1);click('确认撤回这个样本');await screen.findByText(/已收到撤回所选样本/)
+ expect(api.mock.calls[1][0]).toBe('/live/v2/speaker-profiles/samples/a/remove');expect(api.mock.calls[1][1].body).toEqual({expected_sample_version:1})
+ expect(screen.queryByRole('button',{name:'定位到已授权原话'})).toBeNull()
+})
