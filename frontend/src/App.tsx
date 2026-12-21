@@ -2856,7 +2856,11 @@ export function App() {
                   }
                   const result = await api<TranscriptReading>(path, { fresh: true, isCurrent, onAccessDenied })
                   if (!isCurrent() || !evidenceReadyRef.current) return
-                  if (result.state !== 'ready' || result.filename !== expectedName) {
+                  const latestMeeting = snapshotRef.current?.meeting
+                  const latestReading = latestMeeting?.transcript_reading
+                  if (result.state !== 'ready' || result.filename !== expectedName || latestMeeting?.id !== mid ||
+                      latestReading?.state !== 'ready' || latestReading.version !== result.version ||
+                      latestReading.filename !== result.filename) {
                     await loadSnapshot(mid, false)
                     if (isCurrent()) notify('阅读版已更新，请再打开一次。')
                     return

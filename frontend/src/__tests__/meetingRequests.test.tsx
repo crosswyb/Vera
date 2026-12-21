@@ -845,6 +845,22 @@ describe('HTML reading file authority', () => {
     ])
   })
 
+  it.each([{ state: 'pending' }, { state: 'ready', filename: '02-转写阅读版-v3.html', version: 3, segment_count: 77 }] as const)(
+    'retires an older successful verification when a current poll says $state', async revised => {
+      const postMessage = vi.fn()
+      vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
+      vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
+      const read = deferred()
+      const { refreshes } = mount(Promise.resolve(Response.json(previous)), read, '/transcript-reading')
+      fireEvent.click(await screen.findByRole('button', { name: '在 Finder 打开本场文件夹' }))
+      dirty()
+      await waitFor(() => expect(refreshes).toHaveLength(1))
+      await refreshes[0].send(readingSnapshot(revised))
+      await read.send(reading)
+      expect(postMessage.mock.calls.some(([message]) => message.action === 'openOutput')).toBe(false)
+    },
+  )
+
   it('never opens Finder from a successful response started before leaving and returning to the same meeting', async () => {
     const postMessage = vi.fn()
     vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })

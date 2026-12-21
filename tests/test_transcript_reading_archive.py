@@ -321,7 +321,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         folder = self.folder(mid)
 
         def fail_if_written(writer, directory, name):
-            temp = directory / name
+            temp = directory.path / name
             if temp.is_file() and temp.stat().st_size:
                 raise InterruptedPublication
             return _discard_stage(writer, directory, name)

@@ -4,6 +4,7 @@ import hashlib
 import os
 import re
 import sqlite3
+import stat
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -78,7 +79,10 @@ class ArtifactWriter:
             db = self._conn()
             db.execute("INSERT INTO temporary_files VALUES(?,?,?)", (str(Path(path).relative_to(self.root)), stat.st_dev, stat.st_ino))
 
-    def clean_temporaries(self, directory, only=None, *, durable_unlink=False):
+    def clean_temporaries(self, directory, only=None, *, durable_unlink=False, directory_fd=None):
+        if directory_fd is not None:
+            require(only is not None and str(Path(only).parent) == directory,
+                    "已核定的目录只接受确切暂存文件", 409)
         removed = 0
         with self._registry_lock:
             db = self._conn()
@@ -94,10 +98,23 @@ class ArtifactWriter:
                         continue
                     if only is not None and relative != only:
                         continue
+                    if directory_fd is not None:
+                        name = Path(relative).name
+                        try:
+                            info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+                        except FileNotFoundError:
+                            info = None
+                        if info is not None and stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (device, inode):
+                            os.unlink(name, dir_fd=directory_fd)
+                            removed += 1
+                        if durable_unlink:
+                            os.fsync(directory_fd)
+                        db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+                        continue
                     path = self.path(relative)
                     if path.exists():
-                        stat = path.stat()
-                        if not path.is_file() or (stat.st_dev, stat.st_ino) != (device, inode):
+                        info = path.stat()
+                        if not path.is_file() or (info.st_dev, info.st_ino) != (device, inode):
                             # Relinquish ownership without retaining expired meeting
                             # metadata or touching the user's replacement.
                             db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))

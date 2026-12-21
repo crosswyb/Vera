@@ -7,6 +7,8 @@ import re
 import secrets
 import stat
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from live.artifact_writer import digest
@@ -47,10 +49,10 @@ def invalidate_reading(meeting, *, source_changed=True):
         if source_changed:
             reading["needs_original_pass"] = True
         planned = reading.pop("planned", None)
-        if planned and planned.get("stage"):
+        if planned and planned.get("stage") and planned.get("directory_id"):
             # Any older discarded stage was already cleaned before this plan
             # was allowed to reserve (and possibly write) an owned temporary.
-            reading["discard_stage"] = planned["stage"]
+            reading["discard_stage"] = {"stage": planned["stage"], "directory_id": planned["directory_id"]}
 
 
 def _seconds_bounds(row):
@@ -112,17 +114,38 @@ def _coverage_incomplete(meeting):
     return False
 
 
-def _open_regular(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    stream = os.fdopen(descriptor, "rb")
-    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
-        stream.close()
-        raise OSError("not a regular file")
-    return stream
+@dataclass(frozen=True)
+class _ReadingFolder:
+    path: Path
+    root_fd: int
+    fd: int
+
+    def identity(self):
+        info = os.fstat(self.fd)
+        return [info.st_dev, info.st_ino]
+
+    def still_named(self):
+        root = self.path.parent
+        current_root = root.lstat()
+        current = os.stat(self.path.name, dir_fd=self.root_fd, follow_symlinks=False)
+        return (stat.S_ISDIR(current_root.st_mode) and stat.S_ISDIR(current.st_mode)
+                and os.path.samestat(current_root, os.fstat(self.root_fd))
+                and os.path.samestat(current, os.fstat(self.fd))
+                and root.resolve() == root)
+
+    def contains_entry(self, name):
+        try:
+            os.stat(name, dir_fd=self.fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
 
 
-def _fingerprint(path):
-    with _open_regular(path) as stream:
+def _fingerprint(directory, name):
+    descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory.fd)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise OSError("not a regular file")
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
@@ -131,63 +154,62 @@ def _filename(version):
     return f"{FILENAME}{variant}.html"
 
 
-def _exact_path(writer, directory, filename):
+def _exact_name(filename):
     require(type(filename) is str and _VERSIONED_FILENAME.fullmatch(filename), "阅读版文件名无效", 409)
-    return writer.path(str(directory.relative_to(writer.root) / filename))
+    return filename
 
 
 def _discard_stage(writer, directory, filename):
     require(type(filename) is str and _STAGED_FILENAME.fullmatch(filename), "阅读版暂存无效", 409)
-    relative_directory = str(directory.relative_to(writer.root))
-    # A path is not proof of ownership. The shared registry checks the registered
-    # inode and does not remove a user's unrelated replacement.
-    writer.clean_temporaries(relative_directory, only=relative_directory + "/" + filename, durable_unlink=True)
+    relative_directory = str(directory.path.relative_to(writer.root))
+    # Unlink only this recorded inode inside the same opened meeting directory.
+    writer.clean_temporaries(relative_directory, only=relative_directory + "/" + filename,
+                             durable_unlink=True, directory_fd=directory.fd)
 
 
-def _publish_no_clobber(writer, path, stage_name, content, wanted):
-    # A previous process may have linked these same bytes before committing.
-    _discard_stage(writer, path.parent, stage_name)
+def _publish_no_clobber(writer, directory, name, stage_name, content, wanted):
+    _discard_stage(writer, directory, stage_name)
     try:
-        if _fingerprint(path) == wanted:
-            return  # Only for a previously committed final path and byte hash.
+        if _fingerprint(directory, name) == wanted:
+            return  # Only for a previously committed directory, file name and hash.
         require(False, "已有不同内容，请重试另存新版本", 409)
     except FileNotFoundError:
         pass
-    temporary = path.parent / stage_name
-    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    fd = os.open(stage_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600, dir_fd=directory.fd)
     registered = False
     temporary_id = None
     try:
         with os.fdopen(fd, "wb") as stream:
             created = os.fstat(stream.fileno())
             temporary_id = (created.st_dev, created.st_ino)
-            writer._register_temporary(temporary, stream.fileno())
+            writer._register_temporary(directory.path / stage_name, stream.fileno())
             registered = True
             stream.write(content.encode("utf-8"))
             stream.flush()
             os.fsync(stream.fileno())
         try:
-            os.link(temporary, path)
+            os.link(stage_name, name, src_dir_fd=directory.fd, dst_dir_fd=directory.fd, follow_symlinks=False)
         except FileExistsError:
-            require(_fingerprint(path) == wanted, "已有不同内容，请重试另存新版本", 409)
+            require(_fingerprint(directory, name) == wanted, "已有不同内容，请重试另存新版本", 409)
     finally:
         if registered:
-            _discard_stage(writer, path.parent, stage_name)
+            _discard_stage(writer, directory, stage_name)
         elif temporary_id is not None:
             try:
-                current = temporary.lstat()
+                current = os.stat(stage_name, dir_fd=directory.fd, follow_symlinks=False)
                 if (current.st_dev, current.st_ino) == temporary_id and stat.S_ISREG(current.st_mode):
-                    temporary.unlink()
+                    os.unlink(stage_name, dir_fd=directory.fd)
             except FileNotFoundError:
                 pass
 
 
-def _original_path(writer, directory, archived):
+def _original_name(writer, directory, archived):
     relative = Path(archived["path"])
-    require(relative.parent == directory.relative_to(writer.root) and
+    require(relative.parent == directory.path.relative_to(writer.root) and
             re.fullmatch(r"02-全量转录(?:-v[0-9]+)?\.md", relative.name),
             "原始转写路径不属于本场会议", 409)
-    return writer.path(str(relative))
+    return relative.name
 
 
 def reading_source_signature(segments):
@@ -199,12 +221,8 @@ def reading_source_signature(segments):
     return digest(json.dumps(sources, ensure_ascii=False))
 
 
-def _sync_directory(path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+def _sync_directory(directory):
+    os.fsync(directory.fd)
 
 
 class TranscriptReadingArchive:
@@ -223,14 +241,24 @@ class TranscriptReadingArchive:
         meeting = json.loads(row[0])
         return meeting if self._reading_is_eligible(meeting) else None
 
+    @contextmanager
     def _bound_reading_directory(self, db, meeting, writer):
-        # Reuse the stronger existing ownership check, including references from
-        # any other meeting. This only sees meeting metadata, not their contents.
+        # Check DB ownership and names at the existing archive boundary, then
+        # pin one actual directory and do not reopen children by absolute path.
         directory = self._deletion_directory(db, meeting)
-        require(directory is not None and directory.parent == writer.root and
-                stat.S_ISDIR(directory.lstat().st_mode) and directory.resolve() == directory,
-                "无法核对本场会议文件夹", 409)
-        return directory
+        require(directory is not None and directory.parent == writer.root, "无法核对本场会议文件夹", 409)
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        root = os.open(writer.root, flags)
+        try:
+            fd = os.open(directory.name, flags, dir_fd=root)
+            try:
+                opened = _ReadingFolder(directory, root, fd)
+                require(opened.still_named(), "无法核对本场会议文件夹", 409)
+                yield opened
+            finally:
+                os.close(fd)
+        finally:
+            os.close(root)
 
     def _current_original(self, meeting, source, writer, directory):
         """Confirm the archive receipt; reading never repairs or rewrites it."""
@@ -239,26 +267,31 @@ class TranscriptReadingArchive:
         if (archived.get("state") != "saved" or not archived.get("path") or
                 basis.get("source") != source or basis.get("hash") != archived.get("hash")):
             return False
-        return _fingerprint(_original_path(writer, directory, archived)) == basis["hash"]
+        return _fingerprint(directory, _original_name(writer, directory, archived)) == basis["hash"]
 
     def _prepare_reading(self, db, meeting):
-        from live.meeting_archive import final_segments
-
         reading = meeting["transcript_reading"]
         if reading["state"] != "pending" or time.time() <= reading["not_before"]:
             return None
         try:
             writer = self.writer_for(meeting)
-            directory = self._bound_reading_directory(db, meeting, writer)
-            if stage := reading.get("discard_stage"):
-                _discard_stage(writer, directory, stage)
-                reading.pop("discard_stage")
-            if stage := (reading.get("planned") or {}).get("stage"):
-                _discard_stage(writer, directory, stage)
+            with self._bound_reading_directory(db, meeting, writer) as directory:
+                discarded = reading.get("discard_stage") or {}
+                if discarded.get("directory_id") == directory.identity():
+                    _discard_stage(writer, directory, discarded["stage"])
+                    reading.pop("discard_stage")
+                planned = reading.get("planned") or {}
+                if planned.get("directory_id") == directory.identity():
+                    _discard_stage(writer, directory, planned["stage"])
+                return self._prepare_in_folder(db, meeting, reading, writer, directory)
         except (OSError, LiveError, ValueError):
             reading.update(state="save_failed", failure="html")
             self._save(db, meeting)
             return None
+
+    def _prepare_in_folder(self, db, meeting, reading, writer, directory):
+        from live.meeting_archive import final_segments
+
         original_order = final_segments(self, db, meeting, include_disputed=True)
         if not any(segment["text"].strip() for segment in original_order):
             reading.update(state="empty")
@@ -279,12 +312,12 @@ class TranscriptReadingArchive:
             options = {"sound_offsets": _sound_offsets(meeting, segments),
                        "incomplete": _coverage_incomplete(meeting)}
             prior = reading.get("last_saved") or {}
-            if prior:
+            if prior.get("directory_id") == directory.identity():
                 previous_content = render_reading_html(meeting, segments, version=prior["version"], **options)
                 if digest(previous_content) == prior["hash"]:
                     try:
-                        path = _exact_path(writer, directory, prior["filename"])
-                        if _fingerprint(path) == prior["hash"]:
+                        name = _exact_name(prior["filename"])
+                        if _fingerprint(directory, name) == prior["hash"] and directory.still_named():
                             reading.update(state="ready")
                             reading.pop("planned", None)
                             reading.pop("failure", None)
@@ -294,33 +327,32 @@ class TranscriptReadingArchive:
                     except (OSError, LiveError):
                         pass
             previous_plan = reading.get("planned")
-            if previous_plan and previous_plan["generation"] == reading["generation"]:
+            if (previous_plan and previous_plan["generation"] == reading["generation"]
+                    and previous_plan.get("directory_id") == directory.identity()):
                 content = render_reading_html(meeting, segments, version=previous_plan["version"], **options)
                 if digest(content) == previous_plan["hash"] and previous_plan["original_source"] == source:
                     try:
-                        candidate = _exact_path(writer, directory, previous_plan["filename"])
+                        candidate = _exact_name(previous_plan["filename"])
                         stage = previous_plan.get("stage")
                         available = type(stage) is str and _STAGED_FILENAME.fullmatch(stage)
-                        if (available and not os.path.lexists(directory / stage)
-                                and (not candidate.exists() or _fingerprint(candidate) == previous_plan["hash"])):
+                        if (available and not directory.contains_entry(stage) and directory.still_named()
+                                and (not directory.contains_entry(candidate) or
+                                     _fingerprint(directory, candidate) == previous_plan["hash"])):
                             return previous_plan, content
                     except (OSError, LiveError):
                         pass
             start = max((prior.get("version") or 0), ((previous_plan or {}).get("version") or 0)) + 1
             for version in range(start, start + 256):
                 name = _filename(version)
-                try:
-                    candidate = _exact_path(writer, directory, name)
-                except LiveError:
-                    # Same-name symlinks are occupied, never read or replaced.
-                    continue
-                if candidate.exists():
+                # In the bound directory, same-name symlinks and other nodes
+                # are occupied and cannot be adopted as our file.
+                if directory.contains_entry(name):
                     continue
                 content = render_reading_html(meeting, segments, version=version, **options)
                 planned = {"filename": name, "version": version, "hash": digest(content),
                            "generation": reading["generation"], "original_source": source,
                            "stage": f".zsjh-reading-{secrets.token_hex(16)}.tmp",
-                           "segment_count": len(segments)}
+                           "directory_id": directory.identity(), "segment_count": len(segments)}
                 reading["planned"] = planned
                 self._save(db, meeting)
                 return planned, content
@@ -354,30 +386,30 @@ class TranscriptReadingArchive:
                 return
             try:
                 writer = self.writer_for(meeting)
-                directory = self._bound_reading_directory(db, meeting, writer)
-            except (OSError, LiveError, ValueError):
-                reading.update(state="save_failed", failure="html")
-                self._save(db, meeting)
-                return
-            try:
-                require(self._current_original(meeting, planned["original_source"], writer, directory),
-                        "原始转写待归档", 409)
-            except (OSError, LiveError, ValueError, KeyError):
-                reading.update(state="save_failed", failure="original")
-                self._save(db, meeting)
-                return
-            try:
-                path = _exact_path(writer, directory, planned["filename"])
-                _publish_no_clobber(writer, path, planned["stage"], content, planned["hash"])
-                require(_fingerprint(path) == planned["hash"], "阅读版保存未核实", 409)
-                _sync_directory(path.parent)
-                reading.update(state="ready", last_saved=planned)
-                reading.pop("planned", None)
-                reading.pop("failure", None)
-                self._event(db, meeting, "transcript_reading.ready", {"version": planned["version"]})
+                with self._bound_reading_directory(db, meeting, writer) as directory:
+                    require(directory.identity() == planned.get("directory_id"),
+                            "会议文件夹已经变化，未写入阅读版", 409)
+                    self._publish_reading_in_folder(db, meeting, reading, writer, directory, planned, content)
             except (OSError, LiveError, ValueError, KeyError):
                 reading.update(state="save_failed", failure="html")
             self._save(db, meeting)
+
+    def _publish_reading_in_folder(self, db, meeting, reading, writer, directory, planned, content):
+        try:
+            require(self._current_original(meeting, planned["original_source"], writer, directory),
+                    "原始转写待归档", 409)
+        except (OSError, LiveError, ValueError, KeyError):
+            reading.update(state="save_failed", failure="original")
+            return
+        name = _exact_name(planned["filename"])
+        _publish_no_clobber(writer, directory, name, planned["stage"], content, planned["hash"])
+        require(_fingerprint(directory, name) == planned["hash"], "阅读版保存未核实", 409)
+        _sync_directory(directory)
+        require(directory.still_named(), "会议文件夹已变化，阅读版未标为当前稿", 409)
+        reading.update(state="ready", last_saved=planned)
+        reading.pop("planned", None)
+        reading.pop("failure", None)
+        self._event(db, meeting, "transcript_reading.ready", {"version": planned["version"]})
 
     def publish_due_transcript_readings(self):
         with self.store.read_transaction() as db:
@@ -395,22 +427,24 @@ class TranscriptReadingArchive:
 
     def _recover_reading_stages(self, db, meeting):
         reading = meeting.get("transcript_reading") or {}
-        stages = {reading.get("discard_stage"), (reading.get("planned") or {}).get("stage")} - {None}
+        stages = [entry for entry in (reading.get("discard_stage"), reading.get("planned"))
+                  if entry and entry.get("stage")]
         if stages:
             try:
                 writer = self.writer_for(meeting)
-                directory = self._bound_reading_directory(db, meeting, writer)
-                for name in stages:
-                    _discard_stage(writer, directory, name)
+                with self._bound_reading_directory(db, meeting, writer) as directory:
+                    for entry in stages:
+                        if entry.get("directory_id") == directory.identity():
+                            _discard_stage(writer, directory, entry["stage"])
             except (OSError, LiveError, ValueError):
-                # The recorded attempt remains available for a later recovery
-                # or the existing explicit meeting deletion flow.
+                # A missing folder or stale external mount is not grounds for
+                # cleanup in a guessed replacement directory.
                 pass
 
     def _reading_folder_ready(self, db, meeting):
         try:
-            self._bound_reading_directory(db, meeting, self.writer_for(meeting))
-            return True
+            with self._bound_reading_directory(db, meeting, self.writer_for(meeting)):
+                return True
         except (OSError, LiveError, ValueError):
             return False
 
@@ -420,9 +454,10 @@ class TranscriptReadingArchive:
             return False
         try:
             writer = self.writer_for(meeting)
-            directory = self._bound_reading_directory(db, meeting, writer)
-            path = _exact_path(writer, directory, entry["filename"])
-            return _fingerprint(path) == entry["hash"]
+            with self._bound_reading_directory(db, meeting, writer) as directory:
+                return (entry.get("directory_id") == directory.identity() and
+                        _fingerprint(directory, _exact_name(entry["filename"])) == entry["hash"] and
+                        directory.still_named())
         except (OSError, LiveError, ValueError):
             return False
 
