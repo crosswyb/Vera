@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import sys
 
-from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_model, verify_enrollment, verify_signing
+from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_model, verify_enrollment, verify_cases, verify_signing
 
 
 def check(root):
@@ -51,7 +51,10 @@ def check(root):
             products(src/"static/app")==receipt["ui_assets"],"UI or fixture differs from certified output")
     private_node(root/"fixture-receipt.json",0o600)
     fixture=json.loads((root/"fixture-receipt.json").read_text())
-    require(fixture.get("revision")==revision and set(fixture.get("cases",{}))=={"review","archived"}, "Missing synthetic fixture")
+    require(fixture.get("revision")==revision,"Missing synthetic fixture")
+    match=receipt.get("match_lab") is True
+    require(not match or receipt.get("vault_lab") is True and receipt.get("pinned_enrollment") is True,"Unscoped QA match-lab fixture")
+    verify_cases(fixture,match)
     return host
 
 

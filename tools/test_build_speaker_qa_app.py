@@ -8,7 +8,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write, verify_model, verify_enrollment, PINNED_ENROLLMENT
+from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write, verify_model, verify_enrollment, verify_cases, PINNED_ENROLLMENT
 
 
 @unittest.skipUnless(sys.platform=="darwin","QA workspace uses the macOS canonical /private/tmp")
@@ -49,6 +49,14 @@ class QARootTests(unittest.TestCase):
         for part in PINNED_ENROLLMENT:(staging/part).mkdir(mode=0o700)
         (staging/"FBank.mlmodelc"/"metadata.json").symlink_to(root/ROOT_MARKER)
         with self.assertRaises(ValueError):verify_enrollment(staging,copied=True)
+
+    def test_a_third_archive_fixture_is_specific_to_explicit_match_builds(self):
+        base={"cases":{"archived":"a","review":"r"}}; verify_cases(base,False)
+        with self.assertRaises(ValueError):verify_cases(base,True)
+        other={"cases":dict(base["cases"],match_query="b"),"match_query":{"same":"b:one","other":"b:two"}}
+        verify_cases(other,True)
+        with self.assertRaises(ValueError):verify_cases(other,False)
+        with self.assertRaises(ValueError):verify_cases({**other,"match_query":{"same":"one","other":"one"}},True)
 
     def test_new_configuration_disallows_environment_overrides(self):
         root=self.make()
