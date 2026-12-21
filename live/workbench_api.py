@@ -17,7 +17,7 @@ from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
-from live.speaker_attribution import register_speaker_attribution
+from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
 from live.store import LiveError, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
@@ -572,6 +572,13 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/snapshot")
     def workbench_snapshot(mid):
+        # This QA-only capability has a different authority boundary from the
+        # ordinary snapshot and must not be copied into a cacheable response.
+        speaker_qa = app.extensions.get("speaker_attribution_synthetic")
+        if speaker_qa and request.remote_addr in LOCAL_CLIENTS and speaker_qa.can_review(g.member, mid):
+            payload = wb.snapshot(g.member, mid, include_document_content=False)
+            payload["capabilities"]["speaker_attribution_review"] = True
+            return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:
             return "", 304, {"ETag": etag_before}

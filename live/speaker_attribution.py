@@ -9,6 +9,7 @@ import hmac
 import json
 import secrets
 import time
+import unicodedata
 from collections import defaultdict
 from typing import Literal
 
@@ -16,18 +17,23 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
-from live.store import require
+from live.store import LiveError, require
 
 
 SPEAKER_GRANT = "wb_speaker_local_grant"
 SPEAKER_SESSION = "wb_speaker_native_session"
 SPEAKER_WINDOW = "wb_speaker_stable_window"
+SPEAKER_LABEL = "wb_speaker_local_label"
+SPEAKER_PREVIEW = "wb_speaker_local_preview"
+SPEAKER_OP = "wb_speaker_local_operation"
 TRACK = Literal["microphone", "system"]
 MAX_CAPTURE_MS = 6 * 60 * 60 * 1000
 MAX_LEASE_SECONDS = MAX_CAPTURE_MS // 1000
 MAX_WINDOW_MS = 60_000
 MAX_WINDOWS_PER_SCOPE = 8000
 MAX_WINDOWS_PER_PAGE = 600
+MAX_OPERATIONS = 1024
+PREVIEW_SECONDS = 120
 LOCAL_CLIENTS = {"127.0.0.1", "::1"}
 UNAVAILABLE = "本场发言人标注不可用"
 
@@ -82,15 +88,45 @@ class AttributionReview(Contract):
     refs: list[AttributionReference] = Field(max_length=120)
 
 
+class AttributionPreview(Contract):
+    refs: list[AttributionReference] = Field(min_length=1, max_length=120)
+    action: Literal["label", "clear", "split", "merge"]
+    display_name: str | None = Field(default=None, min_length=1, max_length=40)
+
+    @model_validator(mode="after")
+    def bounded_name(self):
+        if self.action != "label":
+            if self.display_name is not None:
+                raise ValueError("a name is only accepted for explicit naming")
+            return self
+        if not self.display_name or not self.display_name.strip() or any(
+            unicodedata.category(c).startswith("C") for c in self.display_name
+        ):
+            raise ValueError("invalid local display name")
+        self.display_name = self.display_name.strip()
+        return self
+
+
+class AttributionApply(Contract):
+    preview_id: str = Field(pattern=r"^[a-f0-9]{32}$")
+    operation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+
+
+class AttributionUndo(Contract):
+    previous_operation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+    operation_id: str = Field(pattern=r"^[A-Za-z0-9_-]{16,64}$")
+
+
 def _get(db, kind, key):
     row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (kind, key)).fetchone()
     return json.loads(row[0]) if row else None
 
 
 def _delete_ranges(db, project, mid):
-    db.execute("""DELETE FROM records WHERE kind IN (?, ?) AND id>=? AND id<?
+    db.execute("""DELETE FROM records WHERE kind IN (?, ?, ?, ?, ?) AND id>=? AND id<?
                   AND json_extract(data,'$.project_id')=?""",
-               (SPEAKER_SESSION, SPEAKER_WINDOW, mid + ":", mid + ";", project))
+               (SPEAKER_SESSION, SPEAKER_WINDOW, SPEAKER_LABEL, SPEAKER_PREVIEW, SPEAKER_OP,
+                mid + ":", mid + ";", project))
 
 
 def remove_meeting_attributions(db, mid, project):
@@ -117,6 +153,17 @@ class SpeakerAttribution:
                 and meeting.get("data_scope") == "synthetic" and meeting.get("mode") != "demo", UNAVAILABLE, 404)
         return meeting
 
+    def can_review(self, actor, mid):
+        if not self.experimental or actor.get("role") != "owner":
+            return False
+        with self.wb.store.read_transaction() as db:
+            try:
+                meeting = self._meeting(db, actor, mid, "owner")
+            except LiveError:
+                return False
+            stored_owner = self._grant(db, meeting).get("owner_id")
+            return not stored_owner or stored_owner == actor["id"]
+
     def _grant(self, db, meeting):
         grant = _get(db, SPEAKER_GRANT, meeting["id"])
         if grant and grant.get("project_id") == meeting["project_id"]:
@@ -127,6 +174,7 @@ class SpeakerAttribution:
         with self.wb.store.transaction() as db:
             meeting = self._meeting(db, actor, mid, "owner")
             old = self._grant(db, meeting)
+            require(not old.get("owner_id") or old["owner_id"] == actor["id"], UNAVAILABLE, 404)
             require(old["version"] == change.expected_version, "授权状态已更新，请刷新后操作", 409)
             if not change.enabled and not old["enabled"]:
                 # Disabling an untouched meeting is a no-op.
@@ -232,48 +280,197 @@ class SpeakerAttribution:
             self.wb.store._put(db, SPEAKER_SESSION, key, session)
             return {"state": "accepted", "missing_windows": missing}
 
+    @staticmethod
+    def _label(db, meeting, ref):
+        row = _get(db, SPEAKER_LABEL, meeting["id"] + ":" + ref.segment_id)
+        if row and row.get("project_id") == meeting["project_id"]:
+            return row
+        return None
+
     def review(self, actor, mid, review):
         with self.wb.store.read_transaction() as db:
             meeting = self._meeting(db, actor, mid, "owner")
             grant = self._grant(db, meeting)
-            result = {**self._public_state(grant), "items": []}
-            if not grant["enabled"] or grant.get("owner_id") != actor["id"] or not review.refs:
-                return result
-            keys = tuple(mid + ":" + ref.segment_id for ref in review.refs)
-            placeholders = ",".join("?" for _ in keys)
-            originals = {row[0]: json.loads(row[1]) for row in db.execute(
-                f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", keys)}
-            segments_by_scope = defaultdict(list)
-            for key, ref in zip(keys, review.refs):
-                row = originals.get(key) or {}
-                if (row.get("meeting_id") != mid or row.get("type") != "transcript.final"
-                        or row.get("revision") != ref.revision or row.get("transcript_disputed")):
-                    result["items"].append({"segment_id": ref.segment_id, "revision": ref.revision, "state": "stale"})
-                elif (row.get("capture_epoch") == "manual" or row.get("source") not in {"microphone", "system"}
-                        or not 0 <= (row.get("audio_start_ms") or 0) < (row.get("audio_end_ms") or 0)):
-                    result["items"].append({"segment_id": ref.segment_id, "revision": ref.revision, "state": "unavailable"})
-                else:
-                    segments_by_scope[row["capture_epoch"], row["source"]].append(row)
-            items = {(r["segment_id"], r["revision"]): r for r in result["items"]}
-            for (epoch, source), segments in segments_by_scope.items():
-                prefix = f"{mid}:{epoch}:{source}:"
-                windows = [json.loads(row[0]) for row in db.execute("""
-                    SELECT data FROM records WHERE kind=? AND id>=? AND id<?
-                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.authorization_version')=?
-                    AND json_extract(data,'$.end_ms')>?
-                    AND COALESCE(json_extract(data,'$.gap_begin_ms'),json_extract(data,'$.start_ms'))<?
-                    ORDER BY id LIMIT ?
-                """, (SPEAKER_WINDOW, prefix, prefix[:-1] + ";", meeting["project_id"], grant["version"],
-                      min(s["audio_start_ms"] for s in segments), max(s["audio_end_ms"] for s in segments),
-                      MAX_WINDOWS_PER_PAGE + 1))]
-                for segment in segments:
-                    key = (segment["segment_id"], segment["revision"])
-                    gaps = meeting.get("capture_epochs", {}).get(epoch, {}).get("gaps", ())
-                    state = _display(segment, windows, gaps) if len(windows) <= MAX_WINDOWS_PER_PAGE else {"state": "unavailable"}
-                    items[key] = {"segment_id": key[0], "revision": key[1],
-                                  **state}
-            result["items"] = [items[ref.segment_id, ref.revision] for ref in review.refs]
+            return self._review_in(db, actor, meeting, grant, review.refs)
+
+    def _review_in(self, db, actor, meeting, grant, refs):
+        mid = meeting["id"]
+        if grant.get("owner_id") and grant["owner_id"] != actor["id"]:
+            return {"authorization_version": 0, "state": "off", "items": []}
+        result = {**self._public_state(grant), "items": []}
+        if not grant["enabled"] or grant.get("owner_id") != actor["id"] or not refs:
             return result
+        keys = tuple(mid + ":" + ref.segment_id for ref in refs)
+        placeholders = ",".join("?" for _ in keys)
+        originals = {row[0]: json.loads(row[1]) for row in db.execute(
+            f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", keys)}
+        segments_by_scope = defaultdict(list)
+        for key, ref in zip(keys, refs):
+            row = originals.get(key) or {}
+            if (row.get("meeting_id") != mid or row.get("type") != "transcript.final"
+                    or row.get("revision") != ref.revision or row.get("transcript_disputed")):
+                result["items"].append({"segment_id": ref.segment_id, "revision": ref.revision, "state": "stale"})
+            elif (row.get("capture_epoch") == "manual" or row.get("source") not in {"microphone", "system"}
+                    or not 0 <= (row.get("audio_start_ms") or 0) < (row.get("audio_end_ms") or 0)):
+                result["items"].append({"segment_id": ref.segment_id, "revision": ref.revision, "state": "unavailable"})
+            else:
+                segments_by_scope[row["capture_epoch"], row["source"]].append(row)
+        items = {(r["segment_id"], r["revision"]): r for r in result["items"]}
+        for (epoch, source), segments in segments_by_scope.items():
+            prefix = f"{mid}:{epoch}:{source}:"
+            windows = [json.loads(row[0]) for row in db.execute("""
+                SELECT data FROM records WHERE kind=? AND id>=? AND id<?
+                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.authorization_version')=?
+                AND json_extract(data,'$.end_ms')>?
+                AND COALESCE(json_extract(data,'$.gap_begin_ms'),json_extract(data,'$.start_ms'))<?
+                ORDER BY id LIMIT ?
+            """, (SPEAKER_WINDOW, prefix, prefix[:-1] + ";", meeting["project_id"], grant["version"],
+                  min(s["audio_start_ms"] for s in segments), max(s["audio_end_ms"] for s in segments),
+                  MAX_WINDOWS_PER_PAGE + 1))]
+            for segment in segments:
+                key = (segment["segment_id"], segment["revision"])
+                gaps = meeting.get("capture_epochs", {}).get(epoch, {}).get("gaps", ())
+                state = _display(segment, windows, gaps) if len(windows) <= MAX_WINDOWS_PER_PAGE else {"state": "unavailable"}
+                items[key] = {"segment_id": key[0], "revision": key[1],
+                              "source": source, "epoch": epoch, **state}
+        result["items"] = []
+        for ref in refs:
+            item = items[ref.segment_id, ref.revision]
+            label = self._label(db, meeting, ref)
+            item["attribution_version"] = label["version"] if label else 0
+            if (label and label["revision"] == ref.revision and label["authorization_version"] == grant["version"]
+                    and item["state"] == "anonymous"):
+                if label["manual_group"]:
+                    item["manual_group"] = label["manual_group"]
+                if label.get("display_name") is not None:
+                    item.update(state="confirmed", display_name=label["display_name"])
+            result["items"].append(item)
+        return result
+
+    def _owner_grant(self, db, actor, mid):
+        meeting = self._meeting(db, actor, mid, "owner")
+        grant = self._grant(db, meeting)
+        require(grant["enabled"] and grant.get("owner_id") == actor["id"], UNAVAILABLE, 404)
+        return meeting, grant
+
+    def _edit_basis(self, db, actor, meeting, grant, refs):
+        require(len({r.segment_id for r in refs}) == len(refs), "同一原话不能重复选择", 400)
+        items = self._review_in(db, actor, meeting, grant, refs)["items"]
+        require(items and all(row["state"] in {"anonymous", "confirmed"} for row in items),
+                "所选内容包含多人、缺口或已变更原话，请刷新后单独核对", 409)
+        return items
+
+    @staticmethod
+    def _stage_is_current(record, actor, meeting, grant):
+        return (record and record["project_id"] == meeting["project_id"]
+                and record["owner_id"] == actor["id"] and record["authorization_version"] == grant["version"])
+
+    def preview_edit(self, actor, mid, change):
+        with self.wb.store.transaction() as db:
+            meeting, grant = self._owner_grant(db, actor, mid)
+            basis = self._edit_basis(db, actor, meeting, grant, change.refs)
+            groups = {(i.get("manual_group") or (i["epoch"], i["source"], i["group"])) for i in basis}
+            if change.action == "merge":
+                require(len(groups) > 1, "合并需选择至少两个声音组", 409)
+                labels = {i["display_name"] for i in basis if "display_name" in i}
+                require(len(labels) <= 1, "需先解决已确认称呼冲突，再合并声音组", 409)
+            if change.action == "split":
+                require(len(groups) == 1, "拆分仅能选择同一声音组中的区间", 409)
+            db.execute("""DELETE FROM records WHERE kind=? AND id>=? AND id<?
+                          AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.expires')<=?""",
+                       (SPEAKER_PREVIEW, mid + ":", mid + ";", meeting["project_id"], time.time()))
+            count = db.execute("SELECT COUNT(*) FROM records WHERE kind=? AND id>=? AND id<?",
+                               (SPEAKER_PREVIEW, mid + ":", mid + ";")).fetchone()[0]
+            require(count < 16, "已有待确认预览，请稍候再试", 409)
+            preview_id = secrets.token_hex(16)
+            record = {"project_id": meeting["project_id"], "owner_id": actor["id"], "boot": self.wb.boot_id,
+                      "authorization_version": grant["version"], "expires": time.time() + PREVIEW_SECONDS,
+                      "change": change.model_dump(), "basis": basis}
+            self.wb.store._put(db, SPEAKER_PREVIEW, mid + ":" + preview_id, record)
+            return {"preview_id": preview_id, "authorization_version": grant["version"], "items": basis,
+                    "action": change.action, "display_name": change.display_name}
+
+    def _existing_operation(self, db, actor, meeting, grant, operation_id, *, request):
+        record = _get(db, SPEAKER_OP, meeting["id"] + ":" + operation_id)
+        if record is None:
+            count = db.execute("SELECT COUNT(*) FROM records WHERE kind=? AND id>=? AND id<?",
+                               (SPEAKER_OP, meeting["id"] + ":", meeting["id"] + ";")).fetchone()[0]
+            require(count < MAX_OPERATIONS, "本场标注操作已达上限", 409)
+            return None
+        require(self._stage_is_current(record, actor, meeting, grant) and record["request"] == request,
+                "相同操作号不能提交不同标注", 409)
+        return record["result"]
+
+    def _save_operation(self, db, actor, meeting, grant, operation_id, request, refs, prior, updates):
+        result = {"operation_id": operation_id, "authorization_version": grant["version"],
+                  "items": [{"segment_id": ref.segment_id, "revision": ref.revision,
+                             "attribution_version": value["version"]} for ref, value in zip(refs, updates)]}
+        self.wb.store._put(db, SPEAKER_OP, meeting["id"] + ":" + operation_id, {
+            "project_id": meeting["project_id"], "owner_id": actor["id"], "authorization_version": grant["version"],
+            "request": request, "result": result, "prior": prior,
+        })
+        return result
+
+    def _write_attribution(self, db, meeting, grant, ref, before, *, display_name, manual_group):
+        updated = {"project_id": meeting["project_id"], "revision": ref.revision,
+                   "authorization_version": grant["version"], "version": (before or {}).get("version", 0) + 1,
+                   "display_name": display_name, "manual_group": manual_group}
+        self.wb.store._put(db, SPEAKER_LABEL, meeting["id"] + ":" + ref.segment_id, updated)
+        return updated
+
+    def apply_edit(self, actor, mid, application):
+        with self.wb.store.transaction() as db:
+            meeting, grant = self._owner_grant(db, actor, mid)
+            request = {"preview_id": application.preview_id}
+            hit = self._existing_operation(db, actor, meeting, grant, application.operation_id, request=request)
+            if hit is not None:
+                return hit
+            preview = _get(db, SPEAKER_PREVIEW, mid + ":" + application.preview_id)
+            require(self._stage_is_current(preview, actor, meeting, grant) and preview["boot"] == self.wb.boot_id
+                    and preview["expires"] > time.time(), "预览已失效，请刷新后重试", 409)
+            change = AttributionPreview.model_validate(preview["change"])
+            basis = self._edit_basis(db, actor, meeting, grant, change.refs)
+            require(basis == preview["basis"], "所选范围已变更，请刷新后重新预览", 409)
+            before = [self._label(db, meeting, ref) for ref in change.refs]
+            group = "m" + secrets.token_hex(8) if change.action in {"split", "merge"} else None
+            updates = []
+            for ref, prior, item in zip(change.refs, before, basis):
+                display_name = item.get("display_name")
+                if change.action == "label":
+                    display_name = change.display_name
+                elif change.action == "clear":
+                    display_name = None
+                applied_group = group or item.get("manual_group")
+                updates.append(self._write_attribution(db, meeting, grant, ref, prior,
+                                                       display_name=display_name, manual_group=applied_group))
+            db.execute("DELETE FROM records WHERE kind=? AND id=?", (SPEAKER_PREVIEW, mid + ":" + application.preview_id))
+            return self._save_operation(db, actor, meeting, grant, application.operation_id, request,
+                                        change.refs, before, updates)
+
+    def undo_edit(self, actor, mid, operation):
+        with self.wb.store.transaction() as db:
+            meeting, grant = self._owner_grant(db, actor, mid)
+            request = {"undo_operation": operation.previous_operation_id}
+            hit = self._existing_operation(db, actor, meeting, grant, operation.operation_id, request=request)
+            if hit is not None:
+                return hit
+            prior = _get(db, SPEAKER_OP, mid + ":" + operation.previous_operation_id)
+            require(self._stage_is_current(prior, actor, meeting, grant), "标注操作已过期，无法撤销", 409)
+            receipts = prior["result"]["items"]
+            refs = [AttributionReference(segment_id=item["segment_id"], revision=item["revision"]) for item in receipts]
+            basis = self._edit_basis(db, actor, meeting, grant, refs)
+            require(all(a["attribution_version"] == b["attribution_version"] for a, b in zip(basis, receipts)),
+                    "所选原话已有后续标注，不能覆盖更新", 409)
+            current = [self._label(db, meeting, ref) for ref in refs]
+            updates = []
+            for ref, old, row in zip(refs, prior["prior"], current):
+                old = old or {}
+                # Only restore a label from this exact still-authorized source.
+                old_is_current = old.get("revision") == ref.revision and old.get("authorization_version") == grant["version"]
+                updates.append(self._write_attribution(db, meeting, grant, ref, row,
+                    display_name=old.get("display_name") if old_is_current else None,
+                    manual_group=old.get("manual_group") if old_is_current else None))
+            return self._save_operation(db, actor, meeting, grant, operation.operation_id, request, refs, current, updates)
 
 
 def _display(segment, windows, gaps):
@@ -321,6 +518,7 @@ def register_speaker_attribution(app, wb, body):
     service = SpeakerAttribution(wb, experimental=experimental)
     if not experimental:
         return
+    app.extensions["speaker_attribution_synthetic"] = service
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):
@@ -340,6 +538,21 @@ def register_speaker_attribution(app, wb, body):
     def speaker_attribution_view(mid):
         local("owner")
         return jsonify(service.review(g.member, mid, body(AttributionReview)))
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/preview")
+    def speaker_attribution_preview(mid):
+        local("owner")
+        return jsonify(service.preview_edit(g.member, mid, body(AttributionPreview)))
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/apply")
+    def speaker_attribution_apply(mid):
+        local("owner")
+        return jsonify(service.apply_edit(g.member, mid, body(AttributionApply)))
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/undo")
+    def speaker_attribution_undo(mid):
+        local("owner")
+        return jsonify(service.undo_edit(g.member, mid, body(AttributionUndo)))
 
     @app.post("/internal/live/v2/meetings/<mid>/speaker-attribution/session")
     def speaker_attribution_session(mid):

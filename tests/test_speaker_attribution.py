@@ -59,15 +59,15 @@ class AttributionTest(unittest.TestCase):
         return {"source":source,"capture_epoch":epoch,"stream_id":f"{source}-{epoch}",
                 "authorization_version":version}
 
-    def event(self, source="microphone", *, epoch="track", start=0, end=1000, seq=1, rev=1, state="final"):
+    def event(self, source="microphone", *, epoch="track", start=0, end=1000, seq=1, rev=1, state="final", sid="s"):
         payload = {**self.scope(source, epoch), "meeting_id":self.mid,"seq":seq,"audio_start_ms":start,"audio_end_ms":end,
-                   "type":"transcript."+state,"occurred_at":"2026-12-21T09:00:00Z", "segment_id":"s", "revision":rev,
+                   "type":"transcript."+state,"occurred_at":"2026-12-21T09:00:00Z", "segment_id":sid, "revision":rev,
                    "text":"原话不是 120 万元，是 12 万元。"}
         payload.pop("authorization_version")
         if state == "retracted":
             payload.pop("text")
         event = self.call("/internal"+self.base+"/audio-events", payload, headers=self.agent)
-        return {"segment_id":f"{epoch}:{source}-{epoch}:s","revision":rev}, event
+        return {"segment_id":f"{epoch}:{source}-{epoch}:{sid}","revision":rev}, event
 
     def window(self, lease, scope=None, *, n=1, end=1000, start=0, ranges=None, status=200, **extra):
         payload = {**(scope or self.scope()), "lease":lease, "window_number":n, "start_ms":start, "end_ms":end,
@@ -90,7 +90,8 @@ class AttributionTest(unittest.TestCase):
         accepted = self.window(lease)
         self.assertEqual(accepted, {"state":"accepted","missing_windows":0})
         owner = self.view(ref)
-        self.assertEqual(owner["items"], [{**ref,"state":"anonymous","group":"g1"}])
+        self.assertEqual(owner["items"], [{**ref,"state":"anonymous","group":"g1",
+                                          "epoch":"track","source":"microphone","attribution_version":0}])
         self.assertEqual(self.call(self.base + "/transcript"), raw)
         after = self.call(self.base+"/snapshot")
         self.assertEqual(after["segments"], snapshot_before["segments"])
@@ -141,7 +142,8 @@ class AttributionTest(unittest.TestCase):
         self.window(system, self.scope("system"))
         self.call(self.base+"/utterances", {"text":"纯文字补充"})
         self.assertEqual(self.view(ref_mic, ref_system)["items"], [
-            {**ref_mic,"state":"multiple"}, {**ref_system,"state":"anonymous","group":"g1"}])
+            {**ref_mic,"state":"multiple","source":"microphone","epoch":"track","attribution_version":0},
+            {**ref_system,"state":"anonymous","group":"g1","source":"system","epoch":"track","attribution_version":0}])
         snapshot = self.call(self.base+"/snapshot")
         only_manual = next(s for s in snapshot["segments"] if s["capture_epoch"]=="manual")
         self.assertEqual(self.view({"segment_id":only_manual["segment_id"],"revision":only_manual["revision"]})["items"][0]["state"],
@@ -207,3 +209,78 @@ class AttributionTest(unittest.TestCase):
         response = app.test_client().post(self.route+"permissions", json={"expected_version":0,"enabled":True},
                                           headers={"Authorization":"Bearer "+token})
         self.assertEqual(response.status_code, 404)
+
+    def preview(self, refs, *, label=None, action="label", status=200):
+        return self.call(self.route+"preview", {"refs":refs,"display_name":label, "action":action},
+                         status=status)
+
+    def apply(self, preview, operation, *, status=200):
+        return self.call(self.route+"apply", {"preview_id":preview["preview_id"], "operation_id":operation}, status=status)
+
+    def undo(self, previous, operation, *, status=200):
+        return self.call(self.route+"undo", {"previous_operation_id":previous,"operation_id":operation},
+                         status=status)
+
+    def _two_stable_speakers(self):
+        self.enable()
+        self.start()
+        lease = self.session()["lease"]
+        first, _ = self.event(sid="s1")
+        second, _ = self.event(sid="s2", seq=2, start=1000, end=2000)
+        self.window(lease, end=2000, ranges=[
+            {"quality":"speech","anonymous_group":"g1","start_ms":0,"end_ms":1000},
+            {"quality":"speech","anonymous_group":"g2","start_ms":1000,"end_ms":2000},
+        ])
+        return first, second
+
+    def test_manual_preview_scope_idempotency_and_atomic_late_write(self):
+        first,second = self._two_stable_speakers()
+        initial = self.call(self.base+"/transcript")
+        stale = self.preview([first,second], label="临时称呼")
+        single = self.preview([second], label="合成发言人乙")
+        receipt = self.apply(single, "another-window-00001")
+        self.assertEqual(receipt, self.apply(single, "another-window-00001"))
+        self.apply(stale, "first-window-000000", status=409)
+        items = self.view(first, second)["items"]
+        self.assertEqual(items[0]["state"], "anonymous")
+        self.assertEqual(items[1]["display_name"], "合成发言人乙")
+        self.assertEqual(self.call(self.base+"/transcript"), initial)
+        self.assertNotIn("合成发言人乙", str(self.call(self.base+"/snapshot")))
+        self.undo("another-window-00001", "undo-other-00000001")
+        self.assertEqual(self.view(second)["items"][0]["attribution_version"], 2)
+        self.assertEqual(self.view(second)["items"][0]["state"], "anonymous")
+        self.undo("another-window-00001", "undo-other-00000002", status=409)
+
+    def test_scope_change_and_competing_revision_never_restore_old_label(self):
+        first,second = self._two_stable_speakers()
+        self.apply(self.preview([first], label="本地板书"), "display-name-000001")
+        self.apply(self.preview([first], label="另一个称呼"), "display-name-000002")
+        self.undo("display-name-000001", "competing-undo-00001", status=409)
+        stale = self.preview([second], label="晚到称呼")
+        self.event(sid="s2", seq=3, rev=2, start=1000, end=2000)
+        self.apply(stale, "late-apply-00000001", status=409)
+        self.enable(expected=1, enabled=False)
+        self.undo("display-name-000002", "after-revoke-000001", status=404)
+        self.assertEqual(self.view(first)["items"], [])
+
+    def test_synthetic_snapshot_signal_only_for_eligible_loopback_owner(self):
+        owner_response = self.client.get(self.base + "/snapshot", headers=self.owner)
+        self.assertTrue(owner_response.json["capabilities"]["speaker_attribution_review"])
+        self.assertEqual(owner_response.headers["Cache-Control"], "no-store")
+        self.assertNotIn("ETag", owner_response.headers)
+        self.assertNotIn("speaker_attribution_review", self.call(self.base+"/snapshot", headers=self.member)["capabilities"])
+        remote = self.client.get(self.base+"/snapshot", headers=self.owner, environ_overrides={"REMOTE_ADDR":"192.0.2.123"})
+        self.assertNotIn("speaker_attribution_review", remote.json["capabilities"])
+
+    def test_anonymous_merge_split_are_explicit_and_do_not_merge_people(self):
+        first,second = self._two_stable_speakers()
+        self.apply(self.preview([first,second], action="merge"), "merge-local-0000001")
+        a,b = self.view(first,second)["items"]
+        self.assertEqual(a["manual_group"], b["manual_group"])
+        self.assertEqual(a["state"], "anonymous")
+        self.assertNotIn("display_name", a)
+        self.apply(self.preview([second], action="split"), "split-local-0000001")
+        self.assertNotEqual(*(i["manual_group"] for i in self.view(first,second)["items"]))
+        self.apply(self.preview([first], label="合成甲"), "label-local-0000001")
+        self.apply(self.preview([second], label="合成乙"), "label-local-0000002")
+        self.preview([first,second], action="merge", status=409)
