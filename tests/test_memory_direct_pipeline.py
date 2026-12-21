@@ -559,6 +559,85 @@ class MemoryDirectPipelineTest(unittest.TestCase):
                 self.wb.business_memory.refresh_learning_sources(db, self.wb._meeting(db, self.owner, mid))
                 self.assertEqual(self.wb.business_memory._read(db, "wb_business_memory_job", key)["status"], "queued")
 
+    def test_fresh_ended_meeting_is_claimed_ahead_of_historical_backfill_queue(self):
+        old_mids = [
+            self._make_ended_meeting([f"旧会议{i}：星桥网关历史规则{i}按双人核对执行。"])
+            for i in range(3)
+        ]
+        # Enable learn_completed so _scan_history_page backfills the 3 older ended meetings.
+        recipient = self._recipient_id()
+        self.wb.business_memory.configure(self.owner, recipient, True)
+        with self.store.transaction() as db:
+            cfg = self.wb.business_memory._config(db, self.owner["project_id"])
+            cfg.update(learn_completed=True, learn_future=True, scan_after="")
+            self.wb.business_memory.store._put(db, "wb_business_memory_settings", self.owner["project_id"], cfg)
+            self.wb.business_memory._scan_history_page(db, self.owner["project_id"], cfg)
+            # Age backfill jobs and make them immediately claimable.
+            for idx, mid in enumerate(old_mids):
+                k = f"{self.owner['project_id']}:{mid}"
+                job = self.wb.business_memory._read(db, "wb_business_memory_job", k)
+                self.assertTrue(job.get("backfill"))
+                job.update(created_at=1000.0 + idx, after=0.0)
+                self.wb.business_memory.store._put(db, "wb_business_memory_job", k, job)
+
+        # Now a brand-new live meeting ends after the historical backfill was queued.
+        fresh_mid = self._make_ended_meeting(["星桥网关新会决定：灰度发布前必须核对接口契约。"])
+        fresh_key = f"{self.owner['project_id']}:{fresh_mid}"
+        with self.store.transaction() as db:
+            job = self.wb.business_memory._read(db, "wb_business_memory_job", fresh_key)
+            self.assertFalse(job.get("backfill"))
+            job.update(created_at=2000.0, after=0.0)
+            self.wb.business_memory.store._put(db, "wb_business_memory_job", fresh_key, job)
+
+        claimed_first = self.wb.business_memory.claim(self.agent, recipient)
+        self.assertIsNotNone(claimed_first)
+        self.assertEqual(claimed_first["meeting_id"], fresh_mid)
+
+    def test_direct_mode_rejects_overgeneralized_scope_tentative_hypothesis_and_ephemeral_todo(self):
+        mid = self._make_ended_meeting([
+            "本轮委托方要求星桥微调语料用更大参数底座生成。",
+            "假设自动化脚本回放效果等同真实坐席使用。",
+            "北辰代理本周内给出桌面操控试用结论。",
+            "林工培训核验标准：需同时检查能否听懂、能否外讲并邮件反馈。",
+        ])
+        self._enable_memory(mid)
+        model = StubDirectModel([{
+            "entries": [
+                # 1) Drops "本轮" and elevates to universal "必须" without scope -> rejected
+                {
+                    "kind": "rule", "subject": "星桥微调", "key": "语料底座",
+                    "text": "星桥微调语料必须使用更大参数底座生成。",
+                    "scope": "", "confidence": "explicit", "evidence_ids": [1],
+                },
+                # 2) Unverified hypothesis marked explicit -> rejected
+                {
+                    "kind": "rule", "subject": "自动化脚本回放", "key": "测试等效性",
+                    "text": "自动化脚本回放效果等同真实坐席使用。",
+                    "scope": "", "confidence": "explicit", "evidence_ids": [2],
+                },
+                # 3) Relative-deadline one-off todo -> rejected
+                {
+                    "kind": "rule", "subject": "北辰代理", "key": "试用排期",
+                    "text": "北辰代理本周内给出桌面操控试用结论。",
+                    "scope": "", "confidence": "explicit", "evidence_ids": [3],
+                },
+                # 4) Legitimate scoped verification standard -> accepted
+                {
+                    "kind": "verification", "subject": "林工培训", "key": "培训核验标准",
+                    "text": "林工培训核验需同时检查能否听懂、能否外讲并邮件反馈。",
+                    "scope": "", "confidence": "explicit", "evidence_ids": [4],
+                },
+            ]
+        }])
+        self._run_until_idle(model)
+        view = self.wb.business_memory.settings(self.owner, self._recipient_id())
+        self.assertEqual([e["key"] for e in view["entries"]], ["培训核验标准"])
+        with self.store.transaction() as db:
+            job = self.wb.business_memory._read(db, "wb_business_memory_job", f"{self.owner['project_id']}:{mid}")
+        rejected = job["review_diagnostics"]["rejected"]
+        self.assertEqual(rejected.get("semantic_conflict"), 2)
+        self.assertEqual(rejected.get("ephemeral_todo"), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

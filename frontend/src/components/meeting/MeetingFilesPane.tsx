@@ -168,15 +168,15 @@ export function MeetingFilesPane({
       )}
 
       {/* Primary document cards: Summary & Full Transcript */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+      <div className="grid grid-cols-[repeat(auto-fit,minmax(240px,1fr))] gap-3">
         {/* Summary card */}
         <div className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-4 space-y-2.5">
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <FileText className="w-4 h-4 text-[var(--accent)]" />
-              <span className="text-[14px] font-semibold text-[var(--text)]">会议纪要</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <FileText className="w-4 h-4 text-[var(--accent)] shrink-0" />
+              <span className="text-[14px] font-semibold text-[var(--text)] whitespace-nowrap">会议纪要</span>
             </div>
-            <span className="text-[11.5px] text-[var(--muted)]">
+            <span className="text-[11.5px] text-[var(--muted)] text-right">
               {summary.label}
             </span>
           </div>
@@ -233,11 +233,11 @@ export function MeetingFilesPane({
         {/* Transcript card */}
         <div className="rounded-[14px] border border-[var(--line)] bg-[var(--raised)] shadow-[0_1px_2px_rgba(15,23,42,0.035)] dark:shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] p-4 space-y-2.5">
           <div className="flex items-start justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <FileText className="w-4 h-4 text-[var(--muted)]" />
-              <span className="text-[14px] font-semibold text-[var(--text)]">完整转写</span>
+            <div className="flex items-center gap-2 shrink-0">
+              <FileText className="w-4 h-4 text-[var(--muted)] shrink-0" />
+              <span className="text-[14px] font-semibold text-[var(--text)] whitespace-nowrap">完整转写</span>
             </div>
-            <span className="text-[11.5px] text-[var(--muted)]">Markdown</span>
+            <span className="text-[11.5px] text-[var(--muted)] whitespace-nowrap shrink-0">Markdown</span>
           </div>
           {isOwner && meeting.transcript_reading && onTranscriptReading && (
             <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
