@@ -183,7 +183,15 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         let link = try connected(connectUnix(info.path),pid:info.expectedPID,grant:info.grant)
         if role == "stale-writer" || role == "discontinuous-writer" {
             try send(link,fixture,role == "stale-writer" ? 1 : 3,info.grant)
-            return
+            // Keep the kernel process identity live through the receiver's
+            // PID check. The receiver closes the socket after the assertion.
+            let until = clockNS() + 2_000_000_000
+            repeat {
+                do { _ = try link.receive(for:info.grant) }
+                catch SpeakerPeerChannel.Failure.unavailable { return }
+                usleep(500)
+            } while clockNS() < until
+            throw Probe.failed("receiver did not close fixture connection")
         }
         if role == "stalled-consumer" {
             sleep(4); return
@@ -211,6 +219,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
 
     private static func report(_ method: String,_ first: UInt64,_ finish: UInt64,_ helper: UInt64,_ worker: UInt64) {
         print("topology=\(method) n=\(batches) first_result_ms=\(Double(first)/1e6) child_join_ms=\(Double(finish)/1e6) helper_peak_rss_bytes=\(helper) worker_peak_rss_bytes=\(worker) synthetic_gaps=0")
+        fflush(stdout)
     }
     private static func runA(root: String) throws {
         let path = root + "/a", g = UUID(), start = clockNS()
@@ -272,6 +281,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
             usleep(500)
         }
         try check(sequenceGap == 1..<3, "missing sequence interval attached to receipt")
+        peer.invalidate()
         try source.ensureExit()
         for (index, variant) in ["stop","revoked","track","meeting","epoch","purpose","version","window","expiry"].enumerated() {
             let path = root + "/c\(index)", g = UUID()
