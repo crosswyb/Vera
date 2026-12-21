@@ -18,6 +18,8 @@ python3 native/scripts/probe_desktop_backend.py
 
 运行 `python tools/verify_meeting_workbench.py --native` 可执行离线检查（含 `smoke.sh` 的 AudioCore 契约与 CAF 原样读写检查）。完整 Xcode 环境还可运行 `swift test --package-path native`（仅有 Command Line Tools 时缺少 XCTest）。JSONL 命令见[音频助手](Sources/AudioHelper/AudioHelper.swift)，事件定义见 [AudioEvent](Sources/AudioCore/AudioEvent.swift)。
 
+发言人记忆的原生测试只使用合成数据，检查音频旁路、撤权、匹配器和本机加密存储；不会开启普通 App 的跨会辨声、自动署名或历史录音处理。维护者可查[原生边界与复跑命令](SPEAKER-MEMORY.md)和[发言人评测与启用条件](../docs/speaker-memory-evaluation.md)。真实录音授权、最低设备和正式签名升级不能用这套测试替代。
+
 ## 本机路径与录音归档
 
 桌面 App 使用独立用户路径，不读取项目根目录的 `.env.live`，也不随包打包个人配置、凭据、数据库或会议录音：
