@@ -128,6 +128,7 @@ struct SpeakerSampleVersion: Codable, Equatable {
     fileprivate var filename: String { "\(stem).vsc" }
     fileprivate var marker: String { "\(stem).receipt" }
     fileprivate var temporary: String { "\(stem).pending" }
+    fileprivate var intent: String { "\(stem).intent" }
     fileprivate var aad: Data {
         Data("vera.speaker.v1|\(scope.project)|\(scope.owner)|\(scope.domain)|\(stem)".utf8)
     }
@@ -140,6 +141,7 @@ enum SpeakerVaultUse { case stage, read, erase }
 /// use. Neither receipt nor ciphertext can restore revoked ledger authority.
 final class SpeakerVault {
     enum OpenMode { case create, use, cleanup }
+    enum Erasure { case removed, unallocated }
     private struct DirectoryReceipt: Codable, Equatable {
         let scope: SpeakerVaultScope
         let identity: SpeakerFileIdentity
@@ -148,6 +150,10 @@ final class SpeakerVault {
     private struct WriteReceipt: Codable, Equatable {
         let ref: SpeakerSampleVersion
         let file: SpeakerFileIdentity
+    }
+    private struct IntentReceipt: Codable, Equatable {
+        let ref: SpeakerSampleVersion
+        let directory: SpeakerFileIdentity
     }
     private let scope: SpeakerVaultScope
     private let directory: Int32
@@ -318,6 +324,34 @@ final class SpeakerVault {
         return receipt
     }
 
+    /// Ledger calls this before asking the backend to authorize a write. On
+    /// restart it proves the host had a scoped directory before the claim,
+    /// not that an untrusted path should be erased.
+    func recordClaimIntent(_ ref: SpeakerSampleVersion) throws {
+        try require(ref, .stage)
+        let intent = IntentReceipt(ref:ref,directory:identity)
+        var info = stat()
+        if fstatat(directory, ref.intent, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw SpeakerVaultError.unavailable }
+            try Self.putReceipt(intent,ref.intent,directory)
+        } else {
+            let previous: IntentReceipt = try Self.getReceipt(ref.intent,directory)
+            guard previous == intent, synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.corrupt }
+        }
+    }
+
+    func hasClaimIntent(_ ref: SpeakerSampleVersion) throws -> Bool {
+        try require(ref, .erase)
+        var info = stat()
+        if fstatat(directory, ref.intent, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw SpeakerVaultError.unavailable }
+            return false
+        }
+        let intent: IntentReceipt = try Self.getReceipt(ref.intent,directory)
+        guard intent == IntentReceipt(ref:ref,directory:identity) else { throw SpeakerVaultError.corrupt }
+        return true
+    }
+
     /// On uncertain acknowledgement, the app ledger must still reserve the
     /// exact version. A complete final blob can be reconciled, but this method
     /// never promotes an interrupted tmp or authorizes a read by itself.
@@ -326,6 +360,17 @@ final class SpeakerVault {
         _ = try decrypt(ref)
         try require(ref, .stage)
         guard fsync(directory) == 0 else { throw SpeakerVaultError.unavailable }
+    }
+
+    func hasPublishedStage(_ ref: SpeakerSampleVersion) throws -> Bool {
+        try require(ref, .stage)
+        var info = stat()
+        if fstatat(directory, ref.filename, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT else { throw SpeakerVaultError.unavailable }
+            return false
+        }
+        try verifyPublishedStage(ref)
+        return true
     }
 
     func read(_ ref: SpeakerSampleVersion) throws -> Data {
@@ -357,8 +402,27 @@ final class SpeakerVault {
     /// The local receipt is retained as a tombstone so retries may verify the
     /// same operation. No glob, link traversal, arbitrary filename, or decrypt.
     func erase(_ ref: SpeakerSampleVersion) throws {
+        _ = try erase(ref, attestUnallocated: false)
+    }
+
+    /// Only an authenticated, quiesced owner executor may request the no-write
+    /// attestation. Missing scope/unsafe names or a damaged receipt are not proof.
+    func erase(_ ref: SpeakerSampleVersion, attestUnallocated: Bool) throws -> Erasure {
         try require(ref, .erase)
         guard !mayUse(ref, .read) && !mayUse(ref, .stage) else { throw SpeakerVaultError.unauthorized }
+        var marker = stat()
+        if fstatat(directory, ref.marker, &marker, AT_SYMLINK_NOFOLLOW) != 0 {
+            guard errno == ENOENT, attestUnallocated else { throw SpeakerVaultError.unavailable }
+            for name in [ref.filename, ref.temporary] {
+                var entry = stat()
+                guard fstatat(directory, name, &entry, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else {
+                    throw SpeakerVaultError.conflict
+                }
+            }
+            try require(ref, .erase)
+            guard synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.unavailable }
+            return .unallocated
+        }
         let receipt = try receipt(ref)
         for name in [ref.filename, ref.temporary] {
             var info = stat()
@@ -372,5 +436,6 @@ final class SpeakerVault {
         // Even if unlink succeeded on an earlier attempt and synchronization
         // failed, absence alone does not acknowledge a durable cleanup.
         guard synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.unavailable }
+        return .removed
     }
 }

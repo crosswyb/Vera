@@ -57,9 +57,11 @@ private final class SyntheticTrack: CapturedAudioSource {
         let a = SpeakerSampleVersion(scope:scope, profile:UUID(), source:UUID(), modelGeneration:UUID(), version:1)
         let b = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:2)
         let interruption = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:3)
+        let neverWritten = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:4)
+        let unknown = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:5)
         let record = Data("fixture sample - not a real voice".utf8)
         var active: [SpeakerSampleVersion] = []
-        var staged = [a,b,interruption]
+        var staged = [a,b,interruption,neverWritten]
         var erased: [SpeakerSampleVersion] = []
         var canPublish = true
         var syncAttempts = 0
@@ -91,6 +93,8 @@ private final class SyntheticTrack: CapturedAudioSource {
         ownerPresent = false
         try rejects("locked owner session cannot use open handle") { try vault!.stage(record,as:a) }
         ownerPresent = true
+        try vault!.recordClaimIntent(neverWritten)
+        try vault!.recordClaimIntent(neverWritten)
         try vault!.stage(record,as:a)
         try rejects("staged != committed") { _ = try vault!.read(a) }
         try rejects("no overwrite of existing object") { try vault!.stage(Data([1]),as:a) }
@@ -113,6 +117,15 @@ private final class SyntheticTrack: CapturedAudioSource {
         }
         let unrelated = domainDir.appendingPathComponent("." + UUID().uuidString + ".pending")
         try Data([1,2,3]).write(to:unrelated)
+        // Model interruption after the inode was durably registered but
+        // before a complete encrypted payload reached disk.
+        let truncated = try FileHandle(forWritingTo:pending)
+        try truncated.truncate(atOffset:5)
+        try truncated.close()
+        let unknownName = [unknown.profile.uuidString,unknown.source.uuidString,unknown.modelGeneration.uuidString,
+                           String(unknown.version),"pending"].joined(separator:".")
+        let unknownFile = domainDir.appendingPathComponent(unknownName)
+        try Data().write(to:unknownFile)
         let otherProject = SpeakerVaultScope(project:UUID(),owner:scope.owner,domain:scope.domain)
         let otherOwner = SpeakerVaultScope(project:scope.project,owner:UUID(),domain:scope.domain)
         for other in [otherProject,otherOwner] {
@@ -134,15 +147,24 @@ private final class SyntheticTrack: CapturedAudioSource {
 
         // An authorized owner can finish local deletion even when no key can
         // be loaded. This also covers a normal restart after a partial write.
-        staged.removeAll { $0 == interruption }
+        staged.removeAll { $0 == interruption || $0 == neverWritten }
         erased.append(interruption)
+        erased += [neverWritten,unknown]
         active.removeAll { $0 == a }; erased.append(a)
         let priorReads = keys.readCount
         keys.locked = true
         vault = try open(scope,.cleanup)
         try rejects("cleanup handle cannot decrypt") { _ = try vault!.read(a) }
         try rejects("unrelated sample cannot be erased") { try vault!.erase(b) }
-        try vault!.erase(interruption)
+        try rejects("absent without explicit attestation is not a cleanup receipt") { try vault!.erase(neverWritten) }
+        try check(try vault!.hasClaimIntent(neverWritten),"reopened host can prove before-claim intent without the key")
+        try check(try !vault!.hasClaimIntent(unknown),"file name alone isn't a recorded intent")
+        try check(try vault!.erase(neverWritten,attestUnallocated:true) == .unallocated,"no-write is distinct from deleted")
+        try rejects("unregistered exact-name placeholder isn't a trusted allocation") {
+            _ = try vault!.erase(unknown,attestUnallocated:true)
+        }
+        try check(FileManager.default.fileExists(atPath:unknownFile.path),"unknown placeholder was not modified")
+        try check(try vault!.erase(interruption,attestUnallocated:true) == .removed,"registered truncated file erased without decrypting")
         syncSucceeds = false
         try rejects("unlink without durable sync can't acknowledge cleanup") { try vault!.erase(a) }
         let beforeRetry = syncAttempts
@@ -156,6 +178,7 @@ private final class SyntheticTrack: CapturedAudioSource {
         keys.locked = false
         keys.values[scope.domain] = saved
         vault = try open()
+        try check(try vault!.hasPublishedStage(b), "published stage is recoverable after lost acknowledgement")
         try vault!.verifyPublishedStage(b)
         try rejects("reconciliation is not activation") { _ = try vault!.read(b) }
         staged.removeAll(); active.append(b)
