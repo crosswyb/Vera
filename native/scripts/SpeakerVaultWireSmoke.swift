@@ -4,6 +4,24 @@ import Darwin
 import Foundation
 
 private struct FixtureCommand: Decodable {
+    struct Selected: Decodable {
+        let directory: String
+        let leaf: String
+        let size: Int64
+        let device: Int32
+        let inode: UInt64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let sealedSource: String
+        let meetingID: String
+        let segmentID: String
+        let revision: UInt64
+        let consentVersion: UInt64
+        let startMS: UInt64
+        let endMS: UInt64
+        let graphs: String
+    }
+    let selected: Selected?
     let port: Int
     let agent: String
     let vaultToken: String
@@ -42,8 +60,19 @@ private struct FixtureKeys: SpeakerMasterKeyProvider {
             let state: String
             switch c.operation {
             case .store:
+                var selected: (SpeakerSelectedEmbeddingLab.ApprovedSource,URL)?
+                if let proof = c.selected {
+                    guard proof.startMS < proof.endMS else { exit(3) }
+                    selected = (.init(directory:URL(fileURLWithPath:proof.directory,isDirectory:true),leaf:proof.leaf,
+                        sealedIdentity:SpeakerFileIdentity(device:proof.device,inode:proof.inode),sealedSize:proof.size,
+                        sealedModifiedSeconds:proof.modifiedSeconds,sealedModifiedNanoseconds:proof.modifiedNanoseconds,
+                        sourceToken:proof.sealedSource,meetingID:proof.meetingID,segmentID:proof.segmentID,
+                        revision:proof.revision,project:c.project,modelGeneration:c.model,
+                        selected:proof.startMS..<proof.endMS,consentVersion:proof.consentVersion),
+                        URL(fileURLWithPath:proof.graphs,isDirectory:true))
+                }
                 state = try await host.store(sample:c.sample,profile:c.profile,version:c.sampleVersion,scope:scope,
-                                             model:c.model,root:root,keys:FixtureKeys(),create:c.create,verify:c.verify)
+                                             model:c.model,root:root,keys:FixtureKeys(),create:c.create,verify:c.verify,selected:selected)
             case .remove:
                 state = try await host.remove(sample:c.sample,profile:c.profile,version:c.sampleVersion,physicalVersion:c.physicalVersion,
                                               scope:scope,model:c.model,root:root)

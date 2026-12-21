@@ -5,6 +5,9 @@ generates and seals its test-only sample itself; this harness never receives it.
 """
 from pathlib import Path
 import json
+import math
+import wave
+from array import array
 import subprocess
 import sys
 import tempfile
@@ -17,7 +20,7 @@ from tests.test_speaker_profiles import SpeakerProfilesTest
 from live.speaker_profiles import SourceWithdrawal
 
 
-def main(executable):
+def main(executable, graphs=None):
     fixture = SpeakerProfilesTest()
     fixture.setUp()
 
@@ -73,13 +76,18 @@ def main(executable):
                     fixture.entry(refs[0], selected=True), fixture.entry(refs[2], selected=True)
                 )["results"]
 
-                def launch(row, state, *, create=False, remove=False, verify=False, reject=False, wrong=False):
+                def launch(row, state, *, create=False, remove=False, verify=False, reject=False, wrong=False,
+                           selected=None, model=None):
                     command = {
                         **fixed, "profile": row["profile_id"], "sample": row["sample_id"],
                         "sampleVersion": row["sample_version"] if not remove else row["sample_version"] + 1,
                         "physicalVersion": row["sample_version"], "create": create, "verify": verify,
                         "operation": "remove" if remove else "store",
                     }
+                    if model:
+                        command["model"] = model
+                    if selected is not None:
+                        command["selected"] = selected
                     if wrong:
                         command["vaultToken"] = fixture.qa.speech["X-ZSJH-Speech-Token"]
                     result = subprocess.run(
@@ -118,6 +126,66 @@ def main(executable):
                 print("PASS: synthetic Flask vault claim and durable AES-GCM file; new boot fenced old activation, "
                       "reopen reconciled without rewriting, withdrawal fenced late activation, and targeted cleanup "
                       "completed without key access.")
+                if graphs:
+                    fixture.fresh()
+                    fixture.qa.start()
+                    segments = fixture.qa.session()
+                    # Only 1–5 s is selected, with deliberately different
+                    # synthetic audio on the unselected edges.
+                    ref, _ = fixture.qa.event(sid="authorized", start=1000, end=5000, text="合成已选片段。")
+                    fixture.qa.window(segments["lease"], start=1000, end=5000, ranges=[
+                        {"quality":"speech", "anonymous_group":"g1", "start_ms":1000, "end_ms":5000},
+                    ])
+                    fixture.qa.apply(fixture.qa.preview([ref], label="合成甲"), "selected-embedding-001")
+                    with fixture.wb.store.read_transaction() as db:
+                        meeting = fixture.wb.store._get(db, "wb_meeting", fixture.qa.mid)
+                        recording = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
+                    recording.parent.chmod(0o700)
+                    with wave.open(str(recording), "wb") as target:
+                        target.setnchannels(1)
+                        target.setsampwidth(2)
+                        target.setframerate(16000)
+                        target.writeframes(array("h", (
+                            (10000 if index % 2 else -10000) if index < 16000 or index >= 80000 else
+                            int(6500 * math.sin(2 * math.pi * 229 * index / 16000) *
+                                (0.6 + 0.15 * math.sin(index / 1240))) for index in range(96000)
+                        )).tobytes())
+                    recording.chmod(0o600)
+                    for seq, kind, extra in [
+                        (8, "audio.recording", {"state":"saved", "frames_received":96000, "audio_end_ms":6000}),
+                        (9, "audio.status", {"state":"stopped"}),
+                    ]:
+                        fixture.qa.call("/internal"+fixture.qa.base+"/audio-events",
+                            {"meeting_id":fixture.qa.mid,"capture_epoch":"track","source":"microphone",
+                             "stream_id":"microphone-track","seq":seq,"type":kind,
+                             "occurred_at":"2026-12-21T09:00:00Z", **extra}, headers=fixture.qa.agent)
+                    fixture.qa.call(fixture.qa.base+"/capture/finish",
+                                    {"capture_epoch":"track", "saved":True}, headers=fixture.qa.speech)
+                    fixture.qa.call(fixture.qa.base+"/controls", {"action":"end"})
+                    row = fixture.enroll(fixture.entry(ref,selected=True))["results"][0]
+                    assert row["state"] == "waiting_vault", row
+                    selected_source = fixture.lookup(row)["source"]
+                    ident = recording.stat()
+                    proof = {
+                        "directory":str(recording.parent), "leaf":recording.name, "size":ident.st_size,
+                        "device":ident.st_dev, "inode":ident.st_ino, "modifiedSeconds":ident.st_mtime_ns//10**9,
+                        "modifiedNanoseconds":ident.st_mtime_ns%10**9, "sealedSource":selected_source["sealed_source"],
+                        "meetingID":selected_source["meeting_id"], "segmentID":selected_source["segment_id"],
+                        "revision":selected_source["revision"], "consentVersion":selected_source["grant"],
+                        "startMS":selected_source["source_range"][0],"endMS":selected_source["source_range"][1],
+                        "graphs":graphs,
+                    }
+                    model = "7E73EA30-9970-6A21-CF06-E478C4440D1E"
+                    launch(row, "active", selected=proof, model=model)
+                    assert fixture.lookup(row)["state"] == "active"
+                    assert [p.stat().st_size for p in vault.rglob("*.vsc")] == [1052], "native CoreML result sealed"
+                    fixture.controller.remove_source(fixture.owner,row["sample_id"],
+                                                     SourceWithdrawal(expected_sample_version=row["sample_version"]))
+                    launch(row, "removed", remove=True, model=model)
+                    assert fixture.lookup(row)["state"] == "removed"
+                    assert not list(vault.rglob("*.vsc"))
+                    print("PASS: confirmed selected 4s native WAV → pinned FBank/Embed → sealed 256-float template → scoped activation and cleanup.")
+
         finally:
             server.shutdown()
             server.server_close()
@@ -127,4 +195,4 @@ def main(executable):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1],sys.argv[2] if len(sys.argv)>2 else None)

@@ -18,6 +18,11 @@ struct SpeakerFileIdentity: Codable, Equatable {
     let device: Int32
     let inode: UInt64
 
+    init(device: Int32, inode: UInt64) {
+        self.device = device
+        self.inode = inode
+    }
+
     init(_ info: stat) {
         device = info.st_dev
         inode = info.st_ino

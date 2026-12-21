@@ -133,17 +133,27 @@ final class SpeakerVaultLabBridge {
     /// The caller's separately authorized fixture issues a one-operation
     /// handle. Bytes are generated and consumed here on the native host.
     func store(sample:String,profile:String,version:UInt64, scope:SpeakerVaultScope, model:UUID,
-               root:URL, keys:any SpeakerMasterKeyProvider, create:Bool, verify:Bool) async throws -> String {
+               root:URL, keys:any SpeakerMasterKeyProvider, create:Bool, verify:Bool,
+               selected: (SpeakerSelectedEmbeddingLab.ApprovedSource,URL)? = nil) async throws -> String {
+        let localDeadline = ContinuousClock.now + .seconds(55)
         let lease = try await claim(sample:sample,profile:profile,version:version,purpose:.store)
         let sampleRef = try SpeakerSampleVersion(scope:scope,profile:Self.opaqueID(profile),source:Self.opaqueID(sample),
                                                  modelGeneration:model,version:version)
+        if let (source,_) = selected {
+            guard let declared = lease.source, SpeakerSelectedEmbeddingLab.compatible(declared,with:source,for:sampleRef)
+            else { throw Failure.inactive }
+        }
         var localActive = false
         let vault = try SpeakerVault(parent:root,scope:scope,mode:create ? .create : .use,
-                                     keys:keys,ownerSessionActive:{ !localActive }) { ref,use in
+                                     keys:keys,ownerSessionActive:{ !localActive && ContinuousClock.now < localDeadline }) { ref,use in
             ref == sampleRef && use == .stage && !localActive
         }
         if verify {
             try vault.verifyPublishedStage(sampleRef)
+        } else if let (source,graphs) = selected {
+            try SpeakerSelectedEmbeddingLab.withSealedTemplate(for:source,graphs:graphs,current:{ !localActive && ContinuousClock.now < localDeadline }) {
+                try vault.stage($0,as:sampleRef)
+            }
         } else {
             let vector = (0..<32).map { index in Float(index)/32.0 - 0.5 }
             try vector.withUnsafeBytes { try vault.stage(Data($0),as:sampleRef) }
