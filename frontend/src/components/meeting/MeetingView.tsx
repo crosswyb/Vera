@@ -1,3 +1,4 @@
+import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
@@ -1474,11 +1475,11 @@ export function MeetingView(props: MeetingViewProps) {
                 </div>
               )}
               {props.localApi && speakerReviewVersion !== undefined && (
-                  <SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
+                  <SpeakerViewFence preserveShell api={props.localApi}><SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
                     api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
                     permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
-                    onInspect={props.onInspectSegment} />
+                    onInspect={props.onInspectSegment} /></SpeakerViewFence>
                 )}
               <div className="flex-1 min-h-0">
                 <TranscriptPane
@@ -1761,10 +1762,10 @@ export function MeetingView(props: MeetingViewProps) {
               nativeAvailable={nativeAvailable}
               previewKind={filePreviewKind}
               namedReading={props.localApi && speakerReviewVersion !== undefined && isEnded ? (
-                <SpeakerNamedReading key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
+                <SpeakerViewFence api={props.localApi}><SpeakerNamedReading key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
                   api={props.localApi} meetingId={meeting.id} grantVersion={speakerReviewVersion}
                   canGenerate={meeting.transcript_reading?.state === 'ready' && speakerReviewVersion > 0}
-                  current={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)} />
+                  current={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)} /></SpeakerViewFence>
               ) : undefined}
               previewTitle={filePreviewKind === 'summary' ? '会议纪要' : '完整转写'}
               previewContent={filePreviewContent}

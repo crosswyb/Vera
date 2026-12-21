@@ -1,3 +1,4 @@
+import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, X } from 'lucide-react'
 import { SpeakerEvidenceName } from './SpeakerOutputs'
@@ -214,10 +215,10 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
           {text && !preview.error && ctx?.available && ctx.speakerReviewVersion !== undefined &&
             ctx.speakerReviewVersion > 0 && typeof preview.ref.revision === 'number' && !issue(ctx, q, preview.kind, preview.ref) &&
             ctx.current(ctx.meetingId,ctx.authGeneration) && (
-              <SpeakerEvidenceName key={JSON.stringify([ctx.meetingId,ctx.authGeneration,ctx.speakerReviewVersion,
+              <SpeakerViewFence api={ctx.api}><SpeakerEvidenceName key={JSON.stringify([ctx.meetingId,ctx.authGeneration,ctx.speakerReviewVersion,
                 preview.ref.segment_id,preview.ref.revision])} api={ctx.api} meetingId={ctx.meetingId}
                 grantVersion={ctx.speakerReviewVersion} source={{segment_id:preview.ref.segment_id, revision:preview.ref.revision}}
-                current={() => ctx.current(ctx.meetingId,ctx.authGeneration)} />
+                current={() => ctx.current(ctx.meetingId,ctx.authGeneration)} /></SpeakerViewFence>
             )}
           {text && !preview.error && (ctx && loaded(ctx, preview.ref)
             ? <button className="mac-btn-secondary" type="button" onClick={() => void check(preview, true)}>定位到转写</button>

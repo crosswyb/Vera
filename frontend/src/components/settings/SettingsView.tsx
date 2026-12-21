@@ -1,3 +1,4 @@
+import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { useEffect, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
 import { GlassTabs } from '../liquid-glass'
@@ -159,7 +160,7 @@ export function SettingsView(props: SettingsViewProps) {
         </header>
 
         {activeTab === 'speaker' && (isOwner && nativeAvailable && props.speakerProfiles?.current() ?
-          <SpeakerProfileSettings key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/> : <p>当前无可用的本机发言人档案权限。</p>)}
+          <SpeakerViewFence api={api}><SpeakerProfileSettings key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : <p>当前无可用的本机发言人档案权限。</p>)}
         {activeTab === 'start' && (
           <div className="space-y-3">
             <div>

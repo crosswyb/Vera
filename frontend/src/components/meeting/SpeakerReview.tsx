@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import {SpeakerEpoch} from './SpeakerViewFence'
+import { useContext,useLayoutEffect, useRef, useState } from 'react'
 import { SpeakerMeetingScope } from './SpeakerMeetingScope'
 import { SpeakerPersonEvidence } from './SpeakerPersonEvidence'
 import { SpeakerEnrollment } from './SpeakerEnrollment'
@@ -16,6 +17,7 @@ const pageSize = 12
 
 // Identity is scoped to this owner-only surface; never attach names to a transcript, search, or native command.
 export function SpeakerReview(props: Props) {
+  const epoch=useContext(SpeakerEpoch)
   const [open, setOpen] = useState(false)
   const [offset, setOffset] = useState(0)
   const [frozen, setFrozen] = useState<string[]>([])
@@ -45,7 +47,7 @@ export function SpeakerReview(props: Props) {
     {open && available.some(s => !frozenIds.has(s.segment_id)) &&
       <button className={button} onClick={useLatest}>载入新发言并重新选择</button>}
     {open && props.permissionCurrent() && <ReviewPage {...props} rows={rows}
-      key={JSON.stringify([props.meetingId, rows.map(toRef)])}
+      key={JSON.stringify([props.meetingId,epoch,rows.map(toRef)])}
       older={end > 120 ? () => setOffset(n => n + 120) : undefined}
       newer={offset > 0 ? () => setOffset(n => Math.max(0, n - 120)) : undefined} />}
   </section>

@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from 'react'
+import {useSpeakerLease,validStamp} from '../../lib/speakerViewLease'
+import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   ChevronDown,
   MessageSquarePlus,
@@ -137,6 +138,26 @@ export function VeraChatView({
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
   const [recoveredAnswer, setRecoveredAnswer] = useState<(AskPendingAnswer & { sessionId: string }) | null>(null)
   const [busy, setBusy] = useState(false)
+  const [speakerTransient,setSpeakerTransient]=useState<{sid:string;scope:string;stamp:string;turn:AskTurn}|null>(null)
+  const privacyEpoch=useRef(0),verifiedPrivate=useRef(false)
+  const clearPrivate=()=>{privacyEpoch.current++;verifiedPrivate.current=false;setSpeakerTransient(null)}
+  const privateLease=useSpeakerLease(api,!!speakerTransient)
+  // Never copy the protected question or answer into ordinary history. Pending text exists only in this active view.
+  useLayoutEffect(()=>{
+    const clear=()=>{clearPrivate();setPendingQuestion(null)},hidden=()=>{if(document.hidden)clear()}
+    window.addEventListener('blur',clear);document.addEventListener('visibilitychange',hidden)
+    return ()=>{window.removeEventListener('blur',clear);document.removeEventListener('visibilitychange',hidden)}
+  },[])
+  useLayoutEffect(()=>{clearPrivate()},[api,scopeMeetingId,effectiveEntryMeetingId,initialSessionId])
+  useLayoutEffect(()=>{
+    if(!speakerTransient)return
+    if(privateLease.gate.valid(speakerTransient.stamp))verifiedPrivate.current=true
+    if(verifiedPrivate.current&&!privateLease.gate.valid(speakerTransient.stamp)||privateLease.state.stamp&&privateLease.state.stamp!==speakerTransient.stamp){clearPrivate();return}
+    // The answer may arrive before the first status GET. It is not rendered while unverified,
+    // and a failed/revoked read cannot reappear after the service later recovers.
+    const expire=window.setTimeout(()=>{if(!privateLease.gate.valid(speakerTransient.stamp))clearPrivate()},850)
+    return ()=>window.clearTimeout(expire)
+  },[speakerTransient,privateLease.gate,privateLease.state])
   const [statusMsg, setStatusMsg] = useState('')
   const [statusIsError, setStatusIsError] = useState(false)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
@@ -235,6 +256,7 @@ export function VeraChatView({
   }
 
   const openSession = async (sid: string) => {
+    clearPrivate()
     if (busyRef.current) return
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
@@ -403,6 +425,7 @@ export function VeraChatView({
   }
 
   const handleNewSession = async () => {
+    clearPrivate()
     const seq = ++requestSeqRef.current
     awaitingDisplayRef.current = null
     setPendingQuestion(null)
@@ -470,11 +493,13 @@ export function VeraChatView({
     setBusyState(true)
     setStatus('')
     if (opts.questionText) {
+      clearPrivate()
       // Starting a new question supersedes any unresolved choose/approve turn on the backend.
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
       setPendingQuestion(opts.questionText)
       setDraft('')
     }
+    const scopeEpoch=privacyEpoch.current
     try {
       const sid = await ensureSession(seq)
       if (!sid || !mountedRef.current || requestSeqRef.current !== seq) return
@@ -503,7 +528,15 @@ export function VeraChatView({
         turn_id: turnId,
         question: res.question || opts.questionText,
       }
-      if (normalizedTurn.status === 'answered') {
+      if (normalizedTurn.private_speaker_read===true){
+        const placeholder:AskTurn={turn_id:turnId,status:'local',private_speaker_read:true,question:'本机人物原话（未联网）',answer:'本机私密内容未保存在通用历史，请在当前授权下重新核对。'}
+        upsertTurn(placeholder)
+        if(!document.hidden&&scopeEpoch===privacyEpoch.current&&validStamp(res.speaker_view_stamp)){
+          setSpeakerTransient({sid,scope:scopeMeetingId,stamp:res.speaker_view_stamp,turn:{...normalizedTurn,
+            citations:[],memory_basis:undefined,coverage:[],source_meeting_id:undefined}})
+        }else clearPrivate()
+        try{await syncSessionAndList(sid,seq,placeholder)}catch{if(mountedRef.current&&requestSeqRef.current===seq)clearPrivate()}
+      } else if (normalizedTurn.status === 'answered') {
         if (document.hidden) {
           awaitingDisplayRef.current = {
             sessionId: sid,
@@ -529,7 +562,7 @@ export function VeraChatView({
       }
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
-        if (opts.questionText) setDraft(opts.questionText)
+        if (opts.questionText && scopeEpoch===privacyEpoch.current && !document.hidden) setDraft(opts.questionText)
         if (opts.followupTurnId && !extra.cancel) {
           // Backend transitions choose/approve out of interactive state before failing; drop stale card.
           setTurns((prev) => prev.filter((t) => t.turn_id !== opts.followupTurnId))
@@ -716,7 +749,10 @@ export function VeraChatView({
               </p>
             </div>
           ) : (
-            turns.map((turn) => {
+            turns.map((stored) => {
+              const turn=speakerTransient&&stored.turn_id===speakerTransient.turn.turn_id&&
+                speakerTransient.sid===currentSessionId&&speakerTransient.scope===scopeMeetingId&&
+                privateLease.gate.valid(speakerTransient.stamp)?speakerTransient.turn:stored
               const citedMeetingIds = Array.from(
                 new Set((turn.citations ?? []).map((c) => c.meeting_id).filter(Boolean)),
               )

@@ -50,7 +50,7 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
     const valid=()=>active.current&&!c.signal.aborted&&id===generation.current&&scope.current()&&!document.hidden
     const opts={fresh:true,signal:c.signal,isCurrent:valid}
     if(!checkOnly){setNotice('');setLoading(true)}
-    const timeout=window.setTimeout(()=>{if(pending.current===c)clear('核对超时，已关闭实名稿。')},4000)
+    const timeout=window.setTimeout(()=>{if(pending.current===c)clear('核对超时，已关闭实名稿。')},checkOnly?650:4000)
     try {
       const r=await api<{state:string; ready:boolean; filename?:string; cleanup_pending:boolean}>(route,opts)
       if(!valid())return
@@ -70,7 +70,7 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
   }
   useLayoutEffect(()=>{
     if(!doc)return
-    const timer=window.setInterval(()=>{void read(true)},2500)
+    const timer=window.setInterval(()=>{void read(true)},700)
     return ()=>window.clearInterval(timer)
   },[doc,route,version])
   return <div className="space-y-2">

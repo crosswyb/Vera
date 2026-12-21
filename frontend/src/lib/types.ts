@@ -951,6 +951,8 @@ export interface AskRecipientInfo {
 }
 
 export interface AskTurn {
+  private_speaker_read?:boolean
+  speaker_view_stamp?:string
   turn_id: string
   id?: string
   question?: string

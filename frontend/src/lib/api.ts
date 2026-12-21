@@ -1,3 +1,4 @@
+import {notifyLocalSpeakerChange,statusPath} from './speakerViewLease'
 export class ApiError extends Error {
   status: number
   details: Record<string, unknown>
@@ -51,7 +52,7 @@ export function createApiClient(config: ApiClientConfig) {
   return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
     if (config.isSessionRetired?.()) throw new DOMException('工作区连接已失效', 'AbortError')
     const localMaterial = /^\/live\/v2\/meetings\/[^/]+\/references(?:\/|$)/.test(path)
-    const speakerReview = /^\/live\/v2\/(?:speaker-profiles|meetings\/[^/]+\/(?:speaker-attribution|speaker-evidence))(?:\/|$)/.test(path)
+    const speakerReview = path===statusPath || /^\/live\/v2\/(?:speaker-profiles|meetings\/[^/]+\/(?:speaker-attribution|speaker-evidence))(?:\/|$)/.test(path)
     if ((localMaterial || speakerReview) && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
@@ -147,6 +148,7 @@ export function createApiClient(config: ApiClientConfig) {
           opts.onServerTime?.(seconds)
         }
       }
+      if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|profile-use|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()
       return payload as T
     } finally {
       if (key && latestRead.get(key) === request) latestRead.delete(key)
