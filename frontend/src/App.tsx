@@ -1,3 +1,4 @@
+import {registerNewSpeakerConsent,type NewSpeakerMode} from './components/meeting/speakerLiveConsent'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { GlassStyles } from './components/liquid-glass'
@@ -1817,6 +1818,7 @@ export function App() {
   }, [])
 
   const handleStartMeeting = async (opts: {
+    speakerMode?:NewSpeakerMode
     title: string
     dataScope: 'real' | 'synthetic'
     audioSource: AudioSourceKind
@@ -1841,6 +1843,8 @@ export function App() {
         },
       },
     })
+    const speakerReceipt=opts.dataScope==='synthetic'&&nativeAvailable&&isOwner&&home?.capabilities?.speaker_live_match_create===true&&!homeRefreshFailed&&opts.speakerMode?
+      await registerNewSpeakerConsent(api,created.id,opts.speakerMode,()=>authGenRef.current===authGeneration):''
     if (opts.speechScope) {
       await api(`/live/v2/meetings/${encodeURIComponent(created.id)}/speech-authorization`, {
         method: 'PUT',
@@ -1858,7 +1862,7 @@ export function App() {
       postNative({ action: 'setAudioSource', audioSource: opts.audioSource })
       postNative({ action: 'startCapture', meetingId: created.id, audioSource: opts.audioSource })
     }
-    notify(`已创建会议「${created.title}」`)
+    notify(`已创建会议「${created.title}」${speakerReceipt?'。'+speakerReceipt:''}`)
   }
 
   const handleImportAudio = async (opts: {
@@ -3033,6 +3037,7 @@ export function App() {
 
       {/* All 16 Dialogs */}
       <StartMeetingDialog
+        syntheticSpeaker={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.speaker_live_match_create===true}
         open={newMeetingOpen}
         recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
         searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}

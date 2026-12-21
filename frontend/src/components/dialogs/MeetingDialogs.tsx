@@ -145,6 +145,8 @@ function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
   </p>
 }
 
+import {liveMinutes,type NewSpeakerMode} from '../meeting/speakerLiveConsent'
+
 /* 1. Start Meeting Dialog */
 export function StartMeetingDialog({
   open,
@@ -156,6 +158,7 @@ export function StartMeetingDialog({
   nativeAvailable,
   nativeState,
   defaultAudioSource,
+  syntheticSpeaker=false,
   onCreate,
 }: {
   open: boolean
@@ -167,9 +170,11 @@ export function StartMeetingDialog({
   nativeAvailable: boolean
   nativeState?: NativeState | null
   defaultAudioSource: AudioSourceKind
+  syntheticSpeaker?:boolean
   onCreate: (opts: {
     title: string
     dataScope: 'real' | 'synthetic'
+    speakerMode?:NewSpeakerMode
     audioSource: AudioSourceKind
     modelRecipient?: string
     searchRecipient?: string
@@ -180,6 +185,7 @@ export function StartMeetingDialog({
 }) {
   const [title, setTitle] = useState('')
   const [scope, setScope] = useState<'real' | 'synthetic'>('real')
+  const [speakerMode,setSpeakerMode]=useState<NewSpeakerMode>('off')
   const [audioSource, setAudioSource] = useState<AudioSourceKind>(defaultAudioSource)
   const [approved, setApproved] = useState<string>()
   const [exampleResearch, setExampleResearch] = useState(true)
@@ -204,7 +210,7 @@ export function StartMeetingDialog({
       setTitle(
         `会议 ${pad(now.getMonth() + 1)}/${pad(now.getDate())} ${pad(now.getHours())}:${pad(now.getMinutes())}`,
       )
-      setScope('real')
+      setScope('real');setSpeakerMode('off')
       setAudioSource(defaultAudioSource)
       setApproved(undefined)
       setApprovedSearch(undefined)
@@ -240,6 +246,7 @@ export function StartMeetingDialog({
       await onCreate({
         title: title.trim(),
         dataScope: scope,
+        ...(syntheticSpeaker && scope==='synthetic' && speakerMode!=='off'?{speakerMode}:{}),
         audioSource,
         allowResearch,
         modelRecipient: scope === 'real' && allowResearch ? approved : undefined,
@@ -296,7 +303,7 @@ export function StartMeetingDialog({
                   <select
                     id="meeting-scope"
                     value={scope}
-                    onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setScope(e.target.value as 'real' | 'synthetic') }}
+                    onChange={(e) => { setApproved(undefined); setApprovedSearch(undefined); setSpeakerMode('off');setScope(e.target.value as 'real' | 'synthetic') }}
                     className="mac-select w-full"
                   >
                     <option value="real">正式会议</option>
@@ -325,6 +332,12 @@ export function StartMeetingDialog({
                 )}
               </div>
 
+              {syntheticSpeaker&&nativeAvailable&&scope==='synthetic'&&<fieldset className="rounded-lg border border-[var(--line)] p-3 space-y-2"><legend>本场发言人 · 隔离合成体验</legend>
+                <label>声音用途 <select className="mac-select" value={speakerMode} onChange={e=>setSpeakerMode(e.target.value as NewSpeakerMode)}>
+                  <option value="off">关闭，不读声音库</option><option value="groups">仅本场匿名分组</option><option value="live">本场分组，并允许实时比对</option>
+                </select></label>
+                <p className="text-xs text-[var(--muted)]">{speakerMode==='live'?'仅同意未来 '+liveMinutes+' 分钟内，在本场对内置数字输入比对另行授权给本场的样本。建议须人工确认，不授权会后归档比对。':speakerMode==='groups'?'只分组，不查声音库，不自动认人。':'不会创建本场发言人授权。'} 不使用真实麦克风。</p>
+              </fieldset>}
               {scope === 'real' &&
                 (speechScope.requiresConsent ? (
                   <CloudUploadConsentBox

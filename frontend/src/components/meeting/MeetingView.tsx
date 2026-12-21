@@ -1,3 +1,4 @@
+import {SpeakerLiveMatch} from './SpeakerLiveMatch'
 import {SpeakerCleanup} from './SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
@@ -1475,11 +1476,13 @@ export function MeetingView(props: MeetingViewProps) {
                   </button>
                 </div>
               )}
+              {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&nativeAvailable&&isOwner&&isSynthetic&&!isEnded&&snapshot.capabilities?.speaker_live_match_review===true&&
+                <SpeakerViewFence api={props.localApi}><SpeakerLiveMatch key={JSON.stringify([meeting.id,props.authGeneration])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/></SpeakerViewFence>}
               {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&isOwner&&nativeAvailable&&snapshot.capabilities?.speaker_cleanup_available===true&&
                 <SpeakerCleanup key={JSON.stringify([meeting.id,props.authGeneration,'cleanup'])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/>}
               {props.localApi && speakerReviewVersion !== undefined && (
                   <SpeakerViewFence preserveShell api={props.localApi}><SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
-                    api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} matchAvailable={snapshot.capabilities?.speaker_match_review===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
+                    api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} liveSelections={snapshot.capabilities?.speaker_live_match_enrollment===true} matchAvailable={snapshot.capabilities?.speaker_match_review===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
                     permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} /></SpeakerViewFence>

@@ -33,6 +33,9 @@ export interface CapabilitiesInfo {
   speaker_attribution_version?: number
   speaker_attribution_review?: boolean
   speaker_profiles_review?: boolean
+  speaker_live_match_create?:boolean
+  speaker_live_match_review?:boolean
+  speaker_live_match_enrollment?:boolean
   speaker_match_review?: boolean
   speaker_audit_binding_review?: boolean
   speaker_cleanup_available?: boolean
