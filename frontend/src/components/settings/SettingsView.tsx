@@ -1,3 +1,4 @@
+import {SpeakerCleanup} from '../meeting/SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { useEffect, useState } from 'react'
 import { ChevronRight } from 'lucide-react'
@@ -22,6 +23,7 @@ import type {
 export interface SettingsViewProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   speakerProfiles?: {scope:number; current:()=>boolean}
+  speakerCleanup?: {scope:number; current:()=>boolean}
   activeTab: SettingsTabKey
   isOwner: boolean
   nativeAvailable: boolean
@@ -148,7 +150,7 @@ export function SettingsView(props: SettingsViewProps) {
                 ...(isOwner
                   ? [
                       { value: 'memory' as SettingsTabKey, label: '记忆' },
-                      ...(nativeAvailable && props.speakerProfiles ? [{value:'speaker' as SettingsTabKey,label:'发言人记忆'}] : []),
+                      ...(nativeAvailable && (props.speakerProfiles||props.speakerCleanup) ? [{value:'speaker' as SettingsTabKey,label:'发言人记忆'}] : []),
                       { value: 'output' as SettingsTabKey, label: '输出样式' },
                       { value: 'feishu' as SettingsTabKey, label: '飞书同步' },
                     ]
@@ -159,8 +161,9 @@ export function SettingsView(props: SettingsViewProps) {
           {reloadError && <p className="text-[12.5px] text-[var(--danger)]">{reloadError}</p>}
         </header>
 
+        {activeTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}
         {activeTab === 'speaker' && (isOwner && nativeAvailable && props.speakerProfiles?.current() ?
-          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : <p>当前无可用的本机发言人档案权限。</p>)}
+          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : props.speakerCleanup?.current()?null:<p>当前无可用的本机发言人档案权限。</p>)}
         {activeTab === 'start' && (
           <div className="space-y-3">
             <div>

@@ -1,3 +1,4 @@
+import {SpeakerCleanup} from './SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { detectionStatus } from '../../lib/detectionStatus'
@@ -1474,6 +1475,8 @@ export function MeetingView(props: MeetingViewProps) {
                   </button>
                 </div>
               )}
+              {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&isOwner&&nativeAvailable&&snapshot.capabilities?.speaker_cleanup_available===true&&
+                <SpeakerCleanup key={JSON.stringify([meeting.id,props.authGeneration,'cleanup'])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/>}
               {props.localApi && speakerReviewVersion !== undefined && (
                   <SpeakerViewFence preserveShell api={props.localApi}><SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
                     api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} matchAvailable={snapshot.capabilities?.speaker_match_review===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
