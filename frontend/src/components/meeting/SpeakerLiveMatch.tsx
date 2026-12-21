@@ -1,4 +1,5 @@
-import {useEffect,useRef,useState} from 'react'
+import {useContext,useEffect,useRef,useState} from 'react'
+import {SpeakerEpoch} from './SpeakerViewFence'
 import {liveMinutes} from './speakerLiveConsent'
 import type {LocalApi} from './LocalMeetingMaterials'
 type Props={api:LocalApi;meetingId:string;current:()=>boolean}
@@ -12,8 +13,15 @@ function allowed(r:Outcome,v:number){return r&&Object.hasOwn(labels,r.state)&&r.
   !!r.reference&&typeof r.reference.segment_id==='string'&&r.reference.segment_id.length>0&&number(r.reference.revision)&&r.reference.revision>0&&
   typeof r.display_name==='string'&&r.display_name.trim().length>0&&r.display_name.length<=100&&/^[a-f0-9]{32}$/.test(r.task_id||'')&&/^[a-f0-9]{64}$/.test(r.decision_version||''):
   r.display_name===undefined&&r.task_id===undefined&&r.reference===undefined)}
-export function SpeakerLiveMatch({api,meetingId,current}:Props){
- const [open,start]=useState(false),[perm,grant]=useState<Permission|null>(null),[item,show]=useState<Outcome|null>(null),
+export function SpeakerLiveMatch(props: Props) {
+  // Only panel visibility survives a new transcript or capture generation.
+  const [open, start] = useState(false)
+  const generation = useContext(SpeakerEpoch)
+  return <LiveReview key={generation} {...props} open={open} start={start}/>
+}
+
+function LiveReview({api,meetingId,current,open,start}:Props & {open:boolean;start:(value:boolean)=>void}){
+ const [perm,grant]=useState<Permission|null>(null),[item,show]=useState<Outcome|null>(null),
   [choice,ask]=useState<'enable'|'off'|null>(null),[msg,say]=useState(''),[busy,working]=useState(false)
  const alive=useRef(true),checkScope=useRef(current),work=useRef<AbortController|null>(null),yielded=useRef(false);checkScope.current=current
  const base='/live/v2/meetings/'+encodeURIComponent(meetingId)+'/speaker-live-match/'
@@ -45,9 +53,16 @@ export function SpeakerLiveMatch({api,meetingId,current}:Props){
    finally{clearTimeout(timer);if(work.current===c){work.current=null;if(alive.current)working(false)}}
  }
  const refresh=useRef(load);refresh.current=load
- useEffect(()=>{if(!open)return;const tick=setInterval(()=>{if(!yielded.current&&!document.hidden)void refresh.current()},650);return()=>clearInterval(tick)},[open])
+ useEffect(() => {
+   if (!open) return
+   void refresh.current()
+   const tick = setInterval(() => {
+     if (!yielded.current && !document.hidden) void refresh.current()
+   }, 650)
+   return () => clearInterval(tick)
+ }, [open])
  return <section aria-label="会中实时核对 · 隔离合成" className="text-xs space-y-2 px-4 py-1 border-b border-[var(--line)]">
-  <button className={btn} aria-expanded={open} onClick={()=>{if(open)close();else{yielded.current=false;start(true);void load()}}}>{open?'收起实时核对':'本场实时核对 · 内置数字输入'}</button>
+  <button className={btn} aria-expanded={open} onClick={()=>{if(open)close();else{yielded.current=false;start(true)}}}>{open?'收起实时核对':'本场实时核对 · 内置数字输入'}</button>
   {!open&&<span className="ml-2">请在开始合成输入前展开，核对结果仅短时显示。</span>}
   {open&&<><p>只处理获准的当前输入，不读正式会议、不启动真实麦克风，也不授权会后补算。</p>
     {msg&&<p role="status">{msg}</p>}{item&&<p role="status">{labels[item.state]}</p>}

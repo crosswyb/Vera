@@ -1487,7 +1487,7 @@ export function MeetingView(props: MeetingViewProps) {
                   </button>
                 )}
               {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&nativeAvailable&&isOwner&&isSynthetic&&!isEnded&&snapshot.capabilities?.speaker_live_match_review===true&&
-                <SpeakerViewFence api={props.localApi}><SpeakerLiveMatch key={JSON.stringify([meeting.id,props.authGeneration])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/></SpeakerViewFence>}
+                <SpeakerViewFence preserveShell api={props.localApi}><SpeakerLiveMatch key={JSON.stringify([meeting.id,props.authGeneration])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/></SpeakerViewFence>}
               {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&isOwner&&nativeAvailable&&snapshot.capabilities?.speaker_cleanup_available===true&&
                 <SpeakerCleanup key={JSON.stringify([meeting.id,props.authGeneration,'cleanup'])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/>}
               {props.localApi && speakerReviewVersion !== undefined && (
