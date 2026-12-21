@@ -24,6 +24,8 @@ import {
   GlassDropdownMenuSeparator,
   GlassDropdownMenuTrigger,
 } from '../liquid-glass/glass-dropdown-menu'
+import { SpeakerNamedReading } from './SpeakerOutputs'
+import { SpeakerReview } from './SpeakerReview'
 import { TranscriptPane } from './TranscriptPane'
 import {
   loaded,
@@ -459,9 +461,16 @@ export function MeetingView(props: MeetingViewProps) {
     ? documents.find(d => d.id === selectedQuestion.artifact_id && d.meeting_id === meeting.id &&
         d.question_id === selectedQuestion.id && d.question_version === selectedQuestion.version) ?? null
     : null
+  // A QA-only capability issued by the owner-authenticated loopback backend. Never infer access from native model availability.
+  const speakerReviewVersion = props.localApi && props.authGeneration !== undefined && props.evidenceCurrent &&
+    props.readingEvidenceReady && !props.snapshotFailed && props.nativeAvailable && isOwner &&
+    isSynthetic && !isAudioFileMeeting && ['active', 'ended'].includes(meeting.state) &&
+    snapshot.capabilities?.speaker_attribution_review === true &&
+    Number.isSafeInteger(snapshot.capabilities.speaker_attribution_version) && (snapshot.capabilities.speaker_attribution_version ?? -1) >= 0
+    ? snapshot.capabilities.speaker_attribution_version : undefined
   const evidenceContext = props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
     api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
-    authGeneration: props.authGeneration, current: props.evidenceCurrent,
+    authGeneration: props.authGeneration, current: props.evidenceCurrent, speakerReviewVersion,
     accessDenied: props.onEvidenceDenied, awaitingRefresh: props.awaitingRefresh,
     available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
     feishuPendingStatus: snapshot.feishu_pending_status,
@@ -1463,6 +1472,13 @@ export function MeetingView(props: MeetingViewProps) {
                   </button>
                 </div>
               )}
+              {props.localApi && speakerReviewVersion !== undefined && (
+                  <SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
+                    api={props.localApi} meetingId={meeting.id} segments={segments}
+                    permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
+                    canEnable={!isEnded && !isListeningThis && !isStartingThis}
+                    onInspect={props.onInspectSegment} />
+                )}
               <div className="flex-1 min-h-0">
                 <TranscriptPane
                   meeting={meeting}
@@ -1743,6 +1759,12 @@ export function MeetingView(props: MeetingViewProps) {
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}
               previewKind={filePreviewKind}
+              namedReading={props.localApi && speakerReviewVersion !== undefined && isEnded ? (
+                <SpeakerNamedReading key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
+                  api={props.localApi} meetingId={meeting.id} grantVersion={speakerReviewVersion}
+                  canGenerate={meeting.transcript_reading?.state === 'ready' && speakerReviewVersion > 0}
+                  current={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)} />
+              ) : undefined}
               previewTitle={filePreviewKind === 'summary' ? '会议纪要' : '完整转写'}
               previewContent={filePreviewContent}
               previewLoading={filePreviewLoading}

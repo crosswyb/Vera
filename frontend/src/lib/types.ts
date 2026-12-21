@@ -30,6 +30,8 @@ export interface CapabilitiesInfo {
   speech_file_provider?: string
   feishu?: boolean
   business_memory?: boolean
+  speaker_attribution_version?: number
+  speaker_attribution_review?: boolean
   memory_learning_quality_trial?: boolean
   topics_enabled?: boolean
   topic_ask_enabled?: boolean

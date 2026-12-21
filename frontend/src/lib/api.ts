@@ -51,12 +51,13 @@ export function createApiClient(config: ApiClientConfig) {
   return async function api<T = unknown>(path: string, opts: ApiRequestOptions = {}): Promise<T> {
     if (config.isSessionRetired?.()) throw new DOMException('工作区连接已失效', 'AbortError')
     const localMaterial = /^\/live\/v2\/meetings\/[^/]+\/references(?:\/|$)/.test(path)
-    if (localMaterial && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
+    const speakerReview = /^\/live\/v2\/meetings\/[^/]+\/speaker-attribution(?:\/|$)/.test(path)
+    if ((localMaterial || speakerReview) && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
-    const skipCache = localMaterial || opts.fresh === true
+    const skipCache = localMaterial || speakerReview || opts.fresh === true
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()

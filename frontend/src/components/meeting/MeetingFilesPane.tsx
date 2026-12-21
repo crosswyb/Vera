@@ -23,6 +23,7 @@ import {
 } from '../../lib/format'
 
 export interface MeetingFilesPaneProps {
+  namedReading?: React.ReactNode
   localApi?: LocalApi
   meeting: MeetingRecord
   capabilities?: CapabilitiesInfo
@@ -51,6 +52,7 @@ export interface MeetingFilesPaneProps {
 }
 
 export function MeetingFilesPane({
+  namedReading,
   localApi,
   meeting,
   capabilities,
@@ -243,6 +245,7 @@ export function MeetingFilesPane({
             <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
               nativeAvailable={nativeAvailable} onAction={onTranscriptReading} evidenceReady={readingEvidenceReady} />
           )}
+          {namedReading}
           <p className="text-[12.5px] text-[var(--muted)]">
             原始转写含时间戳、音源标记及已保存的原话更正。
           </p>

@@ -17,6 +17,7 @@ import { isActionableQuestion, isWorkingQuestion } from '../../lib/format'
 export type QuestionTabKey = 'all' | 'action' | 'working' | 'done'
 
 export type EvidenceContext = {
+  speakerReviewVersion?: number
   api: ReturnType<typeof createApiClient>
   meetingId: string
   page: MeetingSnapshot['transcript_page']

@@ -1,0 +1,134 @@
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { afterEach, expect, it, vi } from 'vitest'
+import { SpeakerReview } from '../components/meeting/SpeakerReview'
+import { ApiError } from '../lib/api'
+import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
+import type { ReviewItem, ReviewView, Ref } from '../components/meeting/speakerReviewModel'
+import type { TranscriptSegment } from '../lib/types'
+
+afterEach(cleanup)
+const a = { segment_id: 'a', revision: 1 }
+const b = { segment_id: 'b', revision: 1 }
+const row = (ref: Ref): TranscriptSegment => ({ ...ref, meeting_id: 'm', type: 'transcript.final', source: 'microphone',
+  text: '合成原话 ' + ref.segment_id, audio_start_ms: 1000, audio_end_ms: 2000 })
+const item = (ref: Ref): ReviewItem => ({ ...ref, state: 'anonymous', group: 'g2', attribution_version: 0, source: 'microphone' })
+const view = (items: ReviewItem[], version = 1): ReviewView => ({state:'meeting_only',authorization_version:version,items})
+function props(api: ReturnType<typeof vi.fn>, refs = [a,b]) {
+  return { api: api as LocalApi, meetingId:'m', segments: refs.map(row), permissionCurrent: () => true, canEnable: true, onInspect: vi.fn() }
+}
+function click(name: string) { fireEvent.click(screen.getByRole('button',{ name })) }
+function open() { click('校对本场发言人') }
+function select(id: string) { fireEvent.click(screen.getByRole('checkbox',{name:'选择原话：合成原话 ' + id})) }
+function nameLocal() { fireEvent.change(screen.getByLabelText('本场称呼'), {target:{value:'合成称呼'}}) }
+function choose() { select('a'); nameLocal(); click('预览改动') }
+const previewId = 'a'.repeat(32)
+
+it('requires specific meeting-only consent before enabling; never probes while collapsed', async () => {
+  const api = vi.fn().mockResolvedValueOnce({state:'off', authorization_version:0, items:[]})
+    .mockResolvedValueOnce({state:'meeting_only',authorization_version:1}).mockResolvedValueOnce(view([]))
+  render(<SpeakerReview {...props(api, [])} />)
+  expect(api).not.toHaveBeenCalled(); open()
+  expect(await screen.findByRole('button',{name:'仅区分本场'})).toBeDisabled()
+  fireEvent.click(screen.getByRole('checkbox')); click('仅区分本场')
+  await screen.findByText('尚无可校对的稳定原话。实时转写不受影响。')
+  expect(api.mock.calls[1][1].body).toEqual({enabled:true,expected_version:0})
+})
+it('only labels the exact previewed refs; undo uses the operation receipt and rereads', async () => {
+  let named = false
+  const api = vi.fn(async(path, {body}) => {
+    if (path.endsWith('/view')) return view([{...item(a), ...(named ? {state:'confirmed',display_name:'合成称呼',attribution_version:1} : {})},item(b)])
+    if (path.endsWith('/preview')) return {preview_id:previewId,action:'label',display_name:'合成称呼',authorization_version:1,items:[item(a)]}
+    if (path.endsWith('/apply') || path.endsWith('/undo')) { named=path.endsWith('/apply'); return {operation_id:body.operation_id,authorization_version:1} }
+  })
+  render(<SpeakerReview {...props(api)} />);open(); await screen.findByText('合成原话 a')
+  choose(); const yes=await screen.findByRole('button',{name:'确认更改这 1 段'})
+  expect(api.mock.calls[1][1].body.refs).toEqual([a]); expect(api.mock.calls.length).toBe(2)
+  fireEvent.click(yes)
+  await screen.findByText(/合成称呼 · 已确认/)
+  click('撤销上一次标注')
+  await screen.findByText('已撤销本次标注。')
+  expect(screen.queryByText(/合成称呼 · 已确认/)).toBeNull()
+  expect(api.mock.calls.find(([p])=>p.endsWith('/undo'))![1].body.previous_operation_id).toBe(
+    api.mock.calls.find(([p])=>p.endsWith('/apply'))![1].body.operation_id)
+  expect(api.mock.calls.every(([, options])=>options.fresh===true)).toBe(true)
+})
+it('does not assign names to overlaps, unknown items or unexpected projections', async () => {
+  const api=vi.fn().mockResolvedValue(view([{...item(a),state:'multiple',display_name:'不展示'}, {...item(b),state:'unresolved',display_name:'也不展示'}]))
+  render(<SpeakerReview {...props(api)}/>); open()
+  expect(await screen.findByText(/多人发言 · 待核对/)).toBeInTheDocument()
+  expect(screen.getAllByRole('checkbox').every(e=> (e as HTMLInputElement).disabled)).toBe(true)
+  expect(screen.queryByText(/不展示/)).toBeNull()
+})
+it('fails closed on a conflict or refusal and clears pending names instead of auto-retrying', async () => {
+  const api=vi.fn().mockResolvedValueOnce(view([item(a),item(b)])).mockRejectedValueOnce(new ApiError('changed',409))
+  render(<SpeakerReview {...props(api)}/>);open();await screen.findByText('合成原话 a');choose()
+  await screen.findByText('原话、授权或标注已变更。请刷新并重新预览。')
+  expect(screen.queryByLabelText('本场称呼')).toBeNull()
+  expect(api.mock.calls.filter(([p])=>p.endsWith('/apply'))).toHaveLength(0)
+})
+it('discards late replies on revision change and clears the panel when backgrounded', async () => {
+  let finish!: (v:ReviewView)=>void
+  const api=vi.fn().mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve})).mockResolvedValue(view([item({...a,revision:2})]))
+  const p=props(api,[a]); const ui=render(<SpeakerReview {...p}/>);open()
+  ui.rerender(<SpeakerReview {...p} segments={[row({...a,revision:2})]}/>)
+  await screen.findByText('合成原话 a')
+  await act(async()=>finish(view([{...item(a),state:'confirmed',display_name:'过期称呼'}])))
+  expect(screen.queryByText(/过期称呼/)).toBeNull()
+  fireEvent(window,new Event('blur')); expect(screen.queryByText('合成原话 a')).toBeNull()
+})
+it('collects an explicit cross-page preview without extending it to later utterances', async () => {
+  const refs=Array.from({length:14},(_,i)=>({segment_id:'seg'+i, revision:1}))
+  const api=vi.fn().mockResolvedValueOnce(view(refs.map(item))).mockImplementationOnce(async(_p,{body})=>({
+    preview_id:previewId,action:'label',display_name:'合成称呼',authorization_version:1,items:body.refs.map(item),
+  }))
+  const p=props(api,refs); const ui=render(<SpeakerReview {...p}/>);open()
+  await screen.findByText('合成原话 seg0');select('seg0');click('下一页');select('seg13');nameLocal();click('预览改动')
+  const confirm=await screen.findByRole('button',{name:'确认更改这 2 段'})
+  ui.rerender(<SpeakerReview {...p} segments={[...p.segments,row({segment_id:'later',revision:1})]}/>)
+  expect(confirm).toBeInTheDocument()
+  expect(screen.getByRole('button',{name:'载入新发言并重新选择'})).toBeInTheDocument()
+  expect(api.mock.calls[1][1].body.refs.map((r:Ref)=>r.segment_id)).toEqual(['seg0','seg13'])
+})
+it('stops showing old labels immediately on local revocation, even if the request fails', async () => {
+  let reject!: (e:Error)=>void
+  const api=vi.fn().mockResolvedValueOnce(view([{...item(a),state:'confirmed',display_name:'本场旧称呼'}]))
+    .mockImplementationOnce(()=>new Promise((_resolve,r)=>{reject=r}))
+  render(<SpeakerReview {...props(api,[a])}/>);open();await screen.findByText(/本场旧称呼 · 已确认/)
+  click('停用本场分人');click('确认停用')
+  expect(screen.queryByText(/本场旧称呼/)).toBeNull()
+  await act(async()=>reject(new ApiError('denied',404)))
+  await waitFor(()=>expect(screen.getByRole('status')).toHaveTextContent('当前无法核对权限'))
+  expect(screen.queryByText(/本场旧称呼/)).toBeNull()
+})
+
+import { SpeakerNamedReading, SpeakerEvidenceName } from '../components/meeting/SpeakerOutputs'
+
+it('renders a confirmed local evidence name only on a deliberate fresh, revision-bound read', async()=>{
+  const api=vi.fn().mockResolvedValueOnce(view([{...item(a),state:'confirmed',display_name:'合成校对名'}]))
+    .mockResolvedValueOnce(view([{...item(a),state:'multiple',display_name:'不许用'}]))
+  render(<SpeakerEvidenceName api={api as LocalApi} meetingId="m" grantVersion={1} current={()=>true} source={a} />)
+  expect(api).not.toHaveBeenCalled();click('核对本场署名')
+  await screen.findByText('本场人工确认：合成校对名')
+  click('核对本场署名');await screen.findByText('没有可用的本场人工署名。')
+  expect(screen.queryByText(/合成校对名|不许用/)).toBeNull()
+  expect(api.mock.calls[0][1].body).toEqual({refs:[a]})
+})
+it('never writes a named reading on mount or using a revoked grant with a non-zero version',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({state:'off',authorization_version:2,items:[]})
+  render(<SpeakerNamedReading api={api as LocalApi} meetingId="m" grantVersion={2} current={()=>true} canGenerate/>)
+  expect(api).not.toHaveBeenCalled()
+  click('另生成已确认署名稿…');await screen.findByText('本场未授权生成实名稿。')
+  expect(screen.queryByRole('button',{name:'确认生成本机实名稿'})).toBeNull()
+  expect(api.mock.calls.every(([url])=>url.endsWith('/view'))).toBe(true)
+})
+it('requires a second explicit choice to generate a separate local reading, never creates a file link',async()=>{
+  const filename='7'.repeat(32)+'.html'
+  const api=vi.fn().mockResolvedValueOnce(view([])).mockResolvedValueOnce({
+    state:'ready',ready:true,cleanup_pending:true,filename,
+  })
+  render(<SpeakerNamedReading api={api as LocalApi} meetingId="m" grantVersion={1} current={()=>true} canGenerate/>)
+  click('另生成已确认署名稿…');fireEvent.click(await screen.findByRole('button',{name:'确认生成本机实名稿'}))
+  await screen.findByText(/受管实名稿已生成：.*磁盘上可能仍有旧姓名/)
+  expect(api.mock.calls[1][1].body).toEqual({expected_authorization_version:1})
+  expect(screen.queryByRole('link')).toBeNull()
+})

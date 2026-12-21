@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import { ExternalLink, X } from 'lucide-react'
+import { SpeakerEvidenceName } from './SpeakerOutputs'
 import { ApiError } from '../../lib/api'
 import { formatShortClock, safeURL, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import type { QuestionResultPayload, QuestionRecord, SourceItem, TranscriptReference } from '../../lib/types'
@@ -210,6 +211,14 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
             {preview.error || (!text ? '正在核对原话…' : start >= 0 && quote
               ? <>{text.slice(0, start)}<mark>{quote}</mark>{text.slice(start + quote.length)}</> : text)}
           </div>
+          {text && !preview.error && ctx?.available && ctx.speakerReviewVersion !== undefined &&
+            ctx.speakerReviewVersion > 0 && typeof preview.ref.revision === 'number' && !issue(ctx, q, preview.kind, preview.ref) &&
+            ctx.current(ctx.meetingId,ctx.authGeneration) && (
+              <SpeakerEvidenceName key={JSON.stringify([ctx.meetingId,ctx.authGeneration,ctx.speakerReviewVersion,
+                preview.ref.segment_id,preview.ref.revision])} api={ctx.api} meetingId={ctx.meetingId}
+                grantVersion={ctx.speakerReviewVersion} source={{segment_id:preview.ref.segment_id, revision:preview.ref.revision}}
+                current={() => ctx.current(ctx.meetingId,ctx.authGeneration)} />
+            )}
           {text && !preview.error && (ctx && loaded(ctx, preview.ref)
             ? <button className="mac-btn-secondary" type="button" onClick={() => void check(preview, true)}>定位到转写</button>
             : <p className="text-xs text-[var(--muted)]">原话已核对，但当前转写页未加载该段，仅供预览。</p>)}
