@@ -794,6 +794,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             db.execute("PRAGMA secure_delete=ON")
             fence_deleted_meeting(db, mid, m["project_id"])
             remove_meeting_attributions(db, mid, m["project_id"])
+            if profiles := getattr(self, "speaker_profiles", None):
+                profiles.delete_meeting(db, mid, m["project_id"])
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
@@ -3327,6 +3329,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # Registered local publications may be recovered; no model/search request
         # is replayed. Cancelled/revised publications still fail their generation fence.
         if publish:
+            if profiles := getattr(self, "speaker_profiles", None):
+                profiles.sweep()
             if named := getattr(self, "speaker_named_reading", None):
                 named.sweep()
             self._recover_revision_exports()

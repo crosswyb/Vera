@@ -17,6 +17,7 @@ class AttributionTest(unittest.TestCase):
             "TESTING": True,
             "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
             "WORKBENCH_SPEAKER_TEST_TOKEN": "synthetic-speaker-host-token",
+            "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": "synthetic-vault-host-token",
             "WORKBENCH_SPEECH_TOKEN": "synthetic-other-audio-token",
             "WORKBENCH_ROOT": folder / "meetings",
             "WORKBENCH_SETTINGS_PATH": folder / "providers.json",

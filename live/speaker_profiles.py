@@ -1,0 +1,462 @@
+"""Versioned, purpose-bound metadata only; speaker templates stay in the host.
+
+The synthetic gate exercises the same local record/transaction contract but
+cannot authorize real subjects or assert that a signed vault is available.
+"""
+from hashlib import sha256
+import hmac
+import json
+from pathlib import Path
+import secrets
+import sqlite3
+import time
+from typing import Literal
+
+from flask import g, jsonify, request
+from pydantic import Field, model_validator
+
+from live.contracts import Contract
+from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
+from live.store import LiveError, require
+
+PROFILE = "wb_speaker_profile"
+SAMPLE = "wb_speaker_profile_sample"
+MATCH_SCOPE = "wb_speaker_profile_match_scope"
+OPAQUE = r"^[a-f0-9]{32}$"
+PROOF = r"^local-[A-Za-z0-9_-]{12,64}$"
+DAY = 86400
+LEASE_SECONDS = 60
+MAX_SAMPLES = 15
+MAX_PROFILES = 30
+
+
+class ProfileConsent(Contract):
+    proof_ref: str = Field(pattern=PROOF)
+    purposes: list[Literal["enroll","match"]] = Field(min_length=1, max_length=2)
+    expires_at: int = Field(gt=0)
+    match_meetings: list[str] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def scoped(self):
+        if (len(set(self.purposes))!=len(self.purposes)
+                or ("match" in self.purposes) != bool(self.match_meetings)
+                or len(set(self.match_meetings)) != len(self.match_meetings)):
+            raise ValueError("matching requires distinct eligible meeting scopes")
+        return self
+
+
+class EnrollItem(Contract):
+    selected: bool = False
+    meeting_id: str = Field(min_length=1, max_length=100)
+    reference: AttributionReference
+    profile_id: str | None = Field(default=None, pattern=OPAQUE)
+    expected_profile_version: int = Field(default=0, ge=0)
+    environment: Literal["desk","room","remote"] = "desk"
+    consent: ProfileConsent | None = None
+
+
+class EnrollBatch(Contract):
+    entries: list[EnrollItem] = Field(min_length=1, max_length=12)
+
+
+class ProfileControl(Contract):
+    expected_profile_version: int = Field(ge=1)
+    action: Literal["pause","resume","forget_voice"]
+
+
+class SourceWithdrawal(Contract):
+    expected_sample_version: int = Field(ge=1)
+
+
+class MatchPermission(Contract):
+    enabled: bool = False
+    expected_version: int = Field(ge=0)
+    participant_basis_ref: str | None = Field(default=None, pattern=PROOF)
+    expires_at: int = Field(default=0, ge=0)
+
+
+class VaultClaim(Contract):
+    sample_version: int = Field(ge=1)
+    purpose: Literal["store","remove"]
+
+
+class VaultReceipt(Contract):
+    sample_version: int = Field(ge=1)
+    lease: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
+    outcome: Literal["prepared","activated","removed","unavailable"]
+
+
+def _all(db, kind, field, value):
+    # field names are fixed at source; only values originate in a request.
+    columns = {"project_id": "$.project_id", "profile_id": "$.profile_id", "meeting_id": "$.meeting_id"}
+    rows = db.execute("SELECT id,data FROM records WHERE kind=? AND json_extract(data,?)=?",
+                      (kind, columns[field], value))
+    return [(key,json.loads(raw)) for key,raw in rows]
+
+
+def _hash(token):
+    return sha256(token.encode()).hexdigest()
+
+
+class SpeakerProfiles:
+    def __init__(self, speaker, now=time.time):
+        self.speaker, self.wb, self.now = speaker, speaker.wb, now
+
+    def member(self, db, actor, role):
+        found = _get(db, "member", actor["id"])
+        require(self.speaker.experimental and found and found["enabled"] and found["role"] == role, UNAVAILABLE, 404)
+        return found
+
+    def _profile(self, db, member, pid):
+        profile = _get(db, PROFILE, pid)
+        require(profile and profile["project_id"] == member["project_id"]
+                and (member["role"] == "agent" or profile["owner_id"] == member["id"]), UNAVAILABLE, 404)
+        return profile
+
+    def _source(self, db, owner, mid, ref):
+        meeting, grant = self.speaker._owner_grant(db, owner, mid)
+        row = self.speaker._edit_basis(db, owner, meeting, grant, [ref])[0]
+        require(row["state"] == "confirmed", "请先人工确认这段归属，再单独选择保留样本", 409)
+        item = _get(db, "wb_segment", mid + ":" + ref.segment_id)
+        epoch = meeting.get("capture_epochs",{}).get(row["epoch"],{})
+        matches = [r for r in meeting.get("recordings",()) if r.get("epoch")==row["epoch"]
+                   and r.get("source")==row["source"] and r.get("state")=="saved"
+                   and r.get("path") and r.get("closed_identity")]
+        require(len(matches)==1 and epoch.get("state")=="complete" and not epoch.get("gaps"),
+                "本段录音尚未封口或未完全保存",409)
+        recording = matches[0]
+        path = Path(recording["path"])
+        require(not path.is_absolute() and ".." not in path.parts and meeting.get("directory")
+                and path.is_relative_to(meeting["directory"]) and self.wb._recording_still_present(meeting,recording),
+                "本段原录音身份已变化",409)
+        require(item and 0 <= item["audio_start_ms"] < item["audio_end_ms"] <= recording.get("duration_ms",0),
+                "本段无可信样本区间",409)
+        return {"meeting_id": mid, "segment_id": ref.segment_id, "revision": ref.revision,
+                "scope": [row["epoch"],row["source"],row.get("manual_group") or row["group"]],
+                "grant": grant["version"], "source_range": [item["audio_start_ms"], item["audio_end_ms"]],
+                "sealed_source":_hash(json.dumps(recording["closed_identity"],separators=(",",":")))}
+
+    def enroll_batch(self, actor, batch):
+        with self.wb.store.read_transaction() as db:
+            self.member(db, actor, "owner")
+        results = []
+        for item in batch.entries:
+            if not item.selected:
+                results.append({"state":"not_selected"})
+                continue
+            try:
+                results.append(self.enroll(actor,item))
+            except LiveError as exc:
+                results.append({"state": "unavailable" if exc.status == 404 else "needs_review"})
+            except (OSError, sqlite3.Error):
+                # Separate transaction per person. Earlier commits are never
+                # reverted or reported lost by a different local write error.
+                results.append({"state": "not_completed"})
+        return {"results": results, "voice_matching": "not_validated"}
+
+    def enroll(self, actor, item):
+        expiry = item.consent.expires_at if item.consent else 0
+        require(item.selected and item.consent and "enroll" in item.consent.purposes
+                and self.now() < expiry <= self.now() + 365 * DAY, "需要逐人登记保留用途和有效授权", 409)
+        mid = item.meeting_id
+        with self.wb.store.transaction() as db:
+            owner = self.member(db,actor,"owner")
+            basis = self._source(db,owner,mid,item.reference)
+            project = owner["project_id"]
+            for target in item.consent.match_meetings:
+                self.speaker._meeting(db, owner, target, "owner")
+            if item.profile_id:
+                pid = item.profile_id
+                profile = self._profile(db, owner, pid)
+                require(profile["version"] == item.expected_profile_version and profile["state"] == "available",
+                        "人物档案已变化或已停止使用",409)
+            else:
+                require(item.expected_profile_version == 0 and len(_all(db,PROFILE,"project_id",project)) < MAX_PROFILES,
+                        "新档案已超上限",409)
+                pid = secrets.token_hex(16)
+                profile = {"project_id":project,"owner_id":owner["id"],"version":0,"state":"available"}
+            existing = _all(db,SAMPLE,"profile_id",pid)
+            live = [p for _,p in existing if p["state"] not in {"cleanup_pending","removed"}]
+            require(len(live)<MAX_SAMPLES and sum(p["environment"] == item.environment for p in live)<5,
+                    "样本已达上限，请预览后另选",409)
+            duplicates = _all(db,SAMPLE,"meeting_id",mid)
+            require(not any(p["project_id"]==project and p["state"]!="removed"
+                        and p["source"]["segment_id"] == item.reference.segment_id for _,p in duplicates),
+                    "同一来源已有样本或正在清理",409)
+            if item.profile_id:
+                # Preserve already-approved samples. Discard only in-flight
+                # authority; the host must re-attest any prepared sample.
+                for old_sid, p in existing:
+                    if p.pop("lease",None):
+                        if p["state"] == "prepared":
+                            p["state"] = "waiting_vault"
+                        self.wb.store._put(db,SAMPLE,old_sid,p)
+            profile["version"] += 1
+            profile["inventory_version"] = profile.get("inventory_version",0) + 1
+            self.wb.store._put(db,PROFILE,pid,profile)
+            sid = secrets.token_hex(16)
+            clean_consent = {"basis_digest":_hash(project+":"+pid+":"+item.consent.proof_ref),"purposes":sorted(item.consent.purposes),
+                             "expires_at":expiry,"recorded_at":int(self.now()),"match_meetings":item.consent.match_meetings}
+            self.wb.store._put(db,SAMPLE,sid,{"profile_id":pid, "project_id":project, "owner_id":owner["id"],
+                              "meeting_id":mid, "source":basis, "state":"waiting_vault","version":1,
+                              "environment":item.environment, "consent":clean_consent})
+            return {"state":"waiting_vault","profile_id":pid,"profile_version":profile["version"],
+                    "sample_id":sid,"sample_version":1}
+
+    def _freeze(self,db,sid,sample):
+        if sample["state"] in {"cleanup_pending","removed"}:
+            return
+        sample.update(state="cleanup_pending", version=sample["version"]+1)
+        sample.pop("lease",None)
+        self.wb.store._put(db,SAMPLE,sid,sample)
+        if profile := _get(db,PROFILE,sample["profile_id"]):
+            if profile["project_id"] == sample["project_id"] and profile["owner_id"] == sample["owner_id"]:
+                profile["inventory_version"] = profile.get("inventory_version",0) + 1
+                self.wb.store._put(db,PROFILE,sample["profile_id"],profile)
+
+    def _source_current(self, db, sample):
+        owner = _get(db,"member",sample["owner_id"])
+        if not owner or not owner.get("enabled") or owner["role"]!="owner" or owner["project_id"]!=sample["project_id"]:
+            return False
+        if (sample.get("consent") or {}).get("expires_at",0)<=self.now():
+            return False
+        source = sample["source"]
+        try:
+            current = self._source(db,owner,sample["meeting_id"],
+                AttributionReference(segment_id=source["segment_id"],revision=source["revision"]))
+            # User display-name changes do not change the verified person scope.
+            return current == source
+        except LiveError:
+            return False
+
+    def sweep(self, mid=None, *, project=None, owner_id=None):
+        with self.wb.store.transaction() as db:
+            if mid is not None:
+                samples = _all(db,SAMPLE,"meeting_id",mid)
+            elif project is not None:
+                samples = _all(db,SAMPLE,"project_id",project)
+            else:
+                samples = [(key,json.loads(raw)) for key,raw in db.execute("SELECT id,data FROM records WHERE kind=?",(SAMPLE,))]
+            for sid,sample in samples:
+                if ((project is None or sample["project_id"] == project) and
+                        (owner_id is None or sample["owner_id"] == owner_id) and
+                        sample["state"] not in {"cleanup_pending","removed"} and not self._source_current(db,sample)):
+                    self._freeze(db,sid,sample)
+
+    def delete_meeting(self, db, mid, project):
+        for sid,sample in _all(db,SAMPLE,"meeting_id",mid):
+            if sample["project_id"]==project:
+                self._freeze(db,sid,sample)
+        db.execute("DELETE FROM records WHERE kind=? AND id=? AND json_extract(data,'$.project_id')=?",
+                   (MATCH_SCOPE,mid,project))
+
+    def control(self, actor, pid, change):
+        with self.wb.store.transaction() as db:
+            owner = self.member(db,actor,"owner")
+            profile = self._profile(db,owner,pid)
+            require(profile["version"]==change.expected_profile_version and profile["state"]!="forgotten",
+                    "人物档案版本已变化",409)
+            intended = {"pause":"paused","resume":"available","forget_voice":"forgotten"}[change.action]
+            samples = _all(db,SAMPLE,"profile_id",pid)
+            for sid,sample in samples:
+                if change.action=="forget_voice" or not self._source_current(db,sample):
+                    self._freeze(db,sid,sample)
+                elif sample.get("lease"):
+                    sample.pop("lease")
+                    self.wb.store._put(db,SAMPLE,sid,sample)
+            profile = self._profile(db,owner,pid)
+            profile.update(state=intended,version=profile["version"]+1,
+                           inventory_version=profile.get("inventory_version",0)+1)
+            self.wb.store._put(db,PROFILE,pid,profile)
+            return self._summary(db,pid,profile)
+
+    def _summary(self,db,pid,profile):
+        counts = {name:0 for name in ("waiting_vault","prepared","active","cleanup_pending","removed")}
+        for _,sample in _all(db,SAMPLE,"profile_id",pid):
+            counts[sample["state"]]+=1
+        return {"profile_id":pid,"version":profile["version"],"state":profile["state"],"samples":counts,
+                "matching_available":False}
+
+    def list_profiles(self,actor):
+        with self.wb.store.read_transaction() as db:
+            owner = self.member(db,actor,"owner")
+        self.sweep(project=owner["project_id"],owner_id=owner["id"])
+        with self.wb.store.read_transaction() as db:
+            owner = self.member(db,actor,"owner")
+            rows = _all(db,PROFILE,"project_id",owner["project_id"])
+            return {"profiles":[self._summary(db,key,profile) for key,profile in rows if profile["owner_id"]==owner["id"]],
+                    "voice_matching":"not_validated"}
+
+    def remove_source(self,actor,sid,change):
+        with self.wb.store.transaction() as db:
+            owner = self.member(db,actor,"owner")
+            sample = _get(db,SAMPLE,sid)
+            require(sample and sample["owner_id"]==owner["id"] and sample["project_id"]==owner["project_id"],
+                    UNAVAILABLE,404)
+            require(sample["version"]==change.expected_sample_version,"样本状态已变更",409)
+            self._freeze(db,sid,sample)
+            return {"sample_id":sid,"sample_version":sample["version"],"state":sample["state"]}
+
+    def meeting_permission(self, actor, mid, change):
+        with self.wb.store.transaction() as db:
+            owner = self.member(db,actor,"owner")
+            meeting, speaker_grant = self.speaker._owner_grant(db,owner,mid)
+            require(meeting["state"]=="active","归档会话不能开启本场匹配",409)
+            current = _get(db,MATCH_SCOPE,mid) or {"version":0,"owner_id":owner["id"]}
+            require(current["version"]==change.expected_version and current["owner_id"]==owner["id"],
+                    "本场许可已变更",409)
+            require(not change.enabled or (change.participant_basis_ref and
+                    self.now()<change.expires_at<=self.now()+6*3600), "需独立确认全体可能参与比对的人员及有效期",409)
+            state = {"version":current["version"]+1,"enabled":change.enabled,"owner_id":owner["id"],
+                     "project_id":meeting["project_id"],"speaker_grant":speaker_grant["version"],
+                     "expires_at":change.expires_at if change.enabled else 0,
+                     "basis_digest":_hash(change.participant_basis_ref) if change.enabled else None}
+            self.wb.store._put(db,MATCH_SCOPE,mid,state)
+            # An owner can stage consent, but this never activates matching.
+            return {"version":state["version"],"scope":"recorded" if change.enabled else "off","available":False}
+
+    def _host(self,db,actor,sid):
+        agent = self.member(db,actor,"agent")
+        sample = _get(db,SAMPLE,sid)
+        require(sample and sample["project_id"]==agent["project_id"],UNAVAILABLE,404)
+        return agent,sample,self._profile(db,agent,sample["profile_id"])
+
+    def _refresh_host_source(self,actor,sid):
+        with self.wb.store.read_transaction() as db:
+            _,sample,_ = self._host(db,actor,sid)
+        self.sweep(mid=sample["meeting_id"],project=sample["project_id"],owner_id=sample["owner_id"])
+
+    def claim(self, actor, sid, claim):
+        self._refresh_host_source(actor,sid)
+        with self.wb.store.transaction() as db:
+            agent,sample,profile = self._host(db,actor,sid)
+            require(sample["version"]==claim.sample_version,"样本版本已变更",409)
+            if claim.purpose=="store":
+                require(sample["state"] in {"waiting_vault","prepared"} and profile["state"]=="available"
+                        and self._source_current(db,sample),"样本来源或授权当前不可用",409)
+                # A prepared sample from another launch must be prepared again.
+                sample["state"]="waiting_vault"
+            else:
+                require(sample["state"]=="cleanup_pending","样本不处于清理状态",409)
+            lease=secrets.token_urlsafe(32)
+            sample["lease"]={"digest":_hash(lease),"boot":self.wb.boot_id,"agent_id":agent["id"],
+                             "until":self.now()+LEASE_SECONDS,"purpose":claim.purpose,"profile_version":profile["version"],
+                             "inventory_version":profile.get("inventory_version",0)}
+            self.wb.store._put(db,SAMPLE,sid,sample)
+            result={"sample_id":sid,"profile_id":sample["profile_id"],"sample_version":sample["version"],
+                    "purpose":claim.purpose,"lease":lease}
+            if claim.purpose=="store":
+                result["source"]=sample["source"]
+            return result
+
+    def receive(self, actor, sid, receipt):
+        self._refresh_host_source(actor,sid)
+        with self.wb.store.transaction() as db:
+            agent,sample,profile = self._host(db,actor,sid)
+            lease=sample.get("lease") or {}
+            purpose=lease.get("purpose")
+            require(sample["version"]==receipt.sample_version and lease.get("boot")==self.wb.boot_id
+                    and lease.get("agent_id")==agent["id"] and lease.get("until",0)>self.now()
+                    and lease.get("profile_version")==profile["version"]
+                    and lease.get("inventory_version")==profile.get("inventory_version",0)
+                    and hmac.compare_digest(lease.get("digest",""),_hash(receipt.lease)),
+                    "样本任务已失效",409)
+            if purpose=="remove":
+                require(receipt.outcome in {"removed","unavailable"} and sample["state"]=="cleanup_pending",
+                        "清理回执与任务不符",409)
+                if receipt.outcome=="removed":
+                    # Minimal tombstone. No retained sample, source text, or
+                    # consent reference after actual isolated vault confirmation.
+                    sample={name:sample[name] for name in ("profile_id","project_id","owner_id","meeting_id","version")}
+                    sample["state"]="removed"
+            else:
+                require(self._source_current(db,sample) and profile["state"]=="available"
+                        and receipt.outcome in {"prepared","activated","unavailable"}, "样本用途或权限已变化",409)
+                if receipt.outcome=="prepared":
+                    require(sample["state"]=="waiting_vault","样本保留阶段不符",409)
+                    sample["state"]="prepared"
+                elif receipt.outcome=="activated":
+                    require(sample["state"]=="prepared","样本确认启用之前未登记准备",409)
+                    sample["state"]="active"
+                    profile["inventory_version"] = profile.get("inventory_version",0)+1
+                    self.wb.store._put(db,PROFILE,sample["profile_id"],profile)
+            if receipt.outcome!="prepared":
+                sample.pop("lease",None)
+            self.wb.store._put(db,SAMPLE,sid,sample)
+            return {"state":sample["state"],"sample_version":sample["version"]}
+
+    def eligible_inventory(self, db, actor, mid):
+        """Future host-only intersection; no UI, names, bytes or actual matching."""
+        agent = self.member(db,actor,"agent")
+        meeting = self.speaker._meeting(db,agent,mid,"agent")
+        match = _get(db,MATCH_SCOPE,mid) or {}
+        if (not match.get("enabled") or match.get("project_id")!=agent["project_id"]
+                or match.get("expires_at",0)<=self.now() or meeting["state"]!="active"):
+            return []
+        owner = _get(db,"member",match["owner_id"])
+        try:
+            _, grant = self.speaker._owner_grant(db,owner or {},mid)
+        except (KeyError,LiveError):
+            return []
+        if grant["version"]!=match["speaker_grant"]:
+            return []
+        result = []
+        for pid,profile in _all(db,PROFILE,"project_id",agent["project_id"]):
+            if profile["state"]!="available" or profile["owner_id"]!=owner["id"]:
+                continue
+            for sid,sample in _all(db,SAMPLE,"profile_id",pid):
+                if (sample["state"]=="active" and "match" in sample["consent"]["purposes"]
+                        and mid in sample["consent"]["match_meetings"] and self._source_current(db,sample)):
+                    result.append({"profile_id":pid,"inventory_version":profile["inventory_version"],
+                                   "sample_id":sid,"sample_version":sample["version"]})
+        return result
+
+
+def register_speaker_profiles(app, speaker, body, native_token):
+    # Registered exclusively under the separately verified synthetic workbench.
+    profiles = speaker.wb.speaker_profiles = SpeakerProfiles(speaker)
+
+    def local(role):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"]==role,UNAVAILABLE,404)
+
+    def host():
+        local("agent")
+        supplied = request.headers.get("X-Vera-Speaker-Vault-Token","")
+        require(native_token and hmac.compare_digest(supplied.encode(),native_token.encode()),UNAVAILABLE,404)
+
+    @app.get("/live/v2/speaker-profiles")
+    def speaker_profiles_list():
+        local("owner")
+        return jsonify(profiles.list_profiles(g.member))
+
+    @app.post("/live/v2/speaker-profiles/enroll")
+    def speaker_profiles_enroll():
+        local("owner")
+        return jsonify(profiles.enroll_batch(g.member,body(EnrollBatch)))
+
+    @app.post("/live/v2/speaker-profiles/<pid>/control")
+    def speaker_profile_control(pid):
+        local("owner")
+        return jsonify(profiles.control(g.member,pid,body(ProfileControl)))
+
+    @app.post("/live/v2/speaker-profiles/samples/<sid>/remove")
+    def speaker_profile_source_remove(sid):
+        local("owner")
+        return jsonify(profiles.remove_source(g.member,sid,body(SourceWithdrawal)))
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/profile-use")
+    def speaker_profile_use(mid):
+        local("owner")
+        return jsonify(profiles.meeting_permission(g.member,mid,body(MatchPermission)))
+
+    @app.post("/internal/live/v2/speaker-profiles/samples/<sid>/claim")
+    def speaker_vault_claim(sid):
+        host()
+        return jsonify(profiles.claim(g.member,sid,body(VaultClaim)))
+
+    @app.post("/internal/live/v2/speaker-profiles/samples/<sid>/receipt")
+    def speaker_vault_receipt(sid):
+        host()
+        return jsonify(profiles.receive(g.member,sid,body(VaultReceipt)))
+
+    return profiles

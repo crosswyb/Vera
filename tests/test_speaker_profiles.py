@@ -1,0 +1,215 @@
+"""Only synthetic metadata and fictional receipts; no actual vault is used."""
+import unittest
+from unittest.mock import patch
+
+from live.speaker_profiles import SAMPLE, _get
+from live_api import create_app
+from tests import test_speaker_attribution as harness
+
+
+class SpeakerProfilesTest(unittest.TestCase):
+    def setUp(self):
+        self.qa = harness.AttributionTest("test_named_reading_opt_in_is_independent_and_respects_confirmed_boundaries")
+        self.qa.setUp()
+        self.addCleanup(self.qa.doCleanups)
+        self.wb = self.qa.wb
+        self.controller = self.wb.speaker_profiles
+        self.vault_headers = {**self.qa.agent, "X-Vera-Speaker-Vault-Token":"synthetic-vault-host-token"}
+        self.owner = self.wb.store.authenticate(self.qa.owner["Authorization"].removeprefix("Bearer "))
+        self.agent = self.wb.store.authenticate(self.qa.agent["Authorization"].removeprefix("Bearer "))
+        self.api="/live/v2/speaker-profiles"
+
+    def fresh(self):
+        self.qa.mid = self.qa.call("/live/v2/meetings",
+                                   {"title":"第二个合成场次", "data_scope":"synthetic", "permissions":{}},status=201)["id"]
+        self.qa.base = "/live/v2/meetings/"+self.qa.mid
+        self.qa.route=self.qa.base+"/speaker-attribution/"
+        self.qa.internal="/internal"+self.qa.route
+        self.qa.enable()
+        return self.qa.mid
+
+    def entry(self, ref, *, mid=None, **extra):
+        return {"meeting_id":self.qa.mid if mid is None else mid,"reference":ref,
+                "consent":{"proof_ref":"local-SyntheticConsent2026","purposes":["enroll"],
+                           "expires_at":int(self.controller.now())+900},**extra}
+
+    def enroll(self, *entries, headers=None, status=200):
+        return self.qa.call(self.api+"/enroll",{"entries":entries},headers=headers,status=status)
+
+    def host(self,sid,action,payload,*,headers=None,status=200):
+        return self.qa.call("/internal"+self.api+"/samples/"+sid+"/"+action,payload,
+                            headers=self.vault_headers if headers is None else headers,status=status)
+
+    def advance(self, row, action="store"):
+        return self.host(row["sample_id"],"claim",{"sample_version":row["sample_version"],"purpose":action})
+
+    def receipt(self,row,lease,outcome,status=200):
+        return self.host(row["sample_id"],"receipt",{"sample_version":row["sample_version"],
+                         "lease":lease["lease"],"outcome":outcome},status=status)
+
+    def finish(self,row):
+        lease=self.advance(row)
+        self.receipt(row,lease,"prepared")
+        self.assertEqual(self.receipt(row,lease,"activated")["state"],"active")
+
+    def lookup(self,row):
+        with self.wb.store.read_transaction() as db:
+            return _get(db,SAMPLE,row["sample_id"])
+
+    def test_unselected_pending_batch_does_not_confuse_name_with_consent(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        request = [self.entry(refs[0]), self.entry(refs[1], selected=True, consent=None),
+                   self.entry(refs[2], selected=True)]
+        response = self.enroll(*request)
+        self.assertEqual([item["state"] for item in response["results"]],
+                         ["not_selected","needs_review","waiting_vault"])
+        eligible = response["results"][-1]
+        inventory = self.qa.call(self.api)
+        self.assertEqual(inventory["voice_matching"],"not_validated")
+        self.assertEqual(inventory["profiles"][0]["samples"]["waiting_vault"],1)
+        self.assertNotIn("合成人",str(inventory))
+        self.assertNotIn("local-Synthetic",str(self.lookup(eligible)))
+        self.assertEqual(self.lookup(eligible)["source"]["scope"],["track","microphone","g2"])
+        for denied in (self.qa.member,self.qa.agent,{}):
+            self.enroll(request[-1],headers=denied,status=401 if not denied else 404)
+        other = self.wb.store.seed(synthetic=True)["members"][0]["token"]
+        self.assertEqual(self.enroll(request[-1],headers={"Authorization":"Bearer "+other})["results"],
+                         [{"state":"unavailable"}])
+
+    def test_native_receipt_must_follow_prepare_in_this_boot_and_not_generic_audio_token(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        row = self.enroll(self.entry(refs[0], selected=True))["results"][0]
+        self.host(row["sample_id"],"claim",{"sample_version":1,"purpose":"store"},headers=self.qa.native,status=404)
+        lease=self.advance(row)
+        self.assertNotIn("path",str(lease))
+        self.receipt(row,lease,"activated",status=409)
+        self.receipt(row,lease,"prepared")
+        self.wb.boot_id = "different-qa-boot"
+        self.receipt(row,lease,"activated",status=409)
+        self.finish(row)
+        saved=self.lookup(row)
+        self.assertEqual(saved["state"],"active")
+        self.assertNotIn("lease",saved)
+        self.assertFalse(self.qa.call(self.api)["profiles"][0]["matching_available"])
+
+    def test_same_display_name_does_not_link_and_label_rename_does_not_reset_saved_sample(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        first, second = self.enroll(self.entry(refs[0],selected=True),self.entry(refs[2],selected=True))["results"]
+        self.assertNotEqual(first["profile_id"],second["profile_id"])
+        self.finish(first)
+        self.qa.apply(self.qa.preview(refs[:1],label="同一人的新显示称呼"),"rename-profile-000001")
+        self.assertEqual(self.lookup(first)["state"],"active")
+        self.assertEqual(self.lookup(second)["state"],"waiting_vault")
+
+    def test_matching_intersection_requires_independent_target_scope_and_expiry_is_irreversible(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        source = self.qa.mid
+        target = self.fresh()
+        basis_time = int(self.controller.now())
+        row = self.enroll(self.entry(refs[0],mid=source,selected=True,consent={"proof_ref":"local-MatchAndLearnProof1",
+                          "purposes":["enroll","match"],"match_meetings":[target],"expires_at":basis_time+60}))["results"][0]
+        self.finish(row)
+        def eligible():
+            with self.wb.store.read_transaction() as db:
+                return self.controller.eligible_inventory(db,self.agent,target)
+        self.assertEqual(eligible(),[])
+        gate = self.qa.call(self.qa.route+"profile-use",{"enabled":True,"expected_version":0,
+                            "participant_basis_ref":"local-IndependentPresence","expires_at":basis_time+60})
+        self.assertFalse(gate["available"])
+        self.assertEqual([p["sample_id"] for p in eligible()],[row["sample_id"]])
+        pause=self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":1,"action":"pause"})
+        self.assertEqual(eligible(),[])
+        self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":pause["version"],"action":"resume"})
+        self.assertEqual([p["sample_id"] for p in eligible()],[row["sample_id"]])
+        self.controller.now=lambda: basis_time+70
+        self.assertEqual(eligible(),[])
+        self.qa.call(self.api)
+        self.assertEqual(self.lookup(row)["state"],"cleanup_pending")
+        self.controller.now=lambda: basis_time+5
+        self.assertEqual(eligible(),[])
+
+    def test_delete_one_meeting_preserves_another_explicit_sample_for_same_profile(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        first_mid, first_base = self.qa.mid,self.qa.base
+        first = self.enroll(self.entry(refs[0],selected=True))["results"][0]
+        self.finish(first)
+        # New session; the archived fixture independently enrolls this meeting.
+        self.qa.mid=self.qa.call("/live/v2/meetings",{"title":"另一场合成","data_scope":"synthetic","permissions":{}},status=201)["id"]
+        self.qa.base="/live/v2/meetings/"+self.qa.mid
+        self.qa.route=self.qa.base+"/speaker-attribution/"
+        self.qa.internal="/internal"+self.qa.route
+        refs2, _, _ = self.qa._archived_named_fixture()
+        second=self.enroll(self.entry(refs2[0],selected=True,profile_id=first["profile_id"],expected_profile_version=1))["results"][0]
+        self.assertEqual(second["profile_id"],first["profile_id"])
+        self.finish(second)
+        deleted=self.qa.client.delete(first_base,json={"confirmation":first_mid},headers=self.qa.owner)
+        self.assertEqual(deleted.status_code,200,deleted.json)
+        self.assertEqual(self.lookup(first)["state"],"cleanup_pending")
+        self.assertEqual(self.lookup(second)["state"],"active")
+        # No key available; a failed cleanup cannot claim that bytes are gone.
+        first["sample_version"]=2
+        lease=self.advance(first,"remove")
+        self.assertEqual(self.receipt(first,lease,"unavailable")["state"],"cleanup_pending")
+        self.wb.recover()
+        self.assertEqual(self.lookup(first)["state"],"cleanup_pending")
+        lease=self.advance(first,"remove")
+        self.assertEqual(self.receipt(first,lease,"removed")["state"],"removed")
+        self.assertNotIn("consent",self.lookup(first))
+        self.assertEqual(self.lookup(second)["state"],"active")
+
+    def test_forget_fences_stale_vault_and_keeps_independent_manual_meeting_label(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        row = self.enroll(self.entry(refs[0],selected=True))["results"][0]
+        lease=self.advance(row)
+        self.receipt(row,lease,"prepared")
+        result=self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":1,"action":"forget_voice"})
+        self.assertEqual(result["state"],"forgotten")
+        self.assertEqual(result["samples"]["cleanup_pending"],1)
+        self.receipt(row,lease,"activated",status=409)
+        self.assertEqual(self.qa.view(refs[0])["items"][0]["state"],"confirmed")
+        self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":2,"action":"resume"},status=409)
+
+    def test_production_registrar_does_not_accept_profile_service_enable_flag(self):
+        separate=self.wb.store.path.with_name("normal-profile-check.sqlite3")
+        prod=create_app(separate,{"WORKBENCH_SPEAKER_ATTRIBUTION_TEST":True,"WORKBENCH_SPEAKER_VAULT_TEST_TOKEN":"not-a-gate"})
+        self.addCleanup(prod.extensions["workbench"].store.close)
+        self.assertIsNone(getattr(prod.extensions["workbench"],"speaker_profiles",None))
+        self.assertNotIn(self.api,{str(route) for route in prod.url_map.iter_rules()})
+
+
+    def test_new_label_cannot_authorize_unsealed_source_then_remove_only_selected_sample(self):
+        first, _ = self.qa._two_stable_speakers()
+        self.qa.apply(self.qa.preview([first],label="未封口时的称呼"),"label-before-seal-01")
+        self.assertEqual(self.enroll(self.entry(first,selected=True))["results"],[{"state":"needs_review"}])
+        self.assertEqual(self.qa.call(self.api)["profiles"],[])
+        self.qa.mid=self.qa.call("/live/v2/meetings",{"title":"合成已封口","data_scope":"synthetic","permissions":{}},status=201)["id"]
+        self.qa.base="/live/v2/meetings/"+self.qa.mid
+        self.qa.route=self.qa.base+"/speaker-attribution/"
+        self.qa.internal="/internal"+self.qa.route
+        refs, _, _ = self.qa._archived_named_fixture()
+        first=self.enroll(self.entry(refs[0],selected=True))["results"][0]
+        second=self.enroll(self.entry(refs[2],selected=True,profile_id=first["profile_id"],
+                                      expected_profile_version=1))["results"][0]
+        # Registering a second pending sample must not discard the first one.
+        self.assertEqual(self.lookup(first)["state"],"waiting_vault")
+        self.finish(first)
+        self.finish(second)
+        answer=self.qa.call(self.api+"/samples/"+first["sample_id"]+"/remove",{"expected_sample_version":1})
+        self.assertEqual(answer["state"],"cleanup_pending")
+        self.assertEqual(self.lookup(second)["state"],"active")
+        self.assertEqual(self.qa.view(refs[0])["items"][0]["state"],"confirmed")
+
+
+    def test_one_local_batch_write_error_does_not_drop_the_next_person(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        enroll = self.controller.enroll
+
+        def one_failure(actor,item):
+            if item.reference.segment_id==refs[0]["segment_id"]:
+                raise OSError("simulation: this personal authorization did not save")
+            return enroll(actor,item)
+
+        with patch.object(self.controller,"enroll",side_effect=one_failure):
+            results=self.enroll(self.entry(refs[0],selected=True),self.entry(refs[2],selected=True))["results"]
+        self.assertEqual([r["state"] for r in results],["not_completed","waiting_vault"])
+        self.assertEqual(len(self.qa.call(self.api)["profiles"]),1)

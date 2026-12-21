@@ -521,8 +521,10 @@ def register_speaker_attribution(app, wb, body):
         return
     app.extensions["speaker_attribution_synthetic"] = service
     from live.speaker_named_reading import NamedReadingRequest, SpeakerNamedReading
+    from live.speaker_profiles import register_speaker_profiles
 
     named = wb.speaker_named_reading = SpeakerNamedReading(service)
+    profiles = register_speaker_profiles(app, service, body, app.config.get("WORKBENCH_SPEAKER_VAULT_TEST_TOKEN",""))
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):
@@ -538,6 +540,7 @@ def register_speaker_attribution(app, wb, body):
         local("owner")
         result = service.configure(g.member, mid, body(AttributionPermission))
         named.sweep(mid)
+        profiles.sweep(mid)
         return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/view")
@@ -555,6 +558,7 @@ def register_speaker_attribution(app, wb, body):
         local("owner")
         result = service.apply_edit(g.member, mid, body(AttributionApply))
         named.sweep(mid)
+        profiles.sweep(mid)
         return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/undo")
@@ -562,6 +566,7 @@ def register_speaker_attribution(app, wb, body):
         local("owner")
         result = service.undo_edit(g.member, mid, body(AttributionUndo))
         named.sweep(mid)
+        profiles.sweep(mid)
         return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.get("/live/v2/meetings/<mid>/speaker-attribution/named-reading")
