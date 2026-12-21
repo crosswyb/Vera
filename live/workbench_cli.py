@@ -1,6 +1,7 @@
 """One local entry point; synthetic demos work without cloud configuration."""
 
 import argparse
+import atexit
 import json
 import os
 import re
@@ -263,7 +264,7 @@ def _existing_speaker_cleanup_config(args, database):
     # Narrow maintenance mode for the exact prior speaker QA workspace layout,
     # never reinterpret another installation's profile/paths as trusted roots.
     workspace = args.state_dir.parent
-    match = re.fullmatch(r"vera-speaker-app-qa-([A-Za-z0-9-]{1,64})", workspace.name)
+    match = re.fullmatch(r"vera-speaker-app-qa-([A-Za-z0-9_-]{5,64})", workspace.name)
     if not match or workspace.parent != Path("/private/tmp") or args.state_dir.name != "state":
         raise StateDirectoryError("仅能清理原先隔离工作区中的发言人资料。")
     if args.output_root != workspace / "meetings":
@@ -369,6 +370,14 @@ def _main():
     from live_api import create_app
     speech_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
     local_cleanup = _existing_speaker_cleanup_config(args, database) if args.existing_speaker_cleanup else {}
+    cleanup_lock = None
+    if local_cleanup:
+        cleanup_lock = FileLock(str(database) + ".workbench-runtime.lock")
+        try:
+            cleanup_lock.acquire(timeout=0)
+        except Timeout as exc:
+            raise StateDirectoryError("请先退出占用同一隔离工作区的应用，再进入只清理模式。") from exc
+        atexit.register(cleanup_lock.release)
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,
                               "WORKBENCH_SETTINGS_PATH": args.state_dir / "providers.json",
                               "WORKBENCH_SPEECH_TOKEN": speech_token, **local_cleanup})
@@ -423,6 +432,8 @@ def _main():
             feishu_worker.close()
             runtime.close()
         server.server_close()
+        if cleanup_lock is not None:
+            cleanup_lock.release()
 
 
 def main():

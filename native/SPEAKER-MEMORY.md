@@ -96,7 +96,12 @@ maintenance mode with the normal Workbench serve entry point and
 `--desktop --existing-speaker-cleanup`. This mode requires the verified existing
 QA root and state; it starts no model, search, audio or delivery workers. The
 trusted native parent receives a distinct temporary removal capability; WebKit
-and the old vault/audio tokens cannot use it. No input supplies a filesystem path
+and the old vault/audio tokens cannot use it. To reopen an isolated QA App in
+this mode, first quit its active instance, then launch the **same** bundle with
+`--speaker-cleanup-only` (macOS `open -n /path/to/QA.app --args --speaker-cleanup-only`).
+The window is titled “处理已关闭，只清理”; the normal installation does not accept
+this option. The same workspace runtime lock rejects overlap with another
+instance. No input supplies a filesystem path
 for deletion. Only the two known QA vault generations are addressed, from an
 opaque project, owner, sample and exact physical generation in the still-current
 authorization ledger. The eraser does not initialize storage, invoke any key

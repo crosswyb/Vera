@@ -17,11 +17,12 @@ private struct DesktopError: LocalizedError {
 private struct SpeakerQAWorkspace {
     static let identifier = "dev.vera.speaker-qa"
     let root: URL
+    let cleanupOnly: Bool
     var state: URL { root.appendingPathComponent("state", isDirectory:true) }
     var output: URL { root.appendingPathComponent("meetings", isDirectory:true) }
 
     #if VERA_SPEAKER_QA
-    static func validated(root path: String?, revision: String?) throws -> SpeakerQAWorkspace {
+    static func validated(root path: String?, revision: String?, cleanupOnly: Bool) throws -> SpeakerQAWorkspace {
         let message = DesktopError(message:"无效的 Vera 隔离验收工作区。")
         let prefix = "/private/tmp/vera-speaker-app-qa-"
         guard let path, path.hasPrefix(prefix), path.utf8.count < 220,
@@ -81,7 +82,7 @@ private struct SpeakerQAWorkspace {
                   item.st_mode & S_IFMT == S_IFREG && item.st_nlink == 1 else { throw message }
         }
         guard !walkFailed else { throw message }
-        return SpeakerQAWorkspace(root:root)
+        return SpeakerQAWorkspace(root:root,cleanupOnly:cleanupOnly)
     }
     #endif
 }
@@ -320,6 +321,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let stateDirectory: URL
     private let outputRoot: URL
     private let speakerQA: SpeakerQAWorkspace?
+    #if VERA_SPEAKER_QA
+    private var speakerCleanupToken: String?
+    private var speakerCleanupTask: Task<Void,Never>?
+    #endif
     #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
     private var syntheticSpeakerCaptureRunning = false
     #endif
@@ -405,7 +410,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 if let speakerQA {
                     try await restrictQAWebKit(in:speakerQA)
                     showStartupProgress("正在加载隔离验收应用…")
-                    status = "隔离验收 · 仅合成资料"
+                    status = speakerQA.cleanupOnly ? "隔离数据清理 · 已关闭处理" : "隔离验收 · 仅合成资料"
                     loadWorkbench()
                     return
                 }
@@ -429,7 +434,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         applyThemePreference(themePreference)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = speakerQA == nil ? "真实交互" : "Vera · 隔离验收（仅合成资料）"
+        window.title = speakerQA == nil ? "真实交互" :
+            speakerQA?.cleanupOnly == true ? "Vera · 处理已关闭，只清理" : "Vera · 隔离验收（仅合成资料）"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 980, height: 680)
         let root = NSView()
@@ -466,7 +472,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         updateItem.target = self; updateItem.action = #selector(checkForUpdate(_:))
         if speakerQA == nil { menu.addItem(updateItem) }
         #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
-        if speakerQA != nil {
+        if speakerQA?.cleanupOnly == false {
             menu.addItem(withTitle:"运行合成采集验收（不使用麦克风）",
                          action:#selector(runSyntheticSpeakerCapture),keyEquivalent:"").target = self
         }
@@ -514,7 +520,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
     @objc private func runSyntheticSpeakerCapture() {
-        guard let speakerQA, !closing, !syntheticSpeakerCaptureRunning,
+        guard let speakerQA, !speakerQA.cleanupOnly, !closing, !syntheticSpeakerCaptureRunning,
               let resources = Bundle.main.resourceURL else { return }
         syntheticSpeakerCaptureRunning = true
         Task {
@@ -1013,6 +1019,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let executable = resources.appendingPathComponent("backend/zsjh-workbench-backend")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DesktopError(message: "应用包缺少本机服务，请重新构建。") }
         if !FileManager.default.fileExists(atPath: stateDirectory.appendingPathComponent("credentials.json").path) {
+            guard speakerQA?.cleanupOnly != true else {
+                throw DesktopError(message:"原隔离工作区不存在；不会创建或恢复发言人资料。")
+            }
             showStartupProgress("正在创建本机工作区…")
             try await runInitialization(executable, environment: backendEnvironment)
         }
@@ -1022,10 +1031,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let diagnostic = Pipe()
         process.executableURL = executable
         process.environment = backendEnvironment
-        process.arguments = ["serve"] + arguments() + ["--port", "0", "--desktop", "--audio"]
+        let inputMode = speakerQA?.cleanupOnly == true ? "--existing-speaker-cleanup" : "--audio"
+        process.arguments = ["serve"] + arguments() + ["--port", "0", "--desktop", inputMode]
         process.standardInput = FileHandle.nullDevice
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
-        let vaultInput: Pipe? = speakerQA == nil ? nil : Pipe()
+        let vaultInput: Pipe? = speakerQA?.cleanupOnly == false ? Pipe() : nil
         if let vaultInput {
             var random = SystemRandomNumberGenerator()
             speakerQAVaultToken = Data((0..<32).map { _ in UInt8.random(in:.min ... .max,using:&random) })
@@ -1196,6 +1206,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
               value["type"] as? String == "ready", let candidate = value["port"] as? Int, (1...65_535).contains(candidate),
               let owner = value["owner_token"] as? String, !owner.isEmpty,
               let agent = value["agent_token"] as? String, !agent.isEmpty else { return }
+        #if VERA_SPEAKER_QA
+        if speakerQA?.cleanupOnly == true {
+            guard let token = value["speaker_cleanup_token"] as? String, token.utf8.count == 43,
+                  (value["speech_token"] as? String ?? "").isEmpty else {
+                completeReady(DesktopError(message:"本机清理握手不可用；未启动发言人处理。"))
+                backend?.terminate()
+                return
+            }
+            speakerCleanupToken = token
+        }
+        #endif
         privateStateRejected = false
         port = candidate; ownerToken = owner; agentToken = agent
         speechToken = value["speech_token"] as? String ?? ""
@@ -1216,6 +1237,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
+        #if VERA_SPEAKER_QA
+        speakerCleanupTask?.cancel(); speakerCleanupTask = nil
+        speakerCleanupToken = nil
+        #endif
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
         speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
         speakerQAVaultToken = nil
@@ -1465,6 +1490,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         startupView.removeFromSuperview()
         publishNativeState()
         startUpdateChecks()
+        #if VERA_SPEAKER_QA
+        if let qa = speakerQA, qa.cleanupOnly {
+            if speakerCleanupTask == nil, let token = speakerCleanupToken,
+               let eraser = try? SpeakerQACleanupOnly(workspace:qa.root,port:port,agent:agentToken,token:token) {
+                speakerCleanupTask = Task { await eraser.serve() }
+            }
+            return
+        }
+        #endif
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
         if let qa = speakerQA, let token = speakerQAVaultToken, speakerQAVaultTask == nil,
            let vault = try? SpeakerQAVaultCoordinator(workspace:qa.root,output:qa.output,port:port,agent:agentToken,token:token) {
@@ -3644,6 +3678,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        #if VERA_SPEAKER_QA
+        speakerCleanupTask?.cancel(); speakerCleanupTask = nil
+        speakerCleanupToken = nil
+        #endif
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
         speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
         speakerQAVaultToken = nil
@@ -3679,16 +3717,18 @@ struct DesktopHostMain {
         let qaBundle = Bundle.main.bundleIdentifier == SpeakerQAWorkspace.identifier
         let speakerQA: SpeakerQAWorkspace?
         #if VERA_SPEAKER_QA
-        guard qaBundle, CommandLine.arguments.count == 1,
+        let qaArguments = Array(CommandLine.arguments.dropFirst())
+        guard qaBundle, qaArguments.isEmpty || qaArguments == ["--speaker-cleanup-only"],
               let workspace = try? SpeakerQAWorkspace.validated(
                 root:Bundle.main.object(forInfoDictionaryKey:"VeraQAWorkspace") as? String,
-                revision:Bundle.main.object(forInfoDictionaryKey:"ZSJHSourceRevision") as? String) else {
+                revision:Bundle.main.object(forInfoDictionaryKey:"ZSJHSourceRevision") as? String,
+                cleanupOnly:!qaArguments.isEmpty) else {
             FileHandle.standardError.write(Data("Vera QA workspace rejected.\n".utf8))
             exit(78)
         }
         speakerQA = workspace
         #else
-        guard !qaBundle else { exit(78) }
+        guard !qaBundle, !CommandLine.arguments.contains("--speaker-cleanup-only") else { exit(78) }
         speakerQA = nil
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--install-update" {
             exit(VeraUpdateInstallPlan.runHelper(planURL: URL(fileURLWithPath: CommandLine.arguments[2])))

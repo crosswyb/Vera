@@ -49,15 +49,17 @@ def arguments(raw):
             if not args or option in values:
                 fail("duplicate or missing option")
             values[option], *args = args
-        elif option in {"--desktop", "--audio"} and option not in standalone and command == "serve":
+        elif option in {"--desktop", "--audio", "--existing-speaker-cleanup"} and option not in standalone and command == "serve":
             standalone.append(option)
         elif option == "--match-fixture" and option not in standalone and command == "fixture":
             standalone.append(option)
         else:
             fail("unsupported QA option")
     required = {"--state-dir", "--output-root", "--env-file"}
+    cleanup_only = "--existing-speaker-cleanup" in standalone
     if command == "serve":
-        if set(standalone) != {"--desktop", "--audio"} or values.get("--port") != "0":
+        input_mode = "--existing-speaker-cleanup" if cleanup_only else "--audio"
+        if set(standalone) != {"--desktop", input_mode} or values.get("--port") != "0":
             fail("the real DesktopHost loopback handshake is required")
         required.add("--port")
     if set(values) != required:
@@ -91,7 +93,7 @@ def arguments(raw):
         fail("QA may not start with any installed provider settings")
     if command == "init" and any(state.iterdir()):
         fail("do not copy any pre-existing workspace into QA")
-    return command, state, output, root, revision, "--match-fixture" in standalone
+    return command, state, output, root, revision, "--match-fixture" in standalone, cleanup_only
 
 
 def restrict_qa_process(state, *, codec_root=None, allow_fixture_conversion=False):
@@ -361,10 +363,16 @@ def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_m
 
 
 def main():
-    command, state, output, root, revision, add_match = arguments(sys.argv[1:])
+    command, state, output, root, revision, add_match, cleanup_only = arguments(sys.argv[1:])
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
+    if cleanup_only:
+        # Do not install configure_app's TESTING routes or accept a vault
+        # handshake in a maintenance launch. Keep the same no-egress adapter.
+        restrict_qa_process(state)
+        workbench_cli.main()
+        return
     vault_token, match_qa = private_vault_handshake(command)
     codec_root = output if command == "fixture" else match_codec_directory(root, output, revision) if match_qa else None
     restrict_qa_process(state, codec_root=codec_root, allow_fixture_conversion=command == "fixture")
