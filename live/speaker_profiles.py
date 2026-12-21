@@ -105,7 +105,17 @@ class SpeakerProfiles:
     def member(self, db, actor, role):
         found = _get(db, "member", actor["id"])
         require(self.speaker.experimental and found and found["enabled"] and found["role"] == role, UNAVAILABLE, 404)
+        project = _get(db,"project",found["project_id"])
+        require(project and project.get("data_scope")=="synthetic",UNAVAILABLE,404)
         return found
+
+    def can_review(self, actor):
+        with self.wb.store.read_transaction() as db:
+            try:
+                self.member(db,actor,"owner")
+            except LiveError:
+                return False
+        return True
 
     def _profile(self, db, member, pid):
         profile = _get(db, PROFILE, pid)

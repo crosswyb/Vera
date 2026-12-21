@@ -633,3 +633,36 @@ class AttributionTest(unittest.TestCase):
         self.call(route+"/read",{"expected_authorization_version":1,"filename":first["filename"]},status=409)
         served=self.call(route+"/read",{"expected_authorization_version":1,"filename":latest["filename"]})
         self.assertEqual(served["blocks"][0]["name"],"新显示称呼")
+
+    def test_real_evidence_route_is_separate_and_actual_meeting_delete_removes_permission_links(self):
+        refs, _, anonymous=self._archived_named_fixture()
+        before=anonymous.read_bytes()
+        evidence=self.base+"/speaker-evidence/"
+        snapshot=self.call(self.base+"/snapshot")
+        self.assertTrue(snapshot["capabilities"]["speaker_confirmed_evidence_review"])
+        original=self.call(self.base+"/files/transcript")
+        link=self.call(evidence+"link",{"reference":refs[0],"expected_attribution_version":1,
+            "expected_authorization_version":1,"expected_link_version":0,"create_person":True,
+            "classification":"reported_speech","confirmed":True})
+        query={"person_id":link["person_id"]}
+        self.call(evidence+"lookup",query,headers=self.member,status=404)
+        answer=self.call(evidence+"lookup",query)
+        self.assertEqual(answer["state"],"confirmed_quotes")
+        self.assertEqual(answer["quotes"][0]["quote"],"能周五交吗？")
+        self.assertEqual(answer["quotes"][0]["classification"],"reported_speech")
+        self.assertNotIn("owner",answer["quotes"][0])
+        opts={**refs[0],"expected_authorization_version":1,"expected_attribution_version":1,
+              "expected_link_version":link["link_version"]}
+        appendix=self.call(evidence+"minutes",{"include_confirmed_quotes":True,"refs":[opts]})
+        self.assertEqual(appendix["state"],"local_named_quote_appendix")
+        self.assertEqual(appendix["quotes"],answer["quotes"])
+        self.assertEqual(anonymous.read_bytes(),before)
+        self.assertEqual(self.call(self.base+"/files/transcript"),original)
+        deleted=self.client.delete(self.base,json={"confirmation":self.mid},headers=self.owner)
+        self.assertEqual(deleted.status_code,200,deleted.json)
+        self.call(evidence+"lookup",query,status=404)
+        with self.wb.store.read_transaction() as db:
+            from live.speaker_confirmed_evidence import LINK,HISTORY
+            amount=db.execute("SELECT COUNT(*) FROM records WHERE kind IN (?,?) AND id>=? AND id<?",
+                              (LINK,HISTORY,self.mid+":",self.mid+";")).fetchone()[0]
+        self.assertEqual(amount,0)

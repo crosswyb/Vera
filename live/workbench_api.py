@@ -510,6 +510,11 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/home")
     def workbench_home():
+        profiles = getattr(wb, "speaker_profiles", None)
+        if profiles and request.remote_addr in LOCAL_CLIENTS and profiles.can_review(g.member):
+            payload = wb.home(g.member)
+            payload["capabilities"]["speaker_profiles_review"] = True
+            return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "home")
         if request.headers.get("If-None-Match") == etag_before:
             return "", 304, {"ETag": etag_before}
@@ -578,6 +583,8 @@ def register_workbench(app, store):
         if speaker_qa and request.remote_addr in LOCAL_CLIENTS and (speaker_version := speaker_qa.review_version(g.member, mid)) is not None:
             payload = wb.snapshot(g.member, mid, include_document_content=False)
             payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
+            if app.extensions.get("speaker_confirmed_evidence_synthetic"):
+                payload["capabilities"]["speaker_confirmed_evidence_review"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:

@@ -213,3 +213,16 @@ class SpeakerProfilesTest(unittest.TestCase):
             results=self.enroll(self.entry(refs[0],selected=True),self.entry(refs[2],selected=True))["results"]
         self.assertEqual([r["state"] for r in results],["not_completed","waiting_vault"])
         self.assertEqual(len(self.qa.call(self.api)["profiles"]),1)
+
+
+    def test_home_exposes_the_management_capability_only_to_a_synthetic_workspace_owner(self):
+        own=self.qa.client.get("/live/v2/home",headers=self.qa.owner)
+        self.assertTrue(own.json["capabilities"]["speaker_profiles_review"])
+        self.assertNotIn("ETag",own.headers)
+        self.assertNotIn("speaker_profiles_review",self.qa.call("/live/v2/home",headers=self.qa.member)["capabilities"])
+        remote=self.qa.client.get("/live/v2/home",headers=self.qa.owner,environ_overrides={"REMOTE_ADDR":"192.0.2.20"})
+        self.assertNotIn("speaker_profiles_review",remote.json["capabilities"])
+        true_project=self.wb.store.seed()["members"][0]["token"]
+        real_owner={"Authorization":"Bearer "+true_project}
+        self.assertNotIn("speaker_profiles_review",self.qa.call("/live/v2/home",headers=real_owner)["capabilities"])
+        self.qa.call(self.api,headers=real_owner,status=404)

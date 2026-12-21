@@ -131,7 +131,10 @@ def _delete_ranges(db, project, mid):
 
 def remove_meeting_attributions(db, mid, project):
     """Run inside the initial meeting deletion fence, even when feature is off."""
+    from live.speaker_confirmed_evidence import remove_meeting_confirmed_evidence
+
     _delete_ranges(db, project, mid)
+    remove_meeting_confirmed_evidence(db, mid, project)
     db.execute("DELETE FROM records WHERE kind=? AND id=? AND json_extract(data,'$.project_id')=?",
                (SPEAKER_GRANT, mid, project))
 
@@ -147,6 +150,8 @@ class SpeakerAttribution:
         require(self.experimental and actor.get("role") == role, UNAVAILABLE, 404)
         member = _get(db, "member", actor["id"])
         require(member and member.get("enabled") and member.get("role") == role, UNAVAILABLE, 404)
+        project = _get(db, "project", member["project_id"])
+        require(project and project.get("data_scope")=="synthetic",UNAVAILABLE,404)
         meeting = _get(db, "wb_meeting", mid)
         require(meeting and meeting["project_id"] == member["project_id"] and
                 meeting["state"] in {"active", "ended"} and meeting.get("input_kind", "live") == "live"
@@ -543,11 +548,13 @@ def register_speaker_attribution(app, wb, body):
     if not experimental:
         return
     app.extensions["speaker_attribution_synthetic"] = service
+    from live.speaker_confirmed_evidence import register_speaker_confirmed_evidence
     from live.speaker_named_reading import NamedReadingRequest, NamedReadingView, SpeakerNamedReading
     from live.speaker_profiles import register_speaker_profiles
 
     named = wb.speaker_named_reading = SpeakerNamedReading(service)
     profiles = register_speaker_profiles(app, service, body, app.config.get("WORKBENCH_SPEAKER_VAULT_TEST_TOKEN",""))
+    register_speaker_confirmed_evidence(app, service, body)
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):
