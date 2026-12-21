@@ -437,6 +437,7 @@ class ClaimAuditRunRequest(Contract):
 class ClaimAuditItemAction(Contract):
     action: Literal["ack", "dismiss"]
     expected_generation: int = Field(ge=1)
+    expected_speaker_binding_version: int | None = Field(default=None, ge=1)
 
 
 class ClaimAuditPromoteRequest(Contract):

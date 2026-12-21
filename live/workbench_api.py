@@ -587,6 +587,8 @@ def register_workbench(app, store):
             payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
             if app.extensions.get("speaker_confirmed_evidence_synthetic"):
                 payload["capabilities"]["speaker_confirmed_evidence_review"] = True
+            if getattr(wb, "speaker_audit_binding", None):
+                payload["capabilities"]["speaker_audit_binding_review"] = True
             if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
                 payload["capabilities"]["speaker_match_review"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
@@ -816,7 +818,18 @@ def register_workbench(app, store):
 
     @app.get("/live/v2/meetings/<mid>/claim-audit")
     def workbench_get_claim_audit(mid):
-        return jsonify(wb.get_claim_audit(g.member, mid))
+        return jsonify(wb.get_claim_audit(g.member, mid)), 200, {"Cache-Control": "no-store"}
+
+    @app.route("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/speaker-binding", methods=["GET", "POST"])
+    def workbench_claim_audit_speaker_binding(mid, item_id):
+        from live.speaker_audit_binding import AuditBindingRequest
+
+        service = getattr(wb, "speaker_audit_binding", None)
+        require(service and request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
+                and 0 < len(item_id) <= 200, "本场发言人标注不可用", 404)
+        result = (service.bind(g.member, mid, item_id, body(AuditBindingRequest)) if request.method == "POST"
+                  else service.details(g.member, mid, item_id))
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/claim-audit/run")
     def workbench_run_claim_audit(mid):
@@ -826,7 +839,8 @@ def register_workbench(app, store):
     @app.post("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/action")
     def workbench_claim_audit_item_action(mid, item_id):
         req = body(ClaimAuditItemAction)
-        return jsonify(wb.claim_audit_item_action(g.member, mid, item_id, req.action, req.expected_generation))
+        return jsonify(wb.claim_audit_item_action(g.member, mid, item_id, req.action, req.expected_generation,
+                                                  expected_speaker_binding_version=req.expected_speaker_binding_version))
 
     @app.post("/live/v2/meetings/<mid>/claim-audit/items/<item_id>/promote")
     def workbench_claim_audit_item_promote(mid, item_id):

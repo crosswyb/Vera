@@ -13,6 +13,7 @@ from pydantic import Field
 from live.claim_audit import CLAIM_AUDIT_RECORD
 from live.contracts import Contract
 from live.speaker_attribution import AttributionReference, UNAVAILABLE, _get
+from live.speaker_restore_fence import speaker_state_current
 from live.store import LiveError, require
 
 BINDING = "wb_speaker_audit_binding"
@@ -42,6 +43,59 @@ def _contains_source(item, reference):
 def remove_meeting_audit_bindings(db, mid, project):
     db.execute("""DELETE FROM records WHERE kind=? AND id>=? AND id<?
               AND json_extract(data,'$.project_id')=?""", (BINDING, mid+":", mid+";", project))
+
+
+def retire_audit_for_replacement(wb, db, meeting, generation):
+    """A former card stays blocked during or after a failed rerun.
+
+    Advance the independently fenced speaker record in the same transaction
+    that starts a replacement. Restoring only the old audit/database can't
+    then reactivate its former private identity annotation.
+    """
+    if not speaker_state_current(wb.store, db):
+        return
+    mid = meeting["id"]
+    bindings = db.execute("""SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
+               AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.doc_generation')=?
+               AND coalesce(json_extract(data,'$.retired'),0)=0""",
+               (BINDING, mid + ":", mid + ";", meeting["project_id"], generation)).fetchall()
+    for key, raw in bindings:
+        row = json.loads(raw)
+        row.update(retired=True, binding_version=row["binding_version"] + 1)
+        wb.store._put(db, BINDING, key, row)
+
+
+def audit_binding_for(db, meeting, doc, item_id):
+    row = _get(db, BINDING, meeting["id"] + ":" + item_id)
+    # A subsequent generation can reuse an ID; it cannot inherit this annotation.
+    return row if row and (row.get("project_id"), row.get("doc_generation")) == (
+        meeting["project_id"], doc.get("generation")) else None
+
+
+def audit_binding_action_guard(db, actor, meeting, doc, item, action, *, expected=None, service=None):
+    binding = audit_binding_for(db, meeting, doc, item["id"])
+    if not binding:
+        return
+    require(action != "promote", "关联本机人物依据的条目不能转为查证或外发", 409,
+            code="claim_audit_local_speaker_no_promote")
+    require(service and binding["binding_version"] == expected,
+            "本机人物依据需要刷新并重新核对", 409, code="claim_audit_local_speaker_stale")
+    service.guard_action(db, actor, meeting, doc, item, action)
+
+
+def neutral_audit_projection(db, actor, meeting, doc, hydrated, *, service=None):
+    if not doc:
+        return hydrated
+    source = {item["id"]: item for item in doc.get("items", ())}
+    items = []
+    for item in hydrated["items"]:
+        row = audit_binding_for(db, meeting, doc, item["id"])
+        if row:
+            state = ("bound_locally" if service and
+                     service._check(db, actor, meeting, doc, source[item["id"]], row) else "needs_review")
+            item = {**item, "local_speaker_evidence": {"state": state, "binding_version": row["binding_version"]}}
+        items.append(item)
+    return {**hydrated, "items": items}
 
 
 class SpeakerAuditBinding:
@@ -75,7 +129,8 @@ class SpeakerAuditBinding:
             old = _get(db, BINDING, key)
             require(not old or (old["project_id"] == meeting["project_id"] and old["owner_id"] == actor["id"]),
                     UNAVAILABLE, 404)
-            require((old["binding_version"] if old else 0) == value.expected_binding_version,
+            prior_version = old["binding_version"] if old and old["doc_generation"] == value.expected_generation else 0
+            require(prior_version == value.expected_binding_version,
                     "人物依据已更新，请刷新", 409)
             # The immutable quote/revision and its person link only. Display
             # spelling is deliberately not stored, and is not proof of role.
@@ -87,8 +142,40 @@ class SpeakerAuditBinding:
             self.wb.store._put(db, BINDING, key, binding)
             return {"state": "bound_locally", "binding_version": binding["binding_version"]}
 
+    def details(self, actor, mid, item_id):
+        """Reveal confirmed names only from an explicit, owner-local read."""
+        with self.wb.store.read_transaction() as db:
+            meeting = self.speaker._meeting(db, actor, mid, "owner")
+            doc = _get(db, CLAIM_AUDIT_RECORD, mid)
+            item = next((i for i in (doc or {}).get("items", ()) if i["id"] == item_id), None)
+            require(item is not None, "风险审校条目不存在", 404)
+            row = audit_binding_for(db, meeting, doc, item_id)
+            bound = None
+            if row:
+                require(row["owner_id"] == actor["id"], UNAVAILABLE, 404)
+                current = self._check(db, actor, meeting, doc, item, row)
+                bound = {"state": "needs_review", "binding_version": row["binding_version"]}
+                if current:
+                    bound.update(state="confirmed_source", display_name=current["display_name"],
+                                 reference=current["reference"])
+            candidates = []
+            try:
+                _, grant = self.speaker._owner_grant(db, actor, mid)
+                self.wb._validate_claim_audit_doc_generation(doc, meeting.get("claim_audit") or {}, doc["generation"])
+                if item.get("disposition") != "promoted":
+                    refs = [AttributionReference(segment_id=ref["segment_id"], revision=ref["revision"])
+                            for ref in item.get("source_refs", ())]
+                    for ref in refs:
+                        if evidence := self._row(db, actor, meeting, grant, ref):
+                            candidates.append({key: evidence[key] for key in ("display_name", "reference",
+                                "authorization_version", "attribution_version", "link_version")})
+            except LiveError:
+                pass
+            return {"generation": doc["generation"], "binding": bound, "candidates": candidates}
+
     def _check(self, db, actor, meeting, doc, item, binding):
-        if binding["owner_id"] != actor["id"] or binding["project_id"] != meeting["project_id"]:
+        if (binding.get("retired") or binding["owner_id"] != actor["id"]
+                or binding["project_id"] != meeting["project_id"]):
             return None
         if doc.get("generation") != binding["doc_generation"] or _basis(item) != binding["item_basis"]:
             return None
@@ -117,7 +204,7 @@ class SpeakerAuditBinding:
         items = []
         for item in hydrated.get("items", ()):
             item_id = item["id"]
-            row = _get(db, BINDING, meeting["id"] + ":" + item_id)
+            row = audit_binding_for(db, meeting, doc, item_id)
             if not row or row["owner_id"] != actor["id"] or row["project_id"] != meeting["project_id"]:
                 items.append(item)
                 continue
@@ -132,8 +219,8 @@ class SpeakerAuditBinding:
         return {**hydrated, "items": items}
 
     def guard_action(self, db, actor, meeting, doc, target_item, action):
-        binding = _get(db, BINDING, meeting["id"] + ":" + target_item["id"])
-        if not binding or binding["project_id"] != meeting["project_id"]:
+        binding = audit_binding_for(db, meeting, doc, target_item["id"])
+        if not binding:
             return
         require(action != "promote", "关联本机人物依据的条目不能转为查证或外发", 409,
                 code="claim_audit_local_speaker_no_promote")

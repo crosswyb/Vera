@@ -1,5 +1,6 @@
 """A38 regressions with real SQLite speaker and audit source readers."""
 import unittest
+from unittest.mock import patch
 
 from live.claim_audit import CLAIM_AUDIT_RECORD, hydrate_claim_audit_document
 from live.speaker_audit_binding import AuditBindingRequest, BINDING, SpeakerAuditBinding, remove_meeting_audit_bindings
@@ -113,3 +114,73 @@ class SpeakerAuditBindingTest(unittest.TestCase):
             meeting = self.wb.store._get(db, "wb_meeting", self.mid)
             remove_meeting_audit_bindings(db, self.mid, meeting["project_id"])
             self.assertEqual(self.wb.store._all(db, BINDING), [])
+
+    def test_new_audit_generation_does_not_inherit_private_binding_on_reused_item_id(self):
+        self.helper.bind(self.owner, self.mid, "risk-a", self.request(self.refs[0]))
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["claim_audit"].update(generation=8, doc_generation=8)
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+            self.doc["generation"] = 8
+            self.wb.store._put(db, CLAIM_AUDIT_RECORD, self.mid, self.doc)
+        anonymous, view = self.projection()
+        self.assertEqual(view, anonymous)
+        self.guard("promote")
+        with self.assertRaises(LiveError):
+            self.helper.bind(self.owner, self.mid, "risk-a", self.request(self.refs[0]))
+        self.assertEqual(self.helper.bind(self.owner, self.mid, "risk-a",
+            self.request(self.refs[0], expected_generation=8))["binding_version"], 1)
+
+    def test_real_card_read_rebind_action_and_clipboard_redaction_contract(self):
+        base = self.qa.base + "/claim-audit"
+        path = base + "/items/risk-a"
+        second = base + "/items/risk-b"
+        notice = path + "/speaker-binding"
+        neutral = self.qa.call(base)
+        self.assertNotIn("local_speaker_evidence", neutral["items"][0])
+        picked = self.qa.call(notice)["candidates"][0]
+        self.assertEqual(picked["reference"], self.refs[0])
+        self.qa.call(notice, headers=self.qa.member, status=404)
+        self.qa.call(notice, self.request(self.refs[0]).model_dump())
+        public = self.qa.call(base)
+        self.assertEqual(public["items"][0]["local_speaker_evidence"],
+                         {"state":"bound_locally","binding_version":1})
+        self.assertNotIn("display_name", str(public))
+        self.assertNotIn("person_id", str(public))
+        before = public["items"][1]
+        self.assertEqual(self.qa.call(notice)["binding"]["display_name"], "合成人 <同名>")
+        self.qa.call(path + "/action", {"action":"ack","expected_generation":7}, status=409)
+        self.qa.call(path + "/action", {"action":"ack","expected_generation":7,"expected_speaker_binding_version":1})
+        self.qa.apply(self.qa.preview(self.refs[:1], label="仅更新显示称呼"), "risk-http-rename-0001")
+        self.assertEqual(self.qa.call(notice)["binding"]["display_name"], "仅更新显示称呼")
+        self.links.link(self.refs[0], person_id=self.other, attr=2, previous=1)
+        local = self.qa.call(notice)
+        self.assertEqual(local["binding"], {"state":"needs_review","binding_version":1})
+        self.assertNotIn("display_name", local["binding"])
+        self.assertEqual(before, self.qa.call(base)["items"][1])
+        with patch.object(self.wb, "_new_question", side_effect=AssertionError("no new external risk action")) as new:
+            self.qa.call(path + "/promote", {"title":"不应发送","expected_generation":7}, status=409)
+            self.qa.call(path + "/action", {"action":"dismiss","expected_generation":7,
+                                           "expected_speaker_binding_version":1}, status=409)
+            self.assertFalse(new.called)
+        self.qa.call(second + "/action", {"action":"ack","expected_generation":7})
+        # Closing the feature is not authorization to send a previously bound card.
+        with patch.object(self.wb, "speaker_audit_binding", None):
+            self.qa.call(path + "/promote", {"title":"不应发送","expected_generation":7}, status=409)
+            self.assertEqual(self.qa.call(base)["items"][0]["local_speaker_evidence"]["state"], "needs_review")
+
+    def test_queueing_a_replacement_retires_current_private_binding_even_if_run_fails(self):
+        base = self.qa.base + "/claim-audit/items/risk-a"
+        self.qa.call(base + "/speaker-binding", self.request(self.refs[0]).model_dump())
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            self.wb._queue_claim_audit(db, meeting, "fake-new-audit-input", owner=self.owner["id"])
+            # Exercise a normal failure path where the old ordinary risk card
+            # remains viewable; its entity and raw quote are not removed.
+            meeting["claim_audit"]["state"] = "failed"
+            self.wb._save(db, meeting)
+        self.assertEqual(self.qa.call(base + "/speaker-binding")["binding"],
+                         {"state":"needs_review","binding_version":2})
+        self.qa.call(base + "/action", {"action":"dismiss","expected_generation":7,
+                                        "expected_speaker_binding_version":1}, status=409)
+        self.assertNotIn("display_name", str(self.qa.call(self.qa.base + "/claim-audit")))

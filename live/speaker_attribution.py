@@ -608,9 +608,11 @@ def register_speaker_attribution(app, wb, body):
 
         register_speaker_match_qa(app, profiles, body, vault_token)
     register_speaker_confirmed_evidence(app, service, body)
+    from live.speaker_audit_binding import SpeakerAuditBinding
     from live.speaker_view_status import register_speaker_view_status
 
     register_speaker_view_status(app, wb)
+    wb.speaker_audit_binding = SpeakerAuditBinding(wb.speaker_confirmed_evidence)
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):

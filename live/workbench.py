@@ -803,6 +803,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if profiles := getattr(self, "speaker_profiles", None):
                     profiles.delete_meeting(db, mid, m["project_id"])
                 remove_meeting_bindings(db, m["project_id"], mid)
+                from live.speaker_audit_binding import remove_meeting_audit_bindings
+
+                remove_meeting_audit_bindings(db, mid, m["project_id"])
                 if getattr(self, "speaker_match_qa", None):
                     from live.speaker_match_qa import remove_match_qa_meeting
 
@@ -4511,6 +4514,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 existing_doc_gen = int(json.loads(doc_row[0]).get("generation", 0))
             else:
                 existing_doc_gen = 0
+        if existing_doc_gen:
+            from live.speaker_audit_binding import retire_audit_for_replacement
+
+            retire_audit_for_replacement(self, db, m, existing_doc_gen)
         m["claim_audit"] = {
             "state": "pending",
             "generation": int(old.get("generation", 0)) + 1,
@@ -4577,7 +4584,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             require(m["state"] != "expired", "会议已过期", 409)
             row = db.execute("SELECT data FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid)).fetchone()
             doc = json.loads(row[0]) if row else None
-            return hydrate_claim_audit_document(self, db, m, doc)
+            from live.speaker_audit_binding import neutral_audit_projection
+
+            hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            return neutral_audit_projection(db, principal, m, doc, hydrated,
+                                            service=getattr(self, "speaker_audit_binding", None))
 
     def run_claim_audit(self, principal, mid, *, confirm_replace=False):
         with self.store.transaction() as db:
@@ -4625,7 +4636,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             409,
         )
 
-    def claim_audit_item_action(self, principal, mid, item_id, action, expected_generation):
+    def claim_audit_item_action(self, principal, mid, item_id, action, expected_generation, *,
+                                expected_speaker_binding_version=None):
         require(action in {"ack", "dismiss"}, "不支持的审校处置动作", 400)
         with self.store.transaction() as db:
             m = self._meeting(db, principal, mid, True)
@@ -4638,6 +4650,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._validate_claim_audit_doc_generation(doc, audit, expected_generation)
             target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
             require(target_item is not None, "审校条目不存在", 404)
+            from live.speaker_audit_binding import audit_binding_action_guard, neutral_audit_projection
+
+            bound_service = getattr(self, "speaker_audit_binding", None)
+            audit_binding_action_guard(db, principal, m, doc, target_item, action,
+                                       expected=expected_speaker_binding_version, service=bound_service)
             require(target_item.get("disposition") != "promoted", "已转为查证的条目不可修改处置状态", 409)
             target_item["disposition"] = "ack" if action == "ack" else "dismissed"
             target_item["updated_at"] = time.time()
@@ -4647,6 +4664,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._event(db, m, "claim_audit.item_action", {"action": action})
             self._save(db, m)
             hydrated = hydrate_claim_audit_document(self, db, m, doc)
+            hydrated = neutral_audit_projection(db, principal, m, doc, hydrated, service=bound_service)
             updated_item = next(item for item in hydrated["items"] if item["id"] == item_id)
             return {"item": updated_item, "claim_audit": dict(audit)}
 
@@ -4663,7 +4681,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._validate_claim_audit_doc_generation(doc, audit, value.expected_generation)
             target_item = next((item for item in doc.get("items") or [] if item.get("id") == item_id), None)
             require(target_item is not None, "审校条目不存在", 404)
+            from live.speaker_audit_binding import audit_binding_action_guard
 
+            audit_binding_action_guard(db, principal, m, doc, target_item, "promote")
             if target_item.get("disposition") == "promoted" and target_item.get("promoted_question_id"):
                 q = self.store._get(db, "wb_question", target_item["promoted_question_id"])
                 hydrated = hydrate_claim_audit_document(self, db, m, doc)
