@@ -4,12 +4,13 @@ import hashlib
 import os
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 from live.store import LiveError
+from live.transcript_refiner import TranscriptRefinementEdit
 from live.transcript_reading import render_reading_html
 from live.transcript_reading_archive import _sound_offsets
 from live_api import create_app
@@ -39,6 +40,19 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.speech = {**self.agent, 'X-ZSJH-Speech-Token': 'fixture-speech-token'}
         self.client = self.app.test_client()
 
+    @contextmanager
+    def no_new_dispatch(self):
+        with ExitStack() as stack:
+            gates = [stack.enter_context(patch.object(owner, name)) for owner, name in (
+                (self.wb, "_queue_summary"),
+                (self.wb, "_summary_allowed"),
+                (self.wb, "_maybe_queue_auto_claim_audit"),
+                (self.wb.business_memory, "schedule"),
+            )]
+            yield
+            for gate in gates:
+                gate.assert_not_called()
+
     def get(self, path, expected=200, headers=None):
         response = self.client.get(path, headers=headers if headers is not None else self.owner)
         self.assertEqual(response.status_code, expected, response.get_json())
@@ -64,6 +78,12 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
 
     def current(self, mid):
         return self.folder(mid) / self.get(self.base(mid) + '/transcript-reading')['filename']
+
+    def index(self, mid):
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            self.assertEqual(meeting['index_state'], 'saved')
+            return self.root / 'meetings' / meeting['index_path']
 
     def end(self, mid, expected=200):
         return self.post(self.base(mid) + '/controls', {'action': 'end'}, expected=expected)
@@ -236,7 +256,8 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         old = self.current(mid).read_bytes()
         original = self.folder(mid) / '02-全量转录.md'
         prior_raw = original.read_bytes()
-        self.manual(mid, '附言：原文里说的是 12/120。')
+        with self.no_new_dispatch():
+            self.manual(mid, '附言：原文里说的是 12/120。')
         self.assertEqual(self.meeting(mid)['transcript_reading']['state'], 'ready')
         self.assertIn('附言：原文里说的是 12/120。', self.get(self.base(mid) + '/files/transcript')['content'])
         self.assertEqual(original.read_bytes(), prior_raw)
@@ -244,6 +265,76 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertNotEqual(new.encode(), old)
         self.assertIn('附言：原文里说的是 12/120。', new)
         self.assertEqual(new.count('aria-label="录音相对时间'), 1)
+
+    def test_existing_accepted_refiner_output_refreshes_original_without_new_jobs(self):
+        mid = self.new(kind='audio_file')
+        self.begin_import(mid)
+        old = 'Project Alpha：预算先写 12 万元，不是 120 万元'
+        corrected = old + '。'
+        self.event(mid, 1, source='file', epoch='import', text=old)
+        self.finish(mid)
+        prior = self.current(mid)
+        prior_index = self.index(mid)
+        self.assertIn('[全量转录](02-%E5%85%A8%E9%87%8F%E8%BD%AC%E5%BD%95.md) · saved', prior_index.read_text())
+        agent = self.wb.store.authenticate(self.agent['Authorization'].split()[-1])
+        owner = self.wb.store.authenticate(self.owner['Authorization'].split()[-1])
+        snapshot = self.wb.snapshot(owner, mid)
+        seg, = snapshot['segments']
+        work = {'meeting': snapshot['meeting'], 'segments': [seg], 'cursor': seg['event_seq']}
+        edit = TranscriptRefinementEdit(segment_id=seg['segment_id'], revision=seg['revision'],
+                                        corrected_text=corrected, reason='punctuation')
+        with (self.no_new_dispatch(),
+              patch.object(self.wb, 'publish_index', wraps=self.wb.publish_index) as legacy_index,
+              patch.object(self.wb, 'meeting_model_allowed', return_value=True)):
+            # Supply a previously accepted synthetic ASR-refinement response;
+            # this commit method, not any model, is exercised by the test.
+            self.assertEqual(self.wb.apply_transcript_refinements(agent, work, [edit]), [seg['segment_id']])
+        legacy_index.assert_called_once_with(mid, reading_refresh=True)
+        current_index = self.index(mid)
+        self.assertNotEqual(current_index, prior_index)
+        self.assertIn('[全量转录](02-%E5%85%A8%E9%87%8F%E8%BD%AC%E5%BD%95-v2.md) · saved', current_index.read_text())
+        self.assertNotIn('.html', current_index.read_text())
+        self.assertIn(corrected, self.get(self.base(mid) + '/files/transcript')['content'])
+        self.assertIn(corrected, self.current(mid).read_text())
+        self.assertNotEqual(prior, self.current(mid))
+        self.assertTrue(prior.is_file())
+
+    def test_owner_can_restore_ended_meeting_original_without_overwriting_surviving_copy(self):
+        from urllib.parse import quote
+
+        for original_replacement in (None, '手工补记：保留这一版。'.encode(), b'\xff formerly a Markdown file'):
+            with self.subTest(original_replacement=original_replacement):
+                mid = self.new()
+                text = 'Project Alpha 不是 120 万元，已确认 12 万元。'
+                self.manual(mid, text)
+                self.end(mid)
+                root = self.folder(mid)
+                original = root / '02-全量转录.md'
+                raw = self.get(self.base(mid) + '/files/transcript')['content'].encode()
+                self.assertEqual(original.read_bytes(), raw)
+                if original_replacement is None:
+                    original.unlink()
+                else:
+                    original.write_bytes(original_replacement)
+                self.assertTrue(self.make_due(mid))
+                self.assertEqual(self.meeting(mid)['transcript_reading'], {'state': 'save_failed', 'failure': 'original'})
+                retry_original = self.base(mid) + '/files/retry-transcript'
+                self.post(retry_original, {}, expected=403, headers=self.member)
+                with (self.no_new_dispatch(),
+                      patch('live.transcript_reading_archive.time.time',
+                            return_value=self.meeting(mid)['ended_at'] + 16)):
+                    self.assertEqual(self.post(retry_original, {})['state'], 'ready')
+                expected = original if original_replacement is None else root / '02-全量转录-v2.md'
+                self.assertEqual(expected.read_bytes(), raw)
+                if original_replacement is not None:
+                    self.assertEqual(original.read_bytes(), original_replacement)
+                self.assertEqual(self.get(self.base(mid) + '/files/transcript')['content'].encode(), raw)
+                index = self.index(mid).read_text()
+                self.assertIn(f'[全量转录]({quote(expected.name)}) · saved', index)
+                self.assertNotIn('.html', index)
+                self.assertIn(text, self.current(mid).read_text())
+                self.assertEqual(self.meeting(mid)['state'], 'ended')
+                self.post(retry_original, {}, expected=409)
 
     def test_forbidden_http_and_history_are_read_only(self):
         mid = self.new(kind='audio_file')
@@ -438,7 +529,8 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('shutdown never publishes')):
             self.wb.recover(publish=False)
         self.assertEqual(list(self.folder(mid).glob('02-*')), [])
-        self.wb.recover()
+        with self.no_new_dispatch():
+            self.wb.recover()
         self.assertTrue((self.folder(mid) / '02-全量转录.md').is_file())
         self.assertTrue(self.make_due(mid))
         self.assertIn('本条是合成文字补充。', self.current(mid).read_text())

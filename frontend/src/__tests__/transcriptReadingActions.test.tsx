@@ -28,9 +28,9 @@ it('requests Finder verification for the exact current name and permits only a n
   await screen.findByRole('button', { name: '重试保存阅读版' })
 })
 
-it('compact import with a failed original offers only the explicit original archive recovery', async () => {
+it.each([false, true])('failed original offers only explicit original archive recovery (compact=%s)', async (compact) => {
   const action = vi.fn().mockResolvedValue(undefined)
-  render(<TranscriptReadingActions nativeAvailable compact onAction={action}
+  render(<TranscriptReadingActions nativeAvailable compact={compact} onAction={action}
     reading={{ state: 'save_failed', failure: 'original' }} />)
   fireEvent.click(screen.getByRole('button', { name: '重试保存原始转写' }))
   expect(action).toHaveBeenCalledWith('retry_original', undefined)

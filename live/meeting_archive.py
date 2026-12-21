@@ -1,5 +1,6 @@
 """Local meeting deliverables, independent of question detection and search."""
 
+import hashlib
 import json
 import os
 import re
@@ -933,13 +934,21 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
     def _archive_file(self, db, m, kind, content, name):
         m.setdefault("base_files", {})
         wanted = digest(content)
+
+        def on_disk_hash(path):
+            if kind == "transcript":
+                # The transcript receipt is over actual bytes. A user-edited
+                # file need not still be UTF-8 and must not prevent a new copy.
+                return hashlib.sha256(path.read_bytes()).hexdigest()
+            return digest(path.read_text(encoding="utf-8"))
+
         current = m["base_files"].get(kind)
         if current and current.get("hash") == wanted and current.get("path"):
             cur_name = current["path"].rsplit("/", 1)[-1]
             if cur_name == f"{name}.md" or re.fullmatch(re.escape(name) + r"-v\d+\.md", cur_name):
                 try:
                     cur_path = self.writer_for(m).path(current["path"])
-                    if cur_path.is_file() and digest(cur_path.read_text(encoding="utf-8")) == wanted:
+                    if cur_path.is_file() and on_disk_hash(cur_path) == wanted:
                         current.update(state="saved", updated_at=time.time())
                         current.pop("error", None)
                         m.setdefault("base_file_paths", [])
@@ -951,7 +960,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         path = m["directory"] + "/" + name + ".md"
         record = {"path": path, "state": "saved", "hash": wanted, "updated_at": time.time()}
         try:
-            if self.writer_for(m).path(path).exists() and digest(content) != digest(self.writer_for(m).path(path).read_text(encoding="utf-8")):
+            destination = self.writer_for(m).path(path)
+            if destination.exists() and (not destination.is_file() or on_disk_hash(destination) != wanted):
                 version = 2
                 while self.writer_for(m).path(m["directory"] + "/" + name + f"-v{version}.md").exists():
                     version += 1
@@ -1001,14 +1011,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     and self.meeting_model_allowed(db, meeting, claimed))
 
     def archive_meeting(self, mid, *, trigger_claim_audit=False, reading_refresh=False):
+        if reading_refresh:
+            # New derivative refresh/recovery cannot schedule summaries, claim
+            # audits, or memory. The original End / import callers are unchanged.
+            return self._refresh_original_for_reading(mid)
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self.store._get(db, "wb_meeting", mid))
             require(m["state"] in {"active", "ended"}, "会议已清理或正在删除", 409)
-            if reading_refresh and not self._reading_folder_ready(db, m):
-                reading = m["transcript_reading"]
-                reading.update(state="save_failed", failure="html")
-                self._save(db, m)
-                return m
             transcript_segments = final_segments(self, db, m, include_disputed=True)
             segments = [s for s in transcript_segments if not s.get("transcript_disputed")]
             refresh = m.get("transcript_archive_pending")
@@ -1349,6 +1358,39 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self._notify_work()
         return m
 
+    def _save_original_for_reading_only(self, db, meeting):
+        segments = final_segments(self, db, meeting, include_disputed=True)
+        original = self._write_original_transcript(db, meeting, segments)
+        saved = original.get("state") == "saved"
+        if saved:
+            if meeting.pop("transcript_archive_pending", None) and (job := meeting.get("audio_import")):
+                job.update(transcript_path=original["path"], transcript_state=original["state"])
+            self._event(db, meeting, "transcript.local_archive_saved", {})
+        else:
+            meeting["transcript_reading"].update(state="save_failed", failure="original")
+        self._save(db, meeting)
+        return saved
+
+    def _refresh_original_for_reading(self, mid):
+        with self.store.transaction() as db:
+            meeting = self._read_reading_meeting(db, mid)
+            if not meeting:
+                return None
+            if not self._reading_folder_ready(db, meeting):
+                meeting["transcript_reading"].update(state="save_failed", failure="original")
+                self._save(db, meeting)
+                return meeting
+            saved = self._save_original_for_reading_only(db, meeting)
+        self._publish_original_reading_refresh(mid, original_saved=saved)
+        return meeting
+
+    def _publish_original_reading_refresh(self, mid, *, original_saved):
+        # Preserve the original local index maintenance even if saving the
+        # canonical transcript failed. Do not make it dependent on HTML I/O.
+        self.publish_index(mid, reading_refresh=True)
+        if original_saved:
+            self.publish_transcript_reading(mid)
+
     def retry_original_for_reading(self, principal, mid):
         """Only the explicitly requested original file, also for a completed active import."""
         with self.store.transaction() as db:
@@ -1359,18 +1401,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             require(reading["state"] == "save_failed" and reading.get("failure") == "original",
                     "本场原始转写无需从此入口重试", 409)
             require(self._reading_folder_ready(db, meeting), "无法核对本场会议文件夹", 409)
-            segments = final_segments(self, db, meeting, include_disputed=True)
-            original = self._write_original_transcript(db, meeting, segments)
-            saved = original.get("state") == "saved"
-            if saved:
-                if meeting.pop("transcript_archive_pending", None) and (job := meeting.get("audio_import")):
-                    job.update(transcript_path=original["path"], transcript_state=original["state"])
-                self._event(db, meeting, "transcript.local_archive_retried", {})
-            self._save(db, meeting)
-        if saved:
-            self.publish_index(mid)
-            self.publish_transcript_reading(mid)
-            self._notify_work()
+            saved = self._save_original_for_reading_only(db, meeting)
+        self._publish_original_reading_refresh(mid, original_saved=saved)
         with self.store.read_transaction() as db:
             meeting = self._meeting(db, principal, mid)
             self.store._acl(db, principal, meeting["project_id"], {"owner"})

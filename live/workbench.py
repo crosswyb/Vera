@@ -3244,9 +3244,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self.publish_index(doc["meeting_id"])
         return doc
 
-    def publish_index(self, mid):
+    def publish_index(self, mid, *, reading_refresh=False):
         with self.store.transaction() as db:
-            m = self.store._get(db, "wb_meeting", mid)
+            if reading_refresh:
+                # The derivative must not create an archive directory or
+                # write an index in a no-longer-current meeting folder.
+                m = self._read_reading_meeting(db, mid)
+                if not m or not self._reading_folder_ready(db, m):
+                    return
+            else:
+                m = self.store._get(db, "wb_meeting", mid)
             if not m["directory"] or m["state"] in DELETION_FENCED_STATES:
                 return
             docs = sorted(self._items(db, "wb_document", mid), key=lambda d: d["created_at"])
