@@ -12,10 +12,13 @@ class AttributionTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        folder = Path(temporary.name)
-        self.app = create_app(folder / "state.sqlite3", {
+        fixture = Path(temporary.name).resolve()
+        folder = fixture / "app"
+        self.app = create_app(folder / "state" / "state.sqlite3", {
             "TESTING": True,
             "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
+            "WORKBENCH_SPEAKER_AUTHORITY_ROOT": fixture / "authority",
+            "WORKBENCH_SPEAKER_BACKUP_ROOT": folder,
             "WORKBENCH_SPEAKER_TEST_TOKEN": "synthetic-speaker-host-token",
             "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": "synthetic-vault-host-token",
             "WORKBENCH_SPEECH_TOKEN": "synthetic-other-audio-token",

@@ -4,6 +4,7 @@ Use only disposable synthetic SQLite records (no actual keys or templates).
 """
 from pathlib import Path
 import sqlite3
+import shutil
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -11,7 +12,7 @@ from unittest.mock import patch
 
 from live.speaker_profiles import PROFILE, SAMPLE, SpeakerProfiles
 from live.speaker_restore_fence import (
-    SpeakerRestoreFence, install_speaker_restore_fence, require_current_speaker_state, speaker_state_current,
+    install_speaker_restore_fence, require_current_speaker_state, speaker_state_current,
 )
 from live.speaker_subject_binding import (
     BINDING, bind_enrollment, bind_person, current_voice_binding, invalidate_source, remove_meeting_bindings,
@@ -23,13 +24,15 @@ class RestoreFenceTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.folder = Path(tmp.name)
-        self.path = self.folder / "synthetic.sqlite3"
+        self.folder = Path(tmp.name).resolve()
+        self.app_data = self.folder / "app"
+        self.authority = self.folder / "trusted-authority"
+        self.path = self.app_data / "state" / "synthetic.sqlite3"
         self.store = LiveStore(self.path)
         self.addCleanup(lambda: self.store.close())
-        self.fence = install_speaker_restore_fence(self.store)
+        self.fence = install_speaker_restore_fence(self.store, authority_root=self.authority, backup_root=self.app_data)
         self.assertTrue(self.fence.initialized)
-        self.anchor = self.folder / ".speaker-authority" / self.fence.file_name
+        self.anchor = self.authority / self.fence.file_name
         self.data = {"profile_id": "synthetic", "state": "active"}
         self.permissions = {"enabled": True, "purpose": "local_historical_evidence"}
         with self.store.transaction() as db:
@@ -51,7 +54,7 @@ class RestoreFenceTest(unittest.TestCase):
     def restart(self):
         self.store.close()
         self.store = LiveStore(self.path)
-        self.fence = install_speaker_restore_fence(self.store)
+        self.fence = install_speaker_restore_fence(self.store, authority_root=self.authority, backup_root=self.app_data)
 
     def check_current(self, expected=True):
         with self.store.read_transaction() as db:
@@ -87,6 +90,37 @@ class RestoreFenceTest(unittest.TestCase):
         with self.store.read_transaction() as db:
             self.assertEqual(self.store._get(db, PROFILE, "p")["state"], "forgotten")
             self.assertFalse(self.store._get(db, "wb_speaker_profile_match_scope", "m")["enabled"])
+
+    def test_complete_application_directory_restore_keeps_independent_current_anchor(self):
+        self.store.close()
+        previous_directory = self.folder / "app-backup"
+        shutil.copytree(self.app_data, previous_directory)
+        with self.store.transaction() as db:
+            self.store._put(db, PROFILE, "p", {"state": "forgotten"})
+            self.store._put(db, "wb_speaker_evidence_history", "m:p", {"enabled": False})
+        expected = self.anchor.read_bytes()
+        self.store.close()
+        self.app_data.rename(self.folder / "app-after-revocation")
+        shutil.copytree(previous_directory, self.app_data)
+        self.restart()
+        self.check_current(False)
+        self.assertEqual(self.anchor.read_bytes(), expected)
+        another_path = self.app_data / "renamed-database.sqlite3"
+        self.backup(another_path)
+        other = LiveStore(another_path)
+        self.addCleanup(other.close)
+        install_speaker_restore_fence(other, authority_root=self.authority, backup_root=self.app_data)
+        with other.read_transaction() as db:
+            self.assertFalse(speaker_state_current(other, db))
+
+    def test_missing_control_root_configuration_or_same_tree_is_not_trusted(self):
+        self.assertFalse(install_speaker_restore_fence(self.store).initialized)
+        self.check_current(False)
+        nested = self.app_data / "nested-authority"
+        unsafe = install_speaker_restore_fence(self.store, authority_root=nested, backup_root=self.app_data)
+        self.assertFalse(unsafe.initialized)
+        self.assertFalse(nested.exists())
+        self.check_current(False)
 
     def test_missing_unreadable_or_older_external_control_never_reinitializes(self):
         old = self.anchor.read_bytes()
@@ -126,9 +160,9 @@ class RestoreFenceTest(unittest.TestCase):
             self.assertEqual(self.store._get(db, PROFILE, "p")["state"], "active")
         # A separate fresh authority confirms a local disk failure never
         # returns success for a private data permission.
-        other = LiveStore(self.folder / "other.sqlite3")
+        other = LiveStore(self.app_data / "other.sqlite3")
         self.addCleanup(other.close)
-        fence = install_speaker_restore_fence(other)
+        fence = install_speaker_restore_fence(other, authority_root=self.authority, backup_root=self.app_data)
         with patch.object(fence, "_write", side_effect=OSError("simulated local disk failure")):
             with self.assertRaises(LiveError):
                 with other.transaction() as db:
@@ -145,11 +179,12 @@ class RestoreFenceTest(unittest.TestCase):
         self.restart()
         self.assertFalse(self.fence.initialized)
         self.check_current(False)
-        legacy = LiveStore(self.folder / "legacy.sqlite3")
+        legacy = LiveStore(self.app_data / "legacy.sqlite3")
         self.addCleanup(legacy.close)
         with legacy.transaction() as db:
             legacy._put(db, PROFILE, "does-not-have-independent-authority", self.data)
-        self.assertFalse(install_speaker_restore_fence(legacy).initialized)
+        self.assertFalse(install_speaker_restore_fence(
+            legacy, authority_root=self.authority, backup_root=self.app_data).initialized)
         with legacy.read_transaction() as db:
             self.assertFalse(speaker_state_current(legacy, db))
 

@@ -11,6 +11,7 @@ Never provision an authority marker by blessing a legacy/snapshot database.
 """
 import errno
 import fcntl
+from hashlib import sha256
 import os
 from pathlib import Path
 import re
@@ -25,7 +26,6 @@ from live.store import LiveError
 _TABLE = "local_speaker_authority_v1"
 _TRIGGER_PREFIX = "local_speaker_authority"
 _TOKEN_RE = re.compile(r"[0-9a-f]{64}\Z")
-_DIR = ".speaker-authority"
 _DENIED = "本机发言人授权记录不可核对；发言人记忆暂不可用"
 
 
@@ -102,23 +102,37 @@ def _schema_ready(db):
 
 
 class SpeakerRestoreFence:
-    def __init__(self, db_path):
-        path = Path(db_path)
-        self.parent_path = path.parent
-        self.file_name = path.name + ".commit"
+    def __init__(self, db_path, authority_root, backup_root):
+        path = Path(db_path).resolve()
+        self.authority = Path(authority_root) if authority_root is not None else None
+        self.backup_root = Path(backup_root).resolve() if backup_root is not None else None
+        self.db_path = path
+        # Canonical dataset location is part of the trusted configuration.
+        # Copying this DB to another workspace does not borrow its authority.
+        self.file_name = sha256(os.fsencode(path)).hexdigest() + ".commit"
         self.initialized = False
         self._local = threading.local()
 
+    def _location_is_independent(self):
+        return bool(self.authority is not None and self.backup_root is not None
+                    and self.authority.is_absolute() and self.authority == self.authority.resolve()
+                    and self.db_path.is_relative_to(self.backup_root)
+                    and not self.authority.is_relative_to(self.backup_root)
+                    and not self.backup_root.is_relative_to(self.authority))
+
     @contextmanager
     def _directory(self, *, create=False, lock=False):
-        root = os.open(self.parent_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+        if not self._location_is_independent():
+            raise OSError("speaker authority has no independently controlled location")
+        parent = os.open(self.authority.parent, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
         try:
+            name = self.authority.name
             if create:
                 try:
-                    os.mkdir(_DIR, 0o700, dir_fd=root)
+                    os.mkdir(name, 0o700, dir_fd=parent)
                 except FileExistsError:
                     pass
-            folder = os.open(_DIR, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=root)
+            folder = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=parent)
             try:
                 info = os.fstat(folder)
                 if info.st_uid != os.geteuid() or info.st_mode & 0o077:
@@ -129,7 +143,7 @@ class SpeakerRestoreFence:
             finally:
                 os.close(folder)
         finally:
-            os.close(root)
+            os.close(parent)
 
     def _read(self, directory):
         fd = os.open(self.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
@@ -173,6 +187,8 @@ class SpeakerRestoreFence:
 
     def bootstrap(self, store):
         try:
+            if not self._location_is_independent():
+                return False
             with store.transaction() as db:
                 table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,)).fetchone()
                 if table:
@@ -265,8 +281,8 @@ class SpeakerRestoreFence:
         getattr(self._local, "active", {}).pop(db, None)
 
 
-def install_speaker_restore_fence(store):
-    fence = SpeakerRestoreFence(store.path)
+def install_speaker_restore_fence(store, *, authority_root=None, backup_root=None):
+    fence = SpeakerRestoreFence(store.path, authority_root, backup_root)
     fence.initialized = fence.bootstrap(store)
     store._speaker_restore_fence = fence
     return fence

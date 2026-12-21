@@ -132,6 +132,10 @@ def configure_app(state, output):
     import live_api
     original = live_api.create_app
     speaker_test_token = secrets.token_urlsafe(32)
+    # The verified QA app/state/meeting tree can be restored together. Its
+    # authorization checkpoint is deliberately outside that restore root.
+    root = state.parent
+    authority_root = root.with_name("vera-speaker-authority-qa-" + root.name.removeprefix("vera-speaker-app-qa-"))
 
     def qa_app(database=None, config=None):
         if Path(database) != state / "workbench.sqlite3":
@@ -139,6 +143,7 @@ def configure_app(state, output):
         extra = {**(config or {}), "WORKBENCH_ROOT": output, "WORKBENCH_SETTINGS_PATH": None,
                  "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
                  "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token,
+                 "WORKBENCH_SPEAKER_AUTHORITY_ROOT": authority_root, "WORKBENCH_SPEAKER_BACKUP_ROOT": root,
                  "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
                                             "live_asr_refinement": False, "memory_live_enrichment": False,
                                             "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
