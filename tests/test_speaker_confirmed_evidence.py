@@ -129,8 +129,8 @@ class ConfirmedSpeakerEvidenceTest(unittest.TestCase):
         self.permission(historical, left, version=0, status=409)
         self.permission(historical, left, version=2)
         self.assertEqual(self.endpoint("lookup", target)["state"], "confirmed_quotes")
-        self.wb.boot_id += "-restore-fence"
-        self.assertEqual(self.endpoint("lookup", target), unavailable)
+        self.wb.boot_id += "-normal-restart"
+        self.assertEqual(self.endpoint("lookup", target)["state"], "confirmed_quotes")
 
     def test_enrolled_voice_profile_and_ordinary_member_cannot_read_history(self):
         refs, _, _ = self.qa._archived_named_fixture()
@@ -175,7 +175,9 @@ class ConfirmedSpeakerEvidenceTest(unittest.TestCase):
         self.endpoint("minutes", {**claim, "include_confirmed_quotes": False}, status=400)
         self.qa.apply(self.qa.preview(refs[:1], label="合成人 新称呼"), "rename-label-test-01")
         self.endpoint("minutes", claim, status=409)
-        self.assertEqual(self.endpoint("lookup", {"person_id": p0})["state"], "no_evidence")
+        refreshed = self.endpoint("lookup", {"person_id": p0})["quotes"][0]
+        self.assertEqual((refreshed["person_id"], refreshed["link_version"], refreshed["display_name"]),
+                         (p0, 1, "合成人 新称呼"))
         self.link(refs[0], attr=2, person_id=p0, previous=1)
         self.endpoint("minutes", claim, status=409)  # old refs even when a future association is valid
         self.assertEqual(self.endpoint("minutes", {**claim, "refs": [self.selection(refs[0], 2, 2)]})
@@ -227,6 +229,29 @@ class ConfirmedSpeakerEvidenceTest(unittest.TestCase):
             remove_meeting_confirmed_evidence(db, earlier, meeting["project_id"])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE kind IN (?, ?)", (LINK, HISTORY))
                              .fetchone()[0], 0)
+
+    def test_same_group_and_same_name_need_current_person_before_grouping_and_reassign_retires(self):
+        refs, named_route, anonymous = self.qa._archived_named_fixture()
+        plain = anonymous.read_bytes()
+        left = self.link(refs[0])["person_id"]
+        other = self.link(refs[1])["person_id"]
+        self.assertNotEqual(left, other)
+        active = self.qa.call(named_route, {"expected_authorization_version": 1})
+        path = self.wb.speaker_named_reading.path / active["filename"]
+        old = path.read_text()
+        self.assertEqual(old.count("合成人 &lt;同名&gt;"), 3)
+        self.assertNotIn(left, old)
+        self.assertNotIn(other, old)
+        self.link(refs[0], person_id=other, previous=1)
+        self.assertFalse(path.exists())
+        self.assertFalse(self.qa.call(named_route)["ready"])
+        self.qa.call(named_route + "/read", {"expected_authorization_version": 1,
+                                            "filename": active["filename"]}, status=409)
+        new = self.qa.call(named_route, {"expected_authorization_version": 1})
+        updated = (path.parent / new["filename"]).read_text()
+        self.assertEqual(updated.count("合成人 &lt;同名&gt;"), 2)
+        self.assertEqual(updated.count('id="original-'), old.count('id="original-'))
+        self.assertEqual(anonymous.read_bytes(), plain)
 
     def test_long_meeting_keeps_order_and_paging_after_120_consecutive_links(self):
         self.qa.enable()

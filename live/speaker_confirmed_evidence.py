@@ -20,6 +20,8 @@ from live.contracts import Contract
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.speaker_profiles import OPAQUE, PROFILE
 from live.store import LiveError, require
+from live.speaker_restore_fence import require_current_speaker_state
+from live.speaker_subject_binding import bind_person, invalidate_source
 
 PERSON = "wb_speaker_evidence_person"
 LINK = "wb_speaker_evidence_link"
@@ -135,6 +137,23 @@ def remove_meeting_confirmed_evidence(db, mid, project):
                   AND json_extract(data,'$.project_id')=?""", (LINK, HISTORY, lower, upper, project))
 
 
+def retire_meeting_confirmed_links(db, wb, mid, project):
+    """Reconfiguration is not permission to keep or reactivate old evidence."""
+    lower, upper = _meeting_range(mid)
+    for key, data in db.execute("""SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.active')=1""",
+            (LINK, lower, upper, project)).fetchall():
+        row = json.loads(data)
+        tombstone = {field: row[field] for field in ("meeting_id", "owner_id", "project_id")}
+        wb.store._put(db, LINK, key, {**tombstone, "version": row["version"] + 1, "active": False})
+    for key, data in db.execute("""SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.enabled')=1""",
+            (HISTORY, lower, upper, project)).fetchall():
+        row = json.loads(data)
+        row.update(version=row["version"]+1, enabled=False, expires_at=0, allowed={})
+        wb.store._put(db, HISTORY, key, row)
+
+
 class SpeakerConfirmedEvidence:
     def __init__(self, speaker, now=time.time):
         self.speaker = speaker
@@ -183,6 +202,9 @@ class SpeakerConfirmedEvidence:
             else:
                 pid = change.person_id
                 require(self._person(db, actor, project, pid), UNAVAILABLE, 404)
+            person = self._person(db, actor, project, pid)
+            require(person, UNAVAILABLE, 404)
+            bind_person(db, self.wb, {**actor, "project_id": project}, mid, ref.segment_id, pid, person.get("profile_id"))
             raw = _get(db, "wb_segment", key)
             require(raw and raw.get("text", "").strip(), "这段没有可用原话", 409)
             version = change.expected_link_version + 1
@@ -201,11 +223,43 @@ class SpeakerConfirmedEvidence:
             require(self._owned(row, actor, meeting["project_id"]), UNAVAILABLE, 404)
             require(row["active"] and row["version"] == change.expected_link_version, "人物关联已更新", 409)
             self._retire_link(db, key, row)
+            invalidate_source(db, self.wb, meeting["project_id"], mid, change.segment_id)
             return {"state": "withdrawn", "link_version": row["version"] + 1}
 
     def _retire_link(self, db, key, row):
         tombstone = {field: row[field] for field in ("meeting_id", "owner_id", "project_id")}
         self.wb.store._put(db, LINK, key, {**tombstone, "version": row["version"] + 1, "active": False})
+
+    def attribution_changed(self, db, meeting, ref, before, updated, *, same_confirmation):
+        key = meeting["id"] + ":" + ref.segment_id
+        row = _get(db, LINK, key)
+        if not row or not row.get("active") or row["project_id"] != meeting["project_id"]:
+            return
+        raw = _get(db, "wb_segment", key)
+        if (same_confirmation and row["attribution_version"] == before["version"]
+                and row["revision"] == ref.revision and row["authorization_version"] == updated["authorization_version"]
+                and raw and _quote_signature(raw) == row["source_signature"]):
+            # Display-only edit. Keep the same identity and historically
+            # approved exact quote; old UI confirmations still see a new
+            # attribution version and cannot submit a stale write.
+            row["attribution_version"] = updated["version"]
+            self.wb.store._put(db, LINK, key, row)
+        else:
+            self._retire_link(db, key, row)
+
+    def named_subject(self, db, actor, meeting, current, raw):
+        """File manifest only: user rendering must never contain these IDs."""
+        link = _get(db, LINK, meeting["id"] + ":" + current["segment_id"])
+        if (not self._owned(link, actor, meeting["project_id"]) or not link.get("active")
+                or link["revision"] != current["revision"]
+                or link["attribution_version"] != current["attribution_version"]
+                or link["authorization_version"] != current["authorization_version"]
+                or link["source_signature"] != _quote_signature(raw)):
+            return None
+        person = self._person(db, actor, meeting["project_id"], link["person_id"])
+        if person:
+            return (link["person_id"], person["version"], link["version"])
+        return None
 
     def history(self, actor, mid, change):
         with self.wb.store.transaction() as db:
@@ -233,11 +287,12 @@ class SpeakerConfirmedEvidence:
             self.wb.store._put(db, HISTORY, key, {"owner_id": actor["id"], "project_id": project,
                 "meeting_id": mid, "person_id": change.person_id, "purpose": HISTORY_PURPOSE,
                 "enabled": change.enabled, "version": version, "expires_at": change.expires_at,
-                "authorization_version": grant["version"], "allowed": allowed, "boot": self.wb.boot_id})
+                "authorization_version": grant["version"], "allowed": allowed})
             return {"state": "allowed" if change.enabled else "withdrawn", "version": version}
 
     def forget(self, actor, pid, change):
         with self.wb.store.transaction() as db:
+            require_current_speaker_state(self.wb.store, db)
             owner = _get(db, "member", actor["id"])
             require(self.speaker.experimental and owner and owner.get("enabled") and owner.get("role") == "owner",
                     UNAVAILABLE, 404)
@@ -251,7 +306,9 @@ class SpeakerConfirmedEvidence:
                 AND json_extract(data,'$.person_id')=?"""
             keys = owner["project_id"], owner["id"], pid
             for key, raw in list(db.execute("SELECT id,data " + selection, (LINK, *keys))):
-                self._retire_link(db, key, json.loads(raw))
+                linked = json.loads(raw)
+                self._retire_link(db, key, linked)
+                invalidate_source(db, self.wb, owner["project_id"], linked["meeting_id"], linked["segment_id"])
             db.execute("DELETE " + selection, (HISTORY, *keys))
             return {"state": "removed", "version": person["version"]}
 
@@ -259,10 +316,9 @@ class SpeakerConfirmedEvidence:
         if meeting["state"] != "ended":
             return False
         permission = _get(db, HISTORY, meeting["id"] + ":" + linked["person_id"])
-        # A restored QA database cannot reactivate prior history grants. Keep
-        # this conservative boot fence until a trusted restore ledger exists.
+        require_current_speaker_state(self.wb.store, db)
         return bool(self._owned(permission, actor, meeting["project_id"]) and permission["enabled"]
-                    and permission["boot"] == self.wb.boot_id and permission["expires_at"] > self.now()
+                    and permission["expires_at"] > self.now()
                     and permission["purpose"] == HISTORY_PURPOSE
                     and permission["authorization_version"] == grant["version"]
                     and permission["allowed"].get(linked["segment_id"]) == linked["version"])
@@ -370,11 +426,12 @@ class SpeakerConfirmedEvidence:
             return {**result,"scope":"allowed" if current==row["allowed"] else "stale"}
 
     def history_candidate_ids(self,db,actor):
+        require_current_speaker_state(self.wb.store, db)
         scopes = db.execute("""SELECT DISTINCT json_extract(data,'$.meeting_id') FROM records WHERE kind=?
             AND json_extract(data,'$.owner_id')=? AND json_extract(data,'$.project_id')=?
             AND json_extract(data,'$.purpose')=? AND json_extract(data,'$.enabled')=1
-            AND json_extract(data,'$.boot')=? AND json_extract(data,'$.expires_at')>?
-            ORDER BY 1 LIMIT 13""",(HISTORY,actor["id"],actor["project_id"],HISTORY_PURPOSE,self.wb.boot_id,self.now())).fetchall()
+            AND json_extract(data,'$.expires_at')>?
+            ORDER BY 1 LIMIT 13""",(HISTORY,actor["id"],actor["project_id"],HISTORY_PURPOSE,self.now())).fetchall()
         return None if len(scopes)>12 else [row[0] for row in scopes if row[0]]
 
     def write_link_versions(self,db,actor,meeting,items):
@@ -447,17 +504,20 @@ def register_speaker_confirmed_evidence(app, speaker, body):
     service = speaker.wb.speaker_confirmed_evidence = SpeakerConfirmedEvidence(speaker)
     app.extensions["speaker_confirmed_evidence_synthetic"] = service
 
-    def respond(handler, contract, path_id):
+    def respond(handler, contract, path_id, *, cleanup=False):
         require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", UNAVAILABLE, 404)
-        return jsonify(handler(g.member, path_id, body(contract))), 200, {"Cache-Control": "no-store"}
+        result = handler(g.member, path_id, body(contract))
+        if cleanup and (named := getattr(speaker.wb, "speaker_named_reading", None)):
+            named.sweep(None if contract is EvidenceForget else path_id)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-evidence/link")
     def speaker_confirmed_link(mid):
-        return respond(service.link, EvidenceLink, mid)
+        return respond(service.link, EvidenceLink, mid, cleanup=True)
 
     @app.post("/live/v2/meetings/<mid>/speaker-evidence/unlink")
     def speaker_confirmed_unlink(mid):
-        return respond(service.unlink, EvidenceUnlink, mid)
+        return respond(service.unlink, EvidenceUnlink, mid, cleanup=True)
 
     @app.get("/live/v2/meetings/<mid>/speaker-evidence/history-permission")
     def speaker_confirmed_history_status(mid):
@@ -480,4 +540,4 @@ def register_speaker_confirmed_evidence(app, speaker, body):
 
     @app.post("/live/v2/speaker-evidence/people/<pid>/forget")
     def speaker_confirmed_forget(pid):
-        return respond(service.forget, EvidenceForget, pid)
+        return respond(service.forget, EvidenceForget, pid, cleanup=True)

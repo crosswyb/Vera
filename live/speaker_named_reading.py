@@ -17,6 +17,7 @@ from pydantic import Field
 from live.contracts import Contract
 from live.meeting_archive import final_segments
 from live.speaker_attribution import AttributionReference, _get
+from live.speaker_restore_fence import speaker_state_current
 from live.store import LiveError, encode, require
 from live.speaker_reading_view import verified_named_text
 from live.transcript_reading import render_reading_html
@@ -78,14 +79,25 @@ class SpeakerNamedReading:
         items = []
         for i in range(0, len(refs), 120):
             items.extend(self.speaker._review_in(db, actor, meeting, grant, refs[i:i+120])["items"])
-        tags = {i: (row["epoch"], row["source"], row.get("manual_group") or row["group"], row["display_name"])
-                for i, row in enumerate(items) if row["state"] == "confirmed"}
+        tags, subjects = {}, []
+        evidence = getattr(self.wb, "speaker_confirmed_evidence", None)
+        for i, (row, raw) in enumerate(zip(items, records)):
+            if row["state"] != "confirmed":
+                continue
+            validated = {**row, "authorization_version": grant["version"]}
+            subject = evidence.named_subject(db, actor, meeting, validated, raw) if evidence else None
+            subjects.append([row["segment_id"], row["attribution_version"], subject])
+            # Only adjacent independently confirmed rows of the same PERSON
+            # can share a block. No linkage is inferred from a name or voice group.
+            identity = subject[:2] if subject else ("single", row["segment_id"])
+            tags[i] = (row["epoch"], row["source"], row.get("manual_group") or row["group"],
+                       identity, row["attribution_version"], row["display_name"])
         offsets = _sound_offsets(meeting, records)
         incomplete = _coverage_incomplete(meeting)
         manifest = {
             "original_signature": original_signature, "authorization_version": grant["version"],
             "ordered_refs": [[row["segment_id"], row["revision"], row["attribution_version"]] for row in items],
-            "snapshot_signature": _sha(encode([meeting["title"], items, offsets, incomplete]).encode()),
+            "snapshot_signature": _sha(encode([meeting["title"], items, offsets, incomplete, subjects]).encode()),
             "render_version": RENDER_VERSION,
         }
         return manifest, records, tags, offsets, incomplete
@@ -214,6 +226,8 @@ class SpeakerNamedReading:
         """
         with self.lock:
             with self.wb.store.transaction() as db:
+                if not speaker_state_current(self.wb.store, db):
+                    return  # An untrusted registration can't authorize removal.
                 records = _records(db, mid)
                 cleanup = []
                 for key, entry in records:
@@ -222,17 +236,29 @@ class SpeakerNamedReading:
                         cleanup.append((key, entry))
             for key, entry in cleanup:
                 try:
-                    with self._folder() as folder:
-                        self._cleanup_entry(folder, entry)
+                    with self.wb.store.read_transaction() as db:
+                        if not speaker_state_current(self.wb.store, db):
+                            return
+                        retired = _get(db, NAMED_READING, key)
+                        if retired != {**entry, "state": "retired"}:
+                            continue
+                        with self._folder() as folder:
+                            self._cleanup_entry(folder, entry)
                 except OSError:
                     continue  # Wait for the real directory; never scan for a replacement.
                 with self.wb.store.transaction() as db:
+                    if not speaker_state_current(self.wb.store, db):
+                        return
                     db.execute("DELETE FROM records WHERE kind=? AND id=? AND json_extract(data,'$.state')='retired'",
                                (NAMED_READING, key))
 
     def deletion_cleanup(self, mid):
         self.sweep(mid)
         with self.wb.store.transaction() as db:
+            if not speaker_state_current(self.wb.store, db):
+                # Do not inspect or erase a stale registry. Explicitly report
+                # that the managed output could not be checked or removed.
+                return True
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (NAMED_VERSION, mid))
             # The old file may remain if edited/moved or the disk unavailable.
             return bool(_records(db, mid))

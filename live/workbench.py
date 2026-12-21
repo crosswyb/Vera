@@ -796,9 +796,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
             fence_deleted_meeting(db, mid, m["project_id"])
-            remove_meeting_attributions(db, mid, m["project_id"])
-            if profiles := getattr(self, "speaker_profiles", None):
-                profiles.delete_meeting(db, mid, m["project_id"])
+            from live.speaker_restore_fence import speaker_state_current
+            from live.speaker_subject_binding import remove_meeting_bindings
+            if not getattr(self.store, "_speaker_restore_fence", None) or speaker_state_current(self.store, db):
+                remove_meeting_attributions(db, mid, m["project_id"])
+                if profiles := getattr(self, "speaker_profiles", None):
+                    profiles.delete_meeting(db, mid, m["project_id"])
+                remove_meeting_bindings(db, m["project_id"], mid)
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])

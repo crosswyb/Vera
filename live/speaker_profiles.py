@@ -20,6 +20,8 @@ from live.contracts import Contract
 from live.recording_archive import VERIFIED_TRACK_AAC
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.store import LiveError, require
+from live.speaker_restore_fence import require_current_speaker_state, speaker_state_current
+from live.speaker_subject_binding import bind_enrollment, current_voice_binding
 
 PROFILE = "wb_speaker_profile"
 SAMPLE = "wb_speaker_profile_sample"
@@ -109,6 +111,7 @@ class SpeakerProfiles:
     def member(self, db, actor, role):
         found = _get(db, "member", actor["id"])
         require(self.speaker.experimental and found and found["enabled"] and found["role"] == role, UNAVAILABLE, 404)
+        require_current_speaker_state(self.wb.store, db)
         project = _get(db,"project",found["project_id"])
         require(project and project.get("data_scope")=="synthetic",UNAVAILABLE,404)
         return found
@@ -246,11 +249,13 @@ class SpeakerProfiles:
             profile["version"] += 1
             profile["inventory_version"] = profile.get("inventory_version",0) + 1
             self.wb.store._put(db,PROFILE,pid,profile)
+            basis["subject_generation"] = bind_enrollment(db, self.wb, owner, mid, item.reference.segment_id, pid)
             sid = secrets.token_hex(16)
             clean_consent = {"basis_digest":_hash(project+":"+pid+":"+item.consent.proof_ref),"purposes":sorted(item.consent.purposes),
                              "expires_at":expiry,"recorded_at":int(self.now()),"match_meetings":item.consent.match_meetings}
             self.wb.store._put(db,SAMPLE,sid,{"profile_id":pid, "project_id":project, "owner_id":owner["id"],
                               "meeting_id":mid, "source":basis, "state":"waiting_vault","version":1,
+                              "vault_store_issued":False,
                               "environment":item.environment, "consent":clean_consent})
             return {"state":"waiting_vault","profile_id":pid,"profile_version":profile["version"],
                     "sample_id":sid,"sample_version":1}
@@ -260,6 +265,14 @@ class SpeakerProfiles:
             return
         sample.update(state="cleanup_pending", version=sample["version"]+1)
         sample.pop("lease",None)
+        if sample.get("vault_store_issued") is False:
+            # An unreachable host claim means no authorized write was ever
+            # started. Unknown old records and issued claims still need a
+            # positively verified native removal receipt.
+            for name in tuple(sample):
+                if name not in ("profile_id","project_id","owner_id","meeting_id","version","state"):
+                    del sample[name]
+            sample["state"] = "removed"
         self.wb.store._put(db,SAMPLE,sid,sample)
         if profile := _get(db,PROFILE,sample["profile_id"]):
             if profile["project_id"] == sample["project_id"] and profile["owner_id"] == sample["owner_id"]:
@@ -273,16 +286,22 @@ class SpeakerProfiles:
         if (sample.get("consent") or {}).get("expires_at",0)<=self.now():
             return False
         source = sample["source"]
+        generation = source.get("subject_generation")
+        if not generation or generation != current_voice_binding(
+                db, owner, sample["meeting_id"], source["segment_id"], sample["profile_id"]):
+            return False
         try:
             current = self._source(db,owner,sample["meeting_id"],
                 AttributionReference(segment_id=source["segment_id"],revision=source["revision"]))
             # User display-name changes do not change the verified person scope.
-            return current == source
+            return current == {k: v for k, v in source.items() if k != "subject_generation"}
         except LiveError:
             return False
 
     def sweep(self, mid=None, *, project=None, owner_id=None):
         with self.wb.store.transaction() as db:
+            if not speaker_state_current(self.wb.store, db):
+                return
             if mid is not None:
                 samples = _all(db,SAMPLE,"meeting_id",mid)
             elif project is not None:
@@ -294,6 +313,17 @@ class SpeakerProfiles:
                         (owner_id is None or sample["owner_id"] == owner_id) and
                         sample["state"] not in {"cleanup_pending","removed"} and not self._source_current(db,sample)):
                     self._freeze(db,sid,sample)
+
+    def invalidate_meeting(self, db, mid, project):
+        for sid, sample in _all(db, SAMPLE, "meeting_id", mid):
+            if sample["project_id"] == project:
+                self._freeze(db, sid, sample)
+        scope = _get(db, MATCH_SCOPE, mid)
+        if scope and scope["project_id"] == project:
+            # Retain the version across off/on: a late form from an old scope
+            # must not see a fresh version zero after the user revokes it.
+            scope.update(version=scope["version"] + 1, enabled=False, expires_at=0, basis_digest=None)
+            self.wb.store._put(db, MATCH_SCOPE, mid, scope)
 
     def delete_meeting(self, db, mid, project):
         for sid,sample in _all(db,SAMPLE,"meeting_id",mid):
@@ -401,7 +431,7 @@ class SpeakerProfiles:
                 require(sample["state"] in {"waiting_vault","prepared"} and profile["state"]=="available"
                         and self._source_current(db,sample),"样本来源或授权当前不可用",409)
                 # A prepared sample from another launch must be prepared again.
-                sample["state"]="waiting_vault"
+                sample.update(state="waiting_vault", vault_store_issued=True)
             else:
                 require(sample["state"]=="cleanup_pending","样本不处于清理状态",409)
             lease=secrets.token_urlsafe(32)
@@ -412,7 +442,7 @@ class SpeakerProfiles:
             result={"sample_id":sid,"profile_id":sample["profile_id"],"sample_version":sample["version"],
                     "purpose":claim.purpose,"lease":lease}
             if claim.purpose=="store":
-                source = dict(sample["source"])
+                source = {k: v for k, v in sample["source"].items() if k != "subject_generation"}
                 meeting = _get(db, "wb_meeting", sample["meeting_id"])
                 track = next((r for r in meeting.get("recordings", ()) if r["id"] == source["recording_id"]), None)
                 require(track, "本段原录音不存在",409)

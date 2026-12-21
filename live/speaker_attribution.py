@@ -18,6 +18,8 @@ from pydantic import Field, model_validator
 
 from live.contracts import Contract
 from live.store import LiveError, require
+from live.speaker_restore_fence import install_speaker_restore_fence, require_current_speaker_state
+from live.speaker_subject_binding import invalidate_source
 
 
 SPEAKER_GRANT = "wb_speaker_local_grant"
@@ -148,6 +150,7 @@ class SpeakerAttribution:
         # Identical errors for denied role, unknown or foreign meeting, and
         # deletion. Never attach the legacy meeting's state to this response.
         require(self.experimental and actor.get("role") == role, UNAVAILABLE, 404)
+        require_current_speaker_state(self.wb.store, db)
         member = _get(db, "member", actor["id"])
         require(member and member.get("enabled") and member.get("role") == role, UNAVAILABLE, 404)
         project = _get(db, "project", member["project_id"])
@@ -192,6 +195,14 @@ class SpeakerAttribution:
                         "目前仅可在下一轮录音开始前确认分人，不会补算已录内容", 409)
             # Increment before accepting any further native result. In this
             # synthetic foundation no manual attribution survives an off/on.
+            if profiles := getattr(self.wb, "speaker_profiles", None):
+                # Invalidate independently recorded compare permission and all
+                # source-derived/in-flight samples in this same transaction.
+                profiles.invalidate_meeting(db, mid, meeting["project_id"])
+            from live.speaker_confirmed_evidence import retire_meeting_confirmed_links
+            from live.speaker_subject_binding import remove_meeting_bindings
+            retire_meeting_confirmed_links(db, self.wb, mid, meeting["project_id"])
+            remove_meeting_bindings(db, meeting["project_id"], mid)
             _delete_ranges(db, meeting["project_id"], mid)
             grant = {"project_id": meeting["project_id"], "version": old["version"] + 1, "enabled": change.enabled,
                      "owner_id": actor["id"], "activated_at": time.time()}
@@ -443,7 +454,18 @@ class SpeakerAttribution:
         updated = {"project_id": meeting["project_id"], "revision": ref.revision,
                    "authorization_version": grant["version"], "version": (before or {}).get("version", 0) + 1,
                    "display_name": display_name, "manual_group": manual_group, "acoustic_basis": self._acoustic_basis(basis)}
-        self.wb.store._put(db, SPEAKER_LABEL, meeting["id"] + ":" + ref.segment_id, updated)
+        key = meeting["id"] + ":" + ref.segment_id
+        if before and before.get("display_name"):
+            same_confirmation = (before.get("revision") == ref.revision
+                                 and before.get("authorization_version") == grant["version"]
+                                 and before.get("acoustic_basis") == updated["acoustic_basis"]
+                                 and before.get("manual_group") == manual_group and bool(display_name))
+            if evidence := getattr(self.wb, "speaker_confirmed_evidence", None):
+                evidence.attribution_changed(db, meeting, ref, before, updated,
+                                             same_confirmation=same_confirmation)
+            if not same_confirmation:
+                invalidate_source(db, self.wb, meeting["project_id"], meeting["id"], ref.segment_id)
+        self.wb.store._put(db, SPEAKER_LABEL, key, updated)
         return updated
 
     def apply_edit(self, actor, mid, application):
@@ -563,6 +585,7 @@ def register_speaker_attribution(app, wb, body):
     service = SpeakerAttribution(wb, experimental=experimental)
     if not experimental:
         return
+    install_speaker_restore_fence(wb.store)
     app.extensions["speaker_attribution_synthetic"] = service
     from live.speaker_confirmed_evidence import register_speaker_confirmed_evidence
     from live.speaker_named_reading import NamedReadingRequest, NamedReadingView, SpeakerNamedReading

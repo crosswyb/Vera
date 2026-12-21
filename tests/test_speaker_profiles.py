@@ -234,6 +234,41 @@ class SpeakerProfilesTest(unittest.TestCase):
         self.assertEqual(self.qa.view(refs[0])["items"][0]["state"],"confirmed")
         self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":2,"action":"resume"},status=409)
 
+    def test_identity_reassignment_freezes_previous_sample_but_pure_rename_preserves_it(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        row = self.enroll(self.entry(refs[0], selected=True))["results"][0]
+        route = self.qa.base + "/speaker-evidence/link"
+        base = {"expected_authorization_version": 1, "confirmed": True}
+        first = self.qa.call(route, {**base, "reference": refs[0], "expected_attribution_version": 1,
+                                    "create_person": True, "profile_id": row["profile_id"]})
+        second = self.qa.call(route, {**base, "reference": refs[1], "expected_attribution_version": 1,
+                                     "create_person": True})
+        self.assertNotEqual(first["person_id"], second["person_id"])
+        lease = self.advance(row)
+        self.receipt(row, lease, "prepared")
+        self.qa.apply(self.qa.preview(refs[:1], label="只改显示称呼"), "rename-live-sample-01")
+        self.assertEqual(self.lookup(row)["state"], "prepared")
+        self.qa.call(route, {**base, "reference": refs[0], "expected_attribution_version": 2,
+                             "expected_link_version": 1, "person_id": second["person_id"]})
+        self.receipt(row, lease, "activated", status=409)
+        self.assertEqual(self.lookup(row)["state"], "cleanup_pending")
+
+    def test_revocation_before_any_store_grant_needs_no_physical_receipt(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        not_started, in_flight = self.enroll(self.entry(refs[0], selected=True), self.entry(refs[2], selected=True))["results"]
+        lease = self.advance(in_flight)
+        never = self.qa.call(self.api + "/samples/" + not_started["sample_id"] + "/remove", {"expected_sample_version": 1})
+        pending = self.qa.call(self.api + "/samples/" + in_flight["sample_id"] + "/remove", {"expected_sample_version": 1})
+        self.assertEqual(never["state"], "removed")
+        self.assertNotIn("source", self.lookup(not_started))
+        self.assertEqual(pending["state"], "cleanup_pending")
+        self.receipt(in_flight, lease, "prepared", status=409)
+        self.host(not_started["sample_id"], "claim", {"sample_version": 2, "purpose": "remove"}, status=409)
+        removal = self.host(in_flight["sample_id"], "claim", {"sample_version": 2, "purpose": "remove"})
+        version = {**in_flight, "sample_version": 2}
+        self.receipt(version, removal, "unavailable")
+        self.assertEqual(self.lookup(in_flight)["state"], "cleanup_pending")
+
     def test_production_registrar_does_not_accept_profile_service_enable_flag(self):
         separate=self.wb.store.path.with_name("normal-profile-check.sqlite3")
         prod=create_app(separate,{"WORKBENCH_SPEAKER_ATTRIBUTION_TEST":True,"WORKBENCH_SPEAKER_VAULT_TEST_TOKEN":"not-a-gate"})

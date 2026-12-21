@@ -353,7 +353,7 @@ class AttributionTest(unittest.TestCase):
         output = folder / result["filename"]
         self.assertEqual(output.stat().st_mode & 0o777, 0o600)
         document = output.read_text()
-        self.assertEqual(document.count("合成人 &lt;同名&gt;"), 2)  # same-name different groups split; consecutive same group joins
+        self.assertEqual(document.count("合成人 &lt;同名&gt;"), 3)  # a shared name/group alone is not a confirmed identity
         self.assertNotIn("合成人 <同名>",document)
         expected = ["能周五交吗？","原话不是 120 万元，是 12 万元。","我来交。","这是多人区间。","仅是手工补充。"]
         self.assertEqual(sorted(expected, key=document.index),expected)
@@ -483,9 +483,10 @@ class AttributionTest(unittest.TestCase):
         keep = named.path.parent / "outside-library-saved-copy.html"
         keep.write_bytes(path.read_bytes())
         fsync = os.fsync
+        reading_folder = named.path.stat()
 
         def sync_controlled(fd):
-            if stat.S_ISDIR(os.fstat(fd).st_mode):
+            if stat.S_ISDIR(os.fstat(fd).st_mode) and os.path.samestat(os.fstat(fd), reading_folder):
                 raise OSError("directory sync denied for this recovery attempt")
             fsync(fd)
 
@@ -603,7 +604,7 @@ class AttributionTest(unittest.TestCase):
                          [1,2,3,4,5])
         self.assertEqual([v["text"] for block in viewed["blocks"] for v in block["paragraphs"]],[
             "能周五交吗？","原话不是 120 万元，是 12 万元。","我来交。","这是多人区间。","仅是手工补充。"])
-        self.assertEqual([block.get("name") for block in viewed["blocks"]],["合成人 <同名>","合成人 <同名>",None,None])
+        self.assertEqual([block.get("name") for block in viewed["blocks"]],["合成人 <同名>","合成人 <同名>","合成人 <同名>",None,None])
         self.assertEqual(viewed["blocks"][-1]["kind"],"note")
         self.assertNotIn("script",viewed)
         self.assertNotIn("path",viewed)
