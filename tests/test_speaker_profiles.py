@@ -72,7 +72,8 @@ class SpeakerProfilesTest(unittest.TestCase):
         inventory = self.qa.call(self.api)
         self.assertEqual(inventory["voice_matching"],"not_validated")
         self.assertEqual(inventory["profiles"][0]["samples"]["waiting_vault"],1)
-        self.assertNotIn("合成人",str(inventory))
+        self.assertEqual(inventory["profiles"][0]["display_name"], "合成人 <同名>")
+        self.assertNotIn(refs[2]["segment_id"], str(inventory))  # projection, not the source list
         self.assertNotIn("local-Synthetic",str(self.lookup(eligible)))
         self.assertEqual(self.lookup(eligible)["source"]["scope"],["track","microphone","g2"])
         for denied in (self.qa.member,self.qa.agent,{}):
@@ -309,6 +310,52 @@ class SpeakerProfilesTest(unittest.TestCase):
                                         "match_meetings":[target], "expires_at":int(self.controller.now())+90}))
         self.assertEqual(declined["results"], [{"state":"needs_review"}])
         self.assertEqual(self.qa.call(self.api)["profiles"], [])
+
+    def test_owner_can_distinguish_same_name_profiles_and_open_only_current_source_refs(self):
+        refs, named, anonymous = self.qa._archived_named_fixture()
+        plain = anonymous.read_bytes()
+        a, b = self.enroll(*(self.entry(ref, selected=True) for ref in (refs[0], refs[2])))["results"]
+        self.finish(a)
+        self.finish(b)
+        self.assertNotEqual(a["profile_id"], b["profile_id"])
+        paths = [self.api + "/" + row["profile_id"] for row in (a,b)]
+        for index, path in enumerate(paths):
+            data = self.qa.call(path + "/details")
+            self.assertEqual(data["display_name"], "合成人 <同名>")
+            self.assertEqual(data["current_valid_sample_count"], 1)
+            self.assertEqual(data["source_meeting_count"], 1)
+            self.assertEqual(data["sources"][0]["source"]["reference"], refs[0 if index == 0 else 2])
+            self.assertTrue(data["sources"][0]["expires_at"])
+            self.assertEqual(data["sources"][0]["purposes"], ["enroll"])
+            self.assertNotIn("path", str(data))
+            self.assertNotIn("quote", str(data))
+        settings = {"expected_identity_version": 0, "confirmed": True, "display_name": "合成同名",
+                    "alias": "合成台账 A", "organization": "合成部门甲", "is_self": True}
+        first = self.qa.call(paths[0] + "/identity", settings)
+        second = self.qa.call(paths[1] + "/identity", {**settings,"alias":"合成台账 B","organization":"合成部门乙","is_self":False})
+        self.assertNotEqual(first["identity"]["organization"], second["identity"]["organization"])
+        self.assertEqual(first["identity_version"], 1)
+        self.qa.call(paths[0] + "/identity", settings, status=409)
+        self.qa.call(paths[0] + "/details", headers=self.qa.member, status=404)
+        outsider = {"Authorization": "Bearer " + self.wb.store.seed(synthetic=True)["members"][0]["token"]}
+        self.qa.call(paths[0] + "/details", headers=outsider, status=404)
+        self.qa.call(paths[0] + "/control", {"expected_profile_version":1,"action":"pause"})
+        self.assertEqual(self.qa.call(paths[0] + "/details")["state"], "paused")
+        self.qa.call(paths[0] + "/control", {"expected_profile_version":2,"action":"forget_voice"})
+        retired = self.qa.call(paths[0] + "/details")
+        self.assertEqual(retired["state"], "forgotten")
+        self.assertEqual(retired["identity"]["alias"], settings["alias"])
+        self.assertEqual(retired["source_meeting_count"], 0)
+        self.assertIsNone(retired["sources"][0]["source"])
+        self.assertEqual(retired["sources"][0]["purposes"], [])
+        self.assertNotIn(refs[0]["segment_id"], str(retired))
+        new = self.qa.call(paths[0] + "/identity", {"expected_identity_version":1,"confirmed":True,"display_name":None})
+        self.assertIsNone(new["identity"])
+        self.assertIsNone(new["display_name"])
+        self.assertEqual(new["identity_version"], 2)
+        self.assertEqual(self.qa.call(paths[1] + "/details")["current_valid_sample_count"], 1)
+        self.assertEqual(anonymous.read_bytes(), plain)
+        self.assertEqual(self.qa.call(named)["state"], "not_generated")
 
     def test_production_registrar_does_not_accept_profile_service_enable_flag(self):
         separate=self.wb.store.path.with_name("normal-profile-check.sqlite3")

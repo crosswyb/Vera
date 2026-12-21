@@ -10,6 +10,7 @@ from pathlib import Path
 import secrets
 import sqlite3
 import stat
+import re
 import time
 from typing import Literal
 
@@ -21,6 +22,7 @@ from live.recording_archive import VERIFIED_TRACK_AAC
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.store import LiveError, require
 from live.speaker_restore_fence import require_current_speaker_state, speaker_state_current
+from live.speaker_profile_details import SpeakerProfileIdentity, project_profile_details, update_profile_identity
 from live.speaker_subject_binding import bind_enrollment, current_voice_binding
 
 PROFILE = "wb_speaker_profile"
@@ -355,12 +357,18 @@ class SpeakerProfiles:
             self.wb.store._put(db,PROFILE,pid,profile)
             return self._summary(db,pid,profile)
 
-    def _summary(self,db,pid,profile):
+    def _summary(self,db,pid,profile, *, owner=None, details=False):
         counts = {name:0 for name in ("waiting_vault","prepared","active","cleanup_pending","removed")}
-        for _,sample in _all(db,SAMPLE,"profile_id",pid):
+        samples = [(sid, sample) for sid, sample in _all(db, SAMPLE, "profile_id", pid)
+                   if sample["project_id"] == profile["project_id"] and sample["owner_id"] == profile["owner_id"]]
+        for _,sample in samples:
             counts[sample["state"]]+=1
+        owner = owner or _get(db,"member",profile["owner_id"])
+        projection = project_profile_details(self, db, owner, profile, samples)
+        if not details:
+            projection = {k: v for k, v in projection.items() if k not in ("identity", "sources", "sources_partial")}
         return {"profile_id":pid,"version":profile["version"],"state":profile["state"],"samples":counts,
-                "matching_available":False}
+                "matching_available":False, **projection}
 
     def list_profiles(self,actor):
         with self.wb.store.read_transaction() as db:
@@ -369,8 +377,21 @@ class SpeakerProfiles:
         with self.wb.store.read_transaction() as db:
             owner = self.member(db,actor,"owner")
             rows = _all(db,PROFILE,"project_id",owner["project_id"])
-            return {"profiles":[self._summary(db,key,profile) for key,profile in rows if profile["owner_id"]==owner["id"]],
+            return {"profiles":[self._summary(db,key,profile,owner=owner) for key,profile in rows if profile["owner_id"]==owner["id"]],
                     "voice_matching":"not_validated"}
+
+    def details(self, actor, pid):
+        with self.wb.store.read_transaction() as db:
+            owner = self.member(db, actor, "owner")
+            profile = self._profile(db, owner, pid)
+            return self._summary(db, pid, profile, owner=owner, details=True)
+
+    def update_identity(self, actor, pid, change):
+        with self.wb.store.transaction() as db:
+            owner = self.member(db, actor, "owner")
+            profile = self._profile(db, owner, pid)
+            update_profile_identity(self.wb.store, db, PROFILE, pid, profile, change)
+            return self._summary(db, pid, profile, owner=owner, details=True)
 
     def remove_source(self,actor,sid,change):
         with self.wb.store.transaction() as db:
@@ -600,6 +621,18 @@ def register_speaker_profiles(app, speaker, body, native_token):
     def speaker_profiles_enroll():
         local("owner")
         return jsonify(profiles.enroll_batch(g.member,body(EnrollBatch)))
+
+    @app.get("/live/v2/speaker-profiles/<pid>/details")
+    def speaker_profile_details(pid):
+        local("owner")
+        require(re.fullmatch(OPAQUE, pid), UNAVAILABLE, 404)
+        return jsonify(profiles.details(g.member, pid)), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/speaker-profiles/<pid>/identity")
+    def speaker_profile_identity(pid):
+        local("owner")
+        require(re.fullmatch(OPAQUE, pid), UNAVAILABLE, 404)
+        return jsonify(profiles.update_identity(g.member, pid, body(SpeakerProfileIdentity))), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/speaker-profiles/<pid>/control")
     def speaker_profile_control(pid):
