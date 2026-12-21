@@ -48,6 +48,10 @@ def main():
                          ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
                          ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",
                                                             sys.executable, str(ROOT)]),
+                         ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh",
+                                                           sys.executable, str(ROOT)]),
+                         ("native_speaker_qa_vault_inventory", ["/bin/zsh", "native/scripts/test-speaker-qa-vault.sh",
+                                                                 sys.executable, str(ROOT)]),
                          ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
                          ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
                          ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])
