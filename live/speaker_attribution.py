@@ -585,7 +585,9 @@ def register_speaker_attribution(app, wb, body):
     service = SpeakerAttribution(wb, experimental=experimental)
     if not experimental:
         return
-    install_speaker_restore_fence(wb.store)
+    install_speaker_restore_fence(wb.store,
+        authority_root=app.config.get("WORKBENCH_SPEAKER_AUTHORITY_ROOT"),
+        backup_root=app.config.get("WORKBENCH_SPEAKER_BACKUP_ROOT"))
     app.extensions["speaker_attribution_synthetic"] = service
     from live.speaker_confirmed_evidence import register_speaker_confirmed_evidence
     from live.speaker_named_reading import NamedReadingRequest, NamedReadingView, SpeakerNamedReading
@@ -594,6 +596,9 @@ def register_speaker_attribution(app, wb, body):
     named = wb.speaker_named_reading = SpeakerNamedReading(service)
     profiles = register_speaker_profiles(app, service, body, app.config.get("WORKBENCH_SPEAKER_VAULT_TEST_TOKEN",""))
     register_speaker_confirmed_evidence(app, service, body)
+    from live.speaker_view_status import register_speaker_view_status
+
+    register_speaker_view_status(app, wb)
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):
