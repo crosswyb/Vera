@@ -1,0 +1,392 @@
+"""Opt-in, synthetic-only local evidence for explicitly linked people.
+
+This is not the generic ask/model or summary pipeline. It does not accept a free
+form question, infer who is responsible, generate tasks, write a named file or
+send anything to a provider. It keeps no read cache, raw quotes or display-name
+copies; every response reopens the same SQLite evidence and authorization.
+"""
+from hashlib import sha256
+import json
+import secrets
+import time
+import unicodedata
+from typing import Literal
+
+from flask import g, jsonify, request
+from pydantic import Field, model_validator
+
+from live.contracts import Contract
+from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
+from live.speaker_profiles import OPAQUE, PROFILE
+from live.store import LiveError, require
+
+PERSON = "wb_speaker_evidence_person"
+LINK = "wb_speaker_evidence_link"
+HISTORY = "wb_speaker_evidence_history"
+HISTORY_PURPOSE = "local_historical_evidence"
+MAX_LINKS = 120
+MAX_PERIOD = 90 * 86400
+Classification = Literal["quote_only", "first_person_commitment", "delegation", "reported_speech"]
+_NO_EVIDENCE = {"state": "no_evidence", "message": "未找到可用的已确认发言"}
+
+
+class EvidenceLink(Contract):
+    reference: AttributionReference
+    expected_attribution_version: int = Field(ge=1)
+    expected_authorization_version: int = Field(ge=1)
+    expected_link_version: int = Field(default=0, ge=0)
+    person_id: str | None = Field(default=None, pattern=OPAQUE)
+    create_person: bool = False
+    # Selecting a voice profile is a separate, optional manual association.
+    profile_id: str | None = Field(default=None, pattern=OPAQUE)
+    classification: Classification = "quote_only"
+    confirmed: Literal[True]
+
+    @model_validator(mode="after")
+    def selected(self):
+        if self.create_person == bool(self.person_id) or (self.profile_id and not self.create_person):
+            raise ValueError("explicitly select one existing or new person")
+        return self
+
+
+class EvidenceMinutesReference(AttributionReference):
+    expected_attribution_version: int = Field(ge=1)
+    expected_authorization_version: int = Field(ge=1)
+    expected_link_version: int = Field(ge=1)
+
+
+class EvidenceHistory(Contract):
+    person_id: str = Field(pattern=OPAQUE)
+    expected_version: int = Field(ge=0)
+    enabled: bool
+    expires_at: int = Field(default=0, ge=0)
+    refs: list[EvidenceMinutesReference] = Field(default_factory=list, max_length=MAX_LINKS)
+    confirmed: Literal[True]
+
+    @model_validator(mode="after")
+    def expiration(self):
+        if self.enabled != bool(self.expires_at) or self.enabled != bool(self.refs):
+            raise ValueError("a historical permission must have a selected scope and expiry")
+        return self
+
+
+class EvidenceForget(Contract):
+    expected_version: int = Field(ge=1)
+    confirmed: Literal[True]
+
+
+class EvidenceLookup(Contract):
+    person_id: str | None = Field(default=None, pattern=OPAQUE)
+    exact_name: str | None = Field(default=None, min_length=1, max_length=40)
+    history_meeting_ids: list[str] = Field(default_factory=list, max_length=12)
+    contains: str | None = Field(default=None, min_length=1, max_length=96)
+
+    @model_validator(mode="after")
+    def selector(self):
+        if bool(self.person_id) == bool(self.exact_name):
+            raise ValueError("select a person or one exact label")
+        values = self.history_meeting_ids
+        if len(set(values)) != len(values) or any(not 0 < len(mid) <= 100 for mid in values):
+            raise ValueError("invalid history scope")
+        return self
+
+
+class EvidenceUnlink(Contract):
+    segment_id: str = Field(min_length=1, max_length=240)
+    expected_link_version: int = Field(ge=1)
+    confirmed: Literal[True]
+
+
+class EvidenceMinutes(Contract):
+    include_confirmed_quotes: Literal[True]
+    refs: list[EvidenceMinutesReference] = Field(min_length=1, max_length=MAX_LINKS)
+
+
+def _require_exact_selection(refs, rows):
+    expected = {(ref.segment_id, ref.revision): (ref.expected_authorization_version,
+                ref.expected_attribution_version, ref.expected_link_version) for ref in refs}
+    current = {(row["reference"]["segment_id"], row["reference"]["revision"]):
+               (row["authorization_version"], row["attribution_version"], row["link_version"]) for row in rows}
+    require(len({ref.segment_id for ref in refs}) == len(refs), "同一原话不能重复选择", 400)
+    require(expected == current, "所选署名已更正、撤回或不可验证，请重新选择", 409)
+
+
+def _fold(value):
+    return unicodedata.normalize("NFKC", value.strip()).casefold()
+
+
+def _quote_signature(row):
+    # Catch stale plaintext changes even if a restore accidentally reused a revision.
+    snapshot = [row[k] for k in ("segment_id", "revision", "capture_epoch", "source",
+                                "audio_start_ms", "audio_end_ms", "text")]
+    return sha256(json.dumps(snapshot, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def _meeting_range(mid):
+    return mid + ":", mid + ";"
+
+
+def remove_meeting_confirmed_evidence(db, mid, project):
+    """Run in the existing deletion fence, before attempting disk deletion."""
+    lower, upper = _meeting_range(mid)
+    db.execute("""DELETE FROM records WHERE kind IN (?, ?) AND id>=? AND id<?
+                  AND json_extract(data,'$.project_id')=?""", (LINK, HISTORY, lower, upper, project))
+
+
+class SpeakerConfirmedEvidence:
+    def __init__(self, speaker, now=time.time):
+        self.speaker = speaker
+        self.wb = speaker.wb
+        self.now = now
+
+    @staticmethod
+    def _owned(row, actor, project):
+        return row and row["owner_id"] == actor["id"] and row["project_id"] == project
+
+    def _person(self, db, actor, project, pid):
+        row = _get(db, PERSON, pid)
+        return row if self._owned(row, actor, project) and row["state"] == "active" else None
+
+    def _confirmed(self, db, actor, meeting, grant, refs):
+        rows = self.speaker._review_in(db, actor, meeting, grant, refs)["items"]
+        return {(row["segment_id"], row["revision"]): row for row in rows if row["state"] == "confirmed"}
+
+    def link(self, actor, mid, change):
+        with self.wb.store.transaction() as db:
+            meeting, grant = self.speaker._owner_grant(db, actor, mid)
+            project, ref = meeting["project_id"], change.reference
+            require(grant["version"] == change.expected_authorization_version, "本场授权已更新，请重新确认", 409)
+            confirmed = self._confirmed(db, actor, meeting, grant, [ref]).get((ref.segment_id, ref.revision))
+            require(confirmed and confirmed["attribution_version"] == change.expected_attribution_version,
+                    "请先核对并人工确认当前原话的发言归属", 409)
+            key = mid + ":" + ref.segment_id
+            old = _get(db, LINK, key)
+            if old:
+                require(self._owned(old, actor, project), UNAVAILABLE, 404)
+            require(change.expected_link_version == (old["version"] if old else 0), "人物关联已更新", 409)
+            if old is None:
+                lower, upper = _meeting_range(mid)
+                count = db.execute("SELECT COUNT(*) FROM records WHERE kind=? AND id>=? AND id<?",
+                                   (LINK, lower, upper)).fetchone()[0]
+                require(count < MAX_LINKS, "人物关联已达到本场上限", 409)
+            if change.create_person:
+                pid = secrets.token_hex(16)
+                if change.profile_id:
+                    profile = _get(db, PROFILE, change.profile_id)
+                    require(self._owned(profile, actor, project) and profile["state"] != "forgotten", UNAVAILABLE, 404)
+                    # A single optional voice-profile mapping for a person, and no
+                    # linkage inferred from a sample's name or source occurrence.
+                    exists = db.execute("""SELECT 1 FROM records WHERE kind=?
+                        AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                        AND json_extract(data,'$.profile_id')=? AND json_extract(data,'$.state')='active'
+                        LIMIT 1""", (PERSON, project, actor["id"], change.profile_id)).fetchone()
+                    require(not exists, "该档案已由人工关联，请选择现有人物", 409)
+                self.wb.store._put(db, PERSON, pid, {"owner_id": actor["id"], "project_id": project,
+                                    "state": "active", "version": 1, "profile_id": change.profile_id})
+            else:
+                pid = change.person_id
+                require(self._person(db, actor, project, pid), UNAVAILABLE, 404)
+            raw = _get(db, "wb_segment", key)
+            require(raw and raw.get("text", "").strip(), "这段没有可用原话", 409)
+            version = change.expected_link_version + 1
+            row = {"meeting_id": mid, "owner_id": actor["id"], "project_id": project,
+                   "person_id": pid, **ref.model_dump(), "attribution_version": confirmed["attribution_version"],
+                   "authorization_version": grant["version"], "source_signature": _quote_signature(raw),
+                   "classification": change.classification, "version": version, "active": True}
+            self.wb.store._put(db, LINK, key, row)
+            return {"state": "linked", "person_id": pid, "link_version": version}
+
+    def unlink(self, actor, mid, change):
+        with self.wb.store.transaction() as db:
+            meeting = self.speaker._meeting(db, actor, mid, "owner")
+            key = mid + ":" + change.segment_id
+            row = _get(db, LINK, key)
+            require(self._owned(row, actor, meeting["project_id"]), UNAVAILABLE, 404)
+            require(row["active"] and row["version"] == change.expected_link_version, "人物关联已更新", 409)
+            self._retire_link(db, key, row)
+            return {"state": "withdrawn", "link_version": row["version"] + 1}
+
+    def _retire_link(self, db, key, row):
+        tombstone = {field: row[field] for field in ("meeting_id", "owner_id", "project_id")}
+        self.wb.store._put(db, LINK, key, {**tombstone, "version": row["version"] + 1, "active": False})
+
+    def history(self, actor, mid, change):
+        with self.wb.store.transaction() as db:
+            # Revocation need not read prior utterances or a live acoustic grant.
+            meeting = self.speaker._meeting(db, actor, mid, "owner")
+            project = meeting["project_id"]
+            require(self._person(db, actor, project, change.person_id), UNAVAILABLE, 404)
+            key = mid + ":" + change.person_id
+            old = _get(db, HISTORY, key)
+            require(not old or self._owned(old, actor, project), UNAVAILABLE, 404)
+            require(change.expected_version == (old["version"] if old else 0), "历史原话授权已更新", 409)
+            if change.enabled:
+                _, grant = self.speaker._owner_grant(db, actor, mid)
+                current_time = self.now()
+                require(meeting["state"] == "ended" and current_time < change.expires_at <= current_time + MAX_PERIOD,
+                        "只能在已结束的会议中明确选择历史原话的用途和有效期", 409)
+                rows = self._rows(db, actor, meeting, grant, person_id=change.person_id, refs=change.refs)
+                _require_exact_selection(change.refs, rows)
+                # Freeze precisely the current eligible selections. New/edited
+                # links (including later revisions) require explicit reapproval.
+                allowed = {row["reference"]["segment_id"]: row["link_version"] for row in rows}
+            else:
+                grant, allowed = {"version": 0}, {}
+            version = change.expected_version + 1
+            self.wb.store._put(db, HISTORY, key, {"owner_id": actor["id"], "project_id": project,
+                "meeting_id": mid, "person_id": change.person_id, "purpose": HISTORY_PURPOSE,
+                "enabled": change.enabled, "version": version, "expires_at": change.expires_at,
+                "authorization_version": grant["version"], "allowed": allowed, "boot": self.wb.boot_id})
+            return {"state": "allowed" if change.enabled else "withdrawn", "version": version}
+
+    def forget(self, actor, pid, change):
+        with self.wb.store.transaction() as db:
+            owner = _get(db, "member", actor["id"])
+            require(self.speaker.experimental and owner and owner.get("enabled") and owner.get("role") == "owner",
+                    UNAVAILABLE, 404)
+            person = self._person(db, owner, owner["project_id"], pid)
+            require(person, UNAVAILABLE, 404)
+            require(person["version"] == change.expected_version, "人物已更新", 409)
+            person.update(state="removed", version=person["version"] + 1, profile_id=None)
+            self.wb.store._put(db, PERSON, pid, person)
+            selection = """FROM records WHERE kind=?
+                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                AND json_extract(data,'$.person_id')=?"""
+            keys = owner["project_id"], owner["id"], pid
+            for key, raw in list(db.execute("SELECT id,data " + selection, (LINK, *keys))):
+                self._retire_link(db, key, json.loads(raw))
+            db.execute("DELETE " + selection, (HISTORY, *keys))
+            return {"state": "removed", "version": person["version"]}
+
+    def _historically_approved(self, db, actor, meeting, grant, linked):
+        if meeting["state"] != "ended":
+            return False
+        permission = _get(db, HISTORY, meeting["id"] + ":" + linked["person_id"])
+        # A restored QA database cannot reactivate prior history grants. Keep
+        # this conservative boot fence until a trusted restore ledger exists.
+        return bool(self._owned(permission, actor, meeting["project_id"]) and permission["enabled"]
+                    and permission["boot"] == self.wb.boot_id and permission["expires_at"] > self.now()
+                    and permission["purpose"] == HISTORY_PURPOSE
+                    and permission["authorization_version"] == grant["version"]
+                    and permission["allowed"].get(linked["segment_id"]) == linked["version"])
+
+    def _rows(self, db, actor, meeting, grant, *, person_id=None, history=False, refs=None):
+        mid, project = meeting["id"], meeting["project_id"]
+        lower, upper = _meeting_range(mid)
+        links = [json.loads(row[0]) for row in db.execute("""
+            SELECT data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+            ORDER BY id LIMIT ?""", (LINK, lower, upper, project, actor["id"], MAX_LINKS + 1))]
+        # Don't make a partial identity result look complete or uniquely resolved.
+        require(len(links) <= MAX_LINKS, "已确认原话超出本地读取上限", 409)
+        selected = {(ref.segment_id, ref.revision) for ref in refs} if refs is not None else None
+        allowed = [link for link in links if link["meeting_id"] == mid and link["active"]
+                   and link["authorization_version"] == grant["version"]
+                   and (person_id is None or link["person_id"] == person_id)
+                   and (selected is None or (link["segment_id"], link["revision"]) in selected)
+                   and self._person(db, actor, project, link["person_id"])
+                   and (not history or self._historically_approved(db, actor, meeting, grant, link))]
+        requested = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in allowed]
+        confirmed = self._confirmed(db, actor, meeting, grant, requested)
+        output = []
+        for link, ref in zip(allowed, requested):
+            current = confirmed.get((ref.segment_id, ref.revision))
+            if not current or current["attribution_version"] != link["attribution_version"]:
+                continue
+            raw = _get(db, "wb_segment", mid + ":" + ref.segment_id)
+            if not raw or _quote_signature(raw) != link["source_signature"]:
+                continue
+            output.append({"person_id": link["person_id"], "display_name": current["display_name"],
+                           "meeting_id": mid, "reference": ref.model_dump(),
+                           "authorization_version": grant["version"],
+                           "attribution_version": current["attribution_version"], "link_version": link["version"],
+                           "source": current["source"], "capture_epoch": current["epoch"],
+                           "start_ms": raw["audio_start_ms"], "end_ms": raw["audio_end_ms"], "quote": raw["text"],
+                           "classification": link["classification"], "_order": raw.get("transcript_order", raw["event_seq"])})
+        output.sort(key=lambda item: item["_order"])
+        for item in output:
+            del item["_order"]
+        return output
+
+    def lookup(self, actor, mid, value):
+        # No external I/O occurs in this bounded SQLite transaction. Using an
+        # immediate transaction serializes projection with concurrent changes.
+        with self.wb.store.transaction() as db:
+            meeting, grant = self.speaker._owner_grant(db, actor, mid)
+            rows = self._rows(db, actor, meeting, grant, person_id=value.person_id)
+            for historical in value.history_meeting_ids:
+                if historical == mid:
+                    continue
+                try:
+                    source, allowed = self.speaker._owner_grant(db, actor, historical)
+                except LiveError:
+                    continue                    # no identifier/title or refusal detail
+                rows.extend(self._rows(db, actor, source, allowed, person_id=value.person_id, history=True))
+            if value.exact_name:
+                name = _fold(value.exact_name)
+                matching = [row for row in rows if _fold(row["display_name"]) == name]
+                people = {row["person_id"]: row for row in matching}
+                if not people:
+                    return dict(_NO_EVIDENCE)
+                if len(people) != 1:
+                    # Resolve before using a content filter. Only visible evidence
+                    # is offered as an anchor; no text or historical titles.
+                    return {"state": "choose_person", "choices": [
+                        {key: row[key] for key in ("person_id", "display_name", "meeting_id", "reference")}
+                        for row in people.values()]}
+                rows = matching
+            if value.contains:
+                term = _fold(value.contains)
+                rows = [row for row in rows if term and term in _fold(row["quote"])]
+            if not rows:
+                return dict(_NO_EVIDENCE)
+            return {"state": "confirmed_quotes", "quotes": rows,
+                    "note": "仅列出人工关联的原话。分类为人工确认，不代表已确认责任人、任务或截止日期。"}
+
+    def minutes(self, actor, mid, value):
+        """Return a local opt-in quote appendix, never mutate/publish default minutes."""
+        with self.wb.store.transaction() as db:
+            meeting, grant = self.speaker._owner_grant(db, actor, mid)
+            require(meeting["state"] == "ended", "请先结束会议", 409)
+            rows = self._rows(db, actor, meeting, grant, refs=value.refs)
+            # All-or-nothing. Delayed/stale requests must not render new names.
+            _require_exact_selection(value.refs, rows)
+            return {"state": "local_named_quote_appendix", "quotes": rows,
+                    "note": "仅供本机核对。列出原话与人工确认署名；不生成责任、截止日期或外发纪要。"}
+
+
+def register_speaker_confirmed_evidence(app, speaker, body):
+    """Independent App-integration hook; never register this in ordinary builds."""
+    if not (speaker.experimental and app.config.get("TESTING") and
+            app.config.get("WORKBENCH_SPEAKER_ATTRIBUTION_TEST")):
+        return
+    service = SpeakerConfirmedEvidence(speaker)
+    app.extensions["speaker_confirmed_evidence_synthetic"] = service
+
+    def respond(handler, contract, path_id):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", UNAVAILABLE, 404)
+        return jsonify(handler(g.member, path_id, body(contract))), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/meetings/<mid>/speaker-evidence/link")
+    def speaker_confirmed_link(mid):
+        return respond(service.link, EvidenceLink, mid)
+
+    @app.post("/live/v2/meetings/<mid>/speaker-evidence/unlink")
+    def speaker_confirmed_unlink(mid):
+        return respond(service.unlink, EvidenceUnlink, mid)
+
+    @app.post("/live/v2/meetings/<mid>/speaker-evidence/history-permission")
+    def speaker_confirmed_history(mid):
+        return respond(service.history, EvidenceHistory, mid)
+
+    @app.post("/live/v2/meetings/<mid>/speaker-evidence/lookup")
+    def speaker_confirmed_lookup(mid):
+        return respond(service.lookup, EvidenceLookup, mid)
+
+    @app.post("/live/v2/meetings/<mid>/speaker-evidence/minutes")
+    def speaker_confirmed_minutes(mid):
+        return respond(service.minutes, EvidenceMinutes, mid)
+
+    @app.post("/live/v2/speaker-evidence/people/<pid>/forget")
+    def speaker_confirmed_forget(pid):
+        return respond(service.forget, EvidenceForget, pid)
