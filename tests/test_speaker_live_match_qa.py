@@ -169,3 +169,13 @@ class LiveSpeakerMatchQAIntegrationTest(unittest.TestCase):
         self.qa.apply(self.qa.preview([ref], label="本场显式手动"), "live-independent-manual-1")
         self.complete(second, ref, sample["profile_id"], status=409)
         self.assertEqual(self.qa.view(ref)["items"][0]["display_name"], "本场显式手动")
+
+    def test_unused_permission_does_not_carry_into_replacement_capture_epoch(self):
+        self.switch(self.later)
+        self.permit()
+        self.start()
+        self.qa.call(self.qa.base+"/capture/finish", {"capture_epoch": "track", "saved": True, "no_audio": True},
+                     headers=self.qa.speech)
+        self.start(epoch="replacement")
+        self.claim(epoch="replacement", status=409)
+        self.assertNotIn("display_name", self.owner("status"))

@@ -185,6 +185,17 @@ class SpeakerLiveMatchQA:
                 and scope["expires_at"] > self.now() and epoch.get("started_at", 0) >= scope["activated_at"]
                 and scope["capture_epoch"] in {None, contract.capture_epoch}
                 and scope["stream_id"] in {None, contract.stream_id}, UNAVAILABLE, 404)
+        if scope["capture_epoch"] is None:
+            # An unused consent is still for the *next* eligible round. If its
+            # recording stopped before the native host claimed anything, do not
+            # silently carry that consent forward to the replacement epoch.
+            rounds = sorted((info["started_at"], epoch_id)
+                            for epoch_id, info in meeting.get("capture_epochs", {}).items()
+                            if info.get("started_at", 0) >= scope["activated_at"]
+                            and contract.source in info.get("sources", ()))
+            require(rounds and rounds[0][1] == contract.capture_epoch and
+                    (len(rounds) == 1 or rounds[0][0] != rounds[1][0]),
+                    "新一轮录音须单独确认实时比对用途", 409)
         session = _get(db, SPEAKER_SESSION, self.speaker._session_key(mid, contract))
         require(session and session["boot"] == self.wb.boot_id and session["agent_id"] == agent["id"]
                 and session["project_id"] == meeting["project_id"] and session["stream_id"] == contract.stream_id
