@@ -203,6 +203,7 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
                 self.finish(other, terminal)
                 self.end(other)
                 self.assertNotIn('transcript_reading', self.meeting(other))
+                self.post(self.base(other) + '/files/retry-transcript', {}, expected=409)
                 self.assertFalse(self.make_due(other))
                 self.assertEqual(list(self.folder(other).glob('*.html')), [])
 
@@ -459,8 +460,14 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
             response = self.post(self.base(m) + '/transcript-reading/retry', {})
         self.assertEqual(response, {'state': 'save_failed', 'failure': 'original'})
         self.assertEqual(list(self.folder(m).glob('02-全量转录*')), [])
-        self.wb.archive_meeting(m)
+        retry_original = self.base(m) + '/files/retry-transcript'
+        self.post(retry_original, {}, expected=403, headers=self.member)
+        self.assertEqual(self.meeting(m)['state'], 'active')
+        with patch.object(self.wb, 'archive_meeting', side_effect=AssertionError('do not retry summary or memory')):
+            self.assertEqual(self.post(retry_original, {})['state'], 'ready')
+        self.assertEqual(self.meeting(m)['state'], 'active')
         self.assertTrue(self.current(m).is_file())
+        self.post(retry_original, {}, expected=409)
 
     def test_unrepresentable_literal_does_not_change_raw_or_offer_disk_retry(self):
         mid = self.new()

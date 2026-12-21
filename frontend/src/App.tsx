@@ -2841,8 +2841,10 @@ export function App() {
                 }
                 const onAccessDenied = () => { if (isCurrent()) retire() }
                 try {
-                  if (action === 'retry') {
-                    const result = await api<TranscriptReading>(`${path}/retry`, {
+                  if (action === 'retry' || action === 'retry_original') {
+                    const location = action === 'retry_original'
+                      ? `/live/v2/meetings/${encodeURIComponent(mid)}/files/retry-transcript` : `${path}/retry`
+                    const result = await api<TranscriptReading>(location, {
                       method: 'POST', body: {}, isCurrent, onAccessDenied,
                     })
                     if (!isCurrent()) return

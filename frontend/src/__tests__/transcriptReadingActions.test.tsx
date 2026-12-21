@@ -28,6 +28,16 @@ it('requests Finder verification for the exact current name and permits only a n
   await screen.findByRole('button', { name: '重试保存阅读版' })
 })
 
+it('compact import with a failed original offers only the explicit original archive recovery', async () => {
+  const action = vi.fn().mockResolvedValue(undefined)
+  render(<TranscriptReadingActions nativeAvailable compact onAction={action}
+    reading={{ state: 'save_failed', failure: 'original' }} />)
+  fireEvent.click(screen.getByRole('button', { name: '重试保存原始转写' }))
+  expect(action).toHaveBeenCalledWith('retry_original', undefined)
+  expect(screen.queryByRole('button', { name: '重试保存阅读版' })).toBeNull()
+  await screen.findByRole('button', { name: '重试保存原始转写' })
+})
+
 it('compact import shows non-anonymization guidance only when current authority is available', () => {
   const reading = { state: 'ready', filename: '02-转写阅读版.html', version: 1, segment_count: 3 } as const
   const action = vi.fn()

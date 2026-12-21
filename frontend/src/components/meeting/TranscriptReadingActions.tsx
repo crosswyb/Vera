@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { FolderOpen, RefreshCw } from 'lucide-react'
 import type { TranscriptReading } from '../../lib/types'
 
-export type ReadingAction = (action: 'open' | 'retry', filename?: string) => Promise<'file_changed' | void>
+export type ReadingAction = (action: 'open' | 'retry' | 'retry_original', filename?: string) => Promise<'file_changed' | void>
 
 export function TranscriptReadingActions({ reading, nativeAvailable, onAction, compact = false, evidenceReady = true }: {
   reading: TranscriptReading
@@ -14,6 +14,7 @@ export function TranscriptReadingActions({ reading, nativeAvailable, onAction, c
   const [busy, setBusy] = useState(false)
   const [changedFile, setChangedFile] = useState('')
   const fileChanged = reading.state === 'ready' && reading.filename === changedFile
+  const retryOriginal = reading.state === 'save_failed' && reading.failure === 'original'
   const retry = (reading.state === 'save_failed' && reading.failure !== 'content') || fileChanged
   const ready = reading.state === 'ready' && !fileChanged
   const message = reading.state === 'pending' ? '正在核对收尾并保存。'
@@ -28,7 +29,7 @@ export function TranscriptReadingActions({ reading, nativeAvailable, onAction, c
     if (!evidenceReady) return
     setBusy(true)
     try {
-      const result = await onAction(retry ? 'retry' : 'open', ready ? reading.filename : undefined)
+      const result = await onAction(retryOriginal ? 'retry_original' : retry ? 'retry' : 'open', ready ? reading.filename : undefined)
       if (result === 'file_changed' && ready) setChangedFile(reading.filename)
     } finally {
       setBusy(false)
@@ -47,7 +48,7 @@ export function TranscriptReadingActions({ reading, nativeAvailable, onAction, c
           className={compact ? 'inline-flex items-center gap-1 text-[var(--accent-ink)] hover:underline'
             : `mac-btn-${ready ? 'primary' : 'secondary'} !h-[28px] !px-3 text-[12px]`}>
           {retry ? <RefreshCw className="w-3.5 h-3.5" /> : <FolderOpen className="w-3.5 h-3.5" />}
-          {busy ? '正在核对…' : retry ? '重试保存阅读版' : '在 Finder 打开本场文件夹'}
+          {busy ? '正在核对…' : retryOriginal ? '重试保存原始转写' : retry ? '重试保存阅读版' : '在 Finder 打开本场文件夹'}
         </button>
       )}
     </div>

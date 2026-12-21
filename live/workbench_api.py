@@ -719,6 +719,11 @@ def register_workbench(app, store):
         require(request.get_json(silent=True) == {}, "请求不接收额外参数", 400)
         return jsonify(wb.retry_archive(g.member, mid))
 
+    @app.post("/live/v2/meetings/<mid>/files/retry-transcript")
+    def workbench_retry_original_for_reading(mid):
+        require(request.get_json(silent=True) == {}, "重试原始转写不接收额外参数", 400)
+        return jsonify(wb.retry_original_for_reading(g.member, mid))
+
     @app.get("/live/v2/meetings/<mid>/transcript-reading")
     def workbench_verify_transcript_reading(mid):
         return jsonify(wb.verify_transcript_reading(g.member, mid))

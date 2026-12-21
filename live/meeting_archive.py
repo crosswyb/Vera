@@ -13,7 +13,7 @@ from live.artifact_writer import digest
 from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
-from live.transcript_reading_archive import TranscriptReadingArchive, reading_source_signature
+from live.transcript_reading_archive import TranscriptReadingArchive, public_reading, reading_source_signature
 from live.store import LiveError, encode, require, uid
 from live import summary_revision_export as rev_export
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
@@ -1348,6 +1348,33 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid)
         self._notify_work()
         return m
+
+    def retry_original_for_reading(self, principal, mid):
+        """Only the explicitly requested original file, also for a completed active import."""
+        with self.store.transaction() as db:
+            meeting = self._meeting(db, principal, mid, True)
+            self.store._acl(db, principal, meeting["project_id"], {"owner"})
+            require(self._reading_is_eligible(meeting), "本场未到完整转写归档时点", 409)
+            reading = meeting["transcript_reading"]
+            require(reading["state"] == "save_failed" and reading.get("failure") == "original",
+                    "本场原始转写无需从此入口重试", 409)
+            require(self._reading_folder_ready(db, meeting), "无法核对本场会议文件夹", 409)
+            segments = final_segments(self, db, meeting, include_disputed=True)
+            original = self._write_original_transcript(db, meeting, segments)
+            saved = original.get("state") == "saved"
+            if saved:
+                if meeting.pop("transcript_archive_pending", None) and (job := meeting.get("audio_import")):
+                    job.update(transcript_path=original["path"], transcript_state=original["state"])
+                self._event(db, meeting, "transcript.local_archive_retried", {})
+            self._save(db, meeting)
+        if saved:
+            self.publish_index(mid)
+            self.publish_transcript_reading(mid)
+            self._notify_work()
+        with self.store.read_transaction() as db:
+            meeting = self._meeting(db, principal, mid)
+            self.store._acl(db, principal, meeting["project_id"], {"owner"})
+            return public_reading(meeting)
 
     def retry_archive(self, principal, mid):
         wake_recordings = False
