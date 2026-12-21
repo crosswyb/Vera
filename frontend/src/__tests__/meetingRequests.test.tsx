@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { toast } from '../components/liquid-glass/glass-toast'
 import { App } from '../App'
+import type { TranscriptReading } from '../lib/types'
 
 vi.mock('../components/liquid-glass', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../components/liquid-glass')>()),
@@ -784,9 +785,13 @@ describe('new speech detection feedback', () => {
 })
 
 describe('HTML reading file authority', () => {
-  const reading = { state: 'ready', filename: '02-转写阅读版-v2.html', version: 2, segment_count: 77 }
-  const previous = snapshot({ ...alpha, transcript_reading: reading })
-  const staleSnapshot = snapshot({ ...alpha, transcript_reading: { ...reading, filename: '被退休的快照.html' } })
+  const reading: TranscriptReading = { state: 'ready', filename: '02-转写阅读版-v2.html', version: 2, segment_count: 77 }
+  const readingSnapshot = (transcript_reading: TranscriptReading) => {
+    const meeting = { ...alpha, transcript_reading }
+    return snapshot(meeting)
+  }
+  const previous = readingSnapshot(reading)
+  const staleSnapshot = readingSnapshot({ ...reading, filename: '被退休的快照.html' })
 
   it.each([403, 404, 409])('drops Finder eligibility and retires the prior snapshot after GET %s', async status => {
     const postMessage = vi.fn()
@@ -813,7 +818,7 @@ describe('HTML reading file authority', () => {
     vi.stubGlobal('webkit', { messageHandlers: { workbench: { postMessage } } })
     vi.stubGlobal('__ZSJH_WORKBENCH_ACCESS__', 'synthetic-desktop')
     const write = deferred()
-    const failed = snapshot({ ...alpha, transcript_reading: { state: 'save_failed', failure: 'html' } })
+    const failed = readingSnapshot({ state: 'save_failed', failure: 'html' })
     const { refreshes } = mount(Promise.resolve(Response.json(failed)), write, '/transcript-reading/retry')
     const retry = await screen.findByRole('button', { name: '重试保存阅读版' })
     dirty()
