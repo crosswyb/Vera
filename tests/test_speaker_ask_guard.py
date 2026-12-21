@@ -9,6 +9,7 @@ from unittest.mock import patch
 from live.meeting_ask import AskTurn
 from live.speaker_ask_guard import parse_person_ask
 from live.workbench_runtime import WorkbenchRuntime
+from live_api import create_app
 from tests import test_speaker_attribution as harness
 from tests import test_workbench_ask_session as ask_harness
 
@@ -73,13 +74,39 @@ class SpeakerAskGuardTest(unittest.TestCase):
         self.assertEqual(response["answer"][left:right],"张总： 原话不是 120 万元，是 12 万元。")
         self.assertEqual(self.provider.calls,[])
 
-    def test_ordinary_non_person_question_retains_the_real_authorized_loopback_model_path(self):
+    def test_ordinary_model_path_remains_when_person_evidence_is_not_enabled(self):
         self.link(1)
         self.allow_standard_model()
-        sid=self.start(global_scope=True)
-        answer=self.ask_local("本场关于12万元的记录是什么？",sid=sid,global_scope=True,scope_meeting_id=self.qa.mid)
-        self.assertEqual(answer["status"],"answered")
+        app=create_app(self.wb.store.path,{"TESTING":True,"WORKBENCH_ROOT":self.wb.store.path.parent/"meetings",
+                      "WORKBENCH_SETTINGS_PATH":self.wb.store.path.parent/"providers.json"})
+        normal=app.extensions["workbench"]
+        self.addCleanup(normal.store.close)
+        runtime=WorkbenchRuntime.configured(normal)
+        self.addCleanup(runtime.close)
+        client=app.test_client()
+        headers=self.qa.owner
+        recipient=client.get("/live/v2/settings/memory/history",headers=headers).json["recipient"]
+        granted=client.put("/live/v2/settings/memory/history/"+self.qa.mid,
+            json={"recipient_id":recipient["recipient_id"],"allowed":True},headers=headers)
+        self.assertEqual(granted.status_code,200,granted.json)
+        sid=client.post("/live/v2/ask/session",json={},headers=headers).json["session_id"]
+        reply=client.post("/live/v2/ask",json={"scope_meeting_id":self.qa.mid,"session_id":sid,
+            "question":"本场关于12万元的记录是什么？"},headers=headers)
+        self.assertEqual(reply.status_code,200,reply.json)
+        self.assertEqual(reply.json["status"],"answered")
         self.assertEqual(len(self.provider.calls),1)
+
+    def test_known_names_nonstandard_syntax_and_unknown_mixed_text_do_not_leave_the_enabled_workspace(self):
+        self.link(1)
+        self.allow_standard_model()
+        examples=("关于张总的供应合同怎么写？","张总提过的模型参数是什么？",
+                  "请整理一下上周周顾问介绍的方案并写成采购摘要。",
+                  "本场关于12万元的记录是什么？")
+        results=[self.ask_local(q) for q in examples]
+        self.assertTrue(all(result["status"]=="local" for result in results))
+        self.assertEqual(len({result["answer"] for result in results}),1)
+        self.assertIn("自由输入不会自动交给文字模型",results[0]["answer"])
+        self.assertEqual(self.provider.calls,[])
 
     def test_same_name_does_not_collapse_after_filtering_to_first_person_promises(self):
         self.link(0,classification="reported_speech")
@@ -158,6 +185,12 @@ class SpeakerAskGuardTest(unittest.TestCase):
         reply=self.qa.call(self.qa.base+"/ask",{"session_id":sid,"turn_id":pending.id,"approval_id":pending.approval_id})
         self.assertEqual(reply["status"],"local")
         self.assertIn("120 万元",reply["answer"])
+        old=AskTurn("关于张总的供应合同怎么写？",state="approve",approval_id="4"*32,
+                    expires=time.monotonic()+60,scope=self.qa.mid)
+        self.ask.sessions[sid].turns[old.id]=old
+        paused=self.qa.call(self.qa.base+"/ask",{"session_id":sid,"turn_id":old.id,"approval_id":old.approval_id})
+        self.assertEqual(paused["status"],"local")
+        self.assertNotIn("张总",paused["answer"])
         self.assertEqual(self.provider.calls,[])
 
     def test_recognizes_only_documented_shapes_and_never_guesses_by_name_substring(self):

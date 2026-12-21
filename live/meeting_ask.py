@@ -26,7 +26,7 @@ from live.memory_preferences import folded
 from live.model_budget import ModelBudget
 from live.model_transport import ModelHTTPError, ModelRequestError
 from live.output_validation import OutputValidationError, failure_details, failure_message
-from live.speaker_ask_guard import local_speaker_answer, parse_person_ask
+from live.speaker_ask_guard import PersonAsk, local_speaker_answer, parse_person_ask
 from live.store import LiveError, require
 from live.workbench_contracts import Contract, SourceRef
 from live.workbench_runtime import OutcomeUnknown, TextModel
@@ -701,7 +701,11 @@ class MeetingAsk:
                         "请从 Vera 会话选择模型", 400)
                 if self._speaker_project_enabled(principal):
                     recent = next(reversed(session.turns.values()), None)
-                    speaker_intent = parse_person_ask(value.question,previous_private=bool(recent and recent.private_speaker_read))
+                    # A parser miss cannot establish that free text is safe
+                    # to send. Avoid name dictionaries and silently changing
+                    # the processing purpose under an old model approval.
+                    speaker_intent = (parse_person_ask(value.question,previous_private=bool(recent and recent.private_speaker_read))
+                                      or PersonAsk(needs_selector=True))
                 if any_scope and speaker_intent is None:
                     probe = AskTurn(value.question, model_choice=(value.model_profile_id, value.model_profile_version,
                                                                  value.reasoning_effort))
@@ -750,7 +754,7 @@ class MeetingAsk:
             # Older in-memory choose/approve continuations also re-enter this
             # guard before they can dispatch a model or generic retrieval.
             if speaker_intent is None and value.question is None and self._speaker_project_enabled(principal):
-                speaker_intent = parse_person_ask(turn.question)
+                speaker_intent = parse_person_ask(turn.question) or PersonAsk(needs_selector=True)
             if speaker_intent is not None:
                 return self._private_speaker_response(principal,session,turn,speaker_intent,
                                                       read_allowed=speaker_read_allowed)
