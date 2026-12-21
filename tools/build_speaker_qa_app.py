@@ -112,10 +112,37 @@ def verify_frontend(src, root):
     return actual
 
 
-def build(origin, revision, python):
+# These weights are a local, optional laboratory fixture, never a distributable or production model.
+PINNED_MODEL = {
+    "analytics/coremldata.bin": (243, "86d79d7e9f2bc30200422f9ec4e3e10d341c7cc4683a7a9a57adb1c887154326"),
+    "coremldata.bin": (742, "82d59494af55a0183c02bb3e2cd6e16c43c7521a45f26cabf86ce65ef7ce7079"),
+    "metadata.json": (6509, "a937f02ffcf0b89fa5d20e209fa98906e08061846dd5419a60d215a641d054d2"),
+    "model.mil": (178782, "6c6cd3a0d920100c221284ef78244410e17a07091bc3eb7d22e1f9b2bfed24a3"),
+    "weights/weight.bin": (44395136, "565eb30c4d7f5f9fa55451b4fe06ac1e11d64afd9331f833cb56e8cb1edd7519"),
+}
+
+
+def verify_model(model):
+    require(model.is_absolute() and model.resolve() == model and model.is_dir(), "Use only a fixed, local model directory")
+    files = {}
+    for p in model.rglob("*"):
+        rel = str(p.relative_to(model)); info = p.lstat()
+        require(info.st_uid == os.geteuid() and not info.st_mode & 0o022, "Unowned or writable model fixture")
+        if rel in ("analytics", "weights") and stat.S_ISDIR(info.st_mode): continue
+        require(rel in PINNED_MODEL and stat.S_ISREG(info.st_mode) and info.st_nlink == 1, "Unexpected model file")
+        length, expected = PINNED_MODEL[rel]
+        require(info.st_size == length and sha(p) == expected, "Model file differs from the accepted local fixture")
+        files[rel] = expected
+    require(set(files) == set(PINNED_MODEL), "Missing pinned lab model files")
+    return files
+
+
+def build(origin, revision, python, worker_lab=False, model=None):
     require(sys.platform == "darwin", "macOS is required")
     require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK), "Pass an absolute local, prepared Python executable")
     require(re.fullmatch("[0-9a-f]{40}", revision), "Pass an exact commit")
+    require(not model or worker_lab, "A lab model may only be used with the isolated lab worker")
+    if model: verify_model(model)
     os.umask(0o077)
     root = Path("/private/tmp") / ("vera-speaker-app-qa-" + secrets.token_hex(12))
     root.mkdir(mode=0o700)
@@ -138,7 +165,11 @@ def build(origin, revision, python):
     scratch = build_root / "swift-build"
     flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release",
              "-Xswiftc", "-DVERA_SPEAKER_QA"]
+    if worker_lab:
+        require("SpeakerQACaptureHarness" in native_sources, "Candidate needs the checked-in native capture harness")
+        flags += ["-Xswiftc", "-DVERA_SPEAKER_WORKER_LAB"]
     run("/usr/bin/swift", "build", *flags, "--product", "DesktopHost", "--disable-automatic-resolution")
+    if worker_lab: run("/usr/bin/swift", "build", *flags, "--product", "SpeakerWorker", "--disable-automatic-resolution")
     bin_dir = Path(run("/usr/bin/swift", "build", *flags, "--show-bin-path", capture=True).stdout.strip())
     app = root / APP_NAME
     macos = app / "Contents/MacOS"; resources = app / "Contents/Resources"
@@ -155,6 +186,19 @@ def build(origin, revision, python):
     adapter = resources / "backend/zsjh-workbench-backend"
     adapter.write_text("#!/bin/sh\nexec "+shlex.quote(str(python))+" -IB "+shlex.quote(str(fixture))+' "$@"\n')
     adapter.chmod(0o700)
+    worker_sha = None
+    if worker_lab:
+        worker = resources / "qa-tools/SpeakerWorker"; worker.parent.mkdir()
+        shutil.copyfile(bin_dir / "SpeakerWorker", worker); worker.chmod(0o700)
+        run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID + ".worker", worker)
+        run("/usr/bin/codesign", "--verify", "--strict", worker)
+        worker_sha = sha(worker)
+    if model:
+        target = root / "tmp/pinned-speaker.mlmodelc"; target.mkdir(mode=0o700)
+        for rel in PINNED_MODEL:
+            dst=target / rel; dst.parent.mkdir(mode=0o700, exist_ok=True)
+            shutil.copyfile(model / rel,dst); dst.chmod(0o600)
+        verify_model(target)
     run("/usr/bin/codesign", "--force", "--sign", "-", "--identifier", APP_ID, app)
     signing = verify_signing(app)
     scope = ["--state-dir", root / "state", "--env-file", root / "state/workbench.env", "--output-root", root / "meetings"]
@@ -164,7 +208,7 @@ def build(origin, revision, python):
     require(fixture_info.get("revision") == revision, "Fixture receipt does not match the candidate")
     private_write(root / RECEIPT, json.dumps({"revision":revision, "app":APP_NAME, "bundle_id":APP_ID, "build":0,
         "host_sha256":sha(host), "adapter_sha256":sha(adapter), "fixture_sha256":sha(fixture),
-        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
+        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
         indent=2, ensure_ascii=False)+"\n")
     return root
 
@@ -182,6 +226,8 @@ if __name__ == "__main__":
     parser.add_argument("--source",type=Path,required=True)
     parser.add_argument("--commit",required=True)
     parser.add_argument("--python",type=Path,required=True,help="Absolute path to a local venv with the Vera backend requirements")
+    parser.add_argument("--worker-lab",action="store_true",help="Add only a QA-compiled synthetic capture menu and lab worker")
+    parser.add_argument("--pinned-local-model",type=Path,help="Optional existing fixed lab fixture; never downloaded or put inside the app")
     args=parser.parse_args()
-    try: print(build(args.source,args.commit,args.python))
+    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model))
     except (ValueError,OSError,subprocess.CalledProcessError) as e: sys.exit(str(e))

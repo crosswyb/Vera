@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import sys
 
-from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_signing
+from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_model, verify_signing
 
 
 def check(root):
@@ -30,6 +30,14 @@ def check(root):
             not (app/"Contents/Helpers/ZSJHQwenASR").exists(), "A real audio helper is not allowed in this QA package")
     build_root=build_workspace(root)
     private_node(build_root, 0o700, True)
+    worker=app/"Contents/Resources/qa-tools/SpeakerWorker"
+    model=root/"tmp/pinned-speaker.mlmodelc"
+    if receipt.get("worker_lab"):
+        require(worker.is_file() and sha(worker)==receipt.get("worker_sha256"), "Synthetic worker changed")
+    else: require(not worker.exists(), "Unexpected lab worker")
+    if receipt.get("pinned_local_model"):
+        private_node(model,0o700,True);verify_model(model)
+    else: require(not model.exists(), "Unexpected lab model")
     src=build_root/"source"
     require(src.resolve()==src and run(GIT,"-C",src,"rev-parse","HEAD",capture=True).stdout.strip()==revision and
             run(GIT,"-C",src,"status","--porcelain","--untracked-files=no",capture=True).stdout=="",

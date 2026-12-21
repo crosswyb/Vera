@@ -8,7 +8,7 @@ from unittest.mock import patch
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write
+from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write, verify_model
 
 
 @unittest.skipUnless(sys.platform=="darwin","QA workspace uses the macOS canonical /private/tmp")
@@ -27,6 +27,12 @@ class QARootTests(unittest.TestCase):
         with self.assertRaises(ValueError): check_root(Path("/tmp")/root.name)
         (root/ROOT_MARKER).chmod(0o644)
         with self.assertRaises(ValueError): check_root(root)
+
+    def test_model_rejects_an_empty_directory_or_an_unrelated_file(self):
+        root=self.make(); model=root/"tmp"/"empty.mlmodelc"; model.mkdir(mode=0o700)
+        with self.assertRaises(ValueError): verify_model(model)
+        (model/"text").write_text("unrelated")
+        with self.assertRaises(ValueError): verify_model(model)
 
     def test_dependencies_are_outside_native_tree_and_marker_is_exact(self):
         root=self.make()
