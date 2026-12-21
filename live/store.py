@@ -459,10 +459,15 @@ class LiveStore:
     def transaction(self):
         db, poolable = self._acquire_conn(write=True)
         reusable = poolable
+        speaker_fence = getattr(self, "_speaker_restore_fence", None)
         try:
             before_changes = db.total_changes
             db.execute("BEGIN IMMEDIATE")
+            if speaker_fence is not None:
+                speaker_fence.begin(db)
             yield db
+            if speaker_fence is not None:
+                speaker_fence.seal(db)
             changes = db.total_changes - before_changes
             db.execute("COMMIT")
             if changes > 0:
@@ -475,6 +480,8 @@ class LiveStore:
                 reusable = False
             raise
         finally:
+            if speaker_fence is not None:
+                speaker_fence.end(db)
             if reusable and db.in_transaction:
                 try:
                     db.execute("ROLLBACK")

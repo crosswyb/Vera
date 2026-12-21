@@ -1,0 +1,272 @@
+"""Independent publisher fence for the isolated speaker-memory QA database.
+
+The marker outside SQLite contains only an opaque commit ID. Restore SQLite on
+its own and the previous marker cannot regain authority. For every sensitive
+commit, persist the external marker first and publish SQLite second. A crash
+between them fails closed, without pretending that we know which state survived.
+
+This is not a trusted hardware counter, a Keychain substitute, or protection
+against restoring both SQLite and the independent control directory together.
+Never provision an authority marker by blessing a legacy/snapshot database.
+"""
+import errno
+import fcntl
+import os
+from pathlib import Path
+import re
+import secrets
+import sqlite3
+import stat
+import threading
+from contextlib import contextmanager
+
+from live.store import LiveError
+
+_TABLE = "local_speaker_authority_v1"
+_TRIGGER_PREFIX = "local_speaker_authority"
+_TOKEN_RE = re.compile(r"[0-9a-f]{64}\Z")
+_DIR = ".speaker-authority"
+_DENIED = "本机发言人授权记录不可核对；发言人记忆暂不可用"
+
+
+def _token(value):
+    return isinstance(value, str) and _TOKEN_RE.fullmatch(value) is not None
+
+
+def _marker(db):
+    row = db.execute(f"SELECT nonce, protected_counter FROM {_TABLE}").fetchone()
+    if row and _token(row[0]) and type(row[1]) is int and row[1] >= 0:
+        return tuple(row)
+    return None
+
+
+def _schema(db, marker):
+    db.execute(f"CREATE TABLE {_TABLE}(singleton INTEGER PRIMARY KEY CHECK(singleton=1),"
+               "nonce TEXT NOT NULL, protected_counter INTEGER NOT NULL)")
+    db.execute(f"INSERT INTO {_TABLE} VALUES(1,?,0)", (marker,))
+    # All speaker-specific state, including metadata, per-person/name grants,
+    # receipts, temporary progress and known owned reading versions, is covered.
+    for event, side in (("insert", "NEW"), ("update", "NEW"), ("delete", "OLD")):
+        protected = f"{side}.kind GLOB 'wb_speaker_*'"
+        if event == "update":
+            protected += " OR OLD.kind GLOB 'wb_speaker_*'"
+        db.execute(f"""CREATE TRIGGER {_TRIGGER_PREFIX}_s_{event} AFTER {event} ON records
+            WHEN {protected} BEGIN UPDATE {_TABLE} SET nonce=lower(hex(randomblob(32))),
+                 protected_counter=protected_counter+1; END""")
+    # Revoking/altering a referenced source or owner need not write a speaker
+    # table (e.g. ASR correction). Make that ordinary change invalidate a
+    # previous DB image as well. Unrelated operations need not touch the fence.
+    for event in ("update", "delete"):
+        changed = "" if event == "delete" else """
+          AND (OLD.kind<>NEW.kind OR OLD.id<>NEW.id
+          OR CASE OLD.kind
+            WHEN 'wb_segment' THEN
+              json_extract(OLD.data,'$.revision') IS NOT json_extract(NEW.data,'$.revision')
+              OR json_extract(OLD.data,'$.text') IS NOT json_extract(NEW.data,'$.text')
+              OR json_extract(OLD.data,'$.type') IS NOT json_extract(NEW.data,'$.type')
+              OR json_extract(OLD.data,'$.transcript_disputed') IS NOT json_extract(NEW.data,'$.transcript_disputed')
+              OR json_extract(OLD.data,'$.audio_start_ms') IS NOT json_extract(NEW.data,'$.audio_start_ms')
+              OR json_extract(OLD.data,'$.audio_end_ms') IS NOT json_extract(NEW.data,'$.audio_end_ms')
+              OR json_extract(OLD.data,'$.capture_epoch') IS NOT json_extract(NEW.data,'$.capture_epoch')
+              OR json_extract(OLD.data,'$.source') IS NOT json_extract(NEW.data,'$.source')
+            WHEN 'wb_meeting' THEN
+              json_extract(OLD.data,'$.state') IS NOT json_extract(NEW.data,'$.state')
+              OR json_extract(OLD.data,'$.project_id') IS NOT json_extract(NEW.data,'$.project_id')
+              OR json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')
+              OR json_extract(OLD.data,'$.capture_epochs') IS NOT json_extract(NEW.data,'$.capture_epochs')
+              OR json_extract(OLD.data,'$.recordings') IS NOT json_extract(NEW.data,'$.recordings')
+            WHEN 'member' THEN
+              json_extract(OLD.data,'$.enabled') IS NOT json_extract(NEW.data,'$.enabled')
+              OR json_extract(OLD.data,'$.role') IS NOT json_extract(NEW.data,'$.role')
+              OR json_extract(OLD.data,'$.project_id') IS NOT json_extract(NEW.data,'$.project_id')
+            WHEN 'project' THEN json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')
+            END)"""
+        db.execute(f"""CREATE TRIGGER {_TRIGGER_PREFIX}_o_{event} AFTER {event} ON records
+          WHEN ((OLD.kind='wb_segment' AND EXISTS (SELECT 1 FROM records
+                   WHERE kind IN ('wb_speaker_local_label','wb_speaker_subject_binding','wb_speaker_evidence_link')
+                   AND id=OLD.id))
+             OR (OLD.kind='wb_meeting' AND EXISTS (SELECT 1 FROM records
+                   WHERE kind='wb_speaker_local_grant' AND id=OLD.id))
+             OR (OLD.kind IN ('member','project') AND EXISTS
+                 (SELECT 1 FROM records WHERE kind GLOB 'wb_speaker_*' LIMIT 1)))
+             {changed}
+          BEGIN UPDATE {_TABLE} SET nonce=lower(hex(randomblob(32))); END""")
+
+
+def _schema_ready(db):
+    expected = {f"{_TRIGGER_PREFIX}_s_{event}" for event in ("insert", "update", "delete")}
+    expected |= {f"{_TRIGGER_PREFIX}_o_{event}" for event in ("update", "delete")}
+    rows = db.execute("SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB ?",
+                      (_TRIGGER_PREFIX + "_*",))
+    return {row[0] for row in rows} == expected
+
+
+class SpeakerRestoreFence:
+    def __init__(self, db_path):
+        path = Path(db_path)
+        self.parent_path = path.parent
+        self.file_name = path.name + ".commit"
+        self.initialized = False
+        self._local = threading.local()
+
+    @contextmanager
+    def _directory(self, *, create=False, lock=False):
+        root = os.open(self.parent_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            if create:
+                try:
+                    os.mkdir(_DIR, 0o700, dir_fd=root)
+                except FileExistsError:
+                    pass
+            folder = os.open(_DIR, os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=root)
+            try:
+                info = os.fstat(folder)
+                if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise PermissionError("speaker authority directory must be private")
+                if lock:
+                    fcntl.flock(folder, fcntl.LOCK_EX)
+                yield folder
+            finally:
+                os.close(folder)
+        finally:
+            os.close(root)
+
+    def _read(self, directory):
+        fd = os.open(self.file_name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                     dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077
+                    or info.st_nlink != 1 or info.st_size != 65):
+                raise OSError("speaker authority record is unavailable")
+            raw = os.read(fd, 66)
+        finally:
+            os.close(fd)
+        try:
+            marker = raw[:-1].decode("ascii") if raw.endswith(b"\n") else None
+        except UnicodeError as exc:
+            raise OSError("speaker authority record is invalid") from exc
+        if not _token(marker):
+            raise OSError("speaker authority record is invalid")
+        return marker
+
+    def _write(self, directory, marker):
+        name = ".stage-" + secrets.token_hex(16)
+        fd = os.open(name, os.O_WRONLY | os.O_NOFOLLOW | os.O_EXCL | os.O_CREAT | os.O_CLOEXEC,
+                     0o600, dir_fd=directory)
+        installed = False
+        try:
+            payload = (marker + "\n").encode("ascii")
+            if os.write(fd, payload) != len(payload):
+                raise OSError("short speaker authority write")
+            os.fsync(fd)
+            os.replace(name, self.file_name, src_dir_fd=directory, dst_dir_fd=directory)
+            installed = True
+            os.fsync(directory)
+        finally:
+            os.close(fd)
+            if not installed:
+                try:
+                    os.unlink(name, dir_fd=directory)
+                except FileNotFoundError:
+                    pass
+
+    def bootstrap(self, store):
+        try:
+            with store.transaction() as db:
+                table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (_TABLE,)).fetchone()
+                if table:
+                    # A schema with unknown/missing trigger/marker is never
+                    # repaired and then silently treated as authorized.
+                    return bool(_schema_ready(db) and _marker(db))
+                if db.execute("SELECT 1 FROM records WHERE kind GLOB 'wb_speaker_*' LIMIT 1").fetchone():
+                    return False
+                with self._directory(create=True, lock=True) as directory:
+                    try:
+                        self._read(directory)
+                    except FileNotFoundError as exc:
+                        if exc.errno != errno.ENOENT:
+                            return False
+                    else:
+                        # Existing companion marker + no schema = old DB,
+                        # even if that image had no speaker rows yet.
+                        return False
+                    marker = secrets.token_hex(32)
+                    self._write(directory, marker)
+                    _schema(db, marker)
+            return True
+        except (OSError, sqlite3.Error):
+            return False
+
+    def begin(self, db):
+        if not self.initialized:
+            return
+        try:
+            marker = _marker(db) if _schema_ready(db) else None
+        except sqlite3.Error:
+            marker = None
+        # Nested workbench transactions have separate SQLite connections.
+        active = getattr(self._local, "active", None)
+        if active is None:
+            active = self._local.active = {}
+        active[db] = marker
+
+    def _write_base(self, db):
+        active = getattr(self._local, "active", {})
+        if db in active:
+            return active[db]
+        return _marker(db) if _schema_ready(db) else None
+
+    def current(self, db):
+        if not self.initialized:
+            return False
+        try:
+            initial = self._write_base(db)
+            if initial is None:
+                return False
+            with self._directory() as directory:
+                return self._read(directory) == initial[0]
+        except (OSError, sqlite3.Error):
+            return False
+
+    def seal(self, db):
+        if not self.initialized:
+            return
+        initial = self._write_base(db)
+        if initial is None:
+            return
+        after = _marker(db)
+        if after == initial:
+            return
+        # Ordinary source changes remain usable when sidecar is inaccessible.
+        # They advance the DB marker but cannot repair an unavailable authority.
+        # Private speaker writes may never report success in that state.
+        protected_write = after is None or after[1] != initial[1]
+        try:
+            with self._directory(lock=True) as directory:
+                if after is None or self._read(directory) != initial[0]:
+                    raise OSError("speaker authority changed")
+                self._write(directory, after[0])
+        except OSError as exc:
+            if protected_write:
+                raise LiveError(_DENIED, 409) from exc
+
+    def end(self, db):
+        getattr(self._local, "active", {}).pop(db, None)
+
+
+def install_speaker_restore_fence(store):
+    fence = SpeakerRestoreFence(store.path)
+    fence.initialized = fence.bootstrap(store)
+    store._speaker_restore_fence = fence
+    return fence
+
+
+def speaker_state_current(store, db):
+    fence = getattr(store, "_speaker_restore_fence", None)
+    return bool(fence and fence.current(db))
+
+
+def require_current_speaker_state(store, db):
+    if not speaker_state_current(store, db):
+        raise LiveError(_DENIED, 404)
