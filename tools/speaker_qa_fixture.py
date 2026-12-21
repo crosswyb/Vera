@@ -104,7 +104,14 @@ def restrict_qa_process(state):
     socket.socket.connect = deny
     socket.socket.connect_ex = deny
     socket.socket.sendto = deny
-    socket.getaddrinfo = deny
+    lookup = socket.getaddrinfo
+
+    def numeric_loopback(host, port, family=0, kind=0, proto=0, flags=0):
+        if host != "127.0.0.1" or type(port) is not int or not 0 <= port <= 65535:
+            deny()
+        return lookup(host, port, family, kind, proto, flags | socket.AI_NUMERICHOST | socket.AI_NUMERICSERV)
+
+    socket.getaddrinfo = numeric_loopback
     socket.gethostbyname = deny
     socket.gethostbyname_ex = deny
     # The normal CLI validates macOS ACLs using this exact local binary and
