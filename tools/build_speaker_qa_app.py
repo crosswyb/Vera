@@ -158,12 +158,13 @@ def verify_enrollment(root,*,copied=False):
     return {part:verify_model(root/part,pins) for part,pins in PINNED_ENROLLMENT.items()}
 
 
-def build(origin, revision, python, worker_lab=False, model=None, vault_lab=False, enrollment=None, match_lab=False):
+def build(origin, revision, python, worker_lab=False, model=None, vault_lab=False, enrollment=None, match_lab=False, live_lab=False):
     require(sys.platform == "darwin", "macOS is required")
     require(python.is_absolute() and python.is_file() and os.access(python, os.X_OK), "Pass an absolute local, prepared Python executable")
     require(re.fullmatch("[0-9a-f]{40}", revision), "Pass an exact commit")
     require(not model or worker_lab, "A lab model may only be used with the isolated lab worker")
     require(not enrollment or vault_lab, "Selected enrollment graphs require the explicit isolated vault lab")
+    require(not live_lab or match_lab, "Live lab requires the isolated match lab")
     require(not match_lab or vault_lab and enrollment is not None, "Match lab requires the dedicated QA vault and pinned local enrollment graphs")
     if enrollment: verify_enrollment(enrollment)
     if model: verify_model(model)
@@ -197,6 +198,9 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
         require("VERA_SPEAKER_MATCH_QA" in native_sources and "match-qa-v1" in native_sources,
                 "Candidate lacks the native QA-only match handshake")
         flags+=["-Xswiftc","-DVERA_SPEAKER_MATCH_QA"]
+        if live_lab:
+            require("VERA_SPEAKER_LIVE_MATCH_QA" in native_sources, "Missing live QA guard")
+            flags += ["-Xswiftc", "-DVERA_SPEAKER_LIVE_MATCH_QA"]
     if worker_lab:
         require("SpeakerQACaptureHarness" in native_sources, "Candidate needs the checked-in native capture harness")
         flags += ["-Xswiftc", "-DVERA_SPEAKER_WORKER_LAB"]
@@ -242,19 +246,22 @@ def build(origin, revision, python, worker_lab=False, model=None, vault_lab=Fals
     signing = verify_signing(app)
     scope = ["--state-dir", root / "state", "--env-file", root / "state/workbench.env", "--output-root", root / "meetings"]
     for command in ("init", "fixture"):
-        run(adapter, command, *(["--match-fixture"] if match_lab and command=="fixture" else []), *scope, env=clean_env(root))
+        run(adapter, command, *(["--live-fixture" if live_lab else "--match-fixture"] if match_lab and command=="fixture" else []), *scope, env=clean_env(root))
     fixture_info = json.loads((root / "fixture-receipt.json").read_text())
     require(fixture_info.get("revision") == revision, "Fixture receipt does not match the candidate")
-    verify_cases(fixture_info,match_lab)
+    verify_cases(fixture_info,match_lab,live_lab)
     private_write(root / RECEIPT, json.dumps({"revision":revision, "app":APP_NAME, "bundle_id":APP_ID, "build":0,
         "host_sha256":sha(host), "adapter_sha256":sha(adapter), "fixture_sha256":sha(fixture),
-        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "vault_lab":bool(vault_lab),"match_lab":bool(match_lab), "pinned_enrollment":bool(enrollment), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
+        "ui_assets":assets, "signing":signing, "swift_compile_flag":"VERA_SPEAKER_QA", "worker_lab":worker_lab, "worker_sha256":worker_sha, "pinned_local_model":bool(model), "vault_lab":bool(vault_lab),"match_lab":bool(match_lab), "live_lab":bool(live_lab), "pinned_enrollment":bool(enrollment), "qa_only":"Separate synthetic backend, independent state and ad-hoc identity. No real microphone, acoustic evaluation or release signing."},
         indent=2, ensure_ascii=False)+"\n")
     return root
 
 
-def verify_cases(fixture,match_lab):
+def verify_cases(fixture,match_lab,live_lab=False):
     expected={"review","archived","match_query"} if match_lab else {"review","archived"}
+    if live_lab:
+        require(match_lab, "Missing match lab")
+        expected.add("match_live")
     cases=fixture.get("cases") or {}
     require(isinstance(cases,dict) and set(cases)==expected and
             all(isinstance(v,str) and re.fullmatch("[A-Za-z0-9._:-]{1,160}",v) for v in cases.values()) and
@@ -282,7 +289,8 @@ if __name__ == "__main__":
     parser.add_argument("--pinned-local-model",type=Path,help="Optional existing fixed lab fixture; never downloaded or put inside the app")
     parser.add_argument("--vault-lab",action="store_true",help="Compile the isolated real native selected-sample vault handoff. No release credential or real meeting.")
     parser.add_argument("--pinned-local-enrollment",type=Path,help="Optional existing approved Community-1 graph parent; no download. Copied only under the private QA data root.")
+    parser.add_argument("--live-lab", action="store_true", help="Add an isolated digital live input meeting; requires --match-lab.")
     parser.add_argument("--match-lab",action="store_true",help="Dedicated isolated post-meeting comparison only; requires vault-lab, pinned local graphs, a separate third synthetic meeting and the native handshake.")
     args=parser.parse_args()
-    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model,args.vault_lab,args.pinned_local_enrollment,args.match_lab))
+    try: print(build(args.source,args.commit,args.python,args.worker_lab,args.pinned_local_model,args.vault_lab,args.pinned_local_enrollment,args.match_lab,args.live_lab))
     except (ValueError,OSError,subprocess.CalledProcessError) as e: sys.exit(str(e))

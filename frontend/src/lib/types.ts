@@ -782,6 +782,7 @@ export interface NativeQwenModelInfo {
 }
 
 export interface NativeState {
+  speakerLiveQA?: {enabled: boolean; availableMeetingId: string}
   ready?: boolean
   captureState?: 'idle' | 'starting' | 'listening' | 'stopping' | 'stopped' | 'importing' | 'error' | string
   status?: string

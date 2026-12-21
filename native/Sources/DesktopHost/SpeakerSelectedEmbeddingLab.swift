@@ -133,6 +133,19 @@ enum SpeakerSelectedEmbeddingLab {
         guard current() else { throw Failure.sourceUnavailable }
         let cut = try selectedAudio(source,current:current)
         let pcm = cut.pcm
+        guard let body = pcm.floatChannelData?[0] else { throw Failure.sourceRead }
+        let samples = UnsafeBufferPointer(start:body,count:Int(pcm.frameLength))
+        try use(features(samples: samples,graphs:graphs,current:current),cut)
+    }
+
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+    static func liveFeatures(samples:[Float], graphs:URL,current:() -> Bool) throws -> [Float] {
+        guard samples.count == 64_000, current() else { throw Failure.windowNotQualified }
+        return try samples.withUnsafeBufferPointer { try features(samples:$0,graphs:graphs,current:current) }
+    }
+    #endif
+
+    private static func features(samples:UnsafeBufferPointer<Float>,graphs:URL,current:() -> Bool) throws -> [Float] {
         // CoreML can create runtime metadata inside a compiled bundle. Only
         // this fresh disposable private worker copy may see those writes.
         var temp = Array("/private/tmp/vera-speaker-selected-model-XXXXXX".utf8CString)
@@ -147,12 +160,12 @@ enum SpeakerSelectedEmbeddingLab {
         let band = try SpeakerPinnedModelLab.load(privateGraphs.appendingPathComponent("FBank.mlmodelc"),files:fbank)
         let enc = try SpeakerPinnedModelLab.load(privateGraphs.appendingPathComponent("Embedding.mlmodelc"),files:embedding)
         let audio = try array(band,"audio")
-        guard audio.count == frames, audio.dataType == .float32, let input = pcm.floatChannelData?[0], current() else {
+        guard audio.count == frames, audio.dataType == .float32, !samples.isEmpty, current() else {
             throw Failure.encoderUnavailable
         }
-        let count = Int(pcm.frameLength)
+        let count = samples.count
         let output = audio.dataPointer.bindMemory(to:Float.self,capacity:audio.count)
-        for i in 0..<audio.count { output[i] = input[i % count] }
+        for i in 0..<audio.count { output[i] = samples[i % count] }
         let features = try predict(band,["audio":audio],"fbank_features")
         let selected = try array(enc,"fbank_features")
         guard selected.shape == [1,1,80,998], current() else { throw Failure.encoderUnavailable }
@@ -171,7 +184,7 @@ enum SpeakerSelectedEmbeddingLab {
         guard feature.count == 256, current() else { throw Failure.encoderUnavailable }
         let values = (0..<256).map { feature[$0].floatValue }
         guard values.allSatisfy(\.isFinite), values.contains(where:{ $0 != 0 }) else { throw Failure.encoderUnavailable }
-        try use(values,cut)
+        return values
     }
 }
 #endif

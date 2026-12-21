@@ -51,7 +51,7 @@ def arguments(raw):
             values[option], *args = args
         elif option in {"--desktop", "--audio", "--existing-speaker-cleanup"} and option not in standalone and command == "serve":
             standalone.append(option)
-        elif option == "--match-fixture" and option not in standalone and command == "fixture":
+        elif option in {"--match-fixture", "--live-fixture"} and not standalone and command == "fixture":
             standalone.append(option)
         else:
             fail("unsupported QA option")
@@ -93,7 +93,7 @@ def arguments(raw):
         fail("QA may not start with any installed provider settings")
     if command == "init" and any(state.iterdir()):
         fail("do not copy any pre-existing workspace into QA")
-    return command, state, output, root, revision, "--match-fixture" in standalone, cleanup_only
+    return command, state, output, root, revision, "--match-fixture" in standalone or "--live-fixture" in standalone, "--live-fixture" in standalone, cleanup_only
 
 
 def restrict_qa_process(state, *, codec_root=None, allow_fixture_conversion=False):
@@ -163,19 +163,24 @@ def restrict_qa_process(state, *, codec_root=None, allow_fixture_conversion=Fals
     subprocess.Popen = local_children_only
 
 
-def private_vault_handshake(command):
+def private_vault_handshake(command, *, include_live=False):
+    empty = ("", False, "") if include_live else ("", False)
     if command != "serve" or sys.stdin.isatty():
-        return "", False
+        return empty
     # Only the exact QA native package can pass the explicit optional second
     # line. A vault-only run never activates matching, and an absent/oversize
     # message cannot silently opt into the broader laboratory route.
-    raw = sys.stdin.buffer.read(57)
+    raw = sys.stdin.buffer.read(128)
     if not raw:
-        return "", False
-    parsed = re.fullmatch(rb"([A-Za-z0-9_-]{43})\n(match-qa-v1\n)?", raw)
+        return empty
+    pattern = rb"([A-Za-z0-9_-]{43})\n(match-qa-v1\n(?:" + rb"live-match-qa-v1:([A-Za-z0-9_-]{43})\n)?)?"
+    parsed = re.fullmatch(pattern, raw)
+    if parsed and parsed[3] and (not include_live or parsed[3] == parsed[1]):
+        fail("invalid private vault handshake")
     if parsed is None:
         fail("invalid private vault handshake")
-    return parsed.group(1).decode("ascii"), bool(parsed.group(2))
+    result = parsed[1].decode("ascii"), bool(parsed[2])
+    return (*result, (parsed[3] or b"").decode("ascii")) if include_live else result
 
 
 def match_codec_directory(root, output, revision):
@@ -196,10 +201,10 @@ def match_codec_directory(root, output, revision):
         fail("unverified synthetic matching fixture location")
 
 
-def configure_app(state, output, vault_token="", *, match_qa=False):
+def configure_app(state, output, vault_token="", *, match_qa=False, live_token="", live_mid=None):
     import live_api
     original = live_api.create_app
-    speaker_test_token = secrets.token_urlsafe(32)
+    speaker_test_token = live_token or secrets.token_urlsafe(32)
     # The verified QA app/state/meeting tree can be restored together. Its
     # authorization checkpoint is deliberately outside that restore root.
     root = state.parent
@@ -214,6 +219,8 @@ def configure_app(state, output, vault_token="", *, match_qa=False):
                  "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
                  "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token, "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": vault_token,
                  "WORKBENCH_SPEAKER_MATCH_QA_TEST": bool(match_qa and vault_token),
+                 "WORKBENCH_SPEAKER_LIVE_MATCH_QA_TEST": bool(match_qa and live_token and live_mid),
+                 "WORKBENCH_SPEAKER_LIVE_MEETING": live_mid,
                  "WORKBENCH_SPEAKER_AUTHORITY_ROOT": authority_root, "WORKBENCH_SPEAKER_BACKUP_ROOT": root,
                  "WORKBENCH_SPEAKER_READING_ROOT": reading_root,
                  "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
@@ -232,7 +239,7 @@ def configure_app(state, output, vault_token="", *, match_qa=False):
     return qa_app, speaker_test_token
 
 
-def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_match=False):
+def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_match=False, add_live=False):
     wb = app.extensions["workbench"]
     with wb.store.read_transaction() as db:
         if wb.store._all(db, "wb_meeting"):
@@ -374,6 +381,12 @@ def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_m
                "segments": {"review": 5, "archived": 6},
                "eligible_archive_window": {"start_ms": 4000, "end_ms": 8000, "sample_rate": 48000},
                "input": "dev-only synthetic labels / silent or digitally generated tones; not speaker inference"}
+    if add_live:
+        live_mid = post("/live/v2/meetings", {"title": "合成 QA · 会中数字输入", "data_scope": "synthetic",
+                                              "permissions": {}}, success=201)["id"]
+        post(f"/live/v2/meetings/{live_mid}/speaker-attribution/permissions", {"expected_version": 0, "enabled": True})
+        receipt["cases"]["match_live"] = live_mid
+        receipt["segments"]["match_live"] = 0
     if match_mid:
         with wb.store.read_transaction() as db:
             meeting = wb.store._get(db, "wb_meeting", match_mid)
@@ -387,7 +400,7 @@ def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_m
 
 
 def main():
-    command, state, output, root, revision, add_match, cleanup_only = arguments(sys.argv[1:])
+    command, state, output, root, revision, add_match, add_live, cleanup_only = arguments(sys.argv[1:])
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
@@ -397,10 +410,17 @@ def main():
         restrict_qa_process(state)
         workbench_cli.main()
         return
-    vault_token, match_qa = private_vault_handshake(command)
+    vault_token, match_qa, live_token = private_vault_handshake(command, include_live=True)
+    live_mid = None
+    if live_token:
+        manifest = json.loads((root / "fixture-receipt.json").read_text())
+        live_mid = manifest["cases"].get("match_live")
+        if manifest["revision"] != revision or not live_mid or list(manifest["cases"].values()).count(live_mid) != 1:
+            fail("missing dedicated live fixture")
     codec_root = output if command == "fixture" else match_codec_directory(root, output, revision) if match_qa else None
     restrict_qa_process(state, codec_root=codec_root, allow_fixture_conversion=command == "fixture")
-    qa_app, speaker_token = configure_app(state, output, vault_token, match_qa=match_qa)
+    qa_app, speaker_token = configure_app(state, output, vault_token, match_qa=match_qa,
+                                              live_token=live_token, live_mid=live_mid)
     if command in {"init", "serve"}:
         workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
         return
@@ -412,7 +432,7 @@ def main():
     try:
         with FileLock(str(database) + ".workbench-runtime.lock", timeout=0):
             app = qa_app(database, {"WORKBENCH_SPEECH_TOKEN": speech_token})
-            seed_fixture(app, credentials, speaker_token, speech_token, root, revision, add_match=add_match)
+            seed_fixture(app, credentials, speaker_token, speech_token, root, revision, add_match=add_match, add_live=add_live)
             app.extensions["workbench"].store.close()
     except Timeout:
         fail("stop the isolated app before seeding its fixture")

@@ -136,6 +136,26 @@ public final class AudioCore {
         await task.value
     }
 
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+    func qaOriginalFrame(meeting:String,epoch:String,source:AudioSourceKind) -> UInt64? {
+        guard state == "running", config?.meetingID == meeting, self.epoch == epoch,
+              let stream = streams.first(where:{ $0.kind == source }) else { return nil }
+        return stream.qaOriginalFrame
+    }
+
+    func qaSetLiveSpeakerFeed(_ feed:SpeakerAudioFeed?,grant:SpeakerTrackGrant) -> Bool {
+        guard state == "running", config?.meetingID == grant.meetingID, epoch == grant.captureEpoch,
+              let stream = streams.first(where:{ $0.kind == grant.source }) else { return false }
+        return stream.qaSetLiveSpeakerFeed(feed,grant:grant)
+    }
+
+    func qaSyntheticAnchor(grant:SpeakerTrackGrant, segment:String) -> AudioEvent? {
+        guard state == "running",config?.meetingID == grant.meetingID,epoch == grant.captureEpoch,
+              let stream=streams.first(where:{ $0.kind == grant.source }) else { return nil }
+        return stream.qaSyntheticAnchor(grant:grant,segment:segment)
+    }
+    #endif
+
     /// Revoke acoustic processing without changing audio consent, release,
     /// recording, or ASR. A withdrawn side feed cannot be reopened in-place.
     func revokeSpeakerProcessing() {
@@ -190,9 +210,14 @@ private final class CaptureStream {
     private let config: AudioConfig
     private let epoch: String
     private let epochStartNs: UInt64
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+    fileprivate let kind: AudioSourceKind
+    private var speakerFeed: SpeakerAudioFeed?
+    #else
     private let kind: AudioSourceKind
-    private let echoTracker: EchoBleedTracker
     private let speakerFeed: SpeakerAudioFeed?
+    #endif
+    private let echoTracker: EchoBleedTracker
     private let vad: AdaptiveSpeechVAD
     private let onEvent: (AudioEvent) -> Void
     private let onFailure: (String, String) -> Void
@@ -346,6 +371,34 @@ private final class CaptureStream {
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
     func revokeSpeakerProcessing() { speakerFeed?.invalidate() }
+
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+    var qaOriginalFrame: UInt64 { frames }
+
+    func qaSetLiveSpeakerFeed(_ feed:SpeakerAudioFeed?,grant:SpeakerTrackGrant) -> Bool {
+        guard !stopped, !failed else { return false }
+        if let feed {
+            guard feed.grant == grant, speakerFeed?.grant == nil, frames <= grant.allowedFrames.lowerBound,
+                  !hasReceivedRealAudio || sampleRate == grant.sampleRate else { return false }
+        } else if speakerFeed?.grant != grant { return false }
+        speakerFeed?.invalidate()
+        speakerFeed = feed
+        return true
+    }
+
+    func qaSyntheticAnchor(grant:SpeakerTrackGrant,segment:String) -> AudioEvent? {
+        guard !stopped,!failed, speakerFeed?.grant == grant,grant.allowedFrames.upperBound <= frames,
+              !segment.isEmpty,segment.utf8.count <= 60,grant.allowedFrames.lowerBound % 16 == 0,
+              grant.allowedFrames.upperBound % 16 == 0 else { return nil }
+        var annotation=makeEvent(type:"transcript.final")
+        annotation.segmentID=segment
+        annotation.revision=1
+        annotation.audioStartMS=Int(grant.allowedFrames.lowerBound / 16)
+        annotation.audioEndMS=Int(grant.allowedFrames.upperBound / 16)
+        annotation.text="数字合成试验：此行是本机时间锚点，不是语音转写。"
+        return annotation
+    }
+    #endif
 
     func halt(discardBuffered: Bool = false) {
         revokeSpeakerProcessing()

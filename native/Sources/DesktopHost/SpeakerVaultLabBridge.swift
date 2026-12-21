@@ -343,4 +343,92 @@ extension SpeakerVaultLabBridge {
     }
 }
 #endif
+
+#if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+extension SpeakerVaultLabBridge {
+    struct LiveClaim: Decodable, Equatable {
+        let taskID:String
+        let lease:String
+        let projectID:String
+        let ownerID:String
+        let streamID:String
+        let epoch:String
+        let source:String
+        let firstFrame:UInt64
+        let lastFrame:UInt64
+        let attributionVersion:UInt64
+        let useVersion:UInt64
+        let libraryVersion:String
+        let authorizationExpiresAt:Double
+        let ttlSeconds:Double
+        let templates:[MatchTemplate]
+        enum CodingKeys:String,CodingKey {
+            case taskID="task_id",lease,projectID="project_id",ownerID="owner_id",streamID="stream_id",epoch="capture_epoch"
+            case source,firstFrame="first_frame",lastFrame="last_frame",attributionVersion="authorization_version"
+            case useVersion="use_version",libraryVersion="library_version",authorizationExpiresAt="authorization_expires_at"
+            case ttlSeconds="ttl_seconds",templates
+        }
+        func pins(_ original:Self) -> Bool {
+            taskID == original.taskID && lease == original.lease && projectID == original.projectID && ownerID == original.ownerID
+                && streamID == original.streamID && epoch == original.epoch && source == original.source
+                && firstFrame == original.firstFrame && lastFrame == original.lastFrame
+                && attributionVersion == original.attributionVersion && useVersion == original.useVersion
+                && libraryVersion == original.libraryVersion && authorizationExpiresAt == original.authorizationExpiresAt
+                && templates == original.templates
+        }
+    }
+    struct LiveReference:Encodable {
+        let segmentID:String
+        let revision:Int
+        enum CodingKeys:String,CodingKey { case segmentID="segment_id",revision }
+    }
+    private struct LiveReady:Decodable { let state:String }
+
+    private static func liveResource(_ meeting:String) throws -> String {
+        guard (1...100).contains(meeting.utf8.count),meeting.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }) else { throw Failure.invalid }
+        return "meetings/\(meeting)/speaker-live-match"
+    }
+
+    private func livePhase(_ phase:String,meeting:String,body:[String:Any]) async throws -> LiveClaim {
+        let data=try JSONSerialization.data(withJSONObject:body)
+        let reply:LiveClaim=try await request(phase,body:data,resource:Self.liveResource(meeting))
+        _=try Self.opaqueID(reply.taskID)
+        guard reply.lease.utf8.count == 43, reply.lease.utf8.allSatisfy({
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        }),reply.source == "microphone",reply.lastFrame > reply.firstFrame,reply.lastFrame - reply.firstFrame == 64_000,
+              reply.firstFrame % 16 == 0,reply.ttlSeconds.isFinite,reply.ttlSeconds > 0,reply.ttlSeconds <= 60,
+              reply.authorizationExpiresAt.isFinite,reply.authorizationExpiresAt > Date().timeIntervalSince1970,
+              reply.attributionVersion > 0,reply.useVersion > 0,reply.libraryVersion.utf8.count == 64,
+              reply.libraryVersion.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              reply.templates.count <= 40,Set(reply.templates.map(\.sampleID)).count == reply.templates.count else { throw Failure.invalid }
+        return reply
+    }
+    func claimLive(meeting:String,epoch:String,stream:String,first:UInt64,authorization:UInt64) async throws -> LiveClaim {
+        let reply=try await livePhase("claim",meeting:meeting,body:[
+            "capture_epoch":epoch,"stream_id":stream,"source":"microphone","authorization_version":authorization,
+            "first_frame":first,"frame_count":64_000,"sample_rate":16_000])
+        guard reply.firstFrame == first,reply.epoch == epoch,reply.streamID == stream,
+              reply.attributionVersion == authorization else { throw Failure.inactive }
+        return reply
+    }
+    func currentLive(meeting:String,loan:LiveClaim) async throws -> LiveClaim {
+        let reply=try await livePhase("current",meeting:meeting,body:["task_id":loan.taskID,"lease":loan.lease])
+        guard reply.pins(loan) else { throw Failure.inactive }
+        return reply
+    }
+    func completeLive(meeting:String,loan:LiveClaim,profile:String?,reference:LiveReference?) async throws -> String {
+        if let profile { _=try Self.opaqueID(profile); guard reference != nil else { throw Failure.invalid } }
+        let body:[String:Any] = ["task_id":loan.taskID,"lease":loan.lease,"state":profile == nil ? "unknown" : "suggested",
+            "profile_id":profile as Any? ?? NSNull(),
+            "reference":reference.map { ["segment_id":$0.segmentID,"revision":$0.revision] } as Any? ?? NSNull(),
+            "first_frame":loan.firstFrame,"last_frame":loan.lastFrame]
+        let result:LiveReady=try await request("complete",body:JSONSerialization.data(withJSONObject:body),
+                                               resource:Self.liveResource(meeting))
+        guard ["unknown","suggested"].contains(result.state) else { throw Failure.inactive }
+        return result.state
+    }
+}
+#endif
 #endif

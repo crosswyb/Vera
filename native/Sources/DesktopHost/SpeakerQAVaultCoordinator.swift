@@ -2,6 +2,9 @@
 import CryptoKit
 import Darwin
 import Foundation
+#if VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+import AudioCore
+#endif
 
 /// The signed release has no instance of this coordinator. An isolated QA
 /// workbench accepts only the selected AAC receipt from its own backend.
@@ -48,9 +51,13 @@ actor SpeakerQAVaultCoordinator {
     }
 
     private func scope(for queue:SpeakerVaultLabBridge.Queue) throws -> SpeakerVaultScope {
-        let result = SpeakerVaultScope(project:Self.identifier(["project",queue.projectID]),
-                                       owner:Self.identifier(["owner",queue.ownerID]),
-                                       domain:Self.identifier(["qa-vault-v1",root.path,queue.projectID,queue.ownerID]))
+        try scope(project:queue.projectID,owner:queue.ownerID)
+    }
+
+    private func scope(project:String,owner:String) throws -> SpeakerVaultScope {
+        let result = SpeakerVaultScope(project:Self.identifier(["project",project]),
+                                       owner:Self.identifier(["owner",owner]),
+                                       domain:Self.identifier(["qa-vault-v1",root.path,project,owner]))
         if let binding, binding != result { throw SpeakerVaultError.unauthorized }
         binding = result
         return result
@@ -303,6 +310,70 @@ extension SpeakerQAVaultCoordinator {
         }
         try await recheck()
         try await bridge.completeMatch(task,claim:lease,profile:suggestion)
+    }
+}
+#endif
+
+#if VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+extension SpeakerQAVaultCoordinator {
+    func liveCaptureScope(meeting:String,loan:SpeakerVaultLabBridge.LiveClaim,deadline:ContinuousClock.Instant) throws
+        -> SpeakerQALiveDigitalCapture.Scope {
+        let vault = try scope(project:loan.projectID,owner:loan.ownerID)
+        return .init(job:try SpeakerVaultLabBridge.opaqueID(loan.taskID),project:vault.project,owner:vault.owner,
+              meeting:meeting,epoch:loan.epoch,stream:loan.streamID,attributionVersion:loan.attributionVersion,
+              useVersion:loan.useVersion,frames:loan.firstFrame..<loan.lastFrame,expires:deadline)
+    }
+
+    /// Runs on the vault actor, never on AudioCore's capture queue or AppKit.
+    /// A and B share the pinned 16 kHz selected-window encoder in this
+    /// digitized QA rehearsal only; no field operating point is established.
+    func scoreLive(_ cut:SpeakerQALiveDigitalCapture.Cut,scope permit:SpeakerQALiveDigitalCapture.Scope,
+                   loan:SpeakerVaultLabBridge.LiveClaim) throws -> String? {
+        guard cut.frames == permit.frames,cut.samples.count == 64_000,
+              let library=UInt64(loan.libraryVersion.prefix(16),radix:16),library > 0,
+              !loan.templates.isEmpty else { return nil }
+        let date=Date(timeIntervalSince1970:loan.authorizationExpiresAt)
+        func live() -> Bool { !Task.isCancelled && permit.expires > .now && date > Date() }
+        guard live() else { return nil }
+        let vaultScope=try scope(project:loan.projectID,owner:loan.ownerID)
+        guard permit.project == vaultScope.project,permit.owner == vaultScope.owner else { throw SpeakerVaultError.unauthorized }
+        let voiced=stride(from:0,to:cut.samples.count,by:160).reduce(0) { sum,start in
+            let power = cut.samples[start..<(start+160)].reduce(0.0) { $0 + Double($1) * Double($1) } / 160
+            return sum + (power.isFinite && power >= 0.000081 ? 160 : 0)
+        }
+        guard voiced >= 32_000,loan.templates.allSatisfy({ $0.repeated && $0.sampleVersion > 0 && $0.grantVersion > 0
+                  && $0.expiresAt.isFinite && Date(timeIntervalSince1970:$0.expiresAt) > Date() }) else { return nil }
+        let encoder=SpeakerMatcher.qaArchiveEncoder(repeated:true)
+        let templates:[SpeakerMatcher.Sample] = try loan.templates.map { item in
+            let ref=SpeakerSampleVersion(scope:vaultScope,profile:try SpeakerVaultLabBridge.opaqueID(item.profileID),
+                    source:try SpeakerVaultLabBridge.opaqueID(item.sampleID),modelGeneration:encoder.generation,version:item.sampleVersion)
+            return .init(ref:ref,enrollment:.authorized(grantVersion:item.grantVersion),encoder:encoder,scene:.roomMic,
+                         expires:Date(timeIntervalSince1970:item.expiresAt))
+        }
+        let vector=try SpeakerSelectedEmbeddingLab.liveFeatures(samples:cut.samples,graphs:graphs,current:live)
+        guard live() else { return nil }
+        let auth=SpeakerMatcher.Scope(vault:vaultScope,meeting:permit.meeting,stream:permit.stream,epoch:permit.epoch,
+                track:.microphone,grantID:permit.job,grantVersion:permit.useVersion,sourceRate:16_000,allowedFrames:permit.frames)
+        let ticket=SpeakerMatcher.Ticket(scope:auth,lineage:cut.id,evidenceVersion:1,libraryVersion:library,
+                 encoder:encoder,scene:.roomMic)
+        let snapshot=SpeakerMatcher.Snapshot(ticket:ticket,recognitionAllowed:true,leaseEnd:permit.expires,
+                                             grantEnd:date,samples:templates)
+        let refs=templates.map(\.ref)
+        try validateRoot(create:false)
+        let vault=try SpeakerVault(parent:root,scope:vaultScope,mode:.use,keys:keys,ownerSessionActive:live) { ref,use in
+            use == .read && refs.contains(ref) && live()
+        }
+        let window=SpeakerMatcher.Window(ticket:ticket,turn:cut.id,frames:cut.frames,voicedFrames:UInt64(voiced),
+                                          quality:.cleanSingleVoice,embedding:vector)
+        let decision=SpeakerMatcher.qaArchive(repeated:true).decide(ticket,windows:[window],
+                   current:{ live() ? snapshot : nil },read:{ ref in
+            guard live(),let bytes=try? vault.read(ref),bytes.count == encoder.dimension * MemoryLayout<Float>.size else { return nil }
+            return bytes.withUnsafeBytes { data in
+                (0..<encoder.dimension).map { data.loadUnaligned(fromByteOffset:$0*MemoryLayout<Float>.size,as:Float.self) }
+            }
+        })
+        guard live(), case .suggestion(let id)=decision else { return nil }
+        return id.uuidString.replacingOccurrences(of:"-",with:"").lowercased()
     }
 }
 #endif

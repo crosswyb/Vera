@@ -19,6 +19,16 @@ class SpeakerQAHandshakeTest(unittest.TestCase):
         with patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False)):
             self.assertEqual(private_vault_handshake("fixture"), ("", False))
 
+    def test_live_requires_separate_token_and_explicit_match_preamble(self):
+        vault, live = "a" * 43, "b" * 43
+        data = f"{vault}\nmatch-qa-v1\nlive-match-qa-v1:{live}\n".encode()
+        with patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=BytesIO(data))):
+            self.assertEqual(private_vault_handshake("serve", include_live=True), (vault, True, live))
+        for bad in (data.replace(live.encode(), vault.encode()), data.replace(b"match-qa-v1\n", b""), data+b"x"):
+            with patch.object(sys, "stdin", SimpleNamespace(isatty=lambda: False, buffer=BytesIO(bad))):
+                with self.assertRaises(SystemExit):
+                    private_vault_handshake("serve", include_live=True)
+
     def test_invalid_or_extra_handshake_fails_without_printing_a_capability(self):
         for data in (b"match-qa-v1\n", b"b" * 43 + b"\nmatch-qa-v2\n", b"b" * 43 + b"\nmatch-qa-v1\n\n"):
             stderr = StringIO()

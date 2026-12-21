@@ -1,3 +1,4 @@
+import {postNative} from '../../lib/nativeBridge'
 import {SpeakerLiveMatch} from './SpeakerLiveMatch'
 import {SpeakerCleanup} from './SpeakerCleanup'
 import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
@@ -1476,6 +1477,15 @@ export function MeetingView(props: MeetingViewProps) {
                   </button>
                 </div>
               )}
+              {isOwner && isSynthetic && !isEnded && nativeAvailable && !props.snapshotFailed &&
+                snapshot.capabilities?.speaker_live_match_review === true && nativeState?.speakerLiveQA?.enabled &&
+                nativeState.speakerLiveQA.availableMeetingId === meeting.id && (
+                  <button type="button" className="mac-btn-secondary"
+                    disabled={!isListeningThis && !nativeState.canStart}
+                    onClick={() => postNative({action: isListeningThis ? 'stopCapture' : 'startCapture', meetingId: meeting.id})}>
+                    {isListeningThis ? '停止合成输入' : '开始合成输入（不使用麦克风）'}
+                  </button>
+                )}
               {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&nativeAvailable&&isOwner&&isSynthetic&&!isEnded&&snapshot.capabilities?.speaker_live_match_review===true&&
                 <SpeakerViewFence api={props.localApi}><SpeakerLiveMatch key={JSON.stringify([meeting.id,props.authGeneration])} api={props.localApi} meetingId={meeting.id} current={()=>props.evidenceCurrent!(meeting.id,props.authGeneration!)}/></SpeakerViewFence>}
               {props.localApi&&props.authGeneration!==undefined&&props.evidenceCurrent&&!props.snapshotFailed&&isOwner&&nativeAvailable&&snapshot.capabilities?.speaker_cleanup_available===true&&

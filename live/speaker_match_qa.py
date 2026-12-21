@@ -390,6 +390,9 @@ class SpeakerMatchQA:
 
 
 def remove_match_qa_meeting(db, mid, project):
+    from live.speaker_live_match_qa import remove_live_match_qa
+
+    remove_live_match_qa(db, mid, project)
     db.execute("""DELETE FROM records WHERE kind=? AND id=? AND json_extract(data,'$.project_id')=?""",
                (JOB, mid, project))
     db.execute("""DELETE FROM records WHERE kind=? AND id>=? AND id<? AND json_extract(data,'$.project_id')=?""",

@@ -54,7 +54,7 @@ def check(root):
     require(fixture.get("revision")==revision,"Missing synthetic fixture")
     match=receipt.get("match_lab") is True
     require(not match or receipt.get("vault_lab") is True and receipt.get("pinned_enrollment") is True,"Unscoped QA match-lab fixture")
-    verify_cases(fixture,match)
+    verify_cases(fixture,match,receipt.get("live_lab") is True)
     return host
 
 

@@ -9,17 +9,9 @@ import time
 import unittest
 from unittest.mock import patch
 
-from live.speaker_attribution import register_speaker_attribution
-from live.speaker_live_match_qa import register_speaker_live_match_qa
 from tests import test_speaker_attribution as attribution
 from tests import test_speaker_match_qa as archive
 from tests import test_speaker_profiles as profiles
-
-
-def install(app, wb, body):
-    register_speaker_attribution(app, wb, body)
-    if hasattr(wb, "speaker_profiles") and "speaker_live_match_qa" not in app.extensions:
-        register_speaker_live_match_qa(app, wb.speaker_profiles, body, app.config["WORKBENCH_SPEAKER_VAULT_TEST_TOKEN"])
 
 
 @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "local macOS Core Audio for the synthetic gallery")
@@ -28,8 +20,7 @@ class LiveSpeakerMatchQAIntegrationTest(unittest.TestCase):
         self.profile = profiles.SpeakerProfilesTest("test_real_archive_track_receipt_binds_selected_segment_and_is_host_only")
         self.addCleanup(self.profile.doCleanups)
         create = attribution.create_app
-        with patch("live.workbench_api.register_speaker_attribution", side_effect=install), \
-             patch.object(attribution, "create_app", side_effect=lambda path, cfg: create(
+        with patch.object(attribution, "create_app", side_effect=lambda path, cfg: create(
                  path, {**cfg, "WORKBENCH_SPEAKER_MATCH_QA_TEST": True, "WORKBENCH_SPEAKER_LIVE_MATCH_QA_TEST": True})):
             self.profile.setUp()
         self.qa = self.profile.qa
@@ -192,8 +183,7 @@ class LiveMatchReleaseGateTest(unittest.TestCase):
                         "WORKBENCH_SPEAKER_MATCH_QA_TEST": True,
                         "WORKBENCH_SPEAKER_AUTHORITY_ROOT": folder / "control",
                         "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": "not-a-real-secret"}
-            with patch("live.workbench_api.register_speaker_attribution", side_effect=install):
-                for name, configuration in (
+            for name, configuration in (
                         ("vault-only", defaults),
                         ("ordinary", {**defaults, "TESTING": False, "WORKBENCH_SPEAKER_LIVE_MATCH_QA_TEST": True})):
                     app = create_app(folder / name / "db.sqlite3", {

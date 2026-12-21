@@ -608,6 +608,13 @@ def register_workbench(app, store):
                     payload["capabilities"]["speaker_audit_binding_review"] = True
                 if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
                     payload["capabilities"]["speaker_match_review"] = True
+                live_match = app.extensions.get("speaker_live_match_qa")
+                if live_match:
+                    target = app.config.get("WORKBENCH_SPEAKER_LIVE_MEETING")
+                    if target == mid and live_match.can_review(g.member, mid):
+                        payload["capabilities"]["speaker_live_match_review"] = True
+                    if live_match.can_enroll(g.member, mid):
+                        payload["capabilities"]["speaker_live_match_enrollment"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:

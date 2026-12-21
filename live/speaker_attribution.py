@@ -607,6 +607,10 @@ def register_speaker_attribution(app, wb, body):
         from live.speaker_match_qa import register_speaker_match_qa
 
         register_speaker_match_qa(app, profiles, body, vault_token)
+        if app.config.get("WORKBENCH_SPEAKER_LIVE_MATCH_QA_TEST"):
+            from live.speaker_live_match_qa import register_speaker_live_match_qa
+
+            register_speaker_live_match_qa(app, profiles, body, vault_token)
     register_speaker_confirmed_evidence(app, service, body)
     from live.speaker_audit_binding import SpeakerAuditBinding
     from live.speaker_view_status import register_speaker_view_status

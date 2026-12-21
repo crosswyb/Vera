@@ -332,6 +332,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speakerQAVaultToken: String?
     private var speakerQAVaultTask: Task<Void,Never>?
     #endif
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+    private var speakerQALiveToken:String?
+    private var speakerQALiveVault:SpeakerQAVaultCoordinator?
+    private var speakerQALiveCapture:SpeakerQALiveDigitalCapture?
+    private var speakerQALiveMatch:Task<Void,Never>?
+    private var speakerQALiveSequence=UUID()
+    private var speakerQALiveEvents:[AudioEvent]=[]
+    private var speakerQALiveDraining=false
+    private var speakerQALiveSawRecording=false
+    private var speakerQALiveEventFailure=false
+    #endif
 
     init(speakerQA: SpeakerQAWorkspace? = nil) {
         self.speakerQA = speakerQA
@@ -1038,9 +1049,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let vaultInput: Pipe? = speakerQA?.cleanupOnly == false ? Pipe() : nil
         if let vaultInput {
             var random = SystemRandomNumberGenerator()
-            speakerQAVaultToken = Data((0..<32).map { _ in UInt8.random(in:.min ... .max,using:&random) })
-                .base64EncodedString().replacingOccurrences(of:"+",with:"-")
-                .replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+            func privateToken() -> String {
+                Data((0..<32).map { _ in UInt8.random(in:.min ... .max,using:&random) })
+                    .base64EncodedString().replacingOccurrences(of:"+",with:"-")
+                    .replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+            }
+            speakerQAVaultToken = privateToken()
+            #if VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+            if speakerQALiveMeetingID() != nil { speakerQALiveToken = privateToken() }
+            #endif
             process.standardInput = vaultInput
         }
         #endif
@@ -1058,7 +1075,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 if let vaultInput, let token = speakerQAVaultToken {
                     do {
                         #if VERA_SPEAKER_MATCH_QA
-                        let request = token + "\nmatch-qa-v1\n"
+                        var request = token + "\nmatch-qa-v1\n"
+                        #if VERA_SPEAKER_LIVE_MATCH_QA
+                        if let speakerQALiveToken { request += "live-match-qa-v1:" + speakerQALiveToken + "\n" }
+                        #endif
                         #else
                         let request = token + "\n"
                         #endif
@@ -1245,6 +1265,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
         speakerQAVaultToken = nil
         #endif
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        speakerQALiveMatch?.cancel(); speakerQALiveMatch=nil
+        speakerQALiveToken=nil; speakerQALiveVault=nil
+        if let capture=speakerQALiveCapture {
+            capture.revoke()
+            speakerQALiveCapture=nil
+            Task { await capture.stop() }
+        }
+        #endif
         if process.terminationStatus == Self.privateStateExitStatus {
             rejectPrivateState()
             completeReady(DesktopError(message: Self.privateStateError))
@@ -1365,7 +1394,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canStart: Bool {
-        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if speakerQA != nil { return speakerQALiveToken != nil && speakerQALiveVault != nil && hostReady && pageLoaded
+                                  && activeMeeting == nil && !beginningCapture && !closing }
+        #endif
+        return speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
             && !qwenVerifyRunning && !qwenMutatingModel
             && (speechLiveProvider == "apple_local" ? modelState == "installed"
                 : speechLiveProvider == "qwen_local" ? isQwenInstalled
@@ -1417,7 +1450,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard let webView, pageLoaded, isWorkbench(webView.url), !closing else { return }
         let recoveryFailed = startupFailed || bridgeFailed || !hostReady
         let recoveryState = recoveryInProgress && !startupFailed ? "retrying" : recoveryFailed ? "failed" : "ready"
-        let payload: [String: Any] = [
+        var payload: [String: Any] = [
             "ready": hostReady, "captureState": captureState, "status": status,
             "recoveryState": recoveryState, "recoveryMessage": recoveryMessage as Any? ?? NSNull(),
             "diagnosticsCopied": diagnosticsCopied,
@@ -1449,6 +1482,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "audioFile": selectedAudio.map { ["id": $0.id, "name": $0.info.name,
                 "durationMS": $0.info.durationMS, "bytes": $0.info.bytes, "digest": $0.digest] as [String: Any] } as Any? ?? NSNull(),
         ]
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if speakerQALiveToken != nil,speakerQALiveVault != nil,let mid=speakerQALiveMeetingID() {
+            payload["speakerLiveQA"]=["enabled":true,"availableMeetingId":mid]
+        }
+        #endif
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let encoded = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript("window.__ZSJH_NATIVE__=\(encoded);window.dispatchEvent(new CustomEvent('zsjh-native-state',{detail:window.__ZSJH_NATIVE__}));", completionHandler: nil)
@@ -1503,6 +1541,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if let qa = speakerQA, let token = speakerQAVaultToken, speakerQAVaultTask == nil,
            let vault = try? SpeakerQAVaultCoordinator(workspace:qa.root,output:qa.output,port:port,agent:agentToken,token:token) {
             speakerQAVaultTask = Task { await vault.serve() }
+            #if VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+            if speakerQALiveToken != nil { speakerQALiveVault=vault; publishNativeState() }
+            #endif
         }
         #endif
     }
@@ -1550,6 +1591,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             : ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
                "densityPreference", "testId"]
         guard Set(body.keys).isSubset(of: allowedKeys) else { return }
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if speakerQA != nil,["startCapture","stopCapture"].contains(action) {
+            guard let meeting=body["meetingId"] as? String,meeting == speakerQALiveMeetingID(),pageLoaded else { return }
+            if action == "startCapture" { startQALiveCapture(meeting:meeting) }
+            else { stopQALiveCapture(meeting:meeting) }
+            return
+        }
+        #endif
         if speakerQA != nil && !["requestState","workbenchConnected","workbenchConnectionFailed","reloadWorkbench"].contains(action) {
             return
         }
@@ -2417,7 +2466,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         )
     }
 
-    @objc private func startCapture() { beginCapture(expectedMeeting: nil) }
+    @objc private func startCapture() {
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if speakerQA != nil { return /* QA owns the selected workbench action, not a global hotkey */ }
+        #endif
+        beginCapture(expectedMeeting: nil)
+    }
 
     nonisolated private static func audioDigest(_ url: URL) async throws -> String {
         try await Task.detached(priority: .utility) {
@@ -2936,7 +2990,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    @objc private func stopCapture() { stopWithStatus("正在停止…") }
+    @objc private func stopCapture() {
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if let meeting=speakerQALiveCapture?.meeting { stopQALiveCapture(meeting:meeting); return }
+        #endif
+        stopWithStatus("正在停止…")
+    }
 
     private func stopRequestedCapture(expectedMeeting: String) {
         guard canStop else { publishNativeState(); return }
@@ -2965,6 +3024,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func stopWithStatus(_ message: String) {
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        if let meeting=speakerQALiveCapture?.meeting { stopQALiveCapture(meeting:meeting); return }
+        #endif
         guard !privateStateRejected, activeMeeting != nil, captureState != "stopping", captureState != "stopped" else { return }
         if activeInput == "audio_file" {
             captureState = "stopping"; status = "正在停止导入并保存已有转写…"
@@ -3686,6 +3748,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
         speakerQAVaultToken = nil
         #endif
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+        speakerQALiveMatch?.cancel(); speakerQALiveMatch=nil
+        speakerQALiveCapture?.revoke()
+        speakerQALiveToken=nil; speakerQALiveVault=nil
+        #endif
         relistenTimer?.invalidate()
         interruptRelisten()
         workbenchConnectionTimeout?.cancel()
@@ -3741,3 +3808,219 @@ struct DesktopHostMain {
         withExtendedLifetime(delegate) { app.run() }
     }
 }
+
+#if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
+@MainActor
+private extension DesktopController {
+    func speakerQALiveMeetingID() -> String? {
+        guard let qa=speakerQA,let revision=Bundle.main.object(forInfoDictionaryKey:"ZSJHSourceRevision") as? String else { return nil }
+        let path=qa.root.appendingPathComponent("fixture-receipt.json").path
+        let fd=open(path,O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var st=stat()
+        guard fstat(fd,&st) == 0,st.st_mode & S_IFMT == S_IFREG,st.st_uid == geteuid(),
+              st.st_nlink == 1,st.st_mode & 0o777 == 0o600,(1...4096).contains(st.st_size),
+              let data=try? FileHandle(fileDescriptor:fd,closeOnDealloc:false).read(upToCount:Int(st.st_size)+1),
+              data.count == Int(st.st_size),
+              let receipt=(try? JSONSerialization.jsonObject(with:data)) as? [String:Any],
+              receipt["revision"] as? String == revision,
+              let id=(receipt["cases"] as? [String:String])?["match_live"],validMeetingID(id) else { return nil }
+        return id
+    }
+
+    func qaLiveObject(_ path:String,body:[String:Any]?=nil,owner:Bool=false,attribution:Bool=false,speech:Bool=false) async throws -> [String:Any] {
+        let bytes=try body.map { try JSONSerialization.data(withJSONObject:$0) }
+        let data:Data
+        if attribution {
+            guard !owner,!speech,let token=speakerQALiveToken,let bytes,
+                  path.hasPrefix("/internal/live/v2/meetings/"),
+                  path.hasSuffix("/speaker-attribution/session") || path.hasSuffix("/speaker-attribution/window"),
+                  let url=URL(string:"http://127.0.0.1:\(port)\(path)") else { throw SpeakerVaultError.unauthorized }
+            var privateRequest=URLRequest(url:url)
+            privateRequest.httpMethod="POST"
+            privateRequest.setValue("Bearer " + agentToken,forHTTPHeaderField:"Authorization")
+            privateRequest.setValue(token,forHTTPHeaderField:"X-Vera-Speaker-Token")
+            privateRequest.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            privateRequest.httpBody=bytes
+            let (response,metadata)=try await session.data(for:privateRequest)
+            guard let status=(metadata as? HTTPURLResponse)?.statusCode,status == 200 else { throw SpeakerVaultError.unauthorized }
+            data=response
+        } else {
+            data=try await request(path,body:bytes,owner:owner,speech:speech)
+        }
+        guard let value=try JSONSerialization.jsonObject(with:data) as? [String:Any] else {
+            throw SpeakerVaultError.unavailable
+        }
+        return value
+    }
+
+    func startQALiveCapture(meeting:String) {
+        guard canStart,!closing,let qa=speakerQA,meeting == speakerQALiveMeetingID(),
+              let vault=speakerQALiveVault,let token=speakerQAVaultToken else { return }
+        beginningCapture=true
+        captureState="starting"; status="正在打开隔离数字输入…"; publishNativeState()
+        let run=UUID()
+        speakerQALiveSequence=run
+        Task { [weak self] in
+            guard let self else { return }
+            defer { beginningCapture=false; publishNativeState() }
+            var openedEpoch:String?
+            do {
+                let root="/live/v2/meetings/"+meeting
+                let snapshot=try await meetingSnapshot(meeting)
+                guard let row=snapshot["meeting"] as? [String:Any],row["data_scope"] as? String == "synthetic",
+                      row["state"] as? String == "active",let leaf=row["directory"] as? String,
+                      !leaf.isEmpty,!leaf.hasPrefix("."),!leaf.contains("/"),
+                      row["output_root"] as? String == qa.output.path else { throw SpeakerVaultError.unauthorized }
+                let permission=try? await qaLiveObject(root + "/speaker-live-match/permission",owner:true)
+                let attribution=try? await qaLiveObject(root + "/speaker-attribution/view",body:["refs":[]],owner:true)
+                let use=permission?["state"] as? String == "live_match" ? permission?["use_version"] as? UInt64 : nil
+                let auth=attribution?["authorization_version"] as? UInt64 ?? 0
+                guard !closing,!quitting,speakerQALiveSequence == run else { throw CancellationError() }
+                let epoch=UUID().uuidString
+                let internalRoot="/internal"+root
+                try await refreshSpeechConfiguration()
+                guard !closing, !quitting, speakerQALiveSequence == run else { throw CancellationError() }
+                let ready=try await qaLiveObject(internalRoot + "/recordings",
+                    body:["recording_id":epoch,"sources":["microphone"],"settings_revision":speechRevision],speech:true)
+                openedEpoch=epoch
+                let path=qa.output.appendingPathComponent(leaf,isDirectory:true)
+                guard ready["recording_directory"] as? String == path.path, path.deletingLastPathComponent().path == qa.output.path,
+                      !closing,!quitting,speakerQALiveSequence == run else { throw SpeakerVaultError.unsafeDirectory }
+                let capture=try SpeakerQALiveDigitalCapture(meeting:meeting,epoch:epoch,directory:path,signal:.reference)
+                var attributionLease:String?
+                if use != nil,auth > 0 {
+                    let value=try? await qaLiveObject(internalRoot + "/speaker-attribution/session",body:[
+                        "capture_epoch":epoch,"stream_id":capture.stream,"source":"microphone","authorization_version":auth],
+                        attribution:true)
+                    attributionLease=value?["lease"] as? String
+                }
+                guard !closing,!quitting,speakerQALiveSequence == run else { throw CancellationError() }
+                speakerQALiveCapture=capture; speakerQALiveEvents=[]
+                speakerQALiveSawRecording=false; speakerQALiveEventFailure=false
+                activeMeeting=meeting; activeEpoch=epoch; activeInput="live"; activeRecordingDirectory=path
+                captureFinishMeetingId=meeting; captureFinish=nil; lastMeeting=meeting
+                try await capture.start { [weak self, weak capture] event in
+                    guard let self, let capture, speakerQALiveCapture === capture else { return }
+                    if event.type == "audio.level" { return }
+                    if speakerQALiveEvents.count < 128 { speakerQALiveEvents.append(event) }
+                    else { speakerQALiveEventFailure=true }
+                    if event.type == "audio.recording" && event.state == "saved" { speakerQALiveSawRecording=true }
+                    if event.type == "audio.status",event.state == "stopped",captureState != "stopping" {
+                        Task { [weak self] in self?.stopQALiveCapture(meeting:meeting) }
+                    }
+                }
+                openedEpoch=nil
+                captureState="listening"; status="隔离数字输入正在收听（未启用麦克风或转写）"
+                let bridge=try SpeakerVaultLabBridge(port:port,agent:agentToken,token:token)
+                speakerQALiveMatch=Task { [weak self,weak capture] in
+                    guard let self,let capture else { return }
+                    if let attributionLease,let use {
+                        do { try await runQALiveMatch(capture,bridge:bridge,vault:vault,auth:auth,use:use,attributionLease:attributionLease) }
+                        catch { capture.revoke() /* failure/late input never enables broader processing */ }
+                    }
+                    // Keep ordinary recording metadata independent of optional
+                    // inference, even if permission/model/narrow scope fails.
+                    while !Task.isCancelled, speakerQALiveCapture === capture, captureState == "listening" {
+                        try? await flushQALiveEvents(capture)
+                        do { try await Task.sleep(for:.milliseconds(200)) } catch { return }
+                    }
+                }
+            } catch {
+                if let capture=speakerQALiveCapture { capture.revoke(); await capture.stop() }
+                speakerQALiveCapture=nil;activeMeeting=nil;activeEpoch=nil
+                if let openedEpoch {
+                    _=try? await qaLiveObject("/live/v2/meetings/"+meeting+"/capture/finish",
+                                             body:["capture_epoch":openedEpoch,"saved":false],speech:true)
+                }
+                captureState="error";status="未能打开本机隔离数字输入。"
+                captureFinishMeetingId=meeting;captureFinish="failed"
+            }
+        }
+    }
+
+    func flushQALiveEvents(_ capture:SpeakerQALiveDigitalCapture) async throws {
+        while speakerQALiveDraining { try await Task.sleep(for:.milliseconds(10)) }
+        speakerQALiveDraining=true
+        defer { speakerQALiveDraining=false }
+        let path="/internal/live/v2/meetings/"+capture.meeting+"/audio-events"
+        while speakerQALiveCapture === capture, let event=speakerQALiveEvents.first {
+            _=try await request(path,body:JSONEncoder().encode(event))
+            speakerQALiveEvents.removeFirst()
+        }
+    }
+
+    func stopQALiveCapture(meeting:String) {
+        guard let capture=speakerQALiveCapture,capture.meeting == meeting,captureState != "stopping" else { return }
+        capture.revoke()
+        speakerQALiveMatch?.cancel();speakerQALiveMatch=nil
+        speakerQALiveSequence=UUID()
+        captureState="stopping";status="正在停止隔离数字输入并保存原轨…";publishNativeState()
+        Task { [weak self] in
+            guard let self else { return }
+            await capture.stop()
+            var saved=speakerQALiveSawRecording && !speakerQALiveEventFailure
+            do { try await flushQALiveEvents(capture) }
+            catch { saved=false }
+            do {
+                _=try await qaLiveObject("/live/v2/meetings/"+meeting+"/capture/finish",
+                                         body:["capture_epoch":capture.epoch,"saved":saved],speech:true)
+            } catch { saved=false }
+            guard speakerQALiveCapture === capture else { return }
+            speakerQALiveCapture=nil;activeMeeting=nil;activeEpoch=nil;activeRecordingDirectory=nil
+            captureFinishMeetingId=meeting;captureFinish=saved ? "complete" : "failed"
+            captureState=saved ? "stopped" : "error";status=saved ? "隔离数字原轨已保存。" : "隔离录音未能确认保存。"
+            publishNativeState()
+        }
+    }
+
+    func runQALiveMatch(_ capture:SpeakerQALiveDigitalCapture,bridge:SpeakerVaultLabBridge,vault:SpeakerQAVaultCoordinator,
+                        auth:UInt64,use:UInt64,attributionLease:String) async throws {
+        let meeting=capture.meeting
+        let start=ContinuousClock.now
+        while speakerQALiveCapture === capture, (capture.originalFrame ?? 0) == 0,
+              !Task.isCancelled,ContinuousClock.now < start + .seconds(1) {
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        guard speakerQALiveCapture === capture, let first=capture.futureFrame() else { throw SpeakerVaultError.unauthorized }
+        let loan=try await bridge.claimLive(meeting:meeting,epoch:capture.epoch,stream:capture.stream,first:first,authorization:auth)
+        guard loan.useVersion == use,speakerQALiveCapture === capture else { throw SpeakerVaultError.unauthorized }
+        let scope=try await vault.liveCaptureScope(meeting:meeting,loan:loan,deadline:start + .seconds(loan.ttlSeconds))
+        try capture.arm(scope,proposedFirst:first)
+        var nextCheck=ContinuousClock.now
+        var cut:SpeakerQALiveDigitalCapture.Cut?
+        while !Task.isCancelled,capture.isCapturing(scope),scope.expires > .now {
+            if ContinuousClock.now >= nextCheck {
+                try await flushQALiveEvents(capture)
+                _=try await bridge.currentLive(meeting:meeting,loan:loan)
+                nextCheck=ContinuousClock.now + .milliseconds(350)
+            }
+            cut=try capture.next(scope)
+            if cut != nil { break }
+            try await Task.sleep(for:.milliseconds(10))
+        }
+        guard let cut,capture.isCapturing(scope),!Task.isCancelled else { throw SpeakerVaultError.unavailable }
+        // The fixture marks a digital clock anchor, not a purported utterance.
+        // It is created from this exact recorder's counter and regular stream.
+        guard let annotation=capture.anchor(cut,scope:scope),let segment=annotation.segmentID,
+              let firstMS=annotation.audioStartMS,let lastMS=annotation.audioEndMS else { throw SpeakerVaultError.unavailable }
+        speakerQALiveEvents.append(annotation)
+        try await flushQALiveEvents(capture)
+        _=try await qaLiveObject("/internal/live/v2/meetings/"+meeting+"/speaker-attribution/window",body:[
+            "capture_epoch":capture.epoch,"stream_id":capture.stream,"source":"microphone","authorization_version":auth,
+            "lease":attributionLease,"window_number":1,"start_ms":firstMS,"end_ms":lastMS,
+            "intervals":[["quality":"speech","anonymous_group":"g1","start_ms":firstMS,"end_ms":lastMS]]
+        ],attribution:true)
+        _=try await bridge.currentLive(meeting:meeting,loan:loan)
+        guard capture.isCapturing(scope),!Task.isCancelled else { throw SpeakerVaultError.unavailable }
+        let result=(try? await vault.scoreLive(cut,scope:scope,loan:loan)) ?? nil
+        _=try await bridge.currentLive(meeting:meeting,loan:loan)
+        guard speakerQALiveCapture === capture,!Task.isCancelled,capture.finish(cut,scope:scope),
+              capture.isCapturing(scope) else { throw SpeakerVaultError.unauthorized }
+        defer { capture.revoke() }
+        let ref=SpeakerVaultLabBridge.LiveReference(segmentID:capture.epoch+":"+capture.stream+":"+segment,revision:1)
+        _=try await bridge.completeLive(meeting:meeting,loan:loan,profile:result,reference:result == nil ? nil : ref)
+    }
+}
+#endif
