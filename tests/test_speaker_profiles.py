@@ -30,6 +30,7 @@ class SpeakerProfilesTest(unittest.TestCase):
 
     def entry(self, ref, *, mid=None, **extra):
         return {"meeting_id":self.qa.mid if mid is None else mid,"reference":ref,
+                "expected_attribution_version":1,"expected_authorization_version":1,
                 "consent":{"proof_ref":"local-SyntheticConsent2026","purposes":["enroll"],
                            "expires_at":int(self.controller.now())+900},**extra}
 
@@ -226,3 +227,16 @@ class SpeakerProfilesTest(unittest.TestCase):
         real_owner={"Authorization":"Bearer "+true_project}
         self.assertNotIn("speaker_profiles_review",self.qa.call("/live/v2/home",headers=real_owner)["capabilities"])
         self.qa.call(self.api,headers=real_owner,status=404)
+
+
+    def test_enrollment_rechecks_snapshot_of_the_intended_person_and_permission(self):
+        refs, _, _=self.qa._archived_named_fixture()
+        stale=self.entry(refs[0],selected=True)
+        self.qa.apply(self.qa.preview(refs[:1],label="另一个人工判断"),"late-enroll-0000001")
+        bad_permission=self.entry(refs[1],selected=True,expected_authorization_version=2)
+        missing=self.entry(refs[1],selected=True,expected_attribution_version=None)
+        good=self.entry(refs[2],selected=True)
+        self.assertEqual([row["state"] for row in self.enroll(stale,bad_permission,missing,good)["results"]],
+                         ["needs_review","needs_review","needs_review","waiting_vault"])
+        fresh=self.entry(refs[0],selected=True,expected_attribution_version=2)
+        self.assertEqual(self.enroll(fresh)["results"][0]["state"],"waiting_vault")

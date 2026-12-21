@@ -51,6 +51,8 @@ class EnrollItem(Contract):
     reference: AttributionReference
     profile_id: str | None = Field(default=None, pattern=OPAQUE)
     expected_profile_version: int = Field(default=0, ge=0)
+    expected_attribution_version: int | None = Field(default=None, ge=1)
+    expected_authorization_version: int | None = Field(default=None, ge=1)
     environment: Literal["desk","room","remote"] = "desk"
     consent: ProfileConsent | None = None
 
@@ -123,10 +125,12 @@ class SpeakerProfiles:
                 and (member["role"] == "agent" or profile["owner_id"] == member["id"]), UNAVAILABLE, 404)
         return profile
 
-    def _source(self, db, owner, mid, ref):
+    def _source(self, db, owner, mid, ref, *, expected_attribution=None, expected_authorization=None):
         meeting, grant = self.speaker._owner_grant(db, owner, mid)
         row = self.speaker._edit_basis(db, owner, meeting, grant, [ref])[0]
-        require(row["state"] == "confirmed", "请先人工确认这段归属，再单独选择保留样本", 409)
+        require(row["state"]=="confirmed" and (expected_attribution is None or row["attribution_version"]==expected_attribution)
+                and (expected_authorization is None or grant["version"]==expected_authorization),
+                "当前归属已变更，请重新核对并确认后再保留样本",409)
         item = _get(db, "wb_segment", mid + ":" + ref.segment_id)
         epoch = meeting.get("capture_epochs",{}).get(row["epoch"],{})
         matches = [r for r in meeting.get("recordings",()) if r.get("epoch")==row["epoch"]
@@ -166,12 +170,14 @@ class SpeakerProfiles:
 
     def enroll(self, actor, item):
         expiry = item.consent.expires_at if item.consent else 0
-        require(item.selected and item.consent and "enroll" in item.consent.purposes
+        require(item.selected and item.consent and item.expected_attribution_version is not None
+                and item.expected_authorization_version is not None and "enroll" in item.consent.purposes
                 and self.now() < expiry <= self.now() + 365 * DAY, "需要逐人登记保留用途和有效授权", 409)
         mid = item.meeting_id
         with self.wb.store.transaction() as db:
             owner = self.member(db,actor,"owner")
-            basis = self._source(db,owner,mid,item.reference)
+            basis = self._source(db,owner,mid,item.reference,expected_attribution=item.expected_attribution_version,
+                                 expected_authorization=item.expected_authorization_version)
             project = owner["project_id"]
             for target in item.consent.match_meetings:
                 self.speaker._meeting(db, owner, target, "owner")
