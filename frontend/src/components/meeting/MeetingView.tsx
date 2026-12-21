@@ -1475,7 +1475,7 @@ export function MeetingView(props: MeetingViewProps) {
               )}
               {props.localApi && speakerReviewVersion !== undefined && (
                   <SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
-                    api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true}
+                    api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true} evidenceAvailable={snapshot.capabilities?.speaker_confirmed_evidence_review===true} ended={isEnded}
                     permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} />

@@ -8,7 +8,7 @@ export const actionLabels: Record<ReviewAction, string> = {
 export type ReviewItem = Ref & {
   state: 'anonymous' | 'confirmed' | 'multiple' | 'stale' | 'unavailable' | 'unresolved'
   attribution_version: number; display_name?: string; group?: string; manual_group?: string
-  source?: string; epoch?: string; basis_state?: string; review_required?: boolean
+  source?: string; epoch?: string; basis_state?: string; review_required?: boolean; evidence_link_version?:number
 }
 export type ReviewView = { state: 'off' | 'meeting_only'; authorization_version: number; items: ReviewItem[] }
 export type Preview = Omit<ReviewView, 'state'> & { preview_id: string; action: ReviewAction; display_name?: string | null }

@@ -1,4 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import { SpeakerPersonEvidence } from './SpeakerPersonEvidence'
 import { SpeakerEnrollment } from './SpeakerEnrollment'
 import { ApiError } from '../../lib/api'
 import { audioTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
@@ -8,7 +9,7 @@ import { actionLabels, identityText, isEditable, matchesRefs, toRef, validRefs,
   type Preview, type Ref, type ReviewAction, type ReviewView } from './speakerReviewModel'
 
 type Props = { api: LocalApi; meetingId: string; segments: TranscriptSegment[]; permissionCurrent: () => boolean
-  profilesAvailable?:boolean; canEnable: boolean; onInspect: (segment: TranscriptSegment) => void }
+  evidenceAvailable?:boolean; ended?:boolean; profilesAvailable?:boolean; canEnable: boolean; onInspect: (segment: TranscriptSegment) => void }
 const button = 'mac-btn-secondary !h-auto min-h-[28px] !px-2.5 py-1 text-xs'
 const pageSize = 12
 
@@ -50,7 +51,7 @@ export function SpeakerReview(props: Props) {
 }
 
 type PageProps = Props & { rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
-function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, older, newer }: PageProps) {
+function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, evidenceAvailable, ended, older, newer }: PageProps) {
   const [view, setView] = useState<ReviewView | null>(null)
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<string[]>([])
@@ -201,6 +202,7 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
               {audioTime(s.audio_start_ms)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {identityText(item)}
             </span>{s.text}</span>
           </label><button className={button} onClick={() => onInspect(s)}>查看原话</button>
+          {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
         </li>
       })}</ul>
       {rows.length > pageSize && <div className="flex flex-wrap items-center gap-2">

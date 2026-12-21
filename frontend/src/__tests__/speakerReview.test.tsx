@@ -209,3 +209,28 @@ it('does not enroll by naming; requires per-source separate local consent, expli
   expect(input).toHaveLength(1);expect(input[0]).toMatchObject({reference:a,expected_attribution_version:3,expected_authorization_version:4,
     expected_profile_version:0,consent:{purposes:['enroll'],match_meetings:[]}})
 })
+
+import { SpeakerPersonEvidence } from '../components/meeting/SpeakerPersonEvidence'
+const evidenceProps={meetingId:'m',grant:4,ended:true,current:()=>true,
+  item:{...item(a),state:'confirmed' as const,display_name:'合成乙',attribution_version:3,evidence_link_version:2},text:'本段合成原话'}
+const personChoice={person_id:'a'.repeat(32),meeting_id:'m',display_name:'合成乙',reference:a}
+const q={...personChoice,authorization_version:4,attribution_version:3,link_version:3,start_ms:0,end_ms:500,quote:'本段合成原话',classification:'quote_only'}
+it('never automatically resolves a name to a person, and explicitly binds only one local quote',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({state:'choose_person',choices:[personChoice,{...personChoice,person_id:'b'.repeat(32),reference:b}]})
+    .mockResolvedValueOnce({state:'linked',link_version:3}).mockResolvedValueOnce({state:'confirmed_quotes',quotes:[q]})
+  render(<SpeakerPersonEvidence {...evidenceProps} api={api as LocalApi}/>)
+  expect(api).not.toHaveBeenCalled();click('本机人物原话证据')
+  await screen.findByText(/同名不代表同一人/);expect(screen.getByRole('button',{name:'核对人物关联'})).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('将本段关联到'),{target:{value:personChoice.person_id}})
+  click('核对人物关联');expect(api).toHaveBeenCalledTimes(1);click('确认关联本段')
+  await screen.findByText(/仅本场人工关联的原话/)
+  expect(api.mock.calls[0][1].body).toEqual({exact_name:'合成乙'})
+  expect(api.mock.calls[1][1].body).toEqual({reference:a,expected_attribution_version:3,expected_authorization_version:4,expected_link_version:2,
+    create_person:false,person_id:personChoice.person_id,confirmed:true,classification:'quote_only'})
+})
+it('rejects an unexpected cross-meeting result and never requests historical or external evidence',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({state:'confirmed_quotes',quotes:[{...q,meeting_id:'another',quote:'不显示别场原话'}]})
+  render(<SpeakerPersonEvidence {...evidenceProps} api={api as LocalApi}/>);click('本机人物原话证据')
+  await screen.findByText(/版本、授权或原话已变/);expect(screen.queryByText(/不显示别场原话/)).toBeNull()
+  expect(api).toHaveBeenCalledTimes(1);expect(api.mock.calls[0][1].body).toEqual({exact_name:'合成乙'})
+})
