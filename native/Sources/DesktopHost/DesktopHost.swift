@@ -1151,7 +1151,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func restrictQAWebKit(in qa: SpeakerQAWorkspace) async throws {
         let source = #"""
-        [{"trigger":{"url-filter":"^(https?|wss?)://"},"action":{"type":"block"}},
+        [{"trigger":{"url-filter":"^http://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^https://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^ws://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^wss://"},"action":{"type":"block"}},
          {"trigger":{"url-filter":"^http://127[.]0[.]0[.]1:\#(port)/"},"action":{"type":"ignore-previous-rules"}}]
         """#
         let directory = qa.root.appendingPathComponent("tmp/rules",isDirectory:true)
