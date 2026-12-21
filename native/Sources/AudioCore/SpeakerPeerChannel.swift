@@ -3,32 +3,39 @@ import Foundation
 
 /// Issued only by the trusted host after matching independent consent. No
 /// ambient meeting or transcription lease is sufficient for this connection.
-struct SpeakerChannelScope: Equatable {
-    enum Purpose: String { case liveDiarization, authorizedReprocess, approvedEnrollment }
-    let grant: UUID
-    let project: UUID
-    let meeting: UUID
-    let epoch: UUID
-    let track: String
-    let purpose: Purpose
-    let authorizationVersion: UInt64
-    let allowedFrames: Range<UInt64>
-    let deadline: ContinuousClock.Instant
+public struct SpeakerChannelScope: Equatable {
+    public enum Purpose: String { case liveDiarization, authorizedReprocess, approvedEnrollment }
+    public let grant: UUID
+    public let project: UUID
+    public let meeting: UUID
+    public let epoch: UUID
+    public let track: String
+    public let purpose: Purpose
+    public let authorizationVersion: UInt64
+    public let allowedFrames: Range<UInt64>
+    public let deadline: ContinuousClock.Instant
+    public init(grant:UUID, project:UUID, meeting:UUID, epoch:UUID, track:String,
+                purpose:Purpose, authorizationVersion:UInt64,
+                allowedFrames:Range<UInt64>, deadline:ContinuousClock.Instant) {
+        self.grant = grant; self.project = project; self.meeting = meeting; self.epoch = epoch
+        self.track = track; self.purpose = purpose; self.authorizationVersion = authorizationVersion
+        self.allowedFrames = allowedFrames; self.deadline = deadline
+    }
 }
 
 /// Dedicated, bounded native channel. Owner calls this on the side-path serial
 /// executor (never the recording/control queue). No reconnect or implicit
 /// authentication on an old peer. A partially written frame cannot be reused.
-final class SpeakerPeerChannel {
-    enum Failure: Error { case wrongPeer, stale, invalidFrame, unavailable }
-    enum Sent { case written, dropped }
+public final class SpeakerPeerChannel {
+    public enum Failure: Error { case wrongPeer, stale, invalidFrame, unavailable }
+    public enum Sent { case written, dropped }
     private var fd: Int32
-    struct Receipt {
+    public struct Receipt {
         fileprivate let channel: UUID
-        let sequence: UInt64
-        let frames: Range<UInt64>
+        public let sequence: UInt64
+        public let frames: Range<UInt64>
         /// Missing or displaced frames since the last applied receipt.
-        let uncoveredSequences: Range<UInt64>?
+        public let uncoveredSequences: Range<UInt64>?
     }
     private var pending: (receipt: Receipt, bytes: Data)?
     private let scope: SpeakerChannelScope
@@ -46,7 +53,7 @@ final class SpeakerPeerChannel {
     /// Consumes ownedFD, including on failure. expectedPID must come from the
     /// host's live child Process or the parent's private control pipe, never a
     /// PID claimed by the connecting peer.
-    init(ownedFD: Int32, expectedPID: pid_t, scope: SpeakerChannelScope,
+    public init(ownedFD: Int32, expectedPID: pid_t, scope: SpeakerChannelScope,
          current: @escaping () -> SpeakerChannelScope?) throws {
         fd = ownedFD
         self.scope = scope
@@ -94,7 +101,7 @@ final class SpeakerPeerChannel {
     deinit { invalidate() }
     /// The host actively calls this on stop/withdrawal/session switch before
     /// a new worker starts. Buffered PCM/result bytes are no longer usable.
-    func invalidate() {
+    public func invalidate() {
         lock.lock()
         defer { lock.unlock() }
         expiry?.cancel()
@@ -115,7 +122,7 @@ final class SpeakerPeerChannel {
     /// Recheck at the instant a native result is applied. Caller must update
     /// the consent ledger and run this short commit under the same host-side
     /// serialization; an asynchronous consumer must not retain the payload.
-    func commit(_ receipt: Receipt, for expected: UUID, apply: (Data) throws -> Void) throws {
+    public func commit(_ receipt: Receipt, for expected: UUID, apply: (Data) throws -> Void) throws {
         lock.lock()
         defer { lock.unlock() }
         try validate(expected)
@@ -126,7 +133,7 @@ final class SpeakerPeerChannel {
         try apply(pending.bytes)
     }
 
-    func send(_ data: Data, sequence: UInt64, frames: Range<UInt64>, for expected: UUID) throws -> Sent {
+    public func send(_ data: Data, sequence: UInt64, frames: Range<UInt64>, for expected: UUID) throws -> Sent {
         lock.lock()
         defer { lock.unlock() }
         try validate(expected)
@@ -155,7 +162,7 @@ final class SpeakerPeerChannel {
 
     /// Read at most one complete frame per poll. All buffering is bounded and
     /// all frames are tied to a single authorization generation on both ends.
-    func receive(for expected: UUID) throws -> Receipt? {
+    public func receive(for expected: UUID) throws -> Receipt? {
         lock.lock()
         defer { lock.unlock() }
         try validate(expected)
