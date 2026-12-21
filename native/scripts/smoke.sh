@@ -21,3 +21,6 @@ swiftc -parse-as-library -swift-version 5 "$task_native_dir/Sources/AudioCore/Au
   "$task_native_dir/Sources/AudioCore/CaptureRecording.swift" "$task_native_dir/scripts/RecordingSmoke.swift" \
   -o "$task_native_dir/build/RecordingSmoke"
 "$task_native_dir/build/RecordingSmoke"
+
+# Speaker-memory foundations remain closed in the shipping capture process.
+/bin/zsh "$task_native_dir/scripts/test-speaker-native.sh"

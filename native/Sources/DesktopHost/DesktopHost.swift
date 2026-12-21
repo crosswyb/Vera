@@ -1189,6 +1189,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "updates": updates.payload,
             "meetingId": activeMeeting.map { $0 as Any } ?? NSNull(), "modelState": modelState,
             "qwenModel": qwenModelPayload,
+            // Product gates are not user preferences. This does not inspect any
+            // model, vault, consent, or meeting; never expose speaker identities.
+            "speakerMemory": ["protocolVersion": 1, "diarizationAvailable": false,
+                              "voiceProfilesAvailable": false, "reason": "validation_pending"] as [String: Any],
             "speechLiveProvider": speechLiveProvider, "speechFileProvider": speechFileProvider,
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),

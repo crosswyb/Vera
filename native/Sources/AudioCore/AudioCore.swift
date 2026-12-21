@@ -20,6 +20,7 @@ public final class AudioCore {
 
     private let makeSource: (AudioSourceKind, AudioConfig) -> any CapturedAudioSource
     private let makeSocket: ((URLRequest) -> any DashScopeSocket)?
+    private let makeSpeakerFeed: ((String, String, AudioSourceKind) -> SpeakerAudioFeed?)?
     private let requestMicrophoneAccess: () async -> Bool
 
     public convenience init() {
@@ -35,7 +36,9 @@ public final class AudioCore {
 
     init(makeSource: @escaping (AudioSourceKind, AudioConfig) -> any CapturedAudioSource,
          makeSocket: ((URLRequest) -> any DashScopeSocket)? = nil,
+         makeSpeakerFeed: ((String, String, AudioSourceKind) -> SpeakerAudioFeed?)? = nil,
          requestMicrophoneAccess: @escaping () async -> Bool = { await AVCaptureDevice.requestAccess(for: .audio) }) {
+        self.makeSpeakerFeed = makeSpeakerFeed
         self.requestMicrophoneAccess = requestMicrophoneAccess
         self.makeSource = makeSource
         self.makeSocket = makeSocket
@@ -72,6 +75,7 @@ public final class AudioCore {
                 let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
                                            source: makeSource(kind, requested),
                                            echoTracker: echoTracker,
+                                           speakerFeed: makeSpeakerFeed?(requested.meetingID, epoch, kind),
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
                                            onFailure: { [weak self] code, detail in
                     self?.failCapture(code: code, detail: detail)
@@ -182,6 +186,7 @@ private final class CaptureStream {
     private let epochStartNs: UInt64
     private let kind: AudioSourceKind
     private let echoTracker: EchoBleedTracker
+    private let speakerFeed: SpeakerAudioFeed?
     private let vad: AdaptiveSpeechVAD
     private let onEvent: (AudioEvent) -> Void
     private let onFailure: (String, String) -> Void
@@ -207,9 +212,10 @@ private final class CaptureStream {
     private let recording: CaptureRecording?
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
-         echoTracker: EchoBleedTracker,
+         echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
          onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
         self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind; self.source = source
+        self.speakerFeed = speakerFeed
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
@@ -283,8 +289,10 @@ private final class CaptureStream {
                     self.fail(code: "recording_failed", detail: "Local recording could not be written; capture stopped.")
                     break
                 }
+                let sampleStart = self.frames
                 self.observe(buffer)
                 let vadResult = self.vad.process(buffer)
+                var suspectedBleed = false
                 if self.kind == .system {
                     self.echoTracker.recordSystemPlayback(rms: vadResult.rms, timestampNs: nowNs)
                     self.recognition?.receive(buffer, voiced: vadResult.isSpeech)
@@ -293,8 +301,11 @@ private final class CaptureStream {
                         buffer, micRMS: vadResult.rms, noiseFloor: vadResult.noiseFloor,
                         vadSpeech: vadResult.isSpeech, timestampNs: nowNs
                     )
+                    suspectedBleed = filtered.suppressed
                     self.recognition?.receive(filtered.buffer, voiced: filtered.voiced)
                 }
+                self.speakerFeed?.offer(buffer, meetingID: self.config.meetingID, epoch: self.epoch,
+                                        source: self.kind, startFrame: sampleStart, suspectedBleed: suspectedBleed)
                 await Task.yield()
             }
         }
@@ -329,6 +340,7 @@ private final class CaptureStream {
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
     func halt(discardBuffered: Bool = false) {
+        speakerFeed?.invalidate()
         silenceWatchdog?.cancel()
         silenceWatchdog = nil
         if discardBuffered { inputTask?.cancel() }
