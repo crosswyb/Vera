@@ -2,6 +2,7 @@ import {SpeakerEpoch} from './SpeakerViewFence'
 import { useContext,useLayoutEffect, useRef, useState } from 'react'
 import { SpeakerMeetingScope } from './SpeakerMeetingScope'
 import { SpeakerPersonEvidence } from './SpeakerPersonEvidence'
+import { SpeakerMatchCheck } from './SpeakerMatchCheck'
 import { SpeakerEnrollment } from './SpeakerEnrollment'
 import { ApiError } from '../../lib/api'
 import { audioTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
@@ -11,7 +12,7 @@ import { actionLabels, identityText, isEditable, matchesRefs, toRef, validRefs,
   type Preview, type Ref, type ReviewAction, type ReviewView } from './speakerReviewModel'
 
 type Props = { api: LocalApi; meetingId: string; segments: TranscriptSegment[]; permissionCurrent: () => boolean
-  evidenceAvailable?:boolean; ended?:boolean; profilesAvailable?:boolean; canEnable: boolean; onInspect: (segment: TranscriptSegment) => void }
+  evidenceAvailable?:boolean; matchAvailable?:boolean; ended?:boolean; profilesAvailable?:boolean; canEnable: boolean; onInspect: (segment: TranscriptSegment) => void }
 const button = 'mac-btn-secondary !h-auto min-h-[28px] !px-2.5 py-1 text-xs'
 const pageSize = 12
 
@@ -21,7 +22,9 @@ export function SpeakerReview(props: Props) {
   const [open, setOpen] = useState(false)
   const [offset, setOffset] = useState(0)
   const [frozen, setFrozen] = useState<string[]>([])
-  function close() { setOpen(false); setOffset(0); setFrozen([]) }
+  const [receipt,note]=useState('')
+  const memory=useRef({scopeOpened:false,undo:null as null|{op:string;grant:number}})
+  function close() { setOpen(false); setOffset(0); setFrozen([]);note('');memory.current={scopeOpened:false,undo:null} }
   useLayoutEffect(() => {
     if (!open) return
     function hidden() { if (document.hidden) close() }
@@ -46,15 +49,16 @@ export function SpeakerReview(props: Props) {
       {open ? '收起发言人校对' : '校对本场发言人'}</button>
     {open && available.some(s => !frozenIds.has(s.segment_id)) &&
       <button className={button} onClick={useLatest}>载入新发言并重新选择</button>}
-    {open && props.permissionCurrent() && <ReviewPage {...props} rows={rows}
+    {open&&receipt&&<p role="status" className="text-xs text-[var(--muted)]">{receipt}</p>}
+    {open && props.permissionCurrent() && <ReviewPage {...props} rows={rows} memory={memory} note={note}
       key={JSON.stringify([props.meetingId,epoch,rows.map(toRef)])}
       older={end > 120 ? () => setOffset(n => n + 120) : undefined}
       newer={offset > 0 ? () => setOffset(n => Math.max(0, n - 120)) : undefined} />}
   </section>
 }
 
-type PageProps = Props & { rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
-function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, evidenceAvailable, ended, older, newer }: PageProps) {
+type PageProps = Props & { memory: {current:{scopeOpened:boolean;undo:null|{op:string;grant:number}}}; note:(value:string)=>void; rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
+function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, evidenceAvailable, matchAvailable, ended, older, newer, memory, note }: PageProps) {
   const [view, setView] = useState<ReviewView | null>(null)
   const [page, setPage] = useState(0)
   const [selected, setSelected] = useState<string[]>([])
@@ -111,6 +115,8 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
       result.items.map(i => [i.revision, i.attribution_version, i.state, i.group, i.manual_group])])
     if (seen.current && seen.current !== stamp) resetEdits()
     seen.current = stamp; setView(result)
+    if(memory.current.undo?.grant===result.authorization_version&&result.state==='meeting_only')setUndoId(memory.current.undo.op)
+    else memory.current.undo=null
     return result
   }
   async function refresh(signal: AbortSignal) { await read(signal) }
@@ -169,10 +175,11 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
           { preview_id: preview!.preview_id, operation_id: op }, signal)
       if (!currentRequest(signal)) return
       if (receipt.operation_id !== op || receipt.authorization_version !== view.authorization_version) throw new Error('stale receipt')
+      memory.current.undo=undo?null:{op,grant:receipt.authorization_version};note(undo?'已撤销本次标注。':'已保存所选原话的标注。')
       resetEdits()
       const result = await read(signal)
       if (!currentRequest(signal) || result?.state !== 'meeting_only' || result.authorization_version !== receipt.authorization_version) return
-      setUndoId(undo ? '' : op); setMessage(undo ? '已撤销本次标注。' : '已保存所选原话的标注。')
+      setUndoId(undo ? '' : op)
     })
   }
   const visible = rows.slice(page * pageSize, (page + 1) * pageSize)
@@ -205,6 +212,7 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
               {audioTime(s.audio_start_ms)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {identityText(item)}
             </span>{s.text}</span>
           </label><button className={button} onClick={() => onInspect(s)}>查看原话</button>
+          {matchAvailable&&ended&&item.state==='anonymous'&&isEditable(item)&&<SpeakerMatchCheck key={JSON.stringify([meetingId,item.segment_id,item.revision,view.authorization_version])} api={api} meetingId={meetingId} reference={toRef(item)} startMs={s.audio_start_ms??-1} endMs={s.audio_end_ms??-1} current={permissionCurrent}/>}
           {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version,item.evidence_link_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
         </li>
       })}</ul>
@@ -231,8 +239,9 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
         <ol className="my-1 max-h-32 overflow-y-auto">{chosen.map(s => <li key={s.segment_id} className="break-words">
           {intervalText(s)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {s.text}</li>)}</ol>
         <button className={button} onClick={() => change(false)}>确认更改这 {chosen.length} 段</button></div>}
-      {profilesAvailable && !ended && <SpeakerMeetingScope key={view.authorization_version} api={api} meetingId={meetingId} current={permissionCurrent}/>}
-      {profilesAvailable && <SpeakerEnrollment key={JSON.stringify([view.authorization_version, view.items.map(i=>[i.segment_id,i.revision,i.state,i.attribution_version])])} api={api} meetingId={meetingId} grant={view.authorization_version} current={permissionCurrent} sources={rows.flatMap((s,i)=>{const item=view.items[i];return item&&item.state==='confirmed'&&isEditable(item)?[{item,text:s.text}]:[]})}/>}
+      {matchAvailable&&!ended&&<p className="text-xs text-[var(--muted)]">隔离验收仅支持散会后的合成归档片段。不做实时识人，也不会把会中的授权延续到会后。</p>}
+      {profilesAvailable && !ended && <SpeakerMeetingScope key={view.authorization_version} resume={memory.current.scopeOpened} consulted={()=>{memory.current.scopeOpened=true}} api={api} meetingId={meetingId} current={permissionCurrent}/>}
+      {profilesAvailable && <SpeakerEnrollment matchSelections={matchAvailable===true} receipt={note} key={JSON.stringify([view.authorization_version, view.items.map(i=>[i.segment_id,i.revision,i.state,i.attribution_version])])} api={api} meetingId={meetingId} grant={view.authorization_version} current={permissionCurrent} sources={rows.flatMap((s,i)=>{const item=view.items[i];return item&&item.state==='confirmed'&&isEditable(item)?[{item,text:s.text}]:[]})}/>}
       {undoId && <button className={button} onClick={() => change(true)}>撤销上一次标注</button>}
     </fieldset>}
   </div>

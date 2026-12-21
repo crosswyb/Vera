@@ -3,11 +3,12 @@ import type {LocalApi} from './LocalMeetingMaterials'
 import {speakerToolsButton as btn} from '../settings/SpeakerProfileSettings'
 type Row={version:number;scope:'off'|'recorded'|'expired';available:false;may_enable:boolean}
 // The parent unmounts on owner, meeting, grant or visibility changes. No model is called by this form.
-export function SpeakerMeetingScope({api,meetingId,current}:{api:LocalApi;meetingId:string;current:()=>boolean}) {
+export function SpeakerMeetingScope({api,meetingId,current,resume,consulted}:{api:LocalApi;meetingId:string;current:()=>boolean;resume?:boolean;consulted?:()=>void}) {
   const [row,setRow]=useState<Row|null>(null),[mode,setMode]=useState<'on'|'off'|null>(null),[busy,setBusy]=useState(false)
   const [proof,setProof]=useState(''),[expires,setExpires]=useState(''),[message,say]=useState('')
   const pending=useRef<AbortController|null>(null),alive=useRef(true),scope=useRef(current);scope.current=current
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort()}},[])
+  useEffect(()=>{if(resume)void act(false)},[])
   const until=Math.floor(Date.parse(expires)/1000), now=Date.now()/1000
   const can=mode==='off'||mode==='on'&&row?.may_enable===true&&/^local-[A-Za-z0-9_-]{12,64}$/.test(proof)&&until>now&&until<=now+6*3600
   async function act(change:boolean) {
@@ -27,7 +28,7 @@ export function SpeakerMeetingScope({api,meetingId,current}:{api:LocalApi;meetin
     finally {window.clearTimeout(t);if(pending.current===c){pending.current=null;if(alive.current){setBusy(false);setProof('');setExpires('')}}}
   }
   return <section aria-label="本场使用声音档案" className="space-y-2 border-t border-[var(--line)] pt-2">
-    <button className={btn} disabled={busy} onClick={()=>void act(false)}>核对本场使用档案的授权</button>
+    <button className={btn} disabled={busy} onClick={()=>{consulted?.();void act(false)}}>核对本场使用档案的授权</button>
     {row&&current()&&<><p>本场比对授权：{{off:'未登记',expired:'已过期',recorded:'已登记'}[row.scope]}。当前不执行声音比对。</p>
       {!mode ? (row.scope==='recorded'?<button className={btn} onClick={()=>setMode('off')}>撤回本场授权…</button>:row.may_enable&&<button className={btn} onClick={()=>setMode('on')}>另行登记本场授权…</button>):<>
         {mode==='on'&&<><p>仅本场，至多六小时；需要覆盖所有可能参加比对者的同意依据。保留样本不等于准许这次使用。</p>

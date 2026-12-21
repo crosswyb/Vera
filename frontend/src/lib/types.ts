@@ -33,6 +33,7 @@ export interface CapabilitiesInfo {
   speaker_attribution_version?: number
   speaker_attribution_review?: boolean
   speaker_profiles_review?: boolean
+  speaker_match_review?: boolean
   speaker_confirmed_evidence_review?: boolean
   memory_learning_quality_trial?: boolean
   topics_enabled?: boolean
