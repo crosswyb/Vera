@@ -76,6 +76,10 @@ function describeReading(row:NamedStatus) {
 }
 export function SpeakerNamedReading(props:Scope & {canGenerate:boolean}) {
   const [confirm,setConfirm]=useState(false)
+  useLayoutEffect(()=>{const close=()=>setConfirm(false);const hidden=()=>{if(document.hidden)close()}
+    window.addEventListener('blur',close);document.addEventListener('visibilitychange',hidden)
+    return ()=>{window.removeEventListener('blur',close);document.removeEventListener('visibilitychange',hidden)}
+  },[])
   const {notice,busy,run}=useScopedOutput(props)
   const route='/live/v2/meetings/'+encodeURIComponent(props.meetingId)+'/speaker-attribution/named-reading'
   function send(write:boolean) {

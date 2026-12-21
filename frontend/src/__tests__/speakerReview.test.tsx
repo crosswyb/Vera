@@ -261,3 +261,12 @@ it('requires source-side consent for exactly one historical quote and does not s
   expect(api.mock.calls[1][1].body).toMatchObject({person_id:person,expected_version:2,enabled:true,confirmed:true,refs:[
     {...a,expected_authorization_version:3,expected_attribution_version:2,expected_link_version:7}]})
 })
+
+it('withdraws a local generation confirmation when the app loses focus',async()=>{
+  const api=vi.fn().mockResolvedValueOnce(view([]))
+  render(<SpeakerNamedReading api={api as LocalApi} meetingId="m" grantVersion={1} current={()=>true} canGenerate/>)
+  click('另生成已确认署名稿…');await screen.findByRole('button',{name:'确认生成本机实名稿'})
+  fireEvent(window,new Event('blur'))
+  expect(screen.queryByRole('button',{name:'确认生成本机实名稿'})).toBeNull()
+  expect(api).toHaveBeenCalledTimes(1)
+})

@@ -47,7 +47,8 @@ export function SpeakerPersonEvidence(p:Props) {
     if(r.state==='no_evidence'){report('本场没有已人工关联到这个称呼的原话。');return}
     if(r.state==='choose_person'&&Array.isArray(r.choices)&&r.choices.length>1&&r.choices.every(validChoice)){
       setPeople(r.choices);report('同名不代表同一人。请按原话来源选择，不会自动合并。');return}
-    if(r.state!=='confirmed_quotes'||!Array.isArray(r.quotes)||!r.quotes.length||!r.quotes.every(validQuote))throw Error('invalid')
+    if(r.state!=='confirmed_quotes'||!Array.isArray(r.quotes)||!r.quotes.length||!r.quotes.every(validQuote)||
+      'person_id' in filter && !r.quotes.every(q=>q.person_id===filter.person_id))throw Error('invalid')
     setQuotes(r.quotes);setPeople([...new Map(r.quotes.map(q=>[q.person_id,q])).values()])
     report('仅本场人工关联的原话；不据此推断责任人或截止日期。')
   }
