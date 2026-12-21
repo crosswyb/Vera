@@ -136,6 +136,11 @@ export interface MeetingPermissions {
   auto_search: boolean
 }
 
+export type TranscriptReading =
+  | { state: 'ready'; filename: string; version: number; segment_count: number }
+  | { state: 'pending' | 'empty' }
+  | { state: 'save_failed'; failure?: 'original' | 'html' }
+
 export interface BaseFileRecord {
   path?: string
   state?: string
@@ -289,6 +294,7 @@ export interface MeetingRecord {
   scene_gate?: SceneGateState | null
   claim_audit?: ClaimAuditSummary | null
   base_files?: Record<string, BaseFileRecord>
+  transcript_reading?: TranscriptReading
   capture?: CaptureStatusInfo
   speech_authorization?: SpeechAuthorizationInfo
   coordinator_error?: string | null

@@ -1,3 +1,4 @@
+import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { useState } from 'react'
@@ -326,6 +327,7 @@ export interface MeetingViewProps {
   onOpenFilePreview: (kind: 'transcript' | 'summary') => Promise<void>
   onCloseFilePreview: () => void
   onDownloadTranscript: () => Promise<void>
+  onTranscriptReading?: ReadingAction
   onRetryArchive: () => Promise<void>
   onRegenerateSummary: (regenerate: boolean) => Promise<void>
   onMergeAudio: () => Promise<void>
@@ -955,6 +957,10 @@ export function MeetingView(props: MeetingViewProps) {
                     </button>
                   )}
                 </>
+              )}
+              {isOwner && meeting.transcript_reading && props.onTranscriptReading && (
+                <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
+                  nativeAvailable={nativeAvailable} onAction={props.onTranscriptReading} compact />
               )}
               <button
                 type="button"
@@ -1743,6 +1749,7 @@ export function MeetingView(props: MeetingViewProps) {
               onOpenPreview={props.onOpenFilePreview}
               onClosePreview={props.onCloseFilePreview}
               onDownloadTranscript={props.onDownloadTranscript}
+              onTranscriptReading={props.onTranscriptReading}
               onRetryArchive={props.onRetryArchive}
               onRegenerateSummary={props.onRegenerateSummary}
               onMergeAudio={props.onMergeAudio}

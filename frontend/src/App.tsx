@@ -82,6 +82,7 @@ import type {
   HomeResponse,
   LayoutPreference,
   MeetingRecord,
+  TranscriptReading,
   MeetingSearchResult,
   MeetingSnapshot,
   MeetingTabKey,
@@ -2816,6 +2817,37 @@ export function App() {
                   )
                 } catch (err) {
                   notify(err instanceof Error ? err.message : '导出转写失败')
+                }
+              }}
+              onTranscriptReading={async (action, expectedName) => {
+                const mid = activeMeetingId
+                const authGeneration = authGenRef.current
+                const isCurrent = () => activeMeetingIdRef.current === mid &&
+                  routeRef.current === 'meeting' && authGenRef.current === authGeneration
+                if (!mid || !isCurrent()) return
+                const path = `/live/v2/meetings/${encodeURIComponent(mid)}/transcript-reading`
+                try {
+                  if (action === 'retry') {
+                    const result = await api<TranscriptReading>(`${path}/retry`, { method: 'POST', body: {}, isCurrent })
+                    if (!isCurrent()) return
+                    if (result.state === 'save_failed') notify('阅读版仍未保存，请检查本机会议文件夹。')
+                    else if (result.state === 'ready') notify('已保存转写阅读版。')
+                    await loadSnapshot(mid, false)
+                    return
+                  }
+                  const result = await api<TranscriptReading>(path, { fresh: true, isCurrent })
+                  if (!isCurrent()) return
+                  if (result.state !== 'ready' || result.filename !== expectedName) {
+                    await loadSnapshot(mid, false)
+                    if (isCurrent()) notify('阅读版已更新，请再打开一次。')
+                    return
+                  }
+                  postNative({ action: 'openOutput', meetingId: mid })
+                } catch (error) {
+                  if (!isCurrent()) return
+                  notify(error instanceof Error ? error.message : '无法读取阅读版。')
+                  if (error instanceof ApiError && error.details.code === 'reading_file_changed') return 'file_changed'
+                  await loadSnapshot(mid, false)
                 }
               }}
               onRetryArchive={async () => {

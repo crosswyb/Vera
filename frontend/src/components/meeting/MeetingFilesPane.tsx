@@ -1,3 +1,4 @@
+import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { LocalMeetingMaterials, type LocalApi } from './LocalMeetingMaterials'
 import { useState } from 'react'
 import {
@@ -38,6 +39,7 @@ export interface MeetingFilesPaneProps {
   onOpenPreview: (kind: 'transcript' | 'summary') => Promise<void>
   onClosePreview: () => void
   onDownloadTranscript: () => Promise<void>
+  onTranscriptReading?: ReadingAction
   onRetryArchive: () => Promise<void>
   onRegenerateSummary: (regenerate: boolean) => Promise<void>
   onMergeAudio: () => Promise<void>
@@ -64,6 +66,7 @@ export function MeetingFilesPane({
   onOpenPreview,
   onClosePreview,
   onDownloadTranscript,
+  onTranscriptReading,
   onRetryArchive,
   onRegenerateSummary,
   onMergeAudio,
@@ -234,8 +237,12 @@ export function MeetingFilesPane({
             </div>
             <span className="text-[11.5px] text-[var(--muted)]">Markdown</span>
           </div>
+          {isOwner && meeting.transcript_reading && onTranscriptReading && (
+            <TranscriptReadingActions key={meeting.id} reading={meeting.transcript_reading}
+              nativeAvailable={nativeAvailable} onAction={onTranscriptReading} />
+          )}
           <p className="text-[12.5px] text-[var(--muted)]">
-            包含时间戳、音源标记及所有已保存的原话更正。
+            原始转写含时间戳、音源标记及已保存的原话更正。
           </p>
           <div className="flex flex-wrap gap-2 pt-1">
             <button

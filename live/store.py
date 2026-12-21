@@ -112,6 +112,7 @@ class LiveStore:
                 existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
                 expected_indexes = {
                     "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
+                    "idx_records_reading_due",
                     "idx_events_non_interim", "idx_records_seg_disputed",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
@@ -119,6 +120,9 @@ class LiveStore:
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_records_reading_due
+                    ON records(json_extract(data, '$.transcript_reading.not_before'), id)
+                    WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
                 self._init_derived_schema(db)

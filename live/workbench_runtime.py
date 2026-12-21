@@ -1520,6 +1520,7 @@ class WorkbenchRuntime:
         self.refiner_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="wb-asr-refiner")
         self.audio_job = None
         self.next_audio_check = 0
+        self.next_reading_check = 0
         self.research_jobs = set()
         self.coordinator_job = None
         self.background_coordinator_job = None
@@ -1618,7 +1619,12 @@ class WorkbenchRuntime:
         with self.services_lock:
             busy = self._tick()
         learned = self._tick_learning()
-        return bool(busy or learned)
+        reading = False
+        now = time.monotonic()
+        if not self.stop_event.is_set() and now >= self.next_reading_check:
+            self.next_reading_check = now + 1
+            reading = self.wb.publish_due_transcript_readings()
+        return bool(busy or learned or reading)
 
     def _recipient_for(self, service, *, readonly=False):
         # Callers hold the provider lock. Match both the actual client and the

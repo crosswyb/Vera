@@ -13,6 +13,7 @@ from live.artifact_writer import digest
 from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
+from live.transcript_reading_archive import TranscriptReadingArchive
 from live.store import LiveError, encode, require, uid
 from live import summary_revision_export as rev_export
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
@@ -488,7 +489,7 @@ def _related_previews(meeting, version, point, revision, text, points, records, 
     return previews
 
 
-class MeetingArchive(RecordingArchive):
+class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
     def _summary_event(self, db, meeting, stage):
         if os.environ.get("VERA_DISABLE_SUMMARY_DIAGNOSTICS") == "1":
             return
@@ -1039,6 +1040,13 @@ class MeetingArchive(RecordingArchive):
                 if self.store.sync_dirty_segment_fts(db):
                     self.store.optimize_segment_fts(db)
                 self.business_memory.schedule(db, m)
+        reading = m.get("transcript_reading") or {}
+        if reading.get("state") == "pending" and time.time() > reading["not_before"]:
+            self.publish_transcript_reading(mid)
+            with self.store.read_transaction() as db:
+                fresh = self._read_reading_meeting(db, mid)
+                if fresh is not None:
+                    m = self._hydrate_meeting_summary(db, fresh)
         self.publish_index(mid)
         self._notify_work()
         return m

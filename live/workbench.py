@@ -41,6 +41,8 @@ from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
+from live.transcript_reading_archive import (LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
+    enroll_reading, invalidate_reading, public_reading)
 from live.store import LiveError, encode, require, uid
 from live.transcript_revision import compare_transcripts
 from live.workbench_contracts import AudioEvent, MeetingPermissions
@@ -479,6 +481,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     @staticmethod
     def _redact_meeting_for_role(meeting, role):
         row = dict(meeting)
+        row.pop("transcript_reading", None)
+        if role == "owner" and (reading := public_reading(meeting)):
+            row["transcript_reading"] = reading
         if role != "owner":
             if isinstance(row.get("permissions"), dict):
                 row["permissions"] = {k: v for k, v in row["permissions"].items()
@@ -726,6 +731,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 summary.setdefault("visible_title", m["title"])
             if summary.get("state") in {"pending", "running"}:
                 self._end_attempt(db, m, "failed", "context_changed")
+            if m["title"] != title:
+                invalidate_reading(m)
             m.update(title=title, renamed_at=time.time())
             if summary.get("error") == "context_changed" and not (summary.get("has_result") or summary.get("result")):
                 from live.meeting_archive import final_segments, render_summary
@@ -735,7 +742,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             self._save(db, m)
         # Keep the directory stable: recordings and in-flight tasks own its path.
         self.publish_index(mid)
-        return m
+        self._notify_work()
+        return self._redact_meeting_for_role(m, "owner")
 
     def _deletion_directory(self, db, meeting):
         relative = meeting.get("directory", "")
@@ -1372,6 +1380,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # after EOF, and the owner can still add or clarify questions.
             m["capture"] = {"status": value.state, "source": "file", "updated_at": time.time()}
             self._event(db, m, "import." + value.state, {})
+            if value.state == "completed":
+                enroll_reading(m, "import")
             self._save(db, m)
         transcript = self.transcript(principal, mid)
         suffix = f"-r{attempt}" if attempt else ""
@@ -1517,6 +1527,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         }
         meeting["transcript_revision_epoch"] = meeting.get("transcript_revision_epoch", 0) + 1
         meeting["transcript_archive_pending"] = True
+        invalidate_reading(meeting)
         self._invalidate_summary(db, meeting)
         self._invalidate_claim_audit(db, meeting)
         if transcript := meeting.get("base_files", {}).get("transcript"):
@@ -1862,8 +1873,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             is_transcript = value.type.startswith("transcript.")
             require(m["state"] in {"active", "ended"}, "会议数据已到期，不再接收内容", 409)
             if m["state"] == "ended":
-                require((is_transcript and value.type != "transcript.interim" and time.time() - m["ended_at"] <= 5)
-                        or (value.type == "audio.recording" and time.time() - m["ended_at"] <= 15),
+                require((is_transcript and value.type != "transcript.interim"
+                         and time.time() - m["ended_at"] <= LIVE_TRANSCRIPT_TAIL_SECONDS)
+                        or (value.type == "audio.recording"
+                            and time.time() - m["ended_at"] <= LIVE_RECORDING_TAIL_SECONDS),
                         "会议已经结束", 409)
             if is_transcript:
                 sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
@@ -2029,6 +2042,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
             event = self.store._append(db, m, source, value.type, principal["id"], data,
                                              is_transcript and value.type != "transcript.interim")
+            if (value.type == "transcript.final" and
+                    (previous_segment is None or previous_segment["type"] == "transcript.interim")):
+                invalidate_reading(m)
+            if value.type == "audio.recording" and m["state"] == "ended":
+                invalidate_reading(m)
             self._save(db, m)
             if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
                 new_revs = {sid: segment["revision"]}
@@ -2061,6 +2079,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
                     refresh_index = bool(staled) or value.type != "transcript.retracted"
                 self._save(db, m)
+            if is_transcript and value.type != "transcript.interim" and m.get("transcript_reading"):
+                refresh_index = True  # Stop indexing the previous copy as current during refresh.
         if refresh_index or value.type == "audio.recording":
             self.publish_index(mid)
         if is_transcript and value.type != "transcript.interim" and m["state"] == "ended":
@@ -2399,6 +2419,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.pop("coordinator_retry", None)
                 self._clear_ephemeral_level(mid)
                 m.update(state="ended", ended_at=time.time(), capture={"status": "stopped"})
+                enroll_reading(m, "live")
                 self._schedule_merged_audio_if_needed(m)
             else:
                 paused = action == "pause_research"
@@ -3237,6 +3258,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lines += [f"- [{label} · {recording['source']}]({quote(recording['path'].split('/')[-1])}) · {recording['state']}"]
                 if recording.get('raw_path') and recording.get('keep_original_caf'):
                     lines += [f"- [原始 CAF · {recording['source']}]({quote(Path(recording['raw_path']).name)})"]
+            if (reading := public_reading(m)) and reading["state"] == "ready":
+                lines += [f"- [转写阅读版（HTML，本次当前稿）]({quote(reading['filename'])})"]
             for kind, label in (("transcript", "全量转录"), ("summary", "会议纪要")):
                 base = m.get("base_files", {}).get(kind)
                 if (kind == "summary" and base and base["state"] == "save_failed"

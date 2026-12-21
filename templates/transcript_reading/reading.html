@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-${style_hash}'; script-src 'sha256-${script_hash}'; connect-src 'none'; base-uri 'none'; form-action 'none'">
+<title>${title} · Vera 转写阅读版</title>
+<style>${style}</style></head><body>
+<main><article aria-labelledby="document-title"><header class="mast">
+<p class="kicker">Vera · 转写阅读版</p>
+<h1 id="document-title">${title}</h1>
+<p class="meta">${date_html}第 ${version} 版 · 共 ${count} 段</p>
+<div class="intro"><p>按记录顺序整理，不代表精确发言时间。空行只用于阅读，不划分说话人或主题。</p><p>阅读版未脱敏，转发前请核对。</p>${coverage_note}</div>
+${navigation}</header>
+<div class="find-panel" id="find-panel" role="search" aria-label="本文搜索" hidden>
+  <div class="find-top">
+    <div class="find-field">
+      <label for="find-text">搜全文</label>
+      <input id="find-text" type="text" placeholder="查找文字或数字" autocomplete="off"
+             spellcheck="false" aria-describedby="find-status" title="按字面查找，不跨段">
+    </div>
+    <div class="find-actions">
+      <button id="find-previous" type="button" title="上一个匹配 · Shift+回车" disabled>上一处</button>
+      <button id="find-next" type="button" title="下一个匹配 · 回车" disabled>下一处</button>
+      <button id="find-clear" type="button" title="清除搜索" disabled>清除</button>
+    </div>
+  </div>
+  <output class="find-status" id="find-status" role="status" aria-live="polite" aria-atomic="true">查找正文、补充内容和显示的时间。</output>
+</div>
+${article}
+</article></main>
+<script>${script}</script>
+</body></html>
