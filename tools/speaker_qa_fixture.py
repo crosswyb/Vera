@@ -158,18 +158,22 @@ def restrict_qa_process(state, *, seed_output=None):
     subprocess.Popen = local_children_only
 
 
-def private_vault_token(command):
+def private_vault_handshake(command):
     if command != "serve" or sys.stdin.isatty():
-        return ""
-    raw = sys.stdin.buffer.read(45)
+        return "", False
+    # Only the exact QA native package can pass the explicit optional second
+    # line. A vault-only run never activates matching, and an absent/oversize
+    # message cannot silently opt into the broader laboratory route.
+    raw = sys.stdin.buffer.read(57)
     if not raw:
-        return ""
-    if not re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", raw):
+        return "", False
+    parsed = re.fullmatch(rb"([A-Za-z0-9_-]{43})\n(match-qa-v1\n)?", raw)
+    if parsed is None:
         fail("invalid private vault handshake")
-    return raw[:-1].decode("ascii")
+    return parsed.group(1).decode("ascii"), bool(parsed.group(2))
 
 
-def configure_app(state, output, vault_token=""):
+def configure_app(state, output, vault_token="", *, match_qa=False):
     import live_api
     original = live_api.create_app
     speaker_test_token = secrets.token_urlsafe(32)
@@ -186,6 +190,7 @@ def configure_app(state, output, vault_token=""):
         extra = {**(config or {}), "WORKBENCH_ROOT": output, "WORKBENCH_SETTINGS_PATH": None,
                  "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
                  "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token, "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": vault_token,
+                 "WORKBENCH_SPEAKER_MATCH_QA_TEST": bool(match_qa and vault_token),
                  "WORKBENCH_SPEAKER_AUTHORITY_ROOT": authority_root, "WORKBENCH_SPEAKER_BACKUP_ROOT": root,
                  "WORKBENCH_SPEAKER_READING_ROOT": reading_root,
                  "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
@@ -316,9 +321,9 @@ def main():
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
-    vault_token = private_vault_token(command)
+    vault_token, match_qa = private_vault_handshake(command)
     restrict_qa_process(state, seed_output=output if command == "fixture" else None)
-    qa_app, speaker_token = configure_app(state, output, vault_token)
+    qa_app, speaker_token = configure_app(state, output, vault_token, match_qa=match_qa)
     if command in {"init", "serve"}:
         workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
         return
