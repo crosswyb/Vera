@@ -164,3 +164,25 @@ it('does not load an unknown path, stale response or withdrawn reading',async()=
   await waitFor(()=>expect(finish).toBeTypeOf('function'));fireEvent(window,new Event('blur'));await act(async()=>finish(namedDoc))
   expect(screen.queryByText('合成甲')).toBeNull();expect(screen.queryByRole('article')).toBeNull()
 })
+
+import { SpeakerProfileSettings } from '../components/settings/SpeakerProfileSettings'
+const profile={profile_id:'a'.repeat(32),version:7,state:'available',matching_available:false,samples:{waiting_vault:1,prepared:0,active:0,cleanup_pending:0,removed:0}}
+it('separates waiting for native storage from usable matching and explicitly confirms forgetting',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({voice_matching:'not_validated',profiles:[profile]})
+    .mockResolvedValueOnce({}).mockResolvedValueOnce({voice_matching:'not_validated',profiles:[{...profile,state:'forgotten',version:8,samples:{...profile.samples,waiting_vault:0,cleanup_pending:1}}]})
+  render(<SpeakerProfileSettings api={api as LocalApi} current={()=>true}/>)
+  expect(api).not.toHaveBeenCalled();click('查看本机档案状态');await screen.findByText(/待原生保管 1/)
+  click('忘记声音');expect(api).toHaveBeenCalledTimes(1);click('确认忘记声音')
+  await screen.findByText(/待清理 1/);expect(api.mock.calls[1][1].body).toEqual({action:'forget_voice',expected_profile_version:7})
+  expect(screen.queryByRole('button',{name:'恢复档案'})).toBeNull()
+})
+it('does not use an inconsistent profile list or restore settings after loss of scope',async()=>{
+  let finish!:(r:unknown)=>void
+  const api=vi.fn().mockResolvedValueOnce({voice_matching:'not_validated',profiles:[{...profile,matching_available:true}]})
+    .mockImplementationOnce(()=>new Promise(r=>{finish=r}))
+  render(<SpeakerProfileSettings api={api as LocalApi} current={()=>true}/>)
+  click('查看本机档案状态');await screen.findByText(/未能核对档案/)
+  click('查看本机档案状态');await waitFor(()=>expect(finish).toBeTypeOf('function'))
+  fireEvent(window,new Event('blur')); await act(async()=>finish({voice_matching:'not_validated',profiles:[profile]}))
+  expect(screen.queryByText(/本机档案 aaaaaaaa/)).toBeNull()
+})

@@ -184,7 +184,7 @@ function parseHash(raw: string): ParsedHash {
   }
   if (head === 'settings') {
     const sub = parts[1] as SettingsTabKey | undefined
-    const valid: SettingsTabKey[] = ['start', 'audio', 'ai', 'memory', 'output', 'feishu', 'general']
+    const valid: SettingsTabKey[] = ['start', 'audio', 'ai', 'memory', 'speaker', 'output', 'feishu', 'general']
     return {
       route: 'settings',
       meetingId: '',
@@ -2996,6 +2996,7 @@ export function App() {
           {route === 'settings' && (
             <SettingsView
               api={api}
+              speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
               activeTab={settingsTab}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}

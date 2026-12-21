@@ -1,5 +1,5 @@
 export type RouteKind = 'meetings' | 'materials' | 'meeting' | 'vera' | 'guide' | 'settings'
-export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'output' | 'feishu' | 'general'
+export type SettingsTabKey = 'start' | 'audio' | 'ai' | 'memory' | 'speaker' | 'output' | 'feishu' | 'general'
 export type MeetingTabKey = 'transcript' | 'summary' | 'questions' | 'files'
 export type DetailTabKey = 'answer' | 'sources' | 'document'
 export type ThemePreference = 'system' | 'light' | 'dark'
@@ -32,6 +32,8 @@ export interface CapabilitiesInfo {
   business_memory?: boolean
   speaker_attribution_version?: number
   speaker_attribution_review?: boolean
+  speaker_profiles_review?: boolean
+  speaker_confirmed_evidence_review?: boolean
   memory_learning_quality_trial?: boolean
   topics_enabled?: boolean
   topic_ask_enabled?: boolean
