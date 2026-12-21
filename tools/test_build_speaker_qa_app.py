@@ -70,4 +70,10 @@ class QARootTests(unittest.TestCase):
         with self.assertRaises(ValueError): check_root(root)
 
 
+    def test_fixture_directory_regex_matches_builder_and_rejects_underscores(self):
+        import speaker_qa_fixture
+        self.assertIsNotNone(speaker_qa_fixture.RUN_DIR.fullmatch("vera-speaker-app-qa-abcde12345"))
+        self.assertIsNone(speaker_qa_fixture.RUN_DIR.fullmatch("vera-speaker-app-qa-bad_name"))
+
+
 if __name__=="__main__": unittest.main()

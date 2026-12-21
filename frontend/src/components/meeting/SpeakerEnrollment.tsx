@@ -8,6 +8,7 @@ type Props={api:LocalApi;meetingId:string;grant:number;current:()=>boolean;sourc
 type Draft={target:string;targetMeeting?:string;liveTarget?:string;proof:string;expires:string;environment:'desk'|'room'|'remote'}
 type Profile={display_name?:string|null;source_meeting_count?:number;profile_id:string;state:string;version:number;matching_available:boolean}
 const results:Record<string,string>={waiting_vault:'已登记，待本机保管',not_selected:'未选，不保留',unavailable:'无可用授权',needs_review:'依据已变或未满足条件，请重新核对',not_completed:'未完成，请检查原话及同意依据'}
+const envLabels:Record<Draft['environment'],string>={desk:'桌前',room:'会议室',remote:'远程'}
 const empty=():Draft=>({target:'',proof:'',expires:'',environment:'desk'})
 export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,matchSelections,liveSelections}:Props) {
   const [open,start]=useState(false),[profiles,setProfiles]=useState<Profile[]>([])
@@ -26,7 +27,8 @@ export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,m
   const chosen=sources.filter(s=>rows[s.item.segment_id])
   const expiry=(d:Draft)=>Math.floor(Date.parse(d.expires)/1000)
   const can=chosen.length>0&&chosen.length<=12&&chosen.every(s=>{const d=rows[s.item.segment_id],t=expiry(d),now=Date.now()/1000
-    return (d.target==='new'||profiles.some(p=>p.profile_id===d.target))&&/^local-[A-Za-z0-9_-]{12,64}$/.test(d.proof)&&t>now&&t<=now+365*86400})
+    const comparing=Boolean(d.liveTarget||d.targetMeeting)
+    return (!comparing||d.environment==='room')&&(d.target==='new'||profiles.some(p=>p.profile_id===d.target))&&/^local-[A-Za-z0-9_-]{12,64}$/.test(d.proof)&&t>now&&t<=now+365*86400})
   async function loadTargets(realTime=false){
     const assign=realTime?setLiveTargets:setTargets
     if(!(realTime?liveSelections:matchSelections)||pending.current||!scope.current()||document.hidden)return
@@ -90,10 +92,11 @@ export function SpeakerEnrollment({api,meetingId,grant,current,sources,receipt,m
                 <option value="">不允许比对，只保管</option>{targets.map(t=><option key={t.meeting_id} value={t.meeting_id}>{t.title}</option>)}</select></label>:<p>没有可单独授权的会议。仍可只保管。</p>}
               <p className="text-xs text-[var(--muted)]">仅选中的样本、仅选中的目标会议；目标会议须另行确认具体归档区间；不准许实时比对。</p></div>}
             {liveSelections&&<div>{!liveTargets?<button className={btn} type="button" disabled={busy} onClick={()=>void loadTargets(true)}>查看已开启实时授权的合成会议</button>:liveTargets.length?<label>允许此样本在指定会中实时比对 <select value={d.liveTarget||''} onChange={e=>change(id,{liveTarget:e.target.value||undefined,targetMeeting:undefined})}><option value="">不授权实时比对</option>{liveTargets.map(t=><option value={t.meeting_id} key={t.meeting_id}>{t.title}</option>)}</select></label>:<p>没有已开启实时授权的目标会。先在目标会授权，再回到这里明确选择。</p>}<p>仅所选样本、仅指定会议；不用于会后归档。每次登记只选一种比对用途。</p></div>}
-            <label>录音环境 <select value={d.environment} onChange={e=>change(id,{environment:e.target.value as Draft['environment']})}><option value="desk">桌前</option><option value="room">会议室</option><option value="remote">远程</option></select></label></div>}
+            <label>录音环境 <select value={d.environment} onChange={e=>change(id,{environment:e.target.value as Draft['environment']})}><option value="desk">桌前</option><option value="room">会议室</option><option value="remote">远程</option></select></label>
+            {(d.liveTarget||d.targetMeeting)&&d.environment!=='room'&&<p role="status" className="w-full text-[var(--accent)]">合成比对仅支持「会议室」录音环境；请改选「会议室」，或取消比对只保管。</p>}</div>}
         </fieldset>})}
       {preview ? <div className="space-y-1"><strong>请核对以下 {chosen.length} 项的保管与比对范围；不自动识人</strong>
-        {chosen.map(({item})=><p key={item.segment_id}>{item.display_name} · {rows[item.segment_id].target==='new'?'新档案':profileLabel(rows[item.segment_id].target)} · {rows[item.segment_id].liveTarget?'另准会中实时：'+(liveTargets?.find(t=>t.meeting_id===rows[item.segment_id].liveTarget)?.title||'需重核'):rows[item.segment_id].targetMeeting?'另准会后归档：'+(targets?.find(x=>x.meeting_id===rows[item.segment_id].targetMeeting)?.title||'需重新核对'):'只保管，不比对'} · 至 {rows[item.segment_id].expires.replace('T',' ')}</p>)}
+        {chosen.map(({item})=><p key={item.segment_id}>{item.display_name} · {rows[item.segment_id].target==='new'?'新档案':profileLabel(rows[item.segment_id].target)} · {rows[item.segment_id].liveTarget?'另准会中实时：'+(liveTargets?.find(t=>t.meeting_id===rows[item.segment_id].liveTarget)?.title||'需重核'):rows[item.segment_id].targetMeeting?'另准会后归档：'+(targets?.find(x=>x.meeting_id===rows[item.segment_id].targetMeeting)?.title||'需重新核对'):'只保管，不比对'} · 环境：{envLabels[rows[item.segment_id].environment]} · 至 {rows[item.segment_id].expires.replace('T',' ')}</p>)}
         <button className={btn} disabled={!can||busy} onClick={()=>void perform(true)}>{chosen.some(x=>(rows[x.item.segment_id]?.targetMeeting||rows[x.item.segment_id]?.liveTarget))?'确认所选样本及指定会议权限':'确认仅保管所选样本'}</button></div>:
         <button className={btn} disabled={!can||busy} onClick={()=>setPreview(true)}>核对所选保管范围</button>}
       <button className={btn} disabled={busy} onClick={()=>{start(false);setRows({});setPreview(false)}}>取消保管登记</button></>}

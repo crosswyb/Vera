@@ -44,9 +44,10 @@ final class SpeakerVaultLabBridge {
         let lease: String
         let source: Source?
         let physicalVersion: UInt64?
+        let modelGeneration: String?
         private enum CodingKeys: String, CodingKey {
             case sampleID = "sample_id", profileID = "profile_id", sampleVersion = "sample_version", purpose, lease, source
-            case physicalVersion = "physical_version"
+            case physicalVersion = "physical_version", modelGeneration = "model_generation"
         }
     }
     struct Pending: Decodable, Hashable {
@@ -55,9 +56,10 @@ final class SpeakerVaultLabBridge {
         let sampleVersion: UInt64
         let purpose: Purpose
         let physicalVersion: UInt64?
+        let modelGeneration: String?
         private enum CodingKeys: String, CodingKey {
             case sampleID = "sample_id", profileID = "profile_id", sampleVersion = "sample_version", purpose
-            case physicalVersion = "physical_version"
+            case physicalVersion = "physical_version", modelGeneration = "model_generation"
         }
     }
     struct Queue: Decodable {
@@ -83,6 +85,7 @@ final class SpeakerVaultLabBridge {
         let sampleVersion: UInt64
         let lease: String
         let outcome: Outcome
+        let modelGeneration: String?
     }
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session:URLSession, task:URLSessionTask, willPerformHTTPRedirection response:HTTPURLResponse,
@@ -168,8 +171,9 @@ final class SpeakerVaultLabBridge {
               purpose == .store ? response.source?.valid == true : response.source == nil else { throw Failure.invalid }
         return response
     }
-    func send(_ outcome:Outcome,lease:Lease) async throws -> Receipt {
-        let response:Receipt = try await request(Response(sampleVersion:lease.sampleVersion,lease:lease.lease,outcome:outcome),
+    func send(_ outcome:Outcome,lease:Lease,modelGeneration:UUID? = nil) async throws -> Receipt {
+        let response:Receipt = try await request(Response(sampleVersion:lease.sampleVersion,lease:lease.lease,
+                                                          outcome:outcome,modelGeneration:modelGeneration?.uuidString),
                                                  sample:lease.sampleID,path:"receipt")
         guard response.sampleVersion == lease.sampleVersion else { throw Failure.invalid }
         return response
@@ -218,10 +222,10 @@ final class SpeakerVaultLabBridge {
             let vector = (0..<32).map { index in Float(index)/32.0 - 0.5 }
             try vector.withUnsafeBytes { try vault.stage(Data($0),as:sampleRef) }
         }
-        let prepared = try await send(.prepared,lease:lease)
+        let prepared = try await send(.prepared,lease:lease,modelGeneration:model)
         guard prepared.state == "prepared" else { throw Failure.invalid }
         try vault.verifyPublishedStage(sampleRef)
-        let activated = try await send(.activated,lease:lease)
+        let activated = try await send(.activated,lease:lease,modelGeneration:model)
         guard activated.state == "active" else { throw Failure.invalid }
         localActive = true
         vault.invalidate()

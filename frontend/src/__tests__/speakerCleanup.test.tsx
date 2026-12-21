@@ -27,3 +27,32 @@ it('checkpoint failure does not enable an operation or attest deletion',async()=
  fireEvent.click(screen.getByRole('button',{name:'查看本机发言人资料清理状态'}));expect(await screen.findByText(/不要据此认定资料已经移除/)).toBeVisible()
  expect(screen.queryByRole('button',{name:'重试本机待办…'})).toBeNull()
 })
+it('supports double-confirmed per-profile forget and per-sample revoke without leaking opaque ids',async()=>{
+ const pid='11'.repeat(16),sid='22'.repeat(16)
+ const calls:string[]=[]
+ const api=vi.fn(async(p:string)=>{
+  calls.push(p)
+  if(p.endsWith('/forget'))return {state:'cleanup_pending',version:2,pending_samples:1}
+  if(p.endsWith('/revoke'))return {state:'cleanup_pending',version:2}
+  return {state:'available_for_revocation',pending_readings:0,
+   profiles:[{id:pid,version:1}],
+   samples:[{id:sid,version:1,state:'active'}]}
+ })
+ render(<SpeakerCleanup api={api as never} current={()=>true}/>)
+ fireEvent.click(screen.getByRole('button',{name:'查看本机发言人资料清理状态'}))
+ expect(await screen.findByText(/已登记声音档案 #1/)).toBeVisible()
+ expect(screen.getByText(/声音样本 #1 · 已保管/)).toBeVisible()
+ expect(document.body.textContent).not.toContain(pid)
+ expect(document.body.textContent).not.toContain(sid)
+ fireEvent.click(screen.getByRole('button',{name:'撤回样本 #1…'}))
+ expect(calls.filter(p=>p.endsWith('/revoke'))).toHaveLength(0)
+ fireEvent.click(screen.getByRole('button',{name:'确认撤回样本 #1'}))
+ expect(await screen.findByText(/已撤回样本 #1/)).toBeVisible()
+ expect(api).toHaveBeenCalledWith('/live/v2/speaker-cleanup/samples/'+sid+'/revoke',expect.objectContaining({method:'POST',body:{expected_version:1}}))
+ fireEvent.click(screen.getByRole('button',{name:'忘记档案 #1…'}))
+ fireEvent.click(screen.getByRole('button',{name:'确认忘记档案 #1'}))
+ expect(await screen.findByText(/已停止档案 #1 授权/)).toBeVisible()
+ expect(api).toHaveBeenCalledWith('/live/v2/speaker-cleanup/profiles/'+pid+'/forget',expect.objectContaining({method:'POST',body:{expected_version:1}}))
+ fireEvent(window,new Event('blur'))
+ expect(screen.queryByText(/已登记声音档案 #1/)).toBeNull()
+})

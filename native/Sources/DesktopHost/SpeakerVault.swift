@@ -53,12 +53,21 @@ struct SpeakerKeychainTarget: Codable, Equatable {
 /// There is no production-created instance until signed upgrade tests pass.
 struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
     let target: SpeakerKeychainTarget
-    private static let service = "com.zsjh.workbench.speaker-vault.v1"
+    let service: String
+    let unlock: ((SecKeychain) throws -> Void)?
+
+    init(target: SpeakerKeychainTarget,
+         service: String = "com.zsjh.workbench.speaker-vault.v1",
+         unlock: ((SecKeychain) throws -> Void)? = nil) {
+        self.target = target
+        self.service = service
+        self.unlock = unlock
+    }
 
     private func query(_ domain: UUID) -> [CFString: Any] {
         let context = LAContext()
         context.interactionNotAllowed = true
-        return [kSecClass: kSecClassGenericPassword, kSecAttrService: Self.service,
+        return [kSecClass: kSecClassGenericPassword, kSecAttrService: service,
                 kSecAttrAccount: domain.uuidString, kSecAttrSynchronizable: false,
                 kSecUseAuthenticationContext: context]
     }
@@ -72,6 +81,7 @@ struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
         var bytes = [CChar](repeating: 0, count: Int(length))
         guard SecKeychainGetPath(selected, &length, &bytes) == errSecSuccess,
               String(cString:bytes) == target.path else { throw SpeakerVaultError.unavailable }
+        if let unlock { try unlock(selected) }
         try target.verify()
         return selected
     }
@@ -86,7 +96,10 @@ struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
         q[kSecUseKeychain] = try keychain()
         q[kSecValueData] = key.withUnsafeBytes { Data($0) }
         guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw SpeakerVaultError.unavailable }
-        try target.verify()
+        // macOS securityd atomically rewrites the file-keychain inode on write;
+        // verify the path still resolves to a regular, single-link, uid-owned file on the same device.
+        let rewritten = try SpeakerKeychainTarget(path: target.path)
+        guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
         return key
     }
     func read(domain: UUID) throws -> SymmetricKey {
@@ -101,7 +114,8 @@ struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
     }
     func delete(domain: UUID) throws {
         let status = SecItemDelete(try lookup(domain) as CFDictionary)
-        try target.verify()
+        let rewritten = try SpeakerKeychainTarget(path: target.path)
+        guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
         // Only an explicit success proves a file-Keychain item was erased.
         // Missing in this target is not evidence of another target's deletion.
         guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
@@ -202,9 +216,21 @@ final class SpeakerVault {
                 values.isExcludedFromBackup = true
                 try mutableLocation.setResourceValues(values)
                 try Self.assertExcludedFromBackup(location)
-                try Self.putReceipt(DirectoryReceipt(scope:scope, identity:identity, keychain:target), ".domain", fd)
-                guard fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
                 _ = try keys?.create(domain: scope.domain)
+                // Pin the post-SecItemAdd committed file-keychain inode so
+                // read-only reopens detect any external replacement of the file.
+                let pinnedTarget: SpeakerKeychainTarget?
+                if let target {
+                    let postWrite = try SpeakerKeychainTarget(path: target.path)
+                    guard postWrite.identity.device == target.identity.device else {
+                        throw SpeakerVaultError.unavailable
+                    }
+                    pinnedTarget = postWrite
+                } else {
+                    pinnedTarget = nil
+                }
+                try Self.putReceipt(DirectoryReceipt(scope:scope, identity:identity, keychain:pinnedTarget), ".domain", fd)
+                guard fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
             } else {
                 let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
                 guard receipt.scope == scope, receipt.identity == identity else { throw SpeakerVaultError.unsafeDirectory }

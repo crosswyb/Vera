@@ -20,7 +20,7 @@ import wave
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 MARKER = ".vera-speaker-qa-v1"
-RUN_DIR = re.compile(r"^vera-speaker-app-qa-[A-Za-z0-9_-]{5,64}$")
+RUN_DIR = re.compile(r"^vera-speaker-app-qa-[A-Za-z0-9-]{5,64}$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 
 

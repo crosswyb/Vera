@@ -17,9 +17,10 @@ actor SpeakerQACleanupOnly {
         let physicalVersion: UInt64
         let purpose: String
         let lease: String?
+        let modelGeneration: String?
         enum CodingKeys: String, CodingKey {
             case sampleID = "sample_id", profileID = "profile_id", sampleVersion = "sample_version"
-            case physicalVersion = "physical_version", purpose, lease
+            case physicalVersion = "physical_version", purpose, lease, modelGeneration = "model_generation"
         }
     }
 
@@ -169,7 +170,12 @@ actor SpeakerQACleanupOnly {
             let pid = try Self.opaque(item.profileID), sid = try Self.opaque(item.sampleID)
             guard item.purpose == "remove", item.sampleVersion > 0,
                   item.physicalVersion > 0, item.lease == nil else { throw Failure.rejected }
-            let refs = Self.knownGenerations.map {
+            var generations = Self.knownGenerations
+            if let recorded = item.modelGeneration, let parsed = UUID(uuidString: recorded),
+               !generations.contains(parsed) {
+                generations.append(parsed)
+            }
+            let refs = generations.map {
                 SpeakerSampleVersion(scope: scope, profile: pid, source: sid, modelGeneration: $0,
                                      version: item.physicalVersion)
             }

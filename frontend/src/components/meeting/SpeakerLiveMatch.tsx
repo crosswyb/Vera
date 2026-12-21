@@ -5,8 +5,8 @@ import type {LocalApi} from './LocalMeetingMaterials'
 type Props={api:LocalApi;meetingId:string;current:()=>boolean}
 type Reference={segment_id:string;revision:number}
 type Permission={state:'off'|'live_match';use_version:number;expires_at:number;may_enable:boolean}
-type Outcome={state:'off'|'armed'|'running'|'expired'|'unknown'|'suggested'|'rejected'|'accepted';use_version:number;reference?:Reference;task_id?:string;decision_version?:string;display_name?:string}
-const labels:Record<Outcome['state'],string>={off:'未启用本场实时比对。',armed:'已获本场实时授权，正在等待合成输入及本场可用样本。',running:'本机正在核对当前合成片段。',expired:'本次核对时限已过，结果已隐藏。请在下次开始输入前展开实时核对。',unknown:'这段无法确定是谁，仍然匿名。',suggested:'待人工复核；不是已确认的人名。',accepted:'已经人工确认本句，其他段落不变。',rejected:'已排除此项建议。'}
+type Outcome={state:'off'|'armed'|'running'|'expired'|'stale'|'needs_reconsent'|'unknown'|'suggested'|'rejected'|'accepted';use_version:number;reference?:Reference;task_id?:string;decision_version?:string;display_name?:string}
+const labels:Record<Outcome['state'],string>={off:'未启用本场实时比对。',armed:'已获本场实时授权，正在等待合成输入及本场可用样本。',running:'本机正在核对当前合成片段。',expired:'本次核对时限已过，结果已隐藏。请在下次开始输入前展开实时核对。',stale:'授权、档案或原话已变化，旧建议已失效。',needs_reconsent:'本轮新录音尚未授权实时比对；请先撤回并在停录后重新授权。',unknown:'这段无法确定是谁，仍然匿名。',suggested:'待人工复核；不是已确认的人名。',accepted:'已经人工确认本句，其他段落不变。',rejected:'已排除此项建议。'}
 const btn='mac-btn-secondary !h-auto min-h-[28px] !px-2.5 text-xs'
 const number=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
 function allowed(r:Outcome,v:number){return r&&Object.hasOwn(labels,r.state)&&r.use_version===v&&(r.state==='suggested'?

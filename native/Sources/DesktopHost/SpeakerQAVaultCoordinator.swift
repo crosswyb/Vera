@@ -2,33 +2,24 @@
 import CryptoKit
 import Darwin
 import Foundation
+import Security
 #if VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
 import AudioCore
 #endif
 
 /// The signed release has no instance of this coordinator. An isolated QA
-/// workbench accepts only the selected AAC receipt from its own backend.
+/// workbench accepts only the selected AAC receipt from its own backend and
+/// binds its synthetic templates to a workspace-local file keychain (never
+/// touching the user's login keychain or production signing identity).
 actor SpeakerQAVaultCoordinator {
-    private final class SessionKeys: SpeakerMasterKeyProvider {
-        var values: [UUID:SymmetricKey] = [:]
-        func create(domain:UUID) throws -> SymmetricKey {
-            guard values[domain] == nil else { throw SpeakerVaultError.conflict }
-            let key = SymmetricKey(size:.bits256)
-            values[domain] = key
-            return key
-        }
-        func read(domain:UUID) throws -> SymmetricKey {
-            guard let key = values[domain] else { throw SpeakerVaultError.unavailable }
-            return key
-        }
-        func delete(domain:UUID) throws { values.removeValue(forKey:domain) }
-    }
+    private static let qaKeychainService = "dev.vera.speaker-qa.vault.v1"
+    private static let qaKeychainFile = "qa-isolated.keychain-db"
+    private static let qaKeychainSecret = ".qa-keychain-pass"
 
     private let root: URL
     private let output: URL
     private let graphs: URL
     private let bridge: SpeakerVaultLabBridge
-    private let keys = SessionKeys()
     private var attempts: [SpeakerVaultLabBridge.Pending:Int] = [:]
     private var binding: SpeakerVaultScope?
     private var rootIdentity: SpeakerFileIdentity?
@@ -76,15 +67,86 @@ actor SpeakerQAVaultCoordinator {
         rootIdentity = actual
     }
 
-    private func prepareScope(_ scope:SpeakerVaultScope) throws {
+    private func readPrivatePassphrase(_ url:URL) throws -> [UInt8] {
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw SpeakerVaultError.unavailable }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(), st.st_mode & S_IFMT == S_IFREG,
+              st.st_nlink == 1, st.st_mode & 0o777 == 0o600, st.st_size == 64 else {
+            throw SpeakerVaultError.unavailable
+        }
+        guard let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 65),
+              data.count == 64 else { throw SpeakerVaultError.unavailable }
+        return Array(data)
+    }
+
+    private func excludeFromBackup(_ url:URL) throws {
+        var mutable = url
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try mutable.setResourceValues(values)
+    }
+
+    private func qaKeys(create:Bool) throws -> FileKeychainSpeakerKeys {
+        try validateRoot(create:create)
+        let kcURL = root.appendingPathComponent(Self.qaKeychainFile)
+        let passURL = root.appendingPathComponent(Self.qaKeychainSecret)
+        let passBytes: [UInt8]
+        if create {
+            var existing = stat()
+            guard lstat(kcURL.path, &existing) != 0, errno == ENOENT,
+                  lstat(passURL.path, &existing) != 0, errno == ENOENT else {
+                throw SpeakerVaultError.conflict
+            }
+            let random = SymmetricKey(size: .bits256).withUnsafeBytes {
+                $0.map { String(format: "%02x", $0) }.joined()
+            }
+            let raw = Data(random.utf8)
+            let fd = open(passURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else { throw SpeakerVaultError.conflict }
+            defer { close(fd) }
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
+            guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
+            try excludeFromBackup(passURL)
+            passBytes = Array(raw)
+            var created: SecKeychain?
+            let status = SecKeychainCreate(kcURL.path, UInt32(passBytes.count), passBytes, false, nil, &created)
+            guard status == errSecSuccess, created != nil else { throw SpeakerVaultError.unavailable }
+            guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
+            try excludeFromBackup(kcURL)
+        } else {
+            passBytes = try readPrivatePassphrase(passURL)
+            var info = stat()
+            guard lstat(kcURL.path, &info) == 0, info.st_uid == geteuid(),
+                  info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  info.st_mode & 0o077 == 0 else { throw SpeakerVaultError.unavailable }
+        }
+        let target = try SpeakerKeychainTarget(path: kcURL.path)
+        return FileKeychainSpeakerKeys(target: target, service: Self.qaKeychainService) { keychain in
+            let unlockStatus = SecKeychainUnlock(keychain, UInt32(passBytes.count), passBytes, true)
+            guard unlockStatus == errSecSuccess else { throw SpeakerVaultError.unavailable }
+        }
+    }
+
+    private func prepareScope(_ scope:SpeakerVaultScope) throws -> FileKeychainSpeakerKeys {
         try validateRoot(create:true)
         let leaf = [scope.owner,scope.project,scope.domain].map(\.uuidString).joined(separator:".")
         var info = stat()
         let noDomain = lstat(root.appendingPathComponent(leaf).path,&info) != 0 && errno == ENOENT
-        guard noDomain || keys.values[scope.domain] != nil else { throw SpeakerVaultError.unavailable }
         if noDomain {
-            _ = try SpeakerVault(parent:root,scope:scope,mode:.create,keys:keys,ownerSessionActive:{ !Task.isCancelled }) {_,_ in false}
+            let createdKeys = try qaKeys(create:true)
+            _ = try SpeakerVault(parent:root,scope:scope,mode:.create,keys:createdKeys,ownerSessionActive:{ !Task.isCancelled }) {_,_ in false}
+            // securityd atomically rewrites the keychain file on SecItemAdd;
+            // re-enforce 0600 permissions, backup exclusion, and capture the settled target inode.
+            let kcURL = root.appendingPathComponent(Self.qaKeychainFile)
+            guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
+            try excludeFromBackup(kcURL)
+            return try qaKeys(create:false)
         }
+        let keys = try qaKeys(create:false)
+        _ = try SpeakerVault(parent:root,scope:scope,mode:.use,keys:keys,ownerSessionActive:{ !Task.isCancelled }) {_,_ in false}
+        return keys
     }
 
     private func selected(_ source:SpeakerVaultLabBridge.Source,scope:SpeakerVaultScope) throws -> SpeakerSelectedEmbeddingLab.ApprovedSource {
@@ -123,8 +185,8 @@ actor SpeakerQAVaultCoordinator {
                 guard lstat(graphs.appendingPathComponent(name).path,&info) == 0,
                       info.st_mode & S_IFMT == S_IFDIR else { throw SpeakerVaultError.unavailable }
             }
-            try prepareScope(scope)
-            try reserve(item,scope:scope)
+            let keys = try prepareScope(scope)
+            try reserve(item,scope:scope,keys:keys)
             let deadline = ContinuousClock.now + .seconds(55)
             let lease = try await bridge.claim(sample:item.sampleID,profile:item.profileID,version:item.sampleVersion,purpose:.store)
             guard lease.physicalVersion == item.sampleVersion, let source = lease.source else { throw SpeakerVaultError.unauthorized }
@@ -141,7 +203,7 @@ actor SpeakerQAVaultCoordinator {
             // Both fixed QA encoder generations use the same package and
             // authorization. The exact scope/id/version is never enumerated
             // from filesystem entries. A changed inode remains quarantined.
-            let refs = try references(item,scope:scope,version:physicalVersion)
+            let refs = try references(item,scope:scope,version:physicalVersion,extraGeneration:lease.modelGeneration ?? item.modelGeneration)
             let vault = try SpeakerVault(parent:root,scope:scope,mode:.cleanup,
                                           ownerSessionActive:{ !Task.isCancelled }) { ref, action in
                 refs.contains(ref) && action == .erase
@@ -158,14 +220,18 @@ actor SpeakerQAVaultCoordinator {
         }
     }
 
-    private func references(_ item:SpeakerVaultLabBridge.Pending,scope:SpeakerVaultScope,version:UInt64) throws -> [SpeakerSampleVersion] {
+    private func references(_ item:SpeakerVaultLabBridge.Pending,scope:SpeakerVaultScope,version:UInt64,extraGeneration:String? = nil) throws -> [SpeakerSampleVersion] {
         let ids = (try SpeakerVaultLabBridge.opaqueID(item.profileID),try SpeakerVaultLabBridge.opaqueID(item.sampleID))
-        return [SpeakerSelectedEmbeddingLab.archiveFullGeneration,SpeakerSelectedEmbeddingLab.archiveRepeatedGeneration].map {
+        var generations = [SpeakerSelectedEmbeddingLab.archiveFullGeneration,SpeakerSelectedEmbeddingLab.archiveRepeatedGeneration]
+        if let extraGeneration, let parsed = UUID(uuidString: extraGeneration), !generations.contains(parsed) {
+            generations.append(parsed)
+        }
+        return generations.map {
             SpeakerSampleVersion(scope:scope,profile:ids.0,source:ids.1,modelGeneration:$0,version:version)
         }
     }
 
-    private func reserve(_ item:SpeakerVaultLabBridge.Pending,scope:SpeakerVaultScope) throws {
+    private func reserve(_ item:SpeakerVaultLabBridge.Pending,scope:SpeakerVaultScope,keys:any SpeakerMasterKeyProvider) throws {
         let refs = try references(item,scope:scope,version:item.sampleVersion)
         let vault = try SpeakerVault(parent:root,scope:scope,mode:.use,keys:keys,
                                      ownerSessionActive:{ !Task.isCancelled }) { refs.contains($0) && $1 == .stage }
@@ -286,6 +352,7 @@ extension SpeakerQAVaultCoordinator {
             let status = SpeakerMatcher.Snapshot(ticket:ticket,recognitionAllowed:true,leaseEnd:deadline,
                                                 grantEnd:dateLimit,samples:samples)
             let refs = samples.map(\.ref)
+            let keys = try qaKeys(create:false)
             let vault = try SpeakerVault(parent:root,scope:scope,mode:.use,keys:keys,ownerSessionActive:live) { ref,op in
                 op == .read && refs.contains(ref) && live()
             }
@@ -360,6 +427,7 @@ extension SpeakerQAVaultCoordinator {
                                              grantEnd:date,samples:templates)
         let refs=templates.map(\.ref)
         try validateRoot(create:false)
+        let keys = try qaKeys(create:false)
         let vault=try SpeakerVault(parent:root,scope:vaultScope,mode:.use,keys:keys,ownerSessionActive:live) { ref,use in
             use == .read && refs.contains(ref) && live()
         }

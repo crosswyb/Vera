@@ -93,6 +93,10 @@ class VaultReceipt(Contract):
     sample_version: int = Field(ge=1)
     lease: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
     outcome: Literal["prepared","activated","removed","unallocated","unavailable"]
+    model_generation: str | None = Field(
+        default=None,
+        pattern=r"^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$",
+    )
 
 
 def _all(db, kind, field, value):
@@ -466,7 +470,10 @@ class SpeakerProfiles:
                     if sample["state"] == "cleanup_pending":
                         physical = sample.get("vault_physical_version")
                         if sample.get("vault_store_issued") is True and isinstance(physical, int):
-                            candidates.append({**item, "purpose": "remove", "physical_version": physical})
+                            entry = {**item, "purpose": "remove", "physical_version": physical}
+                            if isinstance(gen := sample.get("vault_model_generation"), str):
+                                entry["model_generation"] = gen
+                            candidates.append(entry)
                         continue
                     profile = self._profile(db, owner, sample["profile_id"])
                     if profile["state"] != "available" or not self._source_current(db, sample):
@@ -507,6 +514,8 @@ class SpeakerProfiles:
                     "purpose":claim.purpose,"lease":lease}
             if isinstance(physical := sample.get("vault_physical_version"), int):
                 result["physical_version"] = physical
+            if claim.purpose == "remove" and isinstance(gen := sample.get("vault_model_generation"), str):
+                result["model_generation"] = gen
             if claim.purpose=="store":
                 source = {k: v for k, v in sample["source"].items() if k != "subject_generation"}
                 meeting = _get(db, "wb_meeting", sample["meeting_id"])
@@ -550,9 +559,13 @@ class SpeakerProfiles:
                 if receipt.outcome=="prepared":
                     require(sample["state"]=="waiting_vault","样本保留阶段不符",409)
                     sample["state"]="prepared"
+                    if receipt.model_generation:
+                        sample["vault_model_generation"] = receipt.model_generation.upper()
                 elif receipt.outcome=="activated":
                     require(sample["state"]=="prepared","样本确认启用之前未登记准备",409)
                     sample["state"]="active"
+                    if receipt.model_generation:
+                        sample["vault_model_generation"] = receipt.model_generation.upper()
                     profile["inventory_version"] = profile.get("inventory_version",0)+1
                     self.wb.store._put(db,PROFILE,sample["profile_id"],profile)
             if receipt.outcome!="prepared":

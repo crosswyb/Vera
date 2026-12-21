@@ -78,7 +78,7 @@ def freeze_speaker_sample(db, wb, sid, sample):
         # enrollment cannot duplicate the same segment before erasure settles.
         source_id = (sample.get("source") or {}).get("segment_id")
         sample = {k: sample[k] for k in ("profile_id", "project_id", "owner_id", "meeting_id", "version", "state",
-                                       "vault_store_issued", "vault_physical_version") if k in sample}
+                                       "vault_store_issued", "vault_physical_version", "vault_model_generation") if k in sample}
         sample["source"] = {"segment_id": source_id}
     wb.store._put(db, SAMPLE, sid, sample)
     profile = _get(db, PROFILE, sample["profile_id"])
@@ -373,8 +373,11 @@ class SpeakerCleanup:
     def _opaque(self, sid, row):
         require(OPAQUE.fullmatch(sid) and isinstance(row["profile_id"], str)
                 and OPAQUE.fullmatch(row["profile_id"]), UNAVAILABLE, 404)
-        return {"sample_id": sid, "profile_id": row["profile_id"], "sample_version": row["version"],
-                "physical_version": row["vault_physical_version"], "purpose": "remove"}
+        payload = {"sample_id": sid, "profile_id": row["profile_id"], "sample_version": row["version"],
+                   "physical_version": row["vault_physical_version"], "purpose": "remove"}
+        if isinstance(gen := row.get("vault_model_generation"), str):
+            payload["model_generation"] = gen
+        return payload
 
     def pending(self, actor):
         with self.wb.store.read_transaction() as db:

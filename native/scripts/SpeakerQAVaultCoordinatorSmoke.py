@@ -101,9 +101,12 @@ def main(executable, backend, models=None, *, match=False):
             blobs = list(vault.glob("*/*.vsc"))
             assert len(blobs) == 1 and blobs[0].stat().st_size == 1052
             assert stat.S_IMODE(blobs[0].stat().st_mode) == 0o600
-            # The new process cannot read the prior random in-memory key.
+            # Durable removal works after restart even if the isolated QA key is absent.
             first.terminate()
             first.wait(timeout=5)
+            pass_file = vault / ".qa-keychain-pass"
+            if pass_file.exists():
+                pass_file.unlink()
             start()
         else:
             time.sleep(5)
@@ -189,17 +192,27 @@ def test_match(fixture, call, start, first, wait_inventory, vault):
     assert "display_name" not in wait("unknown")
     first.terminate()
     first.wait(timeout=5)
+    second = start()
+    # Isolated per-workspace file keychain survives restart for the same QA workspace.
+    assert request(same)["state"] == "waiting"
+    restarted = wait("suggested")
+    assert restarted["display_name"] == "合成归档样本"
+    call(path + "/speaker-match/withdraw",{"task_id":restarted["task_id"]})
+    # Removing the isolated keychain unlock secret fails closed without overwriting ciphertext.
+    second.terminate()
+    second.wait(timeout=5)
+    (vault / ".qa-keychain-pass").unlink()
     start()
     assert request(same)["state"] == "waiting"
     assert "display_name" not in wait("unknown")
-    # Abstention after restart did not remove or reuse an unreadable sample.
+    # Abstention with an unavailable key did not remove or reuse an unreadable sample.
     assert len(list(vault.glob("*/*.vsc"))) == 1
     call("/live/v2/speaker-profiles/samples/" + row["sample_id"] + "/remove",
              {"expected_sample_version":row["sample_version"]})
     wait_inventory("removed")
     assert not list(vault.glob("*/*.vsc"))
     print("PASS: real local A->B comparison, withheld B permission and revocation, no change to raw transcript, "
-          "unknown signal, unavailable prior-process key, and durable withdrawal.")
+          "unknown signal, persistent isolated QA keychain across restart, fail-closed unavailable key, and durable withdrawal.")
 
 
 if __name__ == "__main__":

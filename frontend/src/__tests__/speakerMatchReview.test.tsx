@@ -45,9 +45,10 @@ it('sends a second, explicit purpose only for the selected source and separately
  fireEvent.change(screen.getByLabelText('保管截至'),{target:{value:new Date(Date.now()+86400000).toISOString().slice(0,16)}})
  click('查看可另行授权的会议');const target=await screen.findByLabelText('允许这个样本用于哪场的会后归档核对')
  expect((target as HTMLSelectElement).value).toBe('');fireEvent.change(target,{target:{value:'B'}})
+ fireEvent.change(screen.getByLabelText('录音环境'),{target:{value:'room'}})
  click('核对所选保管范围');click('确认所选样本及指定会议权限')
  await waitFor(()=>expect(api).toHaveBeenCalledTimes(3))
- expect(api.mock.calls[2][1].body.entries[0].consent).toMatchObject({purposes:['enroll','match_archived'],match_meetings:['B']})
+ expect(api.mock.calls[2][1].body.entries[0]).toMatchObject({environment:'room',consent:{purposes:['enroll','match_archived'],match_meetings:['B']}})
 })
 it('withdraws one pending post-meeting request without deciding a person',async()=>{
  const api=vi.fn().mockResolvedValueOnce({state:'waiting',reference:ref,task_id:task,match_version:2})

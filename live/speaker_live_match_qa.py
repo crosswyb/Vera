@@ -382,8 +382,24 @@ class SpeakerLiveMatchQA:
                     scope["expires_at"] <= self.now() or meeting["state"] != "active"):
                 return {"state": "off", "use_version": version}
             current = _get(db, JOB, mid)
+            recording_epochs = [eid for eid, info in meeting.get("capture_epochs", {}).items()
+                                if info.get("state") == "recording"]
+            if recording_epochs:
+                if scope["capture_epoch"] is not None:
+                    if any(eid != scope["capture_epoch"] for eid in recording_epochs):
+                        return {"state": "needs_reconsent", "use_version": version}
+                else:
+                    rounds = sorted((info["started_at"], epoch_id)
+                                    for epoch_id, info in meeting.get("capture_epochs", {}).items()
+                                    if info.get("started_at", 0) >= scope["activated_at"]
+                                    and scope["source"] in info.get("sources", ()))
+                    if any(not (rounds and rounds[0][1] == eid and (len(rounds) == 1 or rounds[0][0] != rounds[1][0]))
+                           for eid in recording_epochs):
+                        return {"state": "needs_reconsent", "use_version": version}
             if not current:
                 return {"state": "armed", "use_version": version, "expires_at": scope["expires_at"]}
+            if current["state"] in {"accepted", "rejected"}:
+                return {"state": current["state"], "use_version": version}
             if current["until"] <= self.now():
                 # Expiration is not an acoustic decision. Never return stale identity data.
                 return {"state": "expired", "use_version": version}
@@ -391,17 +407,17 @@ class SpeakerLiveMatchQA:
                 try:
                     _, _, row, ref, name = self._display(db, owner, mid, current)
                 except LiveError:
-                    return {"state": "unknown", "use_version": version}
+                    return {"state": "stale", "use_version": version}
                 return {"state": "suggested", "reference": ref.model_dump(), "display_name": name,
                         "task_id": current["task_id"], "use_version": version,
                         "decision_version": self._display_version(current, row, name)}
             agent = _get(db, "member", current["agent_id"])
             if not agent:
-                return {"state": "unknown", "use_version": version}
+                return {"state": "stale", "use_version": version}
             try:
                 self._live_job(db, agent, mid, current)
             except LiveError:
-                return {"state": "unknown", "use_version": version}
+                return {"state": "stale", "use_version": version}
             return {"state": current["state"], "use_version": version}
 
     def decide(self, actor, mid, value):
