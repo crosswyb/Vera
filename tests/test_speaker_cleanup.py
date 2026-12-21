@@ -113,6 +113,17 @@ class CleanupTests(unittest.TestCase):
              patch("live.speaker_named_reading.SpeakerNamedReading._snapshot", side_effect=AssertionError("must not read names")):
             app = self.normal()
             c, owner = app.test_client(), self.helper.owner
+            for endpoint in ("/live/v2/home", f"/live/v2/meetings/{mid}/snapshot"):
+                for who, env in ((owner, {}), (self.helper.member, {}), (owner, {"REMOTE_ADDR":"192.0.2.1"})):
+                    actual = c.get(endpoint, headers=who, environ_overrides=env)
+                    self.assertEqual(actual.status_code, 200)
+                    if who == owner and not env:
+                        self.assertTrue(actual.json["capabilities"]["speaker_cleanup_available"])
+                        self.assertNotIn("ETag", actual.headers)
+                        self.assertEqual(actual.headers["Cache-Control"], "no-store")
+                    else:
+                        self.assertNotIn("speaker_cleanup_available", actual.json["capabilities"])
+                    self.assertNotIn("speaker_profiles_review", actual.json["capabilities"])
             self.assertEqual(c.get(f"/live/v2/meetings/{mid}/speaker-cleanup", headers=owner).json["state"], "can_revoke")
             self.assertEqual(c.get(REST, headers=self.helper.member).status_code, 404)
             self.assertEqual(c.get(REST, headers=owner, environ_overrides={"REMOTE_ADDR":"192.0.2.1"}).status_code, 404)
@@ -152,6 +163,8 @@ class CleanupTests(unittest.TestCase):
         app = self.normal()
         c, owner = app.test_client(), self.helper.owner
         self.assertEqual(c.get(REST, headers=owner).json["reason"], "checkpoint_unavailable")
+        self.assertTrue(c.get(f"/live/v2/meetings/{mid}/snapshot", headers=owner).json["capabilities"]["speaker_cleanup_available"])
+        self.assertNotIn("speaker_cleanup_available", c.get(f"/live/v2/meetings/{anon}/snapshot", headers=owner).json["capabilities"])
         self.assertEqual(c.get(f"/live/v2/meetings/{anon}/speaker-cleanup",headers=owner).status_code,404)
         failed = c.delete(f"/live/v2/meetings/{mid}", json={"confirmation":mid}, headers=owner)
         self.assertEqual(failed.status_code, 409)
