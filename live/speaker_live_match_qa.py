@@ -212,6 +212,7 @@ class SpeakerLiveMatchQA:
 
     def _wire(self, job, lease, entries):
         return {"task_id": job["task_id"], "lease": lease, "project_id": job["project_id"], "owner_id": job["owner_id"],
+                "capture_epoch": job["capture"]["capture_epoch"],
                 "stream_id": job["capture"]["stream_id"], "source": job["capture"]["source"],
                 "first_frame": job["first_frame"], "last_frame": job["last_frame"], "use_version": job["use_version"],
                 "authorization_version": job["capture"]["authorization_version"], "library_version": job["library_version"],
