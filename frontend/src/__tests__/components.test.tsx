@@ -4592,7 +4592,7 @@ it('only exposes speaker review on the isolated native owner snapshot and unmoun
   const snapshot: MeetingSnapshot = {meeting:{id:'sqa',title:'隔离合成会',state:'active',data_scope:'synthetic'},
     capabilities:{speaker_attribution_review:true,speaker_attribution_version:1},segments:[],questions:[],documents:[]}
   const api=vi.fn(async <T,>(path:string)=>(path==='/live/v2/speaker-privacy-status'?{available:true,stamp:'a'.repeat(64)}:{state:'off',authorization_version:1,items:[]}) as T)
-  const base=buildMeetingViewProps(snapshot,null,{authGeneration:1,evidenceCurrent:()=>true,localApi:api,
+  const base=buildMeetingViewProps(snapshot,null,{authGeneration:1,evidenceCurrent:()=>true,localApi:api as NonNullable<React.ComponentProps<typeof MeetingView>['localApi']>,
     readingEvidenceReady:true})
   const el=render(<MeetingView {...base} />)
   expect(await screen.findByRole('button',{name:'校对本场发言人'})).toBeVisible()

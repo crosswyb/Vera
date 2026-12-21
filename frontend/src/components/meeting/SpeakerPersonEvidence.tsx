@@ -7,7 +7,8 @@ import { isEditable, toRef, type Ref, type ReviewItem } from './speakerReviewMod
 
 type Choice={person_id:string;display_name:string;meeting_id:string;reference:Ref}
 type Quote=Choice & {authorization_version:number;attribution_version:number;link_version:number;quote:string;start_ms:number; end_ms:number;classification:string}
-type Lookup={state:string;choices?:Choice[];quotes?:Quote[];note?:string}
+type Filter={exact_name:string}|{person_id:string}
+type Lookup={state:string;choices?:Choice[];quotes?:Quote[];next_cursor?:string|null;note?:string}
 type Props={api:LocalApi;meetingId:string;grant:number;item:ReviewItem;text:string;ended:boolean;current:()=>boolean}
 const opaque=/^[a-f0-9]{32}$/, integer=(v:unknown)=>Number.isSafeInteger(v)&&Number(v)>0
 
@@ -15,10 +16,11 @@ export function SpeakerPersonEvidence(p:Props) {
   const [open,setOpen]=useState(false),[name,setName]=useState(''),[quotes,setQuotes]=useState<Quote[]>([])
   const [people,setPeople]=useState<Choice[]>([]),[selection,select]=useState('')
   const [intent,setIntent]=useState<'link'|'unlink'|'appendix'|null>(null),[notice,report]=useState(''),[busy,setBusy]=useState(false)
+  const [page,setPage]=useState<{filter:Filter;cursor:string|null;n:number;ambiguous:boolean}|null>(null)
   const timer=useRef(0),pending=useRef<AbortController|null>(null),alive=useRef(true),scope=useRef(p.current); scope.current=p.current
   const path='/live/v2/meetings/'+encodeURIComponent(p.meetingId)+'/speaker-evidence/'
   function drop(){window.clearTimeout(timer.current);pending.current?.abort();pending.current=null
-    if(alive.current){setOpen(false);setPeople([]);setQuotes([]);setName('');select('');setIntent(null);report('');setBusy(false)}}
+    if(alive.current){setOpen(false);setPage(null);setPeople([]);setQuotes([]);setName('');select('');setIntent(null);report('');setBusy(false)}}
   useLayoutEffect(()=>{alive.current=true; const hidden=()=>{if(document.hidden)drop()}
     window.addEventListener('blur',drop);document.addEventListener('visibilitychange',hidden)
     return ()=>{alive.current=false;drop();window.removeEventListener('blur',drop);document.removeEventListener('visibilitychange',hidden)}
@@ -32,7 +34,7 @@ export function SpeakerPersonEvidence(p:Props) {
     const c=new AbortController();pending.current=c;setBusy(true);report('');expiry()
     const valid=()=>alive.current&&!c.signal.aborted&&scope.current()&&!document.hidden
     const timeout=window.setTimeout(()=>{if(pending.current===c){drop();report('未收到回执，不会自动重试。')}},5000)
-    try{await fn(c.signal,valid)}catch{if(valid()){setQuotes([]);setPeople([]);select('');setIntent(null);report('版本、授权或原话已变，无法核对。请关闭后重开。')}}
+    try{await fn(c.signal,valid)}catch{if(valid()){setPage(null);setQuotes([]);setPeople([]);select('');setIntent(null);report('版本、授权或原话已变，无法核对。请关闭后重开。')}}
     finally{window.clearTimeout(timeout);if(pending.current===c){pending.current=null;if(alive.current)setBusy(false)}}
   }
   function validChoice(q:Choice){return q&&opaque.test(q.person_id)&&q.meeting_id===p.meetingId&&
@@ -40,14 +42,18 @@ export function SpeakerPersonEvidence(p:Props) {
   function validQuote(q:Quote){return validChoice(q)&&q.authorization_version===p.grant&&integer(q.attribution_version)&&integer(q.link_version)&&
     typeof q.quote==='string'&&Number.isFinite(q.start_ms)&&Number.isFinite(q.end_ms)&&q.end_ms>=q.start_ms&&
     ['quote_only','first_person_commitment','delegation','reported_speech'].includes(q.classification)}
-  async function lookup(filter:{exact_name:string}|{person_id:string},signal:AbortSignal,valid:()=>boolean){
-    const r=await p.api<Lookup>(path+'lookup',{method:'POST',body:filter,signal,isCurrent:valid,fresh:true})
+  async function lookup(filter:Filter,signal:AbortSignal,valid:()=>boolean,cursor?:string,n=1){
+    const r=await p.api<Lookup>(path+'lookup',{method:'POST',body:cursor?{...filter,cursor}:filter,signal,isCurrent:valid,fresh:true})
     if(!valid())return
     setQuotes([]);setPeople([]);select('');setIntent(null);setOpen(true);expiry()
+    const next=r.next_cursor??null
+    if(next!==null&&(typeof next!=='string'||!/^[1-9][0-9]{0,8}:[a-f0-9]{64}$/.test(next)||next===cursor))throw Error('invalid cursor')
+    setPage({filter,cursor:next,n,ambiguous:r.state==='choose_person'})
+    if(r.state==='no_evidence'&&(cursor||next))throw Error('invalid page')
     if(r.state==='no_evidence'){report('本场没有已人工关联到这个称呼的原话。');return}
-    if(r.state==='choose_person'&&Array.isArray(r.choices)&&r.choices.length>1&&r.choices.every(validChoice)){
+    if(r.state==='choose_person'&&Array.isArray(r.choices)&&r.choices.length>0&&r.choices.length<=120&&r.choices.every(validChoice)){
       setPeople(r.choices);report('同名不代表同一人。请按原话来源选择，不会自动合并。');return}
-    if(r.state!=='confirmed_quotes'||!Array.isArray(r.quotes)||!r.quotes.length||!r.quotes.every(validQuote)||
+    if(r.state!=='confirmed_quotes'||!Array.isArray(r.quotes)||!r.quotes.length||r.quotes.length>120||!r.quotes.every(validQuote)||
       'person_id' in filter && !r.quotes.every(q=>q.person_id===filter.person_id))throw Error('invalid')
     setQuotes(r.quotes);setPeople([...new Map(r.quotes.map(q=>[q.person_id,q])).values()])
     report('仅本场人工关联的原话；不据此推断责任人或截止日期。')
@@ -82,11 +88,14 @@ export function SpeakerPersonEvidence(p:Props) {
     <section aria-label="本机人物原话证据" className="space-y-2 rounded border border-[var(--line)] p-2">
       <div className="flex flex-wrap items-center gap-2"><strong>本场人物原话</strong><button className={btn} onClick={drop}>关闭人物证据</button></div>
       <p>只查本场；不读取历史，不按称呼自动认人。本段：{p.text}</p>
-      <label>核对已有称呼 <input disabled={busy} value={name} maxLength={40} onChange={e=>{setName(e.target.value);setPeople([]);setQuotes([]);select('');setIntent(null)}}/></label>
+      <label>核对已有称呼 <input disabled={busy} value={name} maxLength={40} onChange={e=>{setName(e.target.value);setPage(null);setPeople([]);setQuotes([]);select('');setIntent(null)}}/></label>
       <button className={btn} disabled={busy||!name.trim()} onClick={()=>void run((s,v)=>lookup({exact_name:name.trim()},s,v))}>按称呼查本场证据</button>
-      {people.length>1&&people.map(q=><button key={q.person_id} className={btn} disabled={busy} onClick={()=>void run((s,v)=>lookup({person_id:q.person_id},s,v))}>
+      {(page?.ambiguous||people.length>1)&&people.map(q=><button key={q.person_id} className={btn} disabled={busy} onClick={()=>void run((s,v)=>lookup({person_id:q.person_id},s,v))}>
         查看 {q.display_name} · 原话 {q.reference.segment_id}</button>)}
       {quotes.length>0&&<ul>{quotes.map(q=><li key={q.reference.segment_id}>{audioTime(q.start_ms)} · {q.display_name}：{q.quote}</li>)}</ul>}
+      {page&&(page.n>1||page.cursor)&&<div className="flex flex-wrap items-center gap-2"><span>仅显示本页 · 第 {page.n} 页</span>
+        {page.n>1&&<button className={btn} disabled={busy} onClick={()=>void run((s,v)=>lookup(page.filter,s,v))}>回到首批证据</button>}
+        {page.cursor&&<button className={btn} disabled={busy} onClick={()=>void run((s,v)=>lookup(page.filter,s,v,page.cursor!,page.n+1))}>下一页本机证据</button>}</div>}
       {!intent&&<div className="flex flex-wrap gap-2"><label>将本段关联到 <select disabled={busy} value={selection} onChange={e=>select(e.target.value)}>
         <option value="">请选择人物</option><option value="new">新建单独的人物（不是声音档案）</option>
         {people.map(q=><option key={q.person_id} value={q.person_id}>{q.display_name} · 原话 {q.reference.segment_id}</option>)}</select></label>

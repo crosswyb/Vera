@@ -303,3 +303,17 @@ it('searches only mounted plain text, restores the local reading position, and h
   expect(screen.queryByRole('dialog')).toBeNull();expect(screen.queryByText('合成乙')).toBeNull()
   expect(api.mock.calls.every(([path])=>!path.includes('合成')&&!path.includes('原话'))).toBe(true)
 })
+
+it('preserves the exact person filter across opaque pages; the last single same-name choice stays ambiguous',async()=>{
+  const cursor='120:'+('c'.repeat(64));const second={...personChoice,person_id:'c'.repeat(32),reference:b}
+  const api=vi.fn().mockResolvedValueOnce({state:'choose_person',choices:[personChoice],next_cursor:cursor})
+    .mockResolvedValueOnce({state:'choose_person',choices:[second],next_cursor:null})
+    .mockResolvedValueOnce({state:'confirmed_quotes',quotes:[{...q,person_id:second.person_id,reference:b}]})
+  render(<SpeakerPersonEvidence {...evidenceProps} api={api as LocalApi}/>);click('本机人物原话证据')
+  await screen.findByText(/第 1 页/);click('下一页本机证据');await screen.findByText(/第 2 页/)
+  expect(api.mock.calls[1][1].body).toEqual({exact_name:'合成乙',cursor})
+  expect(screen.queryByRole('button',{name:'下一页本机证据'})).toBeNull()
+  expect(screen.getByRole('button',{name:'核对人物关联'})).toBeDisabled()
+  click('查看 合成乙 · 原话 '+b.segment_id);await screen.findByText(/仅本场人工关联的原话/)
+  expect(api.mock.calls[2][1].body).toEqual({person_id:second.person_id})
+})
