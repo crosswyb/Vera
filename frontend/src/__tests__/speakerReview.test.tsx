@@ -317,3 +317,20 @@ it('preserves the exact person filter across opaque pages; the last single same-
   click('查看 合成乙 · 原话 '+b.segment_id);await screen.findByText(/仅本场人工关联的原话/)
   expect(api.mock.calls[2][1].body).toEqual({person_id:second.person_id})
 })
+it.each([
+ ['quote_only','只引原话，不能定性','不从这句话推断责任人'],
+ ['first_person_commitment','发言人亲口承诺','只记录说话人自己明确承诺'],
+ ['delegation','发言人交办他人','不等于被交办的人已接受'],
+ ['reported_speech','发言人提及或转述','不等于被提及者亲口承诺'],
+])('a quote receives role %s only through explicit human review',async(role,title,caveat)=>{
+ const api=vi.fn().mockResolvedValueOnce({state:'no_evidence'}).mockResolvedValueOnce({state:'linked',link_version:3})
+  .mockResolvedValueOnce({state:'confirmed_quotes',quotes:[{...q,classification:role}]})
+ render(<SpeakerPersonEvidence {...evidenceProps} api={api as LocalApi}/>);click('本机人物原话证据');await screen.findByLabelText('这段原话能证明什么？')
+ expect((screen.getByLabelText('这段原话能证明什么？') as HTMLSelectElement).value).toBe('quote_only')
+ fireEvent.change(screen.getByLabelText('将本段关联到'),{target:{value:'new'}})
+ fireEvent.change(screen.getByLabelText('这段原话能证明什么？'),{target:{value:role}})
+ click('核对人物关联');expect(screen.getByText(new RegExp('人工注记为「'+title+'」'))).toBeVisible()
+ expect(api).toHaveBeenCalledTimes(1);click('确认关联本段')
+ await screen.findByText(new RegExp('人工注记：'+title));expect(screen.getAllByText(new RegExp(caveat)).length).toBeGreaterThan(0)
+ expect(api.mock.calls[1][1].body.classification).toBe(role)
+})

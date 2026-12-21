@@ -4,12 +4,13 @@ import type {Ref} from './speakerReviewModel'
 import {speakerToolsButton as btn} from '../settings/SpeakerProfileSettings'
 
 type Row={person_id:string;version:number;scope:'off'|'allowed'|'expired'|'stale';expires_at:number}
-type Props={api:LocalApi;path:string;person:string;source:Ref;authorization:number;attribution:number;link:number;current:()=>boolean}
+type Props={api:LocalApi;path:string;person:string;source:Ref;authorization:number;attribution:number;link:number;current:()=>boolean;resume?:boolean;inspected?:()=>void}
 export function SpeakerHistoryConsent(p:Props) {
   const [state,setState]=useState<Row|null>(null),[confirm,setConfirm]=useState<'on'|'off'|null>(null)
   const [expires,setExpires]=useState(''),[text,say]=useState(''),[busy,setBusy]=useState(false)
   const pending=useRef<AbortController|null>(null),alive=useRef(true),scope=useRef(p.current);scope.current=p.current
   useEffect(()=>{alive.current=true;return()=>{alive.current=false;pending.current?.abort()}},[])
+  useEffect(()=>{if(p.resume)void read(false)},[])
   const until=Math.floor(Date.parse(expires)/1000), now=Date.now()/1000
   async function read(write=false){
     if(!scope.current()||pending.current||document.hidden||write&&(!state||!confirm||confirm==='on'&&!(until>now&&until<=now+90*86400)))return
@@ -33,7 +34,7 @@ export function SpeakerHistoryConsent(p:Props) {
     finally{window.clearTimeout(t);if(pending.current===c){pending.current=null;if(alive.current)setBusy(false)}}
   }
   return <div className="space-y-1 border-t border-[var(--line)] pt-1.5">
-    <button className={btn} disabled={busy} onClick={()=>void read()}>核对本场人物的历史使用授权</button>
+    <button className={btn} disabled={busy} onClick={()=>{p.inspected?.();void read()}}>核对本场人物的历史使用授权</button>
     {state&&p.current()&&<><p>本机历史查证：{{off:'未登记',allowed:'已授权',expired:'已过期',stale:'原话或授权已变'}[state.scope]}。
       {state.scope==='allowed'&&' 有效至 '+new Date(state.expires_at*1000).toLocaleString()+'。'}</p>
       {!confirm?<button className={btn} onClick={()=>setConfirm(state.scope==='allowed'?'off':'on')}>{state.scope==='allowed'?'撤回此人本场全部历史授权…':'仅将本段用于本机历史查证…'}</button>:

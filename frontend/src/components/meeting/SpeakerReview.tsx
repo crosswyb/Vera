@@ -23,8 +23,8 @@ export function SpeakerReview(props: Props) {
   const [offset, setOffset] = useState(0)
   const [frozen, setFrozen] = useState<string[]>([])
   const [receipt,note]=useState('')
-  const memory=useRef({scopeOpened:false,undo:null as null|{op:string;grant:number}})
-  function close() { setOpen(false); setOffset(0); setFrozen([]);note('');memory.current={scopeOpened:false,undo:null} }
+  const memory=useRef({scopeOpened:false,evidence:'',history:'',undo:null as null|{op:string;grant:number}})
+  function close() { setOpen(false); setOffset(0); setFrozen([]);note('');memory.current={scopeOpened:false,evidence:'',history:'',undo:null} }
   useLayoutEffect(() => {
     if (!open) return
     function hidden() { if (document.hidden) close() }
@@ -57,7 +57,7 @@ export function SpeakerReview(props: Props) {
   </section>
 }
 
-type PageProps = Props & { memory: {current:{scopeOpened:boolean;undo:null|{op:string;grant:number}}}; note:(value:string)=>void; rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
+type PageProps = Props & { memory: {current:{scopeOpened:boolean;evidence:string;history:string;undo:null|{op:string;grant:number}}}; note:(value:string)=>void; rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
 function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, evidenceAvailable, matchAvailable, ended, older, newer, memory, note }: PageProps) {
   const [view, setView] = useState<ReviewView | null>(null)
   const [page, setPage] = useState(0)
@@ -213,7 +213,8 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
             </span>{s.text}</span>
           </label><button className={button} onClick={() => onInspect(s)}>查看原话</button>
           {matchAvailable&&ended&&item.state==='anonymous'&&isEditable(item)&&<SpeakerMatchCheck key={JSON.stringify([meetingId,item.segment_id,item.revision,view.authorization_version])} api={api} meetingId={meetingId} reference={toRef(item)} startMs={s.audio_start_ms??-1} endMs={s.audio_end_ms??-1} current={permissionCurrent}/>}
-          {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version,item.evidence_link_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
+          {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence resume={memory.current.evidence===item.segment_id} resumeHistory={memory.current.history===item.segment_id}
+            persist={wanted=>{memory.current.evidence=wanted?item.segment_id:'';if(!wanted)memory.current.history=''}} requestHistory={()=>{memory.current.history=item.segment_id}} key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version,item.evidence_link_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
         </li>
       })}</ul>
       {rows.length > pageSize && <div className="flex flex-wrap items-center gap-2">
