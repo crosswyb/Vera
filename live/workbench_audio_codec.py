@@ -15,7 +15,9 @@ from typing import NamedTuple
 
 
 class AudioCodecError(RuntimeError):
-    pass
+    def __init__(self, message: str, *, code: str = "codec_error"):
+        super().__init__(message)
+        self.code = code
 
 
 class _Track(NamedTuple):
@@ -29,7 +31,7 @@ def _run(args, timeout, *, pass_fds=()):
         result = subprocess.run(args, stdin=subprocess.DEVNULL, capture_output=True,
                                 check=True, timeout=timeout, pass_fds=pass_fds)
     except (OSError, subprocess.SubprocessError) as exc:
-        raise AudioCodecError(f"{Path(args[0]).name} failed: {exc}") from exc
+        raise AudioCodecError(f"{Path(args[0]).name} failed: {exc}", code="subprocess_failed") from exc
     return result.stdout
 
 
@@ -56,7 +58,7 @@ def _track(path, container, codec):
             raise ValueError('invalid audio format or empty track')
         return result
     except (ValueError, TypeError, ET.ParseError) as exc:
-        raise AudioCodecError(f'Invalid {container} audio: {exc}') from exc
+        raise AudioCodecError(f'Invalid {container} audio: {exc}', code='invalid_audio_track') from exc
 
 
 class _StreamFormat(C.Structure):  # AudioStreamBasicDescription
@@ -121,18 +123,18 @@ def _open_audio_reader(api, stack: ExitStack, path: Path, client_format: _Stream
     raw_path = os.fsencode(path)
     url = api['new_url'](None, raw_path, len(raw_path), 0)
     if not url:
-        raise AudioCodecError(f'Core Audio could not open {action} path')
+        raise AudioCodecError(f'Core Audio could not open {action} path', code='core_audio_open_failed')
     handle = C.c_void_p()
     try:
         status = api['open'](url, C.byref(handle))
     finally:
         api['release'](url)
     if status:
-        raise AudioCodecError(f'Core Audio could not open {action} (OSStatus {status})')
+        raise AudioCodecError(f'Core Audio could not open {action} (OSStatus {status})', code='core_audio_open_failed')
     stack.callback(api['dispose'], handle)
     status = api['set_prop'](handle, int.from_bytes(b'cfmt', 'big'), C.sizeof(client_format), C.byref(client_format))
     if status:
-        raise AudioCodecError(f'Core Audio could not configure {action} format (OSStatus {status})')
+        raise AudioCodecError(f'Core Audio could not configure {action} format (OSStatus {status})', code='core_audio_open_failed')
     return handle
 
 
@@ -153,27 +155,27 @@ def _check_decoded(path, track):
             buffers.buffer.size = len(block)
             status = api['read'](handle, C.byref(count), C.byref(buffers))
             if status:
-                raise AudioCodecError(f'Core Audio could not decode AAC (OSStatus {status})')
+                raise AudioCodecError(f'Core Audio could not decode AAC (OSStatus {status})', code='aac_decode_failed')
             total += count.value
             if total > track.frames or (count.value and buffers.buffer.size != count.value * frame_bytes):
-                raise AudioCodecError('AAC decoder returned inconsistent PCM data')
+                raise AudioCodecError('AAC decoder returned inconsistent PCM data', code='aac_decode_failed')
             if not count.value:
                 break
         if total != track.frames:
-            raise AudioCodecError(f'AAC decoded {total} of {track.frames} source frames')
+            raise AudioCodecError(f'AAC decoded {total} of {track.frames} source frames', code='frame_count_mismatch')
 
 
 def _identity(path):
     s = path.lstat()
     if not stat.S_ISREG(s.st_mode):
-        raise AudioCodecError('Capture is not a regular file')
-    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns
+        raise AudioCodecError('Capture is not a regular file', code='not_regular_file')
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
 
 
 def verify_caf_archive(src, encoded):
     source = _track(src, 'caff', 'lpcm')
     if _track(encoded, 'm4af', 'aac') != source:
-        raise AudioCodecError('AAC sample rate, channel count or valid frame count changed')
+        raise AudioCodecError('AAC sample rate, channel count or valid frame count changed', code='track_metadata_mismatch')
     _check_decoded(encoded, source)
 
 
@@ -198,7 +200,7 @@ def encode_caf(src: Path, dest: Path) -> None:
             os.fchmod(checked.fileno(), 0o600)
             os.fsync(checked.fileno())
         if _identity(src) != identity:
-            raise AudioCodecError('Source changed during encoding')
+            raise AudioCodecError('Source changed during encoding', code='source_changed')
         os.link(encoded, dest)  # Atomic no-replace, even if a rival publisher just won.
 
 

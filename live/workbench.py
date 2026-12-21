@@ -3496,10 +3496,19 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         max_debounce_hold = 3.5 if dual_pass_live else 3
                         if now_ts - latest_first_ts < debounce and now_ts - m.get("pending_since", 0) < max_debounce_hold:
                             continue
-                    refinement_hold = self.capabilities.get("refinement_hold_seconds", 1.2) if capture_open else 0.0
-                    if refinement_hold > 0 and unread and unread[0].get("asr_state") == "pending_refinement":
-                        first_ts = min(unread[0].get("first_received_at", unread[0]["received_at"]), unread[0]["received_at"])
-                        if now_ts - first_ts < refinement_hold:
+                    refinement_hold = (
+                        self.capabilities.get("refinement_hold_seconds", 1.5 if (dual_pass_live and debounce > 0) else 1.2)
+                        if capture_open
+                        else 0.0
+                    )
+                    if refinement_hold > 0 and unread:
+                        last_ctx = next((s for s in reversed(segments) if s["event_seq"] <= m["coordinator_cursor"]), None)
+                        hold_candidates = [s for s in (last_ctx, unread[0]) if s is not None]
+                        if any(
+                            cand.get("asr_state") == "pending_refinement"
+                            and now_ts - min(cand.get("first_received_at", cand["received_at"]), cand["received_at"]) < refinement_hold
+                            for cand in hold_candidates
+                        ):
                             continue
                     coalesce_hold = (
                         self.capabilities.get("coalesce_seconds", 2.2 if debounce > 0 else 0.0)
@@ -3606,7 +3615,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 # same large input. Already created questions remain in context.
                 if importing and m.get("coordinator_continuations", 0):
                     batch_limit = COORDINATOR_BATCH_SEGMENTS
-                refinement_hold = self.capabilities.get("refinement_hold_seconds", 1.2) if capture_open else 0.0
+                batch_debounce = self.capabilities.get("debounce_seconds", 0.65)
+                refinement_hold = (
+                    self.capabilities.get("refinement_hold_seconds", 1.5 if (dual_pass_live and batch_debounce > 0) else 1.2)
+                    if capture_open
+                    else 0.0
+                )
                 now_batch_ts = time.time()
                 batch, size, new_size = [], context_size, 0
                 for s in unread:

@@ -194,22 +194,17 @@ export function DossierPane({
   const relatedQuestionRows =
     readable && allQuestions?.length
       ? findRelatedDiscussionQuestions(allQuestions, question, evidenceContext?.segments ?? []).map(
-          (sibling) => ({
-            q: sibling,
-            state: questionPresentation(evidenceContext, sibling).state,
-          }),
+          (sibling) => {
+            const presented = questionPresentation(evidenceContext, sibling)
+            return {
+              q: sibling,
+              state: presented.state,
+              shortAnswer: presented.shortAnswer,
+            }
+          },
         )
       : []
-  const showRelatedQuestions =
-    Boolean(onSelectQuestion) &&
-    relatedQuestionRows.length > 0 &&
-    ((question.version ?? 1) > 1 ||
-      relatedQuestionRows.some(
-        (item) =>
-          ['insufficient', 'needs_query', 'failed', 'needs_review', 'outcome_unknown'].includes(
-            item.state,
-          ) || (item.q.version ?? 1) > 1,
-      ))
+  const showRelatedQuestions = Boolean(onSelectQuestion) && relatedQuestionRows.length > 0
 
   const runAction = async (action: 'approve' | 'retry' | 'prioritize' | 'cancel') => {
     setBusyAction(action)
@@ -458,20 +453,34 @@ export function DossierPane({
               id="related-discussion-questions"
               className="rounded-xl border border-[var(--line)] bg-[var(--panel)] px-3 py-2.5 space-y-1.5"
             >
-              <div className="flex items-center justify-between gap-2 text-[11.5px]">
-                <span className="font-medium text-[var(--body-ink)]">同段讨论关联问题</span>
-                <span className="text-[var(--muted)]">可跳转核对、重查或取消</span>
+              <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11.5px]">
+                <span className="font-medium text-[var(--body-ink)] whitespace-nowrap">
+                  同段讨论关联问题{' '}
+                  <span className="text-[var(--muted)] font-normal mono-num tabular-nums">
+                    共 {relatedQuestionRows.length + 1} 项
+                  </span>
+                </span>
+                <span className="text-[var(--muted)] whitespace-nowrap">保留各自证据 · 点击切换</span>
               </div>
               <div className="space-y-1">
-                {relatedQuestionRows.map(({ q: sibling, state: siblingState }) => (
+                {relatedQuestionRows.map(({ q: sibling, state: siblingState, shortAnswer: siblingAnswer }) => (
                   <button
                     key={sibling.id}
                     type="button"
                     onClick={() => onSelectQuestion(sibling.id)}
-                    className="w-full text-left rounded-lg px-2 py-1.5 hover:bg-[var(--nav-hover)] transition-colors flex items-center gap-2 text-[12px] cursor-pointer"
+                    className="w-full text-left rounded-lg px-2 py-1.5 hover:bg-[var(--nav-hover)] transition-colors flex flex-col items-start gap-1 text-[12px] cursor-pointer"
                   >
-                    <QuestionStateBadge state={siblingState} />
-                    <span className="truncate text-[var(--text)]">{sibling.title}</span>
+                    <div className="w-full flex items-start gap-2 min-w-0">
+                      <span className="shrink-0 mt-0.5">
+                        <QuestionStateBadge state={siblingState} />
+                      </span>
+                      <span className="line-clamp-2 font-medium text-[var(--text)] leading-snug">{sibling.title}</span>
+                    </div>
+                    {siblingAnswer && (
+                      <span className="w-full text-[11.5px] text-[var(--muted)] line-clamp-1 pl-0.5">
+                        {siblingAnswer}
+                      </span>
+                    )}
                   </button>
                 ))}
               </div>

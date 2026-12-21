@@ -398,7 +398,7 @@ export function ClaimAuditPane({
           </span>
         </div>
         {(items.length > 0 || showHeaderRunButton) && (
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
             {items.length > 0 && (
               <>
                 <button

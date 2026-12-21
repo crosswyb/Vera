@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { QuestionsPane, type QueueFilterKind } from '../components/meeting/QuestionsPane'
@@ -2277,5 +2277,175 @@ describe('V4 replay audit UI fixes: opt-in term correction & related discussion 
     expect(scopeCheckbox).not.toBeNull()
     expect(scopeCheckbox.checked).toBe(false)
     expect(scopeCheckbox.disabled).toBe(false)
+  })
+
+  it('groups burst same-topic v1 completed cards in QuestionsPane and previews siblings in DossierPane', () => {
+    const segs: TranscriptSegment[] = [
+      { segment_id: 'seg-10', meeting_id: 'm-burst', source: 'microphone', type: 'transcript.final', revision: 1, text: '讨论星桥操控代理选型', audio_start_ms: 10000 },
+      { segment_id: 'seg-11', meeting_id: 'm-burst', source: 'microphone', type: 'transcript.final', revision: 1, text: '看星桥操控代理是否支持Windows', audio_start_ms: 20000 },
+      { segment_id: 'seg-12', meeting_id: 'm-burst', source: 'microphone', type: 'transcript.final', revision: 1, text: '比较星桥操控代理不同底层模型表现', audio_start_ms: 40000 },
+      { segment_id: 'seg-13', meeting_id: 'm-burst', source: 'microphone', type: 'transcript.final', revision: 1, text: '星桥操控代理榜单排名情况', audio_start_ms: 60000 },
+      { segment_id: 'seg-40', meeting_id: 'm-burst', source: 'microphone', type: 'transcript.final', revision: 1, text: '核对另一起交付验收边界', audio_start_ms: 400000 },
+    ]
+    const burstQuestions: QuestionRecord[] = [
+      {
+        id: 'q-c1',
+        meeting_id: 'm-burst',
+        version: 1,
+        generation: 1,
+        title: '星桥操控代理近期是否有开源可试用版本',
+        state: 'completed',
+        created_at: 1000,
+        source_refs: [{ segment_id: 'seg-10', revision: 1 }],
+        result: {
+          evidence_status: 'supported',
+          brief: { short_answer: '已确认星桥操控代理提供 Apache 2.0 开源仓库，可直接本地拉起试用。' },
+          answer: '已确认开源仓库。',
+        },
+      },
+      {
+        id: 'q-c2',
+        meeting_id: 'm-burst',
+        version: 1,
+        generation: 1,
+        title: '星桥操控代理哪些产品已支持 Windows 桌面端',
+        state: 'completed',
+        created_at: 1030,
+        source_refs: [{ segment_id: 'seg-11', revision: 1 }],
+        result: {
+          evidence_status: 'mixed',
+          brief: { short_answer: '三款主流星桥操控代理中已有两款提供 Windows 预览版。' },
+          answer: '三款中有两款提供预览版。',
+        },
+      },
+      {
+        id: 'q-c3',
+        meeting_id: 'm-burst',
+        version: 1,
+        generation: 1,
+        title: '星桥操控代理在不同底层模型下的任务成功率差异',
+        state: 'completed',
+        created_at: 1085,
+        source_refs: [{ segment_id: 'seg-12', revision: 1 }],
+        result: {
+          evidence_status: 'mixed',
+          brief: { short_answer: '底层推理模型切换对复杂跨窗口任务成功率影响超过 20%。' },
+          answer: '跨窗口任务差异显著。',
+        },
+      },
+      {
+        id: 'q-c4',
+        meeting_id: 'm-burst',
+        version: 1,
+        generation: 1,
+        title: '星桥操控代理开源评测基准当前排名情况',
+        state: 'completed',
+        created_at: 1127,
+        source_refs: [{ segment_id: 'seg-13', revision: 1 }],
+        result: {
+          evidence_status: 'supported',
+          brief: { short_answer: '公开桌面基准中当前前两名差距在 3 个百分点以内。' },
+          answer: '前两名差距较小。',
+        },
+      },
+      {
+        id: 'q-separate',
+        meeting_id: 'm-burst',
+        version: 1,
+        generation: 1,
+        title: '北辰项目验收环境是否允许厂商本地验收',
+        state: 'completed',
+        created_at: 2000,
+        source_refs: [{ segment_id: 'seg-40', revision: 1 }],
+        result: {
+          evidence_status: 'mixed',
+          brief: { short_answer: '本项目是否允许需以合同约定及客户书面确认为准。' },
+          answer: '以合同及书面确认为准。',
+        },
+      },
+    ]
+
+    const ctx: EvidenceContext = {
+      api: {} as EvidenceContext['api'],
+      meetingId: 'm-burst',
+      page: {
+        revision_epoch: 1,
+        retracted_ids: [],
+        changes: [],
+      },
+      segments: segs,
+      authGeneration: 1,
+      current: () => true,
+      available: true,
+      revealTranscript: vi.fn(),
+    }
+
+    const onSelectQuestion = vi.fn()
+    const { unmount } = render(
+      <QuestionsPane
+        questions={burstQuestions}
+        meetingId="m-burst"
+        evidenceContext={ctx}
+        selectedQuestionId="q-c1"
+        filter="all"
+        isEnded={true}
+        isOwner={true}
+        effectiveTheme="light"
+        onFilterChange={vi.fn()}
+        onSelectQuestion={onSelectQuestion}
+        onAddQuestion={vi.fn()}
+      />,
+    )
+
+    const cluster = document.querySelector('[data-question-cluster="q-c1"]') as HTMLElement
+    expect(cluster).not.toBeNull()
+    expect(cluster.getAttribute('data-cluster-size')).toBe('4')
+    expect(cluster.getAttribute('data-cluster-expanded')).toBe('true')
+    expect(cluster.textContent).toContain('同议题 · 星桥操控代理')
+    expect(cluster.querySelectorAll('[data-question-id]').length).toBe(4)
+    // Unrelated question stays outside the cluster
+    expect(cluster.querySelector('[data-question-id="q-separate"]')).toBeNull()
+    expect(document.querySelector('[data-question-id="q-separate"]')).not.toBeNull()
+
+    // Collapse and re-expand the cluster cleanly
+    const toggleBtn = within(cluster).getByRole('button', { name: /同议题 · 星桥操控代理/ })
+    fireEvent.click(toggleBtn)
+    expect(cluster.getAttribute('data-cluster-expanded')).toBe('false')
+    expect(cluster.querySelectorAll('[data-question-id]').length).toBe(1)
+    fireEvent.click(toggleBtn)
+    expect(cluster.getAttribute('data-cluster-expanded')).toBe('true')
+    expect(cluster.querySelectorAll('[data-question-id]').length).toBe(4)
+    unmount()
+
+    // Even when all cards are v1 completed, DossierPane renders #related-discussion-questions with sibling summaries
+    render(
+      <DossierPane
+        question={burstQuestions[0]}
+        allQuestions={burstQuestions}
+        meetingTitle="合成选型会"
+        document={null}
+        detailTab="answer"
+        showBackButton={false}
+        effectiveTheme="light"
+        serverOffsetMs={0}
+        nowMs={Date.now()}
+        onBack={vi.fn()}
+        onDetailTabChange={vi.fn()}
+        evidenceContext={ctx}
+        isOwner={true}
+        onSelectQuestion={onSelectQuestion}
+        onQuestionAction={vi.fn()}
+        onEditQuestion={vi.fn()}
+        onSetPublicQuery={vi.fn()}
+        onMemoryEntryAction={vi.fn()}
+      />,
+    )
+
+    const relatedBox = document.getElementById('related-discussion-questions')
+    expect(relatedBox).not.toBeNull()
+    expect(relatedBox?.textContent).toContain('共 4 项')
+    expect(relatedBox?.textContent).toContain('三款主流星桥操控代理中已有两款提供 Windows 预览版。')
+    fireEvent.click(within(relatedBox!).getByRole('button', { name: /星桥操控代理哪些产品已支持 Windows 桌面端/ }))
+    expect(onSelectQuestion).toHaveBeenCalledWith('q-c2')
   })
 })
