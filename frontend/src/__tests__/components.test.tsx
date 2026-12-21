@@ -4591,20 +4591,20 @@ describe('one current answer across transcript, list, dossier and document', () 
 it('only exposes speaker review on the isolated native owner snapshot and unmounts stale grants', async () => {
   const snapshot: MeetingSnapshot = {meeting:{id:'sqa',title:'隔离合成会',state:'active',data_scope:'synthetic'},
     capabilities:{speaker_attribution_review:true,speaker_attribution_version:1},segments:[],questions:[],documents:[]}
-  const api=vi.fn().mockResolvedValue({state:'off',authorization_version:1,items:[]})
+  const api=vi.fn(async <T,>(path:string)=>(path==='/live/v2/speaker-privacy-status'?{available:true,stamp:'a'.repeat(64)}:{state:'off',authorization_version:1,items:[]}) as T)
   const base=buildMeetingViewProps(snapshot,null,{authGeneration:1,evidenceCurrent:()=>true,localApi:api,
     readingEvidenceReady:true})
   const el=render(<MeetingView {...base} />)
-  expect(screen.getByRole('button',{name:'校对本场发言人'})).toBeVisible()
+  expect(await screen.findByRole('button',{name:'校对本场发言人'})).toBeVisible()
   for (const override of [{isOwner:false},{nativeAvailable:false},{readingEvidenceReady:false},{snapshotFailed:true},
     {snapshot:{...snapshot,meeting:{...snapshot.meeting,data_scope:'real'}}},
     {snapshot:{...snapshot,capabilities:{}}},{snapshot:{...snapshot,capabilities:{speaker_attribution_review:true}}}]) {
     el.rerender(<MeetingView {...base} {...override}/>)
     expect(screen.queryByRole('button',{name:'校对本场发言人'})).toBeNull()
   }
-  expect(api).not.toHaveBeenCalled()
+  expect(api.mock.calls.every(([path])=>path==='/live/v2/speaker-privacy-status')).toBe(true)
   el.rerender(<MeetingView {...base}/>)
-  fireEvent.click(screen.getByRole('button',{name:'校对本场发言人'}))
+  fireEvent.click(await screen.findByRole('button',{name:'校对本场发言人'}))
   await screen.findByText('本场分人：关闭')
   el.rerender(<MeetingView {...base} snapshot={{...snapshot,capabilities:{speaker_attribution_review:true,speaker_attribution_version:2}}}/>)
   expect(screen.queryByText('本场分人：关闭')).toBeNull()
