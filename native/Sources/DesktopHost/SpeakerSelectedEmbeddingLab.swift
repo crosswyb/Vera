@@ -27,11 +27,14 @@ enum SpeakerSelectedEmbeddingLab {
         let modelGeneration: UUID
         let selected: Range<UInt64> // authorized milliseconds only
         let consentVersion: UInt64
+        var archive: SpeakerTrackArchiveReceipt? = nil
     }
     static let modelGeneration = UUID(uuidString:"7eab74f3-463c-7364-18d0-eb10296261ae")!
     // Deterministic, distinct generation for isolated repeat-to-ten-seconds
     // experiments: never compare it to a template using another frontend.
     static let repeatedGeneration = UUID(uuidString:"7e73ea30-9970-6a21-cf06-e478c4440d1e")!
+    static let archiveFullGeneration = UUID(uuidString:"4A0EC032-5346-4F00-B032-000000004801")!
+    static let archiveRepeatedGeneration = UUID(uuidString:"4A0EC032-5346-4F00-B032-000000004802")!
     static let frames = Int64(160_000)
 
     private static let fbank: [String:(Int64,String)] = [
@@ -55,25 +58,30 @@ enum SpeakerSelectedEmbeddingLab {
             && source.revision == grant.revision && source.consentVersion == grant.grant
             && source.selected.lowerBound == grant.sourceRange[0] && source.selected.upperBound == grant.sourceRange[1]
             && source.project == ref.scope.project && source.modelGeneration == ref.modelGeneration
+            && source.archive == grant.representation
+            && (source.archive.map { $0.epoch == grant.scope[0] && $0.source == grant.scope[1] } ?? true)
     }
 
     /// Detect a swapped/deleted source at both the opened and used cut. The
     /// absolute directory comes from private host bookkeeping, not an HTTP
     /// response or a JavaScript/file picker path.
-    private static func selectedAudio(_ source:ApprovedSource) throws -> AVAudioPCMBuffer {
+    static func selectedAudio(_ source:ApprovedSource,current:() -> Bool) throws -> SpeakerSealedTrackAudio.VerifiedCut {
         let duration = source.selected.upperBound-source.selected.lowerBound
-        let full = source.modelGeneration == modelGeneration && duration == 10_000
-        let loop = source.modelGeneration == repeatedGeneration && (3_000...8_000).contains(duration)
-        guard (full || loop), source.selected.upperBound <= UInt64(Int64.max/16),
-              source.consentVersion > 0 else { throw Failure.windowNotQualified }
-        let selectedFrames = AVAudioFrameCount(duration*16)
+        let fullGeneration = source.archive == nil ? modelGeneration : archiveFullGeneration
+        let loopGeneration = source.archive == nil ? repeatedGeneration : archiveRepeatedGeneration
+        let full = source.modelGeneration == fullGeneration && duration == 10_000
+        let loop = source.modelGeneration == loopGeneration && (3_000...8_000).contains(duration)
+        guard (full || loop), source.consentVersion > 0, current() else { throw Failure.windowNotQualified }
         let attrs = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         let directory = open(source.directory.path,attrs)
         guard directory >= 0 else { throw Failure.sourceUnavailable }
         defer { close(directory) }
         var st = stat()
         guard fstat(directory,&st) == 0, st.st_uid == geteuid(), st.st_mode & 0o077 == 0,
-              (source.leaf.hasSuffix(".wav") || source.leaf.hasSuffix(".caf")), !source.leaf.contains("/"), !source.leaf.utf8.contains(0) else {
+              !source.leaf.isEmpty, !source.leaf.contains("/"), !source.leaf.utf8.contains(0),
+              source.leaf != "." && source.leaf != "..",
+              source.archive.map({ $0.valid && $0.leaf == source.leaf }) ??
+                (source.leaf.hasSuffix(".wav") || source.leaf.hasSuffix(".caf")) else {
             throw Failure.sourceUnavailable
         }
         let fd = openat(directory,source.leaf,O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
@@ -85,35 +93,15 @@ enum SpeakerSelectedEmbeddingLab {
                 && SpeakerFileIdentity(info) == source.sealedIdentity
                 && info.st_mtimespec.tv_sec == source.sealedModifiedSeconds
                 && info.st_mtimespec.tv_nsec == source.sealedModifiedNanoseconds
+                && (source.archive?.matches(info) ?? true)
         }
         guard fstat(fd,&st) == 0, intact(st) else { throw Failure.sourceIdentityChanged }
-        let path = source.directory.appendingPathComponent(source.leaf)
-        let audio = try AVAudioFile(forReading:path,commonFormat:.pcmFormatFloat32,interleaved:false)
-        guard audio.processingFormat.channelCount == 1, audio.processingFormat.sampleRate == 16_000,
-              audio.length >= Int64(source.selected.upperBound)*16,
-              let pcm = AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:selectedFrames) else {
-            throw Failure.sourceFormat
-        }
-        audio.framePosition = Int64(source.selected.lowerBound)*16
-        guard let output = pcm.floatChannelData?[0],
-              let chunk = AVAudioPCMBuffer(pcmFormat:audio.processingFormat,frameCapacity:4096) else {
-            throw Failure.sourceFormat
-        }
-        var advanced: AVAudioFrameCount = 0
-        while advanced < selectedFrames {
-            let request = min(4096, selectedFrames-advanced)
-            try audio.read(into:chunk,frameCount:request)
-            guard chunk.frameLength > 0, chunk.frameLength <= request, let values = chunk.floatChannelData?[0] else {
-                throw Failure.sourceRead
-            }
-            output.advanced(by:Int(advanced)).update(from:values,count:Int(chunk.frameLength))
-            advanced += chunk.frameLength
-        }
-        pcm.frameLength = advanced
-        guard fstatat(directory,source.leaf,&st,AT_SYMLINK_NOFOLLOW) == 0, intact(st) else {
-            throw Failure.sourceIdentityChanged
-        }
-        return pcm
+        let cut = try SpeakerSealedTrackAudio.cut(fd:fd,size:source.sealedSize,leaf:source.leaf,allowedMS:source.selected,
+                                                  archive:source.archive,current:current)
+        guard current(), fstat(fd,&st) == 0, intact(st),
+              fstatat(directory,source.leaf,&st,AT_SYMLINK_NOFOLLOW) == 0,
+              intact(st) else { throw Failure.sourceIdentityChanged }
+        return cut
     }
 
     private static func array(_ m:MLModel, _ name:String) throws -> MLMultiArray {
@@ -133,7 +121,7 @@ enum SpeakerSelectedEmbeddingLab {
     static func withSealedTemplate(for source:ApprovedSource, graphs:URL, current:() -> Bool,
                                    store: (Data) throws -> Void) throws {
         guard current() else { throw Failure.sourceUnavailable }
-        let pcm = try selectedAudio(source)
+        let pcm = try selectedAudio(source,current:current).pcm
         // CoreML can create runtime metadata inside a compiled bundle. Only
         // this fresh disposable private worker copy may see those writes.
         var temp = Array("/private/tmp/vera-speaker-selected-model-XXXXXX".utf8CString)

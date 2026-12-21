@@ -20,6 +20,7 @@ private struct FixtureCommand: Decodable {
         let startMS: UInt64
         let endMS: UInt64
         let graphs: String
+        let archive: SpeakerTrackArchiveReceipt?
     }
     let selected: Selected?
     let port: Int
@@ -68,7 +69,7 @@ private struct FixtureKeys: SpeakerMasterKeyProvider {
                         sealedModifiedSeconds:proof.modifiedSeconds,sealedModifiedNanoseconds:proof.modifiedNanoseconds,
                         sourceToken:proof.sealedSource,meetingID:proof.meetingID,segmentID:proof.segmentID,
                         revision:proof.revision,project:c.project,modelGeneration:c.model,
-                        selected:proof.startMS..<proof.endMS,consentVersion:proof.consentVersion),
+                        selected:proof.startMS..<proof.endMS,consentVersion:proof.consentVersion,archive:proof.archive),
                         URL(fileURLWithPath:proof.graphs,isDirectory:true))
                 }
                 state = try await host.store(sample:c.sample,profile:c.profile,version:c.sampleVersion,scope:scope,

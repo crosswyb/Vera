@@ -17,9 +17,11 @@ final class SpeakerVaultLabBridge {
         let grant: UInt64
         let sourceRange: [UInt64]
         let sealedSource: String
+        let recordingID: String?
+        let representation: SpeakerTrackArchiveReceipt?
         private enum CodingKeys: String, CodingKey {
             case meetingID = "meeting_id", segmentID = "segment_id", sourceRange = "source_range"
-            case sealedSource = "sealed_source", revision, scope, grant
+            case sealedSource = "sealed_source", recordingID = "recording_id", revision, scope, grant, representation
         }
 
         var valid: Bool {
@@ -27,6 +29,9 @@ final class SpeakerVaultLabBridge {
                 && ["system","microphone"].contains(scope[1]) && sourceRange.count == 2
                 && sourceRange[0] < sourceRange[1] && sealedSource.count == 64
                 && sealedSource.allSatisfy { $0.isASCII && $0.isHexDigit }
+                && (representation.map {
+                    $0.valid && $0.epoch == scope[0] && $0.source == scope[1] && $0.recordingID == recordingID
+                } ?? true)
         }
     }
     struct Lease: Decodable {

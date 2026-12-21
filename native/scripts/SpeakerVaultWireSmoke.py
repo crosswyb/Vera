@@ -141,7 +141,8 @@ def main(executable, graphs=None):
                         meeting = fixture.wb.store._get(db, "wb_meeting", fixture.qa.mid)
                         recording = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
                     recording.parent.chmod(0o700)
-                    with wave.open(str(recording), "wb") as target:
+                    plain_fixture = Path(temporary) / "generated-clip.wav"
+                    with wave.open(str(plain_fixture), "wb") as target:
                         target.setnchannels(1)
                         target.setsampwidth(2)
                         target.setframerate(16000)
@@ -150,6 +151,10 @@ def main(executable, graphs=None):
                             int(6500 * math.sin(2 * math.pi * 229 * index / 16000) *
                                 (0.6 + 0.15 * math.sin(index / 1240))) for index in range(96000)
                         )).tobytes())
+                    # Registration names CAF: convert the native laboratory
+                    # source to the real container instead of renaming WAV.
+                    subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEI16",
+                                    str(plain_fixture), str(recording)], check=True, timeout=15)
                     recording.chmod(0o600)
                     for seq, kind, extra in [
                         (8, "audio.recording", {"state":"saved", "frames_received":96000, "audio_end_ms":6000}),
@@ -184,7 +189,7 @@ def main(executable, graphs=None):
                     launch(row, "removed", remove=True, model=model)
                     assert fixture.lookup(row)["state"] == "removed"
                     assert not list(vault.rglob("*.vsc"))
-                    print("PASS: confirmed selected 4s native WAV → pinned FBank/Embed → sealed 256-float template → scoped activation and cleanup.")
+                    print("PASS: confirmed selected 4s native PCM track → pinned FBank/Embed → sealed 256-float template → scoped activation and cleanup.")
 
         finally:
             server.shutdown()
