@@ -12,6 +12,80 @@ private struct DesktopError: LocalizedError {
     var errorDescription: String? { message }
 }
 
+/// Release builds have no QA activation. The ID check in main also
+/// rejects an accidental release binary copied into a QA wrapper.
+private struct SpeakerQAWorkspace {
+    static let identifier = "dev.vera.speaker-qa"
+    let root: URL
+    var state: URL { root.appendingPathComponent("state", isDirectory:true) }
+    var output: URL { root.appendingPathComponent("meetings", isDirectory:true) }
+
+    #if VERA_SPEAKER_QA
+    static func validated(root path: String?, revision: String?) throws -> SpeakerQAWorkspace {
+        let message = DesktopError(message:"无效的 Vera 隔离验收工作区。")
+        let prefix = "/private/tmp/vera-speaker-app-qa-"
+        guard let path, path.hasPrefix(prefix), path.utf8.count < 220,
+              let revision, revision.count == 40,
+              revision.utf8.allSatisfy({ byte in (48...57).contains(byte) || (97...102).contains(byte) }) else { throw message }
+        let suffix = path.utf8.dropFirst(prefix.utf8.count)
+        guard !suffix.isEmpty, suffix.allSatisfy({ byte in
+            (48...57).contains(byte) || (65...90).contains(byte) || (97...122).contains(byte) || byte == 45
+        }) else { throw message }
+        let flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+        func guardedDirectory(_ fd: Int32) -> Bool {
+            var info = stat()
+            return fd >= 0 && fstat(fd, &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+                && info.st_mode & 0o777 == 0o700 && info.st_uid == geteuid()
+        }
+        let directory = open(path, flags)
+        guard directory >= 0 else { throw message }
+        defer { close(directory) }
+        guard guardedDirectory(directory) else { throw message }
+        for entry in ["state", "meetings", "home", "tmp"] {
+            let fd = openat(directory, entry, flags)
+            guard fd >= 0 else { throw message }
+            defer { close(fd) }
+            guard guardedDirectory(fd) else { throw message }
+            if entry == "state" {
+                var config = stat()
+                guard fstatat(fd, "workbench.env", &config, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else { throw message }
+            }
+        }
+        let marker = openat(directory, ".vera-speaker-qa-v1", O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
+        guard marker >= 0 else { throw message }
+        defer { close(marker) }
+        var info = stat()
+        guard fstat(marker, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_mode & 0o777 == 0o600, info.st_nlink == 1, info.st_uid == geteuid(),
+              info.st_size == 41,
+              try FileHandle(fileDescriptor:marker, closeOnDealloc:false).read(upToCount:42) == Data((revision + "\n").utf8) else {
+            throw message
+        }
+        // No previously seeded payload can contain links, devices or hard
+        // links into other state. The workspace and wrapper are user-owned
+        // trusted test fixtures, not a sandbox for an adversarial same UID.
+        let root = URL(fileURLWithPath:path,isDirectory:true)
+        let keys: [URLResourceKey] = [.isSymbolicLinkKey,.isRegularFileKey,.isDirectoryKey]
+        var walkFailed = false
+        guard let tree = FileManager.default.enumerator(at:root, includingPropertiesForKeys:keys,
+                                                       errorHandler:{ _,_ in walkFailed = true; return false }) else {
+            throw message
+        }
+        var count = 0
+        for case let url as URL in tree {
+            count += 1
+            var item = stat()
+            guard count <= 1024, lstat(url.path, &item) == 0, item.st_uid == geteuid(),
+                  item.st_mode & 0o022 == 0,
+                  item.st_mode & S_IFMT == S_IFDIR ||
+                  item.st_mode & S_IFMT == S_IFREG && item.st_nlink == 1 else { throw message }
+        }
+        guard !walkFailed else { throw message }
+        return SpeakerQAWorkspace(root:root)
+    }
+    #endif
+}
+
 private struct HTTPFailure: LocalizedError {
     let status: Int
     var errorDescription: String? { "会议服务拒绝请求（\(status)）。" }
@@ -243,14 +317,20 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             .appendingPathComponent(defaultRelativePath, isDirectory: true)
     }
 
-    private let stateDirectory = DesktopController.resolveDirectoryOverride(
-        keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
-        defaultRelativePath: "Library/Application Support/ZSJH/Workbench"
-    )
-    private let outputRoot = DesktopController.resolveDirectoryOverride(
-        keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
-        defaultRelativePath: "Documents/ZSJH/Meetings"
-    )
+    private let stateDirectory: URL
+    private let outputRoot: URL
+    private let speakerQA: SpeakerQAWorkspace?
+
+    init(speakerQA: SpeakerQAWorkspace? = nil) {
+        self.speakerQA = speakerQA
+        self.stateDirectory = speakerQA?.state ?? Self.resolveDirectoryOverride(
+            keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
+            defaultRelativePath: "Library/Application Support/ZSJH/Workbench")
+        self.outputRoot = speakerQA?.output ?? Self.resolveDirectoryOverride(
+            keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
+            defaultRelativePath: "Documents/ZSJH/Meetings")
+        super.init()
+    }
 
     private static func makeChildEnvironment(
         hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
@@ -315,6 +395,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         Task {
             do {
                 try await bootBackend()
+                if let speakerQA {
+                    try await restrictQAWebKit(in:speakerQA)
+                    showStartupProgress("正在加载隔离验收应用…")
+                    status = "隔离验收 · 仅合成资料"
+                    loadWorkbench()
+                    return
+                }
                 showStartupProgress("正在连接音频组件…")
                 try launchHelper()
                 showStartupProgress("正在加载应用…")
@@ -335,7 +422,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         applyThemePreference(themePreference)
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1280, height: 820),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "真实交互"
+        window.title = speakerQA == nil ? "真实交互" : "Vera · 隔离验收（仅合成资料）"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 980, height: 680)
         let root = NSView()
@@ -370,7 +457,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let aboutItem = menu.addItem(withTitle: "关于真实交互", action: #selector(showAbout), keyEquivalent: "")
         aboutItem.target = self
         updateItem.target = self; updateItem.action = #selector(checkForUpdate(_:))
-        menu.addItem(updateItem)
+        if speakerQA == nil { menu.addItem(updateItem) }
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出真实交互", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         rootItem.submenu = menu; appMenu.addItem(rootItem)
@@ -386,7 +473,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         audioMenu.addItem(recordingStatusItem); audioMenu.addItem(.separator())
         audioMenu.addItem(startItem); audioMenu.addItem(stopItem); audioMenu.addItem(.separator())
         audioMenu.addItem(modelItem); audioMenu.addItem(installItem)
-        audioItem.submenu = audioMenu; appMenu.addItem(audioItem); NSApp.mainMenu = appMenu
+        audioItem.submenu = audioMenu
+        if speakerQA == nil { appMenu.addItem(audioItem) }
+        NSApp.mainMenu = appMenu
+        guard speakerQA == nil else {
+            window.center(); window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps:true)
+            return
+        }
         let status = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem = status
         status.button?.title = "Vera"
@@ -475,7 +569,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func startUpdateChecks() {
-        guard updateTask == nil else { return }
+        guard speakerQA == nil, updateTask == nil else { return }
         updates.didChange = { [weak self] in self?.publishNativeState() }
         updates.didPrepare = { [weak self] in Task { await self?.promptToInstallUpdate() } }
         updateReadinessTask = Task { [weak self] in
@@ -498,12 +592,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
-        guard pageLoaded, !closing else { return }
+        guard speakerQA == nil, pageLoaded, !closing else { return }
         Task { await updates.check(automatically: true) }
     }
 
     private func checkForUpdates(showResult: Bool) {
-        guard !updates.checking, !updates.preparing, !updates.installing, !closing else { return }
+        guard speakerQA == nil, !updates.checking, !updates.preparing, !updates.installing, !closing else { return }
         Task {
             guard !updates.checking else { return }
             await updates.retry()
@@ -715,6 +809,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     @objc private func copyDiagnostics() {
+        guard speakerQA == nil else { return }
         let lines = [
             "Vera 本机诊断",
             "版本：\(updates.currentVersion) · 构建 \(updates.currentBuild.map(String.init) ?? "未知")",
@@ -734,7 +829,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canReconnectBackend: Bool {
-        guard !closing, !quitting, !recoveryInProgress, !beginningCapture, !updates.installing else { return false }
+        guard speakerQA == nil, !closing, !quitting, !recoveryInProgress, !beginningCapture, !updates.installing else { return false }
         if activeMeeting == nil, activeOutbox == nil { return true }
         guard activeOutbox != nil, activeInput == "live" else { return false }
         if helper?.isRunning != true { return true }
@@ -841,7 +936,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func bootBackend() async throws {
         let backendEnvironment: [String: String]
         do {
-            backendEnvironment = try Self.makeBackendEnvironment(baseEnvironment: childEnvironment)
+            if let speakerQA {
+                let base = [
+                    "PATH":"/usr/bin:/bin:/usr/sbin:/sbin",
+                    "HOME":speakerQA.root.appendingPathComponent("home").path,
+                    "TMPDIR":speakerQA.root.appendingPathComponent("tmp").path,
+                    "VERA_WORKBENCH_STATE_DIR":stateDirectory.path,
+                    "VERA_WORKBENCH_OUTPUT_ROOT":outputRoot.path,
+                ]
+                backendEnvironment = try Self.makeBackendEnvironment(hostEnvironment:[:],baseEnvironment:base)
+            } else {
+                backendEnvironment = try Self.makeBackendEnvironment(baseEnvironment:childEnvironment)
+            }
         } catch {
             backendFailureKind = "ValueError"
             FileHandle.standardError.write(Data((Self.invalidFinishedMemoryAskOptOutMessage + "\n").utf8))
@@ -1043,8 +1149,24 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         startItem.isEnabled = false
     }
 
+    private func restrictQAWebKit(in qa: SpeakerQAWorkspace) async throws {
+        let source = #"""
+        [{"trigger":{"url-filter":"^(https?|wss?)://"},"action":{"type":"block"}},
+         {"trigger":{"url-filter":"^http://127[.]0[.]0[.]1:\#(port)/"},"action":{"type":"ignore-previous-rules"}}]
+        """#
+        let directory = qa.root.appendingPathComponent("tmp/rules",isDirectory:true)
+        guard let store = WKContentRuleListStore(url:directory) else {
+            throw DesktopError(message:"无法建立隔离验收的网页请求限制。")
+        }
+        guard let rules = try await store.compileContentRuleList(
+            forIdentifier:"vera-speaker-qa-loopback", encodedContentRuleList:source) else {
+            throw DesktopError(message:"网页请求限制未能启用。")
+        }
+        webView.configuration.userContentController.add(rules)
+    }
+
     private func loadWorkbench(fragment: String? = nil) {
-        if relistenTimer == nil {
+        if speakerQA == nil, relistenTimer == nil {
             relistenTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
                 Task { @MainActor in self?.claimRelistenIfIdle() }
             }
@@ -1086,7 +1208,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var hostReady: Bool {
-        !closing && !bridgeFailed && port > 0 && backend?.isRunning == true && helper?.isRunning == true
+        !closing && !bridgeFailed && port > 0 && backend?.isRunning == true && (speakerQA != nil || helper?.isRunning == true)
     }
 
     private var isQwenInstalled: Bool {
@@ -1127,7 +1249,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canStart: Bool {
-        hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
+        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
             && !qwenVerifyRunning && !qwenMutatingModel
             && (speechLiveProvider == "apple_local" ? modelState == "installed"
                 : speechLiveProvider == "qwen_local" ? isQwenInstalled
@@ -1139,7 +1261,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canImport: Bool {
-        hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
+        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
             && !qwenVerifyRunning && !qwenMutatingModel
             && (speechFileProvider == "apple_local" ? fileModelState == "installed"
                 : speechFileProvider == "qwen_local" ? isQwenInstalled
@@ -1170,8 +1292,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             updateItem.title = "检查更新…"
         }
         startItem.isEnabled = canStart; stopItem.isEnabled = canStop
-        modelItem.isEnabled = hostReady
-        installItem.isEnabled = hostReady && activeMeeting == nil && !beginningCapture
+        modelItem.isEnabled = speakerQA == nil && hostReady
+        updateItem.isEnabled = speakerQA == nil && updateItem.isEnabled
+        installItem.isEnabled = speakerQA == nil && hostReady && activeMeeting == nil && !beginningCapture
             && ![modelState, fileModelState].contains("downloading")
             && [modelState, fileModelState].contains(where: { ["downloadable", "unknown"].contains($0) })
         updateRecordingStatus()
@@ -1201,7 +1324,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "canStart": canStart, "canStop": canStop,
             "backgroundRecording": backgroundMeeting.map { ["meetingId": $0, "captureState": captureState, "status": status,
                 "elapsed": recordingElapsed()] as [String: Any] } as Any? ?? NSNull(),
-            "canSelectSource": hostReady && activeMeeting == nil && !beginningCapture,
+            "canSelectSource": speakerQA == nil && hostReady && activeMeeting == nil && !beginningCapture,
             "canImport": canImport, "fileModelState": fileModelState,
             "inputKind": activeInput, "audioFileError": selectedAudioError,
             "audioSource": selectedInput.rawValue, "sourceLevels": sourceLevels, "sourceFrames": sourceFrames,
@@ -1296,6 +1419,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             : ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
                "densityPreference", "testId"]
         guard Set(body.keys).isSubset(of: allowedKeys) else { return }
+        if speakerQA != nil && !["requestState","workbenchConnected","workbenchConnectionFailed","reloadWorkbench"].contains(action) {
+            return
+        }
         guard !updates.installing || action == "requestState" else { return }
         switch action {
         case "requestState": publishNativeState()
@@ -1446,6 +1572,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                  decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         guard let url = navigationAction.request.url else { decisionHandler(.cancel); return }
+        if speakerQA != nil {
+            decisionHandler(isWorkbench(url) && navigationAction.targetFrame?.isMainFrame == true
+                            && !navigationAction.shouldPerformDownload ? .allow : .cancel)
+            return
+        }
         if navigationAction.shouldPerformDownload, isLocalBlob(url), isWorkbench(webView.url),
            isWorkbenchFrame(navigationAction.sourceFrame), exports.isEmpty {
             decisionHandler(.download); return
@@ -1463,7 +1594,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters,
                  initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping ([URL]?) -> Void) {
-        guard !closing, !updates.installing, pageLoaded, isWorkbench(webView.url),
+        guard speakerQA == nil, !closing, !updates.installing, pageLoaded, isWorkbench(webView.url),
               isWorkbenchFrame(frame), let window else {
             completionHandler(nil)
             return
@@ -1487,8 +1618,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
+                 initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
+                 decisionHandler: @escaping (WKPermissionDecision) -> Void) {
+        decisionHandler(speakerQA == nil ? .prompt : .deny)
+    }
+
     private func openExternal(_ url: URL) {
-        guard ["http", "https"].contains(url.scheme), !isLocal(url), url.user == nil, url.password == nil else { return }
+        guard speakerQA == nil, ["http", "https"].contains(url.scheme), !isLocal(url), url.user == nil, url.password == nil else { return }
         NSWorkspace.shared.open(url)
     }
 
@@ -3417,7 +3554,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()
         fileTask?.cancel()
-        Task { await QwenASRClient.shared.shutdown() }
+        if speakerQA == nil { Task { await QwenASRClient.shared.shutdown() } }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "workbench")
         for record in exports.values {
             record.download.cancel(nil)
@@ -3438,11 +3575,26 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 struct DesktopHostMain {
     @MainActor static func main() {
         signal(SIGPIPE, SIG_IGN)
+        let qaBundle = Bundle.main.bundleIdentifier == SpeakerQAWorkspace.identifier
+        let speakerQA: SpeakerQAWorkspace?
+        #if VERA_SPEAKER_QA
+        guard qaBundle, CommandLine.arguments.count == 1,
+              let workspace = try? SpeakerQAWorkspace.validated(
+                root:Bundle.main.object(forInfoDictionaryKey:"VeraQAWorkspace") as? String,
+                revision:Bundle.main.object(forInfoDictionaryKey:"ZSJHSourceRevision") as? String) else {
+            FileHandle.standardError.write(Data("Vera QA workspace rejected.\n".utf8))
+            exit(78)
+        }
+        speakerQA = workspace
+        #else
+        guard !qaBundle else { exit(78) }
+        speakerQA = nil
         if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--install-update" {
             exit(VeraUpdateInstallPlan.runHelper(planURL: URL(fileURLWithPath: CommandLine.arguments[2])))
         }
+        #endif
         let app = NSApplication.shared
-        let delegate = DesktopController()
+        let delegate = DesktopController(speakerQA:speakerQA)
         app.setActivationPolicy(.regular)
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }
