@@ -9,13 +9,14 @@ import subprocess
 import sys
 import time
 from urllib.request import build_opener, ProxyHandler, Request
+from urllib.error import HTTPError
 
 
 def private_dir(path):
     path.mkdir(mode=0o700)
 
 
-def main(executable, backend, models=None):
+def main(executable, backend, models=None, *, match=False):
     backend = Path(backend).resolve()
     adapter = backend / "tools" / "speaker_qa_fixture.py"
     revision = subprocess.check_output(["/usr/bin/git", "-C", str(backend), "rev-parse", "HEAD"], text=True).strip()
@@ -45,7 +46,8 @@ def main(executable, backend, models=None):
         env = {"HOME":str(workspace / "home"),"TMPDIR":str(workspace / "tmp"),
                "PATH":"/usr/bin:/bin:/usr/sbin:/sbin"}
         for step in ("init","fixture"):
-            subprocess.run([sys.executable,str(adapter),step,*args],env=env,stdin=subprocess.DEVNULL,
+            fixture_args = ["--match-fixture"] if match and step == "fixture" else []
+            subprocess.run([sys.executable,str(adapter),step,*args,*fixture_args],env=env,stdin=subprocess.DEVNULL,
                            stdout=subprocess.PIPE,check=True,timeout=45)
         fixture = json.loads((workspace / "fixture-receipt.json").read_text())
         mid = fixture["cases"]["archived"]
@@ -53,7 +55,7 @@ def main(executable, backend, models=None):
         server = subprocess.Popen([sys.executable,str(adapter),"serve",*args,"--port","0","--desktop","--audio"],
                                   env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
         children.append(server)
-        server.stdin.write(token + "\n")
+        server.stdin.write(token + "\n" + ("match-qa-v1\n" if match else ""))
         server.stdin.close()
         assert select.select([server.stdout],[],[],20)[0], "private backend handshake timed out"
         ready = json.loads(server.stdout.readline())
@@ -85,6 +87,9 @@ def main(executable, backend, models=None):
                 time.sleep(0.25)
             raise AssertionError(f"native coordinator did not reach {state}; {counts()}")
         first = start()
+        if match:
+            test_match(fixture, call, start, first, wait_for, vault)
+            return
         row = call("/live/v2/speaker-profiles/enroll",{"entries":[{
             "meeting_id":mid,"reference":{"segment_id":"qa-track:microphone-qa-track:aac-window","revision":1},
             "expected_attribution_version":1,"expected_authorization_version":1,"selected":True,
@@ -125,5 +130,79 @@ def main(executable, backend, models=None):
                 shutil.rmtree(directory)
 
 
+def test_match(fixture, call, start, first, wait_inventory, vault):
+    """No model, waveform or picked template is supplied by the test client."""
+    aid, bid = fixture["cases"]["archived"], fixture["cases"]["match_query"]
+    a = {"segment_id":"qa-track:microphone-qa-track:aac-window","revision":1}
+    same, unknown = fixture["match_query"]["same"], fixture["match_query"]["other"]
+    row = call("/live/v2/speaker-profiles/enroll",{"entries":[{
+        "meeting_id":aid,"reference":a,
+        "expected_attribution_version":1,"expected_authorization_version":1,
+        "selected":True,"environment":"room",
+        "consent":{"proof_ref":"local-SyntheticIndependentMatch","purposes":["enroll","match_archived"],
+                   "match_meetings":[bid],
+                   "expires_at":int(time.time())+300}}]})["results"][0]
+    assert row["state"] == "waiting_vault"
+    wait_inventory("active")
+    assert len(list(vault.glob("*/*.vsc"))) == 1
+
+    path = "/live/v2/meetings/" + bid
+    call(path + "/controls",{"action":"end"})
+    until = time.monotonic() + 20
+    while time.monotonic() < until:
+        meeting = call(path + "/snapshot")["meeting"]
+        if meeting["state"] == "ended" and any(track.get("archive_state") == "saved" for track in meeting["recordings"]):
+            break
+        time.sleep(0.25)
+    else:
+        raise AssertionError("ordinary B end did not publish an AAC track")
+
+    def status():
+        return call(path + "/speaker-match/status")
+    def request(target, confirm=True):
+        return call(path + "/speaker-match/request",{"expected_match_version":status()["match_version"],
+                    "reference":target,"confirm_archived_compare":confirm})
+    def wait(state):
+        until = time.monotonic() + 15
+        while time.monotonic() < until:
+            result = status()
+            if result["state"] == state:
+                return result
+            time.sleep(0.25)
+        raise AssertionError((state,status()["state"]))
+
+    try:
+        request(same,False)
+    except HTTPError as error:
+        assert error.code in (400,404,409)
+    else:
+        raise AssertionError("A enrollment was mistaken for B match consent")
+    raw = call(path + "/transcript")
+    task = request(same)
+    assert task["state"] == "waiting"
+    candidate = wait("suggested")
+    assert candidate["display_name"] == "合成归档样本"
+    assert call(path + "/transcript") == raw
+    call(path + "/speaker-match/withdraw",{"task_id":task["task_id"]})
+    assert status()["state"] in ("unavailable","withdrawn","idle","unknown")
+    assert request(unknown)["state"] == "waiting"
+    assert "display_name" not in wait("unknown")
+    first.terminate()
+    first.wait(timeout=5)
+    start()
+    assert request(same)["state"] == "waiting"
+    assert "display_name" not in wait("unknown")
+    # Abstention after restart did not remove or reuse an unreadable sample.
+    assert len(list(vault.glob("*/*.vsc"))) == 1
+    call("/live/v2/speaker-profiles/samples/" + row["sample_id"] + "/remove",
+             {"expected_sample_version":row["sample_version"]})
+    wait_inventory("removed")
+    assert not list(vault.glob("*/*.vsc"))
+    print("PASS: real local A->B comparison, withheld B permission and revocation, no change to raw transcript, "
+          "unknown signal, unavailable prior-process key, and durable withdrawal.")
+
+
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    args = sys.argv[1:]
+    match = bool(args and args[0] == "--match")
+    main(*(args[1:] if match else args),match=match)
