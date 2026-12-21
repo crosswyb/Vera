@@ -117,6 +117,7 @@ class SpeakerProfilesTest(unittest.TestCase):
             "epoch": "track", "identity": identity, "sample_rate": 48000, "channels": 1, "frames": 192000,
         })
         self.assertNotIn("path", str(claim))
+        self.assertEqual(claim["source"]["archive_directory"], meeting["directory"])
         self.receipt(row, prior, "prepared", status=409)
         self.receipt(row, claim, "prepared")
         disabled = self.qa.enable(expected=1, enabled=False)
@@ -268,6 +269,35 @@ class SpeakerProfilesTest(unittest.TestCase):
         version = {**in_flight, "sample_version": 2}
         self.receipt(version, removal, "unavailable")
         self.assertEqual(self.lookup(in_flight)["state"], "cleanup_pending")
+
+    def test_store_claim_token_is_never_returned_before_independent_commit(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        row = self.enroll(self.entry(refs[0], selected=True))["results"][0]
+        fence = self.wb.store._speaker_restore_fence
+        with patch.object(fence, "_write", side_effect=OSError("isolated authority sync refused")):
+            failed = self.host(row["sample_id"], "claim", {"sample_version": 1, "purpose": "store"}, status=409)
+            self.assertNotIn("lease", failed)
+        self.assertIs(self.lookup(row)["vault_store_issued"], False)
+        self.assertNotIn("vault_physical_version", self.lookup(row))
+        removed = self.qa.call(self.api + "/samples/" + row["sample_id"] + "/remove", {"expected_sample_version": 1})
+        self.assertEqual(removed["state"], "removed")
+        self.assertEqual(self.lookup(row)["physical_cleanup"], "never_issued")
+
+    def test_only_the_bound_host_can_attest_an_issued_allocation_was_absent(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        staged = self.enroll(self.entry(refs[0], selected=True))["results"][0]
+        self.advance(staged)
+        self.qa.call(self.api + "/samples/" + staged["sample_id"] + "/remove", {"expected_sample_version": 1})
+        cleanup = self.host(staged["sample_id"], "claim", {"sample_version": 2, "purpose": "remove"})
+        self.assertEqual(cleanup["physical_version"], 1)
+        self.host(staged["sample_id"], "receipt", {"sample_version":2, "lease":cleanup["lease"],
+                                                "outcome":"unallocated"}, headers=self.qa.native, status=404)
+        version = {**staged, "sample_version": 2}
+        self.receipt(version, cleanup, "unallocated")
+        self.receipt(version, cleanup, "unallocated", status=409)
+        self.assertEqual(self.lookup(staged)["state"], "removed")
+        self.assertEqual(self.lookup(staged)["physical_cleanup"], "unallocated")
+        self.assertNotIn("source", self.lookup(staged))
 
     def test_production_registrar_does_not_accept_profile_service_enable_flag(self):
         separate=self.wb.store.path.with_name("normal-profile-check.sqlite3")

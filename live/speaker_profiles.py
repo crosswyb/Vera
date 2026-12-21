@@ -89,7 +89,7 @@ class VaultClaim(Contract):
 class VaultReceipt(Contract):
     sample_version: int = Field(ge=1)
     lease: str = Field(pattern=r"^[A-Za-z0-9_-]{43}$")
-    outcome: Literal["prepared","activated","removed","unavailable"]
+    outcome: Literal["prepared","activated","removed","unallocated","unavailable"]
 
 
 def _all(db, kind, field, value):
@@ -272,7 +272,7 @@ class SpeakerProfiles:
             for name in tuple(sample):
                 if name not in ("profile_id","project_id","owner_id","meeting_id","version","state"):
                     del sample[name]
-            sample["state"] = "removed"
+            sample.update(state="removed", physical_cleanup="never_issued")
         self.wb.store._put(db,SAMPLE,sid,sample)
         if profile := _get(db,PROFILE,sample["profile_id"]):
             if profile["project_id"] == sample["project_id"] and profile["owner_id"] == sample["owner_id"]:
@@ -422,6 +422,59 @@ class SpeakerProfiles:
             _,sample,_ = self._host(db,actor,sid)
         self.sweep(mid=sample["meeting_id"],project=sample["project_id"],owner_id=sample["owner_id"])
 
+    def pending(self, actor):
+        """Only the explicitly enabled synthetic native host sees active jobs."""
+        with self.wb.store.read_transaction() as db:
+            agent = self.member(db, actor, "agent")
+            owners = [row for _, row in _all(db, "member", "project_id", agent["project_id"])
+                      if row.get("role") == "owner" and row.get("enabled")]
+            require(len(owners) == 1, UNAVAILABLE, 404)
+            owner = owners[0]
+        self.sweep(project=agent["project_id"], owner_id=owner["id"])
+        with self.wb.store.read_transaction() as db:
+            self.member(db, actor, "agent")
+            candidates = []
+            cursor = ""
+            while len(candidates) < 20:
+                rows = db.execute("""SELECT id,data FROM records WHERE kind=? AND id>?
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                    AND json_extract(data,'$.state') IN ('cleanup_pending','waiting_vault','prepared')
+                    ORDER BY id LIMIT 48""", (SAMPLE, cursor, agent["project_id"], owner["id"])).fetchall()
+                if not rows:
+                    break
+                cursor = rows[-1][0]
+                for sid, raw in rows:
+                    sample = json.loads(raw)
+                    if len(candidates) == 20:
+                        break
+                    lease = sample.get("lease") or {}
+                    if lease.get("boot") == self.wb.boot_id and lease.get("until", 0) > self.now():
+                        continue
+                    item = {"sample_id": sid, "profile_id": sample["profile_id"],
+                            "sample_version": sample["version"]}
+                    if sample["state"] == "cleanup_pending":
+                        physical = sample.get("vault_physical_version")
+                        if sample.get("vault_store_issued") is True and isinstance(physical, int):
+                            candidates.append({**item, "purpose": "remove", "physical_version": physical})
+                        continue
+                    profile = self._profile(db, owner, sample["profile_id"])
+                    if profile["state"] != "available" or not self._source_current(db, sample):
+                        continue
+                    source = sample["source"]
+                    begin, end = source["source_range"]
+                    if not (3000 <= end - begin <= 8000 or end - begin == 10000):
+                        continue
+                    meeting = _get(db, "wb_meeting", sample["meeting_id"])
+                    recording = next((r for r in meeting.get("recordings", ()) if r["id"] == source["recording_id"]), None)
+                    try:
+                        if recording and self._track_representation(db, meeting, recording):
+                            candidates.append({**item, "purpose": "store", "physical_version": sample["version"]})
+                    except LiveError:
+                        continue
+                if len(rows) < 48:
+                    break
+            return {"project_id": agent["project_id"], "owner_id": owner["id"], "items": candidates}
+
     def claim(self, actor, sid, claim):
         self._refresh_host_source(actor,sid)
         with self.wb.store.transaction() as db:
@@ -431,7 +484,7 @@ class SpeakerProfiles:
                 require(sample["state"] in {"waiting_vault","prepared"} and profile["state"]=="available"
                         and self._source_current(db,sample),"样本来源或授权当前不可用",409)
                 # A prepared sample from another launch must be prepared again.
-                sample.update(state="waiting_vault", vault_store_issued=True)
+                sample.update(state="waiting_vault", vault_store_issued=True, vault_physical_version=sample["version"])
             else:
                 require(sample["state"]=="cleanup_pending","样本不处于清理状态",409)
             lease=secrets.token_urlsafe(32)
@@ -441,13 +494,15 @@ class SpeakerProfiles:
             self.wb.store._put(db,SAMPLE,sid,sample)
             result={"sample_id":sid,"profile_id":sample["profile_id"],"sample_version":sample["version"],
                     "purpose":claim.purpose,"lease":lease}
+            if isinstance(physical := sample.get("vault_physical_version"), int):
+                result["physical_version"] = physical
             if claim.purpose=="store":
                 source = {k: v for k, v in sample["source"].items() if k != "subject_generation"}
                 meeting = _get(db, "wb_meeting", sample["meeting_id"])
                 track = next((r for r in meeting.get("recordings", ()) if r["id"] == source["recording_id"]), None)
                 require(track, "本段原录音不存在",409)
                 if representation := self._track_representation(db, meeting, track):
-                    source["representation"] = representation
+                    source.update(representation=representation, archive_directory=meeting["directory"])
                 # No path, raw original identity or kernel locator is ever
                 # inherited from the renderer's preview or request body.
                 result["source"] = source
@@ -466,13 +521,18 @@ class SpeakerProfiles:
                     and hmac.compare_digest(lease.get("digest",""),_hash(receipt.lease)),
                     "样本任务已失效",409)
             if purpose=="remove":
-                require(receipt.outcome in {"removed","unavailable"} and sample["state"]=="cleanup_pending",
+                require(receipt.outcome in {"removed","unallocated","unavailable"} and sample["state"]=="cleanup_pending",
                         "清理回执与任务不符",409)
-                if receipt.outcome=="removed":
+                if receipt.outcome=="unallocated":
+                    require(sample.get("vault_store_issued") is True and
+                            isinstance(sample.get("vault_physical_version"), int),
+                            "无法核对未分配的存储版本",409)
+                if receipt.outcome in {"removed","unallocated"}:
                     # Minimal tombstone. No retained sample, source text, or
                     # consent reference after actual isolated vault confirmation.
                     sample={name:sample[name] for name in ("profile_id","project_id","owner_id","meeting_id","version")}
-                    sample["state"]="removed"
+                    sample.update(state="removed", physical_cleanup=(
+                        "unallocated" if receipt.outcome=="unallocated" else "verified_removed"))
             else:
                 require(self._source_current(db,sample) and profile["state"]=="available"
                         and receipt.outcome in {"prepared","activated","unavailable"}, "样本用途或权限已变化",409)
@@ -557,6 +617,11 @@ def register_speaker_profiles(app, speaker, body, native_token):
     def speaker_profile_use(mid):
         local("owner")
         return jsonify(profiles.meeting_permission(g.member,mid,body(MatchPermission)))
+
+    @app.get("/internal/live/v2/speaker-profiles/pending")
+    def speaker_vault_pending():
+        host()
+        return jsonify(profiles.pending(g.member)), 200, {"Cache-Control": "no-store"}
 
     @app.post("/internal/live/v2/speaker-profiles/samples/<sid>/claim")
     def speaker_vault_claim(sid):

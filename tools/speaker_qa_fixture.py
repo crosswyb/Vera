@@ -2,7 +2,9 @@
 """Development-only backend adapter for the isolated speaker acceptance app."""
 from array import array
 from datetime import datetime, timezone
+import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -11,6 +13,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 
@@ -89,7 +92,7 @@ def arguments(raw):
     return command, state, output, root, revision
 
 
-def restrict_qa_process(state):
+def restrict_qa_process(state, *, seed_output=None):
     """Use locally seeded data only. No cloud, Feishu command, or proxy process."""
     safe_keys = {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"}
     allowed = {key: value for key, value in os.environ.items() if key in safe_keys}
@@ -114,21 +117,59 @@ def restrict_qa_process(state):
     socket.getaddrinfo = numeric_loopback
     socket.gethostbyname = deny
     socket.gethostbyname_ex = deny
-    # The normal CLI validates macOS ACLs using this exact local binary and
-    # path list. Do not replace that check or allow any other child process.
+    # The serving process can only invoke the normal CLI ACL check. The
+    # separate, non-serving fixture process may run the exact local Core Audio
+    # codec operations for its own newly generated media.
     popen = subprocess.Popen
     acl_command = ["/bin/ls", "-dleq", *map(str, (state, *state.parents))]
 
-    def local_acl_only(args, *rest, **kwargs):
-        if (args != acl_command or kwargs.get("shell") or kwargs.get("executable")
-                or kwargs.get("env") != {"LC_ALL": "C"}):
+    def in_fixture(path):
+        path = Path(path)
+        return (seed_output is not None and path.is_absolute()
+                and path.resolve().is_relative_to(seed_output) and path.resolve() != seed_output)
+
+    def seed_codec(args, options):
+        if seed_output is None:
+            return False
+        if args[:2] == ["/usr/bin/afinfo", "-x"] and len(args) == 3:
+            match = re.fullmatch(r"/dev/fd/([0-9]+)", args[2])
+            if not match:
+                return False
+            fd = int(match.group(1))
+            if options.get("pass_fds") != (fd,) or not stat.S_ISREG(os.fstat(fd).st_mode):
+                return False
+            name = os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0])
+            return in_fixture(name)
+        conversion = ("/usr/bin/afconvert", "-f", "caff", "-d", "LEF32")
+        archive = ("/usr/bin/afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", "-s", "0")
+        stem, paths = tuple(args[:-2]), args[-2:]
+        return (stem in (conversion, archive) and all(in_fixture(path) for path in paths)
+                and not options.get("pass_fds"))
+
+    def local_children_only(args, *rest, **kwargs):
+        if not isinstance(args, list) or kwargs.get("shell") or kwargs.get("executable"):
             deny()
-        return popen(args, *rest, **kwargs)
+        if args == acl_command and kwargs.get("env") == {"LC_ALL": "C"}:
+            return popen(args, *rest, **kwargs)
+        if kwargs.get("env") is None and kwargs.get("cwd") is None and seed_codec(args, kwargs):
+            return popen(args, *rest, **kwargs)
+        deny()
 
-    subprocess.Popen = local_acl_only
+    subprocess.Popen = local_children_only
 
 
-def configure_app(state, output):
+def private_vault_token(command):
+    if command != "serve" or sys.stdin.isatty():
+        return ""
+    raw = sys.stdin.buffer.read(45)
+    if not raw:
+        return ""
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{43}\n", raw):
+        fail("invalid private vault handshake")
+    return raw[:-1].decode("ascii")
+
+
+def configure_app(state, output, vault_token=""):
     import live_api
     original = live_api.create_app
     speaker_test_token = secrets.token_urlsafe(32)
@@ -142,7 +183,7 @@ def configure_app(state, output):
             fail("invalid isolated database request")
         extra = {**(config or {}), "WORKBENCH_ROOT": output, "WORKBENCH_SETTINGS_PATH": None,
                  "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
-                 "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token,
+                 "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token, "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": vault_token,
                  "WORKBENCH_SPEAKER_AUTHORITY_ROOT": authority_root, "WORKBENCH_SPEAKER_BACKUP_ROOT": root,
                  "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
                                             "live_asr_refinement": False, "memory_live_enrichment": False,
@@ -205,20 +246,46 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
         with wb.store.read_transaction() as db:
             meeting = wb.store._get(db, "wb_meeting", mid)
             recording = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
-        # The generated signal is silent, not speech, a voiceprint or any real input.
-        with wave.open(str(recording), "wb") as wav:
-            wav.setnchannels(1)
-            wav.setsampwidth(2)
-            wav.setframerate(16000)
-            wav.writeframes(array("h", [0]) * 64000)
+        frames = 64000
+        if finish:
+            # One approved-length digital sample, distinct from the preceding
+            # test phrases. This is generated locally, not a participant voice.
+            post("/internal" + base + "/audio-events", {**base_event, "seq": 5, "type": "transcript.final",
+                 "revision": 1, "segment_id": "aac-window", "audio_start_ms": 4000, "audio_end_ms": 8000,
+                 "text": "这四秒是纯合成发言，用来核对实际归档分轨。"}, agent)
+            post("/internal" + service + "window", {**scope, "authorization_version": 1, "lease": grant["lease"],
+                 "window_number": 2, "start_ms": 4000, "end_ms": 8000, "intervals": [
+                     {"quality":"speech","anonymous_group":"g3","start_ms":4000,"end_ms":8000}]}, speaker)
+            ref = {"segment_id":"qa-track:microphone-qa-track:aac-window","revision":1}
+            review = post(service + "preview", {"action":"label","refs":[ref],"display_name":"合成归档样本"})
+            post(service + "apply", {"preview_id":review["preview_id"],"operation_id":"qa-aac-confirmed-001"})
+            frames = 8 * 48000
+            with tempfile.TemporaryDirectory(prefix=".qa-signal-", dir=recording.parent) as scratch:
+                original = Path(scratch) / "digital.wav"
+                with wave.open(str(original), "wb") as wav:
+                    wav.setparams((1, 2, 48000, 0, "NONE", ""))
+                    wav.writeframes(array("h", (int(6500 * math.sin(2 * math.pi * 229 * i / 48000)
+                                     * (0.6 + 0.15 * math.sin(i / 3720))) if i >= 4 * 48000 else 0
+                                     for i in range(frames))).tobytes())
+                subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEF32", original, recording], check=True)
+        else:
+            # Used for the non-archived editing case only; no vault eligibility.
+            with wave.open(str(recording), "wb") as wav:
+                wav.setparams((1, 2, 16000, 0, "NONE", ""))
+                wav.writeframes(array("h", [0]) * frames)
         post("/internal" + base + "/audio-events",
              {**base_event, "seq": 8, "type": "audio.recording", "state": "saved",
-              "frames_received": 64000, "audio_end_ms": 4000}, agent)
+              "frames_received": frames, "audio_end_ms": 8000 if finish else 4000}, agent)
         post("/internal" + base + "/audio-events",
              {**base_event, "seq": 9, "type": "audio.status", "state": "stopped"}, agent)
         post(base + "/capture/finish", {"capture_epoch": "qa-track", "saved": True}, speech)
         if finish:
             post(base + "/controls", {"action": "end"})
+            wb.archive_recording(mid, "qa-track:microphone")
+            with wb.store.read_transaction() as db:
+                track = wb.store._get(db, "wb_meeting", mid)["recordings"][0]
+                if track.get("archive_state") != "saved" or not track.get("verified_track_archive"):
+                    fail("the fixture did not get an independently verified archived track")
         return mid
 
     review_mid = run("合成 QA · 待复核发言人", finish=False)
@@ -233,7 +300,9 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
         fail("normal archive did not produce synthetic HTML")
     from live.local_files import private_write
     receipt = {"revision": revision, "cases": {"review": review_mid, "archived": archived_mid},
-               "samples_per_case": 5, "input": "dev-only synthetic intervals / silent audio; not speaker inference"}
+               "segments": {"review": 5, "archived": 6},
+               "eligible_archive_window": {"start_ms": 4000, "end_ms": 8000, "sample_rate": 48000},
+               "input": "dev-only synthetic labels / silent or digitally generated tones; not speaker inference"}
     private_write(root / "fixture-receipt.json", json.dumps(receipt, ensure_ascii=False) + "\n")
     print(json.dumps({"fixture": "ready", "cases": 2, "revision": revision}))
 
@@ -243,8 +312,9 @@ def main():
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
-    restrict_qa_process(state)
-    qa_app, speaker_token = configure_app(state, output)
+    vault_token = private_vault_token(command)
+    restrict_qa_process(state, seed_output=output if command == "fixture" else None)
+    qa_app, speaker_token = configure_app(state, output, vault_token)
     if command in {"init", "serve"}:
         workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
         return
