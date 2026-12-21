@@ -104,16 +104,28 @@ private func accepted(_ listener: Int32) throws -> Int32 {
     try check(fd >= 0, "accept local child")
     return fd
 }
+private func fixtureScope(_ grant: UUID, seconds: Double = 10) -> SpeakerChannelScope {
+    .init(grant:grant, project:UUID(), meeting:UUID(), epoch:UUID(), track:"system",
+          purpose:.liveDiarization, authorizationVersion:1, allowedFrames:0..<100_000, deadline:.now + .seconds(seconds))
+}
+private func connected(_ fd:Int32, pid:Int32, grant:UUID) throws -> SpeakerPeerChannel {
+    let scope = fixtureScope(grant)
+    return try SpeakerPeerChannel(ownedFD:fd, expectedPID:pid, scope:scope, current:{ scope })
+}
 private func receive(_ c: SpeakerPeerChannel, grant: UUID) throws -> Data {
     let deadline = clockNS() + 2_000_000_000
     repeat {
-        if let (_, d) = try c.receive(for: grant) { return d }
+        if let receipt = try c.receive(for:grant) {
+            var bytes = Data()
+            try c.commit(receipt, for:grant) { bytes = $0 }
+            return bytes
+        }
         usleep(200)
     } while clockNS() < deadline
     throw Probe.failed("result timeout")
 }
 private func send(_ c: SpeakerPeerChannel, _ d: Data, _ seq: Int, _ grant: UUID) throws {
-    try check(try c.send(d, sequence:UInt64(seq), for:grant) == .written, "unexpected gap")
+    try check(try c.send(d, sequence:UInt64(seq), frames:UInt64(seq)..<UInt64(seq+1), for:grant) == .written, "unexpected gap")
 }
 private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
     try check(bytes == fixture, "unaltered synthetic sample")
@@ -137,6 +149,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         try runA(root: root)
         try runB(root: root)
         try stressAndDeny(root: root)
+        try liveRevocation(root:root)
         let after = try Child("direct-worker-once")
         defer { after.killIfRunning() }
         try after.input.write(contentsOf: fixture); try after.input.close()
@@ -158,7 +171,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         if role == "host-owned-worker" {
             let listener = try listenUnix(info.path)
             defer { close(listener); unlink(info.path) }
-            let link = try SpeakerPeerChannel(ownedFD:accepted(listener),expectedPID:info.expectedPID,grant:info.grant)
+            let link = try connected(accepted(listener),pid:info.expectedPID,grant:info.grant)
             for i in 1...batches {
                 let reply = try workerReply(receive(link,grant:info.grant),i)
                 try stdout.write(contentsOf:reply)
@@ -167,9 +180,9 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
             try stdout.write(contentsOf:be(rss()))
             return
         }
-        let link = try SpeakerPeerChannel(ownedFD:connectUnix(info.path),expectedPID:info.expectedPID,grant:info.grant)
-        if role == "stale-writer" {
-            try send(link,fixture,1,info.grant)
+        let link = try connected(connectUnix(info.path),pid:info.expectedPID,grant:info.grant)
+        if role == "stale-writer" || role == "discontinuous-writer" {
+            try send(link,fixture,role == "stale-writer" ? 1 : 3,info.grant)
             return
         }
         if role == "stalled-consumer" {
@@ -206,7 +219,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         let helper = try Child("helper-owns-worker")
         defer { helper.killIfRunning() }
         try helper.control(.init(path:path,expectedPID:getpid(),grant:g))
-        let link = try SpeakerPeerChannel(ownedFD:accepted(listener),expectedPID:helper.process.processIdentifier,grant:g)
+        let link = try connected(accepted(listener),pid:helper.process.processIdentifier,grant:g)
         var first: UInt64 = 0
         for i in 1...batches {
             try check(try scalar(receive(link,grant:g)) == UInt64(i),"direct and relayed parent pipe")
@@ -236,6 +249,75 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         try helper.ensureExit(); try worker.ensureExit()
         report("B",first,clockNS()-end,helperRSS,workerRSS)
     }
+    private static func liveRevocation(root: String) throws {
+        let gapPath = root + "/gap", grant = UUID()
+        let listener = try listenUnix(gapPath)
+        defer { close(listener); unlink(gapPath) }
+        let source = try Child("discontinuous-writer")
+        defer { source.killIfRunning() }
+        try source.control(.init(path:gapPath,expectedPID:getpid(),grant:grant))
+        let peer = try connected(accepted(listener),pid:source.process.processIdentifier,grant:grant)
+        var sequenceGap: Range<UInt64>?
+        for _ in 0..<100 {
+            if let receipt = try peer.receive(for:grant) {
+                sequenceGap = receipt.uncoveredSequences
+                try check(receipt.frames == 3..<4, "track range survives framing")
+                try peer.commit(receipt,for:grant) { _ in }
+                do {
+                    try peer.commit(receipt,for:grant) { _ in }
+                    throw Probe.failed("same receipt applied twice")
+                } catch SpeakerPeerChannel.Failure.stale {}
+                break
+            }
+            usleep(500)
+        }
+        try check(sequenceGap == 1..<3, "missing sequence interval attached to receipt")
+        try source.ensureExit()
+        for (index, variant) in ["stop","revoked","track","meeting","epoch","purpose","version","window","expiry"].enumerated() {
+            let path = root + "/c\(index)", g = UUID()
+            let listener = try listenUnix(path)
+            defer { close(listener); unlink(path) }
+            let worker = try Child("stale-writer")
+            defer { worker.killIfRunning() }
+            let original = fixtureScope(g,seconds:variant == "expiry" ? 0.25 : 10)
+            var current: SpeakerChannelScope? = original
+            try worker.control(.init(path:path,expectedPID:getpid(),grant:g))
+            let link = try SpeakerPeerChannel(ownedFD:accepted(listener),
+                                               expectedPID:worker.process.processIdentifier,
+                                               scope:original,current:{ current })
+            var receipt: SpeakerPeerChannel.Receipt?
+            for _ in 0..<100 {
+                receipt = try link.receive(for:g)
+                if receipt != nil { break }
+                usleep(500)
+            }
+            guard let receipt else { throw Probe.failed("missing live result") }
+            switch variant {
+            case "stop": link.invalidate()
+            case "revoked": current = nil
+            case "expiry": usleep(300_000)
+            default:
+                current = .init(grant:g,project:original.project,
+                                meeting:variant == "meeting" ? UUID() : original.meeting,
+                                epoch:variant == "epoch" ? UUID() : original.epoch,
+                                track:variant == "track" ? "microphone" : original.track,
+                                purpose:variant == "purpose" ? .approvedEnrollment : original.purpose,
+                                authorizationVersion:original.authorizationVersion + (variant == "version" ? 1 : 0),
+                                allowedFrames:variant == "window" ? 2..<10_000 : original.allowedFrames,
+                                deadline:original.deadline)
+            }
+            do {
+                try link.commit(receipt,for:g) { _ in throw Probe.failed("late result reached storage boundary") }
+                throw Probe.failed("late result unexpectedly accepted")
+            } catch SpeakerPeerChannel.Failure.stale {}
+            do {
+                _ = try link.send(Data([1]),sequence:1,frames:0..<1,for:g)
+                throw Probe.failed("outbound after invalidation")
+            } catch SpeakerPeerChannel.Failure.stale {}
+            try worker.ensureExit()
+        }
+    }
+
     private static func stressAndDeny(root: String) throws {
         // Reconnect a genuine child of the correct PID/UID using an old
         // grant. Its frame must fail at the new receiver, across real IPC.
@@ -246,7 +328,7 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
         defer { stale.killIfRunning() }
         let current = UUID()
         try stale.control(.init(path:stalePath,expectedPID:getpid(),grant:UUID()))
-        let newLink = try SpeakerPeerChannel(ownedFD:accepted(quarantine),expectedPID:stale.process.processIdentifier,grant:current)
+        let newLink = try connected(accepted(quarantine),pid:stale.process.processIdentifier,grant:current)
         do {
             _ = try receive(newLink,grant:current)
             throw Probe.failed("accepted previous grant after reconnection")
@@ -262,20 +344,20 @@ private func workerReply(_ bytes: Data, _ sequence: Int) throws -> Data {
             let fd = try accepted(listener)
             if wrongPeer {
                 do {
-                    _ = try SpeakerPeerChannel(ownedFD:fd,expectedPID:getpid(),grant:g)
+                    _ = try connected(fd,pid:getpid(),grant:g)
                     throw Probe.failed("accepted different process")
                 } catch SpeakerPeerChannel.Failure.wrongPeer { continue }
             }
-            let link = try SpeakerPeerChannel(ownedFD:fd,expectedPID:task.process.processIdentifier,grant:g)
+            let link = try connected(fd,pid:task.process.processIdentifier,grant:g)
             do {
-                _ = try link.send(fixture,sequence:1,for:UUID())
+                _ = try link.send(fixture,sequence:1,frames:0..<1,for:UUID())
                 throw Probe.failed("accepted obsolete grant")
             } catch SpeakerPeerChannel.Failure.stale {}
             let start = clockNS()
             var pressure = false
             for n in 1...2048 {
                 do {
-                    if try link.send(fixture,sequence:UInt64(n),for:g) == .dropped { pressure = true; break }
+                    if try link.send(fixture,sequence:UInt64(n),frames:0..<1,for:g) == .dropped { pressure = true; break }
                 } catch SpeakerPeerChannel.Failure.unavailable { pressure = true; break }
             }
             link.invalidate()

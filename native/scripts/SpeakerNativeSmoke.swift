@@ -16,6 +16,7 @@ private final class MemoryOnlyKeys: SpeakerMasterKeyProvider {
     var values: [UUID: SymmetricKey] = [:]
     var locked = false
     var created = 0
+    var readCount = 0
     func create(domain: UUID) throws -> SymmetricKey {
         guard !locked, values[domain] == nil else { throw SpeakerVaultError.conflict }
         created += 1
@@ -24,6 +25,7 @@ private final class MemoryOnlyKeys: SpeakerMasterKeyProvider {
         return key
     }
     func read(domain: UUID) throws -> SymmetricKey {
+        readCount += 1
         guard !locked, let key = values[domain] else { throw SpeakerVaultError.unavailable }
         return key
     }
@@ -52,83 +54,146 @@ private final class SyntheticTrack: CapturedAudioSource {
     static func vault(_ parent: URL) throws {
         let keys = MemoryOnlyKeys()
         let scope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
-        let a = SpeakerSampleVersion(scope: scope, profile: UUID(), source: UUID(), modelGeneration: UUID(), version: 1)
-        let b = SpeakerSampleVersion(scope: scope, profile: a.profile, source: UUID(), modelGeneration: a.modelGeneration, version: 2)
+        let a = SpeakerSampleVersion(scope:scope, profile:UUID(), source:UUID(), modelGeneration:UUID(), version:1)
+        let b = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:2)
+        let interruption = SpeakerSampleVersion(scope:scope, profile:a.profile, source:UUID(), modelGeneration:a.modelGeneration, version:3)
+        let record = Data("fixture sample - not a real voice".utf8)
         var active: [SpeakerSampleVersion] = []
-        var staged = [a, b]
+        var staged = [a,b,interruption]
         var erased: [SpeakerSampleVersion] = []
+        var canPublish = true
+        var syncAttempts = 0
+        var syncSucceeds = true
         let ledger: (SpeakerSampleVersion, SpeakerVaultUse) -> Bool = { ref, action in
             switch action {
             case .read: return active.contains(ref)
-            case .stage: return staged.contains(ref)
+            case .stage:
+                guard staged.contains(ref) else { return false }
+                if ref == interruption {
+                    let current = canPublish
+                    canPublish = false
+                    return current
+                }
+                return true
             case .erase: return erased.contains(ref)
             }
         }
         var ownerPresent = true
-        func open(_ s: SpeakerVaultScope = scope, _ createNew: Bool = false) throws -> SpeakerVault {
-            try SpeakerVault(parent: parent, scope: s, createNew: createNew, keys: keys, ownerSessionActive: { ownerPresent }, mayUse: ledger)
+        func open(_ s: SpeakerVaultScope = scope, _ mode: SpeakerVault.OpenMode = .use) throws -> SpeakerVault {
+            try SpeakerVault(parent:parent, scope:s, mode:mode, keys:keys,
+                ownerSessionActive:{ ownerPresent }, synchronizeDirectory:{ fd in
+                    syncAttempts += 1
+                    return syncSucceeds ? fsync(fd) : -1
+                }, mayUse:ledger)
         }
         try rejects("reading non-existent vault must not create keys") { _ = try open() }
-        let record = Data("fixture sample - not a real voice".utf8)
-        var vault: SpeakerVault? = try open(scope, true)
+        var vault: SpeakerVault? = try open(scope,.create)
         ownerPresent = false
-        try rejects("locked owner session cannot use open handle") { try vault!.stage(record, as:a) }
+        try rejects("locked owner session cannot use open handle") { try vault!.stage(record,as:a) }
         ownerPresent = true
-        try vault!.stage(record, as: a)
+        try vault!.stage(record,as:a)
         try rejects("staged != committed") { _ = try vault!.read(a) }
-        try rejects("no overwrite of existing object") { try vault!.stage(Data([1]), as: a) }
+        try rejects("no overwrite of existing object") { try vault!.stage(Data([1]),as:a) }
         staged.removeAll { $0 == a }; active.append(a)
         try check(try vault!.read(a) == record, "authenticated round trip")
-        try vault!.stage(Data([9,8,7]), as: b)
-        staged.removeAll(); active.append(b)
+        try vault!.stage(Data([9,8,7]),as:b)
+        try rejects("ledger withdrawn after writing transfer but before final rename") {
+            try vault!.stage(Data([4,5,6]),as:interruption)
+        }
         vault!.invalidate()
         try rejects("invalidated handle cannot later decrypt") { _ = try vault!.read(a) }
         vault = nil
-        let domainDir = parent.appendingPathComponent([scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: "."))
-        let blobs = try FileManager.default.contentsOfDirectory(at: domainDir, includingPropertiesForKeys: nil)
-        try check(blobs.count == 2, "no residual temporary files")
-        for file in blobs {
-            let ciphertext = try Data(contentsOf: file)
-            try check(ciphertext.range(of: record) == nil, "no plaintext at rest")
+        var domainDir = parent.appendingPathComponent([scope.owner,scope.project,scope.domain].map(\.uuidString).joined(separator:"."))
+        let blobs = try FileManager.default.contentsOfDirectory(at:domainDir,includingPropertiesForKeys:nil)
+        let finalFiles = blobs.filter { $0.pathExtension == "vsc" }
+        let pending = try requireOne(blobs.filter { $0.pathExtension == "pending" })
+        try check(finalFiles.count == 2, "only the completed generations are published")
+        for file in finalFiles + [pending] {
+            try check(try Data(contentsOf:file).range(of:record) == nil, "no plaintext at rest")
         }
-        let pending = domainDir.appendingPathComponent("." + UUID().uuidString + ".pending")
-        try Data([1,2,3]).write(to: pending)
-        var other = SpeakerVaultScope(project: UUID(), owner: scope.owner, domain: scope.domain)
-        try rejects("different project cannot even open the domain") { _ = try open(other) }
-        other = .init(project: scope.project, owner: UUID(), domain: scope.domain)
-        try rejects("different owner cannot even open the domain") { _ = try open(other) }
+        let unrelated = domainDir.appendingPathComponent("." + UUID().uuidString + ".pending")
+        try Data([1,2,3]).write(to:unrelated)
+        let otherProject = SpeakerVaultScope(project:UUID(),owner:scope.owner,domain:scope.domain)
+        let otherOwner = SpeakerVaultScope(project:scope.project,owner:UUID(),domain:scope.domain)
+        for other in [otherProject,otherOwner] {
+            try rejects("another scope cannot open the domain") { _ = try open(other) }
+        }
+        var backup = URLResourceValues()
+        backup.isExcludedFromBackup = false
+        try domainDir.setResourceValues(backup)
+        try rejects("normal reopen rejects missing backup exclusion") { _ = try open() }
+        backup.isExcludedFromBackup = true
+        try domainDir.setResourceValues(backup)
         keys.locked = true
         try rejects("locked") { _ = try open() }
-        try rejects("existing domain cannot recreated when locked") { _ = try open(scope, true) }
+        try rejects("existing domain cannot recreated when locked") { _ = try open(scope,.create) }
         keys.locked = false
-        let saved = keys.values.removeValue(forKey: scope.domain)!
-        try rejects("missing key") { _ = try open() }
+        let saved = keys.values.removeValue(forKey:scope.domain)!
+        try rejects("missing key cannot open for use") { _ = try open() }
         try check(keys.created == 1, "no automatic re-key")
+
+        // An authorized owner can finish local deletion even when no key can
+        // be loaded. This also covers a normal restart after a partial write.
+        staged.removeAll { $0 == interruption }
+        erased.append(interruption)
+        active.removeAll { $0 == a }; erased.append(a)
+        let priorReads = keys.readCount
+        keys.locked = true
+        vault = try open(scope,.cleanup)
+        try rejects("cleanup handle cannot decrypt") { _ = try vault!.read(a) }
+        try rejects("unrelated sample cannot be erased") { try vault!.erase(b) }
+        try vault!.erase(interruption)
+        syncSucceeds = false
+        try rejects("unlink without durable sync can't acknowledge cleanup") { try vault!.erase(a) }
+        let beforeRetry = syncAttempts
+        syncSucceeds = true
+        try vault!.erase(a); try vault!.erase(a)
+        try check(syncAttempts == beforeRetry+2, "already absent still rechecks durable synchronization")
+        try check(keys.readCount == priorReads, "cleanup never touches key provider")
+        try check(!FileManager.default.fileExists(atPath:pending.path), "registered interrupted file was removed")
+        try check(FileManager.default.fileExists(atPath:unrelated.path), "unregistered file was untouched")
+        vault = nil
+        keys.locked = false
         keys.values[scope.domain] = saved
         vault = try open()
-        try check(try vault!.read(a) == record, "same isolated key after reopen")
-        try check(!FileManager.default.fileExists(atPath:pending.path), "orphan encrypted temporary cleaned on restart")
-        let otherEncoder = SpeakerSampleVersion(scope:scope, profile:a.profile, source:a.source,
-                                                modelGeneration:UUID(), version:a.version)
+        try vault!.verifyPublishedStage(b)
+        try rejects("reconciliation is not activation") { _ = try vault!.read(b) }
+        staged.removeAll(); active.append(b)
+        try check(try vault!.read(b) == Data([9,8,7]), "surviving source restored after reopen")
+        let otherEncoder = SpeakerSampleVersion(scope:scope,profile:b.profile,source:b.source,
+                                                 modelGeneration:UUID(),version:b.version)
         active.append(otherEncoder)
         try rejects("another encoder cannot reuse prior sample") { _ = try vault!.read(otherEncoder) }
-        // An old backup cannot turn revoked ledger entries back on.
-        active.removeAll { $0 == a }; erased.append(a)
-        try rejects("revoked sample immediately unavailable") { _ = try vault!.read(a) }
-        try vault!.erase(a); try vault!.erase(a)
-        try check(try vault!.read(b) == Data([9,8,7]), "unrelated source intact")
+        try rejects("revoked sample cannot return") { _ = try vault!.read(a) }
+        vault = nil
         active.removeAll(); erased.append(b)
-        let leaf = try FileManager.default.contentsOfDirectory(at: domainDir, includingPropertiesForKeys: nil)[0]
+        vault = try open(scope,.cleanup)
+        let leaf = try requireOne(FileManager.default.contentsOfDirectory(at:domainDir,includingPropertiesForKeys:nil)
+            .filter { $0.pathExtension == "vsc" })
         let savedFile = domainDir.appendingPathComponent("holder")
-        try FileManager.default.moveItem(at: leaf, to: savedFile)
-        try FileManager.default.createSymbolicLink(at: leaf, withDestinationURL: savedFile)
+        try FileManager.default.moveItem(at:leaf,to:savedFile)
+        try FileManager.default.createSymbolicLink(at:leaf,withDestinationURL:savedFile)
         try rejects("don't follow foreign files") { try vault!.erase(b) }
-        try FileManager.default.removeItem(at: leaf)
-        try FileManager.default.moveItem(at: savedFile, to: leaf)
+        try FileManager.default.removeItem(at:leaf)
+        try FileManager.default.moveItem(at:savedFile,to:leaf)
         try vault!.erase(b)
         vault = nil
-        vault = try open()
-        try rejects("erased isn't restorable") { _ = try vault!.read(b) }
+
+        // Validate the pin against an ordinary synthetic file only. This
+        // check deliberately never calls an actual Security/Keychain API.
+        let pinFile = parent.appendingPathComponent("pin-file")
+        let retained = parent.appendingPathComponent("previous-pin-file")
+        try Data([1]).write(to:pinFile)
+        let target = try SpeakerKeychainTarget(path:pinFile.path)
+        try target.verify()
+        try FileManager.default.moveItem(at:pinFile,to:retained)
+        try Data([2]).write(to:pinFile)
+        try rejects("replacement keychain target cannot satisfy old identity") { try target.verify() }
+    }
+
+    private static func requireOne<T>(_ values: [T]) throws -> T {
+        guard values.count == 1, let value = values.first else { throw SmokeError.failed("expected one managed object") }
+        return value
     }
 
     @MainActor static func feed(_ parent: URL) async throws {
@@ -173,9 +238,17 @@ private final class SyntheticTrack: CapturedAudioSource {
             core.onEvent = { events.append($0) }
             try await core.start(.init(meetingID: "fixture", sources: [.system], locale:"zh-CN",
                                        transcribe:false, recordingDirectory:parent,captureEpoch:epoch))
-            for _ in 0..<20 { device.onAudio?(chunk) }
+            for _ in 0..<10 { device.onAudio?(chunk) }
             for _ in 0..<60 { await Task.yield() }
-            try await Task.sleep(for: .milliseconds(35))
+            try await Task.sleep(for:.milliseconds(35))
+            if enabled {
+                try check(side.droppedWindows > 0, "stalled side loses only its windows")
+                core.revokeSpeakerProcessing()
+                try check(side.grant == nil && side.next(for:g) == nil, "active revoke closes the side feed")
+            }
+            for _ in 0..<10 { device.onAudio?(chunk) }
+            for _ in 0..<60 { await Task.yield() }
+            try await Task.sleep(for:.milliseconds(35))
             let beforeStop = ContinuousClock.now
             await core.stop()
             let elapsed = ContinuousClock.now - beforeStop
@@ -185,7 +258,7 @@ private final class SyntheticTrack: CapturedAudioSource {
             try check(events.filter { $0.type == "audio.recording" && $0.state == "saved" }.count == 1, "unmodified recording event")
             try check(events.allSatisfy { !$0.type.contains("speaker") }, "no acoustic payload on event path")
             if enabled {
-                try check(side.droppedWindows > 0 && side.grant == nil && side.next(for:g) == nil, "stalled side dropped; stop invalidated old grant")
+                try check(side.grant == nil && side.next(for:g) == nil, "stop cannot revive old grant")
             }
         }
     }

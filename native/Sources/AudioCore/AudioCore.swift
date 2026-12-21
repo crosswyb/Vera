@@ -136,6 +136,12 @@ public final class AudioCore {
         await task.value
     }
 
+    /// Revoke acoustic processing without changing audio consent, release,
+    /// recording, or ASR. A withdrawn side feed cannot be reopened in-place.
+    func revokeSpeakerProcessing() {
+        for stream in streams { stream.revokeSpeakerProcessing() }
+    }
+
     public func pauseRecognitionForDeliveryBacklog() {
         for stream in streams { stream.pauseRecognitionForDeliveryBacklog() }
     }
@@ -339,8 +345,10 @@ private final class CaptureStream {
 
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
+    func revokeSpeakerProcessing() { speakerFeed?.invalidate() }
+
     func halt(discardBuffered: Bool = false) {
-        speakerFeed?.invalidate()
+        revokeSpeakerProcessing()
         silenceWatchdog?.cancel()
         silenceWatchdog = nil
         if discardBuffered { inputTask?.cancel() }

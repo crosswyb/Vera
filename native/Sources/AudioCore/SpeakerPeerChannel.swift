@@ -1,6 +1,21 @@
 import Darwin
 import Foundation
 
+/// Issued only by the trusted host after matching independent consent. No
+/// ambient meeting or transcription lease is sufficient for this connection.
+struct SpeakerChannelScope: Equatable {
+    enum Purpose: String { case liveDiarization, authorizedReprocess, approvedEnrollment }
+    let grant: UUID
+    let project: UUID
+    let meeting: UUID
+    let epoch: UUID
+    let track: String
+    let purpose: Purpose
+    let authorizationVersion: UInt64
+    let allowedFrames: Range<UInt64>
+    let deadline: ContinuousClock.Instant
+}
+
 /// Dedicated, bounded native channel. Owner calls this on the side-path serial
 /// executor (never the recording/control queue). No reconnect or implicit
 /// authentication on an old peer. A partially written frame cannot be reused.
@@ -8,19 +23,40 @@ final class SpeakerPeerChannel {
     enum Failure: Error { case wrongPeer, stale, invalidFrame, unavailable }
     enum Sent { case written, dropped }
     private var fd: Int32
-    private let grant: UUID
+    struct Receipt {
+        fileprivate let channel: UUID
+        let sequence: UInt64
+        let frames: Range<UInt64>
+        /// Missing or displaced frames since the last applied receipt.
+        let uncoveredSequences: Range<UInt64>?
+    }
+    private var pending: (receipt: Receipt, bytes: Data)?
+    private let scope: SpeakerChannelScope
+    private let lifecycle: () -> SpeakerChannelScope?
+    private let channelID = UUID()
+    private let lock = NSRecursiveLock()
+    private var expiry: DispatchWorkItem?
+    private var committed: UInt64 = 0
     private var input = Data()
     private var sent: UInt64 = 0
     private var received: UInt64 = 0
-    private static let header = 16 + 8 + 4
+    private static let header = 16 + 8 + 8 + 8 + 4
     static let maxPayload = 65_536
 
     /// Consumes ownedFD, including on failure. expectedPID must come from the
     /// host's live child Process or the parent's private control pipe, never a
     /// PID claimed by the connecting peer.
-    init(ownedFD: Int32, expectedPID: pid_t, grant: UUID) throws {
+    init(ownedFD: Int32, expectedPID: pid_t, scope: SpeakerChannelScope,
+         current: @escaping () -> SpeakerChannelScope?) throws {
         fd = ownedFD
-        self.grant = grant
+        self.scope = scope
+        self.lifecycle = current
+        guard scope.authorizationVersion > 0, !scope.allowedFrames.isEmpty, ["system", "microphone", "archived"].contains(scope.track),
+              (scope.track != "archived" || scope.purpose != .liveDiarization),
+              scope.deadline > .now, current() == scope else {
+            invalidate()
+            throw Failure.stale
+        }
         var family = sockaddr_storage()
         var addrLength = socklen_t(MemoryLayout.size(ofValue: family))
         let peerResult = withUnsafeMutablePointer(to: &family) { ptr in
@@ -42,28 +78,72 @@ final class SpeakerPeerChannel {
             invalidate()
             throw Failure.wrongPeer
         }
+        let remaining = ContinuousClock.now.duration(to:scope.deadline).components
+        // Grants are naturally short-lived. Overflow or a stale grant closes
+        // immediately rather than scheduling a wrapped expiry in the future.
+        guard remaining.seconds >= 0, remaining.seconds <= 86_400 else {
+            invalidate()
+            throw Failure.stale
+        }
+        let ns = Int(remaining.seconds) * 1_000_000_000 + Int(remaining.attoseconds / 1_000_000_000)
+        let expiration = DispatchWorkItem { [weak self] in self?.invalidate() }
+        self.expiry = expiration
+        DispatchQueue.global(qos:.utility).asyncAfter(deadline:.now() + .nanoseconds(ns), execute:expiration)
     }
 
     deinit { invalidate() }
+    /// The host actively calls this on stop/withdrawal/session switch before
+    /// a new worker starts. Buffered PCM/result bytes are no longer usable.
     func invalidate() {
+        lock.lock()
+        defer { lock.unlock() }
+        expiry?.cancel()
+        expiry = nil
         if fd >= 0 { shutdown(fd, SHUT_RDWR); close(fd); fd = -1 }
         input.removeAll(keepingCapacity: false)
+        pending = nil
     }
 
     private func validate(_ expected: UUID) throws {
-        guard fd >= 0, expected == grant else { throw Failure.stale }
+        guard fd >= 0, expected == scope.grant else { throw Failure.stale }
+        guard scope.deadline > .now, lifecycle() == scope else {
+            invalidate()
+            throw Failure.stale
+        }
     }
 
-    func send(_ data: Data, sequence: UInt64, for expected: UUID) throws -> Sent {
+    /// Recheck at the instant a native result is applied. Caller must update
+    /// the consent ledger and run this short commit under the same host-side
+    /// serialization; an asynchronous consumer must not retain the payload.
+    func commit(_ receipt: Receipt, for expected: UUID, apply: (Data) throws -> Void) throws {
+        lock.lock()
+        defer { lock.unlock() }
         try validate(expected)
-        guard !data.isEmpty, data.count <= Self.maxPayload, sequence > sent else {
+        guard receipt.channel == channelID, receipt.sequence > committed,
+              let pending, pending.receipt.sequence == receipt.sequence else { throw Failure.stale }
+        self.pending = nil
+        committed = receipt.sequence
+        try apply(pending.bytes)
+    }
+
+    func send(_ data: Data, sequence: UInt64, frames: Range<UInt64>, for expected: UUID) throws -> Sent {
+        lock.lock()
+        defer { lock.unlock() }
+        try validate(expected)
+        guard !data.isEmpty, data.count <= Self.maxPayload, sequence > sent,
+              !frames.isEmpty, frames.lowerBound >= scope.allowedFrames.lowerBound,
+              frames.upperBound <= scope.allowedFrames.upperBound else {
             throw Failure.invalidFrame
         }
-        var token = grant.uuid
+        var token = scope.grant.uuid
         var seq = sequence.bigEndian
+        var start = frames.lowerBound.bigEndian
+        var end = frames.upperBound.bigEndian
         var size = UInt32(data.count).bigEndian
         var frame = Swift.withUnsafeBytes(of: &token) { Data($0) }
         Swift.withUnsafeBytes(of: &seq) { frame.append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &start) { frame.append(contentsOf: $0) }
+        Swift.withUnsafeBytes(of: &end) { frame.append(contentsOf: $0) }
         Swift.withUnsafeBytes(of: &size) { frame.append(contentsOf: $0) }
         frame.append(data)
         let result = frame.withUnsafeBytes { Darwin.send(fd, $0.baseAddress, $0.count, 0) }
@@ -75,19 +155,25 @@ final class SpeakerPeerChannel {
 
     /// Read at most one complete frame per poll. All buffering is bounded and
     /// all frames are tied to a single authorization generation on both ends.
-    func receive(for expected: UUID) throws -> (UInt64, Data)? {
+    func receive(for expected: UUID) throws -> Receipt? {
+        lock.lock()
+        defer { lock.unlock() }
         try validate(expected)
         if input.count < Self.header {
             try readAvailable(limit: Self.header - input.count)
             if input.count < Self.header { return nil }
         }
-        let (matches, seq, size) = input.withUnsafeBytes { raw -> (Bool, UInt64, Int) in
+        let (matches, seq, start, end, size) = input.withUnsafeBytes { raw -> (Bool, UInt64, UInt64, UInt64, Int) in
             let receivedID = UUID(uuid: raw.loadUnaligned(as: uuid_t.self))
-            return (receivedID == grant,
+            return (receivedID == scope.grant,
                     raw.loadUnaligned(fromByteOffset: 16, as: UInt64.self).bigEndian,
-                    Int(raw.loadUnaligned(fromByteOffset: 24, as: UInt32.self).bigEndian))
+                    raw.loadUnaligned(fromByteOffset: 24, as: UInt64.self).bigEndian,
+                    raw.loadUnaligned(fromByteOffset: 32, as: UInt64.self).bigEndian,
+                    Int(raw.loadUnaligned(fromByteOffset: 40, as: UInt32.self).bigEndian))
         }
-        guard matches, seq > received, (1...Self.maxPayload).contains(size) else {
+        guard matches, seq > received, (1...Self.maxPayload).contains(size),
+              start < end, start >= scope.allowedFrames.lowerBound,
+              end <= scope.allowedFrames.upperBound else {
             invalidate(); throw Failure.invalidFrame
         }
         let needed = Self.header + size - input.count
@@ -95,8 +181,12 @@ final class SpeakerPeerChannel {
         guard input.count == Self.header + size else { return nil }
         let payload = Data(input.dropFirst(Self.header))
         input.removeAll(keepingCapacity: true)
+        try validate(expected)
         received = seq
-        return (seq, payload)
+        let gap = seq - committed > 1 ? (committed + 1)..<seq : nil
+        let receipt = Receipt(channel:channelID, sequence:seq, frames:start..<end, uncoveredSequences:gap)
+        pending = (receipt, payload)
+        return receipt
     }
 
     private func readAvailable(limit: Int) throws {
