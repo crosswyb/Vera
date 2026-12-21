@@ -327,19 +327,10 @@ class SpeakerAttribution:
         items = {(r["segment_id"], r["revision"]): r for r in result["items"]}
         for (epoch, source), segments in segments_by_scope.items():
             prefix = f"{mid}:{epoch}:{source}:"
-            windows = [json.loads(row[0]) for row in db.execute("""
-                SELECT data FROM records WHERE kind=? AND id>=? AND id<?
-                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.authorization_version')=?
-                AND json_extract(data,'$.end_ms')>?
-                AND COALESCE(json_extract(data,'$.gap_begin_ms'),json_extract(data,'$.start_ms'))<?
-                ORDER BY id LIMIT ?
-            """, (SPEAKER_WINDOW, prefix, prefix[:-1] + ";", meeting["project_id"], grant["version"],
-                  min(s["audio_start_ms"] for s in segments), max(s["audio_end_ms"] for s in segments),
-                  MAX_WINDOWS_PER_PAGE + 1))]
-            for segment in segments:
+            gaps = meeting.get("capture_epochs", {}).get(epoch, {}).get("gaps", ())
+            segments.sort(key=lambda row: (row["audio_start_ms"], row["audio_end_ms"]))
+            for segment, state in self._review_windows(db, meeting, grant, prefix, gaps, segments):
                 key = (segment["segment_id"], segment["revision"])
-                gaps = meeting.get("capture_epochs", {}).get(epoch, {}).get("gaps", ())
-                state = _display(segment, windows, gaps) if len(windows) <= MAX_WINDOWS_PER_PAGE else {"state": "unavailable"}
                 items[key] = {"segment_id": key[0], "revision": key[1],
                               "source": source, "epoch": epoch, **state}
         result["items"] = []
@@ -357,6 +348,28 @@ class SpeakerAttribution:
                     item["review_required"] = True  # no name from an invalidated or incomplete basis
             result["items"].append(item)
         return result
+
+    def _review_windows(self, db, meeting, grant, prefix, gaps, segments):
+        windows = [json.loads(row[0]) for row in db.execute("""
+            SELECT data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.authorization_version')=?
+            AND json_extract(data,'$.end_ms')>?
+            AND COALESCE(json_extract(data,'$.gap_begin_ms'),json_extract(data,'$.start_ms'))<?
+            ORDER BY id LIMIT ?
+        """, (SPEAKER_WINDOW, prefix, prefix[:-1] + ";", meeting["project_id"], grant["version"],
+              segments[0]["audio_start_ms"], max(s["audio_end_ms"] for s in segments), MAX_WINDOWS_PER_PAGE + 1))]
+        if len(windows) <= MAX_WINDOWS_PER_PAGE:
+            for segment in segments:
+                yield segment, _display(segment, windows, gaps)
+        elif len(segments) == 1:
+            # A single ambiguous/oversize segment is still fail-closed.
+            yield segments[0], {"state": "unavailable"}
+        else:
+            # Distant chosen sentences should not consume each other's whole
+            # intervening window budget. Each half independently proves coverage.
+            midpoint = len(segments) // 2
+            yield from self._review_windows(db, meeting, grant, prefix, gaps, segments[:midpoint])
+            yield from self._review_windows(db, meeting, grant, prefix, gaps, segments[midpoint:])
 
     def _owner_grant(self, db, actor, mid):
         meeting = self._meeting(db, actor, mid, "owner")

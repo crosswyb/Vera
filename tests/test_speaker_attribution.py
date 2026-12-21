@@ -99,6 +99,19 @@ class AttributionTest(unittest.TestCase):
         self.assertNotIn("anonymous_group", audio["payload"])
         self.assertNotIn("speaker_attribution", after["meeting"])
 
+    def test_distant_review_refs_do_not_consume_each_others_window_budget(self):
+        self.enable()
+        self.start()
+        lease = self.session()["lease"]
+        refs = [self.event(sid=f"sparse{i}", seq=i+1, start=i*1000, end=(i+1)*1000)[0] for i in range(7)]
+        for i in range(7):
+            self.window(lease, n=i+1, start=i*1000, end=(i+1)*1000)
+        with patch("live.speaker_attribution.MAX_WINDOWS_PER_PAGE", 2):
+            self.apply(self.preview([refs[-1], refs[0]], label="两端单独核对"), "distant-segments-01")
+            viewed = self.view(refs[-1], refs[0])["items"]
+            self.assertEqual([r["segment_id"] for r in viewed], [refs[-1]["segment_id"], refs[0]["segment_id"]])
+            self.assertEqual([r["state"] for r in viewed], ["confirmed", "confirmed"])
+
     def test_nonowner_and_foreign_owner_cannot_infer_meeting_or_any_grant(self):
         other_project = self.wb.store.seed(synthetic=True)
         foreign_actor = {"Authorization": "Bearer " + other_project["members"][0]["token"]}

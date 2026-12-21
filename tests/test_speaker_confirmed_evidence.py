@@ -228,6 +228,50 @@ class ConfirmedSpeakerEvidenceTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM records WHERE kind IN (?, ?)", (LINK, HISTORY))
                              .fetchone()[0], 0)
 
+    def test_long_meeting_keeps_order_and_paging_after_120_consecutive_links(self):
+        self.qa.enable()
+        self.qa.start()
+        lease = self.qa.session()["lease"]
+        # IDs run backward relative to the capture, so internal id batches
+        # cannot accidentally look like proper user-facing transcript order.
+        refs = [self.qa.event(sid=f"long{127-i:03}", seq=i+1, start=i*1000, end=(i+1)*1000,
+                              text=f"合成发言{1000+i}，逐字不能省略。")[0] for i in range(127)]
+        for part, (start, end) in enumerate(((0, 55000), (55000, 110000), (110000, 127000)), 1):
+            self.qa.window(lease, n=part, start=start, end=end)
+        self.qa.apply(self.qa.preview(refs[:120], label="跨页的同名"), "long-first-label-001")
+        self.qa.apply(self.qa.preview(refs[120:], label="跨页的同名"), "long-next-label-0001")
+        self.assertEqual([row["state"] for row in self.qa.view(*refs[119:124])["items"]], ["confirmed"]*5)
+        pid = self.link(refs[0])["person_id"]
+        for ref in refs[1:125]:
+            self.link(ref, person_id=pid)
+        second = self.link(refs[125])["person_id"]
+        ambiguous = self.endpoint("lookup", {"exact_name": "跨页的同名", "contains": "1000"})
+        # Even where only one person's quote contains the term, the other
+        # distinct person in the later page must be considered before filter.
+        self.assertEqual(ambiguous["state"], "choose_person")
+        self.assertEqual({r["person_id"] for r in ambiguous["choices"]}, {pid, second})
+        filter_ = {"person_id": pid}
+        page = self.endpoint("lookup", filter_)
+        self.assertEqual([r["reference"] for r in page["quotes"]], refs[:120])
+        self.assertTrue(page["next_cursor"])
+        self.assertIn("仅显示本页", page["note"])
+        page2_req = {**filter_, "cursor": page["next_cursor"]}
+        page2 = self.endpoint("lookup", page2_req)
+        self.assertEqual([r["reference"] for r in page2["quotes"]], refs[120:125])
+        self.assertIsNone(page2["next_cursor"])
+        self.assertEqual(page2["quotes"][-1]["quote"], "合成发言1124，逐字不能省略。")
+        self.endpoint("lookup", page2_req, headers=self.qa.member, status=404)
+        self.endpoint("lookup", {"person_id": second, "cursor": page["next_cursor"]}, status=409)
+        self.endpoint("unlink", {"segment_id": refs[0]["segment_id"], "expected_link_version": 1, "confirmed": True})
+        self.endpoint("lookup", page2_req, status=409)
+        self.link(refs[126], person_id=pid)
+        latest = self.endpoint("lookup", filter_)
+        self.assertEqual([r["reference"] for r in latest["quotes"]], refs[1:121])
+        self.endpoint("lookup", page2_req, status=409)
+        foreign_meeting = self.meeting("不属于这次查询的合成会")
+        self.endpoint("lookup", page2_req, mid=foreign_meeting, status=409)
+        self.assertEqual(self.endpoint("lookup", filter_)["state"], "no_evidence")
+
     def test_default_app_does_not_register_speaker_evidence(self):
         state = Path(self.wb.store.path)
         with patch("live.workbench_api.register_speaker_attribution", side_effect=_with_evidence):

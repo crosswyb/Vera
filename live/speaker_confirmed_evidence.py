@@ -25,7 +25,7 @@ PERSON = "wb_speaker_evidence_person"
 LINK = "wb_speaker_evidence_link"
 HISTORY = "wb_speaker_evidence_history"
 HISTORY_PURPOSE = "local_historical_evidence"
-MAX_LINKS = 120
+EVIDENCE_PAGE_SIZE = 120
 MAX_PERIOD = 90 * 86400
 Classification = Literal["quote_only", "first_person_commitment", "delegation", "reported_speech"]
 _NO_EVIDENCE = {"state": "no_evidence", "message": "未找到可用的已确认发言"}
@@ -61,7 +61,7 @@ class EvidenceHistory(Contract):
     expected_version: int = Field(ge=0)
     enabled: bool
     expires_at: int = Field(default=0, ge=0)
-    refs: list[EvidenceMinutesReference] = Field(default_factory=list, max_length=MAX_LINKS)
+    refs: list[EvidenceMinutesReference] = Field(default_factory=list, max_length=EVIDENCE_PAGE_SIZE)
     confirmed: Literal[True]
 
     @model_validator(mode="after")
@@ -81,6 +81,7 @@ class EvidenceLookup(Contract):
     exact_name: str | None = Field(default=None, min_length=1, max_length=40)
     history_meeting_ids: list[str] = Field(default_factory=list, max_length=12)
     contains: str | None = Field(default=None, min_length=1, max_length=96)
+    cursor: str | None = Field(default=None, pattern=r"^[1-9][0-9]{0,8}:[a-f0-9]{64}$")
 
     @model_validator(mode="after")
     def selector(self):
@@ -100,7 +101,7 @@ class EvidenceUnlink(Contract):
 
 class EvidenceMinutes(Contract):
     include_confirmed_quotes: Literal[True]
-    refs: list[EvidenceMinutesReference] = Field(min_length=1, max_length=MAX_LINKS)
+    refs: list[EvidenceMinutesReference] = Field(min_length=1, max_length=EVIDENCE_PAGE_SIZE)
 
 
 def _require_exact_selection(refs, rows):
@@ -165,11 +166,6 @@ class SpeakerConfirmedEvidence:
             if old:
                 require(self._owned(old, actor, project), UNAVAILABLE, 404)
             require(change.expected_link_version == (old["version"] if old else 0), "人物关联已更新", 409)
-            if old is None:
-                lower, upper = _meeting_range(mid)
-                count = db.execute("SELECT COUNT(*) FROM records WHERE kind=? AND id>=? AND id<?",
-                                   (LINK, lower, upper)).fetchone()[0]
-                require(count < MAX_LINKS, "人物关联已达到本场上限", 409)
             if change.create_person:
                 pid = secrets.token_hex(16)
                 if change.profile_id:
@@ -271,43 +267,87 @@ class SpeakerConfirmedEvidence:
                     and permission["authorization_version"] == grant["version"]
                     and permission["allowed"].get(linked["segment_id"]) == linked["version"])
 
+    def _link_batches(self, db, actor, meeting, grant, *, person_id, refs):
+        """Bound each SQL read, not the lifetime number of links in a meeting."""
+        lower, upper = _meeting_range(meeting["id"])
+        criteria = (LINK, lower, upper, meeting["project_id"], actor["id"], grant["version"])
+        sql = """SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
+            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+            AND json_extract(data,'$.authorization_version')=? AND json_extract(data,'$.active')=1"""
+        if person_id is not None:
+            sql += " AND json_extract(data,'$.person_id')=?"
+            criteria = (*criteria, person_id)
+        if refs is not None:
+            keys = [meeting["id"] + ":" + ref.segment_id for ref in refs]
+            if keys:
+                specific = " AND id IN (" + ",".join("?" for _ in keys) + ")"
+                yield [json.loads(row[1]) for row in db.execute(sql + specific, (*criteria, *keys))]
+            return
+        cursor = lower
+        while True:
+            batch = db.execute(sql + " AND id>? ORDER BY id LIMIT ?",
+                               (*criteria, cursor, EVIDENCE_PAGE_SIZE)).fetchall()
+            if not batch:
+                return
+            yield [json.loads(row[1]) for row in batch]
+            if len(batch) < EVIDENCE_PAGE_SIZE:
+                return
+            cursor = batch[-1][0]
+
     def _rows(self, db, actor, meeting, grant, *, person_id=None, history=False, refs=None):
         mid, project = meeting["id"], meeting["project_id"]
-        lower, upper = _meeting_range(mid)
-        links = [json.loads(row[0]) for row in db.execute("""
-            SELECT data FROM records WHERE kind=? AND id>=? AND id<?
-            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
-            ORDER BY id LIMIT ?""", (LINK, lower, upper, project, actor["id"], MAX_LINKS + 1))]
-        # Don't make a partial identity result look complete or uniquely resolved.
-        require(len(links) <= MAX_LINKS, "已确认原话超出本地读取上限", 409)
         selected = {(ref.segment_id, ref.revision) for ref in refs} if refs is not None else None
-        allowed = [link for link in links if link["meeting_id"] == mid and link["active"]
-                   and link["authorization_version"] == grant["version"]
-                   and (person_id is None or link["person_id"] == person_id)
-                   and (selected is None or (link["segment_id"], link["revision"]) in selected)
-                   and self._person(db, actor, project, link["person_id"])
-                   and (not history or self._historically_approved(db, actor, meeting, grant, link))]
-        requested = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in allowed]
-        confirmed = self._confirmed(db, actor, meeting, grant, requested)
-        output = []
-        for link, ref in zip(allowed, requested):
-            current = confirmed.get((ref.segment_id, ref.revision))
-            if not current or current["attribution_version"] != link["attribution_version"]:
-                continue
-            raw = _get(db, "wb_segment", mid + ":" + ref.segment_id)
-            if not raw or _quote_signature(raw) != link["source_signature"]:
-                continue
-            output.append({"person_id": link["person_id"], "display_name": current["display_name"],
-                           "meeting_id": mid, "reference": ref.model_dump(),
-                           "authorization_version": grant["version"],
-                           "attribution_version": current["attribution_version"], "link_version": link["version"],
-                           "source": current["source"], "capture_epoch": current["epoch"],
-                           "start_ms": raw["audio_start_ms"], "end_ms": raw["audio_end_ms"], "quote": raw["text"],
-                           "classification": link["classification"], "_order": raw.get("transcript_order", raw["event_seq"])})
-        output.sort(key=lambda item: item["_order"])
+        output, people = [], {}
+        for batch in self._link_batches(db, actor, meeting, grant, person_id=person_id, refs=refs):
+            allowed = []
+            for link in batch:
+                if (link["meeting_id"] != mid
+                        or (selected is not None and (link["segment_id"], link["revision"]) not in selected)
+                        or (history and not self._historically_approved(db, actor, meeting, grant, link))):
+                    continue
+                pid = link["person_id"]
+                if pid not in people:
+                    people[pid] = self._person(db, actor, project, pid)
+                if people[pid]:
+                    allowed.append(link)
+            requested = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in allowed]
+            confirmed = self._confirmed(db, actor, meeting, grant, requested)
+            for link, ref in zip(allowed, requested):
+                current = confirmed.get((ref.segment_id, ref.revision))
+                if not current or current["attribution_version"] != link["attribution_version"]:
+                    continue
+                raw = _get(db, "wb_segment", mid + ":" + ref.segment_id)
+                if not raw or _quote_signature(raw) != link["source_signature"]:
+                    continue
+                output.append({"person_id": link["person_id"], "display_name": current["display_name"],
+                               "meeting_id": mid, "reference": ref.model_dump(),
+                               "authorization_version": grant["version"],
+                               "attribution_version": current["attribution_version"], "link_version": link["version"],
+                               "source": current["source"], "capture_epoch": current["epoch"],
+                               "start_ms": raw["audio_start_ms"], "end_ms": raw["audio_end_ms"], "quote": raw["text"],
+                               "classification": link["classification"], "_order": raw.get("transcript_order", raw["event_seq"])})
+        output.sort(key=lambda item: (item["_order"], item["reference"]["segment_id"]))
         for item in output:
             del item["_order"]
         return output
+
+    def _lookup_page(self, actor, mid, request, rows, version_source):
+        # The cursor is only a position in an authorized read, never authority.
+        # Re-evaluate every read; if its scope, revisions, identity or membership
+        # projection changed, force a fresh first page rather than mixing views.
+        selector = request.model_dump(exclude={"cursor"})
+        versions = ([row["meeting_id"], row["reference"], row["person_id"], row["authorization_version"],
+                     row["attribution_version"], row["link_version"]] for row in version_source)
+        snapshot = sha256(json.dumps([self.wb.boot_id, actor["id"], actor["project_id"], mid, selector,
+                                      list(versions)], separators=(",", ":"), sort_keys=True).encode()).hexdigest()
+        first = 0
+        if request.cursor:
+            position, prior = request.cursor.split(":", 1)
+            first = int(position)
+            require(prior == snapshot and first < len(rows) and first % EVIDENCE_PAGE_SIZE == 0,
+                    "当前范围或原话已更新，请重新查找", 409)
+        next_page = first + EVIDENCE_PAGE_SIZE
+        return rows[first:next_page], f"{next_page}:{snapshot}" if next_page < len(rows) else None
 
     def history_status(self,actor,mid,person_id):
         with self.wb.store.read_transaction() as db:
@@ -366,21 +406,26 @@ class SpeakerConfirmedEvidence:
                 matching = [row for row in rows if _fold(row["display_name"]) == name]
                 people = {row["person_id"]: row for row in matching}
                 if not people:
+                    require(not value.cursor, "当前范围或原话已更新，请重新查找", 409)
                     return dict(_NO_EVIDENCE)
                 if len(people) != 1:
                     # Resolve before using a content filter. Only visible evidence
                     # is offered as an anchor; no text or historical titles.
-                    return {"state": "choose_person", "choices": [
-                        {key: row[key] for key in ("person_id", "display_name", "meeting_id", "reference")}
-                        for row in people.values()]}
+                    projected = [{key: row[key] for key in ("person_id", "display_name", "meeting_id", "reference")}
+                                 for row in people.values()]
+                    choices, cursor = self._lookup_page(actor, mid, value, projected, matching)
+                    return {"state": "choose_person", "choices": choices, "next_cursor": cursor}
                 rows = matching
             if value.contains:
                 term = _fold(value.contains)
                 rows = [row for row in rows if term and term in _fold(row["quote"])]
             if not rows:
+                require(not value.cursor, "当前范围或原话已更新，请重新查找", 409)
                 return dict(_NO_EVIDENCE)
-            return {"state": "confirmed_quotes", "quotes": rows,
-                    "note": "仅列出人工关联的原话。分类为人工确认，不代表已确认责任人、任务或截止日期。"}
+            quotes, cursor = self._lookup_page(actor, mid, value, rows, rows)
+            return {"state": "confirmed_quotes", "quotes": quotes, "next_cursor": cursor,
+                    "note": "仅列出人工关联的原话。分类为人工确认，不代表已确认责任人、任务或截止日期。"
+                            + ("仅显示本页，可继续查看。" if cursor else "")}
 
     def minutes(self, actor, mid, value):
         """Return a local opt-in quote appendix, never mutate/publish default minutes."""
