@@ -1,0 +1,243 @@
+#!/usr/bin/env python3
+"""Development-only backend adapter for the isolated speaker acceptance app."""
+from array import array
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import socket
+import stat
+import subprocess
+import sys
+import time
+import wave
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+MARKER = ".vera-speaker-qa-v1"
+RUN_DIR = re.compile(r"^vera-speaker-app-qa-[A-Za-z0-9_-]{5,64}$")
+SHA = re.compile(r"^[0-9a-f]{40}$")
+
+
+def fail(message):
+    print("QA-ONLY: " + message, file=sys.stderr)
+    raise SystemExit(os.EX_CONFIG)
+
+
+def private_path(path, mode, *, directory=False):
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    return (info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == mode
+            and (stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1))
+
+
+def arguments(raw):
+    if not raw or raw[0] not in {"init", "fixture", "serve"}:
+        fail("expected isolated init, fixture or serve")
+    command, args = raw[0], raw[1:]
+    values, standalone = {}, []
+    while args:
+        option, *args = args
+        if option in {"--state-dir", "--output-root", "--env-file", "--port"}:
+            if not args or option in values:
+                fail("duplicate or missing option")
+            values[option], *args = args
+        elif option in {"--desktop", "--audio"} and option not in standalone and command == "serve":
+            standalone.append(option)
+        else:
+            fail("unsupported QA option")
+    required = {"--state-dir", "--output-root", "--env-file"}
+    if command == "serve":
+        if set(standalone) != {"--desktop", "--audio"} or values.get("--port") != "0":
+            fail("the real DesktopHost loopback handshake is required")
+        required.add("--port")
+    if set(values) != required:
+        fail("explicit QA paths are required")
+    state, output, env = [Path(values[option]) for option in ("--state-dir", "--output-root", "--env-file")]
+    root = state.parent
+    if not (root.parent == Path("/private/tmp") and RUN_DIR.fullmatch(root.name)
+            and state == root / "state" and output == root / "meetings" and env == state / "workbench.env"
+            and all(private_path(path, 0o700, directory=True) for path in (root, state, output))
+            and not env.exists() and not env.is_symlink()):
+        fail("refusing paths outside the private QA workspace")
+    marker = root / MARKER
+    if not private_path(marker, 0o600):
+        fail("missing private exact-candidate marker")
+    revision = marker.read_text().strip()
+    if not SHA.fullmatch(revision):
+        fail("invalid exact-candidate marker")
+    seen = subprocess.run(["/usr/bin/git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True, check=True)
+    if seen.stdout.strip() != revision:
+        fail("workspace revision does not match the QA app")
+    verified = subprocess.run(["/usr/bin/git", "-C", str(ROOT), "diff", "--quiet", "HEAD", "--",
+                               "live", "live_api.py", "frontend", "static", "templates", "tools/speaker_qa_fixture.py"])
+    if verified.returncode:
+        fail("the product source/asset bundle is not clean against the QA candidate")
+    for name in ("credentials.json", "workbench.sqlite3", "workbench.sqlite3-shm", "workbench.sqlite3-wal",
+                 "model-usage.sqlite3", "search-usage.sqlite3", "providers.json"):
+        candidate = state / name
+        if os.path.lexists(candidate) and not private_path(candidate, 0o600):
+            fail("an unexpected or unowned state file is present")
+    if os.path.lexists(state / "providers.json"):
+        fail("QA may not start with any installed provider settings")
+    if command == "init" and any(state.iterdir()):
+        fail("do not copy any pre-existing workspace into QA")
+    return command, state, output, root, revision
+
+
+def restrict_qa_process():
+    """Use locally seeded data only. No cloud, Feishu command, or proxy process."""
+    safe_keys = {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"}
+    allowed = {key: value for key, value in os.environ.items() if key in safe_keys}
+    os.environ.clear()
+    os.environ.update(allowed, PATH="/usr/bin:/bin", ZSJH_WB_MEMORY_QUALITY_TRIAL="0",
+                      ZSJH_LIVE_MODEL_REQUEST_LIMIT="0", ZSJH_WB_SEARCH_REQUEST_LIMIT="0")
+    os.umask(0o077)
+
+    def deny(*args, **kwargs):
+        raise PermissionError("QA backend cannot make outgoing connections or execute helpers")
+
+    socket.socket.connect = deny
+    socket.socket.connect_ex = deny
+    socket.socket.sendto = deny
+    socket.getaddrinfo = deny
+    socket.gethostbyname = deny
+    socket.gethostbyname_ex = deny
+    subprocess.Popen = deny
+
+
+def configure_app(state, output):
+    import live_api
+    original = live_api.create_app
+    speaker_test_token = secrets.token_urlsafe(32)
+
+    def qa_app(database=None, config=None):
+        if Path(database) != state / "workbench.sqlite3":
+            fail("invalid isolated database request")
+        extra = {**(config or {}), "WORKBENCH_ROOT": output, "WORKBENCH_SETTINGS_PATH": None,
+                 "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
+                 "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token,
+                 "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
+                                            "live_asr_refinement": False, "memory_live_enrichment": False,
+                                            "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
+        app = original(database, extra)
+        wb = app.extensions["workbench"]
+        with wb.store.read_transaction() as db:
+            if any(m.get("data_scope") != "synthetic" for m in wb.store._all(db, "wb_meeting")):
+                fail("QA workspace contains a non-synthetic meeting")
+        app.extensions["feishu_worker"].start = lambda: None
+        return app
+
+    live_api.create_app = qa_app
+    return qa_app, speaker_test_token
+
+
+def seed_fixture(app, credentials, token, speech_token, root, revision):
+    wb = app.extensions["workbench"]
+    with wb.store.read_transaction() as db:
+        if wb.store._all(db, "wb_meeting"):
+            fail("the fixture command only accepts a fresh QA workspace")
+    actors = {entry["role"]: entry["token"] for entry in credentials["members"]}
+    client = app.test_client()
+    owner = {"Authorization": "Bearer " + actors["owner"]}
+    agent = {"Authorization": "Bearer " + actors["agent"]}
+    speech = {**agent, "X-ZSJH-Speech-Token": speech_token}
+    speaker = {**agent, "X-Vera-Speaker-Token": token}
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    def post(path, body, headers=owner, *, success=200):
+        response = client.post(path, json=body, headers=headers)
+        if response.status_code != success:
+            fail(f"fixture route refused with status {response.status_code}")
+        return response.json
+
+    def run(title, *, finish):
+        new = post("/live/v2/meetings", {"title": title, "data_scope": "synthetic", "permissions": {}}, success=201)
+        mid = new["id"]
+        base = "/live/v2/meetings/" + mid
+        service = base + "/speaker-attribution/"
+        post(service + "permissions", {"expected_version": 0, "enabled": True})
+        post("/internal" + base + "/recordings",
+             {"recording_id": "qa-track", "sources": ["microphone"], "settings_revision": wb.provider_settings.current.revision}, speech)
+        scope = {"capture_epoch": "qa-track", "stream_id": "microphone-qa-track", "source": "microphone"}
+        grant = post("/internal" + service + "session", {**scope, "authorization_version": 1}, speaker)
+        base_event = {**scope, "meeting_id": mid, "occurred_at": timestamp}
+        texts = ["验收单能周五交吗？", "原话不是 120 万元，是 12 万元。", "我来交。",
+                 "两人同时说话，这段保持待核对。"]
+        for index, text in enumerate(texts):
+            post("/internal" + base + "/audio-events",
+                 {**base_event, "seq": index + 1, "type": "transcript.final", "revision": 1,
+                  "segment_id": f"sample{index}", "audio_start_ms": index * 1000,
+                  "audio_end_ms": (index + 1) * 1000, "text": text}, agent)
+        quality = [{"quality": "speech", "anonymous_group": "g1", "start_ms": 0, "end_ms": 2000},
+                   {"quality": "speech", "anonymous_group": "g2", "start_ms": 2000, "end_ms": 3000},
+                   {"quality": "overlap", "start_ms": 3000, "end_ms": 4000}]
+        post("/internal" + service + "window", {**scope, "authorization_version": 1, "lease": grant["lease"],
+            "window_number": 1, "start_ms": 0, "end_ms": 4000, "intervals": quality}, speaker)
+        post(base + "/utterances", {"text": "文字补充：这是独立的合成 QA 资料。"})
+        with wb.store.read_transaction() as db:
+            meeting = wb.store._get(db, "wb_meeting", mid)
+            recording = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
+        # The generated signal is silent, not speech, a voiceprint or any real input.
+        with wave.open(str(recording), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(16000)
+            wav.writeframes(array("h", [0]) * 64000)
+        post("/internal" + base + "/audio-events",
+             {**base_event, "seq": 8, "type": "audio.recording", "state": "saved",
+              "frames_received": 64000, "audio_end_ms": 4000}, agent)
+        post("/internal" + base + "/audio-events",
+             {**base_event, "seq": 9, "type": "audio.status", "state": "stopped"}, agent)
+        post(base + "/capture/finish", {"capture_epoch": "qa-track", "saved": True}, speech)
+        if finish:
+            post(base + "/controls", {"action": "end"})
+        return mid
+
+    review_mid = run("合成 QA · 待复核发言人", finish=False)
+    archived_mid = run("合成 QA · 已归档发言人", finish=True)
+    for _ in range(100):
+        wb.publish_due_transcript_readings()
+        response = client.get(f"/live/v2/meetings/{archived_mid}/transcript-reading", headers=owner)
+        if response.status_code == 200 and response.json["state"] == "ready":
+            break
+        time.sleep(0.2)
+    else:
+        fail("normal archive did not produce synthetic HTML")
+    from live.local_files import private_write
+    receipt = {"revision": revision, "cases": {"review": review_mid, "archived": archived_mid},
+               "samples_per_case": 5, "input": "dev-only synthetic intervals / silent audio; not speaker inference"}
+    private_write(root / "fixture-receipt.json", json.dumps(receipt, ensure_ascii=False) + "\n")
+    print(json.dumps({"fixture": "ready", "cases": 2, "revision": revision}))
+
+
+def main():
+    command, state, output, root, revision = arguments(sys.argv[1:])
+    from filelock import FileLock, Timeout
+    from live import workbench_cli
+
+    restrict_qa_process()
+    qa_app, speaker_token = configure_app(state, output)
+    if command in {"init", "serve"}:
+        workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
+        return
+    if not (state / "credentials.json").exists():
+        fail("run standard isolated init before fixture")
+    database = state / "workbench.sqlite3"
+    credentials = json.loads((state / "credentials.json").read_text())
+    speech_token = secrets.token_urlsafe(32)
+    try:
+        with FileLock(str(database) + ".workbench-runtime.lock", timeout=0):
+            app = qa_app(database, {"WORKBENCH_SPEECH_TOKEN": speech_token})
+            seed_fixture(app, credentials, speaker_token, speech_token, root, revision)
+            app.extensions["workbench"].store.close()
+    except Timeout:
+        fail("stop the isolated app before seeding its fixture")
+
+
+if __name__ == "__main__":
+    main()
