@@ -72,6 +72,15 @@ private struct Child {
         try require(getppid() == c.hostPID && getpid() == c.sourcePID,"source launch identity")
         let wire = try SpeakerPeerChannel(ownedFD:SpeakerWorkerLabSocket.connect(c.captureSocket),
                                           expectedPID:config.workerPID,scope:scope,current:{ scope })
+        repeat {
+            if let receipt = try wire.receive(for:c.grant) {
+                try wire.commit(receipt,for:c.grant) { bytes in
+                    try require(bytes == Data([2]),"worker ready before PCM")
+                }
+                break
+            }
+            usleep(250)
+        } while ContinuousClock.now < scope.deadline
         for index in 0..<chunkCount {
             var bytes = Data()
             for sample in 0..<800 {
@@ -89,7 +98,7 @@ private struct Child {
             repeat {
                 if let receipt = try wire.receive(for:c.grant) {
                     try wire.commit(receipt,for:c.grant) { bytes in
-                        try require(bytes == Data([1]) && receipt.sequence == index+1,"worker input receipt")
+                        try require(bytes == Data([1]) && receipt.sequence == index+2,"worker input receipt")
                     }
                     accepted = true
                     break
@@ -98,6 +107,9 @@ private struct Child {
             } while ContinuousClock.now < scope.deadline
             try require(accepted,"worker acknowledged synthetic PCM")
         }
+        try require(try wire.send(Data([3]),sequence:chunkCount+1,
+                                  frames:(c.lastFrame-1)..<c.lastFrame,for:c.grant) == .written,
+                    "explicit normal close for authorized source tail")
     }
 
     static func run(_ tool:URL,_ model:URL,_ root:URL,_ purpose:String,withdraw:Bool,expectFailure:Bool = false) throws -> Int {
@@ -117,24 +129,28 @@ private struct Child {
             try generator.start(SourceControl(request:request,workerPID:workerPID))
         }
         var results = 0
+        var lastFrame: UInt64 = 0
         repeat {
             do {
                 guard let receipt = try session.poll() else { usleep(500); continue }
                 if withdraw {
                     current = nil
                     do {
-                        try session.accept(receipt) { _,_ in throw SmokeError.test("late result applied") }
+                        try session.accept(receipt) { _,_,_ in throw SmokeError.test("late result applied") }
                         throw SmokeError.test("late result escaped")
                     } catch SpeakerPeerChannel.Failure.stale { return results }
                 }
                 guard !expectFailure else { throw SmokeError.test("unapproved model emitted data") }
-                try session.accept(receipt) { frames,_ in
-                    try require(frames.count == 800 && frames.upperBound <= chunkCount*800,
-                                "output window lies within scope")
+                try session.accept(receipt) { frames,_,_ in
+                    try require(frames.count == 800 && frames.upperBound <= chunkCount*800 &&
+                                frames.lowerBound >= lastFrame,"output window lies within scope")
+                    lastFrame = frames.upperBound
                 }
                 results += 1
             } catch SpeakerPeerChannel.Failure.unavailable {
                 try require(session.waitForExit() == (expectFailure ? 69 : 0),"worker exits with checked policy status")
+                try require(expectFailure || (lastFrame == chunkCount*800 && results == Int(chunkCount)),
+                            "normal stop preserves the entire authorized tail")
                 return results
             }
         } while ContinuousClock.now < scope.deadline

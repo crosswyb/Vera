@@ -320,6 +320,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let stateDirectory: URL
     private let outputRoot: URL
     private let speakerQA: SpeakerQAWorkspace?
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
+    private var syntheticSpeakerCaptureRunning = false
+    #endif
 
     init(speakerQA: SpeakerQAWorkspace? = nil) {
         self.speakerQA = speakerQA
@@ -458,6 +461,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         aboutItem.target = self
         updateItem.target = self; updateItem.action = #selector(checkForUpdate(_:))
         if speakerQA == nil { menu.addItem(updateItem) }
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
+        if speakerQA != nil {
+            menu.addItem(withTitle:"运行合成采集验收（不使用麦克风）",
+                         action:#selector(runSyntheticSpeakerCapture),keyEquivalent:"").target = self
+        }
+        #endif
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出真实交互", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         rootItem.submenu = menu; appMenu.addItem(rootItem)
@@ -498,6 +507,42 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         window.center(); window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
+
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
+    @objc private func runSyntheticSpeakerCapture() {
+        guard let speakerQA, !closing, !syntheticSpeakerCaptureRunning,
+              let resources = Bundle.main.resourceURL else { return }
+        syntheticSpeakerCaptureRunning = true
+        Task {
+            defer { syntheticSpeakerCaptureRunning = false }
+            let tmp = speakerQA.root.appendingPathComponent("tmp",isDirectory:true)
+            let tool = resources.appendingPathComponent("qa-tools/SpeakerWorker")
+            let pinned = tmp.appendingPathComponent("pinned-speaker.mlmodelc",isDirectory:true)
+            let manager = FileManager.default
+            let worker = manager.isExecutableFile(atPath:tool.path) ? tool : nil
+            let model = manager.fileExists(atPath:pinned.path) ? pinned : nil
+            do {
+                let results = try await SpeakerQACaptureHarness.run(root:tmp,worker:worker,model:model)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted,.sortedKeys]
+                let name = "speaker-native-capture-" + UUID().uuidString + ".json"
+                let report = tmp.appendingPathComponent(name)
+                try encoder.encode(results).write(to:report,options:.withoutOverwriting)
+                try manager.setAttributes([.posixPermissions:0o600],ofItemAtPath:report.path)
+                let dialog = NSAlert()
+                dialog.messageText = results.modelMode == "pinned_coreml" ? "合成录音与本机分人验收完成" : "模型不可用，合成录音已完成"
+                dialog.informativeText = """
+                本机合成录音：\(results.activeFrames) 帧，和不启用分人时的录音尾部\(results.identicalTail ? "相同" : "不同")。
+                正常封存后的补尾：\(results.authorizedTailWindows) 段；撤权后的新结果：\(results.windowsAfterWithdrawal) 段。
+                未请求麦克风权限，未产生姓名。详细回执：\(name)
+                """
+                if let window, !closing { dialog.beginSheetModal(for:window,completionHandler:nil) }
+            } catch {
+                showNativeError("合成采集验收未完成，未打开任何录音设备。")
+            }
+        }
+    }
+    #endif
 
     @objc private func showAbout() {
         NSApp.orderFrontStandardAboutPanel(options: [.applicationName: "真实交互 · Vera"])

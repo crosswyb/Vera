@@ -139,8 +139,30 @@ final class LSEENDLabStream {
             mels.append(zip(row,mean).map(-))
             pcm.removeFirst(80)
         }
+        return try predict(cappedAt:frames.upperBound)
+    }
+
+    /// Flush only normal sealed input. Zeros supply model lookahead; never
+    /// extend the authorized sample clock or manufacture a new source range.
+    func finish(authorizedEnd: UInt64) throws -> [(Range<UInt64>,[Int])] {
+        guard let nextFrame, nextFrame == authorizedEnd, start != nil else { throw SpeakerLabError.invalid }
+        // Nine output steps of model lookahead, plus seven mel frames and the
+        // 200-sample STFT window. This does not modify capture or recording.
+        pcm.append(contentsOf:Array(repeating:0,count:8_000))
+        while pcm.count >= 200 {
+            let row = melFrame()
+            processedMels += 1
+            for i in mean.indices { mean[i] += (row[i]-mean[i]) / Float(processedMels) }
+            mels.append(zip(row,mean).map(-))
+            pcm.removeFirst(80)
+        }
+        return try predict(cappedAt:authorizedEnd)
+    }
+
+    private func predict(cappedAt authorizedEnd: UInt64) throws -> [(Range<UInt64>,[Int])] {
         var result: [(Range<UInt64>,[Int])] = []
         while mels.count >= 15 {
+            if modelSteps >= 9, let start, start + UInt64(modelSteps-9)*800 >= authorizedEnd { break }
             guard let flat = input["frame"], flat.count == 345,
                   let ingest = input["ingest"], let decode = input["decode"] else { throw SpeakerLabError.invalid }
             for (index,value) in mels.prefix(15).joined().enumerated() { flat[index] = NSNumber(value:value) }
@@ -162,7 +184,7 @@ final class LSEENDLabStream {
                 // Lab-only postprocessing: never names, embeddings, logits, or
                 // a calibrated operating point. Slot IDs are grant-local.
                 let slots = (1...10).filter { logits[$0].doubleValue > 0 }
-                result.append((sample..<(sample+800),slots))
+                if sample + 800 <= authorizedEnd { result.append((sample..<(sample+800),slots)) }
             }
             mels.removeFirst(10)
             modelSteps += 1

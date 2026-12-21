@@ -47,6 +47,9 @@ private func runLocalSpeakerLab() throws {
     stage = "pinned_model"
     let graph = try ApprovedDihardProbe.load(modelLocation)
     let stream = try LSEENDLabStream(model:graph)
+    // Ready is a private flow signal. The audio recorder never waits for it.
+    _ = try input.send(Data([2]),sequence:1,
+                       frames:scope.allowedFrames.lowerBound..<(scope.allowedFrames.lowerBound+1),for:scope.grant)
     var outputNumber: UInt64 = 0
     var lastInput: UInt64 = scope.allowedFrames.lowerBound
     stage = "matching_intervals"
@@ -66,13 +69,24 @@ private func runLocalSpeakerLab() throws {
             outputNumber += 1
             // Count plus unique grant-local slots only. No text, real name,
             // logits, raw PCM, or embedding can leave on the result socket.
-            let payload = Data([UInt8(slots.count)] + slots.map(UInt8.init))
+            let payload = Data([UInt8(slots.count),0] + slots.map(UInt8.init))
             _ = try output.send(payload,sequence:outputNumber,frames:range,for:scope.grant)
         }
         lastInput = frame.frames.upperBound
         // Explicit lab acknowledgment paces the synthetic feeder. A future
         // live source drops expired windows instead of waiting for this.
-        _ = try input.send(Data([1]),sequence:frame.sequence,frames:frame.frames,for:scope.grant)
+        _ = try input.send(Data([1]),sequence:frame.sequence+1,frames:frame.frames,for:scope.grant)
+    }
+    // A distinct normal-close control is required. Receiving the maximum
+    // consent span is not itself evidence that capture sealed successfully.
+    let sealed = try poll(input,authority:scope)
+    try input.commit(sealed,for:scope.grant) { bytes in
+        guard bytes == Data([3]),sealed.frames.upperBound == lastInput else { throw SpeakerLabError.invalid }
+    }
+    for (range,slots) in try stream.finish(authorizedEnd:lastInput) {
+        outputNumber += 1
+        let payload = Data([UInt8(slots.count),1] + slots.map(UInt8.init))
+        _ = try output.send(payload,sequence:outputNumber,frames:range,for:scope.grant)
     }
 }
 

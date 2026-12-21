@@ -169,13 +169,14 @@ public final class SpeakerWorkerLabSession {
 
     /// Return only fresh timing and grant-local indexes, not arbitrary
     /// process output. The host does not log this or expose it to JS/Python.
-    public func accept(_ receipt:SpeakerPeerChannel.Receipt, apply:(Range<UInt64>,[UInt8]) throws -> Void) throws {
+    public func accept(_ receipt:SpeakerPeerChannel.Receipt, apply:(Range<UInt64>,[UInt8],Bool) throws -> Void) throws {
         try channel.commit(receipt,for:scope.grant) { payload in
-            let slots = Array(payload.dropFirst())
-            guard let count = payload.first, slots.count == Int(count),
+            let slots = Array(payload.dropFirst(2))
+            guard payload.count >= 2, let count = payload.first, [0,1].contains(payload[1]),
+                  slots.count == Int(count),
                   slots.count <= 10, Set(slots).count == slots.count, slots.allSatisfy({ (1...10).contains($0) }),
                   receipt.frames.count == 800 else { throw SpeakerPeerChannel.Failure.invalidFrame }
-            try apply(receipt.frames,slots)
+            try apply(receipt.frames,slots,payload[1] == 1)
         }
     }
 }
