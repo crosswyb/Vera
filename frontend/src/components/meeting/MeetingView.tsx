@@ -1762,7 +1762,7 @@ export function MeetingView(props: MeetingViewProps) {
               nativeAvailable={nativeAvailable}
               previewKind={filePreviewKind}
               namedReading={props.localApi && speakerReviewVersion !== undefined && isEnded ? (
-                <SpeakerViewFence api={props.localApi}><SpeakerNamedReading key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
+                <SpeakerViewFence preserveShell api={props.localApi}><SpeakerNamedReading key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
                   api={props.localApi} meetingId={meeting.id} grantVersion={speakerReviewVersion}
                   canGenerate={meeting.transcript_reading?.state === 'ready' && speakerReviewVersion > 0}
                   current={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)} /></SpeakerViewFence>

@@ -4,7 +4,7 @@ import {audioTime} from '../../lib/format'
 import type {Ref} from './speakerReviewModel'
 
 type Status={state:'unavailable'|'idle'|'waiting'|'unknown'|'suggested'|'accepted'|'rejected'|'withdrawn';match_version:number;reference?:Ref;task_id?:string;display_name?:string;decision_version?:string}
-type Props={api:LocalApi;meetingId:string;reference:Ref;startMs:number;endMs:number;current:()=>boolean}
+type Props={api:LocalApi;meetingId:string;reference:Ref;startMs:number;endMs:number;current:()=>boolean;receipt?:(message:string)=>void}
 const btn='mac-btn-secondary !h-auto min-h-[28px] !px-2.5 text-xs'
 const opaque=/^[a-f0-9]{32}$/,digest=/^[a-f0-9]{64}$/
 const labels:Record<Status['state'],string>={withdrawn:'已撤回这句的会后比对授权。',unavailable:'当前没有可用的本机比对授权或样本。',idle:'还没有核对这句。',waiting:'等待本机核对。',unknown:'不能确定此人，保留匿名。',suggested:'待人工确认，仅是本机建议。',accepted:'已人工确认本句，不自动署名其他原话。',rejected:'已标记不是此人，不会把这次建议当作人工确认。'}
@@ -19,7 +19,7 @@ function matches(s:Status,r:Ref){
   if(typeof s.task_id!=='string'||!opaque.test(s.task_id))return false
   return s.state==='suggested'?typeof s.display_name==='string'&&s.display_name.trim().length>0&&s.display_name.length<=80&&digest.test(s.decision_version||''):s.display_name===undefined
 }
-export function SpeakerMatchCheck({api,meetingId,reference,startMs,endMs,current}:Props){
+export function SpeakerMatchCheck({api,meetingId,reference,startMs,endMs,current,receipt}:Props){
   const [open,setOpen]=useState(false),[row,setRow]=useState<Status|null>(null),[busy,working]=useState(false),[msg,say]=useState('')
   const [consent,authorize]=useState(false)
   const request=useRef<AbortController|null>(null),alive=useRef(true),scope=useRef(current);scope.current=current
@@ -41,6 +41,7 @@ export function SpeakerMatchCheck({api,meetingId,reference,startMs,endMs,current
           {reference,expected_match_version:row!.match_version,confirm_archived_compare:true}:action==='withdraw'?{task_id:row!.task_id}:{task_id:row!.task_id,decision_version:row!.decision_version,action}})
         if(!valid())return
         if(out.state!==(action==='request'?'waiting':action==='withdraw'?'withdrawn':action==='confirm'?'accepted':'rejected')||action==='request'&&!opaque.test(out.task_id||''))throw Error()
+        if(action!=='request')receipt?.(labels[action==='confirm'?'accepted':action==='reject'?'rejected':'withdrawn'])
       }
       const result=await api<Status>(path+'status?'+new URLSearchParams({segment_id:reference.segment_id,revision:String(reference.revision)}),opts)
       if(valid()){if(!matches(result,reference))throw Error();setRow(result)}

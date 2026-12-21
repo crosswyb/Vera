@@ -148,7 +148,7 @@ export function createApiClient(config: ApiClientConfig) {
           opts.onServerTime?.(seconds)
         }
       }
-      if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|profile-use|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()
+      if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|profile-use|identity|remove|decide|withdraw|speaker-binding|revoke|retry|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()
       return payload as T
     } finally {
       if (key && latestRead.get(key) === request) latestRead.delete(key)

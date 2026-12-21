@@ -1,4 +1,5 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useContext,useLayoutEffect, useRef, useState } from 'react'
+import {SpeakerEpoch} from './SpeakerViewFence'
 import { SpeakerReadingPreview } from './SpeakerReadingPreview'
 import { ApiError } from '../../lib/api'
 import type { LocalApi } from './LocalMeetingMaterials'
@@ -75,6 +76,10 @@ function describeReading(row:NamedStatus) {
   throw new Error('unknown state')
 }
 export function SpeakerNamedReading(props:Scope & {canGenerate:boolean}) {
+  const epoch=useContext(SpeakerEpoch),requested=useRef(false)
+  return <NamedPanel key={epoch} {...props} requested={requested}/>
+}
+function NamedPanel(props:Scope & {canGenerate:boolean;requested:{current:boolean}}) {
   const [confirm,setConfirm]=useState(false)
   useLayoutEffect(()=>{const close=()=>setConfirm(false);const hidden=()=>{if(document.hidden)close()}
     window.addEventListener('blur',close);document.addEventListener('visibilitychange',hidden)
@@ -84,10 +89,13 @@ export function SpeakerNamedReading(props:Scope & {canGenerate:boolean}) {
   const route='/live/v2/meetings/'+encodeURIComponent(props.meetingId)+'/speaker-attribution/named-reading'
   function send(write:boolean) {
     if(write && (!confirm || !props.canGenerate))return
-    setConfirm(false)
+    props.requested.current=true;setConfirm(false)
     void run(async signal=>describeReading(await props.api<NamedStatus>(route,{method:write?'POST':'GET',fresh:true,signal,
       isCurrent:props.current,...(write?{body:{expected_authorization_version:props.grantVersion}}:{})})))
   }
+  // After our write only the neutral intention to inspect survives. The filename and reader
+  // reset on every visibility epoch; a completely new authenticated GET supplies any new status.
+  useLayoutEffect(()=>{if(props.requested.current && props.current())send(false)},[])
   return <div className="mt-2 space-y-1.5 rounded-lg border border-[var(--line)] p-2.5 text-xs">
     <strong>实名阅读稿 · 仅本机</strong>
     <p>默认阅读稿不加署名。只有人工确认的称呼才写入另一份受管文件；另存和已复制的副本不能由 Vera 撤回。</p>

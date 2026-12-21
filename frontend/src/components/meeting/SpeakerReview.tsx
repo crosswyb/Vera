@@ -212,7 +212,7 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
               {audioTime(s.audio_start_ms)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {identityText(item)}
             </span>{s.text}</span>
           </label><button className={button} onClick={() => onInspect(s)}>查看原话</button>
-          {matchAvailable&&ended&&item.state==='anonymous'&&isEditable(item)&&<SpeakerMatchCheck key={JSON.stringify([meetingId,item.segment_id,item.revision,view.authorization_version])} api={api} meetingId={meetingId} reference={toRef(item)} startMs={s.audio_start_ms??-1} endMs={s.audio_end_ms??-1} current={permissionCurrent}/>}
+          {matchAvailable&&ended&&item.state==='anonymous'&&isEditable(item)&&<SpeakerMatchCheck key={JSON.stringify([meetingId,item.segment_id,item.revision,view.authorization_version])} api={api} meetingId={meetingId} reference={toRef(item)} startMs={s.audio_start_ms??-1} endMs={s.audio_end_ms??-1} current={permissionCurrent} receipt={note}/>}
           {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence resume={memory.current.evidence===item.segment_id} resumeHistory={memory.current.history===item.segment_id}
             persist={wanted=>{memory.current.evidence=wanted?item.segment_id:'';if(!wanted)memory.current.history=''}} requestHistory={()=>{memory.current.history=item.segment_id}} key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version,item.evidence_link_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
         </li>
