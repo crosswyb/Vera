@@ -89,7 +89,7 @@ def arguments(raw):
     return command, state, output, root, revision
 
 
-def restrict_qa_process():
+def restrict_qa_process(state):
     """Use locally seeded data only. No cloud, Feishu command, or proxy process."""
     safe_keys = {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"}
     allowed = {key: value for key, value in os.environ.items() if key in safe_keys}
@@ -107,7 +107,18 @@ def restrict_qa_process():
     socket.getaddrinfo = deny
     socket.gethostbyname = deny
     socket.gethostbyname_ex = deny
-    subprocess.Popen = deny
+    # The normal CLI validates macOS ACLs using this exact local binary and
+    # path list. Do not replace that check or allow any other child process.
+    popen = subprocess.Popen
+    acl_command = ["/bin/ls", "-dleq", *map(str, (state, *state.parents))]
+
+    def local_acl_only(args, *rest, **kwargs):
+        if (args != acl_command or kwargs.get("shell") or kwargs.get("executable")
+                or kwargs.get("env") != {"LC_ALL": "C"}):
+            deny()
+        return popen(args, *rest, **kwargs)
+
+    subprocess.Popen = local_acl_only
 
 
 def configure_app(state, output):
@@ -220,7 +231,7 @@ def main():
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
-    restrict_qa_process()
+    restrict_qa_process(state)
     qa_app, speaker_token = configure_app(state, output)
     if command in {"init", "serve"}:
         workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
