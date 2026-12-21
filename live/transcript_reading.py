@@ -58,6 +58,27 @@ def _blocks(records):
         yield batch
 
 
+def _named_blocks(records, tags):
+    """Only verified matching people may share an article block."""
+    batch = []
+    size = 0
+    last_tag = None
+    for index, record in records:
+        tag = tags.get(index - 1)
+        length = len(record["text"])
+        if batch and (tag != last_tag or len(batch) == 4 or size + length > 115):
+            yield batch
+            batch, size = [], 0
+        if tag is None or record.get("capture_epoch") == "manual" or record.get("transcript_disputed"):
+            yield [(index, record)]
+        else:
+            batch.append((index, record))
+            last_tag = tag
+            size += length
+    if batch:
+        yield batch
+
+
 def _clock(offset_ms):
     seconds = offset_ms // 1000
     hours, remaining = divmod(seconds, 3600)
@@ -65,7 +86,7 @@ def _clock(offset_ms):
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
 
 
-def render_reading_html(meeting, segments, *, version, sound_offsets=None, incomplete=False):
+def render_reading_html(meeting, segments, *, version, sound_offsets=None, incomplete=False, confirmed_tags=None):
     """Keep every text slice in order; offsets are supplied only by the archive gate."""
     sound_offsets = sound_offsets or {}
     template, style, style_hash, script, script_hash = _assets()
@@ -88,8 +109,13 @@ def render_reading_html(meeting, segments, *, version, sound_offsets=None, incom
             sections.append(f'<section id="r{first}" aria-labelledby="h{first}"><h2 id="h{first}">记录 {heading}</h2>')
         else:
             sections.append('<section aria-label="转写正文">')
-        for block in _blocks(zip(range(first, stop + 1), segments[start:stop])):
+        records = zip(range(first, stop + 1), segments[start:stop])
+        blocks = _blocks(records) if confirmed_tags is None else _named_blocks(records, confirmed_tags)
+        for block in blocks:
             utterances = [f'<p class="utterance">{_text(record["text"])}</p>' for _, record in block]
+            if confirmed_tags is not None:
+                utterances = [f'<p class="utterance" id="original-{ordinal}">{_text(record["text"])}</p>'
+                              for ordinal, record in block]
             number, first_record = block[0]
             earlier_offset = latest_proven_offset
             block_offsets = [sound_offsets.get(index - 1) for index, _ in block]
@@ -110,11 +136,17 @@ def render_reading_html(meeting, segments, *, version, sound_offsets=None, incom
                     and all(first <= second for first, second in zip(block_offsets, block_offsets[1:]))):
                 clock = f'<p class="reading-clock"><time aria-label="录音相对时间 {_clock(lead)}">{_clock(lead)}</time></p>'
                 visible_second = lead // 1000
-            sections.append('<div class="cluster">' + clock + "".join(utterances) + "</div>")
+            speaker = ""
+            if confirmed_tags is not None and (tag := confirmed_tags.get(number - 1)):
+                speaker = f'<p class="annotation-title">{_text(tag[-1])}</p>'
+            sections.append('<div class="cluster">' + clock + speaker + "".join(utterances) + "</div>")
         sections.append("</section>")
     navigation = ('<nav aria-label="阅读导航"><span>跳到记录</span>' + "".join(links) + "</nav>") if links else ""
+    coverage = "<p>有些录音片段未能完整转写，本稿仅含现有记录。</p>" if incomplete else ""
+    if confirmed_tags is not None:
+        coverage += "<p>本机受管实名稿 · 仅显示人工确认称呼。另存或已复制的副本无法由 Vera 撤回。</p>"
     return template.substitute(
         title=title, date_html=date_html, count=count, version=version, navigation=navigation, article="\n".join(sections),
-        coverage_note="<p>有些录音片段未能完整转写，本稿仅含现有记录。</p>" if incomplete else "",
+        coverage_note=coverage,
         style=style, style_hash=style_hash, script=script, script_hash=script_hash,
     )

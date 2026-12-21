@@ -575,9 +575,9 @@ def register_workbench(app, store):
         # This QA-only capability has a different authority boundary from the
         # ordinary snapshot and must not be copied into a cacheable response.
         speaker_qa = app.extensions.get("speaker_attribution_synthetic")
-        if speaker_qa and request.remote_addr in LOCAL_CLIENTS and speaker_qa.can_review(g.member, mid):
+        if speaker_qa and request.remote_addr in LOCAL_CLIENTS and (speaker_version := speaker_qa.review_version(g.member, mid)) is not None:
             payload = wb.snapshot(g.member, mid, include_document_content=False)
-            payload["capabilities"]["speaker_attribution_review"] = True
+            payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:

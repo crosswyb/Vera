@@ -1,0 +1,294 @@
+"""Protected, opt-in local named derivative; not part of the meeting archive.
+
+Only the same explicit synthetic attribution gate constructs this service. Do
+not treat record or file existence as authority and do not index the contents.
+"""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+import re
+import secrets
+import stat
+import threading
+
+from pydantic import Field
+
+from live.contracts import Contract
+from live.meeting_archive import final_segments
+from live.speaker_attribution import AttributionReference, _get
+from live.store import LiveError, encode, require
+from live.transcript_reading import render_reading_html
+from live.transcript_reading_archive import _coverage_incomplete, _sound_offsets, reading_source_signature
+
+NAMED_READING = "wb_speaker_named_reading"
+NAMED_VERSION = "wb_speaker_named_version"
+RENDER_VERSION = 1
+MAX_ROWS = 4000
+MAX_BYTES = 12 * 1024 * 1024
+MAX_REGISTRATIONS = 12
+RESIDUAL_NOTE = "另存或已复制的副本无法由 Vera 撤回；若有清理待办，请在本机核对残留。"
+SAFE_FILENAME = re.compile(r"^[a-f0-9]{32}\.html$")
+
+
+class NamedReadingRequest(Contract):
+    expected_authorization_version: int = Field(ge=1)
+
+
+def _sha(payload):
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _identity(info):
+    return [info.st_dev, info.st_ino]
+
+
+def _records(db, mid=None):
+    if mid is None:
+        rows = db.execute("SELECT id,data FROM records WHERE kind=?", (NAMED_READING,))
+    else:
+        rows = db.execute("SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?",
+                          (NAMED_READING, mid + ":", mid + ";"))
+    return [(row[0], json.loads(row[1])) for row in rows]
+
+
+class SpeakerNamedReading:
+    def __init__(self, speaker):
+        self.speaker, self.wb = speaker, speaker.wb
+        self.path = self.wb.store.path.parent.resolve(strict=True) / "speaker-reading-managed"
+        self.lock = threading.RLock()
+
+    def _snapshot(self, db, actor, meeting, grant):
+        require(meeting["state"] == "ended", "全量转写结束并归档后才能生成实名稿", 409)
+        records = final_segments(self.wb, db, meeting, include_disputed=True)
+        require(0 < len(records) <= MAX_ROWS and sum(len(r["text"]) for r in records) <= MAX_BYTES // 4,
+                "当前转写为空或超过本机实名稿上限", 409)
+        reading = meeting.get("transcript_reading", {})
+        original_signature = reading_source_signature(records)
+        require(reading.get("state") == "ready"
+                and reading.get("last_saved", {}).get("original_source") == original_signature
+                and self.wb._reading_file_matches(db, meeting, reading), "当前原档尚未就绪", 409)
+        records.sort(key=lambda row: (row.get("transcript_order", row["event_seq"]), row["event_seq"]))
+        refs = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in records]
+        items = []
+        for i in range(0, len(refs), 120):
+            items.extend(self.speaker._review_in(db, actor, meeting, grant, refs[i:i+120])["items"])
+        tags = {i: (row["epoch"], row["source"], row.get("manual_group") or row["group"], row["display_name"])
+                for i, row in enumerate(items) if row["state"] == "confirmed"}
+        offsets = _sound_offsets(meeting, records)
+        incomplete = _coverage_incomplete(meeting)
+        manifest = {
+            "original_signature": original_signature, "authorization_version": grant["version"],
+            "ordered_refs": [[row["segment_id"], row["revision"], row["attribution_version"]] for row in items],
+            "snapshot_signature": _sha(encode([meeting["title"], items, offsets, incomplete]).encode()),
+            "render_version": RENDER_VERSION,
+        }
+        return manifest, records, tags, offsets, incomplete
+
+    @contextmanager
+    def _folder(self, *, create=False):
+        if create:
+            self.path.mkdir(mode=0o700, exist_ok=True)
+        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            info = os.fstat(fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700 or not self._named_folder(info):
+                raise OSError("invalid managed directory")
+            yield fd
+        finally:
+            os.close(fd)
+
+    def _named_folder(self, info):
+        return (os.path.samestat(self.path.lstat(), info)
+                and self.path.parent.resolve() == self.path.parent)
+
+    def _verify(self, folder, entry):
+        if (_identity(os.fstat(folder)) != entry["directory_id"] or not SAFE_FILENAME.fullmatch(entry["filename"])
+                or not self._named_folder(os.fstat(folder))):
+            raise OSError("managed directory changed")
+        fd = os.open(entry["filename"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or _identity(info) != entry["file_id"]
+                    or info.st_size > MAX_BYTES):
+                raise OSError("managed file changed")
+            digest = hashlib.sha256()
+            remaining = info.st_size
+            while remaining:
+                chunk = os.read(fd, min(65536, remaining))
+                if not chunk:
+                    raise OSError("managed file incomplete")
+                digest.update(chunk)
+                remaining -= len(chunk)
+            current = os.stat(entry["filename"], dir_fd=folder, follow_symlinks=False)
+            after = os.fstat(fd)
+            if (os.read(fd, 1) or digest.hexdigest() not in
+                    ({entry["sha256"], _sha(b"")} if entry.get("unfinished") else {entry["sha256"]})
+                    or not os.path.samestat(after, current) or after.st_size != info.st_size
+                    or after.st_mtime_ns != info.st_mtime_ns or current.st_nlink != 1):
+                raise OSError("managed file modified")
+            return current
+        finally:
+            os.close(fd)
+
+    def _retire(self, db, key, entry):
+        if entry["state"] != "retired":
+            self.wb.store._put(db, NAMED_READING, key, {**entry, "state": "retired"})
+
+    def _currently_permitted(self, db, entry):
+        actor = _get(db, "member", entry["owner_id"])
+        try:
+            if not actor or not actor.get("enabled") or entry["state"] != "ready":
+                return False
+            meeting, grant = self.speaker._owner_grant(db, actor, entry["meeting_id"])
+            if (meeting["project_id"] != entry["project_id"] or grant["version"] != entry["manifest"]["authorization_version"]):
+                return False
+            manifest, *_ = self._snapshot(db, actor, meeting, grant)
+            return manifest == entry["manifest"]
+        except (LiveError, ValueError, OSError):
+            return False
+
+    def sweep(self, mid=None):
+        """Retire before touching disk and only remove our unchanged registered output.
+
+        The private directory is not a same-UID sandbox. Identity is checked
+        again before unlink; no claim is made about copies outside this folder.
+        """
+        with self.lock:
+            with self.wb.store.transaction() as db:
+                records = _records(db, mid)
+                cleanup = []
+                for key, entry in records:
+                    if not self._currently_permitted(db, entry):
+                        self._retire(db, key, entry)
+                        cleanup.append((key, entry))
+            for key, entry in cleanup:
+                try:
+                    with self._folder() as folder:
+                        try:
+                            identity = self._verify(folder, entry)
+                        except FileNotFoundError:
+                            # Absence is actionable only in the registered and
+                            # still attached physical directory.
+                            now = os.fstat(folder)
+                            if _identity(now) != entry["directory_id"] or not self._named_folder(now):
+                                raise OSError("managed directory changed")
+                        else:
+                            current = os.stat(entry["filename"], dir_fd=folder, follow_symlinks=False)
+                            if not os.path.samestat(identity, current) or current.st_nlink != 1:
+                                raise OSError("managed file changed before cleanup")
+                            os.unlink(entry["filename"], dir_fd=folder)
+                            os.fsync(folder)
+                except OSError:
+                    continue  # Wait for the real directory; never scan for a replacement.
+                with self.wb.store.transaction() as db:
+                    db.execute("DELETE FROM records WHERE kind=? AND id=? AND json_extract(data,'$.state')='retired'",
+                               (NAMED_READING, key))
+
+    def deletion_cleanup(self, mid):
+        self.sweep(mid)
+        with self.wb.store.transaction() as db:
+            db.execute("DELETE FROM records WHERE kind=? AND id=?", (NAMED_VERSION, mid))
+            # The old file may remain if edited/moved or the disk unavailable.
+            return bool(_records(db, mid))
+
+    def status(self, actor, mid, *, require_current=False):
+        with self.lock:
+            # Authenticate before any housekeeping. Never set this boundary
+            # using a client-provided path or a previous response.
+            with self.wb.store.read_transaction() as db:
+                meeting = self.speaker._meeting(db, actor, mid, "owner")
+                owner = self.speaker._grant(db, meeting).get("owner_id")
+                require(not owner or owner == actor["id"], "本场发言人标注不可用", 404)
+            self.sweep(mid)
+            with self.wb.store.read_transaction() as db:
+                meeting = self.speaker._meeting(db, actor, mid, "owner")
+                grant = self.speaker._grant(db, meeting)
+                owner = grant.get("owner_id")
+                require(not owner or owner == actor["id"], "本场发言人标注不可用", 404)
+                entries = [entry for _, entry in _records(db, mid) if entry["project_id"] == meeting["project_id"]]
+                cleanup = any(entry["state"] == "retired" for entry in entries)
+                result = {"state": "cleanup_pending" if cleanup else "not_generated", "ready": False,
+                          "cleanup_pending": cleanup, "notice": RESIDUAL_NOTE}
+                entry = next((e for e in entries if e["state"] == "ready" and self._currently_permitted(db, e)), None)
+                if entry:
+                    try:
+                        with self._folder() as folder:
+                            self._verify(folder, entry)
+                        result.update(state="ready", ready=True, filename=entry["filename"])
+                    except OSError:
+                        result.update(state="file_waiting_update")
+                require(not require_current or result["ready"], "当前实名稿不可用，请刷新后重试", 409)
+                return result
+
+    def generate(self, actor, mid, request):
+        with self.lock:
+            with self.wb.store.read_transaction() as db:
+                self.speaker._owner_grant(db, actor, mid)
+            self.sweep(mid)
+            with self.wb.store.read_transaction() as db:
+                meeting, grant = self.speaker._owner_grant(db, actor, mid)
+                require(grant["version"] == request.expected_authorization_version, "授权已变更", 409)
+                manifest, records, tags, offsets, incomplete = self._snapshot(db, actor, meeting, grant)
+                require(tags, "还没有已确认的发言人称呼", 409)
+                previous = _records(db, mid)
+                require(len(previous) < MAX_REGISTRATIONS, "本机场次的实名稿存在清理待办", 409)
+                current = next((row for _, row in previous if row["state"] == "ready"
+                                and row["project_id"] == meeting["project_id"] and row["manifest"] == manifest), None)
+                counter = _get(db, NAMED_VERSION, mid) or {}
+                require(not counter or counter["project_id"] == meeting["project_id"], "场次身份不一致", 409)
+                version = counter.get("version", 0) + 1
+            if current:
+                known = self.status(actor, mid)
+                if known["ready"] and known["filename"] == current["filename"]:
+                    return known
+            content = render_reading_html(meeting, records, version=version, sound_offsets=offsets,
+                                          incomplete=incomplete, confirmed_tags=tags).encode("utf-8")
+            require(len(content) <= MAX_BYTES, "实名稿超过本机存储上限", 409)
+            name = f"{secrets.token_hex(16)}.html"
+            key = mid + ":" + name
+            try:
+                with self._folder(create=True) as folder:
+                    # Reserve an empty file first. It contains no names until a
+                    # durable record exists to identify it at recovery.
+                    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                 0o600, dir_fd=folder)
+                    try:
+                        entry = {"state": "pending", "meeting_id": mid, "owner_id": actor["id"],
+                                 "project_id": meeting["project_id"], "manifest": manifest, "filename": name,
+                                 "version": version, "sha256": _sha(content), "unfinished": True,
+                                 "directory_id": _identity(os.fstat(folder)), "file_id": _identity(os.fstat(fd))}
+                        with self.wb.store.transaction() as db:
+                            current, grant = self.speaker._owner_grant(db, actor, mid)
+                            require(self._snapshot(db, actor, current, grant)[0] == manifest, "所选原话或标注已变更", 409)
+                            old = _get(db, NAMED_VERSION, mid) or {}
+                            require(old == counter, "本场版本已更新，请刷新", 409)
+                            self.wb.store._put(db, NAMED_READING, key, entry)
+                            self.wb.store._put(db, NAMED_VERSION, mid, {"project_id": meeting["project_id"], "version": version})
+                        with os.fdopen(os.dup(fd), "wb") as target:
+                            target.write(content)
+                            target.flush()
+                            os.fsync(target.fileno())
+                        entry["unfinished"] = False
+                        self._verify(folder, entry)
+                        os.fsync(folder)
+                        with self.wb.store.transaction() as db:
+                            current, grant = self.speaker._owner_grant(db, actor, mid)
+                            require(self._snapshot(db, actor, current, grant)[0] == manifest,
+                                    "所选原话或标注已变更", 409)
+                            require((_get(db, NAMED_READING, key) or {}).get("state") == "pending",
+                                    "实名稿发布已取消", 409)
+                            for old_key, old in _records(db, mid):
+                                if old_key != key and old["project_id"] == meeting["project_id"]:
+                                    self._retire(db, old_key, old)
+                            self.wb.store._put(db, NAMED_READING, key, {**entry, "state": "ready"})
+                    finally:
+                        os.close(fd)
+            except (OSError, ValueError) as exc:
+                self.sweep(mid)
+                raise LiveError("实名稿未保存，请检查本机目录及清理状态", 409) from exc
+            except LiveError:
+                self.sweep(mid)
+                raise
+            return self.status(actor, mid, require_current=True)

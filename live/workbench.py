@@ -813,6 +813,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m["claim_audit"]["state"] = "cancelled"
             db.execute("DELETE FROM records WHERE kind=? AND id=?", (CLAIM_AUDIT_RECORD, mid))
             self._save(db, m)
+        named = getattr(self, "speaker_named_reading", None)
+        named_cleanup_pending = bool(named and named.deletion_cleanup(mid))
         # Ask holds its in-memory lock before opening Store transactions. Invalidate
         # only after the fence commits, including when filesystem cleanup fails.
         if ask is not None:
@@ -848,10 +850,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
                 self._clear_ephemeral_meeting(mid)
+        named_detail = {"named_reading_cleanup_pending": True} if named_cleanup_pending else {}
         require(error is None,
                 (error or "") + " 部分文件可能已清理；会议内容已停止访问，剩余文件可重试清理。",
-                409, code="meeting_deletion_fenced", deletion_state="delete_failed")
-        return {"deleted": True, "id": mid}
+                409, code="meeting_deletion_fenced", deletion_state="delete_failed", **named_detail)
+        return {"deleted": True, "id": mid, **named_detail}
 
     def earlier_segments(self, principal, mid, before, after=0):
         require(isinstance(after, int) and not isinstance(after, bool) and 0 <= after < before,
@@ -3324,6 +3327,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         # Registered local publications may be recovered; no model/search request
         # is replayed. Cancelled/revised publications still fail their generation fence.
         if publish:
+            if named := getattr(self, "speaker_named_reading", None):
+                named.sweep()
             self._recover_revision_exports()
             with self.store.read_transaction() as db:
                 pending = [r[0] for r in db.execute(

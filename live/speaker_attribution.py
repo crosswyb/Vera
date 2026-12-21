@@ -153,16 +153,17 @@ class SpeakerAttribution:
                 and meeting.get("data_scope") == "synthetic" and meeting.get("mode") != "demo", UNAVAILABLE, 404)
         return meeting
 
-    def can_review(self, actor, mid):
+    def review_version(self, actor, mid):
         if not self.experimental or actor.get("role") != "owner":
-            return False
+            return None
         with self.wb.store.read_transaction() as db:
             try:
                 meeting = self._meeting(db, actor, mid, "owner")
             except LiveError:
-                return False
-            stored_owner = self._grant(db, meeting).get("owner_id")
-            return not stored_owner or stored_owner == actor["id"]
+                return None
+            grant = self._grant(db, meeting)
+            owner = grant.get("owner_id")
+            return grant["version"] if not owner or owner == actor["id"] else None
 
     def _grant(self, db, meeting):
         grant = _get(db, SPEAKER_GRANT, meeting["id"])
@@ -519,6 +520,9 @@ def register_speaker_attribution(app, wb, body):
     if not experimental:
         return
     app.extensions["speaker_attribution_synthetic"] = service
+    from live.speaker_named_reading import NamedReadingRequest, SpeakerNamedReading
+
+    named = wb.speaker_named_reading = SpeakerNamedReading(service)
     token = app.config.get("WORKBENCH_SPEAKER_TEST_TOKEN", "")
 
     def local(role):
@@ -532,27 +536,43 @@ def register_speaker_attribution(app, wb, body):
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/permissions")
     def speaker_attribution_permissions(mid):
         local("owner")
-        return jsonify(service.configure(g.member, mid, body(AttributionPermission)))
+        result = service.configure(g.member, mid, body(AttributionPermission))
+        named.sweep(mid)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/view")
     def speaker_attribution_view(mid):
         local("owner")
-        return jsonify(service.review(g.member, mid, body(AttributionReview)))
+        return jsonify(service.review(g.member, mid, body(AttributionReview))), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/preview")
     def speaker_attribution_preview(mid):
         local("owner")
-        return jsonify(service.preview_edit(g.member, mid, body(AttributionPreview)))
+        return jsonify(service.preview_edit(g.member, mid, body(AttributionPreview))), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/apply")
     def speaker_attribution_apply(mid):
         local("owner")
-        return jsonify(service.apply_edit(g.member, mid, body(AttributionApply)))
+        result = service.apply_edit(g.member, mid, body(AttributionApply))
+        named.sweep(mid)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/undo")
     def speaker_attribution_undo(mid):
         local("owner")
-        return jsonify(service.undo_edit(g.member, mid, body(AttributionUndo)))
+        result = service.undo_edit(g.member, mid, body(AttributionUndo))
+        named.sweep(mid)
+        return jsonify(result), 200, {"Cache-Control": "no-store"}
+
+    @app.get("/live/v2/meetings/<mid>/speaker-attribution/named-reading")
+    def speaker_named_status(mid):
+        local("owner")
+        return jsonify(named.status(g.member, mid)), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/named-reading")
+    def speaker_named_generate(mid):
+        local("owner")
+        return jsonify(named.generate(g.member, mid, body(NamedReadingRequest))), 200, {"Cache-Control": "no-store"}
 
     @app.post("/internal/live/v2/meetings/<mid>/speaker-attribution/session")
     def speaker_attribution_session(mid):

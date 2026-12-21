@@ -1080,6 +1080,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if fresh is not None:
                     m = self._hydrate_meeting_summary(db, fresh)
         self.publish_index(mid)
+        if named := getattr(self, "speaker_named_reading", None):
+            named.sweep(mid)
         self._notify_work()
         return m
 
@@ -1390,6 +1392,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self.publish_index(mid, reading_refresh=True)
         if original_saved:
             self.publish_transcript_reading(mid)
+        if named := getattr(self, "speaker_named_reading", None):
+            named.sweep(mid)
 
     def retry_original_for_reading(self, principal, mid):
         """Only the explicitly requested original file, also for a completed active import."""

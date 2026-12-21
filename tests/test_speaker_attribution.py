@@ -59,10 +59,10 @@ class AttributionTest(unittest.TestCase):
         return {"source":source,"capture_epoch":epoch,"stream_id":f"{source}-{epoch}",
                 "authorization_version":version}
 
-    def event(self, source="microphone", *, epoch="track", start=0, end=1000, seq=1, rev=1, state="final", sid="s"):
+    def event(self, source="microphone", *, epoch="track", start=0, end=1000, seq=1, rev=1, state="final", sid="s", text="原话不是 120 万元，是 12 万元。"):
         payload = {**self.scope(source, epoch), "meeting_id":self.mid,"seq":seq,"audio_start_ms":start,"audio_end_ms":end,
                    "type":"transcript."+state,"occurred_at":"2026-12-21T09:00:00Z", "segment_id":sid, "revision":rev,
-                   "text":"原话不是 120 万元，是 12 万元。"}
+                   "text":text}
         payload.pop("authorization_version")
         if state == "retracted":
             payload.pop("text")
@@ -266,6 +266,7 @@ class AttributionTest(unittest.TestCase):
     def test_synthetic_snapshot_signal_only_for_eligible_loopback_owner(self):
         owner_response = self.client.get(self.base + "/snapshot", headers=self.owner)
         self.assertTrue(owner_response.json["capabilities"]["speaker_attribution_review"])
+        self.assertEqual(owner_response.json["capabilities"]["speaker_attribution_version"], 0)
         self.assertEqual(owner_response.headers["Cache-Control"], "no-store")
         self.assertNotIn("ETag", owner_response.headers)
         self.assertNotIn("speaker_attribution_review", self.call(self.base+"/snapshot", headers=self.member)["capabilities"])
@@ -284,3 +285,129 @@ class AttributionTest(unittest.TestCase):
         self.apply(self.preview([first], label="合成甲"), "label-local-0000001")
         self.apply(self.preview([second], label="合成乙"), "label-local-0000002")
         self.preview([first,second], action="merge", status=409)
+
+    def _archived_named_fixture(self, *, label=True):
+        self.enable()
+        self.start()
+        lease = self.session()["lease"]
+        refs = [self.event(sid="s"+str(i), seq=i+1, start=i*1000, end=(i+1)*1000, text=sentence)[0]
+                for i,sentence in enumerate(["能周五交吗？", "原话不是 120 万元，是 12 万元。", "我来交。",
+                                             "这是多人区间。"])]
+        self.window(lease, end=4000, ranges=[
+            {"quality":"speech","anonymous_group":"g1","start_ms":0,"end_ms":2000},
+            {"quality":"speech","anonymous_group":"g2","start_ms":2000,"end_ms":3000},
+            {"quality":"overlap","start_ms":3000,"end_ms":4000},
+        ])
+        if label:
+            self.apply(self.preview(refs[:2], label="合成人 <同名>"), "named-confirm-000001")
+            self.apply(self.preview(refs[2:3], label="合成人 <同名>"), "named-confirm-000002")
+        self.call(self.base+"/utterances", {"text":"仅是手工补充。"})
+        with self.wb.store.read_transaction() as db:
+            meeting = self.wb.store._get(db,"wb_meeting",self.mid)
+            path = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
+        path.write_bytes(b"synthetic media placeholder used only to seal an archive")
+        for seq, kind, extra in [(8,"audio.recording",{"state":"saved","frames_received":64000,"audio_end_ms":4000}),
+                                 (9,"audio.status",{"state":"stopped"})]:
+            self.call("/internal"+self.base+"/audio-events",
+                      {"meeting_id":self.mid,"capture_epoch":"track","source":"microphone","stream_id":"microphone-track",
+                       "seq":seq,"type":kind,"occurred_at":"2026-12-21T09:00:00Z",**extra}, headers=self.agent)
+        self.call(self.base+"/capture/finish", {"capture_epoch":"track","saved":True},headers=self.speech)
+        self.call(self.base+"/controls", {"action":"end"})
+        with self.wb.store.read_transaction() as db:
+            ended = self.wb.store._get(db,"wb_meeting",self.mid)["ended_at"]
+        with patch("live.transcript_reading_archive.time.time",return_value=ended+16):
+            self.assertTrue(self.wb.publish_due_transcript_readings())
+        named_route = self.route + "named-reading"
+        anonymous_filename = self.call(self.base+"/transcript-reading")["filename"]
+        return refs, named_route, path.parent / anonymous_filename
+
+    def test_named_reading_opt_in_is_independent_and_respects_confirmed_boundaries(self):
+        refs, route, anonymous = self._archived_named_fixture()
+        before = anonymous.read_bytes()
+        original = self.call(self.base+"/files/transcript")
+        self.assertEqual(self.call(route)["state"],"not_generated")
+        self.call(route, headers=self.member, status=404)
+        self.call(route, {"expected_authorization_version":2}, status=409)
+        result = self.call(route, {"expected_authorization_version":1})
+        self.assertEqual(result["state"],"ready")
+        self.assertEqual(result, self.call(route, {"expected_authorization_version":1}))
+        self.assertRegex(result["filename"], r"^[a-f0-9]{32}\.html$")
+        folder = self.wb.speaker_named_reading.path
+        output = folder / result["filename"]
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        document = output.read_text()
+        self.assertEqual(document.count("合成人 &lt;同名&gt;"), 2)  # same-name different groups split; consecutive same group joins
+        self.assertNotIn("合成人 <同名>",document)
+        expected = ["能周五交吗？","原话不是 120 万元，是 12 万元。","我来交。","这是多人区间。","仅是手工补充。"]
+        self.assertEqual(sorted(expected, key=document.index),expected)
+        self.assertEqual(document.count('id="original-'),len(expected))
+        self.assertIn("文字补充",document)
+        self.assertIn("另存或已复制的副本无法",document)
+        self.assertNotIn("合成人",str(self.call(self.base+"/snapshot")))
+        self.assertNotIn("合成人",before.decode())
+        self.assertEqual(anonymous.read_bytes(),before)
+        self.assertEqual(self.call(self.base+"/files/transcript"),original)
+
+    def test_named_edit_and_revocation_retire_exact_current_without_touching_user_copy(self):
+        refs, route, anonymous = self._archived_named_fixture()
+        before = anonymous.read_bytes()
+        named_folder = self.wb.speaker_named_reading.path
+        one = named_folder / self.call(route,{"expected_authorization_version":1})["filename"]
+        independent = named_folder.parent / "owner-kept-copy.html"
+        independent.write_bytes(one.read_bytes())
+        self.apply(self.preview(refs[:1], label="修订后的合成称呼"), "rename-track-0000001")
+        self.assertFalse(one.exists())
+        self.assertFalse(self.call(route)["ready"])
+        two = named_folder / self.call(route,{"expected_authorization_version":1})["filename"]
+        self.assertNotEqual(one,two)
+        self.assertIn("修订后的合成称呼",two.read_text())
+        self.assertIn("第 2 版",two.read_text())
+        self.enable(expected=1,enabled=False)
+        self.assertFalse(two.exists())
+        self.assertFalse(self.call(route)["ready"])
+        self.call(route,{"expected_authorization_version":1},status=404)
+        self.assertEqual(anonymous.read_bytes(),before)
+        self.assertIn("合成人 &lt;同名&gt;",independent.read_text())
+
+    def test_user_edited_named_file_is_reported_and_not_removed_during_recovery(self):
+        refs, route, anonymous = self._archived_named_fixture()
+        folder = self.wb.speaker_named_reading.path
+        result = self.call(route, {"expected_authorization_version":1})
+        path = folder / result["filename"]
+        path.write_text("所有者另加的批注")
+        self.assertEqual(self.call(route)["state"], "file_waiting_update")
+        self.assertNotIn("filename",self.call(route))
+        self.enable(expected=1, enabled=False)
+        self.wb.recover()
+        self.assertEqual(self.call(route)["state"], "cleanup_pending")
+        self.assertEqual(path.read_text(),"所有者另加的批注")
+        self.assertTrue(anonymous.is_file())
+
+    def test_named_default_without_confirmed_identity_refuses_file_creation(self):
+        _, route, anonymous = self._archived_named_fixture(label=False)
+        self.call(route, {"expected_authorization_version":1},status=409)
+        self.assertFalse(self.wb.speaker_named_reading.path.exists())
+        self.assertTrue(anonymous.is_file())
+
+
+    def test_named_generation_rechecks_authority_after_successful_local_write(self):
+        _, route, anonymous = self._archived_named_fixture()
+        named = self.wb.speaker_named_reading
+        owner = self.wb.store.authenticate(self.owner["Authorization"].removeprefix("Bearer "))
+        disk_verify = named._verify
+        interrupted = []
+
+        def revoke_once(folder, record):
+            info = disk_verify(folder, record)
+            if not interrupted:
+                interrupted.append(True)
+                from live.speaker_attribution import AttributionPermission
+                named.speaker.configure(owner, self.mid, AttributionPermission(expected_version=1, enabled=False))
+            return info
+
+        with patch.object(named, "_verify", side_effect=revoke_once):
+            self.call(route, {"expected_authorization_version":1},status=404)
+        self.assertEqual(interrupted,[True])
+        self.assertEqual(self.call(route)["state"], "not_generated")
+        self.assertFalse(list(named.path.glob("*.html")))
+        self.assertTrue(anonymous.is_file())
