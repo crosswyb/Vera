@@ -566,3 +566,70 @@ class AttributionTest(unittest.TestCase):
         self.assertNotIn("display_name",revised)
         self.preview([ref],label="不能作为新证据",status=409)
         self.assertEqual(self.call(self.base+"/transcript"),before)
+
+    def test_managed_reading_preview_is_plain_text_from_the_actual_current_artifact(self):
+        import hashlib
+        _, route, anonymous = self._archived_named_fixture()
+        before=anonymous.read_bytes()
+        result=self.call(route,{"expected_authorization_version":1})
+        request={"expected_authorization_version":1,"filename":result["filename"]}
+        self.call(route+"/read",request,headers=self.member,status=404)
+        self.call(route+"/read",{**request,"filename":"ordinary-user-copy.html"},status=400)
+        self.call(route+"/read",{**request,"expected_authorization_version":2},status=409)
+        response=self.client.post(route+"/read",json=request,headers=self.owner)
+        self.assertEqual(response.status_code,200,response.json)
+        self.assertEqual(response.content_type,"application/json")
+        self.assertEqual(response.headers["Cache-Control"],"no-store")
+        viewed=response.json
+        actual=(self.wb.speaker_named_reading.path/result["filename"]).read_bytes()
+        self.assertEqual(viewed["sha256"],hashlib.sha256(actual).hexdigest())
+        self.assertEqual([v["ordinal"] for block in viewed["blocks"] for v in block["paragraphs"]],
+                         [1,2,3,4,5])
+        self.assertEqual([v["text"] for block in viewed["blocks"] for v in block["paragraphs"]],[
+            "能周五交吗？","原话不是 120 万元，是 12 万元。","我来交。","这是多人区间。","仅是手工补充。"])
+        self.assertEqual([block.get("name") for block in viewed["blocks"]],["合成人 <同名>","合成人 <同名>",None,None])
+        self.assertEqual(viewed["blocks"][-1]["kind"],"note")
+        self.assertNotIn("script",viewed)
+        self.assertNotIn("path",viewed)
+        self.assertNotIn("html",viewed)  # the only filename is the opaque chosen artifact
+        self.assertEqual(anonymous.read_bytes(),before)
+
+    def test_managed_reading_preview_refuses_a_user_edited_file_without_modifying_it(self):
+        _, route, _ = self._archived_named_fixture()
+        result=self.call(route,{"expected_authorization_version":1})
+        path=self.wb.speaker_named_reading.path/result["filename"]
+        path.write_text("用户编辑后的另存版本")
+        self.call(route+"/read",{"expected_authorization_version":1,"filename":result["filename"]},status=409)
+        self.assertEqual(path.read_text(),"用户编辑后的另存版本")
+
+    def test_managed_preview_rechecks_a_revocation_after_reading_the_file(self):
+        _, route, _ = self._archived_named_fixture()
+        actual=self.call(route,{"expected_authorization_version":1})
+        named=self.wb.speaker_named_reading
+        owner=self.wb.store.authenticate(self.owner["Authorization"].removeprefix("Bearer "))
+        verify=named._verify
+        occurred=[]
+
+        def read_then_revoke(fd,entry,**kwargs):
+            content=verify(fd,entry,**kwargs)
+            if kwargs.get("read_bytes") and not occurred:
+                occurred.append(True)
+                from live.speaker_attribution import AttributionPermission
+                named.speaker.configure(owner,self.mid,AttributionPermission(enabled=False,expected_version=1))
+            return content
+
+        with patch.object(named,"_verify",side_effect=read_then_revoke):
+            result=self.call(route+"/read",{"expected_authorization_version":1,"filename":actual["filename"]},status=404)
+        self.assertEqual(occurred,[True])
+        self.assertNotIn("blocks",result)
+        self.assertFalse(self.call(route)["ready"])
+
+    def test_managed_preview_cannot_open_a_prior_version_after_label_change(self):
+        refs, route, _ = self._archived_named_fixture()
+        first=self.call(route,{"expected_authorization_version":1})
+        self.apply(self.preview(refs[:1],label="新显示称呼"),"change-previews-0001")
+        latest=self.call(route,{"expected_authorization_version":1})
+        self.assertNotEqual(first["filename"],latest["filename"])
+        self.call(route+"/read",{"expected_authorization_version":1,"filename":first["filename"]},status=409)
+        served=self.call(route+"/read",{"expected_authorization_version":1,"filename":latest["filename"]})
+        self.assertEqual(served["blocks"][0]["name"],"新显示称呼")

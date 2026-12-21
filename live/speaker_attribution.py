@@ -543,7 +543,7 @@ def register_speaker_attribution(app, wb, body):
     if not experimental:
         return
     app.extensions["speaker_attribution_synthetic"] = service
-    from live.speaker_named_reading import NamedReadingRequest, SpeakerNamedReading
+    from live.speaker_named_reading import NamedReadingRequest, NamedReadingView, SpeakerNamedReading
     from live.speaker_profiles import register_speaker_profiles
 
     named = wb.speaker_named_reading = SpeakerNamedReading(service)
@@ -601,6 +601,11 @@ def register_speaker_attribution(app, wb, body):
     def speaker_named_generate(mid):
         local("owner")
         return jsonify(named.generate(g.member, mid, body(NamedReadingRequest))), 200, {"Cache-Control": "no-store"}
+
+    @app.post("/live/v2/meetings/<mid>/speaker-attribution/named-reading/read")
+    def speaker_named_read(mid):
+        local("owner")
+        return jsonify(named.read_current(g.member,mid,body(NamedReadingView))), 200, {"Cache-Control": "no-store"}
 
     @app.post("/internal/live/v2/meetings/<mid>/speaker-attribution/session")
     def speaker_attribution_session(mid):

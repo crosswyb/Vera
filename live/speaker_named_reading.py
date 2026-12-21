@@ -18,6 +18,7 @@ from live.contracts import Contract
 from live.meeting_archive import final_segments
 from live.speaker_attribution import AttributionReference, _get
 from live.store import LiveError, encode, require
+from live.speaker_reading_view import verified_named_text
 from live.transcript_reading import render_reading_html
 from live.transcript_reading_archive import _coverage_incomplete, _sound_offsets, reading_source_signature
 
@@ -33,6 +34,10 @@ SAFE_FILENAME = re.compile(r"^[a-f0-9]{32}\.html$")
 
 class NamedReadingRequest(Contract):
     expected_authorization_version: int = Field(ge=1)
+
+
+class NamedReadingView(NamedReadingRequest):
+    filename: str = Field(pattern=r"^[a-f0-9]{32}\.html$")
 
 
 def _sha(payload):
@@ -102,7 +107,7 @@ class SpeakerNamedReading:
         return (os.path.samestat(self.path.lstat(), info)
                 and self.path.parent.resolve() == self.path.parent)
 
-    def _verify(self, folder, entry, *, stage=False, links=1):
+    def _verify(self, folder, entry, *, stage=False, links=1, read_bytes=False):
         filename = entry.get("stage") if stage else entry["filename"]
         expected_stage = "." + entry["filename"].removesuffix(".html") + ".part"
         if (_identity(os.fstat(folder)) != entry["directory_id"] or not SAFE_FILENAME.fullmatch(entry["filename"])
@@ -124,19 +129,22 @@ class SpeakerNamedReading:
                 # digest has never matched the planned final article.
                 return current
             digest = hashlib.sha256()
+            selected = bytearray() if read_bytes else None
             remaining = info.st_size
             while remaining:
                 chunk = os.read(fd, min(65536, remaining))
                 if not chunk:
                     raise OSError("managed file incomplete")
                 digest.update(chunk)
+                if selected is not None:
+                    selected += chunk
                 remaining -= len(chunk)
             current = os.stat(filename, dir_fd=folder, follow_symlinks=False)
             after = os.fstat(fd)
             if (os.read(fd, 1) or digest.hexdigest() != entry["sha256"] or not os.path.samestat(after, current)
                     or after.st_size != info.st_size or after.st_mtime_ns != info.st_mtime_ns or current.st_nlink != links):
                 raise OSError("managed file modified")
-            return current
+            return (current,bytes(selected)) if selected is not None else current
         finally:
             os.close(fd)
 
@@ -257,6 +265,36 @@ class SpeakerNamedReading:
                         result.update(state="file_waiting_update")
                 require(not require_current or result["ready"], "当前实名稿不可用，请刷新后重试", 409)
                 return result
+
+    def _open_current(self, db, actor, mid, request):
+        meeting, grant = self.speaker._owner_grant(db, actor, mid)
+        require(grant["version"] == request.expected_authorization_version, "授权已变更",409)
+        entry = _get(db,NAMED_READING,mid+":"+request.filename)
+        require(entry and entry["owner_id"]==actor["id"] and entry["project_id"]==meeting["project_id"]
+                and self._currently_permitted(db,entry),"当前实名稿已变更，请刷新",409)
+        return entry
+
+    def read_current(self,actor,mid,request):
+        """Return verified plaintext blocks, never markup, a local URL, or a path."""
+        with self.lock:
+            with self.wb.store.read_transaction() as db:
+                entry=self._open_current(db,actor,mid,request)
+            try:
+                with self._folder() as folder:
+                    file_status,content=self._verify(folder,entry,read_bytes=True)
+                    projected=verified_named_text(content,len(entry["manifest"]["ordered_refs"]))
+                    with self.wb.store.read_transaction() as db:
+                        current=self._open_current(db,actor,mid,request)
+                        require(current==entry,"当前实名稿已变更，请刷新",409)
+                    on_disk=os.stat(entry["filename"],dir_fd=folder,follow_symlinks=False)
+                    if (not self._named_folder(os.fstat(folder)) or not os.path.samestat(file_status,on_disk)
+                            or on_disk.st_nlink!=1 or file_status.st_size!=on_disk.st_size
+                            or file_status.st_mtime_ns!=on_disk.st_mtime_ns):
+                        raise OSError("managed file changed during read")
+            except (OSError,ValueError) as exc:
+                raise LiveError("当前实名稿无法核对，请刷新本机状态",409) from exc
+            return {**projected,"filename":entry["filename"],"sha256":entry["sha256"],
+                    "authorization_version":request.expected_authorization_version,"notice":RESIDUAL_NOTE}
 
     def generate(self, actor, mid, request):
         with self.lock:
