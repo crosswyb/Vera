@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import os
+from pathlib import Path
 import re
 import secrets
 import stat
@@ -29,7 +30,7 @@ RENDER_VERSION = 1
 MAX_ROWS = 4000
 MAX_BYTES = 12 * 1024 * 1024
 MAX_REGISTRATIONS = 12
-RESIDUAL_NOTE = "另存或已复制的副本无法由 Vera 撤回；若有清理待办，请在本机核对残留。"
+RESIDUAL_NOTE = "另存或已复制的副本无法由 Vera 撤回；既有备份或清理待办请在本机核对。"
 SAFE_FILENAME = re.compile(r"^[a-f0-9]{32}\.html$")
 
 
@@ -59,9 +60,22 @@ def _records(db, mid=None):
 
 
 class SpeakerNamedReading:
-    def __init__(self, speaker):
+    def __init__(self, speaker, *, managed_root=None, backup_root=None, authority_root=None):
         self.speaker, self.wb = speaker, speaker.wb
-        self.path = self.wb.store.path.parent.resolve(strict=True) / "speaker-reading-managed"
+        self.path = None
+        if managed_root is not None and backup_root is not None and authority_root is not None:
+            candidate = Path(managed_root)
+            backup, authority = Path(backup_root).resolve(), Path(authority_root).resolve()
+            try:
+                if (candidate.is_absolute() and candidate == candidate.resolve()
+                        and candidate.parent == backup.parent and candidate != backup
+                        and self.wb.store.path.resolve().is_relative_to(backup)
+                        and not candidate.is_relative_to(authority) and not authority.is_relative_to(candidate)):
+                    # Only the dedicated sibling configured by the local host;
+                    # never place the managed derivative in ordinary backups.
+                    self.path = candidate
+            except (OSError, RuntimeError):
+                pass
         self.lock = threading.RLock()
 
     def _snapshot(self, db, actor, meeting, grant):
@@ -104,6 +118,8 @@ class SpeakerNamedReading:
 
     @contextmanager
     def _folder(self, *, create=False):
+        if self.path is None:
+            raise OSError("no independently configured private reading area")
         if create:
             self.path.mkdir(mode=0o700, exist_ok=True)
         fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -224,6 +240,8 @@ class SpeakerNamedReading:
         The private directory is not a same-UID sandbox. Identity is checked
         again before unlink; no claim is made about copies outside this folder.
         """
+        if self.path is None:
+            return
         with self.lock:
             with self.wb.store.transaction() as db:
                 if not speaker_state_current(self.wb.store, db):
@@ -278,6 +296,10 @@ class SpeakerNamedReading:
                 owner = grant.get("owner_id")
                 require(not owner or owner == actor["id"], "本场发言人标注不可用", 404)
                 entries = [entry for _, entry in _records(db, mid) if entry["project_id"] == meeting["project_id"]]
+                if self.path is None:
+                    require(not require_current, "未配置独立受管实名稿位置", 409)
+                    return {"state": "storage_unavailable", "ready": False, "cleanup_pending": bool(entries),
+                            "notice": "没有经核对的独立本机保存位置，未生成实名稿。 " + RESIDUAL_NOTE}
                 cleanup = any(entry["state"] == "retired" for entry in entries)
                 result = {"state": "cleanup_pending" if cleanup else "not_generated", "ready": False,
                           "cleanup_pending": cleanup, "notice": RESIDUAL_NOTE}
@@ -326,6 +348,7 @@ class SpeakerNamedReading:
         with self.lock:
             with self.wb.store.read_transaction() as db:
                 self.speaker._owner_grant(db, actor, mid)
+                require(self.path is not None, "未配置独立受管实名稿位置", 409)
             self.sweep(mid)
             with self.wb.store.read_transaction() as db:
                 meeting, grant = self.speaker._owner_grant(db, actor, mid)

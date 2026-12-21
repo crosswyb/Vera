@@ -19,6 +19,7 @@ class AttributionTest(unittest.TestCase):
             "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
             "WORKBENCH_SPEAKER_AUTHORITY_ROOT": fixture / "authority",
             "WORKBENCH_SPEAKER_BACKUP_ROOT": folder,
+            "WORKBENCH_SPEAKER_READING_ROOT": fixture / "managed-reading",
             "WORKBENCH_SPEAKER_TEST_TOKEN": "synthetic-speaker-host-token",
             "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": "synthetic-vault-host-token",
             "WORKBENCH_SPEECH_TOKEN": "synthetic-other-audio-token",
@@ -367,6 +368,36 @@ class AttributionTest(unittest.TestCase):
         self.assertNotIn("合成人",before.decode())
         self.assertEqual(anonymous.read_bytes(),before)
         self.assertEqual(self.call(self.base+"/files/transcript"),original)
+
+    def test_managed_named_html_is_not_part_of_the_ordinary_application_backup(self):
+        import shutil
+        from live.speaker_named_reading import SpeakerNamedReading
+        _, route, anonymous = self._archived_named_fixture()
+        original = anonymous.read_bytes()
+        config = self.app.config
+        before = self.wb.speaker_named_reading
+        backup, authority = config["WORKBENCH_SPEAKER_BACKUP_ROOT"], config["WORKBENCH_SPEAKER_AUTHORITY_ROOT"]
+        for untrusted in (None, backup / "named-reading", authority, authority / "named-reading"):
+            wrong = SpeakerNamedReading(before.speaker, managed_root=untrusted,
+                                        backup_root=backup, authority_root=authority)
+            self.assertIsNone(wrong.path)
+            self.assertEqual(wrong.status(self.wb.store.authenticate(self.owner["Authorization"][7:]), self.mid)["state"],
+                             "storage_unavailable")
+        result = self.call(route, {"expected_authorization_version": 1})
+        managed = before.path / result["filename"]
+        self.assertFalse(managed.is_relative_to(backup))
+        self.assertFalse(managed.is_relative_to(authority))
+        self.assertIn("合成人 &lt;同名&gt;", managed.read_text())
+        self.call(route + "/read", {"expected_authorization_version": 1, "filename": result["filename"]})
+        copied = shutil.copytree(backup, backup.with_name("ordinary-app-copy"))
+        self.assertFalse(list(copied.rglob(result["filename"])))
+        self.assertTrue((copied / anonymous.relative_to(backup)).is_file())
+        unrelated = backup.with_name("independent-owner-saved.html")
+        unrelated.write_bytes(managed.read_bytes())
+        self.enable(expected=1, enabled=False)
+        self.assertFalse(managed.exists())
+        self.assertTrue(unrelated.exists())
+        self.assertEqual(anonymous.read_bytes(), original)
 
     def test_named_edit_and_revocation_retire_exact_current_without_touching_user_copy(self):
         refs, route, anonymous = self._archived_named_fixture()

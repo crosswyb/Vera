@@ -176,7 +176,9 @@ def configure_app(state, output, vault_token=""):
     # The verified QA app/state/meeting tree can be restored together. Its
     # authorization checkpoint is deliberately outside that restore root.
     root = state.parent
-    authority_root = root.with_name("vera-speaker-authority-qa-" + root.name.removeprefix("vera-speaker-app-qa-"))
+    suffix = root.name.removeprefix("vera-speaker-app-qa-")
+    authority_root = root.with_name("vera-speaker-authority-qa-" + suffix)
+    reading_root = root.with_name("vera-speaker-reading-qa-" + suffix)
 
     def qa_app(database=None, config=None):
         if Path(database) != state / "workbench.sqlite3":
@@ -185,6 +187,7 @@ def configure_app(state, output, vault_token=""):
                  "TESTING": True, "WORKBENCH_SPEAKER_ATTRIBUTION_TEST": True,
                  "WORKBENCH_SPEAKER_TEST_TOKEN": speaker_test_token, "WORKBENCH_SPEAKER_VAULT_TEST_TOKEN": vault_token,
                  "WORKBENCH_SPEAKER_AUTHORITY_ROOT": authority_root, "WORKBENCH_SPEAKER_BACKUP_ROOT": root,
+                 "WORKBENCH_SPEAKER_READING_ROOT": reading_root,
                  "WORKBENCH_CAPABILITIES": {"audio_enabled": True, "model_enabled": False, "search_enabled": False,
                                             "live_asr_refinement": False, "memory_live_enrichment": False,
                                             "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
@@ -193,7 +196,8 @@ def configure_app(state, output, vault_token=""):
         with wb.store.read_transaction() as db:
             if any(m.get("data_scope") != "synthetic" for m in wb.store._all(db, "wb_meeting")):
                 fail("QA workspace contains a non-synthetic meeting")
-        app.extensions["feishu_worker"].start = lambda: None
+        feishu = app.extensions["feishu_worker"]
+        feishu.start = feishu.close = lambda: None  # this isolated worker is intentionally never started
         return app
 
     live_api.create_app = qa_app
