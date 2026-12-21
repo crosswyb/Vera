@@ -16,7 +16,7 @@ from pydantic import Field, model_validator
 
 from live.contracts import Contract
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
-from live.speaker_profiles import MATCH_SCOPE, OPAQUE, PROFILE, SAMPLE, _all
+from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _all
 from live.store import LiveError, require
 
 JOB = "wb_speaker_match_qa_job"
@@ -36,7 +36,12 @@ def _fingerprint(value):
 
 class MatchRequest(Contract):
     reference: AttributionReference
-    expected_match_version: int = Field(ge=1)
+    expected_match_version: int = Field(ge=0)
+    confirm_archived_compare: Literal[True]
+
+
+class ArchiveWithdrawal(Contract):
+    task_id: str = Field(pattern=OPAQUE)
 
 
 class ClaimRequest(Contract):
@@ -73,11 +78,7 @@ class SpeakerMatchQA:
 
     def _prerequisites(self, db, owner, mid, ref):
         meeting, speech = self.speaker._owner_grant(db, owner, mid)
-        match = _get(db, MATCH_SCOPE, mid) or {}
-        require(meeting["state"] == "ended" and match.get("enabled") is True
-                and match["owner_id"] == owner["id"] and match["project_id"] == meeting["project_id"]
-                and match["expires_at"] > self.now() and match["speaker_grant"] == speech["version"],
-                UNAVAILABLE, 404)
+        require(meeting["state"] == "ended", UNAVAILABLE, 404)
         review = self.speaker._review_in(db, owner, meeting, speech, [ref])["items"][0]
         # Overlap, time gaps, changed source and human override never supply a
         # query. A transient suggestion does not count as a human lock.
@@ -102,7 +103,7 @@ class SpeakerMatchQA:
                   "source_range": [start, end], "recording_id": track["id"],
                   "sealed_source": _fingerprint(track["closed_identity"]), "representation": receipt,
                   "archive_directory": meeting["directory"]}
-        return meeting, speech, match, review, source
+        return meeting, speech, review, source
 
     def _owners(self, db, agent, task):
         member = self.profiles.member(db, agent, "agent")
@@ -113,16 +114,16 @@ class SpeakerMatchQA:
         return owner
 
     def _library(self, db, agent, job, query):
-        # The ordinary eligibility method permits recording-time plans only.
-        # This intentionally separate synthetic path consumes a sealed AAC cut
-        # after B ends, from purpose consent created while B was still active.
+        # The ordinary eligibility method only permits recording-time "match".
+        # Archived comparison never adopts that permission: its distinct source
+        # purpose plus this one-time selected B cut are checked independently.
         self._owners(db, agent, job)
         items = []
         for pid, profile in _all(db, PROFILE, "project_id", job["project_id"]):
             if profile["state"] != "available" or profile["owner_id"] != job["owner_id"]:
                 continue
             for sid, sample in _all(db, SAMPLE, "profile_id", pid):
-                if (sample["state"] == "active" and "match" in sample["consent"]["purposes"]
+                if (sample["state"] == "active" and "match_archived" in sample["consent"]["purposes"]
                         and job["meeting_id"] in sample["consent"]["match_meetings"]
                         and self.profiles._source_current(db, sample)):
                     items.append({"profile_id": pid, "sample_id": sid, "sample_version": sample["version"],
@@ -167,13 +168,14 @@ class SpeakerMatchQA:
     def _current(self, db, agent, job):
         owner = self._owners(db, agent, job)
         ref = AttributionReference.model_validate(job["reference"])
-        _, _, match, row, source = self._prerequisites(db, owner, job["meeting_id"], ref)
-        require(match["version"] == job["match_version"] and row["attribution_version"] == job["attribution_version"]
-                and _fingerprint(source) == job["source_fingerprint"], "合成试比对依据已变化", 409)
+        _, _, row, source = self._prerequisites(db, owner, job["meeting_id"], ref)
+        require(job["purpose"] == "archived_selected_interval" and job["until"] > self.now()
+                and row["attribution_version"] == job["attribution_version"]
+                and _fingerprint(source) == job["source_fingerprint"], "会后归档试比对依据已变化", 409)
         library = self._library(db, agent, job, source)
         lookup = _fingerprint(library)
         require(not job.get("library") or job["library"] == lookup, "授权档案已变化", 409)
-        expiry = min(match["expires_at"], *(sample["expires_at"] for sample in library)) if library else match["expires_at"]
+        expiry = min([job["until"], *(sample["expires_at"] for sample in library)])
         return source, library, lookup, expiry
 
     @staticmethod
@@ -209,15 +211,32 @@ class SpeakerMatchQA:
     def request(self, actor, mid, value):
         with self.wb.store.transaction() as db:
             owner = self.profiles.member(db, actor, "owner")
-            meeting, _, match, row, source = self._prerequisites(db, owner, mid, value.reference)
-            require(match["version"] == value.expected_match_version, "本场用途许可已更新", 409)
+            meeting, _, row, source = self._prerequisites(db, owner, mid, value.reference)
+            old = _get(db, JOB, mid)
+            version = old["match_version"] if old else 0
+            require((not old or old["owner_id"] == owner["id"]) and version == value.expected_match_version,
+                    "会后选段授权已更新，请刷新", 409)
             task = secrets.token_hex(16)
             job = {"task_id": task, "project_id": meeting["project_id"], "owner_id": owner["id"],
-                   "meeting_id": mid, "reference": value.reference.model_dump(), "match_version": match["version"],
-                   "source_fingerprint": _fingerprint(source), "attribution_version": row["attribution_version"],
-                   "until": min(match["expires_at"], self.now() + QA_WINDOW), "state": "waiting", "boot": self.wb.boot_id}
+                   "meeting_id": mid, "reference": value.reference.model_dump(), "match_version": version + 1,
+                   "purpose": "archived_selected_interval", "source_fingerprint": _fingerprint(source),
+                   "attribution_version": row["attribution_version"], "until": self.now() + QA_WINDOW,
+                   "state": "waiting", "boot": self.wb.boot_id}
             self.wb.store._put(db, JOB, mid, job)
-            return {"state": "waiting", "task_id": task, "reference": job["reference"]}
+            return {"state": "waiting", "task_id": task, "reference": job["reference"], "match_version": version + 1}
+
+    def withdraw(self, actor, mid, value):
+        with self.wb.store.transaction() as db:
+            owner = self.profiles.member(db, actor, "owner")
+            self.speaker._meeting(db, owner, mid, "owner")
+            job = _get(db, JOB, mid)
+            require(job and job["owner_id"] == owner["id"] and job["task_id"] == value.task_id and
+                    job["state"] in {"waiting", "running", "suggested", "unknown"}, UNAVAILABLE, 404)
+            job.update(state="withdrawn", until=0, match_version=job["match_version"] + 1)
+            job.pop("candidate", None)
+            job.pop("lease_hash", None)
+            self.wb.store._put(db, JOB, mid, job)
+            return {"state": "withdrawn", "match_version": job["match_version"]}
 
     def pending(self, actor):
         with self.wb.store.read_transaction() as db:
@@ -310,23 +329,24 @@ class SpeakerMatchQA:
     def status(self, actor, mid, selected=None):
         with self.wb.store.read_transaction() as db:
             owner = self.profiles.member(db, actor, "owner")
-            self.speaker._owner_grant(db, owner, mid)
-            match = _get(db, MATCH_SCOPE, mid) or {}
-            version = match.get("version", 0)
-            if not match.get("enabled") or match["expires_at"] <= self.now():
-                return {"state": "unavailable", "match_version": version}
+            meeting, _ = self.speaker._owner_grant(db, owner, mid)
+            if meeting["state"] != "ended":
+                return {"state": "unavailable", "match_version": 0}
             job = _get(db, JOB, mid)
-            if (not job or job["owner_id"] != actor["id"] or job["boot"] != self.wb.boot_id
+            if job and job["owner_id"] != actor["id"]:
+                return {"state": "unavailable"}
+            version = job["match_version"] if job else 0
+            if (not job or job["boot"] != self.wb.boot_id
                     or (selected and selected.model_dump() != job["reference"])):
                 return {"state": "idle", "match_version": version}
-            if job["state"] in {"accepted", "rejected", "unknown"} or job["until"] <= self.now():
-                state = job["state"] if job["state"] in {"accepted", "rejected"} else "unknown"
+            if job["state"] in {"accepted", "rejected", "unknown", "withdrawn"} or job["until"] <= self.now():
+                state = job["state"] if job["state"] in {"accepted", "rejected", "withdrawn"} else "unknown"
                 return {"state": state, "reference": job["reference"], "match_version": version}
             try:
                 ref = AttributionReference.model_validate(job["reference"])
-                _, _, match, row, source = self._prerequisites(db, owner, mid, ref)
-                if (match["version"], row["attribution_version"], _fingerprint(source)) != (
-                        job["match_version"], job["attribution_version"], job["source_fingerprint"]):
+                _, _, row, source = self._prerequisites(db, owner, mid, ref)
+                if (row["attribution_version"], _fingerprint(source)) != (
+                        job["attribution_version"], job["source_fingerprint"]):
                     return {"state": "unavailable", "match_version": version}
                 public = {"state": "waiting", "task_id": job["task_id"], "reference": job["reference"], "match_version": version}
                 if job["state"] == "suggested":
@@ -357,7 +377,7 @@ class SpeakerMatchQA:
                 job["state"] = "rejected"
             else:
                 ref = AttributionReference.model_validate(job["reference"])
-                meeting, grant, _, row, _ = self._prerequisites(db, owner, mid, ref)
+                meeting, grant, row, _ = self._prerequisites(db, owner, mid, ref)
                 before = self.speaker._label(db, meeting, ref)
                 changed = self.speaker._write_attribution(db, meeting, grant, ref, before, display_name=name,
                                                           manual_group=row.get("manual_group"), basis=row)
@@ -382,7 +402,7 @@ def register_speaker_match_qa(app, profiles, body, native_token):
             and profiles.speaker.experimental and isinstance(native_token, str) and len(native_token) >= 12):
         return
     qa = SpeakerMatchQA(profiles)
-    app.extensions["speaker_match_qa"] = qa
+    app.extensions["speaker_match_qa"] = profiles.wb.speaker_match_qa = qa
 
     def owner():
         require(request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner", UNAVAILABLE, 404)
@@ -412,6 +432,10 @@ def register_speaker_match_qa(app, profiles, body, native_token):
     @app.get("/live/v2/meetings/<mid>/speaker-match/targets")
     def speaker_match_qa_targets(mid):
         return view(qa.targets(owner(), mid))
+
+    @app.post("/live/v2/meetings/<mid>/speaker-match/withdraw")
+    def speaker_match_qa_withdraw(mid):
+        return view(qa.withdraw(owner(), mid, body(ArchiveWithdrawal)))
 
     @app.post("/live/v2/meetings/<mid>/speaker-match/decide")
     def speaker_match_qa_decide(mid):
