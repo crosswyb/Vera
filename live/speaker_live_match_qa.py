@@ -102,6 +102,34 @@ class SpeakerLiveMatchQA:
             except LiveError:
                 return False
 
+    def can_enroll(self, actor, mid):
+        with self.wb.store.read_transaction() as db:
+            try:
+                meeting, _ = self.speaker._owner_grant(db, actor, mid)
+                return meeting["state"] == "ended"
+            except LiveError:
+                return False
+
+    def targets(self, actor, mid):
+        with self.wb.store.read_transaction() as db:
+            owner = self.profiles.member(db, actor, "owner")
+            original, _ = self.speaker._owner_grant(db, owner, mid)
+            require(original["state"] == "ended", UNAVAILABLE, 404)
+            found = []
+            for target, scope in _all(db, SCOPE, "project_id", original["project_id"]):
+                if (target == mid or scope["owner_id"] != owner["id"] or scope["mode"] != "live_match"
+                        or scope["boot"] != self.wb.boot_id or scope["expires_at"] <= self.now()):
+                    continue
+                try:
+                    meeting, speaker = self.speaker._owner_grant(db, owner, target)
+                except LiveError:
+                    continue
+                if meeting["state"] == "active" and speaker["version"] == scope["speech_version"]:
+                    found.append({"meeting_id": target, "title": meeting["title"]})
+                if len(found) >= 20:
+                    break
+            return {"targets": found}
+
     def permission(self, actor, mid, value):
         with self.wb.store.transaction() as db:
             owner = self.profiles.member(db, actor, "owner")
@@ -165,7 +193,7 @@ class SpeakerLiveMatchQA:
         return owner, meeting, speech, scope, session
 
     def _gallery(self, db, owner, mid):
-        rows = []
+        rows, source_spans = [], {}
         # "match_archived" cannot lift this gate. Only explicit A-to-B "match"
         # sources, matching the local room mono pilot, enter the exact cohort.
         for pid, profile in _all(db, PROFILE, "project_id", owner["project_id"]):
@@ -184,6 +212,11 @@ class SpeakerLiveMatchQA:
                     # Do not omit an independently enrolled competitor because
                     # it was incompatible. This fixture must abstain instead.
                     return []
+                anchor = (pid, sample["meeting_id"], source["recording_id"])
+                opened = source_spans.setdefault(anchor, [])
+                if any(start < hi and lo < end for lo, hi in opened):
+                    return []
+                opened.append((start, end))
                 original = _get(db, "wb_meeting", sample["meeting_id"])
                 track = next((r for r in original.get("recordings", ()) if r["id"] == source["recording_id"]), None)
                 if not track or not self.profiles._track_representation(db, original, track):
@@ -272,6 +305,7 @@ class SpeakerLiveMatchQA:
         capture = job["capture"]
         require(raw and raw["stream_id"] == capture["stream_id"] and raw["capture_epoch"] == capture["capture_epoch"]
                 and raw["source"] == capture["source"] and raw["revision"] == ref.revision
+                and type(raw.get("audio_start_ms")) is int and type(raw.get("audio_end_ms")) is int
                 and raw["audio_start_ms"] * FRAMES_PER_MS == job["first_frame"]
                 and raw["audio_end_ms"] * FRAMES_PER_MS == job["last_frame"],
                 "结果不对应本轮未来授权的精确区间", 409)
@@ -403,6 +437,10 @@ def register_speaker_live_match_qa(app, profiles, body, native_token):
 
     def public(data):
         return jsonify(data), 200, {"Cache-Control": "no-store"}
+
+    @app.get("/live/v2/meetings/<mid>/speaker-live-match/targets")
+    def live_match_qa_targets(mid):
+        return public(service.targets(owner(), mid))
 
     @app.get("/live/v2/meetings/<mid>/speaker-live-match/permission")
     def live_match_qa_permission_status(mid):
