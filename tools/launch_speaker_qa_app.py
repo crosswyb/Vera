@@ -8,7 +8,7 @@ import plistlib
 import subprocess
 import sys
 
-from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, check_root, clean_env, private_node, products, require, run, sha, verify_signing
+from build_speaker_qa_app import APP_ID, APP_NAME, GIT, RECEIPT, build_workspace, check_root, clean_env, private_node, products, require, run, sha, verify_signing
 
 
 def check(root):
@@ -28,7 +28,9 @@ def check(root):
     require(sha(host)==receipt["host_sha256"] and sha(adapter)==receipt["adapter_sha256"],"QA executable changed")
     require(not (app/"Contents/Resources/ZSJHAudioHelper.app").exists() and
             not (app/"Contents/Helpers/ZSJHQwenASR").exists(), "A real audio helper is not allowed in this QA package")
-    src=root/"source"
+    build_root=build_workspace(root)
+    private_node(build_root, 0o700, True)
+    src=build_root/"source"
     require(src.resolve()==src and run(GIT,"-C",src,"rev-parse","HEAD",capture=True).stdout.strip()==revision and
             run(GIT,"-C",src,"status","--porcelain","--untracked-files=no",capture=True).stdout=="",
             "Candidate source changed")

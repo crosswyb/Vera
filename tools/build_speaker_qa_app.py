@@ -57,15 +57,22 @@ def private_node(path, mode, directory=False):
 
 
 def check_root(root):
-    require(root.parent == Path("/private/tmp") and re.fullmatch(r"vera-speaker-app-qa-[A-Za-z0-9_-]{5,64}", root.name)
+    require(root.parent == Path("/private/tmp") and re.fullmatch(r"vera-speaker-app-qa-[A-Za-z0-9-]{5,64}", root.name)
             and root == root.resolve(), "Only an exact private QA root is allowed")
     for folder in (root, root / "state", root / "meetings", root / "home", root / "tmp"):
         private_node(folder, 0o700, True)
     private_node(root / ROOT_MARKER, 0o600)
-    revision = (root / ROOT_MARKER).read_text().strip()
-    require(re.fullmatch("[a-f0-9]{40}", revision), "Expected an exact candidate commit")
+    marker = (root / ROOT_MARKER).read_bytes()
+    require(re.fullmatch(rb"[a-f0-9]{40}\n", marker), "Expected an exact candidate marker")
+    revision = marker[:40].decode("ascii")
     require(not os.path.lexists(root / "state" / "workbench.env"), "Unexpected QA provider or environment file")
     return revision
+
+
+def build_workspace(root):
+    # Do not put source, package-manager aliases or build hardlinks inside the native state boundary.
+    check_root(root)
+    return root.parent / ("vera-speaker-build-qa-" + root.name.removeprefix("vera-speaker-app-qa-"))
 
 
 def clean_env(root):
@@ -116,7 +123,10 @@ def build(origin, revision, python):
         (root / name).mkdir(mode=0o700)
     private_write(root / ROOT_MARKER, revision + "\n")
     require(check_root(root) == revision, "Private QA marker mismatch")
-    src = source_at_sha(origin, root, revision)
+    build_root = build_workspace(root)
+    build_root.mkdir(mode=0o700)
+    private_node(build_root, 0o700, True)
+    src = source_at_sha(origin, build_root, revision)
     fixture = src / "tools/speaker_qa_fixture.py"
     require(fixture.is_file(), "Synthetic backend adapter missing from candidate")
     # A fail-closed runtime preflight against the exact host also runs before any backend is seeded.
@@ -124,8 +134,8 @@ def build(origin, revision, python):
     native_sources = "\n".join(p.read_text() for p in guards)
     require(APP_ID in native_sources and "VERA_SPEAKER_QA" in native_sources and "VeraQAWorkspace" in native_sources and ROOT_MARKER in native_sources,
             "Candidate lacks the checked-in native QA entry guard; refusing to substitute a different host")
-    assets = verify_frontend(src, root)
-    scratch = root / "swift-build"
+    assets = verify_frontend(src, build_root)
+    scratch = build_root / "swift-build"
     flags = ["--package-path", src / "native", "--scratch-path", scratch, "-c", "release",
              "-Xswiftc", "-DVERA_SPEAKER_QA"]
     run("/usr/bin/swift", "build", *flags, "--product", "DesktopHost", "--disable-automatic-resolution")

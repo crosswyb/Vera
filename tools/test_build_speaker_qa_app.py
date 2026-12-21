@@ -1,21 +1,22 @@
 """Offline QA packaging invariants; no actual meeting, system permission or release identity is used."""
 from pathlib import Path
 import os
-import tempfile
+import shutil
+import secrets
 import unittest
 from unittest.mock import patch
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parent))
-from build_speaker_qa_app import ROOT_MARKER, check_root, clean_env, private_write
+from build_speaker_qa_app import ROOT_MARKER, build_workspace, check_root, clean_env, private_write
 
 
 @unittest.skipUnless(sys.platform=="darwin","QA workspace uses the macOS canonical /private/tmp")
 class QARootTests(unittest.TestCase):
     def make(self):
-        temp=tempfile.TemporaryDirectory(dir="/private/tmp",prefix="vera-speaker-app-qa-")
-        self.addCleanup(temp.cleanup)
-        root=Path(temp.name)
+        root=Path("/private/tmp")/("vera-speaker-app-qa-"+secrets.token_hex(12))
+        root.mkdir(mode=0o700)
+        self.addCleanup(shutil.rmtree,root)
         for n in ["state","meetings","home","tmp"]: (root/n).mkdir(mode=0o700)
         private_write(root/ROOT_MARKER,"f"*40+"\n")
         return root
@@ -26,6 +27,13 @@ class QARootTests(unittest.TestCase):
         with self.assertRaises(ValueError): check_root(Path("/tmp")/root.name)
         (root/ROOT_MARKER).chmod(0o644)
         with self.assertRaises(ValueError): check_root(root)
+
+    def test_dependencies_are_outside_native_tree_and_marker_is_exact(self):
+        root=self.make()
+        self.assertEqual(build_workspace(root).parent,root.parent)
+        self.assertNotEqual(build_workspace(root),root)
+        (root / ROOT_MARKER).write_bytes(b"b"*40)
+        with self.assertRaises(ValueError): build_workspace(root)
 
     def test_new_configuration_disallows_environment_overrides(self):
         root=self.make()
