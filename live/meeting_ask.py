@@ -624,6 +624,8 @@ class MeetingAsk:
 
     def _response(self, turn, include_answer=False):
         value = {"turn_id": turn.id, "status": turn.state}
+        if turn.private_speaker_read:
+            value["private_speaker_read"] = True
         if turn.source:
             value["source_meeting_id"] = turn.source
         if turn.state == "choose":
@@ -683,6 +685,16 @@ class MeetingAsk:
             turn.pending_sources.clear()
             self._save_turn(db,principal,session,turn)
             response = self._response(turn)
+            response["private_speaker_read"] = True
+            view_service = getattr(self.wb, "speaker_view_status", None)
+            if view_service and read_allowed:
+                try:
+                    response["speaker_view_stamp"] = view_service.stamp(db, principal)
+                except LiveError:
+                    pass
+            if read_allowed and "speaker_view_stamp" not in response:
+                # Could not establish continued scope: never release private text without its view fence.
+                response.update(answer="本机人物信息的可见范围已变化，请重新核对。", answer_literals=[])
             # A previous local read must not become generic context, or later
             # restore an old name/quote after revocation.
             turn.answer,turn.answer_literals="",None
