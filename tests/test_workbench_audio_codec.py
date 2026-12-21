@@ -115,7 +115,26 @@ class CaptureCodecTest(unittest.TestCase):
                 stream.write(b'new source data')
 
         with patch.object(codec, '_check_decoded', side_effect=resume_writing), self.assertRaisesRegex(
-                codec.AudioCodecError, 'Source changed'):
+                codec.AudioCodecError, 'Source changed') as ctx:
             codec.encode_caf(self.source, self.dest)
+        self.assertEqual(ctx.exception.code, 'source_changed')
         self.assertTrue(self.source.read_bytes().endswith(b'new source data'))
         self.assertFalse(self.dest.exists())
+
+    def test_metadata_ctime_touch_during_encoding_does_not_abort(self):
+        self.make_track(frames=2001)
+        decode = codec._check_decoded
+        before_stat = self.source.lstat()
+
+        def touch_inode_metadata(path, track):
+            decode(path, track)
+            # Updating file mode touches st_ctime_ns on macOS without modifying content or st_mtime_ns.
+            os.chmod(self.source, 0o640)
+            os.chmod(self.source, 0o600)
+
+        with patch.object(codec, '_check_decoded', side_effect=touch_inode_metadata):
+            codec.encode_caf(self.source, self.dest)
+        after_stat = self.source.lstat()
+        self.assertEqual((after_stat.st_size, after_stat.st_mtime_ns), (before_stat.st_size, before_stat.st_mtime_ns))
+        self.assertTrue(self.dest.is_file())
+        self.assertEqual(codec._track(self.dest, 'm4af', 'aac'), (48000.0, 1, 2001))

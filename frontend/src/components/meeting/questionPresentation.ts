@@ -513,12 +513,60 @@ export function projectMeetingSearch(ctx: ReadScope, page: MeetingSearchResult, 
   return { ...page, questions, question_total: questions.length + remaining }
 }
 
+const QUESTION_GENERIC_STOPWORDS = new Set([
+  '是否', '如何', '怎么', '什么', '哪些', '目前', '当前', '近期', '最新', '存在',
+  '支持', '效果', '差异', '版本', '产品', '模型', '能力', '方案', '问题', '情况',
+  '进行', '可以', '需要', '应该', '有没有', '以及', '还是', '不同', '通用', '具体',
+  '相关', '主要', '这个', '那个', '怎么看', '对比', '区别', '使用', '方面', '部分',
+  '影响', '变化', '调整', '优化', '思路', '环节', '阶段', '实现', '要求', '标准',
+  '方法', '已经', '已发布', '可实验', '实验', '表现', '常见', '之间', '还需', '之后',
+  'is', 'to', 'of', 'in', 'on', 'or', 'an', 'by', 'at', 'as', 'for', 'the', 'and',
+  'how', 'can', 'are', 'its', 'was', 'not', 'with', 'from',
+])
+
+const QUESTION_STOPWORD_SPLIT_RE = new RegExp(
+  [...QUESTION_GENERIC_STOPWORDS]
+    .filter((w) => /[\u4e00-\u9fff]/.test(w))
+    .sort((a, b) => b.length - a.length)
+    .join('|'),
+  'g',
+)
+
+function extractQuestionTerms(text: string): Array<{ key: string; display: string }> {
+  const out: Array<{ key: string; display: string }> = []
+  const seen = new Set<string>()
+  const add = (raw: string) => {
+    const trimmed = raw.trim()
+    const key = trimmed.toLowerCase()
+    if (key.length < 2 || QUESTION_GENERIC_STOPWORDS.has(key) || seen.has(key)) return
+    seen.add(key)
+    out.push({ key, display: trimmed })
+  }
+
+  for (const match of text.matchAll(/[A-Za-z][A-Za-z0-9._-]{1,}\s+[A-Za-z][A-Za-z0-9._-]{1,}/g)) {
+    const parts = match[0].trim().split(/\s+/)
+    if (parts.length === 2 && !QUESTION_GENERIC_STOPWORDS.has(parts[0].toLowerCase()) && !QUESTION_GENERIC_STOPWORDS.has(parts[1].toLowerCase())) {
+      add(`${parts[0]} ${parts[1]}`)
+    }
+  }
+  for (const match of text.matchAll(/[A-Za-z0-9][A-Za-z0-9._-]{1,}/g)) {
+    add(match[0])
+  }
+  for (const match of text.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+    const chunk = match[0]
+    for (const part of chunk.split(QUESTION_STOPWORD_SPLIT_RE)) {
+      const clean = part.replace(/^[的了和与及在对向把被从给让按就也都还再只更最]+|[的了和与及类版中上下前后等]+$/g, '')
+      if (clean.length >= 2) add(clean)
+    }
+  }
+  return out
+}
+
 function questionTermTokens(q: QuestionRecord): Set<string> {
-  const combined = `${q.original_title ?? ''} ${q.title ?? ''}`.toLowerCase()
+  const combined = `${q.original_title ?? ''} ${q.title ?? ''}`
   const tokens = new Set<string>()
-  for (const match of combined.matchAll(/[a-z0-9][a-z0-9._-]{1,}|[\u4e00-\u9fff]{2,}/g)) {
-    const token = match[0]
-    if (token.length >= 2) tokens.add(token)
+  for (const item of extractQuestionTerms(combined)) {
+    tokens.add(item.key)
   }
   return tokens
 }
@@ -533,6 +581,121 @@ function hasSharedTerm(a: Set<string>, b: Set<string>): boolean {
     }
   }
   return false
+}
+
+export interface QuestionDisplayCluster {
+  id: string
+  topicLabel: string
+  rows: PresentedQuestionRow[]
+}
+
+function resolveClusterTopicLabel(rows: PresentedQuestionRow[]): string {
+  const counts = new Map<string, { count: number; display: string }>()
+  for (const row of rows) {
+    const perRow = new Map<string, string>()
+    for (const item of extractQuestionTerms(row.q.title ?? '')) {
+      if (!perRow.has(item.key)) perRow.set(item.key, item.display)
+    }
+    for (const [key, display] of perRow) {
+      const prev = counts.get(key)
+      if (prev) {
+        prev.count += 1
+      } else {
+        counts.set(key, { count: 1, display })
+      }
+    }
+  }
+  const ranked = [...counts.entries()]
+    .filter(([, meta]) => meta.count >= 2)
+    .sort((a, b) => {
+      const aPhrase = a[0].includes(' ') ? 1 : 0
+      const bPhrase = b[0].includes(' ') ? 1 : 0
+      if (b[1].count !== a[1].count) return b[1].count - a[1].count
+      if (bPhrase !== aPhrase) return bPhrase - aPhrase
+      return b[0].length - a[0].length
+    })
+  const best = ranked[0]?.[1].display
+  if (!best) return '同段连续追问'
+  return best.length > 14 ? `${best.slice(0, 14)}…` : best
+}
+
+function questionsClusterRelated(
+  a: QuestionRecord,
+  b: QuestionRecord,
+  tokensA: Set<string>,
+  tokensB: Set<string>,
+  segIndexById: Map<string, number>,
+): boolean {
+  if (!a.meeting_id || a.meeting_id !== b.meeting_id) return false
+  if (['cancelled', 'superseded'].includes(a.state) || ['cancelled', 'superseded'].includes(b.state)) return false
+  const segIdsA = new Set((a.source_refs ?? []).map((r) => r.segment_id).filter(Boolean))
+  const segIdsB = (b.source_refs ?? []).map((r) => r.segment_id).filter(Boolean)
+  const sharesSegment = segIdsB.some((id) => segIdsA.has(id))
+  const idxA = [...segIdsA].map((id) => segIndexById.get(id)).filter((v): v is number => v !== undefined)
+  let nearSegments = false
+  if (!sharesSegment && idxA.length > 0) {
+    for (const sid of segIdsB) {
+      const idx = segIndexById.get(sid)
+      if (idx !== undefined && idxA.some((tIdx) => Math.abs(tIdx - idx) <= 6)) {
+        nearSegments = true
+        break
+      }
+    }
+  }
+  const timeDelta =
+    typeof a.created_at === 'number' && typeof b.created_at === 'number'
+      ? Math.abs(a.created_at - b.created_at)
+      : Number.POSITIVE_INFINITY
+  const closeInTime = timeDelta <= 180
+  const sharesTerm = hasSharedTerm(tokensA, tokensB)
+  if (sharesSegment) return true
+  if (sharesTerm && (closeInTime || nearSegments)) return true
+  if (nearSegments && timeDelta <= 60) return true
+  return false
+}
+
+/**
+ * Group contiguous or burst sibling questions on the same selection/discussion
+ * topic so multi-card bursts stay scannable while preserving every card's
+ * independent evidence and controls.
+ */
+export function groupPresentedQuestionClusters(
+  rows: PresentedQuestionRow[],
+  segments: TranscriptSegment[] = [],
+): QuestionDisplayCluster[] {
+  if (rows.length <= 1) {
+    return rows.map((row) => ({ id: row.q.id, topicLabel: '', rows: [row] }))
+  }
+  const segIndexById = new Map<string, number>()
+  for (let i = 0; i < segments.length; i++) {
+    const sid = segments[i]?.segment_id
+    if (sid) segIndexById.set(sid, i)
+  }
+  const tokensByRow = rows.map((row) => questionTermTokens(row.q))
+  const clusters: Array<{ rows: PresentedQuestionRow[]; tokenSets: Set<string>[] }> = []
+
+  for (let i = 0; i < rows.length; i++) {
+    const row = rows[i]
+    const tokens = tokensByRow[i]
+    const prev = clusters[clusters.length - 1]
+    const joinsPrev =
+      prev !== undefined &&
+      prev.rows.some((member, idx) =>
+        questionsClusterRelated(member.q, row.q, prev.tokenSets[idx], tokens, segIndexById),
+      )
+    if (joinsPrev) {
+      prev.rows.push(row)
+      prev.tokenSets.push(tokens)
+    } else {
+      clusters.push({ rows: [row], tokenSets: [tokens] })
+    }
+  }
+
+  return clusters.map((cluster) => ({
+    id: cluster.rows[0].q.id,
+    topicLabel: cluster.rows.length >= 2 ? resolveClusterTopicLabel(cluster.rows) : '',
+    rows: cluster.rows,
+  }))
 }
 
 /**
@@ -569,7 +732,7 @@ export function findRelatedDiscussionQuestions(
     if (!sharesSegment && targetIndices.length > 0) {
       for (const sid of qSegIds) {
         const idx = segIndexById.get(sid)
-        if (idx !== undefined && targetIndices.some((tIdx) => Math.abs(tIdx - idx) <= 5)) {
+        if (idx !== undefined && targetIndices.some((tIdx) => Math.abs(tIdx - idx) <= 6)) {
           nearSegments = true
           break
         }
@@ -579,7 +742,7 @@ export function findRelatedDiscussionQuestions(
       targetCreated !== null && typeof q.created_at === 'number'
         ? Math.abs(q.created_at - targetCreated)
         : Number.POSITIVE_INFINITY
-    const closeInTime = timeDelta <= 90
+    const closeInTime = timeDelta <= 180
     const sharesTerm = hasSharedTerm(targetTokens, questionTermTokens(q))
     if (!sharesSegment && !(nearSegments && (closeInTime || sharesTerm)) && !(closeInTime && sharesTerm)) {
       continue
@@ -589,7 +752,7 @@ export function findRelatedDiscussionQuestions(
     scored.push({ q, priority, distance: Number.isFinite(timeDelta) ? timeDelta : 9999 })
   }
   scored.sort((a, b) => a.priority - b.priority || a.distance - b.distance)
-  return scored.slice(0, 3).map((item) => item.q)
+  return scored.slice(0, 6).map((item) => item.q)
 }
 
 export function hasActiveSummaryTermCorrection(

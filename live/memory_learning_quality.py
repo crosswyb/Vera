@@ -138,9 +138,13 @@ DIRECT_LEARNING_SYSTEM = """你是 Vera 的会后记忆整理员。通读按讨�
 - 同一主题的多个条件、边界、前提或补充不要拆成多条，合并到同一条并用 evidence_ids 完整列出所有关键原话编号（包括首次点明对象/范围的语句、条件句和最终拍板句）。
 - 同一段原话如果同时支撑术语和决定（或核验方法），可以被多条记忆共同引用。
 - 脱离本场聊天也能读懂：用原话能确认的对象、团队或角色替代「咱们」「我方」「对方」「你们」「他们」「这件事」等不明指代。
+- 严守限定范围、禁止泛化：原话若针对「本轮」「本次」「某特定训练方/委托方要求」「某试点/特定环境」，必须在 scope 和 text 中明确保留该适用范围与前提，严禁扩写为全行业或所有场景通用的“必须”定律。
+- 严格区分假设与定论：会上作为推演前提或试探提出的未验证假设（如模拟测试是否等同真实使用），严禁写成已确认的事实或长期规则；未获确认的假设直接省去，确有复盘价值且范围明确的方法观察仅能标 confidence="inferred" 并注明“会上提出的待验证假设”。
+- 一次性待办与相对时间禁入库：含「本周」「这周」「明天」「下周」等相对时间的一次性试用、汇报、拉会待办属于本场纪要行动项，一律不要写入长期记忆；确属跨会长期制度且原话给出具体日期时保留绝对日期，不得把裸露的「本周」写入长期规则。
+- 语音转写同音错词保护：遇到单句孤立出现且与当前讨论领域明显跨界冲突的疑似 ASR 音近错词（如在桌面操控讨论中飘出显卡驱动名），须对照前后文及 verification_hints 核实；无法从原话确认准确拼写时宁缺毋滥，严禁将可疑错词固化进长期术语或规则。
 - 不要保存访问凭据、密码取值规则或向谁索取凭据的说明。
 - 每个数字、单位、设备型号和步骤顺序必须有原话支撑；仅在原话明示时填写 effective_on。
-- 每条填写 kind, subject（优先使用原话对象名）, key, scope（无特殊限定可留空）, text（最多 400 字）, aliases, effective_on, confidence（明确定案填 explicit，有依据的观察填 inferred）, change（new/replace/exception）, evidence_ids（1 到 8 个直接支撑该条全部关键点的原话编号）, details（可选，仅补充具体操作、分工或材料，各带独立 evidence_ids，无则为空数组）。
+- 每条填写 kind, subject（优先使用原话对象名）, key, scope（有特定轮次/委托方/环境限定时必填，无特殊限定可留空）, text（最多 400 字）, aliases, effective_on, confidence（明确定案填 explicit，有依据的观察填 inferred）, change（new/replace/exception）, evidence_ids（1 到 8 个直接支撑该条全部关键点的原话编号）, details（可选，仅补充具体操作、分工或材料，各带独立 evidence_ids，无则为空数组）。
 - 只返回符合 JSON Schema 的 {"entries": [...]}。"""
 
 CHAPTER_REDUCE_SYSTEM = DIRECT_LEARNING_SYSTEM + """
@@ -199,13 +203,48 @@ entry 采用 kind,subject,key,text,aliases,scope,effective_on,confidence,change,
 claim_evidence 按每条公共结论里的关键主张分别填写。text 拷贝 entry.text 中对应的片段。role 选 definition（定义）、decision（做法或决定）、scope（适用范围）、prerequisite（执行或撤回前提）、exclusion（例外或排除）、check_action（核验动作）或 pass_criterion（通过标准）。每组 evidence_ids 从本条 entry.evidence_ids 选真正支持该主张的编号。同一证据可支持多个角色。发现已被明确推翻而容易混淆的旧说法时，另填 contrary_evidence_ids 指出其原话编号，不把它们当成支持依据。只返回符合 JSON Schema 的结果。"""
 
 
+_EPHEMERAL_TODO_RE = re.compile(
+    r"(?:本周|这周|下周|今天|明天|后天|周[一二三四五六日天]|礼拜[一二三四五六日天])"
+    r"(?:内|前|底|之前)?[^。；！？\n]{0,24}"
+    r"(?:给出|完成|提交|反馈|试用|组织|召开|汇报|发给|对齐|跑完)"
+)
+_DURABLE_POLICY_RE = re.compile(r"每周|每礼拜|例行|常态|制度|一律|均须")
+_STRICT_SCOPE_CUE = re.compile(r"仅限|只限|只适用|仅适用|只在|仅在|仅此|临时|例外|除外")
+_UNIVERSAL_MANDATE_RE = re.compile(r"必须|一律|均须|均应|务必|所有|任何|只能|严禁|禁止|不得|强制")
+
+
+def is_ephemeral_relative_todo(kind, text, effective_on=None):
+    """Reject one-off relative-deadline action items masquerading as durable rules."""
+    if kind != "rule" or effective_on:
+        return False
+    return bool(_EPHEMERAL_TODO_RE.search(text or "")) and not bool(_DURABLE_POLICY_RE.search(text or ""))
+
+
+def direct_surface_conflict(claim, scope, quotes, *, confirmed):
+    """Deterministic direct-mode check catching dropped strict/mandated scopes, tentative hypotheses, and order flips."""
+    if confirmed:
+        clauses = [clause.strip() for clause in _CLAUSE.findall(quotes) if clause.strip()]
+        tentative = [clause for clause in clauses if _PROPOSAL.search(clause) or _UNRESOLVED.search(clause)]
+        if clauses and (_UNRESOLVED.search(clauses[-1]) or len(tentative) == len(clauses)):
+            return True
+    combined = f"{scope} {claim}"
+    if not scope and _SCOPE_CUE.search(quotes) and not _SCOPE_CUE.search(combined):
+        if _STRICT_SCOPE_CUE.search(quotes) or _UNIVERSAL_MANDATE_RE.search(claim):
+            return True
+    if (confirmed and _TEMPORAL_SCOPE.search(quotes)
+            and not _TEMPORAL_SCOPE.search(combined) and not _FINAL_DECISION.search(quotes)):
+        return True
+    return current_order_conflict(claim, quotes)
+
+
 def missing_prerequisite(claim, scope, quotes):
     """Require a stated prerequisite when the selected evidence is conditional."""
     return (bool(_CONDITIONAL_SOURCE.search(quotes))
             and not _CONDITIONAL_CLAIM.search(f"{scope} {claim}"))
 
 
-def surface_conflict(claim, scope, quotes, *, confirmed, manual=False, semantic_checked=False):
+def surface_conflict(claim, scope, quotes, *, confirmed, manual=False, semantic_checked=False,
+                     use_current_order=False):
     """Reject conflicts that can be proved without trusting the review label."""
     if not manual and confirmed:
         clauses = [clause.strip() for clause in _CLAUSE.findall(quotes) if clause.strip()]
@@ -222,7 +261,7 @@ def surface_conflict(claim, scope, quotes, *, confirmed, manual=False, semantic_
             and not _TEMPORAL_SCOPE.search(f"{scope} {claim}") and not _FINAL_DECISION.search(quotes)):
         return True
 
-    return reversed_steps(claim, quotes)
+    return current_order_conflict(claim, quotes) if use_current_order else reversed_steps(claim, quotes)
 
 
 def reversed_steps(claim, quotes):

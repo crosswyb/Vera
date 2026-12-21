@@ -240,3 +240,30 @@ class AudioArchiveIntegrationTest(unittest.TestCase):
         subprocess.run(['/usr/bin/afconvert', '-f', 'WAVE', '-d', 'LEI16', primary, decoded], check=True)
         with wave.open(str(decoded), 'rb') as pcm:
             self.assertEqual((pcm.getnchannels(), pcm.getframerate(), pcm.getnframes()), (1, 48000, 48000))
+
+    def test_archive_failure_records_structured_error_code_and_clears_on_retry_success(self):
+        import json
+        from live.workbench_audio_codec import AudioCodecError
+
+        capture = self.begin_capture()
+        capture.write_bytes(b'not a valid caf')
+        job = self.finish_capture()
+        with patch('live.recording_archive.encode_caf', side_effect=AudioCodecError('bad track', code='source_changed')):
+            self.wb.archive_recording(*job)
+        r = self.meeting()['recordings'][0]
+        self.assertEqual(r['archive_state'], 'failed')
+        self.assertEqual(r['archive_error_code'], 'source_changed')
+        with self.wb.store.read_transaction() as db:
+            rows = db.execute("SELECT data FROM events WHERE meeting=? ORDER BY seq", (self.mid,)).fetchall()
+        failed_events = [json.loads(raw) for (raw,) in rows if json.loads(raw).get('type') == 'recording.archive_failed']
+        self.assertEqual(failed_events[-1]['payload']['code'], 'source_changed')
+
+        def good_encode(src, dst):
+            dst.write_bytes(b'valid archive')
+
+        self.wb.retry_archive(self.owner, self.mid)
+        with patch('live.recording_archive.encode_caf', side_effect=good_encode):
+            self.wb.archive_recording(*self.wb.next_audio_archive())
+        r_after = self.meeting()['recordings'][0]
+        self.assertEqual(r_after['archive_state'], 'saved')
+        self.assertNotIn('archive_error_code', r_after)

@@ -3,10 +3,12 @@ import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import {
   buildQuestionQueueView,
   computeAutoExpandTriggers,
+  groupPresentedQuestionClusters,
   isAutoExpandActive,
   type AutoExpandTriggers,
   type EvidenceContext,
   type PresentedQuestionRow,
+  type QuestionDisplayCluster,
   type QuestionTabKey,
 } from './questionPresentation'
 import { GlassTabs } from '../liquid-glass'
@@ -135,6 +137,7 @@ export function QuestionsPane({
   const meetingScopeKey = meetingId ?? evidenceContext?.meetingId ?? '__default__'
   const [expandedForMeeting, setExpandedForMeeting] = useState<string | null>(null)
   const [dismissedAuto, setDismissedAuto] = useState<AutoExpandTriggers>({ sel: '', search: '' })
+  const [collapsedClusters, setCollapsedClusters] = useState<Record<string, boolean>>({})
   const listRef = useRef<HTMLDivElement | null>(null)
   const trimmedSearch = searchQuery.trim()
 
@@ -142,6 +145,7 @@ export function QuestionsPane({
   useEffect(() => {
     setExpandedForMeeting(null)
     setDismissedAuto({ sel: '', search: '' })
+    setCollapsedClusters({})
   }, [meetingScopeKey])
 
   useEffect(() => {
@@ -153,6 +157,10 @@ export function QuestionsPane({
   }, [trimmedSearch])
 
   const view = buildQuestionQueueView(evidenceContext, questions, filter)
+  const visibleClusters = groupPresentedQuestionClusters(
+    view.visible,
+    evidenceContext?.segments ?? [],
+  )
   const manualExpanded = expandedForMeeting === meetingScopeKey
   const autoTriggers = computeAutoExpandTriggers(
     meetingScopeKey,
@@ -252,6 +260,58 @@ export function QuestionsPane({
     )
   }
 
+  const toggleCluster = (clusterId: string) => {
+    setCollapsedClusters((prev) => ({ ...prev, [clusterId]: !prev[clusterId] }))
+  }
+
+  const renderCluster = (cluster: QuestionDisplayCluster) => {
+    if (cluster.rows.length <= 1) {
+      return renderCard(cluster.rows[0])
+    }
+    const manualCollapsed = Boolean(collapsedClusters[cluster.id])
+    const selectedMember = cluster.rows.find((row) => row.q.id === selectedQuestionId)
+    const isExpanded = !manualCollapsed || Boolean(trimmedSearch)
+    const leadRow = selectedMember ?? cluster.rows[0]
+    const hiddenCount = cluster.rows.length - 1
+
+    return (
+      <div
+        key={`cluster:${cluster.id}`}
+        data-question-cluster={cluster.id}
+        data-cluster-size={cluster.rows.length}
+        data-cluster-expanded={isExpanded ? 'true' : 'false'}
+        className="rounded-[14px] border border-[var(--line)] bg-[var(--panel)]/55 p-1.5 space-y-1.5"
+      >
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onClick={() => toggleCluster(cluster.id)}
+          className="w-full px-2 py-1 rounded-[9px] hover:bg-[var(--nav-hover)] transition-colors flex items-center justify-between gap-2 text-[11.5px] cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0 font-medium text-[var(--body-ink)]">
+            {isExpanded ? (
+              <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+            ) : (
+              <ChevronRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
+            )}
+            <span className="truncate">同议题 · {cluster.topicLabel}</span>
+            <span className="text-[var(--muted)] font-normal mono-num tabular-nums shrink-0">
+              {cluster.rows.length} 项
+            </span>
+          </span>
+          <span className="text-[var(--accent-ink)] shrink-0 whitespace-nowrap">
+            {isExpanded ? '收起' : `展开其余 ${hiddenCount} 项`}
+          </span>
+        </button>
+        {isExpanded ? (
+          <div className="space-y-1.5">{cluster.rows.map(renderCard)}</div>
+        ) : (
+          renderCard(leadRow)
+        )}
+      </div>
+    )
+  }
+
   return (
     <section
       id="questions-panel"
@@ -329,7 +389,7 @@ export function QuestionsPane({
           </div>
         ) : (
           <>
-            {view.visible.map(renderCard)}
+            {visibleClusters.map(renderCluster)}
 
             {view.collapsed.length > 0 && (
               <div

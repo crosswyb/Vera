@@ -23,7 +23,8 @@ from live.memory_learning_quality import (
     CHAPTER_CHARS, DIRECT_MAX_EVIDENCE, DIRECT_MEETING_CHARS,
     MAX_CANDIDATES, QUALITY_REVISION, REVIEW_CONTEXT_RADIUS, REVIEW_INPUT_CHARS, REVIEW_MAX_FINAL_CUES,
     REVIEW_PIPELINE, SUMMARY_WAIT_SECONDS,
-    confirmed_order_correction, confirmed_replacement, contains_credential_instruction, group_learning_topics, missing_prerequisite,
+    confirmed_order_correction, confirmed_replacement, contains_credential_instruction, direct_surface_conflict,
+    group_learning_topics, is_ephemeral_relative_todo, missing_prerequisite,
     current_order_conflict, reversed_steps, surface_conflict,
 )
 from live.memory_preferences import folded, mentions
@@ -1359,7 +1360,7 @@ class BusinessMemory:
         self.store._put(db, _SOURCE, key, source)
         self._remember_source_receipt(db, key, meeting, source)
 
-    def schedule(self, db, meeting):
+    def schedule(self, db, meeting, *, history_backfill=False):
         """Called after archiving finalized speech, inside the same transaction."""
         if meeting["state"] != "ended" or meeting.get("mode") == "demo":
             return
@@ -1392,7 +1393,7 @@ class BusinessMemory:
             self._authorize_source(db, key, meeting, config, automatic=True, allow_archive_sources=True)
         refs = self._snapshot(db, meeting)
         if refs["total"] or self._read(db, _JOB, key):
-            self._schedule(db, key, meeting, config, refs)
+            self._schedule(db, key, meeting, config, refs, history_backfill=history_backfill)
 
     def _scan_history_page(self, db, project, config):
         if not config.get("learn_completed") or config.get("scan_after") is None:
@@ -1401,7 +1402,7 @@ class BusinessMemory:
             AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.state')='ended'
             ORDER BY id LIMIT ?""", (config["scan_after"], project, _HISTORY_SCAN_PAGE)).fetchall()
         for row in rows:
-            self.schedule(db, json.loads(row["data"]))
+            self.schedule(db, json.loads(row["data"]), history_backfill=True)
         config["scan_after"] = rows[-1]["id"] if len(rows) == _HISTORY_SCAN_PAGE else None
         self.store._put(db, _SETTINGS, project, config)
 
@@ -1415,7 +1416,9 @@ class BusinessMemory:
                 "total": int(row[0] or 0), "last_seq": int(row[1] or 0)}
 
     def _schedule(self, db, key, meeting, config, refs, *, explicit=False, scoped_retry=False,
-                  recipient_backfill=False, reopen_confirmed=False):
+                  recipient_backfill=False, reopen_confirmed=False, history_backfill=False):
+        is_backfill = bool(history_backfill or recipient_backfill)
+        meeting_ended_at = float(meeting.get("ended_at") or meeting.get("created_at") or 0)
         revision = self._learning_revision()
         if revision == QUALITY_REVISION and "archive_version" not in refs:
             refs = self._quality_snapshot(db, meeting, config)
@@ -1457,8 +1460,10 @@ class BusinessMemory:
             for i in resumable[:_MAX_REVIEW_TOPICS]:
                 candidates[i]["outcome"] = "pending"
             self._begin_retry(old)
+            old.pop("backfill", None)
             old.update(status="queued", lease="", error=None, explicit=True, dispatched=False,
                        review_index=0, direct_done=False, after=time.time(),
+                       meeting_ended_at=meeting_ended_at,
                        scoped_retry=True, epoch=config["epoch"])
             self.store._put(db, _JOB, key, old)
             return
@@ -1523,6 +1528,7 @@ class BusinessMemory:
             **({"paused_by_user": True} if next_status == "paused" else {}),
             "processed": processed, "cursor": cursor, "error": None, "recheck": recheck,
             "lease": "", "dispatched": False, "created_at": time.time(),
+            "backfill": is_backfill, "meeting_ended_at": meeting_ended_at,
             **({"explicit": explicit, "review_pipeline": REVIEW_PIPELINE} if revision == QUALITY_REVISION else {}),
             "after": time.time() + (0 if explicit else 6),
         })
@@ -1544,6 +1550,18 @@ class BusinessMemory:
         return db.execute(
             "SELECT 1 FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='active' LIMIT 1"
         ).fetchone() is not None
+
+    @staticmethod
+    def _claim_sort_key(row):
+        is_backfill = bool(row.get("backfill"))
+        created_at = float(row.get("created_at") or 0)
+        mid = row.get("meeting_id", "")
+        if bool(row.get("explicit")) and not is_backfill:
+            return (0, created_at, 0.0, mid)
+        if not is_backfill:
+            ended_at = float(row.get("meeting_ended_at") or created_at)
+            return (1, -ended_at, created_at, mid)
+        return (2, created_at, 0.0, mid)
 
     def claim(self, actor, recipient_id):
         with self.store.read_transaction() as db:
@@ -1567,7 +1585,7 @@ class BusinessMemory:
                 return None
             self._scan_history_page(db, project, config)
             now = time.time()
-            for job in sorted(self._project_rows(db, _JOB, project), key=lambda row: row["created_at"]):
+            for job in sorted(self._project_rows(db, _JOB, project), key=self._claim_sort_key):
                 mid = job["meeting_id"]
                 key = project + ":" + mid
                 if job["status"] == "running" and job.get("deadline", 0) <= now:
@@ -2752,7 +2770,19 @@ class BusinessMemory:
                 named = re.findall(r"[A-Za-z0-9\u3400-\u9fff_-]{2,24}?项目", quoted_text)
                 if named and any(not _has(entry.subject, name) for name in named):
                     return [], "project_mismatch"
-            if current_order_conflict(entry.text, "。".join(source.quote for source in entry.sources)):
+            joined_quotes = "。".join(source.quote for source in entry.sources)
+            has_manual_anchor = any(ref.get("summary_anchor") for ref in refs)
+            if not has_manual_anchor:
+                if entry.confidence == "explicit" and missing_prerequisite(entry.text, entry.scope, joined_quotes):
+                    return [], "missing_prerequisite"
+                if direct_surface_conflict(
+                    entry.text, entry.scope, joined_quotes,
+                    confirmed=(entry.confidence == "explicit"),
+                ):
+                    return [], "semantic_conflict"
+                if is_ephemeral_relative_todo(entry.kind, entry.text, entry.effective_on):
+                    return [], "ephemeral_todo"
+            elif current_order_conflict(entry.text, joined_quotes):
                 return [], "semantic_conflict"
             comparisons = re.findall(r"([<>≤≥=]+)\s*(\d+(?:\.\d+)?)", _claim_text(entry.text))
             if comparisons:

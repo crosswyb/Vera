@@ -40,6 +40,20 @@ def _archive_error_message(err, *, duplicate_message, codec_message, io_message)
     return io_message
 
 
+def _archive_error_code(err):
+    if isinstance(err, FileExistsError):
+        return 'duplicate_target'
+    if getattr(err, 'errno', None) == errno.ENOSPC:
+        return 'disk_full'
+    if isinstance(err, PermissionError):
+        return 'permission_denied'
+    if isinstance(err, AudioCodecError):
+        return getattr(err, 'code', 'codec_error') or 'codec_error'
+    if isinstance(err, LiveError):
+        return 'state_conflict'
+    return 'io_error'
+
+
 class RecordingArchive:
     MERGED_FILENAME = '01-完整会议音频.m4a'
 
@@ -163,6 +177,7 @@ class RecordingArchive:
                     r.pop('raw_path')
                 clean_audio_stage(self.writer_for(m), r)
                 r.pop('archive_stage'); r.pop('archive_identity')
+                r.pop('archive_error', None); r.pop('archive_error_code', None)
                 r.update(archive_state='saved')
                 self._save(db, m)
             self.publish_index(mid)
@@ -173,17 +188,19 @@ class RecordingArchive:
                 except LiveError:  # The user deleted the meeting while the encoder was running.
                     return
                 after_commit = r['archive_state'] == 'cleanup'
+                error_code = _archive_error_code(err)
                 r.update(archive_state='cleanup_failed' if after_commit else 'failed',
                          archive_error=_archive_error_message(
                              err, duplicate_message='归档文件重名',
-                             codec_message='本机音频转码或完整性校验失败', io_message='本机录音文件无法读写'))
+                             codec_message='本机音频转码或完整性校验失败', io_message='本机录音文件无法读写'),
+                         archive_error_code=error_code)
                 if not after_commit and r.get('archive_stage'):
                     try:
                         clean_audio_stage(self.writer_for(m), r)
                         r.pop('archive_stage')
                     except (LiveError, OSError):
                         pass  # Preserve ownership for subsequent cleanup.
-                self._event(db, m, 'recording.archive_failed', {'recording_id': rid})
+                self._event(db, m, 'recording.archive_failed', {'recording_id': rid, 'code': error_code})
                 self._save(db, m)
             self.publish_index(mid)
 

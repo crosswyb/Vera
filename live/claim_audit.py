@@ -214,10 +214,11 @@ AUDIT_OPEN_SYSTEM = """你是工作会议开放事实核验发现器（路径 A�
 - 紧邻上下文或后文已正面答复、当场澄清纠正或拍板的常规问答，以及明确标注“举例/假设”的内容。
 
 严格要求：
-1) 单目标原子化：每条只写一个独立核验目标，严禁把不同项目、不同产品型号、不同量纲/分母揉成一条；
-2) 标明 severity：涉及合规/安全/泄密/商业履约与验收回款冲突/财务重大扭曲/严重对外失实标 "high"，其余重要项标 "medium"；最多 10 条，优先保留 "high"；
-3) 严禁静默改写疑似转写错词或反转否定极性：如原文出现疑似转写歧义或否定词，如实保留原貌并注明歧义；
-4) 仅输出全局段号 s 与 related_s，严禁手抄逐字引文；若无实质核验项，items 返回 []。
+1) 单目标原子化与量纲一致：每条只写一个独立核验目标，严禁把不同项目、不同产品型号、不同物理单位或不同分母的数字（例如训练样本条数与参考PDF文档份数、题数与天数）揉成一条或拼成矛盾；
+2) 言语模态与内外主语忠实：严格区分原话中的「参会者反问/质疑」「内部冲刺目标/未完成进度」与「已发生的违规事实或已对外做出的正式承诺」，所引原话未证明“已对外承诺”或“已违规”时严禁捏造“与对外宣称矛盾”或定性违规；
+3) 标明 severity：涉及合规/安全/泄密/商业履约与验收回款冲突/财务重大扭曲/严重对外失实标 "high"，其余重要项标 "medium"；最多 10 条，优先保留 "high"；
+4) 严禁静默改写疑似转写错词或反转否定极性：如原文出现疑似转写歧义或否定词，如实保留原貌并注明歧义；
+5) 仅输出全局段号 s 与 related_s（若后文或邻段有针对该批次/版本/收件人是否已交付的直接一问一答，必须优先纳入 related_s），严禁手抄逐字引文；若无实质核验项，items 返回 []。
 
 只输出 JSON：
 {"items":[{"s":"S12","related_s":[],"severity":"high或medium","object":"具体对象","title":"指出具体对象、范围和待核验主张","impact":"不核实会影响什么具体决定（25字内）","route":"public|internal|mixed|clarify","needed_evidence":"需要的独立材料类型"}]}"""
@@ -230,12 +231,12 @@ AUDIT_GAP_SYSTEM = """你是独立反向审校发现器（路径 B）。输入�
 2. 【安全、数据隔离、涉密暴露与合规审计红线】
    是否存在越权防护缺口、企业敏感数据出域/演示暴露核心机密、绕过审批复用高敏环境权限、招投标/采购/变更隐瞒规避审计、外部语料或代码库授权不明，或异步放行仅靠前端撤回无法消除暴露副作用？
 3. 【评测污染、未证实前提与口径漂移】
-   是否存在同源出题自测/数据泄漏、缺少同条件基线对照却断言必然更强、以未核实的规模/覆盖假设线性外推预算、被岔开未正面回答的上游源错误追问、数字分子分母/周期错配？若不同段落出现相同百分比但对应不同分母，必须拆成两条独立条目分别填各自段号 s，严禁放进同一条 related_s！
+   是否存在同源出题自测/数据泄漏、缺少同条件基线对照却断言必然更强、以未核实的规模/覆盖假设线性外推预算、被岔开未正面回答的上游源错误追问、数字分子分母/周期错配？比较不同段落的数字前必须先核对各自修饰的实体名称与物理单位（如样本条数 vs PDF份数），严禁将异单位/异统计对象的数字硬拼成矛盾；若不同段落出现相同百分比但对应不同分母，必须拆成两条独立条目分别填各自段号 s，严禁放进同一条 related_s！
 4. 【架构/资源硬缺口与不可验证边界】
    是否存在单副本直迁高可用、硬件/显存/并发硬缺口、售前承诺与交付范围相左、旧版本/标准替代未核或文档/验收边界缺失？
 
-严禁提取：非本场议题的个人健康/八卦数字、常规排期/拉群/写纪要/人事分工、指屏调麦、后文已当场澄清拍板的常规问答、纯口号或明确举例。若无实质缺口，返回 {"items":[]}。
-要求：单目标原子化，严禁混并不同项目；忠实保留疑似 ASR 错词与否定极性，禁止反转原意；标明 severity（"high" 或 "medium"），最多 10 条优先保留 "high"；仅输出段号 s/related_s，不手抄引文。
+严禁提取：非本场议题的个人健康/八卦数字、常规排期/拉群/写纪要/人事分工、指屏调麦、后文已当场澄清拍板的常规问答、纯口号或明确举例。严格核对言语模态：不得将参会者的提问/质疑写成已证实的违规，也不得将内部冲刺目标或未完成进度改写成“已对外宣称完成”；无实质缺口时返回 {"items":[]}。
+要求：单目标原子化，严禁混并不同项目或异量纲数字；忠实保留疑似 ASR 错词与否定极性，禁止反转原意；标明 severity（"high" 或 "medium"），最多 10 条优先保留 "high"；仅输出段号 s/related_s（优先绑定针对批次/交付/版本的直接问答对偶段），不手抄引文。
 
 只输出 JSON：
 {"items":[{"s":"S33","related_s":["S32","S34"],"severity":"high或medium","object":"具体对象","title":"指出具体对象、范围和待核验缺口","impact":"不核实会影响什么具体决定（25字内）","route":"public|internal|mixed|clarify","needed_evidence":"需要的独立材料类型"}]}"""
@@ -256,8 +257,9 @@ AUDIT_ADJUDICATE_SYSTEM = """你是会议风险审校总编（Reduce 裁决与�
 - P1 折叠审校项：保留最具决策价值的量化口径、资源/兼容/架构硬缺口、基线缺失与版本时效项。
 - live_research_worthy：仅当 route 为 "public" 或 "mixed" 且核心核验对象属于可由外部公开标准、法规、官方产品规格或权威公开资料核实的客观事实时设为 true；内部架构取舍、商务范围及所有 internal/clarify 项一律设为 false。
 
-【三、数字与极性忠实】
-- title（≤160字）、impact（≤80字）、needed_evidence（≤120字）简洁精准；数字与百分比必须忠实于所关联原文段，不得擅自拼接或改写；遇原文疑似 ASR 错字或否定极性歧义时如实保留原貌，严禁反转原意。
+【三、数字、量纲与言语模态忠实】
+- title（≤160字）、impact（≤80字）、needed_evidence（≤120字）简洁精准；数字、物理单位与百分比必须忠实于所关联原文段，严禁将不同统计单位的数字（如训练样本条数与参考PDF文档份数）硬拼为口径冲突；遇原文疑似 ASR 错字或否定极性歧义时如实保留原貌，严禁反转原意。
+- 严格校验言语模态与主语状态：若所引原文仅表达参会者质疑或内部本月目标/未完成状态、并未证明“已对外承诺”或“已违规”，严禁写成“与对外宣称矛盾”或直接定性违规，应如实改写为核对各自节点的确认日期或索要原件核查边界；缺乏未核事实前提的纯口头质疑放入 dropped_ids。
 
 只输出合法 JSON（严禁在 JSON 前后附加任何解释文字）：
 {"groups":[{"primary":"C1","members":["C1","C4"],"tier":"P0或P1","title":"单目标精准完整的核验问题","impact":"不核实会做错什么决定","route":"public|internal|mixed|clarify","needed_evidence":"需要的独立材料类型","live_research_worthy":false}],"dropped_ids":["C2","C5"]}"""
@@ -838,26 +840,63 @@ def run_claim_audit_pipeline(
 
             origins: list[str] = []
             primary_sids: list[str] = []
-            related_sids: list[str] = []
-            for m in sub:
+            ordered_members = (
+                [group.primary, *(m for m in sub if m != group.primary)]
+                if group.primary in sub
+                else list(sub)
+            )
+            for m in ordered_members:
                 for orig in cand_map[m].get("origins", [cand_map[m]["origin"]]):
                     if orig not in origins:
                         origins.append(orig)
                 p_sid = cand_map[m]["s"]
                 if p_sid in s_to_seg and p_sid not in primary_sids:
                     primary_sids.append(p_sid)
-                for sid in cand_map[m].get("related_s", []):
-                    if sid in s_to_seg and sid not in related_sids:
-                        related_sids.append(sid)
 
             primary_sids.sort(key=lambda sid: timeline[sid]["idx"])
-            primary_set = set(primary_sids)
-            related_sids = [sid for sid in related_sids if sid not in primary_set]
-            related_sids.sort(key=lambda sid: timeline[sid]["idx"])
             selected_sids = primary_sids[:MAX_SOURCE_REFS]
+            selected_set = set(selected_sids)
             remaining_slots = MAX_SOURCE_REFS - len(selected_sids)
             if remaining_slots > 0:
-                selected_sids.extend(related_sids[:remaining_slots])
+                # Prioritize immediate direct Q&A follow-ups per member and allocate
+                # round-robin across merged members so early candidates cannot starve
+                # mid/late-meeting answers under the MAX_SOURCE_REFS cap.
+                member_queues: list[list[str]] = []
+                for m in ordered_members:
+                    anchor_sid = cand_map[m]["s"]
+                    anchor_idx = timeline[anchor_sid]["idx"] if anchor_sid in timeline else 0
+                    rels: list[str] = []
+                    for sid in cand_map[m].get("related_s", []):
+                        if sid in s_to_seg and sid not in selected_set and sid not in rels:
+                            rels.append(sid)
+
+                    def _rel_priority(sid: str, base_idx: int = anchor_idx) -> tuple[int, int]:
+                        delta = timeline[sid]["idx"] - base_idx
+                        if 1 <= delta <= 3:
+                            return (0, delta)
+                        if -2 <= delta <= -1:
+                            return (1, abs(delta))
+                        return (2, abs(delta))
+
+                    rels.sort(key=_rel_priority)
+                    if rels:
+                        member_queues.append(rels)
+
+                while remaining_slots > 0 and member_queues:
+                    next_queues: list[list[str]] = []
+                    for queue in member_queues:
+                        while queue and queue[0] in selected_set:
+                            queue.pop(0)
+                        if not queue:
+                            continue
+                        if remaining_slots > 0:
+                            chosen = queue.pop(0)
+                            selected_sids.append(chosen)
+                            selected_set.add(chosen)
+                            remaining_slots -= 1
+                        if queue:
+                            next_queues.append(queue)
+                    member_queues = next_queues
             seg_sids = sorted(selected_sids, key=lambda sid: timeline[sid]["idx"])
             source_refs = [
                 {"segment_id": s_to_seg[sid]["id"], "revision": int(s_to_seg[sid]["revision"])}

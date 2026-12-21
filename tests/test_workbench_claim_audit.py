@@ -1169,6 +1169,164 @@ class ClaimAuditWorkbenchLifecycleTests(unittest.TestCase):
         self.assertTrue(work["listen_delegation_only"])
         self.assertTrue(any("实施日期" in s["text"] for s in work["segments"]))
 
+    def test_stage3_round_robin_preserves_mid_meeting_direct_qa_under_12_ref_cap(self):
+        from live.claim_audit import MAX_SOURCE_REFS, run_claim_audit_pipeline
+
+        segments = [
+            {
+                "id": f"seg-{i}",
+                "revision": 1,
+                "text": f"星桥批次核对发言第{i}段。",
+                "audio_start_ms": i * 1000,
+                "event_seq": i,
+                "transcript_order": i,
+            }
+            for i in range(1, 31)
+        ]
+
+        model = _FakeAuditModel(
+            open_responses=[{
+                "items": [
+                    {
+                        "s": "S2",
+                        "related_s": ["S1", "S3", "S4", "S5", "S6", "S7", "S8", "S9", "S10"],
+                        "severity": "high",
+                        "object": "语料交付批次",
+                        "title": "早期批次语料交付状态待核对",
+                        "impact": "避免重复计费",
+                        "route": "internal",
+                        "needed_evidence": "签收单",
+                    },
+                    {
+                        "s": "S15",
+                        "related_s": ["S16", "S17"],
+                        "severity": "high",
+                        "object": "语料交付批次",
+                        "title": "第二批语料是否已交付给客户待核对",
+                        "impact": "核实交付归属",
+                        "route": "internal",
+                        "needed_evidence": "邮件回执",
+                    },
+                    {
+                        "s": "S26",
+                        "related_s": ["S27"],
+                        "severity": "medium",
+                        "object": "语料交付批次",
+                        "title": "底板双模式说明是否覆盖本批交付",
+                        "impact": "核对版本边界",
+                        "route": "internal",
+                        "needed_evidence": "版本清单",
+                    },
+                ]
+            }],
+            gap_responses=[{"items": []}],
+            stage3_responses=[{
+                "groups": [{
+                    "primary": "C2",
+                    "members": ["C1", "C2", "C3"],
+                    "tier": "P0",
+                    "title": "星桥语料各批次交付状态与收件版本待逐批核对",
+                    "impact": "避免漏交或误判验收",
+                    "route": "internal",
+                    "needed_evidence": "分批次交付记录与回执",
+                    "live_research_worthy": False,
+                }],
+                "dropped_ids": [],
+            }],
+        )
+
+        result = run_claim_audit_pipeline(model, segments, meeting_id="wb-synth-rr")
+        self.assertEqual(len(result["items"]), 1)
+        ref_ids = [ref["segment_id"] for ref in result["items"][0]["source_refs"]]
+        self.assertEqual(len(ref_ids), MAX_SOURCE_REFS)
+        # All 3 primary anchors preserved, plus C2's immediate direct Q&A follow-ups seg-16 & seg-17!
+        for must_have in ("seg-2", "seg-15", "seg-16", "seg-17", "seg-26", "seg-27"):
+            self.assertIn(must_have, ref_ids)
+
+    def test_memory_enrichment_tolerates_unrelated_pass2_refinement_without_context_invalid(self):
+        from live.detection_recovery import DetectionBatch
+        from live.workbench_contracts import AudioEvent, QuestionDecision, SourceRef
+
+        self.wb.capabilities["debounce_seconds"] = 0
+        self.wb.capabilities["memory_live_enrichment"] = True
+        mid, segs = self._create_real_meeting_with_utterances(count=2)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            m["scene_gate"] = {"mode": "work", "checked_at": 1.0}
+            self.wb._save(db, m)
+        work = self.wb.coordinator_work(self.agent, lane="realtime")
+        self.assertIsNotNone(work)
+        work_seg0 = next(s for s in work["segments"] if s["id"] == segs[0])
+        work_seg1 = next(s for s in work["segments"] if s["id"] == segs[1])
+
+        model = TextModel(None, ModelService())
+        runtime = WorkbenchRuntime(self.wb, model=model)
+        enriched = {
+            **work,
+            "verify_memory": lambda db, m: None,
+            "memory_recipient": "rec-test",
+            "memory_entries": {"entries": []},
+        }
+
+        def fake_decisions(cur_work, **kwargs):
+            # Simulate Qwen3-ASR Pass-2 refining seg-0 while cloud decisions are in flight.
+            self.wb.audio(
+                self.agent,
+                mid,
+                AudioEvent(
+                    meeting_id=mid,
+                    capture_epoch="e1",
+                    stream_id="mic-e1",
+                    seq=99,
+                    type="transcript.final",
+                    source="microphone",
+                    occurred_at="2026-12-21T01:00:00Z",
+                    segment_id=segs[0],
+                    revision=2,
+                    supersedes_revision=1,
+                    provider="qwen_local",
+                    code="refined",
+                    audio_start_ms=1000,
+                    audio_end_ms=2000,
+                    text=work_seg0["text"] + "（精转补全标点）",
+                ),
+            )
+            return DetectionBatch(
+                actions=[
+                    QuestionDecision(
+                        kind="create_question",
+                        title="星桥网关是否支持双活部署",
+                        source_refs=[SourceRef(segment_id=segs[1], revision=work_seg1["revision"])],
+                        public_query="星桥网关 双活部署",
+                        evidence_need="public",
+                        external_fact="星桥网关官方规格是否支持双活部署",
+                        grounding_quote=work_seg1["text"],
+                    )
+                ],
+                failures=[],
+                raw_count=1,
+                saturated=False,
+            )
+
+        try:
+            with patch.object(runtime, "_check_meeting_client", return_value=None), \
+                 patch.object(runtime, "_with_memory", return_value=enriched), \
+                 patch.object(runtime, "_check_memory_recipient", return_value=None), \
+                 patch.object(runtime, "_supplement_detection", return_value=[]), \
+                 patch.object(model, "decisions", side_effect=fake_decisions):
+                runtime._coordinate(self.agent, work, model)
+        finally:
+            runtime.close()
+
+        snap = self.wb.snapshot(self.owner, mid)
+        self.assertEqual(snap["meeting"].get("coordinator_error"), None)
+        self.assertEqual(len(snap["questions"]), 1)
+        self.assertEqual(snap["questions"][0]["title"], "星桥网关是否支持双活部署")
+        with self.wb.store.read_transaction() as db:
+            rows = db.execute("SELECT data FROM events WHERE meeting=? ORDER BY seq", (mid,)).fetchall()
+        failed_coords = [json.loads(raw) for (raw,) in rows if json.loads(raw).get("type") == "coordinator.failed"]
+        self.assertEqual(failed_coords, [])
+
 
 if __name__ == "__main__":
     unittest.main()
