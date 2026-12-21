@@ -385,7 +385,8 @@ class SpeakerLiveMatchQA:
             if not current:
                 return {"state": "armed", "use_version": version, "expires_at": scope["expires_at"]}
             if current["until"] <= self.now():
-                return {"state": "unknown", "use_version": version}
+                # Expiration is not an acoustic decision. Never return stale identity data.
+                return {"state": "expired", "use_version": version}
             if current["state"] == "suggested":
                 try:
                     _, _, row, ref, name = self._display(db, owner, mid, current)

@@ -4,8 +4,8 @@ import type {LocalApi} from './LocalMeetingMaterials'
 type Props={api:LocalApi;meetingId:string;current:()=>boolean}
 type Reference={segment_id:string;revision:number}
 type Permission={state:'off'|'live_match';use_version:number;expires_at:number;may_enable:boolean}
-type Outcome={state:'off'|'armed'|'running'|'unknown'|'suggested'|'rejected'|'accepted';use_version:number;reference?:Reference;task_id?:string;decision_version?:string;display_name?:string}
-const labels:Record<Outcome['state'],string>={off:'未启用本场实时比对。',armed:'已获本场实时授权，正在等待合成输入及本场可用样本。',running:'本机正在核对当前合成片段。',unknown:'这段无法确定是谁，仍然匿名。',suggested:'待人工复核；不是已确认的人名。',accepted:'已经人工确认本句，其他段落不变。',rejected:'已排除此项建议。'}
+type Outcome={state:'off'|'armed'|'running'|'expired'|'unknown'|'suggested'|'rejected'|'accepted';use_version:number;reference?:Reference;task_id?:string;decision_version?:string;display_name?:string}
+const labels:Record<Outcome['state'],string>={off:'未启用本场实时比对。',armed:'已获本场实时授权，正在等待合成输入及本场可用样本。',running:'本机正在核对当前合成片段。',expired:'本次核对时限已过，结果已隐藏。请在下次开始输入前展开实时核对。',unknown:'这段无法确定是谁，仍然匿名。',suggested:'待人工复核；不是已确认的人名。',accepted:'已经人工确认本句，其他段落不变。',rejected:'已排除此项建议。'}
 const btn='mac-btn-secondary !h-auto min-h-[28px] !px-2.5 text-xs'
 const number=(n:unknown)=>typeof n==='number'&&Number.isSafeInteger(n)&&n>=0
 function allowed(r:Outcome,v:number){return r&&Object.hasOwn(labels,r.state)&&r.use_version===v&&(r.state==='suggested'?
@@ -48,6 +48,7 @@ export function SpeakerLiveMatch({api,meetingId,current}:Props){
  useEffect(()=>{if(!open)return;const tick=setInterval(()=>{if(!yielded.current&&!document.hidden)void refresh.current()},650);return()=>clearInterval(tick)},[open])
  return <section aria-label="会中实时核对 · 隔离合成" className="text-xs space-y-2 px-4 py-1 border-b border-[var(--line)]">
   <button className={btn} aria-expanded={open} onClick={()=>{if(open)close();else{yielded.current=false;start(true);void load()}}}>{open?'收起实时核对':'本场实时核对 · 内置数字输入'}</button>
+  {!open&&<span className="ml-2">请在开始合成输入前展开，核对结果仅短时显示。</span>}
   {open&&<><p>只处理获准的当前输入，不读正式会议、不启动真实麦克风，也不授权会后补算。</p>
     {msg&&<p role="status">{msg}</p>}{item&&<p role="status">{labels[item.state]}</p>}
     {item?.state==='suggested'&&<div><strong>本机建议：{item.display_name}</strong><span> · 原话 {item.reference!.segment_id} 第 {item.reference!.revision} 版</span>

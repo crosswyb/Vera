@@ -110,6 +110,18 @@ class LiveSpeakerMatchQAIntegrationTest(unittest.TestCase):
         self.assertEqual(self.qa.view(early)["items"][0]["state"], "anonymous")
         self.assertNotIn("display_name", self.owner("status"))
 
+    def test_expired_review_hides_the_candidate_without_claiming_a_negative_match(self):
+        sample = self.prepare()
+        lease = self.start()
+        issued = self.claim()
+        ref = self.marked_turn(lease)
+        self.complete(issued, ref, sample["profile_id"])
+        view = self.owner("status")
+        self.assertEqual(view["state"], "suggested")
+        with patch.object(self.wb.speaker_live_match_qa, "now", return_value=issued["authorization_expires_at"]):
+            self.assertEqual(self.owner("status"), {"state": "expired", "use_version": view["use_version"]})
+        self.assertEqual(self.qa.view(ref)["items"][0]["state"], "anonymous")
+
     def test_live_rejection_survives_later_source_windows_and_revocation_fences_late_completion(self):
         sample = self.prepare()
         lease = self.start()
