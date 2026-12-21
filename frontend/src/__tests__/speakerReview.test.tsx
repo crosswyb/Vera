@@ -245,3 +245,19 @@ it('requires independently scoped meeting authorization and never presents match
   click('撤回本场授权…');expect(api).toHaveBeenCalledTimes(1);click('确认撤回本场范围');await screen.findByText(/未登记。当前不执行声音比对/)
   expect(api.mock.calls[1][1].body).toEqual({enabled:false,expected_version:4})
 })
+
+import {SpeakerHistoryConsent} from '../components/meeting/SpeakerHistoryConsent'
+it('requires source-side consent for exactly one historical quote and does not search any other meeting',async()=>{
+  const person='a'.repeat(32),path='/live/v2/meetings/m/speaker-evidence/'
+  const expiry=Math.floor(Date.now()/1000)+86400
+  const api=vi.fn().mockResolvedValueOnce({person_id:person,version:2,scope:'off',expires_at:0})
+    .mockResolvedValueOnce({state:'allowed',version:3}).mockResolvedValueOnce({person_id:person,version:3,scope:'allowed',expires_at:expiry})
+  render(<SpeakerHistoryConsent api={api as LocalApi} path={path} person={person} source={a} authorization={3} attribution={2} link={7} current={()=>true}/>)
+  expect(api).not.toHaveBeenCalled();click('核对本场人物的历史使用授权');await screen.findByText(/本机历史查证：未登记/)
+  click('仅将本段用于本机历史查证…');expect(screen.getByRole('button',{name:'确认只授权这一段'})).toBeDisabled()
+  fireEvent.change(screen.getByLabelText('本机历史查证有效至'),{target:{value:new Date(Date.now()+86400000).toISOString().slice(0,16)}})
+  click('确认只授权这一段');await screen.findByText(/本机历史查证：已授权/)
+  expect(api.mock.calls.every(([url])=>url.startsWith(path+'history-permission'))).toBe(true)
+  expect(api.mock.calls[1][1].body).toMatchObject({person_id:person,expected_version:2,enabled:true,confirmed:true,refs:[
+    {...a,expected_authorization_version:3,expected_attribution_version:2,expected_link_version:7}]})
+})

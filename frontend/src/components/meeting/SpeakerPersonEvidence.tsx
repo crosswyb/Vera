@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react'
 import type { LocalApi } from './LocalMeetingMaterials'
 import { audioTime } from '../../lib/format'
 import { speakerToolsButton as btn } from '../settings/SpeakerProfileSettings'
+import { SpeakerHistoryConsent } from './SpeakerHistoryConsent'
 import { isEditable, toRef, type Ref, type ReviewItem } from './speakerReviewModel'
 
 type Choice={person_id:string;display_name:string;meeting_id:string;reference:Ref}
@@ -91,6 +92,7 @@ export function SpeakerPersonEvidence(p:Props) {
         <button className={btn} disabled={!selection||busy||expectedLink===undefined} onClick={()=>setIntent('link')}>核对人物关联</button>
         {own&&<><button className={btn} disabled={busy} onClick={()=>setIntent('unlink')}>撤销本段人物关联…</button>
           {p.ended&&<button className={btn} disabled={busy} onClick={()=>setIntent('appendix')}>生成本段的本机纪要附录…</button>}</>}</div>}
+      {own&&p.ended&&!intent&&<SpeakerHistoryConsent key={JSON.stringify([own.person_id,own.authorization_version,own.attribution_version,own.link_version])} api={p.api} path={path} person={own.person_id} source={own.reference} authorization={own.authorization_version} attribution={own.attribution_version} link={own.link_version} current={p.current}/>}
       {intent&&<div><p>{intent==='link'?'只关联本段原话，不建声音档案。':intent==='unlink'?'仅撤销本段人物关联，保留会议原文。':'仅在本机核对这段已署名原话；不改默认纪要。'}</p>
         <button className={btn} disabled={busy} onClick={write}>{intent==='link'?'确认关联本段':intent==='unlink'?'确认撤销关联':'确认生成本机附录'}</button>
         <button className={btn} onClick={()=>setIntent(null)}>取消</button></div>}

@@ -203,7 +203,7 @@ function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInsp
               {audioTime(s.audio_start_ms)} · {SPEECH_SOURCE_LABELS[s.source] || '原音源'} · {identityText(item)}
             </span>{s.text}</span>
           </label><button className={button} onClick={() => onInspect(s)}>查看原话</button>
-          {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
+          {evidenceAvailable && item.state==='confirmed' && isEditable(item) && <SpeakerPersonEvidence key={JSON.stringify([view.authorization_version,item.segment_id,item.revision,item.attribution_version,item.evidence_link_version])} api={api} grant={view.authorization_version} ended={ended===true} meetingId={meetingId} item={item} text={s.text} current={permissionCurrent}/>}
         </li>
       })}</ul>
       {rows.length > pageSize && <div className="flex flex-wrap items-center gap-2">
