@@ -40,6 +40,7 @@ from live.feishu_receipts import fence_deleted_meeting
 from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
+from live.speaker_attribution import remove_meeting_attributions
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
 from live.transcript_reading_archive import (LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
     enroll_reading, invalidate_reading, public_reading)
@@ -792,6 +793,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
             fence_deleted_meeting(db, mid, m["project_id"])
+            remove_meeting_attributions(db, mid, m["project_id"])
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])

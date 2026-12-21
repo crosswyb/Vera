@@ -17,6 +17,7 @@ from live.model_budget import ModelBudget
 from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
+from live.speaker_attribution import register_speaker_attribution
 from live.store import LiveError, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
@@ -293,6 +294,7 @@ def register_workbench(app, store):
         if not isinstance(data, dict):
             raise LiveError("请求必须是 JSON 对象", **invalid_body_details)
         return contract.model_validate(data)
+    register_speaker_attribution(app, wb, body)
 
     def question_write_body(contract):
         # Keep this strictly outside wb.edit/action. A later index export may
