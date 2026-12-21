@@ -218,6 +218,7 @@ function resolveInterruptedCaptureSaveState(
 }
 
 export interface MeetingViewProps {
+  speakerProfilesAvailable?: boolean
   localApi?: LocalApi
   snapshot: MeetingSnapshot | null
   loading: boolean
@@ -1474,7 +1475,7 @@ export function MeetingView(props: MeetingViewProps) {
               )}
               {props.localApi && speakerReviewVersion !== undefined && (
                   <SpeakerReview key={JSON.stringify([meeting.id, props.authGeneration, speakerReviewVersion])}
-                    api={props.localApi} meetingId={meeting.id} segments={segments}
+                    api={props.localApi} meetingId={meeting.id} segments={segments} profilesAvailable={props.speakerProfilesAvailable===true}
                     permissionCurrent={() => props.evidenceCurrent!(meeting.id, props.authGeneration!)}
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} />

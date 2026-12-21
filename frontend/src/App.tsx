@@ -2445,6 +2445,7 @@ export function App() {
 
           {route === 'meeting' && (
             <MeetingView
+              speakerProfilesAvailable={home?.capabilities?.speaker_profiles_review===true && !homeRefreshFailed}
               localApi={api}
               snapshot={activeSnapshot}
               loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}

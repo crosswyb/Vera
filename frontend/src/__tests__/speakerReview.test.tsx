@@ -186,3 +186,26 @@ it('does not use an inconsistent profile list or restore settings after loss of 
   fireEvent(window,new Event('blur')); await act(async()=>finish({voice_matching:'not_validated',profiles:[profile]}))
   expect(screen.queryByText(/本机档案 aaaaaaaa/)).toBeNull()
 })
+
+import { SpeakerEnrollment } from '../components/meeting/SpeakerEnrollment'
+const enSources=[{item:{...item(a),state:'confirmed' as const,display_name:'合成甲',attribution_version:3},text:'甲的原话'},
+  {item:{...item(b),state:'confirmed' as const,display_name:'合成乙',attribution_version:2},text:'乙的原话'}]
+it('does not enroll by naming; requires per-source separate local consent, explicit target and exact versions',async()=>{
+  const api=vi.fn().mockResolvedValueOnce({voice_matching:'not_validated',profiles:[]})
+    .mockResolvedValueOnce({voice_matching:'not_validated',results:[{state:'waiting_vault'}]})
+  render(<SpeakerEnrollment api={api as LocalApi} meetingId="m" grant={4} current={()=>true} sources={enSources}/>)
+  expect(api).not.toHaveBeenCalled();click('另行登记声音样本…')
+  await screen.findByRole('checkbox',{name:'保留来源：甲的原话'})
+  expect(screen.getAllByRole('checkbox').every(x=>!(x as HTMLInputElement).checked)).toBe(true)
+  fireEvent.click(screen.getByRole('checkbox',{name:'保留来源：甲的原话'}))
+  expect(screen.getByRole('button',{name:'核对所选保管范围'})).toBeDisabled()
+  fireEvent.change(screen.getByLabelText(/保存到/),{target:{value:'new'}})
+  fireEvent.change(screen.getByLabelText(/本人同意的本地凭据编号/),{target:{value:'local-qaConsent123456'}})
+  const expiry=new Date(Date.now()+86400000).toISOString().slice(0,16)
+  fireEvent.change(screen.getByLabelText(/保管截至/),{target:{value:expiry}})
+  click('核对所选保管范围');expect(api).toHaveBeenCalledTimes(1);click('确认仅保管所选样本')
+  await screen.findByText('合成甲：已登记，待本机保管')
+  const input=api.mock.calls[1][1].body.entries
+  expect(input).toHaveLength(1);expect(input[0]).toMatchObject({reference:a,expected_attribution_version:3,expected_authorization_version:4,
+    expected_profile_version:0,consent:{purposes:['enroll'],match_meetings:[]}})
+})
