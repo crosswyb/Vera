@@ -299,6 +299,17 @@ class SpeakerProfilesTest(unittest.TestCase):
         self.assertEqual(self.lookup(staged)["physical_cleanup"], "unallocated")
         self.assertNotIn("source", self.lookup(staged))
 
+    def test_archived_match_consent_is_not_inherited_from_the_default_vault_fixture(self):
+        refs, _, _ = self.qa._archived_named_fixture()
+        original = self.qa.mid
+        target = self.fresh()
+        declined = self.enroll(self.entry(refs[0], selected=True, mid=original,
+                               consent={"proof_ref":"local-ArbitraryArchivedScope",
+                                        "purposes":["enroll","match_archived"],
+                                        "match_meetings":[target], "expires_at":int(self.controller.now())+90}))
+        self.assertEqual(declined["results"], [{"state":"needs_review"}])
+        self.assertEqual(self.qa.call(self.api)["profiles"], [])
+
     def test_production_registrar_does_not_accept_profile_service_enable_flag(self):
         separate=self.wb.store.path.with_name("normal-profile-check.sqlite3")
         prod=create_app(separate,{"WORKBENCH_SPEAKER_ATTRIBUTION_TEST":True,"WORKBENCH_SPEAKER_VAULT_TEST_TOKEN":"not-a-gate"})

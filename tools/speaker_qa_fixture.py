@@ -51,6 +51,8 @@ def arguments(raw):
             values[option], *args = args
         elif option in {"--desktop", "--audio"} and option not in standalone and command == "serve":
             standalone.append(option)
+        elif option == "--match-fixture" and option not in standalone and command == "fixture":
+            standalone.append(option)
         else:
             fail("unsupported QA option")
     required = {"--state-dir", "--output-root", "--env-file"}
@@ -89,10 +91,10 @@ def arguments(raw):
         fail("QA may not start with any installed provider settings")
     if command == "init" and any(state.iterdir()):
         fail("do not copy any pre-existing workspace into QA")
-    return command, state, output, root, revision
+    return command, state, output, root, revision, "--match-fixture" in standalone
 
 
-def restrict_qa_process(state, *, seed_output=None):
+def restrict_qa_process(state, *, codec_root=None, allow_fixture_conversion=False):
     """Use locally seeded data only. No cloud, Feishu command, or proxy process."""
     safe_keys = {"HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE"}
     allowed = {key: value for key, value in os.environ.items() if key in safe_keys}
@@ -117,19 +119,20 @@ def restrict_qa_process(state, *, seed_output=None):
     socket.getaddrinfo = numeric_loopback
     socket.gethostbyname = deny
     socket.gethostbyname_ex = deny
-    # The serving process can only invoke the normal CLI ACL check. The
-    # separate, non-serving fixture process may run the exact local Core Audio
-    # codec operations for its own newly generated media.
+    # The usual serving process only invokes the normal CLI ACL check. For
+    # the explicit match lab, allow ordinary archive encoding only in its
+    # one registered synthetic meeting. The distinct seed action may create
+    # that meeting's test inputs using the fixed Core Audio conversion.
     popen = subprocess.Popen
     acl_command = ["/bin/ls", "-dleq", *map(str, (state, *state.parents))]
 
     def in_fixture(path):
         path = Path(path)
-        return (seed_output is not None and path.is_absolute()
-                and path.resolve().is_relative_to(seed_output) and path.resolve() != seed_output)
+        return (codec_root is not None and path.is_absolute()
+                and path.resolve().is_relative_to(codec_root) and path.resolve() != codec_root)
 
     def seed_codec(args, options):
-        if seed_output is None:
+        if codec_root is None:
             return False
         if args[:2] == ["/usr/bin/afinfo", "-x"] and len(args) == 3:
             match = re.fullmatch(r"/dev/fd/([0-9]+)", args[2])
@@ -143,8 +146,8 @@ def restrict_qa_process(state, *, seed_output=None):
         conversion = ("/usr/bin/afconvert", "-f", "caff", "-d", "LEF32")
         archive = ("/usr/bin/afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", "-s", "0")
         stem, paths = tuple(args[:-2]), args[-2:]
-        return (stem in (conversion, archive) and all(in_fixture(path) for path in paths)
-                and not options.get("pass_fds"))
+        permitted = stem == archive or (allow_fixture_conversion and stem == conversion)
+        return permitted and all(in_fixture(path) for path in paths) and not options.get("pass_fds")
 
     def local_children_only(args, *rest, **kwargs):
         if not isinstance(args, list) or kwargs.get("shell") or kwargs.get("executable"):
@@ -171,6 +174,24 @@ def private_vault_handshake(command):
     if parsed is None:
         fail("invalid private vault handshake")
     return parsed.group(1).decode("ascii"), bool(parsed.group(2))
+
+
+def match_codec_directory(root, output, revision):
+    receipt = root / "fixture-receipt.json"
+    if not private_path(receipt, 0o600) or receipt.stat().st_size > 4096:
+        fail("missing registered synthetic matching fixture")
+    try:
+        manifest = json.loads(receipt.read_bytes())
+        case = manifest["cases"]["match_query"]
+        leaf = manifest["match_query"]["directory"]
+        if not (manifest["revision"] == revision and isinstance(case, str)
+                and case and isinstance(leaf, str) and Path(leaf).parts == (leaf,)
+                and not leaf.startswith(".") and leaf.endswith("-" + case[-8:])
+                and private_path(output / leaf, 0o700, directory=True) and (output / leaf).resolve() == output / leaf):
+            fail("unverified synthetic matching fixture location")
+        return output / leaf
+    except (KeyError, TypeError, ValueError, OSError):
+        fail("unverified synthetic matching fixture location")
 
 
 def configure_app(state, output, vault_token="", *, match_qa=False):
@@ -209,7 +230,7 @@ def configure_app(state, output, vault_token="", *, match_qa=False):
     return qa_app, speaker_test_token
 
 
-def seed_fixture(app, credentials, token, speech_token, root, revision):
+def seed_fixture(app, credentials, token, speech_token, root, revision, *, add_match=False):
     wb = app.extensions["workbench"]
     with wb.store.read_transaction() as db:
         if wb.store._all(db, "wb_meeting"):
@@ -228,7 +249,7 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
             fail(f"fixture route refused with status {response.status_code}")
         return response.json
 
-    def run(title, *, finish):
+    def run(title, *, finish, matching=False):
         new = post("/live/v2/meetings", {"title": title, "data_scope": "synthetic", "permissions": {}}, success=201)
         mid = new["id"]
         base = "/live/v2/meetings/" + mid
@@ -255,27 +276,41 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
         with wb.store.read_transaction() as db:
             meeting = wb.store._get(db, "wb_meeting", mid)
             recording = Path(meeting["output_root"]) / meeting["recordings"][0]["path"]
-        frames = 64000
-        if finish:
-            # One approved-length digital sample, distinct from the preceding
-            # test phrases. This is generated locally, not a participant voice.
-            post("/internal" + base + "/audio-events", {**base_event, "seq": 5, "type": "transcript.final",
-                 "revision": 1, "segment_id": "aac-window", "audio_start_ms": 4000, "audio_end_ms": 8000,
-                 "text": "这四秒是纯合成发言，用来核对实际归档分轨。"}, agent)
-            post("/internal" + service + "window", {**scope, "authorization_version": 1, "lease": grant["lease"],
-                 "window_number": 2, "start_ms": 4000, "end_ms": 8000, "intervals": [
-                     {"quality":"speech","anonymous_group":"g3","start_ms":4000,"end_ms":8000}]}, speaker)
-            ref = {"segment_id":"qa-track:microphone-qa-track:aac-window","revision":1}
-            review = post(service + "preview", {"action":"label","refs":[ref],"display_name":"合成归档样本"})
-            post(service + "apply", {"preview_id":review["preview_id"],"operation_id":"qa-aac-confirmed-001"})
-            frames = 8 * 48000
+        frames, duration = 64000, 4000
+        if finish or matching:
+            # Deterministic digital fixture: the A reference and the first B
+            # query use the same signal. A different tone is a separate B cut.
+            def append_window(name, text, seq, start, stop, group):
+                post("/internal" + base + "/audio-events", {**base_event, "seq": seq, "type": "transcript.final",
+                     "revision": 1, "segment_id": name, "audio_start_ms": start, "audio_end_ms": stop,
+                     "text": text}, agent)
+                post("/internal" + service + "window", {**scope, "authorization_version": 1, "lease": grant["lease"],
+                     "window_number": seq-3, "start_ms": start, "end_ms": stop, "intervals": [
+                         {"quality":"speech","anonymous_group":group,"start_ms":start,"end_ms":stop}]}, speaker)
+                return {"segment_id":f"qa-track:microphone-qa-track:{name}","revision":1}
+            if matching:
+                append_window("match-same", "这四秒与已归档的合成样本使用同一个数字信号。", 5, 4000, 8000, "g3")
+                append_window("match-other", "这是不同的合成声音；不应自动接收已有姓名。", 6, 8000, 12000, "g4")
+                duration = 12000
+            else:
+                ref = append_window("aac-window", "这四秒是纯合成发言，用来核对实际归档分轨。", 5, 4000, 8000, "g3")
+                review = post(service + "preview", {"action":"label","refs":[ref],"display_name":"合成归档样本"})
+                post(service + "apply", {"preview_id":review["preview_id"],"operation_id":"qa-aac-confirmed-001"})
+                duration = 8000
+            frames = duration * 48
+
+            def signal(i):
+                if i < 4 * 48000:
+                    return 0
+                if i < 8 * 48000:
+                    return int(6500 * math.sin(2 * math.pi * 229 * i / 48000) * (0.6 + 0.15 * math.sin(i / 3720)))
+                return int((4300 * math.sin(2 * math.pi * 617 * i / 48000)
+                            + 1500 * math.cos(2 * math.pi * 1121 * i / 48000)) * (0.6 + 0.25 * math.cos(i / 481)))
             with tempfile.TemporaryDirectory(prefix=".qa-signal-", dir=recording.parent) as scratch:
                 original = Path(scratch) / "digital.wav"
                 with wave.open(str(original), "wb") as wav:
                     wav.setparams((1, 2, 48000, 0, "NONE", ""))
-                    wav.writeframes(array("h", (int(6500 * math.sin(2 * math.pi * 229 * i / 48000)
-                                     * (0.6 + 0.15 * math.sin(i / 3720))) if i >= 4 * 48000 else 0
-                                     for i in range(frames))).tobytes())
+                    wav.writeframes(array("h", (signal(i) for i in range(frames))).tobytes())
                 subprocess.run(["/usr/bin/afconvert", "-f", "caff", "-d", "LEF32", original, recording], check=True)
         else:
             # Used for the non-archived editing case only; no vault eligibility.
@@ -284,7 +319,7 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
                 wav.writeframes(array("h", [0]) * frames)
         post("/internal" + base + "/audio-events",
              {**base_event, "seq": 8, "type": "audio.recording", "state": "saved",
-              "frames_received": frames, "audio_end_ms": 8000 if finish else 4000}, agent)
+              "frames_received": frames, "audio_end_ms": duration}, agent)
         post("/internal" + base + "/audio-events",
              {**base_event, "seq": 9, "type": "audio.status", "state": "stopped"}, agent)
         post(base + "/capture/finish", {"capture_epoch": "qa-track", "saved": True}, speech)
@@ -299,6 +334,7 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
 
     review_mid = run("合成 QA · 待复核发言人", finish=False)
     archived_mid = run("合成 QA · 已归档发言人", finish=True)
+    match_mid = run("合成 QA · 待授权跨会匹配", finish=False, matching=True) if add_match else None
     for _ in range(100):
         wb.publish_due_transcript_readings()
         response = client.get(f"/live/v2/meetings/{archived_mid}/transcript-reading", headers=owner)
@@ -312,17 +348,26 @@ def seed_fixture(app, credentials, token, speech_token, root, revision):
                "segments": {"review": 5, "archived": 6},
                "eligible_archive_window": {"start_ms": 4000, "end_ms": 8000, "sample_rate": 48000},
                "input": "dev-only synthetic labels / silent or digitally generated tones; not speaker inference"}
+    if match_mid:
+        with wb.store.read_transaction() as db:
+            meeting = wb.store._get(db, "wb_meeting", match_mid)
+        receipt["cases"]["match_query"] = match_mid
+        receipt["segments"]["match_query"] = 7
+        receipt["match_query"] = {"directory": meeting["directory"], "sample_rate": 48000,
+            "same":{"segment_id":"qa-track:microphone-qa-track:match-same","revision":1},
+            "other":{"segment_id":"qa-track:microphone-qa-track:match-other","revision":1}}
     private_write(root / "fixture-receipt.json", json.dumps(receipt, ensure_ascii=False) + "\n")
-    print(json.dumps({"fixture": "ready", "cases": 2, "revision": revision}))
+    print(json.dumps({"fixture": "ready", "cases": len(receipt["cases"]), "revision": revision}))
 
 
 def main():
-    command, state, output, root, revision = arguments(sys.argv[1:])
+    command, state, output, root, revision, add_match = arguments(sys.argv[1:])
     from filelock import FileLock, Timeout
     from live import workbench_cli
 
     vault_token, match_qa = private_vault_handshake(command)
-    restrict_qa_process(state, seed_output=output if command == "fixture" else None)
+    codec_root = output if command == "fixture" else match_codec_directory(root, output, revision) if match_qa else None
+    restrict_qa_process(state, codec_root=codec_root, allow_fixture_conversion=command == "fixture")
     qa_app, speaker_token = configure_app(state, output, vault_token, match_qa=match_qa)
     if command in {"init", "serve"}:
         workbench_cli.main()  # standard DesktopHost init/serve and private stdout contract
@@ -335,7 +380,7 @@ def main():
     try:
         with FileLock(str(database) + ".workbench-runtime.lock", timeout=0):
             app = qa_app(database, {"WORKBENCH_SPEECH_TOKEN": speech_token})
-            seed_fixture(app, credentials, speaker_token, speech_token, root, revision)
+            seed_fixture(app, credentials, speaker_token, speech_token, root, revision, add_match=add_match)
             app.extensions["workbench"].store.close()
     except Timeout:
         fail("stop the isolated app before seeding its fixture")

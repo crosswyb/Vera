@@ -36,14 +36,15 @@ MAX_PROFILES = 30
 
 class ProfileConsent(Contract):
     proof_ref: str = Field(pattern=PROOF)
-    purposes: list[Literal["enroll","match"]] = Field(min_length=1, max_length=2)
+    purposes: list[Literal["enroll","match","match_archived"]] = Field(min_length=1, max_length=2)
     expires_at: int = Field(gt=0)
     match_meetings: list[str] = Field(default_factory=list, max_length=20)
 
     @model_validator(mode="after")
     def scoped(self):
+        comparing = {"match", "match_archived"} & set(self.purposes)
         if (len(set(self.purposes))!=len(self.purposes)
-                or ("match" in self.purposes) != bool(self.match_meetings)
+                or len(comparing) > 1 or bool(comparing) != bool(self.match_meetings)
                 or len(set(self.match_meetings)) != len(self.match_meetings)):
             raise ValueError("matching requires distinct eligible meeting scopes")
         return self
@@ -209,6 +210,8 @@ class SpeakerProfiles:
 
     def enroll(self, actor, item):
         expiry = item.consent.expires_at if item.consent else 0
+        if item.consent and "match_archived" in item.consent.purposes:
+            require(getattr(self.wb, "speaker_match_qa", None), "未开启独立合成会后匹配入口", 409)
         require(item.selected and item.consent and item.expected_attribution_version is not None
                 and item.expected_authorization_version is not None and "enroll" in item.consent.purposes
                 and self.now() < expiry <= self.now() + 365 * DAY, "需要逐人登记保留用途和有效授权", 409)
