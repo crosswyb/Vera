@@ -1,11 +1,22 @@
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, afterAll, expect, it, vi } from 'vitest'
 import { SpeakerReview } from '../components/meeting/SpeakerReview'
 import { ApiError } from '../lib/api'
 import type { LocalApi } from '../components/meeting/LocalMeetingMaterials'
 import type { ReviewItem, ReviewView, Ref } from '../components/meeting/speakerReviewModel'
 import type { TranscriptSegment } from '../lib/types'
 
+// jsdom does not implement native modal presentation; the real top layer is exercised in Chromium.
+const modalPrototype=HTMLDialogElement.prototype
+const originalShow=Object.getOwnPropertyDescriptor(modalPrototype,'showModal'), originalClose=Object.getOwnPropertyDescriptor(modalPrototype,'close')
+beforeAll(()=>{
+  Object.defineProperty(modalPrototype,'showModal',{configurable:true,value:function(this:HTMLDialogElement){this.open=true}})
+  Object.defineProperty(modalPrototype,'close',{configurable:true,value:function(this:HTMLDialogElement){this.open=false}})
+})
+afterAll(()=>{
+  if(originalShow)Object.defineProperty(modalPrototype,'showModal',originalShow);else Reflect.deleteProperty(modalPrototype,'showModal')
+  if(originalClose)Object.defineProperty(modalPrototype,'close',originalClose);else Reflect.deleteProperty(modalPrototype,'close')
+})
 afterEach(cleanup)
 const a = { segment_id: 'a', revision: 1 }
 const b = { segment_id: 'b', revision: 1 }
@@ -269,4 +280,26 @@ it('withdraws a local generation confirmation when the app loses focus',async()=
   fireEvent(window,new Event('blur'))
   expect(screen.queryByRole('button',{name:'确认生成本机实名稿'})).toBeNull()
   expect(api).toHaveBeenCalledTimes(1)
+})
+
+it('searches only mounted plain text, restores the local reading position, and hides immediately on a scope change',async()=>{
+  const two={...namedDoc,blocks:[namedDoc.blocks[0],{kind:'speech',name:'合成乙',time:'00:21',paragraphs:[{ordinal:2,text:'另一条原话'}]}]}
+  const api=vi.fn(async(path:string)=>path.endsWith('/read')?two:readingStatus)
+  const page=render(<SpeakerReadingPreview api={api as LocalApi} route="/meeting/a/named-reading" version={1} current={()=>true}/>)
+  click('在本机阅读实名稿')
+  const dialog=await screen.findByRole('dialog',{name:'本场实名稿阅读窗口'})
+  const body=screen.getByRole('region',{name:'实名稿正文'})
+  body.scrollTop=37
+  const input=screen.getByRole('searchbox',{name:'在实名稿内查找'})
+  fireEvent.change(input,{target:{value:'原话'}})
+  expect(screen.getByText('第 1 / 2 段')).toBeInTheDocument()
+  fireEvent.keyDown(input,{key:'Enter'});expect(screen.getByText('第 2 / 2 段')).toBeInTheDocument()
+  fireEvent.change(input,{target:{value:'没有的词'}});expect(screen.getByText('未找到匹配段落')).toBeInTheDocument()
+  fireEvent.change(input,{target:{value:''}});expect(body.scrollTop).toBe(37)
+  fireEvent.keyDown(dialog,{key:'Escape'});expect(screen.queryByRole('dialog')).toBeNull()
+  click('在本机阅读实名稿');expect((await screen.findByRole('region',{name:'实名稿正文'})).scrollTop).toBe(37)
+  expect(screen.getByRole('searchbox')).toHaveValue('')
+  page.rerender(<SpeakerReadingPreview api={api as LocalApi} route="/meeting/b/named-reading" version={1} current={()=>true}/>)
+  expect(screen.queryByRole('dialog')).toBeNull();expect(screen.queryByText('合成乙')).toBeNull()
+  expect(api.mock.calls.every(([path])=>!path.includes('合成')&&!path.includes('原话'))).toBe(true)
 })

@@ -678,3 +678,15 @@ textarea.mac-field {
   background: var(--panel);
   font-weight: 500;
 }
+
+/* Native top layer, not a wider file card. Keep draft names and search out of URLs. */
+.vera-named-reader {
+  margin: auto; padding: 0; overflow: hidden;
+  width: min(55rem, calc(100vw - 2rem)); max-width: none;
+  height: min(84dvh, 56rem); max-height: calc(100dvh - 1rem);
+  color: var(--text); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 16px; box-shadow: 0 24px 80px #0004;
+}
+.vera-named-reader::backdrop { background: #11172270; }
+.vera-named-reader [data-match] { background: var(--accent-soft); }
+.vera-named-reader [data-active] { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }

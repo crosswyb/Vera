@@ -1,9 +1,8 @@
 import { useLayoutEffect, useRef, useState } from 'react'
+import {SpeakerReadingDialog,type NamedDoc as Doc} from './SpeakerReadingDialog'
 import type { LocalApi } from './LocalMeetingMaterials'
 
 type Props = { api: LocalApi; route: string; version: number; current: () => boolean }
-type Block = { kind:'speech'|'note'|'review'; name?:string; label?:string; time?:string; paragraphs:{ordinal:number;text:string}[] }
-type Doc = {title:string; sha256:string; filename:string; authorization_version:number; blocks:Block[]; notice:string}
 const filenameFormat = /^[a-f0-9]{32}\.html$/
 const button = 'mac-btn-secondary !h-auto min-h-[26px] !px-2.5 py-1 text-xs'
 
@@ -26,9 +25,12 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
   const pending=useRef<AbortController|null>(null)
   const last=useRef<Doc|null>(null)
   const active=useRef(true)
+  const previous=useRef<{sha:string;offset:number}|null>(null), originRoute=useRef('')
+  const trigger=useRef<HTMLButtonElement>(null)
   const generation=useRef(0)
   const scope=useRef(current); scope.current=current
-  function clear(message='') {
+  function clear(message='',keepPosition=false) {
+    if(!keepPosition)previous.current=null;originRoute.current=''
     generation.current++; pending.current?.abort(); pending.current=null; last.current=null
     if(active.current){setLoading(false);setDoc(null);setNotice(message)}
   }
@@ -62,7 +64,7 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
       const document=await api<Doc>(route+'/read',{...opts,method:'POST',body:{filename:r.filename,expected_authorization_version:version}})
       if(!valid())return
       if(!usable(document,r.filename,version))throw Error('invalid reading')
-      last.current=document;setDoc(document)
+      originRoute.current=route;last.current=document;setDoc(document)
     } catch {if(valid())clear('当前无法核对授权或文件，已关闭实名稿。')}
     finally {window.clearTimeout(timeout);if(pending.current===c){pending.current=null;if(active.current)setLoading(false)}}
   }
@@ -72,16 +74,11 @@ export function SpeakerReadingPreview({api,route,version,current}:Props) {
     return ()=>window.clearInterval(timer)
   },[doc,route,version])
   return <div className="space-y-2">
-    {doc && scope.current() ? <article aria-label="本场受管实名阅读稿" className="max-h-80 space-y-2 overflow-y-auto rounded border border-[var(--line)] p-3">
-      <div className="flex flex-wrap items-center justify-between gap-2"><h4 className="font-semibold break-words">{doc.title}</h4>
-        <button className={button} onClick={()=>clear()}>关闭实名稿</button></div>
-      <p className="text-[var(--muted)]">{doc.notice}</p>
-      {doc.blocks.map((b,i)=><section key={i} className="space-y-1">
-        <p className="font-medium">{b.kind==='speech'?(b.name || '未署名'):(b.label || (b.kind==='note'?'文字补充':'待核对'))}
-          {b.time && <span className="ml-2 text-[var(--muted)]">{b.time}</span>}</p>
-        {b.paragraphs.map(p=><p key={p.ordinal} className="whitespace-pre-wrap break-words">{p.text}</p>)}
-      </section>)}
-    </article> : <button className={button} disabled={loading||version<=0} onClick={()=>void read()}>{loading?'正在核对…':'在本机阅读实名稿'}</button>}
+    <button ref={trigger} className={button} disabled={loading||version<=0} onClick={()=>void read()}>{loading?'正在核对…':'在本机阅读实名稿'}</button>
+    {doc&&doc.authorization_version===version&&originRoute.current===route&&scope.current()&&
+      <SpeakerReadingDialog key={doc.sha256} doc={doc} startAt={previous.current?.sha===doc.sha256?previous.current.offset:0}
+        unavailable={()=>clear('当前环境无法安全打开阅读窗口。')}
+        close={offset=>{previous.current={sha:doc.sha256,offset};clear('',true);trigger.current?.focus({preventScroll:true})}}/>}
     {notice&& <p role="status" className="text-[var(--muted)]">{notice}</p>}
   </div>
 }
