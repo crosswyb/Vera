@@ -114,15 +114,19 @@ class SpeakerProfilesTest(unittest.TestCase):
             with self.wb.store.read_transaction() as db:
                 return self.controller.eligible_inventory(db,self.agent,target)
         self.assertEqual(eligible(),[])
+        blank=self.qa.call(self.qa.route+"profile-use")
+        self.assertEqual(blank,{"version":0,"scope":"off","available":False,"may_enable":True})
         gate = self.qa.call(self.qa.route+"profile-use",{"enabled":True,"expected_version":0,
                             "participant_basis_ref":"local-IndependentPresence","expires_at":basis_time+60})
         self.assertFalse(gate["available"])
+        self.assertEqual(self.qa.call(self.qa.route+"profile-use")["scope"],"recorded")
         self.assertEqual([p["sample_id"] for p in eligible()],[row["sample_id"]])
         pause=self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":1,"action":"pause"})
         self.assertEqual(eligible(),[])
         self.qa.call(self.api+"/"+row["profile_id"]+"/control",{"expected_profile_version":pause["version"],"action":"resume"})
         self.assertEqual([p["sample_id"] for p in eligible()],[row["sample_id"]])
         self.controller.now=lambda: basis_time+70
+        self.assertEqual(self.qa.call(self.qa.route+"profile-use")["scope"],"expired")
         self.assertEqual(eligible(),[])
         self.qa.call(self.api)
         self.assertEqual(self.lookup(row)["state"],"cleanup_pending")

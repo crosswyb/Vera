@@ -313,6 +313,20 @@ class SpeakerProfiles:
             self._freeze(db,sid,sample)
             return {"sample_id":sid,"sample_version":sample["version"],"state":sample["state"]}
 
+    def meeting_permission_status(self,actor,mid):
+        with self.wb.store.read_transaction() as db:
+            owner=self.member(db,actor,"owner")
+            meeting=self.speaker._meeting(db,owner,mid,"owner")
+            speaker_grant=self.speaker._grant(db,meeting)
+            current=_get(db,MATCH_SCOPE,mid) or {"version":0,"owner_id":owner["id"]}
+            require(current["owner_id"]==owner["id"],UNAVAILABLE,404)
+            scope = "off"
+            if (current.get("enabled") and speaker_grant.get("enabled")
+                    and current["speaker_grant"]==speaker_grant["version"]):
+                scope = "recorded" if current["expires_at"] > self.now() else "expired"
+            return {"version":current["version"],"scope":scope,"available":False,
+                    "may_enable":bool(meeting["state"]=="active" and speaker_grant.get("enabled"))}
+
     def meeting_permission(self, actor, mid, change):
         with self.wb.store.transaction() as db:
             owner = self.member(db,actor,"owner")
@@ -459,6 +473,11 @@ def register_speaker_profiles(app, speaker, body, native_token):
     def speaker_profile_source_remove(sid):
         local("owner")
         return jsonify(profiles.remove_source(g.member,sid,body(SourceWithdrawal)))
+
+    @app.get("/live/v2/meetings/<mid>/speaker-attribution/profile-use")
+    def speaker_profile_use_status(mid):
+        local("owner")
+        return jsonify(profiles.meeting_permission_status(g.member,mid))
 
     @app.post("/live/v2/meetings/<mid>/speaker-attribution/profile-use")
     def speaker_profile_use(mid):

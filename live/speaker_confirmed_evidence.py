@@ -7,6 +7,7 @@ copies; every response reopens the same SQLite evidence and authorization.
 """
 from hashlib import sha256
 import json
+import re
 import secrets
 import time
 import unicodedata
@@ -308,6 +309,44 @@ class SpeakerConfirmedEvidence:
             del item["_order"]
         return output
 
+    def history_status(self,actor,mid,person_id):
+        with self.wb.store.read_transaction() as db:
+            meeting=self.speaker._meeting(db,actor,mid,"owner")
+            require(self._person(db,actor,meeting["project_id"],person_id),UNAVAILABLE,404)
+            row=_get(db,HISTORY,mid+":"+person_id)
+            require(not row or self._owned(row,actor,meeting["project_id"]),UNAVAILABLE,404)
+            result={"person_id":person_id,"version":row["version"] if row else 0,"scope":"off","expires_at":0}
+            if not row or not row["enabled"]:
+                return result
+            result["expires_at"]=row["expires_at"]
+            if row["expires_at"]<=self.now():
+                return {**result,"scope":"expired"}
+            try:
+                _,grant=self.speaker._owner_grant(db,actor,mid)
+                current={item["reference"]["segment_id"]:item["link_version"]
+                         for item in self._rows(db,actor,meeting,grant,person_id=person_id,history=True)}
+            except LiveError:
+                current={}
+            return {**result,"scope":"allowed" if current==row["allowed"] else "stale"}
+
+    def history_candidate_ids(self,db,actor):
+        scopes = db.execute("""SELECT DISTINCT json_extract(data,'$.meeting_id') FROM records WHERE kind=?
+            AND json_extract(data,'$.owner_id')=? AND json_extract(data,'$.project_id')=?
+            AND json_extract(data,'$.purpose')=? AND json_extract(data,'$.enabled')=1
+            AND json_extract(data,'$.boot')=? AND json_extract(data,'$.expires_at')>?
+            ORDER BY 1 LIMIT 13""",(HISTORY,actor["id"],actor["project_id"],HISTORY_PURPOSE,self.wb.boot_id,self.now())).fetchall()
+        return None if len(scopes)>12 else [row[0] for row in scopes if row[0]]
+
+    def write_link_versions(self,db,actor,meeting,items):
+        for item in items:
+            if item["state"]!="confirmed":
+                continue
+            row=_get(db,LINK,meeting["id"]+":"+item["segment_id"])
+            if row is None:
+                item["evidence_link_version"]=0
+            elif self._owned(row,actor,meeting["project_id"]):
+                item["evidence_link_version"]=row["version"]
+
     def lookup(self, actor, mid, value):
         # No external I/O occurs in this bounded SQLite transaction. Using an
         # immediate transaction serializes projection with concurrent changes.
@@ -360,7 +399,7 @@ def register_speaker_confirmed_evidence(app, speaker, body):
     if not (speaker.experimental and app.config.get("TESTING") and
             app.config.get("WORKBENCH_SPEAKER_ATTRIBUTION_TEST")):
         return
-    service = SpeakerConfirmedEvidence(speaker)
+    service = speaker.wb.speaker_confirmed_evidence = SpeakerConfirmedEvidence(speaker)
     app.extensions["speaker_confirmed_evidence_synthetic"] = service
 
     def respond(handler, contract, path_id):
@@ -374,6 +413,13 @@ def register_speaker_confirmed_evidence(app, speaker, body):
     @app.post("/live/v2/meetings/<mid>/speaker-evidence/unlink")
     def speaker_confirmed_unlink(mid):
         return respond(service.unlink, EvidenceUnlink, mid)
+
+    @app.get("/live/v2/meetings/<mid>/speaker-evidence/history-permission")
+    def speaker_confirmed_history_status(mid):
+        require(request.remote_addr in LOCAL_CLIENTS and g.member["role"]=="owner",UNAVAILABLE,404)
+        person_id=request.args.get("person_id","")
+        require(re.fullmatch(OPAQUE,person_id),UNAVAILABLE,404)
+        return jsonify(service.history_status(g.member,mid,person_id)),200,{"Cache-Control":"no-store"}
 
     @app.post("/live/v2/meetings/<mid>/speaker-evidence/history-permission")
     def speaker_confirmed_history(mid):

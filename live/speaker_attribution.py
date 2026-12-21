@@ -297,7 +297,10 @@ class SpeakerAttribution:
         with self.wb.store.read_transaction() as db:
             meeting = self._meeting(db, actor, mid, "owner")
             grant = self._grant(db, meeting)
-            return self._review_in(db, actor, meeting, grant, review.refs)
+            result = self._review_in(db, actor, meeting, grant, review.refs)
+            if evidence := getattr(self.wb,"speaker_confirmed_evidence",None):
+                evidence.write_link_versions(db,actor,meeting,result["items"])
+            return result
 
     def _review_in(self, db, actor, meeting, grant, refs):
         mid = meeting["id"]

@@ -656,6 +656,11 @@ class AttributionTest(unittest.TestCase):
         appendix=self.call(evidence+"minutes",{"include_confirmed_quotes":True,"refs":[opts]})
         self.assertEqual(appendix["state"],"local_named_quote_appendix")
         self.assertEqual(appendix["quotes"],answer["quotes"])
+        self.assertEqual(self.view(refs[0])["items"][0]["evidence_link_version"],1)
+        self.call(evidence+"unlink",{"segment_id":refs[0]["segment_id"],"expected_link_version":1,"confirmed":True})
+        relinkable=self.view(refs[0])["items"][0]
+        self.assertEqual(relinkable["evidence_link_version"],2)
+        self.assertNotIn("person_id",relinkable)
         self.assertEqual(anonymous.read_bytes(),before)
         self.assertEqual(self.call(self.base+"/files/transcript"),original)
         deleted=self.client.delete(self.base,json={"confirmation":self.mid},headers=self.owner)

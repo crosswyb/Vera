@@ -462,7 +462,8 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/ask")
     def workbench_global_ask():
-        return jsonify(ask.ask(g.member, None, body(AskRequest), any_scope=True))
+        return jsonify(ask.ask(g.member, None, body(AskRequest), any_scope=True,
+                               speaker_read_allowed=request.remote_addr in LOCAL_CLIENTS))
 
     @app.post("/live/v2/meetings/<mid>/ask/session")
     def workbench_start_ask(mid):
@@ -481,7 +482,8 @@ def register_workbench(app, store):
 
     @app.post("/live/v2/meetings/<mid>/ask")
     def workbench_ask(mid):
-        return jsonify(ask.ask(g.member, mid, body(AskRequest)))
+        return jsonify(ask.ask(g.member, mid, body(AskRequest),
+                               speaker_read_allowed=request.remote_addr in LOCAL_CLIENTS))
 
     @app.post("/live/v2/meetings/<mid>/memory-feedback")
     def workbench_memory_feedback(mid):

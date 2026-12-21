@@ -135,7 +135,10 @@ class ConfirmedSpeakerEvidenceTest(unittest.TestCase):
     def test_enrolled_voice_profile_and_ordinary_member_cannot_read_history(self):
         refs, _, _ = self.qa._archived_named_fixture()
         historical = self.qa.mid
+        current = self.qa.view(refs[0])
         enrollment = {"entries": [{"meeting_id": historical, "reference": refs[0], "selected": True,
+                      "expected_authorization_version": current["authorization_version"],
+                      "expected_attribution_version": current["items"][0]["attribution_version"],
                       "consent": {"purposes": ["enroll"], "proof_ref": "local-SyntheticConsent2026",
                                   "expires_at": int(time.time())+300}}]}
         profile_id = self.qa.call("/live/v2/speaker-profiles/enroll", enrollment)["results"][0]["profile_id"]

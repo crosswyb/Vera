@@ -26,6 +26,7 @@ from live.memory_preferences import folded
 from live.model_budget import ModelBudget
 from live.model_transport import ModelHTTPError, ModelRequestError
 from live.output_validation import OutputValidationError, failure_details, failure_message
+from live.speaker_ask_guard import local_speaker_answer, parse_person_ask
 from live.store import LiveError, require
 from live.workbench_contracts import Contract, SourceRef
 from live.workbench_runtime import OutcomeUnknown, TextModel
@@ -168,6 +169,7 @@ class AskTurn:
     memory_anchors: dict = field(default_factory=dict)
     artifact_selection: dict | None = None
     artifact_ids: list = field(default_factory=list)
+    private_speaker_read: bool = False
 
 
 @dataclass
@@ -403,6 +405,10 @@ class MeetingAsk:
         turn = AskTurn(saved["question"], id=saved["turn_id"], state=saved["status"], scope=saved["meeting_id"],
                        scope_explicit=saved.get("scope_explicit", False))
         turn.shown = True
+        if saved.get("private_speaker_read"):
+            turn.private_speaker_read = True
+            turn.answer = "本机人物原话没有写入通用问答历史。请在当前授权下重新核对。"
+            return turn
         if turn.state == "forgotten":
             turn.answer = "这条回答的会议依据已删除或修订。"
             return turn
@@ -452,17 +458,21 @@ class MeetingAsk:
             return
         sequence = saved.get("sequence", 0) + 1
         self.store._put(db, TURN_KIND, key, {
-            "turn_id": turn.id, "sequence": sequence, "status": turn.state, "question": turn.question,
+            "turn_id": turn.id, "sequence": sequence, "status": turn.state,
+            "question": "本机人物原话（未联网）" if turn.private_speaker_read else turn.question,
+            **({"private_speaker_read": True} if turn.private_speaker_read else {}),
             "meeting_id": turn.scope, "scope_explicit": turn.scope_explicit,
-            "source": turn.source, "topic": turn.topic, "answer": "" if turn.artifact_selection else turn.answer,
+            "source": turn.source, "topic": turn.topic,
+            "answer": "" if turn.artifact_selection or turn.private_speaker_read else turn.answer,
             **({"artifact_receipt": self._artifact_receipt(turn.artifact_selection),
                 "artifact_ids": turn.artifact_ids} if turn.artifact_selection else {}),
-            **({"answer_literals": turn.answer_literals} if turn.answer_literals else {}),
+            **({"answer_literals": turn.answer_literals} if turn.answer_literals and not turn.private_speaker_read else {}),
             "citations": turn.citations, "coverage": turn.coverage, "uncertainty": turn.uncertainty,
             "recipient": turn.recipient, "provenance": list(turn.provenance.values()),
             "authorized_sources": turn.authorized_sources, "project": saved["project"],
         })
-        saved.update(sequence=sequence, updated_at=time.time(), title=saved.get("title") or turn.question[:60])
+        title = "本机人物原话" if turn.private_speaker_read else turn.question[:60]
+        saved.update(sequence=sequence, updated_at=time.time(), title=saved.get("title") or title)
         self.store._put(db, SESSION_KIND, session.id, saved)
 
     def clear_session(self, principal, mid, sid, *, any_scope=False):
@@ -648,9 +658,39 @@ class MeetingAsk:
         session.turns[turn.id] = turn
         if len(session.turns) > MAX_TURNS:
             del session.turns[next(iter(session.turns))]
-        return turn, recent if recent and recent.shown else None
+        return turn, recent if recent and recent.shown and not recent.private_speaker_read else None
 
-    def ask(self, principal, mid, value, *, any_scope=False):
+    def _speaker_project_enabled(self,principal):
+        if not getattr(self.wb,"speaker_confirmed_evidence",None):
+            return False
+        with self.store.read_transaction() as db:
+            self.store._acl(db,principal,principal["project_id"],{"owner"})
+            project=self.store._get(db,"project",principal["project_id"])
+            return bool(project and project.get("data_scope")=="synthetic")
+
+    def _private_speaker_response(self,principal,session,turn,intent,*,read_allowed):
+        with self.lock,self.store.transaction() as db:
+            self._check_active(db,principal,session,turn)
+            service = self.wb.speaker_confirmed_evidence
+            # This path never opens a provider or generic historical search.
+            answer,literals=local_speaker_answer(db,service,principal,
+                turn.scope or (None if turn.scope_explicit else session.origin),intent,read_allowed=read_allowed)
+            turn.private_speaker_read = True
+            turn.state,turn.answer,turn.answer_literals="local",answer,literals
+            turn.source=turn.topic=turn.recipient=""
+            turn.citations,turn.coverage,turn.dependencies,turn.context,turn.source_ids=[],[],[],[],[]
+            turn.authorized_sources,turn.provenance={},{}
+            turn.pending_sources.clear()
+            self._save_turn(db,principal,session,turn)
+            response = self._response(turn)
+            # A previous local read must not become generic context, or later
+            # restore an old name/quote after revocation.
+            turn.answer,turn.answer_literals="",None
+            turn.question="本机人物原话（未联网）"
+            return response
+
+    def ask(self, principal, mid, value, *, any_scope=False, speaker_read_allowed=False):
+        speaker_intent = None
         with self.settings.lock, self.lock:
             session = self._session(principal, mid, value.session_id, any_scope=any_scope)
             if not any_scope:
@@ -659,12 +699,15 @@ class MeetingAsk:
             if value.question is not None:
                 require(any_scope or not any((value.model_profile_id, value.model_profile_version, value.reasoning_effort)),
                         "请从 Vera 会话选择模型", 400)
-                if any_scope:
+                if self._speaker_project_enabled(principal):
+                    recent = next(reversed(session.turns.values()), None)
+                    speaker_intent = parse_person_ask(value.question,previous_private=bool(recent and recent.private_speaker_read))
+                if any_scope and speaker_intent is None:
                     probe = AskTurn(value.question, model_choice=(value.model_profile_id, value.model_profile_version,
                                                                  value.reasoning_effort))
                     probe.model_config = self._selected_config(probe)
                 turn, previous = self._start(session, value)
-                if any_scope:
+                if any_scope and speaker_intent is None:
                     turn.model_config = probe.model_config
             else:
                 turn = session.turns.get(value.turn_id)
@@ -704,6 +747,13 @@ class MeetingAsk:
             return self._display(principal, session, turn)
         anchors = [ref.model_dump() for ref in value.source_refs]
         try:
+            # Older in-memory choose/approve continuations also re-enter this
+            # guard before they can dispatch a model or generic retrieval.
+            if speaker_intent is None and value.question is None and self._speaker_project_enabled(principal):
+                speaker_intent = parse_person_ask(turn.question)
+            if speaker_intent is not None:
+                return self._private_speaker_response(principal,session,turn,speaker_intent,
+                                                      read_allowed=speaker_read_allowed)
             if value.approval_id or value.use_available:
                 if not turn.citations:
                     return self._local(principal, session, turn, "没有已授权的会议可用于回答本轮问题。")
