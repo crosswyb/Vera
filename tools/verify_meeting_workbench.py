@@ -45,6 +45,9 @@ def main():
     if args.native:
         commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
                          ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
+                         ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
+                         ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",
+                                                            sys.executable, str(ROOT)]),
                          ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
                          ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
                          ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])
@@ -62,7 +65,8 @@ def main():
               "product_acceptance_status": "not_run", "checks": checks,
               "not_covered": ["100-case frozen semantic evaluation", "20-question / 40-claim evidence evaluation",
                               "60-minute audio and sleep/device recovery", "human meeting value acceptance",
-                              "clean second-machine installation and distribution", "Tencent bidirectional voice"]}
+                              "clean second-machine installation and distribution", "Tencent bidirectional voice",
+                              "speaker-memory human accuracy, minimum hardware and signed Keychain migration"]}
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["engineering_status"] == "passed" else 1
