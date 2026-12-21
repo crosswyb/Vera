@@ -323,6 +323,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     #if VERA_SPEAKER_QA && VERA_SPEAKER_WORKER_LAB
     private var syntheticSpeakerCaptureRunning = false
     #endif
+    #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+    private var speakerQAVaultToken: String?
+    private var speakerQAVaultTask: Task<Void,Never>?
+    #endif
 
     init(speakerQA: SpeakerQAWorkspace? = nil) {
         self.speakerQA = speakerQA
@@ -1020,6 +1024,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         process.environment = backendEnvironment
         process.arguments = ["serve"] + arguments() + ["--port", "0", "--desktop", "--audio"]
         process.standardInput = FileHandle.nullDevice
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+        let vaultInput: Pipe? = speakerQA == nil ? nil : Pipe()
+        if let vaultInput {
+            var random = SystemRandomNumberGenerator()
+            speakerQAVaultToken = Data((0..<32).map { _ in UInt8.random(in:.min ... .max,using:&random) })
+                .base64EncodedString().replacingOccurrences(of:"+",with:"-")
+                .replacingOccurrences(of:"/",with:"_").replacingOccurrences(of:"=",with:"")
+            process.standardInput = vaultInput
+        }
+        #endif
         process.standardOutput = output
         process.standardError = diagnostic
         backend = process
@@ -1030,6 +1044,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             readyWaiter = continuation
             do {
                 try process.run()
+                #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+                if let vaultInput, let token = speakerQAVaultToken {
+                    do {
+                        try vaultInput.fileHandleForWriting.write(contentsOf:Data((token + "\n").utf8))
+                        try vaultInput.fileHandleForWriting.close()
+                    } catch {
+                        try? vaultInput.fileHandleForWriting.close()
+                        speakerQAVaultToken = nil
+                        process.terminate()
+                        throw error
+                    }
+                }
+                #endif
                 LineReader(diagnostic.fileHandleForReading).start(line: { [weak self, weak process] data in
                     let line = String(data: data, encoding: .utf8) ?? ""
                     if let kind = Self.parseDiagnosticFailureKind(line) {
@@ -1184,6 +1211,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+        speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
+        speakerQAVaultToken = nil
+        #endif
         if process.terminationStatus == Self.privateStateExitStatus {
             rejectPrivateState()
             completeReady(DesktopError(message: Self.privateStateError))
@@ -1429,6 +1460,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         startupView.removeFromSuperview()
         publishNativeState()
         startUpdateChecks()
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+        if let qa = speakerQA, let token = speakerQAVaultToken, speakerQAVaultTask == nil,
+           let vault = try? SpeakerQAVaultCoordinator(workspace:qa.root,output:qa.output,port:port,agent:agentToken,token:token) {
+            speakerQAVaultTask = Task { await vault.serve() }
+        }
+        #endif
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
@@ -3602,6 +3639,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB
+        speakerQAVaultTask?.cancel(); speakerQAVaultTask = nil
+        speakerQAVaultToken = nil
+        #endif
         relistenTimer?.invalidate()
         interruptRelisten()
         workbenchConnectionTimeout?.cancel()

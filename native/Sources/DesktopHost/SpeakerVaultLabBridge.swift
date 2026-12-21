@@ -19,9 +19,11 @@ final class SpeakerVaultLabBridge {
         let sealedSource: String
         let recordingID: String?
         let representation: SpeakerTrackArchiveReceipt?
+        let archiveDirectory: String?
         private enum CodingKeys: String, CodingKey {
             case meetingID = "meeting_id", segmentID = "segment_id", sourceRange = "source_range"
             case sealedSource = "sealed_source", recordingID = "recording_id", revision, scope, grant, representation
+            case archiveDirectory = "archive_directory"
         }
 
         var valid: Bool {
@@ -41,12 +43,33 @@ final class SpeakerVaultLabBridge {
         let purpose: Purpose
         let lease: String
         let source: Source?
+        let physicalVersion: UInt64?
         private enum CodingKeys: String, CodingKey {
             case sampleID = "sample_id", profileID = "profile_id", sampleVersion = "sample_version", purpose, lease, source
+            case physicalVersion = "physical_version"
+        }
+    }
+    struct Pending: Decodable, Hashable {
+        let sampleID: String
+        let profileID: String
+        let sampleVersion: UInt64
+        let purpose: Purpose
+        let physicalVersion: UInt64?
+        private enum CodingKeys: String, CodingKey {
+            case sampleID = "sample_id", profileID = "profile_id", sampleVersion = "sample_version", purpose
+            case physicalVersion = "physical_version"
+        }
+    }
+    struct Queue: Decodable {
+        let projectID: String
+        let ownerID: String
+        let items: [Pending]
+        private enum CodingKeys: String, CodingKey {
+            case projectID = "project_id", ownerID = "owner_id", items
         }
     }
     enum Purpose: String, Codable { case store, remove }
-    enum Outcome: String, Encodable { case prepared, activated, removed, unavailable }
+    enum Outcome: String, Encodable { case prepared, activated, removed, unavailable, unallocated }
     struct Receipt: Decodable {
         let state: String
         let sampleVersion: UInt64
@@ -98,17 +121,16 @@ final class SpeakerVaultLabBridge {
         return uuid
     }
 
-    private func request<T:Encodable,R:Decodable>(_ input:T, sample:String,path:String) async throws -> R {
-        _ = try Self.opaqueID(sample)
-        let url = URL(string:"http://127.0.0.1:\(port)/internal/live/v2/speaker-profiles/samples/\(sample)/\(path)")!
+    private func request<R:Decodable>(_ path:String, body:Data? = nil) async throws -> R {
+        let url = URL(string:"http://127.0.0.1:\(port)/internal/live/v2/speaker-profiles/\(path)")!
         var request = URLRequest(url:url)
-        request.httpMethod = "POST"
         request.setValue("Bearer " + agent,forHTTPHeaderField:"Authorization")
         request.setValue(token,forHTTPHeaderField:"X-Vera-Speaker-Vault-Token")
-        request.setValue("application/json",forHTTPHeaderField:"Content-Type")
-        let encoder = JSONEncoder()
-        encoder.keyEncodingStrategy = .convertToSnakeCase
-        request.httpBody = try encoder.encode(input)
+        if let body {
+            request.httpMethod = "POST"
+            request.setValue("application/json",forHTTPHeaderField:"Content-Type")
+            request.httpBody = body
+        }
         let (bytes,response) = try await session.bytes(for:request)
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw Failure.invalid }
         guard status == 200 else { throw Failure.http(status) }
@@ -121,6 +143,24 @@ final class SpeakerVaultLabBridge {
         return try decoder.decode(R.self,from:data)
     }
 
+    private func request<T:Encodable,R:Decodable>(_ input:T, sample:String,path:String) async throws -> R {
+        _ = try Self.opaqueID(sample)
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return try await request("samples/\(sample)/\(path)",body:encoder.encode(input))
+    }
+
+    func pending() async throws -> Queue {
+        let queue:Queue = try await request("pending")
+        guard (1...128).contains(queue.projectID.utf8.count), (1...128).contains(queue.ownerID.utf8.count),
+              queue.items.count <= 20, Set(queue.items).count == queue.items.count else { throw Failure.invalid }
+        for item in queue.items {
+            _ = try Self.opaqueID(item.sampleID)
+            _ = try Self.opaqueID(item.profileID)
+            guard item.sampleVersion > 0 else { throw Failure.invalid }
+        }
+        return queue
+    }
     func claim(sample:String,profile:String,version:UInt64,purpose:Purpose) async throws -> Lease {
         let response:Lease = try await request(Request(sampleVersion:version,purpose:purpose),sample:sample,path:"claim")
         guard response.sampleID == sample, response.profileID == profile, response.sampleVersion == version,
@@ -142,21 +182,36 @@ final class SpeakerVaultLabBridge {
                selected: (SpeakerSelectedEmbeddingLab.ApprovedSource,URL)? = nil) async throws -> String {
         let localDeadline = ContinuousClock.now + .seconds(55)
         let lease = try await claim(sample:sample,profile:profile,version:version,purpose:.store)
-        let sampleRef = try SpeakerSampleVersion(scope:scope,profile:Self.opaqueID(profile),source:Self.opaqueID(sample),
-                                                 modelGeneration:model,version:version)
+        return try await storeClaimed(lease,scope:scope,model:model,root:root,keys:keys,create:create,verify:verify,
+                                      deadline:localDeadline,selected:selected)
+    }
+
+    func storeClaimed(_ lease:Lease, scope:SpeakerVaultScope,model:UUID,root:URL,keys:any SpeakerMasterKeyProvider,
+                      create:Bool,verify:Bool,deadline:ContinuousClock.Instant,
+                      selected:(SpeakerSelectedEmbeddingLab.ApprovedSource,URL)?,
+                      recoverPublished:Bool = false) async throws -> String {
+        guard lease.purpose == .store else { throw Failure.invalid }
+        let sampleRef = try SpeakerSampleVersion(scope:scope,profile:Self.opaqueID(lease.profileID),
+                                                source:Self.opaqueID(lease.sampleID),modelGeneration:model,
+                                                version:lease.sampleVersion)
         if let (source,_) = selected {
             guard let declared = lease.source, SpeakerSelectedEmbeddingLab.compatible(declared,with:source,for:sampleRef)
             else { throw Failure.inactive }
         }
         var localActive = false
         let vault = try SpeakerVault(parent:root,scope:scope,mode:create ? .create : .use,
-                                     keys:keys,ownerSessionActive:{ !localActive && ContinuousClock.now < localDeadline }) { ref,use in
+                                     keys:keys,ownerSessionActive:{ !Task.isCancelled && !localActive && ContinuousClock.now < deadline }) { ref,use in
             ref == sampleRef && use == .stage && !localActive
         }
         if verify {
             try vault.verifyPublishedStage(sampleRef)
+        } else if recoverPublished, try vault.hasPublishedStage(sampleRef) {
+            // Publish succeeded but its wire receipt was interrupted. The
+            // same valid, authorized version may be acknowledged without rewriting.
         } else if let (source,graphs) = selected {
-            try SpeakerSelectedEmbeddingLab.withSealedTemplate(for:source,graphs:graphs,current:{ !localActive && ContinuousClock.now < localDeadline }) {
+            try SpeakerSelectedEmbeddingLab.withSealedTemplate(for:source,graphs:graphs,current:{
+                !Task.isCancelled && !localActive && ContinuousClock.now < deadline
+            }) {
                 try vault.stage($0,as:sampleRef)
             }
         } else {
