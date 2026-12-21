@@ -587,6 +587,8 @@ def register_workbench(app, store):
             payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
             if app.extensions.get("speaker_confirmed_evidence_synthetic"):
                 payload["capabilities"]["speaker_confirmed_evidence_review"] = True
+            if (comparison := app.extensions.get("speaker_match_qa")) and comparison.can_review(g.member, mid):
+                payload["capabilities"]["speaker_match_review"] = True
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "snapshot", mid)
         if request.headers.get("If-None-Match") == etag_before:

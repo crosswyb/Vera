@@ -202,6 +202,10 @@ class SpeakerAttribution:
             from live.speaker_confirmed_evidence import retire_meeting_confirmed_links
             from live.speaker_subject_binding import remove_meeting_bindings
             retire_meeting_confirmed_links(db, self.wb, mid, meeting["project_id"])
+            if getattr(self.wb, "speaker_match_qa", None):
+                from live.speaker_match_qa import remove_match_qa_meeting
+
+                remove_match_qa_meeting(db, mid, meeting["project_id"])
             remove_meeting_bindings(db, meeting["project_id"], mid)
             _delete_ranges(db, meeting["project_id"], mid)
             grant = {"project_id": meeting["project_id"], "version": old["version"] + 1, "enabled": change.enabled,
@@ -597,7 +601,12 @@ def register_speaker_attribution(app, wb, body):
         service, managed_root=app.config.get("WORKBENCH_SPEAKER_READING_ROOT"),
         backup_root=app.config.get("WORKBENCH_SPEAKER_BACKUP_ROOT"),
         authority_root=app.config.get("WORKBENCH_SPEAKER_AUTHORITY_ROOT"))
-    profiles = register_speaker_profiles(app, service, body, app.config.get("WORKBENCH_SPEAKER_VAULT_TEST_TOKEN",""))
+    vault_token = app.config.get("WORKBENCH_SPEAKER_VAULT_TEST_TOKEN", "")
+    profiles = register_speaker_profiles(app, service, body, vault_token)
+    if app.config.get("WORKBENCH_SPEAKER_MATCH_QA_TEST"):
+        from live.speaker_match_qa import register_speaker_match_qa
+
+        register_speaker_match_qa(app, profiles, body, vault_token)
     register_speaker_confirmed_evidence(app, service, body)
     from live.speaker_view_status import register_speaker_view_status
 

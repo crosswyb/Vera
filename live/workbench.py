@@ -803,6 +803,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if profiles := getattr(self, "speaker_profiles", None):
                     profiles.delete_meeting(db, mid, m["project_id"])
                 remove_meeting_bindings(db, m["project_id"], mid)
+                if getattr(self, "speaker_match_qa", None):
+                    from live.speaker_match_qa import remove_match_qa_meeting
+
+                    remove_match_qa_meeting(db, mid, m["project_id"])
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
