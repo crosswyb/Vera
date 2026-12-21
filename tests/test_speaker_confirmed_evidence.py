@@ -17,7 +17,7 @@ def _with_evidence(app, wb, body):
     # setup rather than mocking permissions, source lookup or labels.
     register_speaker_attribution(app, wb, body)
     speaker = app.extensions.get("speaker_attribution_synthetic")
-    if speaker:
+    if speaker and "speaker_confirmed_evidence_synthetic" not in app.extensions:
         register_speaker_confirmed_evidence(app, speaker, body)
 
 
