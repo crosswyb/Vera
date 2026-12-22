@@ -180,6 +180,26 @@ class AudioArchiveIntegrationTest(unittest.TestCase):
         self.assertIn('(' + primary.name + ')', self.index())
         self.assertIsNone(self.wb.next_audio_archive())
 
+    def test_old_interrupted_archive_cannot_adopt_an_unverified_source(self):
+        from live.recording_archive import audio_file_identity
+        capture = self.begin_capture()
+        capture.write_bytes(b"synthetic original")
+        job = self.finish_capture()
+        with patch("live.recording_archive.encode_caf", side_effect=lambda src, dst: dst.write_bytes(b"archive")):
+            with patch.object(Path, "unlink", side_effect=SystemExit), self.assertRaises(SystemExit):
+                self.wb.archive_recording(*job)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            row = m["recordings"][0]
+            self.assertEqual(row["archive_state"], "cleanup")
+            row.pop("closed_identity")
+            self.assertIsNone(audio_file_identity(m, row, self.wb.writer.root))
+            self.wb._save(db, m)
+        self.wb.archive_recording(*job)
+        m = self.meeting()
+        self.assertIsNone(audio_file_identity(m, m["recordings"][0], self.wb.writer.root))
+        self.assertTrue(capture.exists())
+
     def test_conflicting_m4a_is_untouched_and_owner_can_retry_after_moving_it(self):
         capture = self.begin_capture()
         capture.write_bytes(b'original awaiting archive')

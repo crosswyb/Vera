@@ -35,6 +35,9 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
                 or path.is_symlink() or not path.is_file()):
             return None
         current = identity(path)
+        stage = record.get("archive_stage")
+        if stage and (not record.get("closed_identity") or stage.get("source") != record["closed_identity"]):
+            return None
         representation = (record.get("verified_track_archive") or {}).get("representation") or {}
         expected = record.get("identity") or record.get("archive_identity") or representation.get("identity")
         if not expected and (path.suffix.lower() == ".caf" or record.get("source") == "file"):
@@ -262,6 +265,11 @@ class RecordingArchive:
                 primary = self.writer_for(m).path(r['path'])
                 require(identity(primary) == r['archive_identity'], 'M4A 文件在归档期间已变化', 409)
                 raw = self.writer_for(m).path(r['raw_path'])
+                # A pre-upgrade crash may have published an unsealed conversion.
+                # Keep its original and never turn it into a trusted playback source.
+                if not r.get('closed_identity') or r['closed_identity'] != r['archive_stage'].get('source'):
+                    r['unverified_source'] = True
+                    r['keep_original_caf'] = True
                 defer_for_merge = (
                     not r['keep_original_caf']
                     and (m.get('merged_audio') or {}).get('state') in {'pending', 'merging'}

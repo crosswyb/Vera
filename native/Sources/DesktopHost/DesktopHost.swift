@@ -2550,7 +2550,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if let body { request.httpMethod = "POST"; request.httpBody = body; request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let method { request.httpMethod = method }
-        let transport = path.hasSuffix("/audio-import/resume") ? resumeSession : session
+        // Older imported files can require a whole-file digest before playback.
+        let verifiesAudio = path.hasSuffix("/audio-import/resume") || (owner && path.contains("/transcript/") && body == nil)
+        let transport = verifiesAudio ? resumeSession : session
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw DesktopError(message: "会议服务响应无效。") }
         guard (200...299).contains(http.statusCode) else {
