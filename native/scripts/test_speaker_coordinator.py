@@ -99,9 +99,13 @@ class Fixture(BaseHTTPRequestHandler):
             reply = dict(accepted=data["segment_id"] != "rejected")
         elif url.path.endswith("/live-config"):
             state["config_started"] = True
+            if "allocate_session=1" in url.query:
+                (state["root"] / "allocation-started").touch()
             time.sleep(.5)
             reply = dict(enabled=True, live_session_id="ls_1_0123456789ab", match_enabled=True,
                          project_id="p", owner_id="o", active_samples=[], match_snapshot_digest="fixture")
+            if "allocate_session=1" in url.query:
+                reply["live_session_id"] = "provisional" if "invalid" in url.query else "ls_5_0123456789ab"
         elif url.path.endswith("/live-boundary"):
             state["closed"].append(data["live_session_id"])
             reply = dict(accepted=True)
@@ -240,7 +244,7 @@ def check_live(folder):
     root = folder / "live"
     root.mkdir()
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
-        state = service.state = dict(calls=[], http_ok=False, config_started=False, closed=[], identity=[])
+        state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
         threading.Thread(target=service.serve_forever, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root))
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--live"],
@@ -253,7 +257,7 @@ def check_live(folder):
             assert [c["revision"] for c in commands if c["segment_id"] == "aba"] == [1, 2, 3]
             assert sorted((d["segment_id"], d["revision"]) for d in state["calls"]) == [
                 ("aba", 3), ("delayed", 1), ("rejected", 1)], state
-            assert set(state["closed"]) >= {"ls_1_0123456789ab", "ls_2_0123456789ab"}, state
+            assert set(state["closed"]) >= {"ls_1_0123456789ab", "ls_2_0123456789ab", "ls_5_0123456789ab"}, state
             print("Reordered, malformed, duplicate, missing and old requests, ABA and HTTP drain PASS", flush=True)
         finally:
             service.shutdown()

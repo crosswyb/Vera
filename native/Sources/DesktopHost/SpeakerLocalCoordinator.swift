@@ -504,6 +504,7 @@ actor SpeakerLocalCoordinator {
     private var liveMeetingID: String?
     private var liveEpoch: String?
     private var liveSessionID: String?
+    private var allocationGeneration: UInt64 = 0
     private var liveSessionState: LiveSessionState = .inactive
     private var liveWorkers: [AudioSourceKind: LiveTrackWorker] = [:]
     private var liveTemplatesCache: [String: [[Float]]] = [:]
@@ -1221,7 +1222,8 @@ actor SpeakerLocalCoordinator {
 
     /// Registration already authorized this ID. This operation performs no HTTP or keychain I/O.
     func adoptLiveSession(meetingID: String, epoch: String, sessionID: String) {
-        guard !stopped, !Task.isCancelled, !sessionID.isEmpty, sessionID != liveSessionID else { return }
+        guard !stopped, !Task.isCancelled, AudioCore.isValidSpeakerSessionID(sessionID),
+              sessionID != liveSessionID else { return }
         stopLiveSession()
         liveMeetingID = meetingID
         liveEpoch = epoch
@@ -1233,14 +1235,20 @@ actor SpeakerLocalCoordinator {
 
     /// Only a mid-recording opt-in needs a new grant. The helper must then attest its actual frame floors.
     func enableDuringCapture(meetingID: String, epoch: String) async -> String? {
-        guard !stopped, !Task.isCancelled, await SpeakerModelManager.shared.isInstalled(), workerAvailable() else {
+        guard !stopped, !Task.isCancelled, workerAvailable() else { return nil }
+        allocationGeneration &+= 1
+        let generation = allocationGeneration
+        guard await SpeakerModelManager.shared.isInstalled(), !Task.isCancelled,
+              !stopped, generation == allocationGeneration else {
             return nil
         }
         let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?allocate_session=1&capture_epoch=\(epoch)"
         guard let config = try? await apiJSON(path), config["enabled"] as? Bool == true,
-              let sid = config["live_session_id"] as? String, !sid.isEmpty else { return nil }
-        guard !Task.isCancelled, !stopped else {
-            Task { await closeGrant(meetingID: meetingID, epoch: epoch, sessionID: sid) }
+              let sid = config["live_session_id"] as? String, AudioCore.isValidSpeakerSessionID(sid) else { return nil }
+        guard !Task.isCancelled, !stopped, generation == allocationGeneration else {
+            if sid != liveSessionID {
+                Task { await closeGrant(meetingID: meetingID, epoch: epoch, sessionID: sid) }
+            }
             return nil
         }
         adoptLiveSession(meetingID: meetingID, epoch: epoch, sessionID: sid)
@@ -1554,6 +1562,7 @@ actor SpeakerLocalCoordinator {
     }
 
     private func clearLiveSession() {
+        allocationGeneration &+= 1
         templateTask?.cancel()
         templateTask = nil
         templateGeneration &+= 1
