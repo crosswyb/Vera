@@ -3804,7 +3804,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard registration["capture_epoch"] as? String == epoch,
               let config = registration["speaker_live"] as? [String: Any], config["enabled"] as? Bool == true,
               let sid = config["live_session_id"] as? String,
-              sid.range(of: #"\Als_[1-9][0-9]{0,18}_[0-9a-f]{12}\z"#, options: .regularExpression) != nil else { return nil }
+              AudioCore.isValidSpeakerSessionID(sid) else { return nil }
         return sid
     }
 

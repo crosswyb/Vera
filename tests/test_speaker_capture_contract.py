@@ -143,6 +143,25 @@ class SpeakerCaptureContractTest(unittest.TestCase):
         self.assertEqual(analyze().status_code, 409)
         self.assertEqual(analyze(include_history=True, expected_consent_token=fresh["consent_token"]).status_code, 409)
 
+    def test_drain_cannot_overwrite_completed_offline_overlap(self):
+        live = self.register().get_json()["speaker_live"]["live_session_id"]
+        sid = self.final()["canonical_segment_id"]
+        self.close_track()
+        job = self.client.post(self.local + "/analyze", headers=self.owner, json={}).get_json()["analysis"]
+        url = "/internal/live/v2/speaker-local/analyze/" + job["job_id"]
+        claim = self.client.post(url + "/claim", headers=self.native, json={}).get_json()
+        response = self.client.post(url + "/complete", headers=self.native, json={
+            "ok": True, "claim_token": claim["claim_token"],
+            "segments": [dict(segment_id=sid, source="microphone", epoch="ep1", quality="overlap")],
+        })
+        self.assertEqual(response.status_code, 200)
+        before = self.fx._record(self.mid)["segments"][sid]
+        self.assertFalse(self.fx._speaker_view(self.mid)["segments"][sid]["can_enroll"])
+        self.fx.clock += 0.75
+        self.assertFalse(self.fx._classify(self.mid, live, sid, quality="speech", group="g1"))
+        self.assertEqual(self.fx._record(self.mid)["segments"][sid], before)
+        self.assertFalse(self.fx._speaker_view(self.mid)["segments"][sid]["can_enroll"])
+
     def test_late_offline_result_cannot_drop_newer_live_overlap_or_history(self):
         live = self.register().get_json()["speaker_live"]["live_session_id"]
         sid = self.final()["canonical_segment_id"]

@@ -2630,6 +2630,7 @@ class SpeakerLocalService:
                 if row.group:
                     ns_group = raw_to_namespaced.setdefault(row.group, f"A_{next_gen}_{row.group}")
                 merged_seg_map[row.segment_id] = {
+                    "analysis_gen": next_gen,
                     "quality": row.quality,
                     "group": ns_group,
                     "voiced_ms": row.voiced_ms,
@@ -2966,8 +2967,12 @@ class SpeakerLocalService:
             segs_by_id = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
             self._reconcile_segment_basis(mstate, segs_by_id)
 
-            # Never let a late unresolved result downgrade an existing speech/overlap for the exact same audio window (G1 / Blind Spot 4).
             existing = (mstate.get("segments") or {}).get(req.segment_id)
+            # Reconciliation above removed stale windows. For a matching window,
+            # completed offline analysis supersedes all pending live results.
+            if existing and existing.get("analysis_gen") is not None:
+                return {"accepted": False}
+            # Never downgrade a real-time classification when retrying a missing result.
             if (
                 existing
                 and existing.get("quality") in {"speech", "overlap"}

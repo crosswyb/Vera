@@ -87,6 +87,22 @@ private extension SpeakerLocalCoordinator {
         await drain.value
         stopLiveSession(sessionID: third)
         precondition(liveSessionID == next && pendingLiveSegments.isEmpty)
+        let oldRequest = Task { await enableDuringCapture(meetingID: "m", epoch: "lagging") }
+        let marker = outputRoot.appendingPathComponent("allocation-started")
+        for _ in 0..<200 where !FileManager.default.fileExists(atPath: marker.path) {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        precondition(FileManager.default.fileExists(atPath: marker.path))
+        let newer = "ls_6_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "new", sessionID: newer)
+        let late = await oldRequest.value
+        let invalid = await enableDuringCapture(meetingID: "m", epoch: "invalid")
+        adoptLiveSession(meetingID: "m", epoch: "invalid", sessionID: "provisional")
+        if late != nil || invalid != nil || liveSessionID != newer {
+            print("Late allocation, invalid grant or provisional ID displaced a new session")
+            exit(1)
+        }
+        stopLiveSession(sessionID: newer)
         stopLiveSession(sessionID: next)
         print("New-session preemption, partial tracks and stale-stop rejection PASS")
     }
