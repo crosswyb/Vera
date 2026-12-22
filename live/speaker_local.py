@@ -89,6 +89,12 @@ def _segment_basis(segment: dict | None) -> list | None:
     return [epoch, source, start, end]
 
 
+def _audio_stamp(segment: dict) -> dict:
+    # Revision stays fixed on spelling-only updates. A recut back to the same
+    # interval is still a new decision, even if no consumer saw the middle cut.
+    return {"basis": _segment_basis(segment), "acoustic_revision": segment.get("acoustic_revision", 0)}
+
+
 def _consent_generations(settings: dict, mstate: dict) -> dict:
     return {
         "global_consent_gen": settings["global_consent_gen"],
@@ -578,11 +584,15 @@ class SpeakerLocalService:
             info = raw.get(sid) or {}
             override = overrides.get(sid) or {}
             label = confirmed.get(sid) or {}
-            if info and (not current or (info.get("basis") or _segment_basis(info)) != current):
+            revision = (segments.get(sid) or {}).get("acoustic_revision", 0)
+            if info and (not current or (info.get("basis") or _segment_basis(info)) != current
+                         or info.get("acoustic_revision", 0) != revision):
                 raw.pop(sid)
                 changed_groups.add(info.get("group"))
-            stale_override = override and (not current or override.get("basis") != current)
-            stale_label = label and (not current or label.get("basis") != current)
+            stale_override = override and (not current or override.get("basis") != current
+                                            or override.get("acoustic_revision", 0) != revision)
+            stale_label = label and (not current or label.get("basis") != current
+                                     or label.get("acoustic_revision", 0) != revision)
             if stale_override:
                 changed_groups.add(override.get("manual_group"))
                 overrides.pop(sid)
@@ -806,6 +816,7 @@ class SpeakerLocalService:
         updated.pop("output_root", None)
         updated.pop("audio_identity", None)
         updated.pop("basis", None)
+        updated.pop("acoustic_revision", None)
         updated.pop("error", None)
         # Transition both active and in-flight waiting_vault samples to cleanup_pending so any
         # concurrent native SpeakerWorker write is deterministically erased (or attested unallocated).
@@ -959,6 +970,7 @@ class SpeakerLocalService:
         segment = _get(db, "wb_segment", f"{mid}:{sid}")
         basis = _segment_basis(segment)
         if (not basis or basis != sample.get("basis") or segment.get("meeting_id") != mid
+                or sample.get("acoustic_revision", 0) != segment.get("acoustic_revision", 0)
                 or segment.get("segment_id") != sid or segment.get("type") != "transcript.final"
                 or segment.get("retracted") or segment.get("transcript_disputed")
                 or sample.get("start_ms") != basis[2] or sample.get("end_ms") != min(basis[3], basis[2] + 10_000)):
@@ -969,7 +981,7 @@ class SpeakerLocalService:
                 or sample.get("audio_identity") != chosen["identity"] or sample.get("source") != chosen["source"]):
             return False
         info = mstate.get("segments", {}).get(sid)
-        if info and info.get("basis") != basis:
+        if info and (info.get("basis") != basis or info.get("acoustic_revision", 0) != segment.get("acoustic_revision", 0)):
             info = None
         all_segments = self._meeting_segments(db, meeting) if chosen["source"] == "merged" else []
         return self._can_enroll_on_track(chosen, info, segment, all_segments)
@@ -1302,7 +1314,7 @@ class SpeakerLocalService:
                 "audio_path": track["path"],
                 "audio_identity": track["identity"],
                 "source": track["source"],
-                "basis": _segment_basis(seg),
+                **_audio_stamp(seg),
                 **_consent_generations(settings, mstate),
                 "start_ms": start_ms,
                 "end_ms": end_ms,
@@ -1404,8 +1416,8 @@ class SpeakerLocalService:
                 epoch, _, source = source_id.rpartition(":")
                 sources.add((epoch, source))
             evidence.append([merged.get("identity"), merged.get("source_ids"), merged.get("duration_ms")])
-        windows = {s["segment_id"]: _segment_basis(s) for s in segments if _segment_basis(s)}
-        sources.update((basis[0], basis[1]) for basis in windows.values())
+        windows = {s["segment_id"]: _audio_stamp(s) for s in segments if _segment_basis(s)}
+        sources.update((row["basis"][0], row["basis"][1]) for row in windows.values())
         history_required = any(
             not grants.get(ep, {}).get("full") or src not in grants[ep].get("sources", [])
             for ep, src in sources
@@ -1689,7 +1701,7 @@ class SpeakerLocalService:
             entry["segment_state_token"] = _sha256_json({
                 "mid": meeting["id"],
                 "sid": sid,
-                "basis": _segment_basis(seg),
+                **_audio_stamp(seg),
                 "track": [chosen_track["source"], chosen_track["identity"]] if chosen_track else None,
                 "authorization": _consent_generations(settings, mstate),
                 "effective": {key: value for key, value in entry.items() if key != "group_number"},
@@ -1906,7 +1918,7 @@ class SpeakerLocalService:
             expected_segments[sid] = {
                 "epoch": ep,
                 "source": src,
-                "basis": _segment_basis(s),
+                **_audio_stamp(s),
                 "audio_identity": chosen["identity"],
                 "revision": int(s.get("revision", 1)),
                 "start_ms": s_ms,
@@ -2061,7 +2073,7 @@ class SpeakerLocalService:
         reviews = mstate["legacy_review_segments"]
 
         def manual_basis(key: str) -> dict:
-            return {"basis": _segment_basis(segments[key]), "provenance": "manual"}
+            return {**_audio_stamp(segments[key]), "provenance": "manual"}
 
         def confirm(key: str, name: str, profile_id: str | None) -> None:
             confirmed[key] = {"display_name": name, "profile_id": profile_id, **manual_basis(key)}
@@ -2396,7 +2408,7 @@ class SpeakerLocalService:
 
     @staticmethod
     def _manifest_digest(expected):
-        return _sha256_json({sid: [row["basis"], row["source"], row["audio_identity"]]
+        return _sha256_json({sid: [row["basis"], row["acoustic_revision"], row["source"], row["audio_identity"]]
                              for sid, row in expected.items()})
 
     def _verify_analysis_scope(self, db, meeting, state, settings, expected):
@@ -2624,6 +2636,7 @@ class SpeakerLocalService:
                     "audio_start_ms": cur_s["audio_start_ms"],
                     "audio_end_ms": cur_s["audio_end_ms"],
                     "basis": exp["basis"],
+                    "acoustic_revision": exp["acoustic_revision"],
                     "audio_identity": exp["audio_identity"],
                 }
 
@@ -2737,7 +2750,7 @@ class SpeakerLocalService:
             grant.update(full=False, interrupted_at=self.now())
         state["active_live_session"] = None
 
-    def _allocate_session(self, db, state, settings, epoch, sources, *, from_start, tracked=True):
+    def _allocate_session(self, db, state, settings, epoch, sources, *, from_start):
         self._revoke_session(state)
         state["live_gen"] += 1
         sid = f"ls_{state['live_gen']}_{secrets.token_hex(6)}"
@@ -2752,7 +2765,7 @@ class SpeakerLocalService:
         state["active_live_session"] = {
             "session_id": sid, "capture_epoch": epoch, "live_gen": state["live_gen"], "started_at": now,
             "sources": sorted(sources), **_consent_generations(settings, state),
-            "authorized_start_frames": {src: 0 for src in sources} if from_start or not tracked else {},
+            "authorized_start_frames": {src: 0 for src in sources} if from_start else {},
         }
         state["version"] += 1
         self.wb.store._put(db, MEETING_KIND, state["meeting_id"], state)
@@ -2829,7 +2842,8 @@ class SpeakerLocalService:
         if floor is None or basis[2] * 16 < floor:
             return False
         result = (state.get("segments") or {}).get(seg["segment_id"]) or {}
-        return (result.get("basis") or _segment_basis(result)) != basis
+        return ((result.get("basis") or _segment_basis(result)) != basis
+                or result.get("acoustic_revision", 0) != seg.get("acoustic_revision", 0))
 
     def reconcile_changed_audio_in(self, db, meeting):
         state = _get(db, MEETING_KIND, meeting["id"])
@@ -2868,10 +2882,9 @@ class SpeakerLocalService:
                 sources = [r["source"] for r in meeting.get("recordings", [])
                            if r.get("epoch") == capture_epoch and r.get("source") in {"microphone", "system"}]
                 if (not capture_epoch or meeting.get("state") != "active" or not sources
-                        or (meeting.get("capture_epochs") and (not epoch or epoch.get("state") != "recording"))):
+                        or not epoch or epoch.get("state") != "recording"):
                     return {"enabled": False}
-                self._allocate_session(db, mstate, settings, capture_epoch, sources, from_start=False,
-                                       tracked=bool(epoch))
+                self._allocate_session(db, mstate, settings, capture_epoch, sources, from_start=False)
             active = self._valid_session(mstate, settings, capture_epoch)
             if not active:
                 return {"enabled": False}
@@ -2940,7 +2953,7 @@ class SpeakerLocalService:
                 return {"accepted": False}
             if req.revision < current_revision:
                 first_revision = wb_seg.get("acoustic_revision")
-                if first_revision is not None:
+                if first_revision:
                     if req.revision < first_revision:
                         return {"accepted": False}
                 elif self._original_windows(db, mid).get(req.segment_id) != _segment_basis(wb_seg):
@@ -2984,7 +2997,7 @@ class SpeakerLocalService:
                 "voiced_ms": req.voiced_ms,
                 "source": req.source,
                 "epoch": req.capture_epoch,
-                "basis": _segment_basis(wb_seg),
+                **_audio_stamp(wb_seg),
                 "live_session_id": req.live_session_id,
                 "revision": req.revision,
                 "audio_start_ms": wb_seg.get("audio_start_ms"),

@@ -88,6 +88,8 @@ class SpeakerLocalTest(unittest.TestCase):
             if create_audio_file:
                 (self.output_root / audio_rel).write_bytes(b"synthetic-audio-placeholder")
             if input_kind == "live":
+                if not ended:
+                    meeting["capture_epochs"] = {"ep1": {"state": "recording", "sources": ["microphone"]}}
                 meeting["recordings"] = [{
                     "id": "ep1:microphone",
                     "epoch": "ep1",
@@ -180,7 +182,16 @@ class SpeakerLocalTest(unittest.TestCase):
             f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
             headers=self._native_headers(),
         )
-        return response.get_json()["live_session_id"]
+        session = response.get_json()["live_session_id"]
+        self._ack_microphone(mid, session)
+        return session
+
+    def _ack_microphone(self, mid, session):
+        ack = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-boundary", headers=self._native_headers(),
+            json={"live_session_id": session, "capture_epoch": "ep1", "authorized_start_frames": {"microphone": 0}},
+        )
+        self.assertTrue(ack.get_json()["accepted"])
 
     def _classify(self, mid, session, sid, **fields):
         seg = self._record(f"{mid}:{sid}", "wb_segment")
@@ -491,6 +502,43 @@ class SpeakerLocalTest(unittest.TestCase):
             self._label(mid, "name_segment", segment="seg-1", profile_id=pid, display_name="无效", status=404)
             with self.wb.store.transaction() as db:
                 self.wb.store._put(db, "wb_voice_local_profile", pid, altered)
+
+    def test_recut_and_return_never_reactivates_old_authorizations(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        self._change_segment(mid, "seg-1", acoustic_revision=1)
+
+        def recut(n, start):
+            self._change_segment(mid, "seg-1", audio_start_ms=start, revision=n, acoustic_revision=n)
+            with self.wb.store.transaction() as db:
+                meeting = self.wb.store._get(db, "wb_meeting", mid)
+                self.wb.speaker_local.reconcile_changed_audio_in(db, meeting)
+
+        before = self._speaker_view(mid)
+        token = before["segments"]["seg-1"]["segment_state_token"]
+        saved = self.client.post("/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(),
+                                 json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成甲",
+                                       "expected_segment_token": token, "consent_confirmed": True})
+        self.assertEqual(saved.status_code, 201)
+        self._label(mid, "name_segment", segment="seg-1", display_name="合成甲")
+        self._label(mid, "name_segment", segment="seg-2", display_name="合成乙")
+        origin = self._speaker_view(mid)
+        self._change_segment(mid, "seg-1", revision=2, text="仅校正文字")
+        self.assertEqual(self._speaker_view(mid)["consent_token"], origin["consent_token"])
+        recut(3, 200)
+        recut(4, 0)
+        after = self._label(mid, "undo")
+        self.assertEqual(after["segments"]["seg-1"]["state"], "legacy_review")
+        self.assertNotEqual(after["consent_token"], origin["consent_token"])
+        self.assertFalse(self.client.get("/internal/live/v2/speaker-local/pending",
+                                         headers=self._native_headers()).get_json()["enrollments"])
+        self._label(mid, "clear_legacy_segment", segment="seg-1")
+        fresh = self._speaker_view(mid)
+        recut(5, 100)
+        recut(6, 0)
+        self.assertNotEqual(self._speaker_view(mid)["segments"]["seg-1"]["segment_state_token"],
+                            fresh["segments"]["seg-1"]["segment_state_token"])
+        self._label(mid, "name_segment", segment="seg-1", display_name="重试", view=fresh, status=409)
 
     def test_enrollment_requires_exact_preview_and_rechecks_before_dispatch_and_activation(self):
         self._enable_feature()
@@ -916,6 +964,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertTrue(lcfg["enabled"])
         self.assertTrue(lcfg["live_session_id"].startswith("ls_1_"))
         self.assertEqual(len(lcfg["active_samples"]), 1)
+        self._ack_microphone(mid_b, lcfg["live_session_id"])
         digest_b = lcfg["match_snapshot_digest"]
 
         live_seg = self.client.post(
@@ -1015,8 +1064,9 @@ class SpeakerLocalTest(unittest.TestCase):
         epoch = "ep-dual-01"
         cap = self.client.post(
             f"/internal/live/v2/meetings/{mid}/recordings",
-            headers={"Authorization": f"Bearer {self.agent_token}"},
-            json={"recording_id": epoch, "sources": ["microphone", "system"], "provider": "apple_local"},
+            headers={**self._native_headers(), "X-ZSJH-Speech-Token": self.local_token},
+            json={"recording_id": epoch, "sources": ["microphone", "system"], "speaker_ready": True,
+                  "settings_revision": self.wb.provider_settings.current.revision},
         )
         self.assertEqual(cap.status_code, 200, cap.get_data(as_text=True))
 
@@ -1103,7 +1153,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertTrue(sys_body["needs_acoustic_classification"])
 
         lcfg = self.client.get(
-            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch={epoch}",
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch={epoch}",
             headers=self._native_headers(),
         ).get_json()
         sess = lcfg["live_session_id"]
@@ -1233,6 +1283,7 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._native_headers(),
         ).get_json()
         sess1 = lcfg["live_session_id"]
+        self._ack_microphone(mid, sess1)
 
         # First 3 utterances land in L1_m_g1; host previews & confirms them as "王工".
         for sid, s_ms, e_ms, _ in segs[:3]:

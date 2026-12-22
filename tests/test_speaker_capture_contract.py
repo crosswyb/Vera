@@ -73,6 +73,8 @@ class SpeakerCaptureContractTest(unittest.TestCase):
     def test_missing_models_or_disabled_meeting_never_arms(self):
         self.assertFalse(self.register(ready=False).get_json()["speaker_live"]["enabled"])
         self.assertFalse(self.fx._record(self.mid).get("active_live_session"))
+        self.assertFalse(self.final()["needs_acoustic_classification"])
+        self.assertFalse(self.final()["needs_acoustic_classification"])
         self.close_track()
         self.consent(False)
         self.assertFalse(self.register(epoch="ep2").get_json()["speaker_live"]["enabled"])
@@ -149,7 +151,8 @@ class SpeakerCaptureContractTest(unittest.TestCase):
         job = self.client.post(self.local + "/analyze", headers=self.owner, json={}).get_json()["analysis"]
         url = "/internal/live/v2/speaker-local/analyze/" + job["job_id"]
         claim = self.client.post(url + "/claim", headers=self.native, json={}).get_json()
-        self.fx._change_segment(self.mid, sid, audio_start_ms=100)
+        self.fx._change_segment(self.mid, sid, audio_start_ms=100, revision=2, acoustic_revision=2)
+        self.fx._change_segment(self.mid, sid, audio_start_ms=0, revision=3, acoustic_revision=3)
         self.assertTrue(self.fx._classify(self.mid, live, sid, quality="overlap", group=None))
         complete = self.client.post(url + "/complete", headers=self.native, json={
             "ok": True, "claim_token": claim["claim_token"],

@@ -2011,7 +2011,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 for k in ("capture_epoch", "source", "audio_start_ms", "audio_end_ms"))
                     )
                     segment["acoustic_revision"] = (
-                        previous_segment.get("acoustic_revision", previous_segment["revision"])
+                        previous_segment.get("acoustic_revision", 0)
                         if same_audio else effective_revision
                     )
                     if value.code == "pending_refinement":
@@ -2130,6 +2130,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and isinstance(e_ms, int)
                     and 0 <= s_ms < e_ms
                     and not same_audio
+                    and (speakers := getattr(self, "speaker_local", None))
+                    and speakers.needs_replay_in(db, m, segment)
                 )
                 event.update(_transcript_meta(segment, needs_cls=needs_cls))
                 db.execute(
