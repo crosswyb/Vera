@@ -32,10 +32,10 @@ echo "[1/5] Building SpeakerWorker (-c release)..."
 swift build -c release --package-path "$root" --product SpeakerWorker >/dev/null
 worker="$root/.build/release/SpeakerWorker"
 
-echo "[2/5] Synthesizing 3-speaker Chinese clips (Tingting, Eddy, Grandpa)..."
+echo "[2/5] Synthesizing 3 distinct speaker clips (Tingting, Eddy, Daniel)..."
 say -v "Tingting (中文（中国大陆）)" "今天重点复盘第一季度核心交付进度和风险清单。" -o "$tmp/s1.aiff"
 say -v "Eddy (中文（中国大陆）)" "收到，客户端长录音压测内存与延迟都达标。" -o "$tmp/s2.aiff"
-say -v "Grandpa (中文（中国大陆）)" "好的，周三前复核上线检查项和回滚预案。" -o "$tmp/s3.aiff"
+say -v "Daniel (英语（英国）)" "Understood, I will verify the release checklist and rollback plan before Wednesday." -o "$tmp/s3.aiff"
 
 for k in s1 s2 s3; do
   afconvert -f WAVE -d LEI16@16000 -c 1 "$tmp/$k.aiff" "$tmp/$k.wav"
@@ -233,13 +233,13 @@ voices = [
         ("跨页筛选空状态现在会直接提示加载更早发言，不会再误报没有发言记录。", 210, 0.55),
         ("所有单元与集成门禁跑完之后，我会把实测数据和构建版本号一并汇报。", 175, 0.90),
     ]),
-    ("Grandpa (中文（中国大陆）)", [
-        ("好的，周三之前我会把上线检查项、隐私扫描和回滚预案全部复核完毕。", 160, 0.95),
-        ("请务必确保任何真实会议标题和正文都不会出现在测试样例或提交记录里。", 190, 0.68),
-        ("单样本物理擦除和加密声纹库钥匙串隔离语义在升级后要保持百分百兼容。", 215, 0.45),
-        ("实名阅读稿导出要等原生保存面板真正落盘后再给出已保存的实际文件名提示。", 180, 0.82),
-        ("如果原始分轨文件已经归档清理，单轮对齐的完整会议音频可以安全回退读取。", 200, 0.58),
-        ("没问题，大家各自收尾后通知我一起看最终的真机明暗双主题验收截图。", 170, 0.88),
+    ("Daniel (英语（英国）)", [
+        ("We should verify the release checklist, privacy scan, and rollback plan before Wednesday.", 160, 0.95),
+        ("Make sure no real meeting titles or private transcript excerpts appear in any test fixture.", 190, 0.68),
+        ("Single-sample ciphertext erasure and keychain isolation must remain fully compatible after upgrade.", 215, 0.45),
+        ("Named markdown export should wait for the native save panel receipt before displaying success.", 180, 0.82),
+        ("When original raw tracks were archived away, a single-epoch aligned merged recording can be used.", 200, 0.58),
+        ("Sounds good, let us review the final light and dark desktop screenshots once everyone finishes.", 170, 0.88),
     ]),
 ]
 
