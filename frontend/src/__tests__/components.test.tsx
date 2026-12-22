@@ -1307,6 +1307,23 @@ describe('P0 backend contract regressions (nested result, delete confirmation, r
 })
 
 describe('Audio-file import startup race fence and MeetingView lifecycle parity', () => {
+  it('只在当前会议收听时提示实时分人降级，并保持录音可用', () => {
+    const snapshot: MeetingSnapshot = {
+      meeting: { id: 'live-speaker', title: '合成收听', state: 'active', input_kind: 'live' },
+      segments: [], questions: [], documents: [], capabilities: { model_enabled: true },
+    }
+    const liveWarning = '实时分人暂不可用，录音和转写继续。'
+    const native = { ready: true, meetingId: 'live-speaker', captureState: 'listening', speakerMemory: { liveWarning } }
+    const props = buildMeetingViewProps(snapshot, native)
+    const { rerender } = render(<MeetingView {...props} />)
+    expect(screen.getByText(liveWarning)).toHaveAttribute('role', 'status')
+    expect(screen.queryByText(/录音失败/)).toBeNull()
+    rerender(<MeetingView {...props} nativeState={{ ...native, meetingId: 'another' }} />)
+    expect(screen.queryByText(liveWarning)).toBeNull()
+    rerender(<MeetingView {...props} nativeState={{ ...native, captureState: 'stopped' }} />)
+    expect(screen.queryByText(liveWarning)).toBeNull()
+  })
+
   it('renders localized processing progress, 停止导入 controls, and zero raw English states or 开始收听', () => {
     const onStopListening = vi.fn()
     const snapshot: MeetingSnapshot = {

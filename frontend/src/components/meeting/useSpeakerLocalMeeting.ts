@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { LocalApi } from './LocalMeetingMaterials'
+import { speakerError } from './SpeakerEditScope'
 import type { SpeakerFilterValue } from './SpeakerLocalBar'
 import type { SpeakerEnrollPayload, SpeakerLabelPayload } from './SpeakerSegmentControl'
 import type {
@@ -43,6 +44,10 @@ export function useSpeakerLocalMeeting({
   apiRef.current = api
   const meetingIdRef = useRef(meetingId)
   meetingIdRef.current = meetingId
+  const currentView = useRef(view)
+  currentView.current = view
+  const notifyRef = useRef(onNotify)
+  notifyRef.current = onNotify
   const refreshSeqRef = useRef(0)
   const mutationSeqRef = useRef(0)
 
@@ -54,14 +59,13 @@ export function useSpeakerLocalMeeting({
   }, [])
 
   // Reset when switching meetings or leaving context.
-  useEffect(() => {
+  useLayoutEffect(() => {
     refreshSeqRef.current += 1
     mutationSeqRef.current += 1
     setView(null)
     setFilter('all')
-    if (!enabledByContext || !meetingId) {
-      setProfiles([])
-    }
+    setProfiles([])
+    setLoading(false)
   }, [meetingId, enabledByContext])
 
   const refresh = useCallback(async (quiet = false, includeProfiles = false) => {
@@ -89,8 +93,13 @@ export function useSpeakerLocalMeeting({
       }
       applyViewUpdate(nextView)
       if (nextProfiles) setProfiles(nextProfiles.profiles ?? [])
+      return true
     } catch {
-      // Do not clobber existing view on transient poll error.
+      // Keep the last known view on transient poll errors.
+      if (!quiet && meetingIdRef.current === mid && rSeq === refreshSeqRef.current) {
+        notifyRef.current?.('发言人信息刷新失败，请稍后重试。')
+      }
+      return false
     } finally {
       if (!quiet && meetingIdRef.current === mid) setLoading(false)
     }
@@ -164,18 +173,46 @@ export function useSpeakerLocalMeeting({
     postNative({ action: 'wakeSpeakerLocal' })
   }, [applyViewUpdate])
 
-  const triggerAnalyze = useCallback(async () => {
+  const handleFailure = useCallback(async (err: unknown, fallback: string) => {
+    if (meetingIdRef.current !== meetingId) return
+    if (err instanceof ApiError && err.status === 409) {
+      const refreshed = await refresh(true, true)
+      if (meetingIdRef.current !== meetingId) return
+      if (refreshed === false) {
+        onNotify?.('发言人信息已变化，刷新失败，请稍后重试。')
+        return
+      }
+    }
+    onNotify?.(speakerError(err, fallback))
+  }, [meetingId, refresh, onNotify])
+
+  const triggerAnalyze = useCallback(async (historyConsentToken?: string) => {
     const fn = apiRef.current
-    const mid = meetingIdRef.current
-    if (!fn || !mid) return
+    const current = currentView.current
+    if (!fn || !meetingId || meetingIdRef.current !== meetingId || !current?.feature_enabled || !current.enabled) {
+      throw new Error('请先开启本场发言人识别。')
+    }
+    if (current.history_consent_required
+      ? !historyConsentToken || historyConsentToken !== current.consent_token
+      : historyConsentToken !== undefined) {
+      throw new Error('录音授权范围已更新，请重新确认。')
+    }
+    const body = historyConsentToken
+      ? { include_history: true, expected_consent_token: historyConsentToken }
+      : {}
     const mSeq = ++mutationSeqRef.current
-    const updated = await fn<SpeakerLocalMeetingView>(
-      `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/analyze`,
-      { method: 'POST', body: {} },
-    )
-    if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
-    postNative({ action: 'wakeSpeakerLocal' })
-  }, [applyViewUpdate])
+    try {
+      const updated = await fn<SpeakerLocalMeetingView>(
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/speaker-local/analyze`,
+        { method: 'POST', body },
+      )
+      if (meetingIdRef.current === meetingId && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
+      postNative({ action: 'wakeSpeakerLocal' })
+    } catch (err) {
+      await handleFailure(err, '提交发言人分析失败，请稍后重试。')
+      throw err
+    }
+  }, [meetingId, handleFailure, applyViewUpdate])
 
   // Reset stale group:* filter if the group disappeared after merge/undo/re-analysis.
   useEffect(() => {
@@ -186,55 +223,50 @@ export function useSpeakerLocalMeeting({
     }
   }, [view, filter])
 
-  const applyLabel = useCallback(async (payload: SpeakerLabelPayload) => {
+  const applyLabel = useCallback(async (payload: SpeakerLabelPayload | { action: 'undo' }) => {
     const fn = apiRef.current
-    const mid = meetingIdRef.current
-    if (!fn || !mid) return
+    if (!fn || !meetingId || meetingIdRef.current !== meetingId || !currentView.current?.enabled ||
+        !currentView.current.feature_enabled) throw new Error('本场发言人识别已关闭，请刷新后重试。')
     const mSeq = ++mutationSeqRef.current
     try {
       const updated = await fn<SpeakerLocalMeetingView>(
-        `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
+        `/live/v2/meetings/${encodeURIComponent(meetingId)}/speaker-local/label`,
         { method: 'POST', body: payload },
       )
-      if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409) {
-        await refresh(true, true)
+      if (meetingIdRef.current === meetingId && mSeq === mutationSeqRef.current) {
+        applyViewUpdate(updated)
+        onNotify?.(payload.action === 'undo' ? '已撤销上一次标注。' : '发言人标注已更新。')
       }
-      const msg = err instanceof Error ? err.message : '更新发言人标注失败，请重试'
-      onNotify?.(msg)
+    } catch (err) {
+      await handleFailure(err, '更新发言人标注失败，请刷新后重试。')
       throw err
     }
-  }, [onNotify, refresh, applyViewUpdate])
+  }, [meetingId, onNotify, handleFailure, applyViewUpdate])
 
-  const undoLabel = useCallback(async () => {
-    const fn = apiRef.current
-    const mid = meetingIdRef.current
-    if (!fn || !mid) return
-    const mSeq = ++mutationSeqRef.current
-    const updated = await fn<SpeakerLocalMeetingView>(
-      `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
-      { method: 'POST', body: { action: 'undo' } },
-    )
-    if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
-  }, [applyViewUpdate])
+  const undoLabel = useCallback(() => applyLabel({ action: 'undo' }), [applyLabel])
 
   const enrollVoiceprint = useCallback(async (payload: SpeakerEnrollPayload) => {
     const fn = apiRef.current
-    const mid = meetingIdRef.current
-    if (!fn || !mid) return undefined
-    const res = await fn<{ profile_id?: string; display_name?: string }>(
-      '/live/v2/speaker-local/profiles/enroll',
-      {
-        method: 'POST',
-        body: payload,
-      },
-    )
-    postNative({ action: 'wakeSpeakerLocal' })
-    onNotify?.('已提交本机声纹提取，可在「设置 → 发言人识别」查看进度与管理')
-    await refresh(true, true)
-    return res
-  }, [onNotify, refresh])
+    if (!fn || !meetingId || payload.meeting_id !== meetingId || meetingIdRef.current !== meetingId ||
+        !currentView.current?.enabled || !currentView.current.feature_enabled) {
+      throw new Error('当前会议或授权已变化，请刷新后再登记。')
+    }
+    try {
+      const res = await fn<{ profile_id?: string; display_name?: string }>(
+        '/live/v2/speaker-local/profiles/enroll',
+        { method: 'POST', body: payload },
+      )
+      postNative({ action: 'wakeSpeakerLocal' })
+      if (meetingIdRef.current === meetingId) {
+        onNotify?.('已提交本机声纹提取，可在「设置 → 发言人识别」查看进度与管理')
+        await refresh(true, true)
+      }
+      return res
+    } catch (err) {
+      await handleFailure(err, '声纹登记失败，请核对原话后重试。')
+      throw err
+    }
+  }, [meetingId, onNotify, refresh, handleFailure])
 
   const namedExport = useCallback(async () => {
     const fn = apiRef.current

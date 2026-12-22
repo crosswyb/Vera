@@ -452,6 +452,7 @@ export function MeetingView(props: MeetingViewProps) {
   const isAudioFileMeeting = meeting.input_kind === 'audio_file'
   const isBoundToNative = nativeState?.meetingId === meeting.id
   const isListeningThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'listening'
+  const speakerLiveWarning = isListeningThis ? nativeState?.speakerMemory?.liveWarning : null
   const isStartingThis = !isAudioFileMeeting && isBoundToNative && nativeState?.captureState === 'starting'
   const isStoppingImportThis =
     isBoundToNative &&
@@ -1067,6 +1068,12 @@ export function MeetingView(props: MeetingViewProps) {
           </div>
         )}
 
+        {speakerLiveWarning && (
+          <p role="status" className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px] text-[var(--warning)]">
+            {speakerLiveWarning}
+          </p>
+        )}
+
         {showLiveNativeError && (
           <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-[12.5px]">
             <span className="text-[var(--danger)] inline-flex items-center gap-1.5">
@@ -1571,6 +1578,7 @@ export function MeetingView(props: MeetingViewProps) {
                         loading={speakerLocal.loading}
                         modelsInstalled={speakerModelsInstalled}
                         isListening={isListeningThis}
+                        liveUnavailable={Boolean(speakerLiveWarning)}
                         isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
                         selectedFilter={speakerLocal.filter}
                         filteredVisibleCount={filteredTranscriptSegments.length}

@@ -177,6 +177,8 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
           confidence_band: 'high',
           voiced_ms: 4200,
           can_enroll: true,
+          segment_state_token: 'tok-seg-1',
+          group_state_token: 'tok-grp-1',
         },
       },
       can_undo: true,
@@ -259,6 +261,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       expect(onEnroll).toHaveBeenCalledWith({
         meeting_id: 'm-1',
         segment_id: 'seg-1',
+        expected_segment_token: 'tok-seg-1',
         display_name: '合成张工',
         expiry_days: 180,
         consent_confirmed: true,
@@ -356,10 +359,8 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     fireEvent.click(screen.getByRole('button', { name: '确认新增 2 句' }))
     await waitFor(() => {
       expect(onApplyLabel).toHaveBeenCalledWith({
-        action: 'name_group',
+        action: 'confirm_tentative_group',
         group_id: 'L1_m_g1',
-        display_name: '合成王工',
-        profile_id: 'c'.repeat(32),
         expected_group_token: 'tok-grp-tentative-01',
       })
     })
@@ -435,6 +436,12 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     expect(await screen.findByRole('button', { name: '重试标注本场' })).toBeVisible()
     expect(enrollMock).toHaveBeenCalledTimes(1)
     expect(labelRetryMock).toHaveBeenCalledTimes(1)
+    expect(labelRetryMock).toHaveBeenCalledWith({
+      action: 'name_segment',
+      segment_id: 'seg-t',
+      expected_segment_token: 'tok-seg-t-01',
+      display_name: '合成王工',
+    })
     fireEvent.click(screen.getByRole('button', { name: '重试标注本场' }))
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
     expect(enrollMock).toHaveBeenCalledTimes(1)
@@ -549,6 +556,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
           state: 'anonymous',
           voiced_ms: 2600,
           can_enroll: true,
+          segment_state_token: 'tok-seg-short',
         },
         'seg-longest': {
           quality: 'speech',
@@ -557,6 +565,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
           state: 'anonymous',
           voiced_ms: 8200,
           can_enroll: true,
+          segment_state_token: 'tok-seg-longest',
         },
       },
       can_undo: false,
@@ -677,6 +686,9 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       expect.objectContaining({
         meeting_id: 'm-30',
         segment_id: 'seg-longest',
+        group_id: 'A_1_g1',
+        expected_group_token: 'tok-1',
+        expected_segment_token: 'tok-seg-longest',
         display_name: '合成周工',
         consent_confirmed: true,
       }),

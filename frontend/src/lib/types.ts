@@ -806,6 +806,7 @@ export interface NativeSpeakerModelsInfo {
 }
 
 export interface NativeSpeakerMemoryInfo {
+  liveWarning?: string | null
   protocolVersion?: number
   diarizationAvailable?: boolean
   voiceProfilesAvailable?: boolean
@@ -890,6 +891,7 @@ export interface SpeakerLocalSegmentInfo {
   confidence_band?: 'high' | 'medium' | string
   tentative_display_name?: string | null
   tentative_profile_id?: string | null
+  legacy_review_scope?: 'segment' | 'group'
   legacy_review_name?: string | null
   legacy_review_profile_id?: string | null
   voiced_ms: number
@@ -912,6 +914,8 @@ export interface SpeakerLocalMeetingView {
   match_enabled: boolean
   version: number
   can_analyze: boolean
+  history_consent_required?: boolean
+  consent_token?: string
   analysis: SpeakerLocalAnalysisJob
   groups: SpeakerLocalGroup[]
   segments: Record<string, SpeakerLocalSegmentInfo>

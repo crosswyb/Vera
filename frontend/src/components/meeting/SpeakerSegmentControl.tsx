@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   AudioLines,
   Check,
@@ -14,7 +14,10 @@ import type {
   SpeakerLocalGroup,
   SpeakerLocalProfile,
   SpeakerLocalSegmentInfo,
+  TranscriptSegment,
 } from '../../lib/types'
+import { audioWindow, GroupChangeNotice, groupChanged, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
+import { SpeakerVoiceprintForm } from './SpeakerVoiceprintForm'
 
 export interface SpeakerLabelPayload {
   action:
@@ -29,6 +32,8 @@ export interface SpeakerLabelPayload {
     | 'clear_legacy_group'
     | 'confirm_legacy_segment'
     | 'clear_legacy_segment'
+    | 'confirm_tentative_group'
+    | 'confirm_tentative_segment'
   group_id?: string
   target_group_id?: string
   segment_id?: string
@@ -42,6 +47,9 @@ export interface SpeakerLabelPayload {
 export interface SpeakerEnrollPayload {
   meeting_id: string
   segment_id: string
+  expected_segment_token: string
+  group_id?: string
+  expected_group_token?: string
   profile_id?: string
   display_name?: string
   expiry_days: 30 | 90 | 180 | 365
@@ -53,6 +61,7 @@ export type SpeakerEnrollResult = { profile_id?: string; display_name?: string }
 export interface SpeakerSegmentControlProps {
   meetingId: string
   segmentId: string
+  segment?: TranscriptSegment
   info: SpeakerLocalSegmentInfo | undefined
   groups: SpeakerLocalGroup[]
   profiles: SpeakerLocalProfile[]
@@ -124,9 +133,9 @@ export function SpeakerSegmentBadge({
         {onConfirmTentative && (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !info.segment_state_token}
             aria-label={`确认同组新增为${info.tentative_display_name}`}
-            title={`确认本组当前全部成员为「${info.tentative_display_name}」`}
+            title={`仅确认这句发言为「${info.tentative_display_name}」`}
             onClick={(e) => {
               e.stopPropagation()
               onConfirmTentative()
@@ -159,9 +168,9 @@ export function SpeakerSegmentBadge({
         {onConfirmLegacy && (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !info.segment_state_token}
             aria-label={`确认历史标注${info.legacy_review_name}`}
-            title={`确认历史标注为「${info.legacy_review_name}」`}
+            title={`仅确认本句的历史标注为「${info.legacy_review_name}」`}
             onClick={(e) => {
               e.stopPropagation()
               onConfirmLegacy()
@@ -174,9 +183,9 @@ export function SpeakerSegmentBadge({
         {onClearLegacy && (
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || !info.segment_state_token}
             aria-label={`忽略历史标注${info.legacy_review_name}`}
-            title="忽略此历史标注（保持匿名）"
+            title="仅忽略本句的历史标注，保持匿名"
             onClick={(e) => {
               e.stopPropagation()
               onClearLegacy()
@@ -208,7 +217,7 @@ export function SpeakerSegmentBadge({
         </button>
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || !info.group_state_token}
           aria-label={`确认本组为${info.suggested_name}`}
           title={`确认本组为「${info.suggested_name}」`}
           onClick={(e) => {
@@ -221,7 +230,7 @@ export function SpeakerSegmentBadge({
         </button>
         <button
           type="button"
-          disabled={busy}
+          disabled={busy || !info.group_state_token}
           aria-label={`排除建议${info.suggested_name}`}
           title="不是此人，隐藏此建议"
           onClick={(e) => {
@@ -274,6 +283,7 @@ export function SpeakerSegmentBadge({
 export function SpeakerSegmentPopover({
   meetingId,
   segmentId,
+  segment,
   info,
   groups,
   profiles,
@@ -297,198 +307,83 @@ export function SpeakerSegmentPopover({
       info?.suggested_profile_id ||
       '',
   )
-  const [scope, setScope] = useState<'group' | 'segment'>(info?.group ? 'group' : 'segment')
-  const [mergeTarget, setMergeTarget] = useState('')
-  const [enrollMode, setEnrollMode] = useState<'new' | 'existing'>(
-    profiles.length > 0 && selectedProfileId ? 'existing' : 'new',
-  )
-  const [enrollName, setEnrollName] = useState(initialName)
-  const [enrollProfileId, setEnrollProfileId] = useState(
-    selectedProfileId || profiles[0]?.profile_id || '',
-  )
-  const [expiryDays, setExpiryDays] = useState<30 | 90 | 180 | 365>(180)
-  const [consentChecked, setConsentChecked] = useState(false)
-  const [alsoLabelOnEnroll, setAlsoLabelOnEnroll] = useState(false)
-  const [enrolledAwaitingLabelRetry, setEnrolledAwaitingLabelRetry] = useState<{
-    displayName: string
-    profileId?: string
-  } | null>(null)
+  const [scope, setScope] = useState<'group' | 'segment'>('segment')
+  const [mergeTarget, setMergeTarget] = useState<SpeakerLocalGroup | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const currentGroup = groups.find(g => g.group_id === info?.group)
+  const [original] = useState(() => ({
+    meetingId, segmentId, segment, group: currentGroup, token: info?.segment_state_token, hadInfo: Boolean(info),
+  }))
+  const target = groups.find(g => g.group_id === mergeTarget?.group_id)
+  const expired = original.meetingId !== meetingId || original.segmentId !== segmentId ||
+    (original.hadInfo && !info) || (original.group && original.group.group_id !== currentGroup?.group_id)
+  const active = useRef(true)
+  useLayoutEffect(() => {
+    active.current = !expired
+    return () => { active.current = false }
+  }, [expired])
+  useEffect(() => {
+    if (expired) onClose()
+    if (mergeTarget && !target) {
+      setMergeTarget(null)
+      setError('合并目标组已不存在，请重新选择。')
+    }
+  }, [expired, mergeTarget, target, onClose])
+  if (expired) return null
 
-  const currentGroup = info?.group ? groups.find((g) => g.group_id === info.group) : undefined
-  const groupToken = currentGroup?.group_state_token ?? info?.group_state_token
-  const segmentToken = info?.segment_state_token
-  const otherGroups = info?.group ? groups.filter((g) => g.group_id !== info.group) : []
-  const activeProfiles = profiles.filter((p) => p.state !== 'forgotten')
+  const segmentUpdated = original.token !== info?.segment_state_token
+  const groupUpdated = original.group && currentGroup && groupChanged(original.group, currentGroup)
+  const changed = segmentUpdated || groupUpdated
+  const mergeChanged = changed || (mergeTarget && target && groupChanged(mergeTarget, target))
+  const unavailable = !info?.segment_state_token ||
+    (audioWindow(original.segment) !== audioWindow(segment) && !segmentUpdated)
+  const missingGroup = !currentGroup?.group_state_token
+  const allowEdit = !busy && !unavailable && (scope === 'segment' || !missingGroup)
+  const count = scope === 'group' ? currentGroup?.segment_count : 1
+  const otherGroups = currentGroup ? groups.filter(g => g.group_id !== currentGroup.group_id) : []
+  const activeProfiles = profiles.filter(p => p.state !== 'forgotten')
 
-  const handleSaveName = async () => {
-    const clean = nameInput.trim()
-    if (!clean || busy) return
+  async function apply(payload: SpeakerLabelPayload) {
     setBusy(true)
     setError('')
     try {
-      if (scope === 'group' && info?.group) {
-        await onApplyLabel({
-          action: 'name_group',
-          group_id: info.group,
-          display_name: clean,
-          ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
-          ...(groupToken ? { expected_group_token: groupToken } : {}),
-        })
-      } else {
-        await onApplyLabel({
-          action: 'name_segment',
-          segment_id: segmentId,
-          display_name: clean,
-          ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
-          ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
-        })
-      }
-      onClose()
+      await onApplyLabel(payload)
+      if (active.current) onClose()
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存称呼失败')
+      setError(speakerError(err, '发言人标注未保存，请刷新后重试。'))
     } finally {
       setBusy(false)
     }
   }
 
-  const handleClear = async () => {
-    if (busy) return
-    setBusy(true)
-    setError('')
-    try {
-      if (scope === 'group' && info?.group) {
-        await onApplyLabel({
-          action: 'clear_group',
-          group_id: info.group,
-          ...(groupToken ? { expected_group_token: groupToken } : {}),
-        })
-      } else {
-        await onApplyLabel({
-          action: 'clear_segment',
-          segment_id: segmentId,
-          ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
-        })
-      }
-      onClose()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '清除称呼失败')
-    } finally {
-      setBusy(false)
+  function saveName(clear = false) {
+    if (!allowEdit || (!clear && !nameInput.trim())) return
+    const name = clear ? {} : {
+      display_name: nameInput.trim(), ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
     }
-  }
-
-  const handleMerge = async () => {
-    if (!info?.group || !mergeTarget || busy) return
-    const targetGroup = groups.find((g) => g.group_id === mergeTarget)
-    setBusy(true)
-    setError('')
-    try {
-      await onApplyLabel({
-        action: 'merge_groups',
-        group_id: info.group,
-        target_group_id: mergeTarget,
-        ...(groupToken ? { expected_group_token: groupToken } : {}),
-        ...(targetGroup?.group_state_token
-          ? { expected_target_group_token: targetGroup.group_state_token }
-          : {}),
-      })
-      onClose()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '合并声音组失败')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const runEnrollFollowupLabel = async (displayName: string, profileId?: string) => {
-    if (info?.group && groupToken) {
-      await onApplyLabel({
-        action: 'name_group',
-        group_id: info.group,
-        display_name: displayName,
-        ...(profileId ? { profile_id: profileId } : {}),
-        expected_group_token: groupToken,
-      })
-    } else {
-      await onApplyLabel({
-        action: 'name_segment',
-        segment_id: segmentId,
-        display_name: displayName,
-        ...(profileId ? { profile_id: profileId } : {}),
-        ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
+    if (scope === 'group') {
+      const group = changed ? currentGroup : original.group
+      if (!group?.group_state_token) return
+      return apply({
+        action: clear ? 'clear_group' : 'name_group',
+        group_id: group.group_id, expected_group_token: group.group_state_token, ...name,
       })
     }
+    return apply({
+      action: clear ? 'clear_segment' : 'name_segment',
+      segment_id: original.segmentId, expected_segment_token: changed ? info?.segment_state_token : original.token, ...name,
+    })
   }
 
-  const handleRetryLabelAfterEnroll = async () => {
-    if (!enrolledAwaitingLabelRetry || busy) return
-    setBusy(true)
-    setError('')
-    try {
-      await runEnrollFollowupLabel(
-        enrolledAwaitingLabelRetry.displayName,
-        enrolledAwaitingLabelRetry.profileId,
-      )
-      setEnrolledAwaitingLabelRetry(null)
-      onClose()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '重试标注失败，请确认最新范围后再试')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  const handleEnroll = async () => {
-    if (busy || !consentChecked) return
-    if (enrollMode === 'new' && !enrollName.trim()) {
-      setError('请输入发言人称呼')
-      return
-    }
-    if (enrollMode === 'existing' && !enrollProfileId) {
-      setError('请选择要补充声纹的已有档案')
-      return
-    }
-    const targetName =
-      enrollMode === 'existing'
-        ? activeProfiles.find((p) => p.profile_id === enrollProfileId)?.display_name || enrollName.trim()
-        : enrollName.trim()
-    let targetProfileId = enrollMode === 'existing' ? enrollProfileId : undefined
-    setBusy(true)
-    setError('')
-    try {
-      const created = await onEnrollVoiceprint({
-        meeting_id: meetingId,
-        segment_id: segmentId,
-        ...(enrollMode === 'existing'
-          ? { profile_id: enrollProfileId }
-          : { display_name: enrollName.trim() }),
-        expiry_days: expiryDays,
-        consent_confirmed: true,
-      })
-      if (!targetProfileId && created && typeof created.profile_id === 'string' && created.profile_id) {
-        targetProfileId = created.profile_id
-      }
-      if (alsoLabelOnEnroll && targetName) {
-        try {
-          await runEnrollFollowupLabel(targetName, targetProfileId)
-        } catch (labelErr) {
-          setEnrolledAwaitingLabelRetry({ displayName: targetName, profileId: targetProfileId })
-          setError(
-            `声纹已提交保存，但同步标注本场失败（${
-              labelErr instanceof Error ? labelErr.message : '分组已更新'
-            }）；可点击下方按钮单独重试标注。`,
-          )
-          return
-        }
-      }
-      onClose()
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '登记本机声纹失败')
-    } finally {
-      setBusy(false)
-    }
+  function merge() {
+    const sourceGroup = changed ? currentGroup : original.group
+    const targetGroup = mergeChanged ? target : mergeTarget
+    if (busy || unavailable || !sourceGroup?.group_state_token || !targetGroup?.group_state_token) return
+    return apply({
+      action: 'merge_groups', group_id: sourceGroup.group_id, target_group_id: targetGroup.group_id,
+      expected_group_token: sourceGroup.group_state_token, expected_target_group_token: targetGroup.group_state_token,
+    })
   }
 
   return (
@@ -520,7 +415,6 @@ export function SpeakerSegmentPopover({
             onClick={() => {
               setPanelTab('enroll')
               setError('')
-              if (!enrollName && nameInput.trim()) setEnrollName(nameInput.trim())
             }}
             className={`inline-flex items-center gap-1 rounded-[7px] px-2.5 py-1 text-[12px] font-medium transition cursor-pointer ${
               panelTab === 'enroll'
@@ -544,6 +438,17 @@ export function SpeakerSegmentPopover({
 
       {panelTab === 'label' ? (
         <div className="space-y-3">
+          {(unavailable || (currentGroup && missingGroup) || (target && !target.group_state_token)) && (
+            <p role="alert" className="text-[var(--warning)]">原话或分组尚未同步，请刷新后再操作。</p>
+          )}
+          {original.group && currentGroup && <GroupChangeNotice original={original.group} current={currentGroup} />}
+          {segmentUpdated && (
+            <div role="status" className="space-y-1 text-[var(--warning)]">
+              <p>本句的录音或标注已更新，请核对后再操作。</p>
+              <SpeakerExcerpt label="原发言" segment={original.segment} />
+            </div>
+          )}
+          <SpeakerExcerpt label={segmentUpdated ? '最新发言' : '原话'} segment={segment} />
           <div className="space-y-1.5">
             <label className="block text-[12px] font-medium text-[var(--body-ink)]">
               发言人称呼
@@ -561,18 +466,21 @@ export function SpeakerSegmentPopover({
                   setSelectedProfileId('')
                 }}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') void handleSaveName()
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                    e.preventDefault()
+                    if (!changed) void saveName()
+                  }
                   if (e.key === 'Escape') onClose()
                 }}
                 className="mac-field flex-1 !h-[32px] text-[13px]"
               />
               <button
                 type="button"
-                disabled={busy || !nameInput.trim()}
-                onClick={() => void handleSaveName()}
+                disabled={!allowEdit || !nameInput.trim()}
+                onClick={() => void saveName()}
                 className="mac-btn-primary !h-[32px] !px-3 text-[12px] shrink-0"
               >
-                保存
+                {busy ? '保存中…' : changed ? `按最新 ${count} 句保存` : '保存'}
               </button>
             </div>
           </div>
@@ -602,8 +510,8 @@ export function SpeakerSegmentPopover({
             </div>
           )}
 
-          {info?.group && (
-            <div className="flex items-center gap-4 text-[12px] text-[var(--body-ink)]">
+          {currentGroup && original.group && (
+            <div className="flex flex-wrap items-center gap-4 text-[12px] text-[var(--body-ink)]">
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
                 <input
                   type="radio"
@@ -612,7 +520,7 @@ export function SpeakerSegmentPopover({
                   onChange={() => setScope('group')}
                 />
                 <span>
-                  应用到本组全部 {currentGroup?.segment_count ?? 1} 句
+                  应用到本组「{currentGroup.label_display}」（共 {currentGroup.segment_count} 句）
                 </span>
               </label>
               <label className="inline-flex items-center gap-1.5 cursor-pointer">
@@ -627,13 +535,17 @@ export function SpeakerSegmentPopover({
             </div>
           )}
 
-          {otherGroups.length > 0 && info?.group && (
+          {mergeTarget && target && <GroupChangeNotice original={mergeTarget} current={target} target />}
+          {otherGroups.length > 0 && currentGroup && original.group && (
             <div className="pt-2 border-t border-[var(--line)] flex flex-wrap items-center gap-2">
               <GitMerge className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
               <select
                 aria-label="合并到其他声音组"
-                value={mergeTarget}
-                onChange={(e) => setMergeTarget(e.target.value)}
+                value={mergeTarget?.group_id || ''}
+                onChange={e => {
+                  setMergeTarget(otherGroups.find(g => g.group_id === e.target.value) ?? null)
+                  setError('')
+                }}
                 className="mac-select !h-[30px] text-[12px] flex-1 min-w-[140px]"
               >
                 <option value="">合并到其他声音组…</option>
@@ -645,11 +557,11 @@ export function SpeakerSegmentPopover({
               </select>
               <button
                 type="button"
-                disabled={busy || !mergeTarget}
-                onClick={() => void handleMerge()}
+                disabled={busy || unavailable || missingGroup || !target?.group_state_token}
+                onClick={() => void merge()}
                 className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
               >
-                合并
+                {mergeChanged && target ? `按最新范围合并（${currentGroup.segment_count} + ${target.segment_count} 句）` : '合并'}
               </button>
             </div>
           )}
@@ -658,11 +570,11 @@ export function SpeakerSegmentPopover({
             <div className="pt-1 flex justify-end">
               <button
                 type="button"
-                disabled={busy}
-                onClick={() => void handleClear()}
+                disabled={!allowEdit}
+                onClick={() => void saveName(true)}
                 className="mac-btn-ghost !h-[26px] !px-2 text-[11.5px] hover:!text-[var(--danger)]"
               >
-                清除称呼（恢复匿名）
+                {changed ? `按最新 ${count} 句清除称呼` : '清除称呼（恢复匿名）'}
               </button>
             </div>
           )}
@@ -678,143 +590,16 @@ export function SpeakerSegmentPopover({
               当前发言暂不满足声纹提取条件（需至少 2.5 秒单人清晰原话，且对应录音已保存在本机）。请选择更长的单人原话段落再试。
             </p>
           ) : (
-            <>
-              <div className="flex items-center gap-3 text-[12px]">
-                <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="radio"
-                    name={`enroll-mode-${segmentId}`}
-                    checked={enrollMode === 'new'}
-                    onChange={() => setEnrollMode('new')}
-                  />
-                  <span>新建声纹档案</span>
-                </label>
-                {activeProfiles.length > 0 && (
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="radio"
-                      name={`enroll-mode-${segmentId}`}
-                      checked={enrollMode === 'existing'}
-                      onChange={() => setEnrollMode('existing')}
-                    />
-                    <span>补充到已有档案</span>
-                  </label>
-                )}
-              </div>
-
-              {enrollMode === 'new' ? (
-                <div className="space-y-1">
-                  <label className="block text-[12px] font-medium text-[var(--body-ink)]">
-                    档案称呼
-                  </label>
-                  <input
-                    type="text"
-                    aria-label="声纹档案称呼"
-                    value={enrollName}
-                    maxLength={40}
-                    placeholder="例如：张工"
-                    onChange={(e) => setEnrollName(e.target.value)}
-                    className="mac-field w-full !h-[32px] text-[13px]"
-                  />
-                </div>
-              ) : (
-                <div className="space-y-1">
-                  <label className="block text-[12px] font-medium text-[var(--body-ink)]">
-                    目标声纹档案
-                  </label>
-                  <select
-                    aria-label="目标声纹档案"
-                    value={enrollProfileId}
-                    onChange={(e) => setEnrollProfileId(e.target.value)}
-                    className="mac-select w-full !h-[32px] text-[12.5px]"
-                  >
-                    {activeProfiles.map((p) => (
-                      <option key={p.profile_id} value={p.profile_id}>
-                        {p.display_name}（已存 {p.active_samples} 条）
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
-              <div className="flex items-center justify-between gap-3">
-                <label className="text-[12px] font-medium text-[var(--body-ink)] shrink-0">
-                  本机保管期限
-                </label>
-                <select
-                  aria-label="本机保管期限"
-                  value={expiryDays}
-                  onChange={(e) =>
-                    setExpiryDays(Number(e.target.value) as 30 | 90 | 180 | 365)
-                  }
-                  className="mac-select !h-[30px] text-[12px] w-[140px]"
-                >
-                  <option value={30}>30 天后过期</option>
-                  <option value={90}>90 天后过期</option>
-                  <option value={180}>180 天后过期</option>
-                  <option value={365}>365 天后过期</option>
-                </select>
-              </div>
-
-              <label className="flex items-start gap-2 text-[12px] text-[var(--body-ink)] cursor-pointer select-none leading-relaxed">
-                <input
-                  type="checkbox"
-                  className="mac-checkbox mt-0.5 shrink-0"
-                  checked={consentChecked}
-                  onChange={(e) => setConsentChecked(e.target.checked)}
-                />
-                <span>
-                  确认本句为单人清晰原话；仅在本机加密保存声纹向量用于后续建议识别，随时可在设置中一键忘记。
-                </span>
-              </label>
-
-              <label className="flex items-start gap-2 text-[12px] text-[var(--muted)] dark:text-slate-300/85 cursor-pointer select-none leading-relaxed">
-                <input
-                  type="checkbox"
-                  className="mac-checkbox mt-0.5 shrink-0"
-                  checked={alsoLabelOnEnroll}
-                  onChange={(e) => setAlsoLabelOnEnroll(e.target.checked)}
-                />
-                <span>
-                  同时将本场{info?.group ? `该组（${currentGroup?.segment_count ?? 1} 句）` : '该句'}标注为此称呼（默认仅建档不改名）
-                </span>
-              </label>
-
-              <div className="flex items-center justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={onClose}
-                  className="mac-btn-secondary !h-[30px] !px-2.5 text-[12px]"
-                >
-                  取消
-                </button>
-                {enrolledAwaitingLabelRetry ? (
-                  <button
-                    type="button"
-                    disabled={busy}
-                    onClick={() => void handleRetryLabelAfterEnroll()}
-                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                  >
-                    <span>{busy ? '重试中…' : '重试标注本场'}</span>
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={
-                      busy ||
-                      !consentChecked ||
-                      (enrollMode === 'new' && !enrollName.trim()) ||
-                      (enrollMode === 'existing' && !enrollProfileId)
-                    }
-                    onClick={() => void handleEnroll()}
-                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                  >
-                    <Fingerprint className="w-3.5 h-3.5" />
-                    <span>{busy ? '提交中…' : '保存本机声纹'}</span>
-                  </button>
-                )}
-              </div>
-            </>
+            <SpeakerVoiceprintForm
+              meetingId={meetingId}
+              samples={[{ id: segmentId, token: info.segment_state_token, segment, voicedMs: info.voiced_ms }]}
+              profiles={activeProfiles}
+              initialName={nameInput.trim() || initialName}
+              initialProfileId={selectedProfileId}
+              onEnroll={onEnrollVoiceprint}
+              onApplyLabel={onApplyLabel}
+              onClose={onClose}
+            />
           )}
         </div>
       )}

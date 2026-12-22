@@ -1,0 +1,234 @@
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import type { SpeakerLocalGroup, SpeakerLocalProfile, TranscriptSegment } from '../../lib/types'
+import type { SpeakerEnrollPayload, SpeakerEnrollResult, SpeakerLabelPayload } from './SpeakerSegmentControl'
+import { audioWindow, excerptSource, GroupChangeNotice, groupChanged, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
+
+export interface SpeakerSample {
+  id: string
+  token?: string
+  segment?: TranscriptSegment
+  voicedMs: number
+}
+
+interface Props {
+  meetingId: string
+  group?: SpeakerLocalGroup
+  samples: SpeakerSample[]
+  profiles: SpeakerLocalProfile[]
+  initialName: string
+  initialProfileId: string
+  onEnroll: (payload: SpeakerEnrollPayload) => Promise<SpeakerEnrollResult>
+  onApplyLabel?: (payload: SpeakerLabelPayload) => Promise<void>
+  onClose: (reason?: string) => void
+}
+
+interface EnrollmentScope {
+  group?: SpeakerLocalGroup
+  sample: SpeakerSample
+}
+
+function nameAction({ sample, group }: EnrollmentScope, displayName: string, profileId?: string): SpeakerLabelPayload {
+  const name = { display_name: displayName, ...(profileId ? { profile_id: profileId } : {}) }
+  return group
+    ? { ...name, action: 'name_group', group_id: group.group_id, expected_group_token: group.group_state_token }
+    : { ...name, action: 'name_segment', segment_id: sample.id, expected_segment_token: sample.token }
+}
+
+// Mount once for each selected meeting and entry point. A row only authorizes its own segment.
+export function SpeakerVoiceprintForm({
+  meetingId, group, samples, profiles, initialName, initialProfileId, onEnroll, onApplyLabel, onClose,
+}: Props) {
+  const [original, setOriginal] = useState<EnrollmentScope>(() => ({ group, sample: samples[0] }))
+  const sample = samples.find(candidate => candidate.id === original.sample?.id)
+  const matchingProfile = profiles.find(p => p.profile_id === initialProfileId)
+  const modeName = useId()
+  const [existing, setExisting] = useState(Boolean(matchingProfile))
+  const [name, setName] = useState(initialName)
+  const [profileId, setProfileId] = useState(matchingProfile?.profile_id || profiles[0]?.profile_id || '')
+  const [expiry, setExpiry] = useState<SpeakerEnrollPayload['expiry_days']>(180)
+  const [consent, setConsent] = useState(false)
+  const [alsoLabel, setAlsoLabel] = useState(false)
+  const [retry, setRetry] = useState<{ name: string; profileId?: string } | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+  const mounted = useRef(false)
+  const expired = !sample || group?.group_id !== original.group?.group_id
+  useLayoutEffect(() => {
+    mounted.current = !expired
+    if (expired) onClose('所选原话已不可用，操作已取消。')
+    return () => { mounted.current = false }
+  }, [expired, onClose])
+
+  const windowKey = audioWindow(sample?.segment)
+  useLayoutEffect(() => {
+    setConsent(false)
+    setAlsoLabel(false)
+  }, [sample?.id, sample?.token, windowKey, existing, profileId, expiry])
+
+  if (!sample || expired) return null
+  const groupUpdated = group && original.group && groupChanged(original.group, group)
+  const sampleUpdated = sample.token !== original.sample.token
+  const audioUpdated = windowKey !== audioWindow(original.sample.segment)
+  const unavailable = !sample.token || (group && !group.group_state_token) || (audioUpdated && !sampleUpdated)
+  const changed = groupUpdated || sampleUpdated || audioUpdated
+  const latest: EnrollmentScope = { group, sample }
+  const scope = changed ? latest : original
+  const count = group?.segment_count ?? 1
+  const selectedProfile = profiles.find(p => p.profile_id === profileId)
+  const displayName = existing ? selectedProfile?.display_name ?? '' : name.trim()
+
+  async function save() {
+    if (busy || unavailable || !scope.sample.token) return
+    if (!retry && (!consent || !displayName)) return
+    setBusy(true)
+    setError('')
+    // Freeze the exact selection accepted on this click before waiting for the enrollment request.
+    if (!retry) setOriginal(scope)
+    try {
+      let label = retry
+      if (!label) {
+        const created = await onEnroll({
+          meeting_id: meetingId,
+          segment_id: scope.sample.id,
+          expected_segment_token: scope.sample.token,
+          ...(scope.group ? { group_id: scope.group.group_id, expected_group_token: scope.group.group_state_token } : {}),
+          ...(existing ? { profile_id: profileId } : { display_name: displayName }),
+          expiry_days: expiry,
+          consent_confirmed: true,
+        })
+        if (!mounted.current) return
+        if (alsoLabel) label = { name: displayName, profileId: existing ? profileId : created?.profile_id }
+      }
+      if (label && onApplyLabel) {
+        try {
+          await onApplyLabel(nameAction(scope, label.name, label.profileId))
+        } catch (err) {
+          if (!mounted.current) return
+          setRetry(label)
+          setError('声纹已提交，标注未保存。' + speakerError(err, '请核对范围后单独重试标注。'))
+          return
+        }
+      }
+      if (mounted.current) onClose()
+    } catch (err) {
+      setConsent(false)
+      setError(speakerError(err, '登记本机声纹失败，请核对采样原话后重试。'))
+    } finally {
+      if (mounted.current) setBusy(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2 text-[12px] text-[var(--body-ink)]">
+      {original.group && group && <GroupChangeNotice original={original.group} current={group} />}
+      {(sampleUpdated || audioUpdated) && (
+        <div role="status" className="space-y-1 text-[var(--warning)]">
+          <p>{retry ? '原话已更新，请核对标注范围。' : '采样原话或授权已更新，请重新核对并勾选同意。'}</p>
+          <SpeakerExcerpt label={retry ? '登记原话' : '原采样'} segment={original.sample.segment} />
+        </div>
+      )}
+      {unavailable && <p role="alert" className="text-[var(--warning)]">原话或分组尚未同步，请刷新后重试。</p>}
+      <div data-testid={group ? 'speaker-bar-enroll-preview' : undefined}>
+        <SpeakerExcerpt label={retry ? '待标注原话' : '采样原话'} segment={sample.segment} />
+      </div>
+      {retry ? (
+        <p>仅重试将{group ? `本组（${count} 句）` : '这一句'}标注为「{retry.name}」，不会重复登记声纹。</p>
+      ) : (
+        <fieldset disabled={busy} className="space-y-2 min-w-0">
+          {group && samples.length > 1 && (
+            <label className="flex items-center gap-2">
+              <span className="shrink-0">选择采样原话</span>
+              <select
+                aria-label="选择采样原话"
+                className="mac-select !h-[30px] text-[12px] min-w-0 flex-1"
+                value={sample.id}
+                onChange={e => {
+                  const chosen = samples.find(item => item.id === e.target.value)
+                  if (chosen) setOriginal({ ...original, sample: chosen })
+                  setError('')
+                }}
+              >
+                {samples.map(item => (
+                  <option key={item.id} value={item.id}>
+                    {item.segment && excerptSource(item.segment)} · {(item.voicedMs / 1000).toFixed(1)} 秒 · {item.segment?.text.slice(0, 36)}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="inline-flex gap-2">
+              <label className="inline-flex items-center gap-1">
+                <input type="radio" name={modeName} checked={!existing} onChange={() => setExisting(false)} />
+                {group ? '新建档案' : '新建声纹档案'}
+              </label>
+              {(profiles.length > 0 || existing) && (
+                <label className="inline-flex items-center gap-1">
+                  <input type="radio" name={modeName} checked={existing} onChange={() => setExisting(true)} />
+                  补充到已有档案
+                </label>
+              )}
+            </div>
+            {existing ? (
+              <select
+                aria-label={group ? '选择已有声纹档案' : '目标声纹档案'}
+                value={selectedProfile ? profileId : ''}
+                onChange={e => setProfileId(e.target.value)}
+                className="mac-select flex-1 min-w-[140px] !h-[30px] text-[12px]"
+              >
+                {!selectedProfile && <option value="">请重新选择档案</option>}
+                {profiles.map(profile => (
+                  <option key={profile.profile_id} value={profile.profile_id}>
+                    {profile.display_name}（已存 {profile.active_samples} 条）
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                aria-label="声纹档案称呼"
+                placeholder="声纹档案称呼（如：张工）"
+                value={name}
+                maxLength={40}
+                onChange={e => setName(e.target.value)}
+                className="mac-field flex-1 min-w-[140px] !h-[30px] text-[12px]"
+              />
+            )}
+            <select
+              aria-label={group ? '声纹保管期限' : '本机保管期限'}
+              value={expiry}
+              onChange={e => setExpiry(Number(e.target.value) as SpeakerEnrollPayload['expiry_days'])}
+              className="mac-select !h-[30px] text-[12px]"
+            >
+              {[30, 90, 180, 365].map(days => <option key={days} value={days}>{days} 天后过期</option>)}
+            </select>
+          </div>
+          <label className="flex items-start gap-2 cursor-pointer leading-relaxed">
+            <input type="checkbox" className="mac-checkbox mt-0.5 shrink-0" checked={consent}
+              disabled={Boolean(unavailable)} onChange={e => setConsent(e.target.checked)} />
+            我确认已告知发言人，所选原话为单人清晰发言。同意仅在本机加密保存声纹，用于跨场识别建议，可随时在设置中删除。
+          </label>
+          {onApplyLabel && (
+            <label className="flex items-start gap-2 cursor-pointer leading-relaxed">
+              <input type="checkbox" className="mac-checkbox mt-0.5 shrink-0" checked={alsoLabel}
+                onChange={e => setAlsoLabel(e.target.checked)} />
+              同时将本场{group ? `该组（${count} 句）` : '这一句'}标注为此称呼（默认仅建档不改名）
+            </label>
+          )}
+        </fieldset>
+      )}
+      {error && <p role="alert" className="text-[var(--danger)]">{error}</p>}
+      <div className="flex flex-wrap items-center justify-end gap-2">
+        <button type="button" disabled={busy} onClick={() => onClose()} className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]">
+          {retry ? '稍后处理' : '取消'}
+        </button>
+        <button type="button" disabled={busy || Boolean(unavailable) || (!retry && (!consent || !displayName))}
+          onClick={() => void save()} className="mac-btn-primary !h-[28px] !px-3 text-[12px]">
+          {busy ? '提交中…' : retry
+            ? changed ? `按最新 ${count} 句重试标注` : '重试标注本场'
+            : changed ? `按最新 ${count} 句范围保存声纹` : '保存本机声纹'}
+        </button>
+      </div>
+    </div>
+  )
+}
