@@ -1124,6 +1124,7 @@ private struct AnalyzeFileRequest: Decodable {
 }
 
 private struct SegmentResultOutput: Encodable {
+    var request_id: String? = nil
     let segment_id: String
     let quality: String // "speech" | "overlap" | "unresolved"
     let group: String?
@@ -1167,6 +1168,7 @@ private struct LiveSessionInit: Decodable {
 }
 
 private struct LiveCommand: Decodable {
+    let request_id: String?
     let cmd: String
     let segment_id: String?
     let start_ms: Int?
@@ -1605,15 +1607,15 @@ private final class LiveAudioState: @unchecked Sendable {
         }
 
         let wantStart = UInt64(max(0, startMS)) * 16
-        let wantEnd = UInt64(max(startMS, endMS)) * 16
+        let wantEnd = UInt64(max(0, endMS)) * 16
         let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
-        guard wantCount > 0 else { return (nil, overlap, slot) }
+        guard wantCount > 0 else { return (nil, 0, nil) }
 
         let floorFrame = max(ringStartFrame, authorizedStartFrame)
         let ringEnd = ringStartFrame + UInt64(ring.count)
         let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
-        guard hi > lo else { return (nil, overlap, slot) }
+        guard hi > lo else { return (nil, 0, nil) }
 
         // Subtract all dropped-frame gap ranges inside [lo, hi) so dropped packets never inflate coverage (G3).
         var droppedFrames: UInt64 = 0
@@ -1630,7 +1632,7 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
         guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
-            return (nil, overlap, slot)
+            return (nil, 0, nil)
         }
         let iLo = Int(lo - ringStartFrame)
         let iHi = Int(hi - ringStartFrame)
@@ -1726,14 +1728,18 @@ private func handleLiveSession(_ firstLine: Data) throws {
             break
         }
         if cmd.cmd == "classify_segment",
-           let segID = cmd.segment_id, let sMS = cmd.start_ms, let eMS = cmd.end_ms {
+           let requestID = cmd.request_id, !requestID.isEmpty,
+           let segID = cmd.segment_id, let sMS = cmd.start_ms, let eMS = cmd.end_ms,
+           sMS >= 0, eMS > sMS, eMS <= Int.max / 16 {
             // Wait up to 400 ms for in-flight AF_UNIX audio frames up to end_ms before slicing (G3).
             if eMS > sMS {
                 state.waitForWatermark(targetEndFrame16k: UInt64(eMS) * 16, timeoutSeconds: 0.40)
             }
             let (samples, overlapFrac, dominantSlot) = state.extractWindow(startMS: sMS, endMS: eMS)
             var out: SegmentResultOutput
-            if overlapFrac >= 0.35 {
+            if samples == nil {
+                out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
+            } else if overlapFrac >= 0.35 {
                 out = SegmentResultOutput(segment_id: segID, quality: "overlap", group: nil, voiced_ms: 0, embedding: nil)
             } else if let samples, !samples.isEmpty {
                 let slice = samples[samples.startIndex..<samples.endIndex]
@@ -1753,6 +1759,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
             } else {
                 out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
             }
+            out.request_id = requestID
             struct Envelope: Encodable {
                 let type: String
                 let result: SegmentResultOutput

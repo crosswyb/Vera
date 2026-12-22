@@ -57,6 +57,13 @@ else
 fi
 chmod -R go-w "$models_dir"
 
+# Use the production ring and deterministic masks so overlap cannot mask a gap.
+cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmoke.swift"
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
+  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "$tmp/WindowSmoke.swift" -o "$tmp/window-smoke"
+"$tmp/window-smoke" "$models_dir"
+
 # 3. Synthesize 2-speaker Chinese PCM WAV + AAC M4A clips using macOS `say` (zero real user audio)
 say -v "Tingting (中文（中国大陆）)" "今天我们重点复盘一下第一季度的核心交付进度和风险清单，请各位先看大盘数据。" -o "$tmp/s1a.aiff"
 say -v "Eddy (中文（中国大陆）)" "收到，我这边补充一下客户端性能压测结果，目前内存占用和延迟都控制在目标阈值以内。" -o "$tmp/s2a.aiff"
