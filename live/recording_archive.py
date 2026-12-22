@@ -45,7 +45,7 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
         if current[2] <= 0 or record.get("unverified_source"):
             return None
         # Legacy imports have a content receipt but no closing stat. Only the
-        # explicit playback reader may hash a whole file, never a writer.
+        # explicit playback and speaker readers may hash a whole file, never a writer.
         if expected is None and verify_legacy_import and record.get("source") == "file":
             original = meeting.get("audio_import") or {}
             if (original.get("original_path") == relative and original.get("audio_digest")
