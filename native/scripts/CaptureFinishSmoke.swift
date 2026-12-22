@@ -816,6 +816,17 @@ private final class FixtureSpeakerSocket {
 
     var hasConnection: Bool { readable(listener, wait: 0) }
 
+    var disconnected: Bool {
+        var byte: UInt8 = 0
+        return client >= 0 && recv(client, &byte, 1, MSG_PEEK | MSG_DONTWAIT) == 0
+    }
+
+    var hasSamples: Bool {
+        if client < 0 && hasConnection { client = Darwin.accept(listener, nil, nil) }
+        var byte: UInt8 = 0
+        return client >= 0 && recv(client, &byte, 1, MSG_PEEK | MSG_DONTWAIT) > 0
+    }
+
     private func read(_ count: Int) throws -> Data {
         var data = Data(count: count)
         try data.withUnsafeMutableBytes { bytes in
@@ -864,11 +875,114 @@ private func speakerPCM(_ value: Float, frames: Int, rate: Double = 16_000,
     return buffer
 }
 
+@MainActor private let fixtureHelperSource = FixtureQuitAudioSource()
+
+@MainActor
+private func verifyCaptureBoundaries() async throws {
+    var failures: [String] = []
+    let sid = "ls_1_0123456789ab"
+    for conflict in [#"{"command":"start","meeting_id":"rejected","capture_epoch":"other"}"#,
+                     #"{"command":"start","meeting_id":"rejected"}"#] {
+        let host = Host()
+        var rejected = false
+        let forward = host.core.onEvent
+        host.core.onEvent = { event in
+            if event.code == "start_rejected" && event.captureEpoch == "active" { rejected = true }
+            forward?(event)
+        }
+        let socket = try FixtureSpeakerSocket(.system)
+        let command: [String: Any] = ["command": "start", "meeting_id": "fixture", "capture_epoch": "active",
+            "speaker_session_id": sid, "speaker_prebuffer_enabled": true,
+            "speaker_tracks": [["source": "system", "socket_path": socket.target.socketPath, "worker_pid": getpid()]]]
+        host.dispatch(String(decoding: try JSONSerialization.data(withJSONObject: command), as: UTF8.self))
+        await host.startTask?.value
+        fixtureHelperSource.onAudio?(speakerPCM(0.5, frames: 320))
+        try await waitForSpeakerFixture { socket.hasSamples }
+        let first = try socket.packet()
+        precondition(first.samples == Array(repeating: 0.5, count: 320))
+        host.dispatch(conflict)
+        await host.startTask?.value
+        precondition(rejected && host.core.state == "running")
+        host.dispatch(#"{"command":"speaker_stop","capture_epoch":"active","speaker_session_id":"ls_1_0123456789ab"}"#)
+        fixtureHelperSource.onAudio?(speakerPCM(-0.75, frames: 320))
+        try await waitForSpeakerFixture { socket.disconnected || socket.hasSamples }
+        if socket.hasSamples { failures.append("stop ignored after " + conflict) }
+        await host.shutdown()
+    }
+
+    var now: UInt64 = 20_000_000_000
+    let relay = ConsentGatedSpeakerRelay(clock: { now })
+    relay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+    now += 10_000_000
+    let impossible = speakerPCM(0.5, frames: 1600)
+    for i in 0..<1440 { impossible.floatChannelData![0][i] = -0.75 }
+    relay.enqueue(relay.capturePacket(impossible, bufferStartNs: now, usesDeviceClock: true), startFrameSourceRate: 0)
+    if relay.syncBufferedSummaryForTesting().sampleCount != 0 { failures.append("future samples accepted") }
+    relay.close()
+
+    let mic = FixtureQuitAudioSource(), system = FixtureQuitAudioSource()
+    let core = AudioCore(makeSource: { kind, _ in kind == .microphone ? mic : system }, requestMicrophoneAccess: { true })
+    try await core.start(.init(meetingID: "fixture", sources: [.system, .microphone], transcribe: false,
+                               captureEpoch: "active", speakerPrebufferEnabled: true, speakerSessionID: "provisional"))
+    let slow = try FixtureSpeakerSocket(.system, ready: false), fast = try FixtureSpeakerSocket(.microphone)
+    if core.attachSpeakerProcessing(epoch: "active", sessionID: "provisional", targets: [slow.target]) {
+        failures.append("provisional session accepted")
+    }
+    precondition(core.armSpeakerProcessing(epoch: "active", sessionID: sid) != nil)
+    var receipts: [[String]] = []
+    core.onSpeakerAttached = { _, _, _, sources in receipts.append(sources) }
+    func attach(_ socket: FixtureSpeakerSocket) {
+        precondition(core.attachSpeakerProcessing(epoch: "active", sessionID: sid, targets: [socket.target]))
+    }
+    attach(slow)
+    attach(fast)
+    try await waitForSpeakerFixture { receipts.first == ["microphone"] }
+    try slow.start()
+    try await waitForSpeakerFixture { slow.hasConnection && fast.hasConnection }
+    mic.onAudio?(speakerPCM(0.25, frames: 320))
+    system.onAudio?(speakerPCM(0.5, frames: 320))
+    try await waitForSpeakerFixture { fast.hasSamples && slow.hasSamples }
+    let micPacket = try fast.packet(), systemPacket = try slow.packet()
+    precondition(micPacket.samples.count == 320 && systemPacket.samples.count == 320)
+    do { try await waitForSpeakerFixture { receipts.last == ["microphone", "system"] } }
+    catch { failures.append("missing cumulative receipt") }
+    let replacement = try FixtureSpeakerSocket(.system)
+    let count = receipts.count
+    attach(replacement)
+    try await waitForSpeakerFixture { receipts.count > count }
+    system.onAudio?(speakerPCM(0.125, frames: 320))
+    if replacement.hasConnection {
+        try await waitForSpeakerFixture { replacement.hasSamples }
+        let packet = try replacement.packet()
+        precondition(packet.samples == Array(repeating: 0.125, count: 320))
+        precondition(receipts.last == ["microphone", "system"])
+        try await waitForSpeakerFixture { slow.disconnected }
+        let beforeRetry = receipts.count
+        attach(replacement)
+        try await waitForSpeakerFixture { receipts.count > beforeRetry }
+        precondition(!replacement.hasConnection && !replacement.disconnected)
+        let wrongPID = SpeakerLiveTrackTarget(source: .system, socketPath: replacement.target.socketPath,
+                                              workerPID: getpid() + 1)
+        let beforeMismatch = receipts.count
+        precondition(core.attachSpeakerProcessing(epoch: "active", sessionID: sid, targets: [wrongPID]))
+        try await waitForSpeakerFixture { receipts.count > beforeMismatch && replacement.disconnected }
+        precondition(receipts.last == ["microphone"])
+    } else {
+        failures.append("replacement disconnected")
+        try await waitForSpeakerFixture { slow.hasSamples || slow.disconnected }
+    }
+    await core.stop()
+    if slow.hasSamples { failures.append("old endpoint received replacement PCM") }
+    guard failures.isEmpty else { throw DesktopError(message: failures.joined(separator: ", ")) }
+    print("Capture start conflicts, callback duration, registered sessions, concurrent tracks and replacement passed.")
+}
+
 private func verifySpeakerResampling() throws {
     func waveform(rate: Int, oldValue: Float, byTime: Bool) throws -> [Float] {
-        let relay = ConsentGatedSpeakerRelay(clock: { 20_000_000_000 })
+        var now: UInt64 = 20_000_000_000
+        let relay = ConsentGatedSpeakerRelay(clock: { now })
         defer { relay.close() }
-        let sid = "ls_rate"
+        let sid = "ls_7_0123456789ab"
         let start = UInt64(19 * rate)
         // Exercise each lower bound independently. With the explicit frame
         // bound disabled, only the clock can exclude the unauthorized second.
@@ -877,6 +991,7 @@ private func verifySpeakerResampling() throws {
         let source = speakerPCM(0.5, frames: rate * 2, rate: Double(rate), interleaved: rate == 48_000)
         let oldSamples = rate * Int(source.format.channelCount)
         for i in 0..<oldSamples { source.floatChannelData![0][i] = oldValue }
+        now = 21_000_000_000
         let packet = relay.capturePacket(source, bufferStartNs: byTime ? 19_000_000_000 : nil,
                                          usesDeviceClock: byTime)
         relay.enqueue(packet, startFrameSourceRate: start)
@@ -904,11 +1019,14 @@ private func verifySpeakerResampling() throws {
         print("Speaker waveform \(rate) Hz passed, \(first.count) retained samples, 0 differences.")
     }
 
-    let relay = ConsentGatedSpeakerRelay(clock: { 20_000_000_000 })
-    let sid = "ls_reopen"
+    var now: UInt64 = 19_900_000_000
+    let relay = ConsentGatedSpeakerRelay(clock: { now })
+    let sid = "ls_8_0123456789ab"
     relay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
     let old = speakerPCM(-0.75, frames: 1_600)
-    let previous = relay.capturePacket(old, bufferStartNs: 20_000_000_000, usesDeviceClock: true)
+    let start = now
+    now = 20_000_000_000
+    let previous = relay.capturePacket(old, bufferStartNs: start, usesDeviceClock: true)
     let missing = try FixtureSpeakerSocket(.system, ready: false)
     precondition(relay.attach(sessionID: sid, target: missing.target))
     relay.revoke(sessionID: sid)
@@ -922,6 +1040,7 @@ private func verifySpeakerResampling() throws {
     precondition(relay.syncBufferedSummaryForTesting().sampleCount == 0)
     let fresh = speakerPCM(0.5, frames: 1_600)
     fresh.floatChannelData![0][0] = -0.75
+    now = 20_100_000_000
     let packet = relay.capturePacket(fresh, bufferStartNs: 19_999_999_999, usesDeviceClock: true)
     relay.enqueue(packet, startFrameSourceRate: 320_000)
     let socket = try FixtureSpeakerSocket(.system)
@@ -940,7 +1059,7 @@ private func verifyConsentGatedSpeakerRelay() throws {
     precondition(!offState.armed && offState.sampleCount == 0, "Disarmed relay must never buffer audio")
 
     // 2. Arm at frame 320_000 (20s): pre-20s frames dropped, >= 20s frames buffered (No Look-Behind).
-    let authFloor = relay.arm(sessionID: "ls_test_1", authorizedStartFrameSourceRate: 320_000, sourceSampleRate: 16_000)
+    let authFloor = relay.arm(sessionID: "ls_9_0123456789ab", authorizedStartFrameSourceRate: 320_000, sourceSampleRate: 16_000)
     precondition(authFloor == 320_000)
     for start: UInt64 in [192_000, 288_000] {
         relay.enqueue(speakerPCM(-0.75, frames: start == 192_000 ? 16_000 : 1_600),
@@ -962,19 +1081,19 @@ private func verifyConsentGatedSpeakerRelay() throws {
     relay.enqueue(overlap, startFrameSourceRate: 335_000, sourceSampleRate: 16_000)
     relay.enqueue(speakerPCM(0.125, frames: 800), startFrameSourceRate: 340_000, sourceSampleRate: 16_000)
     let socket = try FixtureSpeakerSocket(.system)
-    precondition(relay.attach(sessionID: "ls_test_1", target: socket.target))
+    precondition(relay.attach(sessionID: "ls_9_0123456789ab", target: socket.target))
     let first = try socket.packet(), second = try socket.packet(), third = try socket.packet()
     precondition(first.start == 320_000 && first.samples.count == 16_000 && first.samples.allSatisfy { $0 == 0.5 })
     precondition(second.start == 336_000 && second.samples.count == 1_000 && second.samples.allSatisfy { $0 == 0.25 })
     precondition(third.start == 340_000 && third.samples.count == 800)
 
     // 3. Wrong session revoke does not drop active session; matching revoke zeroes and deallocates immediately.
-    relay.arm(sessionID: "ls_test_1", authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+    relay.arm(sessionID: "ls_9_0123456789ab", authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
     relay.enqueue(speakerPCM(0.25, frames: 1600), startFrameSourceRate: 0, sourceSampleRate: 16_000)
     precondition(relay.syncBufferedSummaryForTesting().sampleCount == 1600)
-    relay.revoke(sessionID: "ls_wrong")
+    relay.revoke(sessionID: "ls_10_0123456789ab")
     precondition(relay.syncBufferedSummaryForTesting().armed)
-    relay.revoke(sessionID: "ls_test_1")
+    relay.revoke(sessionID: "ls_9_0123456789ab")
     let revokedState = relay.syncBufferedSummaryForTesting()
     precondition(!revokedState.armed && revokedState.sampleCount == 0 && revokedState.minStartFrame == nil,
                  "Revoked relay did not zero/clear pre-buffer")
@@ -1011,7 +1130,7 @@ private func verifySpeakerBacklog() async throws {
         let old = speakerPCM(-0.75, frames: 320)
         for _ in 0..<count { source.onAudio?(old) }
         let start = UInt64(count * 320)
-        let sid = "ls_queue"
+        let sid = "ls_1_0123456789ab"
         precondition(core.armSpeakerProcessing(epoch: epoch, sessionID: sid) == ["system": start])
         if count == 128 {
             // The full 128-slot stream needs a free slot before the next callback.
@@ -1054,7 +1173,7 @@ private func verifySpeakerPreparation() async throws {
                              return true
                          })
     var acknowledgements: [[String]] = []
-    let sid = "ls_ready"
+    let sid = "ls_2_0123456789ab"
     core.onSpeakerAttached = { meeting, epoch, session, attached in
         precondition(meeting == "fixture" && session == sid && epoch == "delayed")
         acknowledgements.append(attached)
@@ -1093,24 +1212,24 @@ private func verifySpeakerPreparation() async throws {
     let cancelled = Task.immediate { @MainActor in
         try await core.start(.init(meetingID: "fixture", sources: [.microphone], transcribe: false,
                                    captureEpoch: "cancelled", speakerLiveTargets: [stale.target],
-                                   speakerPrebufferEnabled: true, speakerSessionID: "ls_cancel"))
+                                   speakerPrebufferEnabled: true, speakerSessionID: "ls_3_0123456789ab"))
     }
     precondition(core.state == "preparing")
-    core.revokeSpeakerProcessing(epoch: "cancelled", sessionID: "ls_cancel")
-    core.revokeSpeakerProcessing(epoch: "cancelled", sessionID: "ls_late")
-    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_late") == nil)
-    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_cancel") == nil)
-    precondition(!core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_cancel", targets: [stale.target]))
-    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_second") == ["microphone": 0])
-    precondition(core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_second", targets: [stale.target]))
+    core.revokeSpeakerProcessing(epoch: "cancelled", sessionID: "ls_3_0123456789ab")
+    core.revokeSpeakerProcessing(epoch: "cancelled", sessionID: "ls_4_0123456789ab")
+    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_4_0123456789ab") == nil)
+    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_3_0123456789ab") == nil)
+    precondition(!core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_3_0123456789ab", targets: [stale.target]))
+    precondition(core.armSpeakerProcessing(epoch: "cancelled", sessionID: "ls_5_0123456789ab") == ["microphone": 0])
+    precondition(core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_5_0123456789ab", targets: [stale.target]))
     core.revokeSpeakerProcessing(epoch: "cancelled")
     try await cancelled.value
-    precondition(!core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_second", targets: [stale.target]))
+    precondition(!core.attachSpeakerProcessing(epoch: "cancelled", sessionID: "ls_5_0123456789ab", targets: [stale.target]))
     precondition(core.state == "running" && !stale.hasConnection)
     await core.stop()
 
     let off = try FixtureSpeakerSocket(.system)
-    for (enabled, candidate) in [(false, "ls_disabled" as String?), (true, nil), (true, ""), (true, "bad id"), (true, "off")] {
+    for (enabled, candidate) in [(false, "ls_6_0123456789ab" as String?), (true, nil), (true, ""), (true, "bad id"), (true, "off")] {
         try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false, captureEpoch: "off",
                                    speakerLiveTargets: [off.target], speakerPrebufferEnabled: enabled,
                                    speakerSessionID: candidate))
@@ -1148,7 +1267,9 @@ private func verifyAuthorizedFirstSecond() async throws {
     // Invalid hardware times must leave a gap only on the speaker side.
     source.deliver(speakerPCM(-0.75, frames: 320), hostTime: nil)
     source.deliver(speakerPCM(-0.75, frames: 320), hostTime: 1)
-    source.deliver(speakerPCM(0.25, frames: 320), hostTime: AudioGetCurrentHostTime())
+    let finalStart = AudioGetCurrentHostTime()
+    try await Task.sleep(for: .milliseconds(20))
+    source.deliver(speakerPCM(0.25, frames: 320), hostTime: finalStart)
     try await waitForSpeakerFixture { core.reportStatus(); return received == 16_960 }
     let socket = try FixtureSpeakerSocket(.system)
     precondition(core.attachSpeakerProcessing(epoch: "timed", sessionID: sid, targets: [socket.target]))
@@ -1171,6 +1292,7 @@ struct CaptureFinishSmokeMain {
         try verifyOriginalSaveStaging()
         try DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()
+        try await verifyCaptureBoundaries()
         try verifyConsentGatedSpeakerRelay()
         try verifySpeakerResampling()
         try await verifySpeakerBacklog()

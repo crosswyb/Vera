@@ -12,6 +12,13 @@ source = (native / 'Sources/DesktopHost/DesktopHost.swift').read_text()
 marker = '\n@main\nstruct DesktopHostMain {'
 assert source.count(marker) == 1, 'Cannot isolate DesktopHost entry point'
 source = source.split(marker)[0].replace('import AudioCore\n', '')
+helper = (native / 'Sources/AudioHelper/AudioHelper.swift').read_text()
+assert helper.count('struct AudioHelperMain {') == 1
+helper = helper.split('@main')[0].replace('import AudioCore', '')
+assert helper.count('let core = AudioCore()') == 1 and helper.count('includedProcessID: command.processID,') == 1
+helper = helper.replace('let core = AudioCore()', 'let core = AudioCore(makeSource: { _, _ in fixtureHelperSource })')
+helper = helper.replace('includedProcessID: command.processID,', 'transcribe: false, includedProcessID: command.processID,')
+source += chr(10) + helper
 (fixture / 'CaptureFinishFixture.swift').write_text(
     source + '\n' + (native / 'scripts/CaptureFinishSmoke.swift').read_text())
 PY
