@@ -307,24 +307,36 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         config.timeoutIntervalForResource = resourceTimeout
         return URLSession(configuration: config, delegate: LocalRequestDelegate(), delegateQueue: nil)
     }
+    private static func resolveDirectoryOverrideWithFlag(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        keys: [String],
+        defaultRelativePath: String
+    ) -> (url: URL, isCustomOverride: Bool) {
+        for key in keys {
+            if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+                let expanded = (raw as NSString).expandingTildeInPath
+                if expanded.hasPrefix("/") {
+                    return (URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL, true)
+                }
+            }
+        }
+        return (
+            FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(defaultRelativePath, isDirectory: true),
+            false
+        )
+    }
+
     private static func resolveDirectoryOverride(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         keys: [String],
         defaultRelativePath: String
     ) -> URL {
-        for key in keys {
-            if let raw = environment[key]?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
-                let expanded = (raw as NSString).expandingTildeInPath
-                if expanded.hasPrefix("/") {
-                    return URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
-                }
-            }
-        }
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(defaultRelativePath, isDirectory: true)
+        resolveDirectoryOverrideWithFlag(environment: environment, keys: keys, defaultRelativePath: defaultRelativePath).url
     }
 
     private let stateDirectory: URL
+    private let stateDirectoryIsCustom: Bool
     private let outputRoot: URL
     private let speakerQA: SpeakerQAWorkspace?
     #if VERA_SPEAKER_QA
@@ -352,12 +364,22 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     init(speakerQA: SpeakerQAWorkspace? = nil) {
         self.speakerQA = speakerQA
-        self.stateDirectory = speakerQA?.state ?? Self.resolveDirectoryOverride(
-            keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
-            defaultRelativePath: "Library/Application Support/ZSJH/Workbench")
-        self.outputRoot = speakerQA?.output ?? Self.resolveDirectoryOverride(
-            keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
-            defaultRelativePath: "Documents/ZSJH/Meetings")
+        if let qa = speakerQA {
+            self.stateDirectory = qa.state
+            self.stateDirectoryIsCustom = true
+            self.outputRoot = qa.output
+        } else {
+            let resolvedState = Self.resolveDirectoryOverrideWithFlag(
+                keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
+                defaultRelativePath: "Library/Application Support/ZSJH/Workbench"
+            )
+            self.stateDirectory = resolvedState.url
+            self.stateDirectoryIsCustom = resolvedState.isCustomOverride
+            self.outputRoot = Self.resolveDirectoryOverride(
+                keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
+                defaultRelativePath: "Documents/ZSJH/Meetings"
+            )
+        }
         super.init()
     }
 
@@ -917,6 +939,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return captureInputsStopped && !bridgeFailed && backend?.isRunning != true
     }
 
+    private func teardownSpeakerLocalCoordinator() {
+        speakerLocalTask?.cancel()
+        speakerLocalTask = nil
+        if let coord = speakerLocalCoordinator {
+            speakerLocalCoordinator = nil
+            Task { await coord.stopLiveSession() }
+        }
+        speakerLocalToken = ""
+    }
+
     private func reconnectHost() {
         guard canReconnectBackend else { return }
         if let url = webView.url, isWorkbench(url) {
@@ -925,6 +957,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let preserveHelper = activeOutbox != nil && captureInputsStopped && !bridgeFailed && helper?.isRunning == true
         let previousBackend = backend
         let previousHelper = preserveHelper ? nil : helper
+        teardownSpeakerLocalCoordinator()
         recoveryInProgress = true
         startupFailed = false
         recoveryMessage = "正在重新连接本机服务…"
@@ -1265,12 +1298,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
-        speakerLocalTask?.cancel(); speakerLocalTask = nil
-        if let coord = speakerLocalCoordinator {
-            speakerLocalCoordinator = nil
-            Task { await coord.stopLiveSession() }
-        }
-        speakerLocalToken = ""
+        teardownSpeakerLocalCoordinator()
         #if VERA_SPEAKER_QA
         speakerCleanupTask?.cancel(); speakerCleanupTask = nil
         speakerCleanupToken = nil
@@ -1579,15 +1607,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         publishNativeState()
         startUpdateChecks()
         if speakerQA == nil, !speakerLocalToken.isEmpty, speakerLocalCoordinator == nil {
-            let env = ProcessInfo.processInfo.environment
-            let customState = !(env["VERA_WORKBENCH_STATE_DIR"] ?? "").isEmpty || !(env["ZSJH_WORKBENCH_STATE_DIR"] ?? "").isEmpty
+            let vaultRoot = stateDirectoryIsCustom
+                ? stateDirectory.appendingPathComponent("SpeakerVault", isDirectory: true)
+                : stateDirectory.deletingLastPathComponent().appendingPathComponent("SpeakerVault", isDirectory: true)
             let coord = SpeakerLocalCoordinator(
-                stateDirectory: stateDirectory,
+                vaultRoot: vaultRoot,
                 outputRoot: outputRoot,
                 port: port,
                 agentToken: agentToken,
                 localSpeakerToken: speakerLocalToken,
-                useLoginKeychainUnlock: !customState,
+                useLoginKeychainUnlock: !stateDirectoryIsCustom,
                 onMeetingUpdated: { [weak self] mid in
                     Task { @MainActor [weak self] in
                         self?.notifyWorkbenchMeetingDirty(mid)
@@ -3002,6 +3031,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 if provider != "apple_local" && provider != "qwen_local" { renewSpeechLease(meeting: meeting, epoch: epoch, kind: "live", sources: sources) }
                 monitorMeeting(meeting: meeting, epoch: epoch)
             } catch {
+                if let coord = speakerLocalCoordinator {
+                    await coord.stopLiveSession()
+                }
                 if let (manifest, outbox) = unopened {
                     // A returned error cannot prove registration didn't commit.
                     // Persist a no-device-opened record and acknowledge it idempotently.
@@ -3127,13 +3159,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             processActiveOutbox(manifest, directory: directory)
         }
         sendHelper(["command": "stop"])
-        if let coord = speakerLocalCoordinator {
-            Task { await coord.stopLiveSession() }
-        }
         stopWatchdog?.cancel()
         stopWatchdog = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
             guard let self, self.activeMeeting != nil else { return }
+            if let coord = self.speakerLocalCoordinator {
+                await coord.stopLiveSession()
+            }
             self.captureFinish = "failed"
             self.captureState = "error"
             self.status = "录音或转写收尾未确认。本机记录已保留；请检查磁盘空间和目录权限，再点击“重试保存”。"
@@ -3680,6 +3712,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             throw DesktopError(message: "会议服务未确认收尾结果。")
         }
         if result != "failed" { try? FileManager.default.removeItem(at: directory) }
+        if let coord = speakerLocalCoordinator {
+            Task { await coord.stopLiveSession() }
+        }
         return result
     }
 
@@ -3829,6 +3864,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         recoveryMessage = message
         diagnosticsCopied = false
         bridgeFailed = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        if let coord = speakerLocalCoordinator {
+            Task { await coord.stopLiveSession() }
+        }
         if helper?.isRunning == true {
             // EOF synchronously releases the capture inputs in AudioHelper.
             try? helperInput?.close(); helperInput = nil
@@ -3944,12 +3982,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
-        speakerLocalTask?.cancel(); speakerLocalTask = nil
-        if let coord = speakerLocalCoordinator {
-            speakerLocalCoordinator = nil
-            Task { await coord.stopLiveSession() }
-        }
-        speakerLocalToken = ""
+        teardownSpeakerLocalCoordinator()
         #if VERA_SPEAKER_QA
         speakerCleanupTask?.cancel(); speakerCleanupTask = nil
         speakerCleanupToken = nil

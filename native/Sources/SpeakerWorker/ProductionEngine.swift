@@ -632,13 +632,17 @@ private func handleEmbedCut(_ data: Data) throws {
     FileHandle.standardOutput.write(encoded + Data([10]))
 }
 
-/// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + 10 Hz LS-EEND masks.
+/// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + time-aligned 10 Hz LS-EEND masks.
 private final class LiveAudioState: @unchecked Sendable {
     private let lock = NSLock()
     private let maxSamples = 45 * 16_000
+    private let maxMaskGapFrames: UInt64 = 5 * 16_000 // >5s silence resets LS-EEND cleanly
     private var ring: [Float] = []
     private var ringStartFrame: UInt64 = 0
     private var rawMasks: [UInt16] = []
+    private var masksStartStep: Int = 0
+    private var masksFeedEndFrame: UInt64 = 0
+    private var masksInitialized = false
     private let lseend: ProductionLSEEND
     private var residual16k: [Float] = []
 
@@ -648,15 +652,22 @@ private final class LiveAudioState: @unchecked Sendable {
     }
 
     func ingest(startFrame: UInt64, samples: [Float]) {
+        guard !samples.isEmpty else { return }
         lock.lock()
         defer { lock.unlock() }
+        // 1. Maintain exact 16 kHz ring buffer timeline (never splice silence into speech after >45s gap).
         if ring.isEmpty {
             ringStartFrame = startFrame
         } else {
             let expected = ringStartFrame + UInt64(ring.count)
             if startFrame > expected {
-                let gap = Int(min(UInt64(maxSamples), startFrame - expected))
-                ring.append(contentsOf: [Float](repeating: 0, count: gap))
+                let gap = startFrame - expected
+                if gap >= UInt64(maxSamples) {
+                    ring.removeAll(keepingCapacity: true)
+                    ringStartFrame = startFrame
+                } else {
+                    ring.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
+                }
             }
         }
         ring.append(contentsOf: samples)
@@ -665,7 +676,25 @@ private final class LiveAudioState: @unchecked Sendable {
             ring.removeFirst(trim)
             ringStartFrame += UInt64(trim)
         }
+
+        // 2. Maintain time-aligned 10 Hz LS-EEND masks (1600 samples at 16 kHz = 100 ms = 1 step).
+        if !masksInitialized {
+            masksInitialized = true
+            masksStartStep = Int(startFrame / 1600)
+            masksFeedEndFrame = startFrame
+        } else if startFrame > masksFeedEndFrame {
+            let gap = startFrame - masksFeedEndFrame
+            if gap >= maxMaskGapFrames {
+                _ = try? lseend.reset()
+                residual16k.removeAll(keepingCapacity: true)
+                rawMasks.removeAll(keepingCapacity: true)
+                masksStartStep = Int(startFrame / 1600)
+            } else {
+                residual16k.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
+            }
+        }
         residual16k.append(contentsOf: samples)
+        masksFeedEndFrame = max(masksFeedEndFrame, startFrame + UInt64(samples.count))
         let even = (residual16k.count / 2) * 2
         if even >= 1600 {
             let chunk16 = Array(residual16k.prefix(even))
@@ -673,15 +702,50 @@ private final class LiveAudioState: @unchecked Sendable {
             let chunk8 = decimate16kTo8k(chunk16)
             if let masks = try? lseend.push(chunk8) {
                 rawMasks.append(contentsOf: masks)
-                if rawMasks.count > 216_000 { rawMasks.removeFirst(rawMasks.count - 216_000) }
+                if rawMasks.count > 216_000 {
+                    let dropCount = rawMasks.count - 216_000
+                    rawMasks.removeFirst(dropCount)
+                    masksStartStep += dropCount
+                }
             }
         }
     }
 
     func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?) {
         lock.lock()
-        let smoothed = ProductionLSEEND.medianSmooth(rawMasks)
-        let (overlap, slot) = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: startMS, endMS: endMS)
+        // Slice only local window + 2-frame median halo (O(window) instead of O(N) inside lock).
+        let absLo = max(0, startMS / 100)
+        let absHi = max(absLo + 1, (endMS + 99) / 100)
+        let relLo = absLo - masksStartStep
+        let relHi = absHi - masksStartStep
+        var overlap = 0.0
+        var slot: Int? = nil
+        if !rawMasks.isEmpty && relHi > 0 && relLo < rawMasks.count {
+            let padLo = max(0, relLo - 2)
+            let padHi = min(rawMasks.count, relHi + 2)
+            let localSmoothed = ProductionLSEEND.medianSmooth(Array(rawMasks[padLo..<padHi]))
+            let winLo = max(0, relLo - padLo)
+            let winHi = min(localSmoothed.count, relHi - padLo)
+            if winHi > winLo {
+                var total = 0
+                var overlapCount = 0
+                var slotCounts: [Int: Int] = [:]
+                for idx in winLo..<winHi {
+                    let mask = localSmoothed[idx]
+                    if mask == 0 { continue }
+                    total += 1
+                    if mask.nonzeroBitCount >= 2 {
+                        overlapCount += 1
+                    } else {
+                        slotCounts[mask.trailingZeroBitCount, default: 0] += 1
+                    }
+                }
+                if total > 0 {
+                    overlap = Double(overlapCount) / Double(total)
+                    slot = slotCounts.max(by: { $0.value < $1.value })?.key
+                }
+            }
+        }
         let wantStart = UInt64(max(0, startMS)) * 16
         let wantEnd = UInt64(max(startMS, endMS)) * 16
         let ringEnd = ringStartFrame + UInt64(ring.count)

@@ -618,7 +618,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         chunk,
                     )
                 )
-            return self._update_readiness(meetings, questions, documents)
+            speaker_busy = bool(
+                (sl := getattr(self, "speaker_local", None))
+                and sl.has_pending_work(db, principal["project_id"])
+            )
+            return self._update_readiness(meetings, questions, documents, speaker_busy=speaker_busy)
 
     def state_etag(self, principal, scope, mid=None):
         ver = self.store.write_version
@@ -666,13 +670,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if k not in {"search_consent", "search_destination", "topics_enabled", "topic_ask_enabled", "features",
                              "scene_gate_enabled", "claim_audit_enabled"}}
 
-    def _update_readiness(self, meetings, questions, documents):
+    def _update_readiness(self, meetings, questions, documents, *, speaker_busy=False):
         reason = ""
         by_id = {m['id']: m for m in meetings}
         if any(m['state'] == 'active' for m in meetings):
             reason = "请先结束进行中的会议或音频导入，再安装更新。"
         elif any(m['state'] == 'deleting' for m in meetings):
             reason = "正在清理会议，请等待删除完成后再安装更新。"
+        elif speaker_busy:
+            reason = "本机发言人分析或声纹样本清理尚未完成，请稍候再安装更新。"
         elif any(m.get('coordinator_state') == 'running' or (
                 not m.get('research_paused') and m.get('coordinator_state') in {'pending', 'retry_wait'})
                 or m.get('summary', {}).get('state') in {'pending', 'running'}

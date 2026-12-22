@@ -35,6 +35,12 @@ actor SpeakerLocalCoordinator {
     private var wakeContinuation: CheckedContinuation<Void, Never>?
     private var wakePending = false
     private var sampleAttempts: [String: Int] = [:]
+    private var removalAttempts: [String: Int] = [:]
+
+    private enum CoordinatorHTTPFailure: Error {
+        case conflictOrNotFound
+        case unavailable
+    }
 
     private final class LiveTrackWorker {
         let source: AudioSourceKind
@@ -60,7 +66,7 @@ actor SpeakerLocalCoordinator {
     private var liveSuggestionsAllowed = false
 
     init(
-        stateDirectory: URL,
+        vaultRoot: URL,
         outputRoot: URL,
         port: Int,
         agentToken: String,
@@ -68,7 +74,7 @@ actor SpeakerLocalCoordinator {
         useLoginKeychainUnlock: Bool,
         onMeetingUpdated: @escaping @Sendable (String) -> Void
     ) {
-        self.vaultRoot = stateDirectory.deletingLastPathComponent().appendingPathComponent("SpeakerVault", isDirectory: true)
+        self.vaultRoot = vaultRoot
         self.outputRoot = outputRoot
         self.port = port
         self.agentToken = agentToken
@@ -157,7 +163,22 @@ actor SpeakerLocalCoordinator {
             if SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC {
                 query[kSecUseKeychain] = defaultKC
             }
-            let status = SecItemAdd(query as CFDictionary, nil)
+            var status = SecItemAdd(query as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                // Safe self-heal: caller verified neither .domain nor vera-speaker-vault.keychain-db exists on disk.
+                var delQuery: [CFString: Any] = [
+                    kSecClass: kSecClassGenericPassword,
+                    kSecAttrService: Self.unlockKeychainService,
+                    kSecAttrAccount: account,
+                    kSecAttrSynchronizable: false,
+                    kSecUseAuthenticationContext: ctx,
+                ]
+                if let defaultKC {
+                    delQuery[kSecMatchSearchList] = [defaultKC]
+                }
+                SecItemDelete(delQuery as CFDictionary)
+                status = SecItemAdd(query as CFDictionary, nil)
+            }
             guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
             return Array(raw)
         } else {
@@ -290,15 +311,30 @@ actor SpeakerLocalCoordinator {
         return nil
     }
 
-    private func safeMeetingAudioURL(relativePath: String) throws -> URL {
+    private func safeMeetingAudioURL(outputRootPath: String? = nil, relativePath: String) throws -> URL {
         guard !relativePath.isEmpty, !relativePath.hasPrefix("/"),
               !relativePath.contains(".."), !relativePath.utf8.contains(0) else {
             throw SpeakerVaultError.unsafeDirectory
         }
-        let candidate = outputRoot.appendingPathComponent(relativePath).standardizedFileURL
-        let rootStd = outputRoot.resolvingSymlinksInPath().standardizedFileURL
+        let baseRoot: URL
+        if let customPath = outputRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !customPath.isEmpty {
+            guard customPath.hasPrefix("/"), !customPath.contains(".."), !customPath.utf8.contains(0) else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            let rawRoot = URL(fileURLWithPath: customPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+            var rootStat = stat()
+            guard lstat(rawRoot.path, &rootStat) == 0,
+                  rootStat.st_mode & S_IFMT == S_IFDIR,
+                  rootStat.st_uid == geteuid() else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            baseRoot = rawRoot
+        } else {
+            baseRoot = outputRoot.resolvingSymlinksInPath().standardizedFileURL
+        }
+        let candidate = baseRoot.appendingPathComponent(relativePath).standardizedFileURL
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.path.hasPrefix(rootStd.path + "/") else {
+        guard resolved.path.hasPrefix(baseRoot.path + "/") else {
             throw SpeakerVaultError.unsafeDirectory
         }
         var st = stat()
@@ -312,7 +348,7 @@ actor SpeakerLocalCoordinator {
 
     private func apiJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
-            throw SpeakerVaultError.unavailable
+            throw CoordinatorHTTPFailure.unavailable
         }
         var req = URLRequest(url: url)
         req.httpMethod = method
@@ -324,9 +360,15 @@ actor SpeakerLocalCoordinator {
             req.httpBody = try JSONSerialization.data(withJSONObject: body)
         }
         let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+        guard let http = resp as? HTTPURLResponse else {
+            throw CoordinatorHTTPFailure.unavailable
+        }
+        if http.statusCode == 404 || http.statusCode == 409 {
+            throw CoordinatorHTTPFailure.conflictOrNotFound
+        }
+        guard (200...299).contains(http.statusCode),
               let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw SpeakerVaultError.unavailable
+            throw CoordinatorHTTPFailure.unavailable
         }
         return json
     }
@@ -513,6 +555,9 @@ actor SpeakerLocalCoordinator {
                       let pid = item["profile_id"] as? String,
                       let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
                       let phys = (item["physical_version"] as? NSNumber)?.uint64Value else { continue }
+                let remKey = "\(sid):\(ver)"
+                if removalAttempts[remKey, default: 0] >= 5 { continue }
+                removalAttempts[remKey, default: 0] += 1
                 let genStr = item["model_generation"] as? String ?? SpeakerModelManifest.productionEmbeddingGeneration.uuidString
                 let gen = UUID(uuidString: genStr) ?? SpeakerModelManifest.productionEmbeddingGeneration
                 do {
@@ -521,6 +566,7 @@ actor SpeakerLocalCoordinator {
                         "sample_version": ver,
                         "outcome": outcome,
                     ])
+                    removalAttempts.removeValue(forKey: remKey)
                 } catch {
                     if Task.isCancelled { return }
                 }
@@ -543,8 +589,9 @@ actor SpeakerLocalCoordinator {
                 let attemptKey = "\(sid):\(ver)"
                 if sampleAttempts[attemptKey, default: 0] >= 3 { continue }
                 sampleAttempts[attemptKey, default: 0] += 1
+                let sampleOutputRoot = item["output_root"] as? String
                 do {
-                    let audioURL = try safeMeetingAudioURL(relativePath: relPath)
+                    let audioURL = try safeMeetingAudioURL(outputRootPath: sampleOutputRoot, relativePath: relPath)
                     let workerOut = try await runWorkerSync(payload: [
                         "mode": "embed_cut",
                         "model_dir": modelDir,
@@ -560,13 +607,19 @@ actor SpeakerLocalCoordinator {
                     let vector = rawNums.map(\.floatValue)
                     let voicedMS = workerOut["voiced_ms"] as? Int ?? 0
                     try storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
-                    _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
-                        "sample_version": ver,
-                        "outcome": "active",
-                        "model_generation": gen.uuidString,
-                        "voiced_ms": voicedMS,
-                    ])
-                    sampleAttempts.removeValue(forKey: attemptKey)
+                    do {
+                        _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
+                            "sample_version": ver,
+                            "outcome": "active",
+                            "model_generation": gen.uuidString,
+                            "voiced_ms": voicedMS,
+                        ])
+                        sampleAttempts.removeValue(forKey: attemptKey)
+                    } catch CoordinatorHTTPFailure.conflictOrNotFound {
+                        // Sample was concurrently deleted/forgotten/revoked while extracting; erase local ciphertext immediately.
+                        _ = try? eraseEmbedding(projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
+                        sampleAttempts.removeValue(forKey: attemptKey)
+                    }
                 } catch {
                     if sampleAttempts[attemptKey, default: 0] >= 3 {
                         _ = try? await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
@@ -608,7 +661,8 @@ actor SpeakerLocalCoordinator {
                 guard let relPath = track["audio_path"] as? String,
                       let source = track["source"] as? String,
                       let segs = track["segments"] as? [[String: Any]], !segs.isEmpty else { continue }
-                let audioURL = try safeMeetingAudioURL(relativePath: relPath)
+                let trackRoot = track["output_root"] as? String
+                let audioURL = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath)
                 let workerOut = try await runWorkerSync(payload: [
                     "mode": "analyze_file",
                     "model_dir": modelDir,

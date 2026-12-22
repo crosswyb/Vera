@@ -57,12 +57,14 @@ export interface SpeakerSegmentControlProps {
 export function SpeakerSegmentBadge({
   info,
   isOpen,
+  busy = false,
   onToggleOpen,
   onConfirmSuggestion,
   onRejectSuggestion,
 }: {
   info: SpeakerLocalSegmentInfo | undefined
   isOpen: boolean
+  busy?: boolean
   onToggleOpen: () => void
   onConfirmSuggestion: () => void
   onRejectSuggestion: () => void
@@ -105,25 +107,27 @@ export function SpeakerSegmentBadge({
         </button>
         <button
           type="button"
+          disabled={busy}
           aria-label={`确认本组为${info.suggested_name}`}
           title={`确认本组为「${info.suggested_name}」`}
           onClick={(e) => {
             e.stopPropagation()
             onConfirmSuggestion()
           }}
-          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 transition cursor-pointer"
+          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
         >
           <Check className="w-3 h-3" strokeWidth={2.1} />
         </button>
         <button
           type="button"
+          disabled={busy}
           aria-label={`排除建议${info.suggested_name}`}
           title="不是此人，隐藏此建议"
           onClick={(e) => {
             e.stopPropagation()
             onRejectSuggestion()
           }}
-          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] transition cursor-pointer"
+          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition cursor-pointer"
         >
           <X className="w-3 h-3" strokeWidth={2.1} />
         </button>

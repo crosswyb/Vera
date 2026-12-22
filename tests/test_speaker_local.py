@@ -294,6 +294,100 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(rm_rec.status_code, 200)
         self.assertEqual(rm_rec.get_json()["state"], "removed")
 
+    def test_custom_output_root_etag_304_waiting_vault_cleanup_and_update_readiness(self):
+        # P1-7: Desktop owner /home and /snapshot preserve HTTP 304 ETag caching when speaker_local_available=True.
+        mid = self._create_meeting_with_segments(title="合成自定义目录会议", input_kind="audio_file", ended=True)
+        h1 = self.client.get("/live/v2/home", headers=self._owner_headers())
+        self.assertEqual(h1.status_code, 200)
+        self.assertTrue(h1.get_json()["capabilities"]["speaker_local_available"])
+        self.assertFalse(h1.get_json()["capabilities"]["speaker_local_enabled"])
+        etag_home = h1.headers.get("ETag")
+        self.assertTrue(etag_home)
+        h2 = self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home})
+        self.assertEqual(h2.status_code, 304)
+
+        s1 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self._owner_headers())
+        self.assertEqual(s1.status_code, 200)
+        etag_snap = s1.headers.get("ETag")
+        self.assertTrue(etag_snap)
+        s2 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self._owner_headers(), "If-None-Match": etag_snap})
+        self.assertEqual(s2.status_code, 304)
+
+        # Turning on speaker_local invalidates the ETag cleanly.
+        self.client.put(
+            "/live/v2/speaker-local/settings",
+            headers=self._owner_headers(),
+            json={"enabled": True, "auto_enable_new_meetings": False, "live_suggestions_enabled": True},
+        )
+        h3 = self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home})
+        self.assertEqual(h3.status_code, 200)
+        self.assertTrue(h3.get_json()["capabilities"]["speaker_local_enabled"])
+
+        # P0-1: Custom per-meeting output_root propagates to pending enrollments & claimed analysis tracks.
+        custom_root = (self.root / "custom-meetings").resolve()
+        custom_root.mkdir(mode=0o700)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            rel_dir = m["directory"]
+            (custom_root / rel_dir).mkdir(parents=True, exist_ok=True)
+            audio_rel = f"{rel_dir}/imported.m4a"
+            (custom_root / audio_rel).write_bytes(b"synthetic-custom-root-audio")
+            m["output_root"] = str(custom_root)
+            self.wb.store._put(db, "wb_meeting", mid, m)
+
+        enr = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成自定义人", "expiry_days": 90, "consent_confirmed": True},
+        )
+        self.assertEqual(enr.status_code, 201, enr.get_data(as_text=True))
+        sid = enr.get_json()["sample_id"]
+        pid = enr.get_json()["profile_id"]
+
+        pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertEqual(pending["enrollments"][0]["output_root"], str(custom_root))
+
+        # Trigger analysis and verify claim includes custom output_root + update_readiness blocks while queued.
+        an = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        self.assertEqual(an.status_code, 200)
+        readiness = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
+        self.assertFalse(readiness["can_install"])
+        job_id = an.get_json()["analysis"]["job_id"]
+        claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
+        self.assertEqual(claim["tracks"][0]["output_root"], str(custom_root))
+        self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/complete", headers=self._native_headers(), json={"ok": True, "segments": []})
+
+        # P1-1: Forgetting a waiting_vault sample before receipt MUST transition to cleanup_pending (not removed)
+        # so any in-flight native write is deterministically erased or attested unallocated.
+        forget = self.client.patch(
+            f"/live/v2/speaker-local/profiles/{pid}",
+            headers=self._owner_headers(),
+            json={"action": "forget"},
+        )
+        self.assertEqual(forget.status_code, 200)
+        pending_after_forget = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertEqual(len(pending_after_forget["removals"]), 1)
+        self.assertEqual(pending_after_forget["removals"][0]["sample_id"], sid)
+        # Stale receipt from in-flight enrollment returns 409 so native compensates locally.
+        stale = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
+            headers=self._native_headers(),
+            json={"sample_version": 1, "outcome": "active", "model_generation": "C01E0001-7EAB-44F3-B082-000000008201"},
+        )
+        self.assertEqual(stale.status_code, 409)
+        # update_readiness also blocks while cleanup_pending remains.
+        readiness2 = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
+        self.assertFalse(readiness2["can_install"])
+        # Confirming unallocated clears readiness.
+        clr = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
+            headers=self._native_headers(),
+            json={"sample_version": pending_after_forget["removals"][0]["sample_version"], "outcome": "unallocated"},
+        )
+        self.assertEqual(clr.status_code, 200)
+        readiness3 = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
+        self.assertTrue(readiness3["can_install"])
+
 
 if __name__ == "__main__":
     unittest.main()

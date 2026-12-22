@@ -171,20 +171,24 @@ export function SettingsView(props: SettingsViewProps) {
         </header>
 
         {activeTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}
-        {activeTab === 'speaker' && (isOwner && nativeAvailable && props.speakerProfiles?.current() ?
-          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence>
-          : props.speakerCleanup?.current()
-            ? null
-            : isOwner && nativeAvailable && props.speakerLocalAvailable
-              ? <SpeakerLocalSettingsTab
-                  api={api}
-                  effectiveTheme={effectiveTheme}
-                  nativeAvailable={nativeAvailable}
-                  nativeState={nativeState}
-                  onSettingsChanged={props.onSpeakerLocalSettingsChanged}
-                  onOpenTranscriptSource={props.onOpenTranscriptSource}
-                />
-              : <p>当前无可用的本机发言人档案权限。</p>)}
+        {activeTab === 'speaker' && isOwner && nativeAvailable && props.speakerProfiles?.current() && (
+          <SpeakerViewFence preserveShell api={api}>
+            <SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/>
+          </SpeakerViewFence>
+        )}
+        {activeTab === 'speaker' && isOwner && nativeAvailable && props.speakerLocalAvailable && (
+          <SpeakerLocalSettingsTab
+            api={api}
+            effectiveTheme={effectiveTheme}
+            nativeAvailable={nativeAvailable}
+            nativeState={nativeState}
+            onSettingsChanged={props.onSpeakerLocalSettingsChanged}
+            onOpenTranscriptSource={props.onOpenTranscriptSource}
+          />
+        )}
+        {activeTab === 'speaker' && !(isOwner && nativeAvailable && (props.speakerProfiles?.current() || props.speakerCleanup?.current() || props.speakerLocalAvailable)) && (
+          <p>当前无可用的本机发言人档案权限。</p>
+        )}
         {activeTab === 'start' && (
           <div className="space-y-3">
             <div>

@@ -524,8 +524,8 @@ export function SpeakerLocalSettingsTab({
             </div>
           )}
 
-          <p className="text-[11.5px] text-[var(--muted)] pt-1 border-t border-[var(--line)]">
-            模型许可：LS-EEND（MIT）· Speaker Diarization Community-1（CC-BY-4.0 · pyannote / WeSpeaker / Fluid Inference）
+          <p className="text-[11.5px] text-[var(--muted)] pt-1 border-t border-[var(--line)] leading-relaxed">
+            模型许可：LS-EEND（MIT · Audio-WestlakeU / Fluid Inference CoreML 转换版）· Speaker Diarization Community-1（CC-BY-4.0 · pyannote / WeSpeaker / BUT Speech@FIT / Fluid Inference CoreML 转换版；完整条款与学术引用见应用包内 ThirdParty/speaker-models）。
           </p>
         </div>
       </section>

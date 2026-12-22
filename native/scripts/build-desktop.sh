@@ -18,6 +18,10 @@ task_source_revision="$(git -C "$task_native_dir/.." rev-parse HEAD 2>/dev/null 
 cp "$task_native_dir/build/AppIcon.icns" "$task_app_dir/Contents/Resources/AppIcon.icns"
 cp "$task_bin_dir/DesktopHost" "$task_app_dir/Contents/MacOS/DesktopHost"
 xcrun strip -S "$task_app_dir/Contents/MacOS/DesktopHost"
+if LC_ALL=C /usr/bin/strings "$task_app_dir/Contents/MacOS/DesktopHost" | /usr/bin/grep -E '/(Users|home)/[^/[:space:]]+/' >/dev/null; then
+  print -u2 -- "DesktopHost contains a local build path; refusing to sign."
+  exit 1
+fi
 cp "$task_native_dir/build/ZSJHQwenASR" "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
 chmod 0755 "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
 codesign --force --sign - --identifier com.zsjh.qwenasr "$task_app_dir/Contents/Helpers/ZSJHQwenASR"

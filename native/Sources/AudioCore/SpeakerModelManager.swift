@@ -335,16 +335,29 @@ public actor SpeakerModelManager {
               receipt.totalBytes == totalBytes else {
             return false
         }
-        let fm = FileManager.default
         for spec in files {
             let url = storageDirectory.appendingPathComponent(spec.localPath)
-            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
-                  let size = attrs[.size] as? NSNumber,
-                  size.int64Value == spec.bytes else {
+            var st = stat()
+            guard lstat(url.path, &st) == 0,
+                  st.st_mode & S_IFMT == S_IFREG,
+                  st.st_uid == geteuid(),
+                  st.st_nlink == 1,
+                  st.st_mode & 0o022 == 0,
+                  st.st_size == spec.bytes else {
                 return false
             }
         }
         return true
+    }
+
+    private static func friendlyErrorMessage(_ error: Error) -> String {
+        if let modelErr = error as? SpeakerModelError, let desc = modelErr.errorDescription {
+            return desc
+        }
+        if error is CancellationError {
+            return SpeakerModelError.cancelled.errorDescription ?? "已取消模型下载。"
+        }
+        return "本机模型下载或校验未能完成，请检查网络连接或磁盘权限后重试。"
     }
 
     public func statusSnapshot() -> SpeakerModelSnapshotStatus {
@@ -459,7 +472,7 @@ public actor SpeakerModelManager {
                 if error is CancellationError || (error as? SpeakerModelError) == .cancelled {
                     lastErrorMessage = nil
                 } else {
-                    lastErrorMessage = error.localizedDescription
+                    lastErrorMessage = Self.friendlyErrorMessage(error)
                 }
             }
             progress?(statusSnapshot())
@@ -519,7 +532,7 @@ public actor SpeakerModelManager {
                 activeOperationID = nil
                 currentPhase = nil
                 currentSourceLabel = nil
-                lastErrorMessage = error.localizedDescription
+                lastErrorMessage = Self.friendlyErrorMessage(error)
             }
             progress?(statusSnapshot())
             throw error

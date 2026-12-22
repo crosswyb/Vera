@@ -39,6 +39,7 @@ MAX_PROFILES = 30
 MAX_SAMPLES_PER_PROFILE = 10
 MAX_UNDO_HISTORY = 20
 UNAVAILABLE = "本机发言人识别不可用"
+DEFAULT_MODEL_GENERATION = "C01E0001-7EAB-44F3-B082-000000008201"
 
 
 def _clean_display_name(raw: str | None) -> str:
@@ -278,12 +279,28 @@ class SpeakerLocalService:
         updated["version"] = int(sample.get("version", 1)) + 1
         updated.pop("segment_text_preview", None)
         updated.pop("audio_path", None)
+        updated.pop("output_root", None)
         updated.pop("error", None)
-        if sample.get("state") == "active" and sample.get("model_generation"):
+        # Transition both active and in-flight waiting_vault samples to cleanup_pending so any
+        # concurrent native SpeakerWorker write is deterministically erased (or attested unallocated).
+        if sample.get("state") in {"active", "waiting_vault"}:
             updated["state"] = "cleanup_pending"
+            updated["physical_version"] = int(sample.get("physical_version", 1))
+            if not updated.get("model_generation"):
+                updated["model_generation"] = DEFAULT_MODEL_GENERATION
         else:
             updated["state"] = "removed"
         self.wb.store._put(db, SAMPLE_KIND, sid, updated)
+
+    def has_pending_work(self, db, project_id: str) -> bool:
+        for _, sample in _all_by_project(db, SAMPLE_KIND, project_id):
+            if sample.get("state") == "cleanup_pending":
+                return True
+        for _, mstate in _all_by_project(db, MEETING_KIND, project_id):
+            job = mstate.get("analysis_job") or {}
+            if job.get("state") in {"queued", "running"}:
+                return True
+        return False
 
     def delete_meeting(self, db, mid: str, project_id: str):
         """Run inside meeting deletion fence transaction."""
@@ -534,6 +551,7 @@ class SpeakerLocalService:
                 "meeting_title": meeting.get("title") or "未命名会议",
                 "segment_id": req.segment_id,
                 "segment_text_preview": preview,
+                "output_root": str(self.wb.writer_for(meeting).root),
                 "audio_path": audio_path,
                 "start_ms": start_ms,
                 "end_ms": end_ms,
@@ -916,10 +934,22 @@ class SpeakerLocalService:
 
             if req.action == "name_group":
                 gid = req.group_id
+                bound_pid = None
+                if req.profile_id:
+                    prof = _get(db, PROFILE_KIND, req.profile_id)
+                    require(
+                        prof
+                        and prof.get("project_id") == owner["project_id"]
+                        and prof.get("owner_id") == owner["id"]
+                        and prof.get("state") != "forgotten",
+                        "找不到目标声纹档案",
+                        404,
+                    )
+                    bound_pid = req.profile_id
                 mstate["group_labels"][gid] = {
                     "display_name": req.display_name,
                     "confirmed": True,
-                    "profile_id": req.profile_id,
+                    "profile_id": bound_pid,
                 }
                 mstate["group_suggestions"].pop(gid, None)
                 # Clear per-segment clears inside this group so group naming applies cleanly.
@@ -1050,10 +1080,16 @@ class SpeakerLocalService:
                         "model_generation": s.get("model_generation"),
                     })
                 elif s.get("state") == "waiting_vault" and s.get("audio_path"):
+                    sample_root = s.get("output_root")
+                    if not sample_root and s.get("meeting_id"):
+                        src_meeting = _get(db, "wb_meeting", s["meeting_id"])
+                        if src_meeting:
+                            sample_root = str(self.wb.writer_for(src_meeting).root)
                     enrollments.append({
                         "sample_id": sid,
                         "profile_id": s["profile_id"],
                         "sample_version": int(s.get("version", 1)),
+                        "output_root": sample_root or str(self.wb.output_root),
                         "audio_path": s["audio_path"],
                         "start_ms": int(s.get("start_ms", 0)),
                         "end_ms": int(s.get("end_ms", 0)),
@@ -1120,6 +1156,7 @@ class SpeakerLocalService:
                     break
             require(target_mid and target_state, "找不到待分析任务", 404)
             meeting = self._meeting(db, agent["project_id"], target_mid)
+            meeting_output_root = str(self.wb.writer_for(meeting).root)
             tracks = self._saved_tracks(meeting)
             segs = self._meeting_segments(db, target_mid)
 
@@ -1144,6 +1181,7 @@ class SpeakerLocalService:
                         rec_segs.append({"segment_id": sid, "start_ms": s_ms, "end_ms": e_ms})
                 if rec_segs:
                     tracks_wire.append({
+                        "output_root": meeting_output_root,
                         "audio_path": rec["path"],
                         "source": rec.get("source") or "file",
                         "epoch": rec.get("epoch") or "import",
@@ -1247,6 +1285,9 @@ class SpeakerLocalService:
             if not settings["enabled"]:
                 return {"accepted": False}
             meeting = self._meeting(db, agent["project_id"], mid)
+            epochs = meeting.get("capture_epochs") or {}
+            if epochs and req.capture_epoch not in epochs:
+                return {"accepted": False}
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             if not mstate.get("enabled"):
                 return {"accepted": False}

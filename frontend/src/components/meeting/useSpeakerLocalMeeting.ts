@@ -131,16 +131,31 @@ export function useSpeakerLocalMeeting({
     postNative({ action: 'wakeSpeakerLocal' })
   }, [])
 
+  // Reset stale group:* filter if the group disappeared after merge/undo/re-analysis.
+  useEffect(() => {
+    if (!view || !filter.startsWith('group:')) return
+    const gid = filter.slice(6)
+    if (!view.groups.some((g) => g.group_id === gid)) {
+      setFilter('all')
+    }
+  }, [view, filter])
+
   const applyLabel = useCallback(async (payload: SpeakerLabelPayload) => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
-    const updated = await fn<SpeakerLocalMeetingView>(
-      `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
-      { method: 'POST', body: payload },
-    )
-    if (meetingIdRef.current === mid) setView(updated)
-  }, [])
+    try {
+      const updated = await fn<SpeakerLocalMeetingView>(
+        `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
+        { method: 'POST', body: payload },
+      )
+      if (meetingIdRef.current === mid) setView(updated)
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '更新发言人标注失败，请重试'
+      onNotify?.(msg)
+      throw err
+    }
+  }, [onNotify])
 
   const undoLabel = useCallback(async () => {
     const fn = apiRef.current

@@ -105,6 +105,7 @@ export function TranscriptPane({
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
   const [openSpeakerSegId, setOpenSpeakerSegId] = useState<string | null>(null)
+  const [busySpeakerSegId, setBusySpeakerSegId] = useState<string | null>(null)
   const [expandedSegments, setExpandedSegments] = useState<Set<string>>(() => new Set())
   const [dismissedAutoBySegment, setDismissedAutoBySegment] = useState<
     Record<string, AutoExpandTriggers>
@@ -412,6 +413,7 @@ export function TranscriptPane({
                         <SpeakerSegmentBadge
                           info={speakerLocalView.segments[seg.segment_id]}
                           isOpen={openSpeakerSegId === seg.segment_id}
+                          busy={busySpeakerSegId === seg.segment_id}
                           onToggleOpen={() =>
                             setOpenSpeakerSegId((cur) =>
                               cur === seg.segment_id ? null : seg.segment_id!,
@@ -419,16 +421,20 @@ export function TranscriptPane({
                           }
                           onConfirmSuggestion={() => {
                             const gid = speakerLocalView.segments[seg.segment_id!]?.group
-                            if (gid) {
+                            if (gid && !busySpeakerSegId) {
+                              setBusySpeakerSegId(seg.segment_id!)
                               void onApplySpeakerLabel({
                                 action: 'confirm_suggestion',
                                 group_id: gid,
                               })
+                                .catch(() => {})
+                                .finally(() => setBusySpeakerSegId(null))
                             }
                           }}
                           onRejectSuggestion={() => {
                             const info = speakerLocalView.segments[seg.segment_id!]
-                            if (info?.group) {
+                            if (info?.group && !busySpeakerSegId) {
+                              setBusySpeakerSegId(seg.segment_id!)
                               void onApplySpeakerLabel({
                                 action: 'reject_suggestion',
                                 group_id: info.group,
@@ -436,6 +442,8 @@ export function TranscriptPane({
                                   ? { profile_id: info.suggested_profile_id }
                                   : {}),
                               })
+                                .catch(() => {})
+                                .finally(() => setBusySpeakerSegId(null))
                             }
                           }}
                         />

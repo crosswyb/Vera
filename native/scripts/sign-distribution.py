@@ -130,7 +130,8 @@ def main():
                 if stream.read(4) in MACH_O_MAGICS:
                     binaries.append(path)
         for binary in sorted(binaries, key=lambda path: len(path.parts), reverse=True):
-            run([*signing, binary])
+            extra = ["--preserve-metadata=identifier"] if "Helpers" in binary.parts else []
+            run([*signing, *extra, binary])
         for helper in sorted(app.rglob("*.app"), key=lambda path: len(path.parts), reverse=True):
             run([*signing, "--entitlements", native / "Signing.entitlements", helper])
         run([*signing, "--entitlements", native / "Signing.entitlements", app])

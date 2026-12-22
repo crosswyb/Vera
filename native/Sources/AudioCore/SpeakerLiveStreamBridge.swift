@@ -137,7 +137,8 @@ public final class SpeakerLiveAudioSender: @unchecked Sendable {
 
     /// Called from CaptureStream. Never blocks; drops oldest/excess frames if overloaded.
     public func enqueue(_ buffer: AVAudioPCMBuffer, startFrameSourceRate: UInt64, sourceSampleRate: Double) {
-        guard buffer.frameLength > 0, sourceSampleRate > 0 else { return }
+        guard buffer.frameLength > 0, sourceSampleRate > 0,
+              buffer.format.commonFormat == .pcmFormatFloat32 else { return }
         lock.lock()
         if closed || pendingCount >= maxPending {
             lock.unlock()
@@ -153,7 +154,18 @@ public final class SpeakerLiveAudioSender: @unchecked Sendable {
         }
         copy.frameLength = frameCount
         let channels = Int(buffer.format.channelCount)
-        if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
+        if buffer.format.isInterleaved {
+            let srcList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+            let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+            guard !srcList.isEmpty, !dstList.isEmpty,
+                  let sData = srcList[0].mData, let dData = dstList[0].mData else {
+                decrementPending()
+                return
+            }
+            let byteCount = min(Int(srcList[0].mDataByteSize), Int(frameCount) * channels * MemoryLayout<Float>.size)
+            memcpy(dData, sData, byteCount)
+            dstList[0].mDataByteSize = UInt32(byteCount)
+        } else if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
             for c in 0..<channels {
                 memcpy(dst[c], src[c], Int(frameCount) * MemoryLayout<Float>.size)
             }
@@ -247,10 +259,22 @@ public final class SpeakerLiveAudioSender: @unchecked Sendable {
         let socketFD = fd
         fd = -1
         lock.unlock()
+        // Serialize Darwin.close on the same queue as Darwin.write to eliminate POSIX FD-reuse races.
         if !wasClosed && socketFD >= 0 {
-            Darwin.close(socketFD)
+            queue.async {
+                Darwin.close(socketFD)
+            }
         }
     }
 
-    deinit { close() }
+    deinit {
+        lock.lock()
+        let socketFD = fd
+        fd = -1
+        closed = true
+        lock.unlock()
+        if socketFD >= 0 {
+            Darwin.close(socketFD)
+        }
+    }
 }

@@ -3171,6 +3171,9 @@ export function App() {
               method: 'DELETE',
               body: { confirmation },
             })
+            if (nativeAvailable) {
+              postNative({ action: 'wakeSpeakerLocal' })
+            }
           } catch (error) {
             if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
               const stillDeleting = error.details.deletion_state === 'deleting'
