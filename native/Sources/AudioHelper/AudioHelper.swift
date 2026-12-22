@@ -112,6 +112,16 @@ private final class Host {
     private var sealingTask: Task<Void, Never>?
 
     init() {
+        core.onSpeakerAttached = { [weak self] meeting, epoch, sid, sources in
+            guard let self, self.currentEpoch == epoch else { return }
+            self.writer.write([
+                "type": "speaker.attached",
+                "meeting_id": meeting,
+                "capture_epoch": epoch,
+                "speaker_session_id": sid,
+                "sources": sources,
+            ])
+        }
         core.onEvent = { [weak self] event in
             guard let self else { return }
             self.outbox?.submit(event)
@@ -212,7 +222,9 @@ private final class Host {
                 } else {
                     lease = nil
                 }
-                startTask = Task { [self] in
+                // Enter preparing synchronously. A speaker_stop already waiting
+                // on stdin must not race ahead of the initial capture grant.
+                startTask = Task.immediate { @MainActor [self] in
                     guard !closing, !Task.isCancelled else { return }
                     do {
                         try await core.start(AudioConfig(meetingID: meeting,
@@ -256,7 +268,9 @@ private final class Host {
                     _ = core.attachSpeakerProcessing(epoch: epoch, sessionID: sid, targets: tracks)
                 }
             case "speaker_stop":
-                core.revokeSpeakerProcessing(epoch: command.captureEpoch, sessionID: command.speakerSessionID)
+                if let epoch = command.captureEpoch, epoch == currentEpoch {
+                    core.revokeSpeakerProcessing(epoch: epoch, sessionID: command.speakerSessionID)
+                }
             case "speech_probe": startProbe(command)
             case "cancel_speech_probe":
                 if command.testID == probeID { probe?.cancel() }

@@ -11,11 +11,12 @@ import CoreMedia
 /// This uses Core Audio process taps, so it only needs the "System Audio
 /// Recording" privacy grant and never asks for Screen Recording.
 /// Silence does not establish permission denial. No private permission APIs are used.
-final class SystemAudioTap: CapturedAudioSource {
+final class SystemAudioTap: TimestampedAudioSource {
     /// Diagnostic probes can select only their synthetic playback process.
     var includedProcessID: pid_t?
     /// Called on the real-time audio thread. Must not block.
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)?
     /// Called on the main queue when the output device changes its sample rate. A Bluetooth headset
     /// drops to 16 or 24 kHz when a meeting opens its mic: the tap's format no longer matches and it
     /// hears nothing, so it must start again.
@@ -298,7 +299,8 @@ final class SystemAudioTap: CapturedAudioSource {
         } else {
             memcpy(dst[0], src[0], n * MemoryLayout<Float>.size)
         }
-        onAudio?(mono)
+        let time = timestamp.pointee
+        deliver(mono, hostTime: time.mFlags.contains(.hostTimeValid) ? time.mHostTime : nil)
         return noErr
     }
 

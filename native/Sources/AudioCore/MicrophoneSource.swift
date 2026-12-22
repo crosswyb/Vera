@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 
 protocol CapturedAudioSource: AnyObject {
     var onAudio: ((AVAudioPCMBuffer) -> Void)? { get set }
@@ -16,9 +17,26 @@ extension CapturedAudioSource {
     var alignsToWallClock: Bool { false }
 }
 
+/// Keep the original callback for untimed digital fixtures and standalone probes.
+/// Hardware input must carry the first sample's host time, not the consumer's clock.
+protocol TimestampedAudioSource: CapturedAudioSource {
+    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)? { get set }
+}
+
+extension TimestampedAudioSource {
+    func deliver(_ buffer: AVAudioPCMBuffer, hostTime: UInt64?) {
+        if let onTimedAudio {
+            onTimedAudio(buffer, hostTime.map(AudioConvertHostTimeToNanos))
+        } else {
+            onAudio?(buffer)
+        }
+    }
+}
+
 /// Minimal default-input source. No device selection, voiceprints, or echo suppression.
-final class MicrophoneSource: CapturedAudioSource {
+final class MicrophoneSource: TimestampedAudioSource {
     var onAudio: ((AVAudioPCMBuffer) -> Void)?
+    var onTimedAudio: ((AVAudioPCMBuffer, UInt64?) -> Void)?
     var onRateChange: (() -> Void)?
     var onFailure: ((String) -> Void)?
     var alignsToWallClock: Bool { true }
@@ -33,7 +51,7 @@ final class MicrophoneSource: CapturedAudioSource {
         guard format.sampleRate > 0, format.channelCount > 0 else {
             throw AudioCoreError.invalidConfig("No microphone input format.")
         }
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, when in
             guard let self else { return }
             // The framework owns its buffer; copy before leaving this callback.
             guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else {
@@ -46,7 +64,7 @@ final class MicrophoneSource: CapturedAudioSource {
                 guard let src = from.mData, let dst = to.mData else { continue }
                 memcpy(dst, src, min(Int(from.mDataByteSize), Int(to.mDataByteSize)))
             }
-            self.onAudio?(copy)
+            self.deliver(copy, hostTime: when.isHostTimeValid ? when.hostTime : nil)
         }
         installed = true
         observer = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange,

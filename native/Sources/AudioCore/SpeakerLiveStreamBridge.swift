@@ -55,13 +55,19 @@ public enum SpeakerLiveSocket {
         return fd
     }
 
-    public static func connect(path: String, expectedPID: pid_t, timeoutMs: Int = 3000) -> Int32? {
+    public static func connect(path: String, expectedPID: pid_t, timeoutMs: Int = 3000,
+                               whileActive: () -> Bool = { true }) -> Int32? {
         guard var addr = try? makeAddress(path) else { return nil }
         let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
-        while ContinuousClock.now < deadline {
+        while ContinuousClock.now < deadline && whileActive() {
             let fd = socket(AF_UNIX, SOCK_STREAM, 0)
             guard fd >= 0 else { return nil }
             _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            let flags = fcntl(fd, F_GETFL, 0)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else {
+                close(fd)
+                return nil
+            }
             var nosig: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
             let rc = withUnsafePointer(to: &addr) { ptr in
@@ -70,7 +76,7 @@ public enum SpeakerLiveSocket {
                 }
             }
             if rc == 0 {
-                if verifyPeer(fd: fd, expectedPID: expectedPID) {
+                if whileActive(), verifyPeer(fd: fd, expectedPID: expectedPID) {
                     return fd
                 }
                 close(fd)
@@ -279,15 +285,31 @@ public final class SpeakerLiveAudioSender: @unchecked Sendable {
     }
 }
 
-/// Consent-gated, zero-look-behind 16 kHz audio pre-buffer & live socket relay (G3).
-/// - Disarmed by default: allocates zero ring-buffer memory and performs zero resampling when OFF.
-/// - `arm(sessionID:authorizedStartFrameSourceRate:sourceSampleRate:)` begins bounded 15s (240k samples)
-///   16 kHz buffering strictly from `authorizedStartFrame16k` forward while SpeakerWorker cold-starts.
-/// - `attach(sessionID:target:)` connects to the kernel-verified SpeakerWorker socket, flushes ONLY
-///   buffered frames >= `authorizedStartFrame16k`, and seamlessly switches to live non-blocking streaming.
-/// - `revoke(sessionID:)` immediately zeroes and deallocates the ring buffer and closes the socket FD.
+/// The capture callback and grant changes share a clock and lock. The main
+/// recorder always receives the complete packet, including pre-grant samples.
 public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     public static let maxBufferedSamples = 240_000 // 15 seconds @ 16 kHz mono
+
+    struct CapturePacket {
+        let buffer: AVAudioPCMBuffer
+        let sequence: UInt64
+        let inputStartFrame: UInt64
+        let callbackNs: UInt64
+        let bufferStartNs: UInt64?
+        let sessionID: String?
+        let armGeneration: UInt64
+    }
+
+    private struct Grant: Equatable {
+        let sessionID: String
+        let generation: UInt64
+        let minSequence: UInt64
+        let inputFloor: UInt64
+        let recordingFloor: UInt64
+        let sourceRate: Double
+        let authorizedNs: UInt64
+        let floor16k: UInt64
+    }
 
     private struct BufferedChunk {
         let startFrame: UInt64
@@ -295,282 +317,316 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.zsjh.speaker.live.relay", qos: .utility)
+    private let connections = DispatchQueue(label: "com.zsjh.speaker.live.connect", qos: .utility)
     private let lock = NSLock()
-    private var armed = false
-    private var armedSessionID: String?
-    private var authorizedStartFrame16k: UInt64 = 0
+    private let clock: () -> UInt64
+    private var latestSequence: UInt64 = 0
+    private var inputFrames: UInt64 = 0
+    private var lastInputRate: Double = 0
+    private var armGeneration: UInt64 = 0
+    private var grant: Grant?
+    private var attachedTarget: SpeakerLiveTrackTarget?
     private var closed = false
     private var pendingCount = 0
     private let maxPending = 16
 
-    // Serialized strictly on `queue`:
+    // Only accessed on queue. Connection attempts never block conversion.
     private var fd: Int32 = -1
-    private var activeQueueSessionID: String?
-    private var converter: AVAudioConverter?
-    private var lastFormat: AVAudioFormat?
+    private var converter = PCMConverter()
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+    private var previousEnd: UInt64?
+    private var convertedThrough16k: UInt64 = 0
     private var emittedFrames16k: UInt64 = 0
     private var bufferedChunks: [BufferedChunk] = []
-    private var bufferedSamples: Int = 0
+    private var bufferedSamples = 0
 
-    public init() {}
-
-    public var isArmed: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return armed && !closed
+    public convenience init() {
+        self.init(clock: { DispatchTime.now().uptimeNanoseconds })
     }
+
+    init(clock: @escaping () -> UInt64) {
+        self.clock = clock
+    }
+
+    public var isArmed: Bool { currentSessionID != nil }
 
     public var currentSessionID: String? {
-        lock.lock()
-        defer { lock.unlock() }
-        return armed && !closed ? armedSessionID : nil
+        lock.withLock { grant?.sessionID }
     }
 
-    /// Arm consent-gated pre-buffering strictly from the caller's current frame forward (No Look-Behind).
-    @discardableResult
-    public func arm(sessionID: String, authorizedStartFrameSourceRate: UInt64, sourceSampleRate: Double) -> UInt64 {
-        let auth16k: UInt64
-        if sourceSampleRate > 0 {
-            auth16k = UInt64((Double(authorizedStartFrameSourceRate) * 16_000.0 / sourceSampleRate).rounded())
-        } else {
-            auth16k = 0
-        }
-        lock.lock()
-        guard !closed else {
-            lock.unlock()
-            return auth16k
-        }
-        armed = true
-        armedSessionID = sessionID
-        authorizedStartFrame16k = auth16k
-        lock.unlock()
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            self.resetQueueBuffersAndSocket()
-            self.activeQueueSessionID = sessionID
-            self.emittedFrames16k = auth16k
-        }
-        return auth16k
+    func isAttached(sessionID: String) -> Bool {
+        lock.withLock { grant?.sessionID == sessionID && attachedTarget != nil }
     }
 
-    /// Attach a kernel-verified SpeakerWorker socket for an armed session, flushing >= authorizedStartFrame16k.
+    func hasQueuedInput(after consumedInputFrames: UInt64) -> Bool {
+        lock.withLock { inputFrames > consumedInputFrames }
+    }
+
+    func capturePacket(_ buffer: AVAudioPCMBuffer, bufferStartNs: UInt64?, usesDeviceClock: Bool) -> CapturePacket {
+        lock.withLock {
+            let now = clock()
+            let validStart = bufferStartNs.flatMap { $0 > 0 && $0 <= now ? $0 : nil }
+            latestSequence += 1
+            let start = inputFrames
+            inputFrames += UInt64(buffer.frameLength)
+            lastInputRate = buffer.format.sampleRate
+            // A callback timestamp cannot prove when a device captured its input.
+            // Untimed digital sources are driven by explicit frame position instead.
+            let eligible = !usesDeviceClock || validStart != nil
+            return CapturePacket(buffer: buffer, sequence: latestSequence, inputStartFrame: start,
+                                 callbackNs: now, bufferStartNs: validStart,
+                                 sessionID: eligible ? grant?.sessionID : nil, armGeneration: armGeneration)
+        }
+    }
+
+    /// The recording may already contain aligned silence. Add only real frames
+    /// still waiting in the capture queue to its current recording cursor.
     @discardableResult
-    public func attach(sessionID: String, target: SpeakerLiveTrackTarget) -> Bool {
-        lock.lock()
-        guard !closed, armed, armedSessionID == sessionID else {
-            lock.unlock()
+    public func arm(sessionID: String, authorizedStartFrameSourceRate: UInt64,
+                    sourceSampleRate: Double, consumedInputFrames: UInt64? = nil) -> UInt64 {
+        lock.withLock {
+            guard !closed, !sessionID.isEmpty else { return 0 }
+            let consumed = min(consumedInputFrames ?? inputFrames, inputFrames)
+            let floor = authorizedStartFrameSourceRate + (inputFrames - consumed)
+            let rate = consumedInputFrames != nil && lastInputRate > 0 ? lastInputRate : sourceSampleRate
+            guard rate.isFinite, rate > 0 else { return 0 }
+            armGeneration += 1
+            let current = Grant(sessionID: sessionID, generation: armGeneration,
+                                minSequence: latestSequence + 1, inputFloor: inputFrames,
+                                recordingFloor: floor, sourceRate: rate, authorizedNs: clock(),
+                                floor16k: Self.frame16k(floor, rate: rate))
+            grant = current
+            scheduleReset()
+            return current.floor16k
+        }
+    }
+
+    /// Enqueue the reset while holding the grant lock, before any new work can
+    /// be scheduled. Neither a stale revoke nor an old same-ID arm can clear it.
+    private func scheduleReset() {
+        attachedTarget = nil
+        pendingCount = 0
+        let generation = armGeneration
+        let session = grant?.sessionID
+        queue.async { [self] in
+            guard lock.withLock({ armGeneration == generation && grant?.sessionID == session }) else { return }
+            zeroAndReleaseBuffer()
+            converter = PCMConverter()
+            previousEnd = nil
+            convertedThrough16k = 0
+            emittedFrames16k = 0
+            if fd >= 0 {
+                Darwin.close(fd)
+                fd = -1
+            }
+        }
+    }
+
+    @discardableResult
+    public func attach(sessionID: String, target: SpeakerLiveTrackTarget,
+                       completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
+        guard let current = lock.withLock({ grant }), current.sessionID == sessionID,
+              target.workerPID > 1, !target.socketPath.isEmpty else {
+            completion(false)
             return false
         }
-        let authFloor = authorizedStartFrame16k
-        lock.unlock()
-
-        queue.async { [weak self] in
-            guard let self else { return }
-            guard self.isSessionStillArmed(sessionID) else { return }
-            if self.fd >= 0 {
-                Darwin.close(self.fd)
-                self.fd = -1
-            }
-            let connected = SpeakerLiveSocket.connect(path: target.socketPath, expectedPID: target.workerPID, timeoutMs: 4000)
-            guard let connected else { return }
-            guard self.isSessionStillArmed(sessionID) else {
-                Darwin.close(connected)
+        connections.async { [self] in
+            guard isCurrent(current) else { completion(false); return }
+            if let existing = lock.withLock({ attachedTarget }) {
+                completion(existing == target && isCurrent(current))
                 return
             }
-            let flags = fcntl(connected, F_GETFL, 0)
-            _ = fcntl(connected, F_SETFL, flags | O_NONBLOCK)
-            self.fd = connected
-
-            // Flush buffered frames strictly >= authFloor before resuming live streaming.
-            var writeOK = true
-            for chunk in self.bufferedChunks {
-                guard writeOK else { break }
-                if chunk.startFrame + UInt64(chunk.samples.count) <= authFloor { continue }
-                let skip = chunk.startFrame < authFloor ? Int(authFloor - chunk.startFrame) : 0
-                let effStart = max(chunk.startFrame, authFloor)
-                let slice = skip > 0 ? Array(chunk.samples.dropFirst(skip)) : chunk.samples
-                if !self.sendSamples(fd: connected, startFrame: effStart, samples: slice) {
-                    writeOK = false
+            let connection = SpeakerLiveSocket.connect(path: target.socketPath, expectedPID: target.workerPID,
+                                                       timeoutMs: 300, whileActive: { isCurrent(current) })
+            guard let connection else { completion(false); return }
+            let success = queue.sync {
+                guard isCurrent(current) else {
+                    Darwin.close(connection)
+                    return false
                 }
+                for chunk in bufferedChunks {
+                    guard chunk.startFrame >= current.floor16k,
+                          sendSamples(fd: connection, startFrame: chunk.startFrame,
+                                      samples: chunk.samples, grant: current) else {
+                        Darwin.close(connection)
+                        return false
+                    }
+                }
+                let installed = lock.withLock {
+                    guard grant == current else { Darwin.close(connection); return false }
+                    fd = connection
+                    attachedTarget = target
+                    return true
+                }
+                if installed, isCurrent(current) { zeroAndReleaseBuffer() }
+                return installed
             }
-            self.zeroAndReleaseBuffer()
-            if !writeOK {
-                Darwin.close(connected)
-                self.fd = -1
-            }
+            completion(success && isCurrent(current))
         }
         return true
     }
 
-    /// Called from CaptureStream. Never blocks; zero allocation & zero resampling when disarmed.
+    func enqueue(_ packet: CapturePacket, startFrameSourceRate: UInt64) {
+        enqueue(packet.buffer, startFrameSourceRate: startFrameSourceRate,
+                sourceSampleRate: packet.buffer.format.sampleRate, packet: packet)
+    }
+
     public func enqueue(_ buffer: AVAudioPCMBuffer, startFrameSourceRate: UInt64, sourceSampleRate: Double) {
-        guard buffer.frameLength > 0, sourceSampleRate > 0,
-              buffer.format.commonFormat == .pcmFormatFloat32 else { return }
-        lock.lock()
-        guard armed, !closed, pendingCount < maxPending, let sessionID = armedSessionID else {
-            lock.unlock()
-            return
-        }
-        let authFloor = authorizedStartFrame16k
-        pendingCount += 1
-        lock.unlock()
+        enqueue(buffer, startFrameSourceRate: startFrameSourceRate, sourceSampleRate: sourceSampleRate, packet: nil)
+    }
 
-        let frameCount = buffer.frameLength
-        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frameCount) else {
-            decrementPending()
+    private func enqueue(_ buffer: AVAudioPCMBuffer, startFrameSourceRate: UInt64,
+                         sourceSampleRate: Double, packet: CapturePacket?) {
+        guard buffer.frameLength > 0, sourceSampleRate > 0, sourceSampleRate.isFinite,
+              buffer.format.sampleRate == sourceSampleRate, buffer.format.commonFormat == .pcmFormatFloat32,
+              let current = lock.withLock({ grant }) else { return }
+        let count = UInt64(buffer.frameLength)
+        let floor = sourceSampleRate == current.sourceRate ? current.recordingFloor :
+            UInt64((Double(current.recordingFloor) * sourceSampleRate / current.sourceRate).rounded(.up))
+        var skip = floor > startFrameSourceRate ? floor - startFrameSourceRate : 0
+        if let packet {
+            guard packet.sessionID == current.sessionID, packet.armGeneration == current.generation,
+                  packet.sequence >= current.minSequence, packet.inputStartFrame >= current.inputFloor else { return }
+            if let startNs = packet.bufferStartNs, startNs < current.authorizedNs {
+                let frames = Double(current.authorizedNs - startNs) * sourceSampleRate / 1_000_000_000
+                skip = max(skip, UInt64(min(Double(count), frames.rounded(.up))))
+            }
+        }
+        guard skip < count, startFrameSourceRate <= UInt64.max - count else { return }
+        let admitted = lock.withLock {
+            guard grant == current, pendingCount < maxPending else { return false }
+            pendingCount += 1
+            return true
+        }
+        guard admitted else { return }
+        // Copy just the authorized suffix. No old sample may reach the filter,
+        // even if its output would later be cropped to the correct frame range.
+        guard let copy = Self.copySuffix(buffer, skip: Int(skip)) else {
+            decrementPending(current)
             return
         }
-        copy.frameLength = frameCount
-        let channels = Int(buffer.format.channelCount)
-        if buffer.format.isInterleaved {
-            let srcList = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
-            let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
-            guard !srcList.isEmpty, !dstList.isEmpty,
-                  let sData = srcList[0].mData, let dData = dstList[0].mData else {
-                decrementPending()
-                return
-            }
-            let byteCount = min(Int(srcList[0].mDataByteSize), Int(frameCount) * channels * MemoryLayout<Float>.size)
-            memcpy(dData, sData, byteCount)
-            dstList[0].mDataByteSize = UInt32(byteCount)
-        } else if let src = buffer.floatChannelData, let dst = copy.floatChannelData {
-            for c in 0..<channels {
-                memcpy(dst[c], src[c], Int(frameCount) * MemoryLayout<Float>.size)
-            }
-        } else {
-            decrementPending()
-            return
-        }
-        let start16k = UInt64((Double(startFrameSourceRate) * 16_000.0 / sourceSampleRate).rounded())
-        queue.async { [weak self] in
-            guard let self else { return }
-            defer { self.decrementPending() }
-            self.processBuffer(copy, start16k: start16k, sessionID: sessionID, authFloor: authFloor)
+        let start = startFrameSourceRate + skip
+        queue.async { [self] in
+            defer { decrementPending(current) }
+            guard isCurrent(current) else { return }
+            processBuffer(copy, start: start, grant: current)
         }
     }
 
-    /// Immediately disarms, zeroes and deallocates any buffered PCM, and closes the live socket.
+    private static func copySuffix(_ buffer: AVAudioPCMBuffer, skip: Int) -> AVAudioPCMBuffer? {
+        let remaining = buffer.frameLength - AVAudioFrameCount(skip)
+        guard let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: remaining) else { return nil }
+        copy.frameLength = remaining
+        let stride = Int(buffer.format.streamDescription.pointee.mBytesPerFrame)
+        let offset = skip * stride
+        let bytes = Int(remaining) * stride
+        let source = UnsafeMutableAudioBufferListPointer(buffer.mutableAudioBufferList)
+        let destination = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        guard stride > 0, !source.isEmpty, source.count == destination.count else { return nil }
+        for (from, to) in zip(source, destination) {
+            guard let src = from.mData, let dst = to.mData,
+                  Int(from.mDataByteSize) >= offset + bytes, Int(to.mDataByteSize) >= bytes else { return nil }
+            memcpy(dst, src.advanced(by: offset), bytes)
+        }
+        return copy
+    }
+
     public func revoke(sessionID: String? = nil) {
-        lock.lock()
-        if let sessionID, armedSessionID != sessionID {
-            lock.unlock()
-            return
-        }
-        armed = false
-        armedSessionID = nil
-        authorizedStartFrame16k = 0
-        lock.unlock()
-
-        queue.async { [weak self] in
-            self?.resetQueueBuffersAndSocket()
+        lock.withLock {
+            if let sessionID, grant?.sessionID != sessionID { return }
+            guard grant != nil else { return }
+            armGeneration += 1
+            grant = nil
+            scheduleReset()
         }
     }
 
-    /// Permanently close on CaptureStream stop.
     public func close() {
-        lock.lock()
-        closed = true
-        armed = false
-        armedSessionID = nil
-        authorizedStartFrame16k = 0
-        lock.unlock()
-
-        queue.async { [weak self] in
-            self?.resetQueueBuffersAndSocket()
+        lock.withLock {
+            guard !closed else { return }
+            closed = true
+            armGeneration += 1
+            grant = nil
+            scheduleReset()
         }
     }
 
-    /// Deterministic flush helper for unit/smoke tests to inspect buffered frame bounds after enqueue/revoke.
     public func syncBufferedSummaryForTesting() -> (armed: Bool, sampleCount: Int, minStartFrame: UInt64?) {
-        var result: (Bool, Int, UInt64?) = (false, 0, nil)
-        queue.sync {
-            result = (self.isArmed, self.bufferedSamples, self.bufferedChunks.first?.startFrame)
+        queue.sync { (isArmed, bufferedSamples, bufferedChunks.first?.startFrame) }
+    }
+
+    private func isCurrent(_ expected: Grant) -> Bool {
+        lock.withLock { grant == expected }
+    }
+
+    private func decrementPending(_ expected: Grant) {
+        lock.withLock {
+            if grant == expected { pendingCount -= 1 }
         }
-        return result
-    }
-
-    private func isSessionStillArmed(_ sessionID: String) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return !closed && armed && armedSessionID == sessionID
-    }
-
-    private func decrementPending() {
-        lock.lock()
-        pendingCount = max(0, pendingCount - 1)
-        lock.unlock()
     }
 
     private func zeroAndReleaseBuffer() {
-        for i in 0..<bufferedChunks.count {
-            let count = bufferedChunks[i].samples.count
-            if count > 0 {
-                bufferedChunks[i].samples.withUnsafeMutableBytes { raw in
-                    if let base = raw.baseAddress {
-                        memset(base, 0, raw.count)
-                    }
-                }
+        for i in bufferedChunks.indices {
+            bufferedChunks[i].samples.withUnsafeMutableBytes { raw in
+                if let base = raw.baseAddress { memset(base, 0, raw.count) }
             }
         }
         bufferedChunks.removeAll(keepingCapacity: false)
         bufferedSamples = 0
     }
 
-    private func resetQueueBuffersAndSocket() {
-        zeroAndReleaseBuffer()
-        activeQueueSessionID = nil
-        converter = nil
-        lastFormat = nil
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
-        }
+    private static func frame16k(_ frame: UInt64, rate: Double) -> UInt64 {
+        UInt64((Double(frame) * 16_000 / rate).rounded(.up))
     }
 
-    private func processBuffer(_ buffer: AVAudioPCMBuffer, start16k: UInt64, sessionID: String, authFloor: UInt64) {
-        guard isSessionStillArmed(sessionID) else { return }
-        if lastFormat == nil || lastFormat != buffer.format {
-            converter = AVAudioConverter(from: buffer.format, to: targetFormat)
-            lastFormat = buffer.format
+    private func processBuffer(_ buffer: AVAudioPCMBuffer, start: UInt64, grant current: Grant) {
+        let rate = buffer.format.sampleRate
+        let end = start + UInt64(buffer.frameLength)
+        let start16k = Self.frame16k(start, rate: rate)
+        let end16k = Self.frame16k(end, rate: rate)
+        guard end16k > max(current.floor16k, emittedFrames16k), isCurrent(current) else { return }
+        // A streaming converter can hold the end of one packet until it sees
+        // the next one. Timestamp its output on the *contiguous input run*.
+        // End the run before a gap or overlap so no filter history crosses it.
+        if previousEnd != start {
+            if let previousEnd {
+                let previousEnd16k = Self.frame16k(previousEnd, rate: rate)
+                try? converter.drain { output in
+                    consume(output, end16k: previousEnd16k, grant: current)
+                }
+            }
+            converter = PCMConverter()
+            convertedThrough16k = start16k
         }
-        guard let converter else { return }
-        let ratio = 16_000.0 / buffer.format.sampleRate
-        let outCap = AVAudioFrameCount(max(64, Int((Double(buffer.frameLength) * ratio).rounded(.up)) + 64))
-        guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else { return }
+        guard isCurrent(current) else { return }
+        previousEnd = end
+        guard let converted = converter.convert(buffer, to: targetFormat, allowEmpty: true) else {
+            previousEnd = nil
+            return
+        }
+        consume(converted, end16k: end16k, grant: current)
+    }
 
-        var fed = false
-        var err: NSError?
-        converter.convert(to: outBuf, error: &err) { _, status in
-            if fed { status.pointee = .noDataNow; return nil }
-            fed = true
-            status.pointee = .haveData
-            return buffer
-        }
-        guard err == nil, outBuf.frameLength > 0, let channel = outBuf.floatChannelData?[0] else { return }
-        var samples = Array(UnsafeBufferPointer(start: channel, count: Int(outBuf.frameLength)))
-        var frameStart = max(start16k, emittedFrames16k)
-        // Strict No Look-Behind: drop any sample before authFloor.
-        let endFrame = frameStart + UInt64(samples.count)
-        if endFrame <= authFloor { return }
-        if frameStart < authFloor {
-            let skip = Int(authFloor - frameStart)
-            samples = Array(samples.dropFirst(skip))
-            frameStart = authFloor
-        }
-        guard !samples.isEmpty else { return }
-        emittedFrames16k = frameStart + UInt64(samples.count)
-
+    private func consume(_ converted: AVAudioPCMBuffer, end16k: UInt64, grant current: Grant) {
+        guard isCurrent(current), let channel = converted.floatChannelData?[0] else { return }
+        let start16k = convertedThrough16k
+        let upper = min(end16k, start16k + UInt64(converted.frameLength))
+        convertedThrough16k = upper
+        let lower = max(start16k, current.floor16k, emittedFrames16k)
+        guard lower < upper else { return }
+        let offset = Int(lower - start16k)
+        let samples = Array(UnsafeBufferPointer(start: channel.advanced(by: offset), count: Int(upper - lower)))
+        emittedFrames16k = upper
         if fd >= 0 {
-            if !sendSamples(fd: fd, startFrame: frameStart, samples: samples) {
+            if !sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current) {
                 Darwin.close(fd)
                 fd = -1
+                lock.withLock { if grant == current { attachedTarget = nil } }
             }
-        } else {
-            bufferedChunks.append(BufferedChunk(startFrame: frameStart, samples: samples))
+        } else if isCurrent(current) {
+            bufferedChunks.append(BufferedChunk(startFrame: lower, samples: samples))
             bufferedSamples += samples.count
-            while bufferedSamples > Self.maxBufferedSamples && !bufferedChunks.isEmpty {
+            while bufferedSamples > Self.maxBufferedSamples {
                 var oldest = bufferedChunks.removeFirst()
                 bufferedSamples -= oldest.samples.count
                 oldest.samples.withUnsafeMutableBytes { raw in
@@ -580,27 +636,32 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         }
     }
 
-    private func sendSamples(fd: Int32, startFrame: UInt64, samples: [Float]) -> Bool {
+    private func sendSamples(fd: Int32, startFrame: UInt64, samples: [Float], grant current: Grant) -> Bool {
         var offset = 0
         while offset < samples.count {
+            guard isCurrent(current) else { return false }
             let end = min(offset + SpeakerLiveSocket.maxPacketSamples, samples.count)
             let chunk = Array(samples[offset..<end])
             let packet = SpeakerLiveSocket.encodePacket(startFrame: startFrame + UInt64(offset), samples: chunk)
-            if !writeAllNonBlocking(fd: fd, data: packet) {
-                return false
-            }
+            guard writeAllNonBlocking(fd: fd, data: packet, grant: current) else { return false }
             offset = end
         }
         return true
     }
 
-    private func writeAllNonBlocking(fd: Int32, data: Data) -> Bool {
-        return data.withUnsafeBytes { raw -> Bool in
+    private func writeAllNonBlocking(fd: Int32, data: Data, grant current: Grant) -> Bool {
+        data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var sent = 0
             var retries = 0
             while sent < data.count {
-                let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                // Only the nonblocking write is atomic with revoke. Never hold
+                // the capture lock while waiting for the peer to make room.
+                let n: Int? = lock.withLock {
+                    guard grant == current else { return nil }
+                    return Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+                }
+                guard let n else { return false }
                 if n > 0 {
                     sent += n
                     retries = 0
@@ -617,9 +678,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     }
 
     deinit {
-        if fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
-        }
+        zeroAndReleaseBuffer()
+        if fd >= 0 { Darwin.close(fd) }
     }
 }

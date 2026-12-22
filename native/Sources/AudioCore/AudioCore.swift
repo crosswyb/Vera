@@ -7,6 +7,7 @@ import Foundation
 @MainActor
 public final class AudioCore {
     public var onEvent: ((AudioEvent) -> Void)?
+    public var onSpeakerAttached: ((_ meeting: String, _ epoch: String, _ sessionID: String, _ sources: [String]) -> Void)?
     public private(set) var state = "idle"
     private var config: AudioConfig?
     private var activeSpeechProvider: String?
@@ -14,6 +15,19 @@ public final class AudioCore {
     private var epoch = UUID().uuidString
     private var controlSeq = 0
     private var streams: [CaptureStream] = []
+    private final class SpeakerSession {
+        let id: String
+        let starts: [String: UInt64]
+        var pendingTargets: [AudioSourceKind: SpeakerLiveTrackTarget] = [:]
+        var attachmentGeneration = 0
+
+        init(id: String, starts: [String: UInt64]) {
+            self.id = id
+            self.starts = starts
+        }
+    }
+    private var speakerSession: SpeakerSession?
+    private var retiredSpeakerSessions: Set<String> = []
     private var echoTracker = EchoBleedTracker()
     private var stopTask: Task<Void, Never>?
     private var sleepObserver: NSObjectProtocol?
@@ -61,6 +75,15 @@ public final class AudioCore {
         let token = UUID()
         generation = token; epoch = requested.captureEpoch ?? UUID().uuidString; controlSeq = 0
         config = requested; activeSpeechProvider = speech?.provider; state = "preparing"
+        speakerSession = nil
+        retiredSpeakerSessions.removeAll()
+        if requested.speakerPrebufferEnabled, let sid = requested.speakerSessionID,
+           let captureEpoch = requested.captureEpoch {
+            _ = armSpeakerProcessing(epoch: captureEpoch, sessionID: sid)
+            if !requested.speakerLiveTargets.isEmpty {
+                attachSpeakerProcessing(epoch: captureEpoch, sessionID: sid, targets: requested.speakerLiveTargets)
+            }
+        }
         reportStatus()
         do {
             if requested.sources.contains(.microphone) {
@@ -81,6 +104,19 @@ public final class AudioCore {
                     self?.failCapture(code: code, detail: detail)
                 })
                 streams.append(stream)
+                // Permission may have taken seconds. Apply the latest grant
+                // before start(), which can synchronously deliver the first PCM.
+                if let session = speakerSession {
+                    _ = stream.armSpeakerProcessing(sessionID: session.id)
+                }
+            }
+            if let session = speakerSession, !session.pendingTargets.isEmpty {
+                let targets = Array(session.pendingTargets.values)
+                session.pendingTargets.removeAll()
+                attachSpeakerProcessing(epoch: epoch, sessionID: session.id, targets: targets)
+            }
+            for stream in streams {
+                guard generation == token, !Task.isCancelled else { return }
                 try stream.start()
             }
             guard generation == token else { return }
@@ -109,6 +145,7 @@ public final class AudioCore {
     /// Device release occurs synchronously before the first await. Repeated stop is safe.
     public func stop(graceful: Bool = true) async {
         generation = nil
+        speakerSession = nil
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         sleepObserver = nil
         if let stopTask { await stopTask.value; return }
@@ -156,35 +193,66 @@ public final class AudioCore {
     }
     #endif
 
-    /// Arm consent-gated live speaker pre-buffering from each active stream's current frame forward (No Look-Behind).
+    /// A pending device has not delivered any packets. Its first allowed frame
+    /// is zero even when the microphone permission prompt is still open.
     public func armSpeakerProcessing(epoch expectedEpoch: String, sessionID: String) -> [String: UInt64]? {
-        guard (state == "running" || state == "preparing"), self.epoch == expectedEpoch else { return nil }
-        var starts: [String: UInt64] = [:]
-        for stream in streams where stream.kind == .microphone || stream.kind == .system {
-            starts[stream.kind.rawValue] = stream.armSpeakerProcessing(sessionID: sessionID)
+        guard (state == "running" || state == "preparing"), epoch == expectedEpoch, !epoch.isEmpty,
+              let config, sessionID != epoch, !retiredSpeakerSessions.contains(sessionID),
+              sessionID.range(of: #"\A[A-Za-z0-9_-]{1,96}\z"#, options: .regularExpression) != nil else { return nil }
+        if let session = speakerSession {
+            if session.id == sessionID { return session.starts }
+            retiredSpeakerSessions.insert(session.id)
         }
+        var starts: [String: UInt64] = [:]
+        for kind in config.sources {
+            let stream = streams.first { $0.kind == kind }
+            starts[kind.rawValue] = stream?.armSpeakerProcessing(sessionID: sessionID) ?? 0
+        }
+        speakerSession = SpeakerSession(id: sessionID, starts: starts)
         return starts
     }
 
-    /// Attach kernel-verified SpeakerWorker sockets for an armed live session.
+    /// The return value only acknowledges receipt. Report the actual cumulative
+    /// set of verified connections after every requested track has settled.
     @discardableResult
     public func attachSpeakerProcessing(epoch expectedEpoch: String, sessionID: String, targets: [SpeakerLiveTrackTarget]) -> Bool {
-        guard (state == "running" || state == "preparing"), self.epoch == expectedEpoch else { return false }
-        var attachedAny = false
-        for target in targets {
-            if let stream = streams.first(where: { $0.kind == target.source }) {
-                if stream.attachSpeakerProcessing(sessionID: sessionID, target: target) {
-                    attachedAny = true
-                }
-            }
+        guard (state == "running" || state == "preparing"), epoch == expectedEpoch,
+              let session = speakerSession, session.id == sessionID, !targets.isEmpty else { return false }
+        if state == "preparing", streams.isEmpty {
+            for target in targets { session.pendingTargets[target.source] = target }
+            return true
         }
-        return attachedAny
+        session.attachmentGeneration += 1
+        let attempt = session.attachmentGeneration
+        let group = DispatchGroup()
+        for target in targets {
+            guard let stream = streams.first(where: { $0.kind == target.source }),
+                  !stream.isSpeakerAttached(sessionID: sessionID) else { continue }
+            group.enter()
+            stream.attachSpeakerProcessing(sessionID: sessionID, target: target) { group.leave() }
+        }
+        group.notify(queue: .main) { [weak self] in
+            guard let self, self.epoch == expectedEpoch, self.state == "running",
+                  self.speakerSession === session, session.attachmentGeneration == attempt,
+                  let meeting = self.config?.meetingID else { return }
+            let sources = self.streams.filter { $0.isSpeakerAttached(sessionID: sessionID) }
+                .map { $0.kind.rawValue }.sorted()
+            self.onSpeakerAttached?(meeting, expectedEpoch, sessionID, sources)
+        }
+        return true
     }
 
     /// Revoke acoustic processing without changing audio consent, release,
     /// recording, or ASR. Optionally scoped to a specific epoch and session ID.
     public func revokeSpeakerProcessing(epoch expectedEpoch: String? = nil, sessionID: String? = nil) {
         if let expectedEpoch, self.epoch != expectedEpoch { return }
+        if let sessionID, speakerSession?.id != sessionID {
+            // A scoped stop may outrun a delayed arm for the same registration.
+            retiredSpeakerSessions.insert(sessionID)
+            return
+        }
+        if let session = speakerSession { retiredSpeakerSessions.insert(session.id) }
+        speakerSession = nil
         for stream in streams { stream.revokeSpeakerProcessing(sessionID: sessionID) }
     }
 
@@ -252,7 +320,8 @@ private final class CaptureStream {
     private var seq = 0
     private var inputTask: Task<Void, Never>?
     private var silenceWatchdog: Task<Void, Never>?
-    private var input: AsyncStream<AVAudioPCMBuffer>.Continuation?
+    private var input: AsyncStream<ConsentGatedSpeakerRelay.CapturePacket>.Continuation?
+    private var consumedInputFrames: UInt64 = 0
     private var stopped = false
     private var failed = false
     private var recordingWriteFailed = false
@@ -277,41 +346,43 @@ private final class CaptureStream {
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
-        if let target = config.speakerLiveTargets.first(where: { $0.source == kind }) {
-            let sid = config.speakerSessionID ?? epoch
-            liveSpeakerRelay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
-            _ = liveSpeakerRelay.attach(sessionID: sid, target: target)
-        } else if config.speakerPrebufferEnabled, kind == .microphone || kind == .system {
-            let sid = config.speakerSessionID ?? epoch
-            liveSpeakerRelay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
-        }
     }
 
     func start() throws {
-        let (buffers, continuation) = AsyncStream.makeStream(of: AVAudioPCMBuffer.self, bufferingPolicy: .bufferingOldest(128))
+        let (buffers, continuation) = AsyncStream.makeStream(of: ConsentGatedSpeakerRelay.CapturePacket.self,
+                                                           bufferingPolicy: .bufferingOldest(128))
         input = continuation
         let gate = FailureGate()
         let fail: (String, String) -> Void = { [weak self] code, detail in
             guard gate.claim() else { return }
             Task { @MainActor in self?.fail(code: code, detail: detail) }
         }
-        source.onAudio = { buffer in
-            if case .dropped = continuation.yield(buffer) {
+        let timedSource = source as? any TimestampedAudioSource
+        let usesDeviceClock = timedSource != nil || source.alignsToWallClock
+        let receive: (AVAudioPCMBuffer, UInt64?) -> Void = { [liveSpeakerRelay] buffer, startNs in
+            let packet = liveSpeakerRelay.capturePacket(buffer, bufferStartNs: startNs, usesDeviceClock: usesDeviceClock)
+            if case .dropped = continuation.yield(packet) {
                 fail("capture_overflow", AudioCoreError.inputOverflow.localizedDescription)
             }
+        }
+        if let timedSource {
+            timedSource.onTimedAudio = receive
+        } else {
+            source.onAudio = { receive($0, nil) }
         }
         source.onFailure = { fail("capture_failed", $0) }
         source.onRateChange = { fail("device_changed", "Audio device changed; restart capture to create a new epoch.") }
         inputTask = Task { [weak self] in
             guard let self else { return }
-            for await buffer in buffers {
+            for await packet in buffers {
                 guard !Task.isCancelled else { break }
+                let buffer = packet.buffer
                 guard buffer.frameLength > 0 else { continue }
                 if self.sampleRate > 0, self.sampleRate != buffer.format.sampleRate {
                     self.fail(code: "device_changed", detail: "Audio device changed; restart capture to create a new epoch.")
                     break
                 }
-                let nowNs = DispatchTime.now().uptimeNanoseconds
+                let nowNs = packet.callbackNs
                 let rate = buffer.format.sampleRate
                 let bufDurNs = UInt64((Double(buffer.frameLength) / rate * 1_000_000_000.0).rounded())
                 let bufStartNs = nowNs > bufDurNs ? nowNs - bufDurNs : nowNs
@@ -356,6 +427,7 @@ private final class CaptureStream {
                     break
                 }
                 let sampleStart = self.frames
+                self.consumedInputFrames = packet.inputStartFrame + UInt64(buffer.frameLength)
                 self.observe(buffer)
                 let vadResult = self.vad.process(buffer)
                 var suspectedBleed = false
@@ -372,7 +444,7 @@ private final class CaptureStream {
                 }
                 self.speakerFeed?.offer(buffer, meetingID: self.config.meetingID, epoch: self.epoch,
                                         source: self.kind, startFrame: sampleStart, suspectedBleed: suspectedBleed)
-                self.liveSpeakerRelay.enqueue(buffer, startFrameSourceRate: sampleStart, sourceSampleRate: rate)
+                self.liveSpeakerRelay.enqueue(packet, startFrameSourceRate: sampleStart)
                 await Task.yield()
             }
         }
@@ -408,13 +480,19 @@ private final class CaptureStream {
 
     func armSpeakerProcessing(sessionID: String) -> UInt64 {
         guard !stopped, !failed else { return 0 }
-        let rate = sampleRate > 0 ? sampleRate : 48_000.0
-        return liveSpeakerRelay.arm(sessionID: sessionID, authorizedStartFrameSourceRate: frames, sourceSampleRate: rate)
+        return liveSpeakerRelay.arm(sessionID: sessionID, authorizedStartFrameSourceRate: frames,
+                                    sourceSampleRate: sampleRate > 0 ? sampleRate : 16_000,
+                                    consumedInputFrames: consumedInputFrames)
     }
 
-    func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget) -> Bool {
-        guard !stopped, !failed else { return false }
-        return liveSpeakerRelay.attach(sessionID: sessionID, target: target)
+    func isSpeakerAttached(sessionID: String) -> Bool {
+        liveSpeakerRelay.isAttached(sessionID: sessionID)
+    }
+
+    func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget,
+                                 completion: @escaping @Sendable () -> Void) {
+        guard !stopped, !failed else { completion(); return }
+        liveSpeakerRelay.attach(sessionID: sessionID, target: target) { _ in completion() }
     }
 
     func revokeSpeakerProcessing(sessionID: String? = nil) {
@@ -543,7 +621,8 @@ private final class CaptureStream {
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
                 guard let self, !Task.isCancelled, !self.stopped, !self.failed else { return }
-                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat else { continue }
+                guard self.hasReceivedRealAudio, let fmt = self.recordingFormat,
+                      !self.liveSpeakerRelay.hasQueuedInput(after: self.consumedInputFrames) else { continue }
                 let tickNs = DispatchTime.now().uptimeNanoseconds
                 guard tickNs > self.lastRealAudioNs, tickNs - self.lastRealAudioNs >= 250_000_000 else { continue }
                 self.gapFillActive = true
