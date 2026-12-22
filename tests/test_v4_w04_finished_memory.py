@@ -742,6 +742,9 @@ struct W04DesktopEnvProbeMain {
             str(native_dir / "Sources/DesktopHost/VeraUpdatePackage.swift"),
             str(native_dir / "Sources/DesktopHost/VeraUpdateInstaller.swift"),
             str(native_dir / "Sources/DesktopHost/OriginalSaveStaging.swift"),
+            str(native_dir / "Sources/DesktopHost/SpeakerVault.swift"),
+            str(native_dir / "Sources/DesktopHost/SpeakerMatcher.swift"),
+            str(native_dir / "Sources/DesktopHost/SpeakerLocalCoordinator.swift"),
         ]
         cmd = [
             "swiftc",

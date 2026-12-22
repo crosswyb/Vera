@@ -20,6 +20,7 @@ private struct Command: Decodable {
     var testID: String?
     var sampleVersion: String?
     var kind: String?
+    var speakerTracks: [SpeakerLiveTrackTarget]?
     enum CodingKeys: String, CodingKey {
         case command, source, sources, locale, seconds, outbox, speech, kind
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
@@ -27,6 +28,7 @@ private struct Command: Decodable {
         case meetingID = "meeting_id", allowDownload = "allow_download"
         case processID = "process_id"
         case recordingDirectory = "recording_directory", captureEpoch = "capture_epoch"
+        case speakerTracks = "speaker_tracks"
     }
 }
 
@@ -213,7 +215,8 @@ private final class Host {
                             sources: sources, locale: command.locale ?? "zh-CN",
                             includedProcessID: command.processID,
                             recordingDirectory: command.recordingDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) },
-                            captureEpoch: command.captureEpoch), speech: command.speech, lease: lease)
+                            captureEpoch: command.captureEpoch,
+                            speakerLiveTargets: command.speakerTracks ?? []), speech: command.speech, lease: lease)
                     } catch AudioCoreError.microphoneDenied {
                         core.reportError(code: "microphone_denied", detail: "麦克风权限未开启，请在系统设置中允许真实交互使用麦克风，再重新开始收听。")
                     } catch AudioCoreError.systemAudioDenied {
@@ -226,6 +229,8 @@ private final class Host {
                 }
             case "speech_revoke":
                 if command.captureEpoch == currentEpoch { lease?.revoke() }
+            case "speaker_stop":
+                core.revokeSpeakerProcessing()
             case "speech_probe": startProbe(command)
             case "cancel_speech_probe":
                 if command.testID == probeID { probe?.cancel() }

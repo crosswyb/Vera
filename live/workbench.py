@@ -797,6 +797,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             fence_deleted_meeting(db, mid, m["project_id"])
             cleanup = getattr(self, "speaker_cleanup", None)
             speaker_owned = bool(cleanup and cleanup.fence_meeting_deletion(db, mid, m["project_id"], principal["id"]))
+            if local_spk := getattr(self, "speaker_local", None):
+                local_spk.delete_meeting(db, mid, m["project_id"])
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])

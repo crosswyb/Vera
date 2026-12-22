@@ -369,6 +369,7 @@ def _main():
         return
     from live_api import create_app
     speech_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
+    speaker_local_token = secrets.token_urlsafe(32) if args.desktop and not args.existing_speaker_cleanup else None
     local_cleanup = _existing_speaker_cleanup_config(args, database) if args.existing_speaker_cleanup else {}
     cleanup_lock = None
     if local_cleanup:
@@ -380,7 +381,8 @@ def _main():
         atexit.register(cleanup_lock.release)
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,
                               "WORKBENCH_SETTINGS_PATH": args.state_dir / "providers.json",
-                              "WORKBENCH_SPEECH_TOKEN": speech_token, **local_cleanup})
+                              "WORKBENCH_SPEECH_TOKEN": speech_token,
+                              "WORKBENCH_SPEAKER_LOCAL_TOKEN": speaker_local_token, **local_cleanup})
     wb = app.extensions["workbench"]
     if args.command == "doctor":
         import certifi
@@ -414,6 +416,8 @@ def _main():
         agent = next(m for m in credentials["members"] if m["role"] == "agent")
         ready = {"type": "ready", "port": server.server_port, "owner_token": owner["token"], "agent_token": agent["token"],
                  "speech_token": speech_token}
+        if speaker_local_token:
+            ready["speaker_local_token"] = speaker_local_token
         if local_cleanup:
             ready["speaker_cleanup_token"] = local_cleanup["WORKBENCH_SPEAKER_CLEANUP_TOKEN"]
         print(json.dumps(ready), flush=True)

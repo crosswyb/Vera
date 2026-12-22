@@ -67,6 +67,22 @@ public struct AudioEvent: Codable, Sendable {
     }
 }
 
+public struct SpeakerLiveTrackTarget: Codable, Equatable, Sendable {
+    public let source: AudioSourceKind
+    public let socketPath: String
+    public let workerPID: Int32
+    enum CodingKeys: String, CodingKey {
+        case source
+        case socketPath = "socket_path"
+        case workerPID = "worker_pid"
+    }
+    public init(source: AudioSourceKind, socketPath: String, workerPID: Int32) {
+        self.source = source
+        self.socketPath = socketPath
+        self.workerPID = workerPID
+    }
+}
+
 public struct AudioConfig: Equatable, Sendable {
     public let meetingID: String
     public let sources: [AudioSourceKind]
@@ -75,9 +91,11 @@ public struct AudioConfig: Equatable, Sendable {
     public let includedProcessID: Int32?
     public let recordingDirectory: URL?
     public let captureEpoch: String?
+    public let speakerLiveTargets: [SpeakerLiveTrackTarget]
     public init(meetingID: String, sources: [AudioSourceKind] = [.system], locale: String = "zh-CN",
                 transcribe: Bool = true, includedProcessID: Int32? = nil,
-                recordingDirectory: URL? = nil, captureEpoch: String? = nil) {
+                recordingDirectory: URL? = nil, captureEpoch: String? = nil,
+                speakerLiveTargets: [SpeakerLiveTrackTarget] = []) {
         self.meetingID = meetingID
         self.sources = sources
         self.locale = locale
@@ -85,6 +103,7 @@ public struct AudioConfig: Equatable, Sendable {
         self.includedProcessID = includedProcessID
         self.recordingDirectory = recordingDirectory
         self.captureEpoch = captureEpoch
+        self.speakerLiveTargets = speakerLiveTargets
     }
 }
 

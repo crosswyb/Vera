@@ -158,7 +158,7 @@ public final class AudioCore {
 
     /// Revoke acoustic processing without changing audio consent, release,
     /// recording, or ASR. A withdrawn side feed cannot be reopened in-place.
-    func revokeSpeakerProcessing() {
+    public func revokeSpeakerProcessing() {
         for stream in streams { stream.revokeSpeakerProcessing() }
     }
 
@@ -241,6 +241,7 @@ private final class CaptureStream {
     private var seconds = 0.0
     private var lastLevelSeconds = 0.0
     private let recording: CaptureRecording?
+    private let liveSpeakerSender: SpeakerLiveAudioSender?
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
          echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
@@ -250,6 +251,11 @@ private final class CaptureStream {
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
+        if let target = config.speakerLiveTargets.first(where: { $0.source == kind }) {
+            self.liveSpeakerSender = SpeakerLiveAudioSender(socketPath: target.socketPath, workerPID: target.workerPID)
+        } else {
+            self.liveSpeakerSender = nil
+        }
     }
 
     func start() throws {
@@ -337,6 +343,7 @@ private final class CaptureStream {
                 }
                 self.speakerFeed?.offer(buffer, meetingID: self.config.meetingID, epoch: self.epoch,
                                         source: self.kind, startFrame: sampleStart, suspectedBleed: suspectedBleed)
+                self.liveSpeakerSender?.enqueue(buffer, startFrameSourceRate: sampleStart, sourceSampleRate: rate)
                 await Task.yield()
             }
         }
@@ -370,7 +377,10 @@ private final class CaptureStream {
 
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
-    func revokeSpeakerProcessing() { speakerFeed?.invalidate() }
+    func revokeSpeakerProcessing() {
+        speakerFeed?.invalidate()
+        liveSpeakerSender?.close()
+    }
 
     #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
     var qaOriginalFrame: UInt64 { frames }

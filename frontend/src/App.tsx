@@ -2450,6 +2450,7 @@ export function App() {
           {route === 'meeting' && (
             <MeetingView
               speakerProfilesAvailable={home?.capabilities?.speaker_profiles_review===true && !homeRefreshFailed}
+              speakerLocalAvailable={home?.capabilities?.speaker_local_available===true && !homeRefreshFailed}
               localApi={api}
               snapshot={activeSnapshot}
               loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}
@@ -2804,6 +2805,7 @@ export function App() {
                 activeMeetingId && postNative({ action: 'openOutput', meetingId: activeMeetingId })
               }
               onOpenAudioSettings={() => navigateTo('settings', 'audio')}
+              onOpenSpeakerSettings={() => navigateTo('settings', 'speaker')}
               onOpenMicrophoneSettings={() => postNative({ action: 'openMicrophoneSettings' })}
               onOpenSystemAudioSettings={() => postNative({ action: 'openSystemAudioSettings' })}
               onOpenSettings={() => navigateTo('settings', 'ai')}
@@ -3003,6 +3005,11 @@ export function App() {
               api={api}
               speakerCleanup={home?.capabilities?.speaker_cleanup_available===true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration,current:()=>authGenRef.current===authGeneration&&routeRef.current==='settings'}:undefined}
               speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
+              speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
+              speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
+              onSpeakerLocalSettingsChanged={() => {
+                void loadHome().catch(() => setHomeRefreshFailed(true))
+              }}
               activeTab={settingsTab}
               isOwner={isOwner}
               nativeAvailable={nativeAvailable}

@@ -1,0 +1,756 @@
+import CoreML
+import CryptoKit
+import Darwin
+import Foundation
+
+public struct SpeakerModelFileSpec: Sendable, Codable, Equatable {
+    public let localPath: String
+    public let repoID: String
+    public let revision: String
+    public let remotePath: String
+    public let bytes: Int64
+    public let sha256: String
+
+    public init(localPath: String, repoID: String, revision: String, remotePath: String, bytes: Int64, sha256: String) {
+        self.localPath = localPath
+        self.repoID = repoID
+        self.revision = revision
+        self.remotePath = remotePath
+        self.bytes = bytes
+        self.sha256 = sha256.lowercased()
+    }
+}
+
+public enum SpeakerModelManifest {
+    public static let modelID = "SpeakerModels-v1"
+    public static let lseendRepoID = "FluidInference/ls-eend-coreml"
+    public static let lseendRevision = "28ce1b1f8ef186729df63b3886fbaae7bc10c4a1"
+    public static let community1RepoID = "FluidInference/speaker-diarization-coreml"
+    public static let community1Revision = "7eab74f3463c736418d0eb10296261ae581146c9"
+    public static let minimumFreeDiskBytes: Int64 = 250_000_000
+    public static let receiptFileName = "manifest-receipt.json"
+
+    // Deterministic encoder generation IDs for Community-1 WeSpeaker ResNet34.
+    public static let productionEmbeddingGeneration = UUID(uuidString: "C01E0001-7EAB-44F3-B082-000000008201")!
+
+    public static let lseendFiles: [String: (Int64, String)] = [
+        "analytics/coremldata.bin": (243, "86d79d7e9f2bc30200422f9ec4e3e10d341c7cc4683a7a9a57adb1c887154326"),
+        "coremldata.bin": (742, "82d59494af55a0183c02bb3e2cd6e16c43c7521a45f26cabf86ce65ef7ce7079"),
+        "metadata.json": (6_509, "a937f02ffcf0b89fa5d20e209fa98906e08061846dd5419a60d215a641d054d2"),
+        "model.mil": (178_782, "6c6cd3a0d920100c221284ef78244410e17a07091bc3eb7d22e1f9b2bfed24a3"),
+        "weights/weight.bin": (44_395_136, "565eb30c4d7f5f9fa55451b4fe06ac1e11d64afd9331f833cb56e8cb1edd7519"),
+    ]
+
+    public static let fbankFiles: [String: (Int64, String)] = [
+        "analytics/coremldata.bin": (243, "0e8bd3a8b82ac123580989f490e4d9245127c535857630b543311268accc3f0a"),
+        "coremldata.bin": (853, "57ac436bb0671cbb5527a339134d695f752eb77f7a18966b93c6835335595759"),
+        "metadata.json": (3_409, "2623785f5d186893b82d01e84aa33a7704ef763c3309e02055f22dc9d871ce9a"),
+        "model.mil": (15_667, "27aaeb21569e81bdbe2eef87789f50a37cfea800039bd134448a9417de2f30ed"),
+        "weights/weight.bin": (1_776_896, "9e83fdd3ea78064b078069e4d9141603c61c47a27fd19e7e3142ff7476f8db36"),
+    ]
+
+    public static let embeddingFiles: [String: (Int64, String)] = [
+        "analytics/coremldata.bin": (243, "8d6706436639b53830b4dbe8aaf9c9a843f7f582d63e16f3cb8bb7c6ccd58682"),
+        "coremldata.bin": (704, "4a705bac27d151d9642f37609296042a15602a42253039e0921dc9e75da7e004"),
+        "metadata.json": (2_818, "1854371eb6b438fb8aeac96afb45c999af7902581c06afdfcd7ff3cb1ce66be5"),
+        "model.mil": (78_432, "22fa958aef72a561c21f874a07cbdcd30fdf40ee961c0bc2fb67c119273b46d3"),
+        "weights/weight.bin": (13_412_288, "99356b2985b8d43880a657024d941d450b38820451ccff903f76ed4e52d1868b"),
+    ]
+
+    public static let files: [SpeakerModelFileSpec] = {
+        var specs: [SpeakerModelFileSpec] = []
+        for (rel, meta) in lseendFiles.sorted(by: { $0.key < $1.key }) {
+            specs.append(SpeakerModelFileSpec(
+                localPath: "ls_eend_dih3_step.mlmodelc/\(rel)",
+                repoID: lseendRepoID,
+                revision: lseendRevision,
+                remotePath: "DIHARD III/ls_eend_dih3_step.mlmodelc/\(rel)",
+                bytes: meta.0,
+                sha256: meta.1
+            ))
+        }
+        for (rel, meta) in fbankFiles.sorted(by: { $0.key < $1.key }) {
+            specs.append(SpeakerModelFileSpec(
+                localPath: "FBank.mlmodelc/\(rel)",
+                repoID: community1RepoID,
+                revision: community1Revision,
+                remotePath: "FBank.mlmodelc/\(rel)",
+                bytes: meta.0,
+                sha256: meta.1
+            ))
+        }
+        for (rel, meta) in embeddingFiles.sorted(by: { $0.key < $1.key }) {
+            specs.append(SpeakerModelFileSpec(
+                localPath: "Embedding.mlmodelc/\(rel)",
+                repoID: community1RepoID,
+                revision: community1Revision,
+                remotePath: "Embedding.mlmodelc/\(rel)",
+                bytes: meta.0,
+                sha256: meta.1
+            ))
+        }
+        return specs
+    }()
+
+    public static let totalBytes: Int64 = files.reduce(0) { $0 + $1.bytes }
+}
+
+public struct SpeakerDownloadMirror: Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let host: String
+
+    public init(id: String, label: String, host: String) {
+        self.id = id
+        self.label = label
+        self.host = host.hasSuffix("/") ? String(host.dropLast()) : host
+    }
+
+    public func url(for spec: SpeakerModelFileSpec) -> URL? {
+        let components = spec.remotePath.split(separator: "/").map { part -> String in
+            String(part).addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String(part)
+        }
+        let encoded = components.joined(separator: "/")
+        return URL(string: "\(host)/\(spec.repoID)/resolve/\(spec.revision)/\(encoded)")
+    }
+
+    public static let defaultMirrors: [SpeakerDownloadMirror] = [
+        SpeakerDownloadMirror(id: "hf_mirror", label: "国内加速镜像", host: "https://hf-mirror.com"),
+        SpeakerDownloadMirror(id: "huggingface", label: "Hugging Face 官方源", host: "https://huggingface.co"),
+    ]
+}
+
+public enum SpeakerModelError: LocalizedError, Equatable, Sendable {
+    case unsupportedArchitecture
+    case insufficientDiskSpace(availableBytes: Int64, requiredBytes: Int64)
+    case downloadInProgress
+    case localCacheNotFound
+    case checksumMismatch(file: String)
+    case sizeMismatch(file: String, actual: Int64, expected: Int64)
+    case networkFailure(detail: String)
+    case fileSystemFailure(detail: String)
+    case cancelled
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedArchitecture:
+            return "本机发言人分人与声纹模型仅支持 Apple Silicon (arm64) 设备。"
+        case let .insufficientDiskSpace(available, required):
+            return String(format: "可用磁盘空间不足（当前 %.0f MB，至少需要 %.0f MB）。", Double(available) / 1_000_000, Double(required) / 1_000_000)
+        case .downloadInProgress:
+            return "声纹与分人模型正在下载或校验中。"
+        case .localCacheNotFound:
+            return "未在本机缓存中找到匹配的 LS-EEND 与 Community-1 模型文件。"
+        case let .checksumMismatch(file):
+            return "模型文件 \(file) SHA-256 校验未通过，已自动丢弃，请重试。"
+        case let .sizeMismatch(file, _, _):
+            return "模型文件 \(file) 大小不完整，请继续下载或重试。"
+        case let .networkFailure(detail):
+            return "下载模型失败：\(detail)"
+        case let .fileSystemFailure(detail):
+            return "写入模型目录失败：\(detail)"
+        case .cancelled:
+            return "已取消模型下载。"
+        }
+    }
+}
+
+public struct SpeakerModelSnapshotStatus: Sendable, Equatable {
+    public let status: String // "not_installed" | "downloading" | "verifying" | "installed" | "unsupported" | "error"
+    public let supportedArchitecture: Bool
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let speedBytesPerSec: Int64
+    public let activeSourceLabel: String?
+    public let hasLocalCache: Bool
+    public let freeDiskBytes: Int64
+    public let modelDirectoryPath: String
+    public let errorMessage: String?
+
+    public init(
+        status: String,
+        supportedArchitecture: Bool,
+        downloadedBytes: Int64,
+        totalBytes: Int64,
+        speedBytesPerSec: Int64 = 0,
+        activeSourceLabel: String? = nil,
+        hasLocalCache: Bool = false,
+        freeDiskBytes: Int64 = 0,
+        modelDirectoryPath: String,
+        errorMessage: String? = nil
+    ) {
+        self.status = status
+        self.supportedArchitecture = supportedArchitecture
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.speedBytesPerSec = speedBytesPerSec
+        self.activeSourceLabel = activeSourceLabel
+        self.hasLocalCache = hasLocalCache
+        self.freeDiskBytes = freeDiskBytes
+        self.modelDirectoryPath = modelDirectoryPath
+        self.errorMessage = errorMessage
+    }
+}
+
+/// Exact allowlist SHA-256 CoreML loader used by production SpeakerWorker.
+/// Copies verified files to a disposable 0700 temp directory before loading so
+/// CoreML runtime metadata writes never alter the verified store.
+public enum SpeakerPinnedCoreML {
+    public enum Rejection: Error { case unavailable, unapproved }
+
+    public static func verifyBundle(_ url: URL, files allowed: [String: (Int64, String)]) throws {
+        var root = stat()
+        guard url.pathExtension == "mlmodelc", lstat(url.path, &root) == 0,
+              root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid(), root.st_mode & 0o022 == 0 else {
+            throw Rejection.unavailable
+        }
+        let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        let basePath = canonical.path.hasSuffix("/") ? canonical.path : canonical.path + "/"
+        guard let enumerator = FileManager.default.enumerator(at: canonical, includingPropertiesForKeys: nil) else {
+            throw Rejection.unavailable
+        }
+        var seen: Set<String> = []
+        for case let item as URL in enumerator {
+            let itemPath = item.standardizedFileURL.path
+            guard itemPath.hasPrefix(basePath) else { throw Rejection.unapproved }
+            let local = String(itemPath.dropFirst(basePath.count))
+            var info = stat()
+            guard lstat(item.path, &info) == 0, info.st_uid == geteuid(), info.st_mode & 0o022 == 0 else {
+                throw Rejection.unapproved
+            }
+            if info.st_mode & S_IFMT == S_IFDIR && ["analytics", "weights"].contains(local) { continue }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  let (size, expected) = allowed[local], info.st_size == size else {
+                throw Rejection.unapproved
+            }
+            let fd = open(item.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw Rejection.unapproved }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var digest = SHA256()
+            var readBytes: Int64 = 0
+            while let slice = try handle.read(upToCount: 1_048_576), !slice.isEmpty {
+                readBytes += Int64(slice.count)
+                guard readBytes <= size else { throw Rejection.unapproved }
+                digest.update(data: slice)
+            }
+            guard readBytes == size,
+                  digest.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+                throw Rejection.unapproved
+            }
+            seen.insert(local)
+        }
+        guard seen == Set(allowed.keys) else { throw Rejection.unapproved }
+    }
+
+    public static func loadIsolated(_ sourceBundle: URL, files allowed: [String: (Int64, String)], computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws -> (model: MLModel, cleanup: () -> Void) {
+        try verifyBundle(sourceBundle, files: allowed)
+        var template = Array("/private/tmp/vera-spk-coreml-XXXXXX".utf8CString)
+        guard mkdtemp(&template) != nil else { throw Rejection.unavailable }
+        let scratch = URL(fileURLWithPath: String(cString: template), isDirectory: true)
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path)
+            let dest = scratch.appendingPathComponent(sourceBundle.lastPathComponent, isDirectory: true)
+            try FileManager.default.copyItem(at: sourceBundle, to: dest)
+            try verifyBundle(dest, files: allowed)
+            let config = MLModelConfiguration()
+            config.computeUnits = computeUnits
+            let model = try MLModel(contentsOf: dest, configuration: config)
+            return (model, { try? FileManager.default.removeItem(at: scratch) })
+        } catch {
+            try? FileManager.default.removeItem(at: scratch)
+            throw error
+        }
+    }
+}
+
+private struct SpeakerManifestReceipt: Codable {
+    let modelID: String
+    let lseendRevision: String
+    let community1Revision: String
+    let totalBytes: Int64
+    let verifiedAt: Double
+    let files: [String: Int64]
+}
+
+public actor SpeakerModelManager {
+    public static let shared = SpeakerModelManager()
+
+    public let storageDirectory: URL
+    public let files: [SpeakerModelFileSpec]
+    public let totalBytes: Int64
+    public let mirrors: [SpeakerDownloadMirror]
+    private let cacheRootsOverride: [URL]?
+
+    private var activeTask: Task<Void, Error>?
+    private var activeOperationID: UUID?
+    private var currentPhase: String?
+    private var currentDownloadedBytes: Int64 = 0
+    private var currentSpeedBytesPerSec: Int64 = 0
+    private var currentSourceLabel: String?
+    private var lastErrorMessage: String?
+
+    public init(
+        storageDirectory: URL? = nil,
+        files: [SpeakerModelFileSpec] = SpeakerModelManifest.files,
+        mirrors: [SpeakerDownloadMirror] = SpeakerDownloadMirror.defaultMirrors,
+        cacheRootsOverride: [URL]? = nil
+    ) {
+        if let storageDirectory {
+            self.storageDirectory = storageDirectory
+        } else if let override = ProcessInfo.processInfo.environment["VERA_SPEAKER_MODELS_DIR"],
+                  !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            self.storageDirectory = URL(fileURLWithPath: override, isDirectory: true)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+            self.storageDirectory = appSupport
+                .appendingPathComponent("ZSJH/Models", isDirectory: true)
+                .appendingPathComponent(SpeakerModelManifest.modelID, isDirectory: true)
+        }
+        self.files = files
+        self.totalBytes = files.reduce(0) { $0 + $1.bytes }
+        self.mirrors = mirrors
+        self.cacheRootsOverride = cacheRootsOverride
+    }
+
+    public static var isAppleSilicon: Bool {
+        #if arch(arm64)
+        return true
+        #else
+        return false
+        #endif
+    }
+
+    public nonisolated var modelDirectoryURL: URL { storageDirectory }
+
+    public func isInstalled() -> Bool {
+        guard Self.isAppleSilicon else { return false }
+        let receiptURL = storageDirectory.appendingPathComponent(SpeakerModelManifest.receiptFileName)
+        guard let data = try? Data(contentsOf: receiptURL),
+              let receipt = try? JSONDecoder().decode(SpeakerManifestReceipt.self, from: data),
+              receipt.modelID == SpeakerModelManifest.modelID,
+              receipt.lseendRevision == SpeakerModelManifest.lseendRevision,
+              receipt.community1Revision == SpeakerModelManifest.community1Revision,
+              receipt.totalBytes == totalBytes else {
+            return false
+        }
+        let fm = FileManager.default
+        for spec in files {
+            let url = storageDirectory.appendingPathComponent(spec.localPath)
+            guard let attrs = try? fm.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? NSNumber,
+                  size.int64Value == spec.bytes else {
+                return false
+            }
+        }
+        return true
+    }
+
+    public func statusSnapshot() -> SpeakerModelSnapshotStatus {
+        let freeDisk = availableDiskBytes()
+        if !Self.isAppleSilicon {
+            return SpeakerModelSnapshotStatus(
+                status: "unsupported", supportedArchitecture: false,
+                downloadedBytes: 0, totalBytes: totalBytes,
+                freeDiskBytes: freeDisk, modelDirectoryPath: storageDirectory.path,
+                errorMessage: SpeakerModelError.unsupportedArchitecture.localizedDescription
+            )
+        }
+        if let phase = currentPhase {
+            return SpeakerModelSnapshotStatus(
+                status: phase, supportedArchitecture: true,
+                downloadedBytes: min(currentDownloadedBytes, totalBytes), totalBytes: totalBytes,
+                speedBytesPerSec: currentSpeedBytesPerSec, activeSourceLabel: currentSourceLabel,
+                hasLocalCache: false, freeDiskBytes: freeDisk,
+                modelDirectoryPath: storageDirectory.path, errorMessage: nil
+            )
+        }
+        if isInstalled() {
+            return SpeakerModelSnapshotStatus(
+                status: "installed", supportedArchitecture: true,
+                downloadedBytes: totalBytes, totalBytes: totalBytes,
+                freeDiskBytes: freeDisk, modelDirectoryPath: storageDirectory.path
+            )
+        }
+        let partial = partialBytesOnDisk()
+        let hasCache = findLocalCache() != nil
+        if let err = lastErrorMessage {
+            return SpeakerModelSnapshotStatus(
+                status: "error", supportedArchitecture: true,
+                downloadedBytes: partial, totalBytes: totalBytes,
+                hasLocalCache: hasCache, freeDiskBytes: freeDisk,
+                modelDirectoryPath: storageDirectory.path, errorMessage: err
+            )
+        }
+        return SpeakerModelSnapshotStatus(
+            status: "not_installed", supportedArchitecture: true,
+            downloadedBytes: partial, totalBytes: totalBytes,
+            hasLocalCache: hasCache, freeDiskBytes: freeDisk,
+            modelDirectoryPath: storageDirectory.path
+        )
+    }
+
+    public func cancelDownload() {
+        activeTask?.cancel()
+        activeTask = nil
+        activeOperationID = nil
+        currentPhase = nil
+        currentSpeedBytesPerSec = 0
+        currentSourceLabel = nil
+    }
+
+    public func removeModels() throws -> SpeakerModelSnapshotStatus {
+        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: storageDirectory.path) {
+            try fm.removeItem(at: storageDirectory)
+        }
+        lastErrorMessage = nil
+        currentDownloadedBytes = 0
+        return statusSnapshot()
+    }
+
+    public func downloadAndInstall(
+        progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)? = nil
+    ) async throws -> SpeakerModelSnapshotStatus {
+        guard Self.isAppleSilicon else { throw SpeakerModelError.unsupportedArchitecture }
+        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
+        let freeDisk = availableDiskBytes()
+        if freeDisk > 0 && freeDisk < SpeakerModelManifest.minimumFreeDiskBytes {
+            let err = SpeakerModelError.insufficientDiskSpace(
+                availableBytes: freeDisk, requiredBytes: SpeakerModelManifest.minimumFreeDiskBytes
+            )
+            lastErrorMessage = err.localizedDescription
+            throw err
+        }
+
+        let opID = UUID()
+        activeOperationID = opID
+        lastErrorMessage = nil
+        currentPhase = "downloading"
+        currentDownloadedBytes = partialBytesOnDisk()
+        currentSpeedBytesPerSec = 0
+        progress?(statusSnapshot())
+
+        let task = Task<Void, Error> { [self] in
+            try await self.performDownload(progress: progress)
+        }
+        activeTask = task
+        do {
+            try await task.value
+            if activeOperationID == opID {
+                activeTask = nil
+                activeOperationID = nil
+                currentPhase = nil
+                currentSpeedBytesPerSec = 0
+                currentSourceLabel = nil
+            }
+            let finalSnap = statusSnapshot()
+            progress?(finalSnap)
+            return finalSnap
+        } catch {
+            if activeOperationID == opID {
+                activeTask = nil
+                activeOperationID = nil
+                currentPhase = nil
+                currentSpeedBytesPerSec = 0
+                currentSourceLabel = nil
+                if error is CancellationError || (error as? SpeakerModelError) == .cancelled {
+                    lastErrorMessage = nil
+                } else {
+                    lastErrorMessage = error.localizedDescription
+                }
+            }
+            progress?(statusSnapshot())
+            if error is CancellationError { throw SpeakerModelError.cancelled }
+            throw error
+        }
+    }
+
+    public func importFromLocalCache(
+        progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)? = nil
+    ) async throws -> SpeakerModelSnapshotStatus {
+        guard Self.isAppleSilicon else { throw SpeakerModelError.unsupportedArchitecture }
+        guard currentPhase == nil else { throw SpeakerModelError.downloadInProgress }
+        guard let cacheMap = findLocalCache() else { throw SpeakerModelError.localCacheNotFound }
+
+        let opID = UUID()
+        activeOperationID = opID
+        lastErrorMessage = nil
+        currentPhase = "verifying"
+        currentSourceLabel = "本机缓存"
+        currentDownloadedBytes = 0
+        progress?(statusSnapshot())
+
+        do {
+            try ensurePrivateDirectory(storageDirectory)
+            var done: Int64 = 0
+            for spec in files {
+                try Task.checkCancellation()
+                guard let src = cacheMap[spec.localPath] else { throw SpeakerModelError.localCacheNotFound }
+                let dest = storageDirectory.appendingPathComponent(spec.localPath)
+                try ensurePrivateDirectory(dest.deletingLastPathComponent())
+                let tmp = dest.appendingPathExtension("importing")
+                try? FileManager.default.removeItem(at: tmp)
+                try FileManager.default.copyItem(at: src, to: tmp)
+                try verifyFile(tmp, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+                if FileManager.default.fileExists(atPath: dest.path) {
+                    _ = try FileManager.default.replaceItemAt(dest, withItemAt: tmp)
+                } else {
+                    try FileManager.default.moveItem(at: tmp, to: dest)
+                }
+                done += spec.bytes
+                currentDownloadedBytes = done
+                progress?(statusSnapshot())
+            }
+            try writeReceipt()
+            if activeOperationID == opID {
+                activeOperationID = nil
+                currentPhase = nil
+                currentSourceLabel = nil
+            }
+            let snap = statusSnapshot()
+            progress?(snap)
+            return snap
+        } catch {
+            if activeOperationID == opID {
+                activeOperationID = nil
+                currentPhase = nil
+                currentSourceLabel = nil
+                lastErrorMessage = error.localizedDescription
+            }
+            progress?(statusSnapshot())
+            throw error
+        }
+    }
+
+    private func performDownload(progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)?) async throws {
+        try ensurePrivateDirectory(storageDirectory)
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 30
+        config.timeoutIntervalForResource = 600
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var completedBase: Int64 = 0
+        for spec in files {
+            let finalURL = storageDirectory.appendingPathComponent(spec.localPath)
+            if FileManager.default.fileExists(atPath: finalURL.path),
+               (try? verifyFile(finalURL, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)) != nil {
+                completedBase += spec.bytes
+                continue
+            }
+            try ensurePrivateDirectory(finalURL.deletingLastPathComponent())
+            let partURL = finalURL.appendingPathExtension("part")
+            var downloaded = false
+            var lastError: Error = SpeakerModelError.networkFailure(detail: "所有镜像源均无法访问")
+
+            for mirror in mirrors {
+                try Task.checkCancellation()
+                guard let url = mirror.url(for: spec) else { continue }
+                currentSourceLabel = mirror.label
+                do {
+                    try await downloadSingleFile(
+                        session: session, url: url, partURL: partURL, spec: spec,
+                        completedBase: completedBase, progress: progress
+                    )
+                    currentPhase = "verifying"
+                    progress?(statusSnapshot())
+                    try verifyFile(partURL, expectedBytes: spec.bytes, expectedSHA256: spec.sha256, label: spec.localPath)
+                    try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: partURL.path)
+                    if FileManager.default.fileExists(atPath: finalURL.path) {
+                        _ = try FileManager.default.replaceItemAt(finalURL, withItemAt: partURL)
+                    } else {
+                        try FileManager.default.moveItem(at: partURL, to: finalURL)
+                    }
+                    completedBase += spec.bytes
+                    currentDownloadedBytes = completedBase
+                    currentPhase = "downloading"
+                    downloaded = true
+                    break
+                } catch is CancellationError {
+                    throw SpeakerModelError.cancelled
+                } catch {
+                    try? FileManager.default.removeItem(at: partURL)
+                    lastError = error
+                }
+            }
+            if !downloaded { throw lastError }
+        }
+        currentPhase = "verifying"
+        progress?(statusSnapshot())
+        try writeReceipt()
+    }
+
+    private func downloadSingleFile(
+        session: URLSession, url: URL, partURL: URL, spec: SpeakerModelFileSpec,
+        completedBase: Int64, progress: (@Sendable (SpeakerModelSnapshotStatus) -> Void)?
+    ) async throws {
+        var existingBytes: Int64 = 0
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: partURL.path),
+           let sz = attrs[.size] as? NSNumber, sz.int64Value > 0, sz.int64Value < spec.bytes {
+            existingBytes = sz.int64Value
+        } else if FileManager.default.fileExists(atPath: partURL.path) {
+            try? FileManager.default.removeItem(at: partURL)
+        }
+        var request = URLRequest(url: url)
+        if existingBytes > 0 {
+            request.setValue("bytes=\(existingBytes)-", forHTTPHeaderField: "Range")
+        }
+        let (asyncBytes, response) = try await session.bytes(for: request)
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw SpeakerModelError.networkFailure(detail: "HTTP \(code)")
+        }
+        let resumed = http.statusCode == 206 && existingBytes > 0
+        if !resumed {
+            existingBytes = 0
+            try? FileManager.default.removeItem(at: partURL)
+            FileManager.default.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        let handle = try FileHandle(forWritingTo: partURL)
+        defer { try? handle.close() }
+        if resumed { try handle.seekToEnd() }
+        var written = existingBytes
+        var buffer = Data()
+        buffer.reserveCapacity(131_072)
+        var lastTick = ContinuousClock.now
+        var bytesSinceTick: Int64 = 0
+
+        for try await byte in asyncBytes {
+            try Task.checkCancellation()
+            buffer.append(byte)
+            if buffer.count >= 65_536 {
+                try handle.write(contentsOf: buffer)
+                written += Int64(buffer.count)
+                bytesSinceTick += Int64(buffer.count)
+                buffer.removeAll(keepingCapacity: true)
+                let now = ContinuousClock.now
+                let elapsed = lastTick.duration(to: now)
+                if elapsed >= .milliseconds(250) {
+                    let secs = max(0.05, Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18)
+                    currentSpeedBytesPerSec = Int64(Double(bytesSinceTick) / secs)
+                    currentDownloadedBytes = completedBase + written
+                    lastTick = now
+                    bytesSinceTick = 0
+                    progress?(statusSnapshot())
+                }
+            }
+        }
+        if !buffer.isEmpty {
+            try handle.write(contentsOf: buffer)
+            written += Int64(buffer.count)
+            currentDownloadedBytes = completedBase + written
+        }
+        guard written == spec.bytes else {
+            throw SpeakerModelError.sizeMismatch(file: spec.localPath, actual: written, expected: spec.bytes)
+        }
+    }
+
+    private func verifyFile(_ url: URL, expectedBytes: Int64, expectedSHA256: String, label: String) throws {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else {
+            throw SpeakerModelError.fileSystemFailure(detail: label)
+        }
+        guard st.st_size == expectedBytes else {
+            throw SpeakerModelError.sizeMismatch(file: label, actual: st.st_size, expected: expectedBytes)
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = SHA256()
+        while let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty {
+            hasher.update(data: chunk)
+        }
+        let actual = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        guard actual == expectedSHA256 else {
+            throw SpeakerModelError.checksumMismatch(file: label)
+        }
+    }
+
+    private func writeReceipt() throws {
+        var fileMap: [String: Int64] = [:]
+        for spec in files { fileMap[spec.localPath] = spec.bytes }
+        let receipt = SpeakerManifestReceipt(
+            modelID: SpeakerModelManifest.modelID,
+            lseendRevision: SpeakerModelManifest.lseendRevision,
+            community1Revision: SpeakerModelManifest.community1Revision,
+            totalBytes: totalBytes,
+            verifiedAt: Date().timeIntervalSince1970,
+            files: fileMap
+        )
+        let data = try JSONEncoder().encode(receipt)
+        let url = storageDirectory.appendingPathComponent(SpeakerModelManifest.receiptFileName)
+        try data.write(to: url, options: .atomic)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+
+    private func ensurePrivateDirectory(_ url: URL) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            try fm.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+    }
+
+    private func partialBytesOnDisk() -> Int64 {
+        let fm = FileManager.default
+        var sum: Int64 = 0
+        for spec in files {
+            let finalURL = storageDirectory.appendingPathComponent(spec.localPath)
+            let partURL = finalURL.appendingPathExtension("part")
+            if let attrs = try? fm.attributesOfItem(atPath: finalURL.path), let sz = attrs[.size] as? NSNumber {
+                sum += min(sz.int64Value, spec.bytes)
+            } else if let attrs = try? fm.attributesOfItem(atPath: partURL.path), let sz = attrs[.size] as? NSNumber {
+                sum += min(sz.int64Value, spec.bytes)
+            }
+        }
+        return sum
+    }
+
+    private func availableDiskBytes() -> Int64 {
+        let probe = storageDirectory.deletingLastPathComponent()
+        if let values = try? probe.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let cap = values.volumeAvailableCapacityForImportantUsage {
+            return cap
+        }
+        return 0
+    }
+
+    private func findLocalCache() -> [String: URL]? {
+        var roots: [URL] = cacheRootsOverride ?? []
+        if cacheRootsOverride == nil {
+            if let envRoot = ProcessInfo.processInfo.environment["VERA_SPEAKER_LOCAL_CACHE"],
+               !envRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                roots.append(URL(fileURLWithPath: envRoot, isDirectory: true))
+            }
+            let home = FileManager.default.homeDirectoryForCurrentUser
+            roots.append(home.appendingPathComponent(".cache/huggingface/hub", isDirectory: true))
+            roots.append(home.appendingPathComponent("Library/Application Support/ZSJH/Models/SpeakerModels-v1", isDirectory: true))
+        }
+        let fm = FileManager.default
+        for root in roots where fm.fileExists(atPath: root.path) {
+            var resolved: [String: URL] = [:]
+            for spec in files {
+                let candidates: [URL] = [
+                    root.appendingPathComponent(spec.localPath),
+                    root.appendingPathComponent(spec.repoID.components(separatedBy: "/").last ?? "").appendingPathComponent(spec.remotePath),
+                    root.appendingPathComponent("models--" + spec.repoID.replacingOccurrences(of: "/", with: "--"))
+                        .appendingPathComponent("snapshots").appendingPathComponent(spec.revision)
+                        .appendingPathComponent(spec.remotePath),
+                ]
+                for cand in candidates {
+                    if let attrs = try? fm.attributesOfItem(atPath: cand.path),
+                       let sz = attrs[.size] as? NSNumber, sz.int64Value == spec.bytes {
+                        resolved[spec.localPath] = cand
+                        break
+                    }
+                }
+            }
+            if resolved.count == files.count { return resolved }
+        }
+        return nil
+    }
+}

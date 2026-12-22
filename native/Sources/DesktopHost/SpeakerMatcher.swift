@@ -324,4 +324,73 @@ struct SpeakerMatcher {
         }) { return .needsReview }
         return automatic ? .automatic(winner) : .suggestion(winner)
     }
+
+    /// Production local suggestion-only voiceprint scoring (Community-1 WeSpeaker ResNet34, 256-dim).
+    /// Calibrated to remain suggestion-only (never auto-confirms; G3 automatic labeling stays off).
+    struct LocalSuggestionMatch: Equatable {
+        let profileID: String
+        let score: Double
+        let margin: Double
+        let confidenceBand: String // "high" | "medium"
+    }
+
+    static let localSuggestionFloor: Double = 0.62
+    static let localSuggestionMargin: Double = 0.08
+
+    static func matchLocalEmbedding(
+        queries: [[Float]],
+        templatesByProfile: [String: [[Float]]],
+        rejectedProfileIDs: Set<String> = []
+    ) -> LocalSuggestionMatch? {
+        guard !queries.isEmpty, !templatesByProfile.isEmpty else { return nil }
+        let normQueries = queries.compactMap { vec -> [Double]? in
+            guard vec.count == 256, vec.allSatisfy(\.isFinite) else { return nil }
+            let vals = vec.map(Double.init)
+            let norm = sqrt(vals.reduce(0.0) { $0 + $1 * $1 })
+            guard norm.isFinite && norm > 1e-8 else { return nil }
+            return vals.map { $0 / norm }
+        }
+        guard !normQueries.isEmpty else { return nil }
+
+        // Average normalized query vectors for multi-turn stability, then re-normalize.
+        var avg = [Double](repeating: 0.0, count: 256)
+        for q in normQueries {
+            for i in 0..<256 { avg[i] += q[i] }
+        }
+        let avgNorm = sqrt(avg.reduce(0.0) { $0 + $1 * $1 })
+        guard avgNorm.isFinite && avgNorm > 1e-8 else { return nil }
+        let query = avg.map { $0 / avgNorm }
+
+        var ranked: [(profileID: String, score: Double)] = []
+        for (pid, vectors) in templatesByProfile {
+            var scores: [Double] = []
+            for raw in vectors {
+                guard raw.count == 256, raw.allSatisfy(\.isFinite) else { continue }
+                let vals = raw.map(Double.init)
+                let norm = sqrt(vals.reduce(0.0) { $0 + $1 * $1 })
+                guard norm.isFinite && norm > 1e-8 else { continue }
+                let dot = zip(query, vals).reduce(0.0) { $0 + $1.0 * ($1.1 / norm) }
+                if dot.isFinite { scores.append(dot) }
+            }
+            guard !scores.isEmpty else { continue }
+            let sorted = scores.sorted()
+            let mid = sorted.count / 2
+            let med = sorted.count.isMultiple(of: 2) ? (sorted[mid - 1] + sorted[mid]) / 2.0 : sorted[mid]
+            ranked.append((pid, med))
+        }
+        guard !ranked.isEmpty else { return nil }
+        ranked.sort { $0.score > $1.score }
+        let best = ranked[0]
+        guard best.score >= localSuggestionFloor else { return nil }
+        let margin: Double
+        if ranked.count > 1 {
+            margin = best.score - ranked[1].score
+            guard margin >= localSuggestionMargin else { return nil }
+        } else {
+            margin = best.score - localSuggestionFloor
+        }
+        guard !rejectedProfileIDs.contains(best.profileID) else { return nil }
+        let band = (best.score >= 0.74 && margin >= 0.14) ? "high" : "medium"
+        return LocalSuggestionMatch(profileID: best.profileID, score: best.score, margin: margin, confidenceBand: band)
+    }
 }

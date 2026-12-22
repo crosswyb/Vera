@@ -9,6 +9,7 @@ import { MemorySettingsTab } from './MemorySettingsTab'
 import { OutputSettingsTab } from './OutputSettingsTab'
 import { FeishuSettingsTab } from './FeishuSettingsTab'
 import { GeneralSettingsTab } from './GeneralSettingsTab'
+import { SpeakerLocalSettingsTab } from './SpeakerLocalSettingsTab'
 import { SpeakerSettingsSession } from './SpeakerProfileSettings'
 import { postNative } from '../../lib/nativeBridge'
 import type {
@@ -24,6 +25,9 @@ export interface SettingsViewProps {
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   speakerProfiles?: {scope:number; current:()=>boolean}
   speakerCleanup?: {scope:number; current:()=>boolean}
+  speakerLocalAvailable?: boolean
+  speakerLocalEnabled?: boolean
+  onSpeakerLocalSettingsChanged?: () => void
   activeTab: SettingsTabKey
   isOwner: boolean
   nativeAvailable: boolean
@@ -150,7 +154,12 @@ export function SettingsView(props: SettingsViewProps) {
                 ...(isOwner
                   ? [
                       { value: 'memory' as SettingsTabKey, label: '记忆' },
-                      ...(nativeAvailable && (props.speakerProfiles||props.speakerCleanup) ? [{value:'speaker' as SettingsTabKey,label:'发言人记忆'}] : []),
+                      ...(nativeAvailable && (props.speakerProfiles || props.speakerCleanup || props.speakerLocalAvailable)
+                        ? [{
+                            value: 'speaker' as SettingsTabKey,
+                            label: (props.speakerProfiles || props.speakerCleanup) ? '发言人记忆' : '发言人识别',
+                          }]
+                        : []),
                       { value: 'output' as SettingsTabKey, label: '输出样式' },
                       { value: 'feishu' as SettingsTabKey, label: '飞书同步' },
                     ]
@@ -163,7 +172,19 @@ export function SettingsView(props: SettingsViewProps) {
 
         {activeTab==='speaker'&&isOwner&&nativeAvailable&&props.speakerCleanup?.current()&&<SpeakerCleanup key={'clean'+props.speakerCleanup.scope} api={api} current={props.speakerCleanup.current}/>}
         {activeTab === 'speaker' && (isOwner && nativeAvailable && props.speakerProfiles?.current() ?
-          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence> : props.speakerCleanup?.current()?null:<p>当前无可用的本机发言人档案权限。</p>)}
+          <SpeakerViewFence preserveShell api={api}><SpeakerSettingsSession openSource={props.onOpenTranscriptSource} key={props.speakerProfiles.scope} api={api} current={props.speakerProfiles.current}/></SpeakerViewFence>
+          : props.speakerCleanup?.current()
+            ? null
+            : isOwner && nativeAvailable && props.speakerLocalAvailable
+              ? <SpeakerLocalSettingsTab
+                  api={api}
+                  effectiveTheme={effectiveTheme}
+                  nativeAvailable={nativeAvailable}
+                  nativeState={nativeState}
+                  onSettingsChanged={props.onSpeakerLocalSettingsChanged}
+                  onOpenTranscriptSource={props.onOpenTranscriptSource}
+                />
+              : <p>当前无可用的本机发言人档案权限。</p>)}
         {activeTab === 'start' && (
           <div className="space-y-3">
             <div>
@@ -195,6 +216,17 @@ export function SettingsView(props: SettingsViewProps) {
                   status: searchStateText,
                   ready: searchConfigured,
                 },
+                ...(isOwner && nativeAvailable && props.speakerLocalAvailable
+                  ? [
+                      {
+                        tab: 'speaker' as SettingsTabKey,
+                        title: '区分发言人与本机声纹识别（Beta）',
+                        desc: '离线区分同场不同发言人，可选登记本机声纹并在跨场会议中给出建议称呼。',
+                        status: props.speakerLocalEnabled ? '已启用' : '按需开启',
+                        ready: Boolean(props.speakerLocalEnabled),
+                      },
+                    ]
+                  : []),
                 ...(isOwner
                   ? [
                       {

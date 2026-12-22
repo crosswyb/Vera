@@ -40,6 +40,8 @@ export interface CapabilitiesInfo {
   speaker_audit_binding_review?: boolean
   speaker_cleanup_available?: boolean
   speaker_confirmed_evidence_review?: boolean
+  speaker_local_available?: boolean
+  speaker_local_enabled?: boolean
   memory_learning_quality_trial?: boolean
   topics_enabled?: boolean
   topic_ask_enabled?: boolean
@@ -781,6 +783,124 @@ export interface NativeQwenModelInfo {
   probe?: NativeQwenProbeInfo | null
 }
 
+export interface NativeSpeakerModelsInfo {
+  status?:
+    | 'unknown'
+    | 'not_installed'
+    | 'downloading'
+    | 'verifying'
+    | 'installed'
+    | 'error'
+    | 'unsupported'
+    | string
+  supportedArchitecture?: boolean
+  downloadedBytes?: number
+  totalBytes?: number
+  speedBytesPerSec?: number
+  activeSourceLabel?: string | null
+  hasLocalCache?: boolean
+  freeDiskBytes?: number
+  errorMessage?: string | null
+}
+
+export interface NativeSpeakerMemoryInfo {
+  protocolVersion?: number
+  diarizationAvailable?: boolean
+  voiceProfilesAvailable?: boolean
+  mode?: string
+  reason?: string
+}
+
+export interface SpeakerLocalSettings {
+  enabled: boolean
+  auto_enable_new_meetings: boolean
+  live_suggestions_enabled: boolean
+  version: number
+}
+
+export interface SpeakerLocalProfileSample {
+  sample_id: string
+  meeting_id: string
+  meeting_title: string
+  segment_id: string
+  segment_text_preview: string
+  start_ms: number
+  end_ms: number
+  voiced_ms: number
+  state: 'waiting_vault' | 'active' | 'failed' | 'cleanup_pending' | 'removed' | string
+  expires_at: number
+  error?: string | null
+}
+
+export interface SpeakerLocalProfile {
+  profile_id: string
+  display_name: string
+  state: 'active' | 'paused' | 'forgotten' | string
+  version: number
+  active_samples: number
+  pending_samples: number
+  failed_samples: number
+  cleanup_pending_samples: number
+  source_meeting_count: number
+  next_expiry?: number | null
+  samples: SpeakerLocalProfileSample[]
+}
+
+export interface SpeakerLocalProfilesResponse {
+  profiles: SpeakerLocalProfile[]
+}
+
+export interface SpeakerLocalGroup {
+  group_id: string
+  group_number: number
+  label_display: string
+  confirmed: boolean
+  profile_id?: string | null
+  suggested_profile_id?: string | null
+  suggested_name?: string | null
+  confidence_band?: 'high' | 'medium' | string
+  segment_count: number
+}
+
+export interface SpeakerLocalSegmentInfo {
+  quality: 'speech' | 'overlap' | 'unresolved' | string
+  group?: string | null
+  group_number?: number | null
+  state: 'confirmed' | 'suggested' | 'anonymous' | 'overlap' | 'unresolved' | string
+  display_name?: string | null
+  profile_id?: string | null
+  suggested_profile_id?: string | null
+  suggested_name?: string | null
+  confidence_band?: 'high' | 'medium' | string
+  voiced_ms: number
+  can_enroll: boolean
+}
+
+export interface SpeakerLocalAnalysisJob {
+  job_id?: string
+  state: 'idle' | 'queued' | 'running' | 'completed' | 'failed' | string
+  updated_at?: number
+  error?: string | null
+}
+
+export interface SpeakerLocalMeetingView {
+  feature_enabled: boolean
+  enabled: boolean
+  match_enabled: boolean
+  version: number
+  can_analyze: boolean
+  analysis: SpeakerLocalAnalysisJob
+  groups: SpeakerLocalGroup[]
+  segments: Record<string, SpeakerLocalSegmentInfo>
+  can_undo: boolean
+  active_profile_count: number
+}
+
+export interface SpeakerLocalNamedExportResponse {
+  filename: string
+  content: string
+}
+
 export interface NativeState {
   speakerLiveQA?: {enabled: boolean; availableMeetingId: string}
   ready?: boolean
@@ -800,6 +920,8 @@ export interface NativeState {
   modelState?: string
   fileModelState?: string
   qwenModel?: NativeQwenModelInfo | null
+  speakerModels?: NativeSpeakerModelsInfo | null
+  speakerMemory?: NativeSpeakerMemoryInfo | null
   speechLiveProvider?: string
   speechFileProvider?: string
   captureFinish?: string | null

@@ -296,8 +296,10 @@ def register_workbench(app, store):
         return contract.model_validate(data)
     register_speaker_attribution(app, wb, body)
     from live.speaker_cleanup import register_speaker_cleanup
+    from live.speaker_local import register_speaker_local
 
     register_speaker_cleanup(app, wb, body)
+    register_speaker_local(app, wb, body)
 
     def question_write_body(contract):
         # Keep this strictly outside wb.edit/action. A later index export may
@@ -520,12 +522,17 @@ def register_workbench(app, store):
         review = bool(local_owner and profiles and profiles.can_review(g.member))
         cleanup = getattr(wb, "speaker_cleanup", None)
         cleanup_available = bool(local_owner and cleanup and cleanup.owner_available(g.member))
-        if review or cleanup_available:
+        speaker_local = getattr(wb, "speaker_local", None)
+        speaker_local_available = bool(local_owner and speaker_local is not None)
+        if review or cleanup_available or speaker_local_available:
             payload = wb.home(g.member)
             if review:
                 payload["capabilities"]["speaker_profiles_review"] = True
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
+            if speaker_local_available:
+                payload["capabilities"]["speaker_local_available"] = True
+                payload["capabilities"]["speaker_local_enabled"] = speaker_local.is_enabled()
             return jsonify(payload), 200, {"Cache-Control": "no-store"}
         etag_before = wb.state_etag(g.member, "home")
         if request.headers.get("If-None-Match") == etag_before:
@@ -596,10 +603,15 @@ def register_workbench(app, store):
         speaker_version = speaker_qa.review_version(g.member, mid) if local_owner and speaker_qa else None
         cleanup = getattr(wb, "speaker_cleanup", None)
         cleanup_available = bool(local_owner and cleanup and cleanup.meeting_available(g.member, mid))
-        if speaker_version is not None or cleanup_available:
+        speaker_local = getattr(wb, "speaker_local", None)
+        speaker_local_available = bool(local_owner and speaker_local is not None)
+        if speaker_version is not None or cleanup_available or speaker_local_available:
             payload = wb.snapshot(g.member, mid, include_document_content=False)
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
+            if speaker_local_available:
+                payload["capabilities"]["speaker_local_available"] = True
+                payload["capabilities"]["speaker_local_enabled"] = speaker_local.is_enabled()
             if speaker_version is not None:
                 payload["capabilities"].update(speaker_attribution_review=True, speaker_attribution_version=speaker_version)
                 if app.extensions.get("speaker_confirmed_evidence_synthetic"):

@@ -46,6 +46,7 @@ def main():
         commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
                          ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
                          ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
+                         ("native_speaker_local_engine", ["/bin/zsh", "native/scripts/test-speaker-local-engine.sh"]),
                          ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",
                                                             sys.executable, str(ROOT)]),
                          ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh",

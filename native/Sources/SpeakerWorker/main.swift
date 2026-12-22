@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 
+if CommandLine.arguments.contains("--production-mode") {
+    runProductionSpeakerWorker()
+}
 #if VERA_SPEAKER_WORKER_LAB
 import AudioCore
 

@@ -30,6 +30,8 @@ import {
 } from '../liquid-glass/glass-dropdown-menu'
 import { SpeakerNamedReading } from './SpeakerOutputs'
 import { SpeakerReview } from './SpeakerReview'
+import { SpeakerLocalBar } from './SpeakerLocalBar'
+import { useSpeakerLocalMeeting } from './useSpeakerLocalMeeting'
 import { TranscriptPane } from './TranscriptPane'
 import {
   loaded,
@@ -223,6 +225,7 @@ function resolveInterruptedCaptureSaveState(
 
 export interface MeetingViewProps {
   speakerProfilesAvailable?: boolean
+  speakerLocalAvailable?: boolean
   localApi?: LocalApi
   snapshot: MeetingSnapshot | null
   loading: boolean
@@ -326,6 +329,7 @@ export interface MeetingViewProps {
   onOpenSummaryFeedbackDialog: () => void
   onOpenMeetingFolder: () => void
   onOpenAudioSettings: () => void
+  onOpenSpeakerSettings?: () => void
   onOpenMicrophoneSettings?: () => void
   onOpenSystemAudioSettings?: () => void
   onOpenSettings: () => void
@@ -386,6 +390,42 @@ export function MeetingView(props: MeetingViewProps) {
   } = props
 
   const [detectionBusy, setDetectionBusy] = useState<string | null>(null)
+
+  const snapMeetingId = snapshot?.meeting.id ?? null
+  const snapMeetingState = snapshot?.meeting.state ?? ''
+  const snapIsDemo = snapshot?.meeting.mode === 'demo'
+  const snapIsAudioFile = snapshot?.meeting.input_kind === 'audio_file'
+  const snapBoundToNative = Boolean(snapMeetingId && nativeState?.meetingId === snapMeetingId)
+  const snapIsListening = !snapIsAudioFile && snapBoundToNative && nativeState?.captureState === 'listening'
+  const snapImportState = snapshot?.meeting.audio_import?.state ?? ''
+  const snapIsImporting =
+    (snapBoundToNative && (nativeState?.captureState === 'importing' || nativeState?.captureState === 'stopping')) ||
+    snapImportState === 'processing'
+  const lastFinalSeg = [...segments].reverse().find((s) => s.type === 'transcript.final' && !s.interim)
+  const lastFinalSegmentKey = lastFinalSeg
+    ? `${lastFinalSeg.segment_id || lastFinalSeg.id || ''}:${lastFinalSeg.revision ?? 1}`
+    : ''
+  const speakerLocalContextOk = Boolean(
+    isOwner &&
+      nativeAvailable &&
+      !props.snapshotFailed &&
+      props.localApi &&
+      snapMeetingId &&
+      !snapIsDemo &&
+      (props.speakerLocalAvailable === true || snapshot?.capabilities?.speaker_local_available === true),
+  )
+  const speakerLocal = useSpeakerLocalMeeting({
+    api: props.localApi,
+    meetingId: snapMeetingId,
+    enabledByContext: speakerLocalContextOk,
+    featureEnabledHint: snapshot?.capabilities?.speaker_local_enabled === true,
+    meetingState: snapMeetingState,
+    isListening: snapIsListening,
+    isImporting: snapIsImporting,
+    lastFinalSegmentKey,
+    onNotify: props.onNotify,
+  })
+  const speakerModelsInstalled = nativeState?.speakerModels?.status === 'installed'
 
   if (!snapshot) {
     if (props.snapshotFailed) {
@@ -1497,11 +1537,43 @@ export function MeetingView(props: MeetingViewProps) {
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} /></SpeakerViewFence>
                 )}
+              {speakerLocalContextOk && speakerLocal.view?.feature_enabled && (
+                <SpeakerLocalBar
+                  meetingId={meeting.id}
+                  view={speakerLocal.view}
+                  loading={speakerLocal.loading}
+                  modelsInstalled={speakerModelsInstalled}
+                  isListening={isListeningThis}
+                  isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+                  selectedFilter={speakerLocal.filter}
+                  onFilterChange={speakerLocal.setFilter}
+                  onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
+                  onAnalyze={speakerLocal.triggerAnalyze}
+                  onUndo={speakerLocal.undoLabel}
+                  onOpenSpeakerSettings={props.onOpenSpeakerSettings ?? props.onOpenSettings}
+                  onNamedExport={speakerLocal.namedExport}
+                  onNotify={props.onNotify}
+                />
+              )}
               <div className="flex-1 min-h-0">
                 <TranscriptPane
                   meeting={meeting}
                   effectiveTheme={effectiveTheme}
-                  segments={segments}
+                  segments={
+                    speakerLocal.filter === 'all' || !speakerLocal.view?.enabled
+                      ? segments
+                      : segments.filter((seg) => {
+                          const sid = seg.segment_id
+                          if (!sid) return false
+                          const info = speakerLocal.view?.segments[sid]
+                          if (!info) return false
+                          if (speakerLocal.filter === 'overlap') return info.state === 'overlap'
+                          if (speakerLocal.filter.startsWith('group:')) {
+                            return info.group === speakerLocal.filter.slice(6)
+                          }
+                          return true
+                        })
+                  }
                   questions={currentQuestions}
                   evidenceContext={evidenceContext}
                   isOwner={isOwner}
@@ -1523,6 +1595,11 @@ export function MeetingView(props: MeetingViewProps) {
                   onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
                   onAddUtterance={props.onAddUtterance}
                   onOpenQuestionFromComposer={(prefill) => props.onOpenQuestionDialog(prefill)}
+                  speakerLocalView={speakerLocalContextOk ? speakerLocal.view : null}
+                  speakerProfiles={speakerLocal.profiles}
+                  speakerModelsInstalled={speakerModelsInstalled}
+                  onApplySpeakerLabel={speakerLocalContextOk ? speakerLocal.applyLabel : undefined}
+                  onEnrollVoiceprint={speakerLocalContextOk ? speakerLocal.enrollVoiceprint : undefined}
                 />
               </div>
             </div>

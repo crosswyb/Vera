@@ -66,7 +66,7 @@ function LiveReview({api,meetingId,current,open,start}:Props & {open:boolean;sta
   {!open&&<span className="ml-2">请在开始合成输入前展开，核对结果仅短时显示。</span>}
   {open&&<><p>只处理获准的当前输入，不读正式会议、不启动真实麦克风，也不授权会后补算。</p>
     {msg&&<p role="status">{msg}</p>}{item&&<p role="status">{labels[item.state]}</p>}
-    {item?.state==='suggested'&&<div><strong>本机建议：{item.display_name}</strong><span> · 原话 {item.reference!.segment_id} 第 {item.reference!.revision} 版</span>
+    {item?.state==='suggested'&&<div><strong>本机建议：{item.display_name}</strong><span> · 当前原话第 {item.reference!.revision} 版</span>
       <button className={btn} disabled={busy} onClick={()=>void load('confirm')}>确认仅本句</button> <button className={btn} disabled={busy} onClick={()=>void load('reject')}>本句不是此人</button> <button className={btn} onClick={close}>暂不处理</button></div>}
     {perm?.state==='off'&&perm.may_enable&&<button className={btn} disabled={busy} onClick={()=>ask('enable')}>本场另行授权实时比对…</button>}
     {perm?.state==='live_match'&&<button className={btn} disabled={busy} onClick={()=>ask('off')}>撤回本场实时比对…</button>}

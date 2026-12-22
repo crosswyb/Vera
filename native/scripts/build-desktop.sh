@@ -21,6 +21,14 @@ xcrun strip -S "$task_app_dir/Contents/MacOS/DesktopHost"
 cp "$task_native_dir/build/ZSJHQwenASR" "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
 chmod 0755 "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
 codesign --force --sign - --identifier com.zsjh.qwenasr "$task_app_dir/Contents/Helpers/ZSJHQwenASR"
+cp "$task_bin_dir/SpeakerWorker" "$task_app_dir/Contents/Helpers/SpeakerWorker"
+xcrun strip -S "$task_app_dir/Contents/Helpers/SpeakerWorker"
+if LC_ALL=C /usr/bin/strings "$task_app_dir/Contents/Helpers/SpeakerWorker" | /usr/bin/grep -E '/(Users|home)/[^/[:space:]]+/' >/dev/null; then
+  print -u2 -- "SpeakerWorker contains a local build path; refusing to sign."
+  exit 1
+fi
+chmod 0755 "$task_app_dir/Contents/Helpers/SpeakerWorker"
+codesign --force --sign - --identifier com.zsjh.speakerworker "$task_app_dir/Contents/Helpers/SpeakerWorker"
 cp "$task_native_dir/build/mlx-default-shaders.json" "$task_app_dir/Contents/Resources/mlx-default-shaders.json"
 # ditto replaces the selected build resources; it does not touch user state.
 rm -rf "$task_app_dir/Contents/Resources/backend" "$task_app_dir/Contents/Resources/ZSJHAudioHelper.app" "$task_app_dir/Contents/Resources/ThirdParty"

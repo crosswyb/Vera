@@ -22,7 +22,19 @@ import {
 } from 'lucide-react'
 import { GlassInput } from '../liquid-glass/glass-input'
 import { QuestionStateBadge } from '../common/EvidenceBadge'
-import type { MeetingRecord, QuestionRecord, TranscriptSegment } from '../../lib/types'
+import {
+  SpeakerSegmentBadge,
+  SpeakerSegmentPopover,
+  type SpeakerEnrollPayload,
+  type SpeakerLabelPayload,
+} from './SpeakerSegmentControl'
+import type {
+  MeetingRecord,
+  QuestionRecord,
+  SpeakerLocalMeetingView,
+  SpeakerLocalProfile,
+  TranscriptSegment,
+} from '../../lib/types'
 import { formatShortClock, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import { TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
 
@@ -51,6 +63,11 @@ export interface TranscriptPaneProps {
   onSelectQuestion: (questionId: string) => void
   onAddUtterance: (text: string) => Promise<void>
   onOpenQuestionFromComposer: (prefill: string) => void
+  speakerLocalView?: SpeakerLocalMeetingView | null
+  speakerProfiles?: SpeakerLocalProfile[]
+  speakerModelsInstalled?: boolean
+  onApplySpeakerLabel?: (payload: SpeakerLabelPayload) => Promise<void>
+  onEnrollVoiceprint?: (payload: SpeakerEnrollPayload) => Promise<void>
 }
 
 export function TranscriptPane({
@@ -78,10 +95,16 @@ export function TranscriptPane({
   onSelectQuestion,
   onAddUtterance,
   onOpenQuestionFromComposer,
+  speakerLocalView = null,
+  speakerProfiles = [],
+  speakerModelsInstalled = false,
+  onApplySpeakerLabel,
+  onEnrollVoiceprint,
 }: TranscriptPaneProps) {
   const [draft, setDraft] = useState('')
   const [submitting, setSubmitting] = useState(false)
   const [submitError, setSubmitError] = useState('')
+  const [openSpeakerSegId, setOpenSpeakerSegId] = useState<string | null>(null)
   const [expandedSegments, setExpandedSegments] = useState<Set<string>>(() => new Set())
   const [dismissedAutoBySegment, setDismissedAutoBySegment] = useState<
     Record<string, AutoExpandTriggers>
@@ -94,6 +117,7 @@ export function TranscriptPane({
   useEffect(() => {
     setExpandedSegments(new Set())
     setDismissedAutoBySegment({})
+    setOpenSpeakerSegId(null)
   }, [meeting.id])
 
   useEffect(() => {
@@ -378,6 +402,44 @@ export function TranscriptPane({
                       {renderSourceIcon(seg.source)}
                       {sourceLabel}
                     </span>
+                    {!seg.interim &&
+                      seg.type === 'transcript.final' &&
+                      seg.segment_id &&
+                      speakerLocalView?.feature_enabled &&
+                      speakerLocalView?.enabled &&
+                      onApplySpeakerLabel &&
+                      onEnrollVoiceprint && (
+                        <SpeakerSegmentBadge
+                          info={speakerLocalView.segments[seg.segment_id]}
+                          isOpen={openSpeakerSegId === seg.segment_id}
+                          onToggleOpen={() =>
+                            setOpenSpeakerSegId((cur) =>
+                              cur === seg.segment_id ? null : seg.segment_id!,
+                            )
+                          }
+                          onConfirmSuggestion={() => {
+                            const gid = speakerLocalView.segments[seg.segment_id!]?.group
+                            if (gid) {
+                              void onApplySpeakerLabel({
+                                action: 'confirm_suggestion',
+                                group_id: gid,
+                              })
+                            }
+                          }}
+                          onRejectSuggestion={() => {
+                            const info = speakerLocalView.segments[seg.segment_id!]
+                            if (info?.group) {
+                              void onApplySpeakerLabel({
+                                action: 'reject_suggestion',
+                                group_id: info.group,
+                                ...(info.suggested_profile_id
+                                  ? { profile_id: info.suggested_profile_id }
+                                  : {}),
+                              })
+                            }
+                          }}
+                        />
+                      )}
                     {seg.interim && (
                       <span className="text-[12px] text-[var(--accent-ink)]">识别中…</span>
                     )}
@@ -404,6 +466,26 @@ export function TranscriptPane({
                     </button>
                   )}
                 </div>
+
+                {!seg.interim &&
+                  seg.segment_id &&
+                  openSpeakerSegId === seg.segment_id &&
+                  speakerLocalView?.feature_enabled &&
+                  speakerLocalView?.enabled &&
+                  onApplySpeakerLabel &&
+                  onEnrollVoiceprint && (
+                    <SpeakerSegmentPopover
+                      meetingId={meeting.id}
+                      segmentId={seg.segment_id}
+                      info={speakerLocalView.segments[seg.segment_id]}
+                      groups={speakerLocalView.groups}
+                      profiles={speakerProfiles}
+                      modelsInstalled={speakerModelsInstalled}
+                      onClose={() => setOpenSpeakerSegId(null)}
+                      onApplyLabel={onApplySpeakerLabel}
+                      onEnrollVoiceprint={onEnrollVoiceprint}
+                    />
+                  )}
 
                 <p
                   onClick={() => !seg.interim && seg.segment_id && onInspectSegment(seg)}

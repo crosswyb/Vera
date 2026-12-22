@@ -181,6 +181,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var ownerToken = ""
     private var agentToken = ""
     private var speechToken = ""
+    private var speakerLocalToken = ""
+    private var speakerModelSnapshot: SpeakerModelSnapshotStatus?
+    private var speakerMutatingModel = false
+    private var speakerLastProgressPublish: ContinuousClock.Instant = .now
+    private var speakerLocalCoordinator: SpeakerLocalCoordinator?
+    private var speakerLocalTask: Task<Void, Never>?
     private var speechLiveProvider = "apple_local"
     private var speechFileProvider = "apple_local"
     private var speechFallbackToApple = true
@@ -434,6 +440,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 status = "未在收听"
                 checkModel()
                 checkQwenModel()
+                checkSpeakerModels()
             } catch {
                 status = error.localizedDescription
                 showStartupFailure(error.localizedDescription)
@@ -1240,6 +1247,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         privateStateRejected = false
         port = candidate; ownerToken = owner; agentToken = agent
         speechToken = value["speech_token"] as? String ?? ""
+        speakerLocalToken = value["speaker_local_token"] as? String ?? ""
         completeReady(nil)
     }
 
@@ -1257,6 +1265,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func backendExited(_ process: Process) {
         guard !closing, backend === process else { return }
+        speakerLocalTask?.cancel(); speakerLocalTask = nil
+        if let coord = speakerLocalCoordinator {
+            speakerLocalCoordinator = nil
+            Task { await coord.stopLiveSession() }
+        }
+        speakerLocalToken = ""
         #if VERA_SPEAKER_QA
         speakerCleanupTask?.cancel(); speakerCleanupTask = nil
         speakerCleanupToken = nil
@@ -1360,6 +1374,37 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         qwenModelSnapshot?.status == "installed"
     }
 
+    private var isSpeakerModelsInstalled: Bool {
+        speakerModelSnapshot?.status == "installed"
+    }
+
+    private var speakerModelsPayload: [String: Any] {
+        guard let snap = speakerModelSnapshot else {
+            return [
+                "status": "unknown",
+                "supportedArchitecture": SpeakerModelManager.isAppleSilicon,
+                "downloadedBytes": 0,
+                "totalBytes": SpeakerModelManifest.totalBytes,
+                "speedBytesPerSec": 0,
+                "activeSourceLabel": NSNull(),
+                "hasLocalCache": false,
+                "freeDiskBytes": 0,
+                "errorMessage": NSNull(),
+            ]
+        }
+        return [
+            "status": snap.status,
+            "supportedArchitecture": snap.supportedArchitecture,
+            "downloadedBytes": snap.downloadedBytes,
+            "totalBytes": snap.totalBytes,
+            "speedBytesPerSec": snap.speedBytesPerSec,
+            "activeSourceLabel": snap.activeSourceLabel as Any? ?? NSNull(),
+            "hasLocalCache": snap.hasLocalCache,
+            "freeDiskBytes": snap.freeDiskBytes,
+            "errorMessage": snap.errorMessage as Any? ?? NSNull(),
+        ]
+    }
+
     private var qwenModelPayload: [String: Any] {
         guard let snap = qwenModelSnapshot else {
             return [
@@ -1461,10 +1506,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "updates": updates.payload,
             "meetingId": activeMeeting.map { $0 as Any } ?? NSNull(), "modelState": modelState,
             "qwenModel": qwenModelPayload,
-            // Product gates are not user preferences. This does not inspect any
-            // model, vault, consent, or meeting; never expose speaker identities.
-            "speakerMemory": ["protocolVersion": 1, "diarizationAvailable": false,
-                              "voiceProfilesAvailable": false, "reason": "validation_pending"] as [String: Any],
+            "speakerModels": speakerModelsPayload,
+            // Product speaker-memory status (local suggestion-only beta, default opt-in off).
+            "speakerMemory": [
+                "protocolVersion": 2,
+                "diarizationAvailable": speakerQA == nil && isSpeakerModelsInstalled,
+                "voiceProfilesAvailable": speakerQA == nil && isSpeakerModelsInstalled,
+                "mode": "local_suggestion_beta",
+                "reason": speakerQA != nil ? "qa_isolated" : (isSpeakerModelsInstalled ? "ready" : "models_not_installed"),
+            ] as [String: Any],
             "speechLiveProvider": speechLiveProvider, "speechFileProvider": speechFileProvider,
             "captureFinish": captureFinish as Any? ?? NSNull(),
             "captureFinishMeetingId": captureFinishMeetingId as Any? ?? NSNull(),
@@ -1528,6 +1578,25 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         startupView.removeFromSuperview()
         publishNativeState()
         startUpdateChecks()
+        if speakerQA == nil, !speakerLocalToken.isEmpty, speakerLocalCoordinator == nil {
+            let env = ProcessInfo.processInfo.environment
+            let customState = !(env["VERA_WORKBENCH_STATE_DIR"] ?? "").isEmpty || !(env["ZSJH_WORKBENCH_STATE_DIR"] ?? "").isEmpty
+            let coord = SpeakerLocalCoordinator(
+                stateDirectory: stateDirectory,
+                outputRoot: outputRoot,
+                port: port,
+                agentToken: agentToken,
+                localSpeakerToken: speakerLocalToken,
+                useLoginKeychainUnlock: !customState,
+                onMeetingUpdated: { [weak self] mid in
+                    Task { @MainActor [weak self] in
+                        self?.notifyWorkbenchMeetingDirty(mid)
+                    }
+                }
+            )
+            speakerLocalCoordinator = coord
+            speakerLocalTask = Task { await coord.serve() }
+        }
         #if VERA_SPEAKER_QA
         if let qa = speakerQA, qa.cleanupOnly {
             if speakerCleanupTask == nil, let token = speakerCleanupToken,
@@ -1706,6 +1775,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "cancelQwenDownload": cancelQwenDownload()
         case "verifyQwenModel": verifyQwenModel()
         case "removeQwenModel": removeQwenModel()
+        case "checkSpeakerModels": checkSpeakerModels()
+        case "installSpeakerModels": installSpeakerModels()
+        case "importCachedSpeakerModels": importCachedSpeakerModels()
+        case "cancelSpeakerModelsDownload": cancelSpeakerModelsDownload()
+        case "removeSpeakerModels": removeSpeakerModels()
+        case "wakeSpeakerLocal":
+            if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
         case "openConfiguration": openConfiguration()
         case "chooseOutputDirectory": chooseOutputDirectory()
         case "openOutput":
@@ -2885,6 +2961,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 var command: [String: Any] = ["command": "start", "meeting_id": meeting, "sources": sources.map(\.rawValue),
                     "locale": "zh-CN", "capture_epoch": epoch, "recording_directory": directory, "outbox": outbox.path]
+                if speakerQA == nil, let coord = speakerLocalCoordinator, let helperPID = helper?.processIdentifier {
+                    let liveTargets = await coord.startLiveSession(meetingID: meeting, epoch: epoch, sources: sources, helperPID: helperPID)
+                    if !liveTargets.isEmpty {
+                        command["speaker_tracks"] = liveTargets.map { [
+                            "source": $0.source.rawValue,
+                            "socket_path": $0.socketPath,
+                            "worker_pid": $0.workerPID,
+                        ] as [String: Any] }
+                    }
+                }
                 if provider == "qwen_local" {
                     let hotwords = registered["hotwords"] as? [String] ?? []
                     command["speech"] = SpeechSessionConfig.localQwen(
@@ -3041,6 +3127,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             processActiveOutbox(manifest, directory: directory)
         }
         sendHelper(["command": "stop"])
+        if let coord = speakerLocalCoordinator {
+            Task { await coord.stopLiveSession() }
+        }
         stopWatchdog?.cancel()
         stopWatchdog = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
@@ -3086,6 +3175,111 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if modelState != "installed" { modelState = "downloading" }
         sendHelper(["command": "install_model", "locale": "zh-CN", "allow_download": true])
+    }
+
+    private func checkSpeakerModels() {
+        Task { @MainActor [weak self] in
+            let snap = await SpeakerModelManager.shared.statusSnapshot()
+            guard let self else { return }
+            self.speakerModelSnapshot = snap
+            self.publishNativeState()
+        }
+    }
+
+    private func updateSpeakerModelProgress(_ snap: SpeakerModelSnapshotStatus, force: Bool = false) {
+        let statusChanged = speakerModelSnapshot?.status != snap.status
+        speakerModelSnapshot = snap
+        let now = ContinuousClock.now
+        if force || statusChanged || speakerLastProgressPublish.duration(to: now) >= .milliseconds(120) {
+            speakerLastProgressPublish = now
+            publishNativeState()
+        }
+    }
+
+    private func installSpeakerModels() {
+        guard hostReady, !speakerMutatingModel else { return }
+        let current = speakerModelSnapshot?.status
+        guard current != "downloading" && current != "verifying" else { return }
+        speakerMutatingModel = true
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            defer {
+                self?.speakerMutatingModel = false
+                self?.publishNativeState()
+            }
+            do {
+                let finalSnap = try await SpeakerModelManager.shared.downloadAndInstall { [weak self] snap in
+                    Task { @MainActor in self?.updateSpeakerModelProgress(snap) }
+                }
+                self?.updateSpeakerModelProgress(finalSnap, force: true)
+                if let coord = self?.speakerLocalCoordinator { await coord.wake() }
+            } catch {
+                let snap = await SpeakerModelManager.shared.statusSnapshot()
+                self?.updateSpeakerModelProgress(snap, force: true)
+            }
+        }
+    }
+
+    private func importCachedSpeakerModels() {
+        guard hostReady, !speakerMutatingModel else { return }
+        let current = speakerModelSnapshot?.status
+        guard current != "downloading" && current != "verifying" else { return }
+        speakerMutatingModel = true
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            defer {
+                self?.speakerMutatingModel = false
+                self?.publishNativeState()
+            }
+            do {
+                let finalSnap = try await SpeakerModelManager.shared.importFromLocalCache { [weak self] snap in
+                    Task { @MainActor in self?.updateSpeakerModelProgress(snap) }
+                }
+                self?.updateSpeakerModelProgress(finalSnap, force: true)
+                if let coord = self?.speakerLocalCoordinator { await coord.wake() }
+            } catch {
+                let snap = await SpeakerModelManager.shared.statusSnapshot()
+                self?.updateSpeakerModelProgress(snap, force: true)
+            }
+        }
+    }
+
+    private func cancelSpeakerModelsDownload() {
+        Task { @MainActor [weak self] in
+            await SpeakerModelManager.shared.cancelDownload()
+            let snap = await SpeakerModelManager.shared.statusSnapshot()
+            self?.updateSpeakerModelProgress(snap, force: true)
+        }
+    }
+
+    private func removeSpeakerModels() {
+        guard hostReady, activeMeeting == nil, !beginningCapture, !speakerMutatingModel else {
+            showNativeError("请先停止当前会议收听或下载任务，再移除发言人模型。")
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = "移除本机发言人分人与声纹模型？"
+        alert.informativeText = "将释放约 60 MB 磁盘空间。已保存的本机声纹档案不受影响，后续可随时重新下载。"
+        alert.addButton(withTitle: "移除模型")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        speakerMutatingModel = true
+        publishNativeState()
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.speakerMutatingModel = false
+                self.publishNativeState()
+            }
+            if let coord = self.speakerLocalCoordinator { await coord.stopLiveSession() }
+            do {
+                let snap = try await SpeakerModelManager.shared.removeModels()
+                self.speakerModelSnapshot = snap
+                self.publishNativeState()
+            } catch {
+                self.showNativeError(error.localizedDescription)
+            }
+        }
     }
 
     private func checkQwenModel() {
@@ -3461,6 +3655,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         for record in try CaptureEventOutbox.pending(in: directory) {
             let data = try Data(contentsOf: record)
             try await postAudio(manifest.meetingID, data)
+            if let coord = speakerLocalCoordinator,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               obj["type"] as? String == "transcript.final",
+               let segID = obj["segment_id"] as? String,
+               let srcRaw = obj["source"] as? String,
+               let src = AudioSourceKind(rawValue: srcRaw),
+               let sMS = obj["audio_start_ms"] as? Int,
+               let eMS = obj["audio_end_ms"] as? Int, eMS > sMS {
+                Task { await coord.classifyLiveSegment(meetingID: manifest.meetingID, epoch: manifest.epoch, source: src, segmentID: segID, startMS: sMS, endMS: eMS) }
+            }
             try Task.checkCancellation()
             try FileManager.default.removeItem(at: record)
         }
@@ -3740,6 +3944,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        speakerLocalTask?.cancel(); speakerLocalTask = nil
+        if let coord = speakerLocalCoordinator {
+            speakerLocalCoordinator = nil
+            Task { await coord.stopLiveSession() }
+        }
+        speakerLocalToken = ""
         #if VERA_SPEAKER_QA
         speakerCleanupTask?.cancel(); speakerCleanupTask = nil
         speakerCleanupToken = nil
