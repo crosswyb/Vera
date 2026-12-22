@@ -65,6 +65,19 @@ actor SpeakerLocalCoordinator {
     private var liveTemplatesCache: [String: [[Float]]] = [:]
     private var liveSuggestionsAllowed = false
 
+    private static func canonicalRealPath(_ url: URL) -> URL {
+        if let resolved = Darwin.realpath(url.path, nil) {
+            defer { free(resolved) }
+            return URL(fileURLWithPath: String(cString: resolved), isDirectory: url.hasDirectoryPath)
+        }
+        let parent = url.deletingLastPathComponent()
+        if parent.path != url.path {
+            let canonicalParent = canonicalRealPath(parent)
+            return canonicalParent.appendingPathComponent(url.lastPathComponent, isDirectory: url.hasDirectoryPath)
+        }
+        return url
+    }
+
     init(
         vaultRoot: URL,
         outputRoot: URL,
@@ -74,7 +87,7 @@ actor SpeakerLocalCoordinator {
         useLoginKeychainUnlock: Bool,
         onMeetingUpdated: @escaping @Sendable (String) -> Void
     ) {
-        self.vaultRoot = vaultRoot
+        self.vaultRoot = Self.canonicalRealPath(vaultRoot)
         self.outputRoot = outputRoot
         self.port = port
         self.agentToken = agentToken
@@ -238,7 +251,7 @@ actor SpeakerLocalCoordinator {
 
     private func vaultKeys(scope: SpeakerVaultScope, create: Bool) throws -> FileKeychainSpeakerKeys {
         try validateRoot(create: create)
-        let kcURL = vaultRoot.appendingPathComponent(Self.vaultKeychainFile)
+        let kcURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.vaultKeychainFile))
         let account = scope.domain.uuidString
         let passBytes: [UInt8]
         if create {
@@ -279,16 +292,42 @@ actor SpeakerLocalCoordinator {
     private func prepareVaultScope(_ scope: SpeakerVaultScope) throws -> FileKeychainSpeakerKeys {
         try validateRoot(create: true)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
+        let leafURL = vaultRoot.appendingPathComponent(leaf, isDirectory: true)
+        let domainReceiptURL = leafURL.appendingPathComponent(".domain")
         var info = stat()
-        let noDomain = lstat(vaultRoot.appendingPathComponent(leaf).path, &info) != 0 && errno == ENOENT
+        let noDomain = lstat(domainReceiptURL.path, &info) != 0 && errno == ENOENT
         if noDomain {
-            let createdKeys = try vaultKeys(scope: scope, create: true)
-            _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: createdKeys,
-                                 ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-            let kcURL = vaultRoot.appendingPathComponent(Self.vaultKeychainFile)
-            guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
-            try excludeFromBackup(kcURL)
-            return try vaultKeys(scope: scope, create: false)
+            // Roll back any empty half-created directory left behind by a prior aborted initialization.
+            var leafStat = stat()
+            if lstat(leafURL.path, &leafStat) == 0,
+               let contents = try? FileManager.default.contentsOfDirectory(atPath: leafURL.path),
+               contents.isEmpty {
+                try? FileManager.default.removeItem(at: leafURL)
+            }
+            let kcURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.vaultKeychainFile))
+            let kcExistedBefore = lstat(kcURL.path, &leafStat) == 0
+            do {
+                let createdKeys = try vaultKeys(scope: scope, create: !kcExistedBefore)
+                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: createdKeys,
+                                     ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
+                guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
+                try excludeFromBackup(kcURL)
+                return try vaultKeys(scope: scope, create: false)
+            } catch {
+                // Clean up half-created empty domain directory so retries never wedge on mode: .use.
+                if lstat(domainReceiptURL.path, &info) != 0 {
+                    if let contents = try? FileManager.default.contentsOfDirectory(atPath: leafURL.path), contents.isEmpty {
+                        try? FileManager.default.removeItem(at: leafURL)
+                    }
+                    if !kcExistedBefore {
+                        try? FileManager.default.removeItem(at: kcURL)
+                        if !useLoginKeychainUnlock {
+                            try? FileManager.default.removeItem(at: vaultRoot.appendingPathComponent(Self.isolatedUnlockFile))
+                        }
+                    }
+                }
+                throw error
+            }
         }
         let keys = try vaultKeys(scope: scope, create: false)
         _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
@@ -606,7 +645,18 @@ actor SpeakerLocalCoordinator {
                     }
                     let vector = rawNums.map(\.floatValue)
                     let voicedMS = workerOut["voiced_ms"] as? Int ?? 0
-                    try storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
+                    do {
+                        try storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
+                    } catch {
+                        if sampleAttempts[attemptKey, default: 0] >= 3 {
+                            _ = try? await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
+                                "sample_version": ver,
+                                "outcome": "failed",
+                                "error": "本机加密声纹库写入未完成，请重试或检查本机钥匙串与目录权限。",
+                            ])
+                        }
+                        continue
+                    }
                     do {
                         _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
                             "sample_version": ver,

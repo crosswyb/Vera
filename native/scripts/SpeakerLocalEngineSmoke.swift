@@ -1,5 +1,8 @@
-import Foundation
 import AudioCore
+import CryptoKit
+import Darwin
+import Foundation
+import Security
 
 @main
 struct SpeakerLocalEngineSmoke {
@@ -59,6 +62,65 @@ struct SpeakerLocalEngineSmoke {
         let weak = SpeakerMatcher.matchLocalEmbedding(queries: [weakA], templatesByProfile: templates)
         precondition(weak == nil, "below-floor similarity must stay anonymous")
 
-        print("SpeakerLocalEngineSmoke: manifest + matcher checks passed")
+        // 3. Verify POSIX realpath canonicalization allows FileKeychainSpeakerKeys + SpeakerVault
+        // to create, stage, and re-read AES-GCM templates even under macOS /tmp -> /private/tmp symlink paths.
+        var tmpl = Array("/tmp/vera-vault-smoke-XXXXXX".utf8CString)
+        precondition(mkdtemp(&tmpl) != nil, "mkdtemp failed")
+        let symlinkParent = URL(fileURLWithPath: String(cString: tmpl), isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: symlinkParent) }
+        guard let cReal = Darwin.realpath(symlinkParent.path, nil) else {
+            fatalError("realpath failed")
+        }
+        let realParent = URL(fileURLWithPath: String(cString: cReal), isDirectory: true)
+        free(cReal)
+        let vaultDir = realParent.appendingPathComponent("SpeakerVault", isDirectory: true)
+        try FileManager.default.createDirectory(at: vaultDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let kcPath = vaultDir.appendingPathComponent("smoke.keychain-db").path
+        let pass = Array("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".utf8)
+        var createdKC: SecKeychain?
+        precondition(SecKeychainCreate(kcPath, UInt32(pass.count), pass, false, nil, &createdKC) == errSecSuccess, "SecKeychainCreate failed")
+        precondition(chmod(kcPath, 0o600) == 0, "chmod failed")
+        let target = try SpeakerKeychainTarget(path: kcPath)
+        let keys = FileKeychainSpeakerKeys(target: target, service: "com.zsjh.workbench.smoke") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let scope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        do {
+            let created = try SpeakerVault(parent: vaultDir, scope: scope, mode: .create, keys: keys, ownerSessionActive: { true }) { _, _ in false }
+            _ = created
+        }
+        precondition(chmod(kcPath, 0o600) == 0, "post-create chmod failed")
+        var mutableKC = URL(fileURLWithPath: kcPath)
+        var kcVals = URLResourceValues()
+        kcVals.isExcludedFromBackup = true
+        try mutableKC.setResourceValues(kcVals)
+        let settledTarget = try SpeakerKeychainTarget(path: kcPath)
+        let settledKeys = FileKeychainSpeakerKeys(target: settledTarget, service: "com.zsjh.workbench.smoke") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let ref = SpeakerSampleVersion(scope: scope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        let payload = nearA.withUnsafeBytes { Data($0) }
+        do {
+            let writer = try SpeakerVault(parent: vaultDir, scope: scope, mode: .use, keys: settledKeys, ownerSessionActive: { true }) { r, op in r == ref && op == .stage }
+            try writer.recordClaimIntent(ref)
+            try writer.stage(payload, as: ref)
+            try writer.verifyPublishedStage(ref)
+        }
+        do {
+            let reader = try SpeakerVault(parent: vaultDir, scope: scope, mode: .use, keys: settledKeys, ownerSessionActive: { true }) { r, op in r == ref && op == .read }
+            let readBack = try reader.read(ref)
+            precondition(readBack == payload, "AES-GCM roundtrip mismatch")
+        }
+        do {
+            let cleaner = try SpeakerVault(parent: vaultDir, scope: scope, mode: .cleanup, ownerSessionActive: { true }) { r, op in r == ref && op == .erase }
+            let erasure = try cleaner.erase(ref, attestUnallocated: true)
+            precondition(erasure == .removed, "expected .removed on erase")
+        }
+
+        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault checks passed")
     }
 }
