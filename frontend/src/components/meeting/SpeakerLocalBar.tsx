@@ -515,6 +515,22 @@ export function SpeakerLocalBar({
                     <span>确认复核</span>
                   </button>
                 )}
+                {onApplyLabel && g.legacy_review_name && legacyCount > 0 && g.group_state_token && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    aria-label={'忽略整组历史标注' + g.legacy_review_name}
+                    title="仅忽略本组继承的历史称呼，保留单句标注"
+                    className="rounded-full px-2 py-0.5 text-[11px] hover:underline disabled:opacity-50"
+                    onClick={() => void run('confirm', () => onApplyLabel({
+                      action: 'clear_legacy_group',
+                      group_id: g.group_id,
+                      expected_group_token: g.group_state_token,
+                    }))}
+                  >
+                    忽略整组
+                  </button>
+                )}
               </span>
             )
           })}

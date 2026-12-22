@@ -301,9 +301,14 @@ class SpeakerLocalTest(unittest.TestCase):
             path = self.output_root / track["path"]
             meeting["audio_import"]["audio_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
             self.wb.store._put(db, "wb_meeting", mid, meeting)
-        view = self._speaker_view(mid)
-        self.assertTrue(view["can_analyze"])
+        consent = f"/live/v2/meetings/{mid}/speaker-local/consent"
+        for enabled in (False, True):
+            view = self.client.post(consent, headers=self._owner_headers(), json={"enabled": enabled}).get_json()
+            self.assertEqual(view["can_analyze"], enabled)
         self.assertTrue(view["segments"]["seg-1"]["can_enroll"])
+        self.sl._verified_imports.clear()
+        view = self._label(mid, "name_segment", segment="seg-1", view=view, display_name="甲")
+        self.assertTrue(view["can_analyze"])
         self.sl._verified_imports.clear()
         result = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze",
                                   headers=self._owner_headers(), json={

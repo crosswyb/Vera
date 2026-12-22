@@ -59,6 +59,29 @@ class AudioImportTest(unittest.TestCase):
         self.wb.control(self.owner, self.mid, "end")
         return self.wb.snapshot(self.owner, self.mid)
 
+    def test_retranscription_freezes_pending_voice_sample_before_poll(self):
+        from live.speaker_local import MEETING_KIND, SAMPLE_KIND, SpeakerLocalService, _segment_basis
+
+        original = self.saved_recording("先核对合同。")
+        sid = original["segments"][0]["segment_id"]
+        with self.store.transaction() as db:
+            meeting = self.store._get(db, "wb_meeting", self.mid)
+            segment = self.store._get(db, "wb_segment", f"{self.mid}:{sid}")
+            service = self.wb.speaker_local = SpeakerLocalService(self.wb)
+            state = service._empty_meeting_state(meeting, self.owner["id"], service._settings_in(db))
+            self.store._put(db, MEETING_KIND, self.mid, state)
+            self.store._put(db, SAMPLE_KIND, "pending", {
+                "project_id": meeting["project_id"], "meeting_id": self.mid, "segment_id": sid,
+                "state": "waiting_vault", "basis": _segment_basis(segment),
+            })
+        self.retranscription("recheck")
+        self.stage("recheck", "先核对预算。")
+        self.finish_attempt("recheck")
+        with self.store.read_transaction() as db:
+            sample = self.store._get(db, SAMPLE_KIND, "pending")
+            self.assertEqual(sample["state"], "cleanup_pending")
+            self.assertNotIn("basis", sample)
+
     def retranscription(self, attempt):
         renamed = self.job.model_copy(update={"import_id": attempt, "file_name": "另一文件名.m4a"})
         return self.wb.begin_retranscription(self.agent, self.mid, renamed)
