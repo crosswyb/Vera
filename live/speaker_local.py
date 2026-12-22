@@ -30,7 +30,7 @@ from pydantic import Field, model_validator
 from live.contracts import Contract
 from live.recording_archive import audio_file_identity, merged_audio_fallback_track
 from live.speaker_attribution import LOCAL_CLIENTS, _get
-from live.store import require
+from live.store import LiveError, require
 
 SETTINGS_KIND = "wb_voice_local_settings"
 MEETING_KIND = "wb_voice_local_meeting"
@@ -155,6 +155,14 @@ class MeetingSpeakerConsent(Contract):
 
 class MeetingAnalyzeRequest(Contract):
     match_enabled: bool | None = None
+    include_history: bool = False
+    expected_consent_token: str | None = Field(default=None, max_length=128)
+
+
+class NativeLiveBoundary(Contract):
+    capture_epoch: str = Field(min_length=1, max_length=120)
+    live_session_id: str = Field(pattern=SESSION_ID)
+    authorized_start_frames: dict[Literal["system", "microphone"], int] | None = None
 
 
 class MeetingLabelAction(Contract):
@@ -395,7 +403,7 @@ class SpeakerLocalService:
                         mstate["analysis_job"] = {"state": "idle"}
                         dirty = True
                     if mstate.get("active_live_session"):
-                        mstate["active_live_session"] = None
+                        self._revoke_session(mstate)
                         dirty = True
                     if mstate.get("group_suggestions"):
                         mstate["group_suggestions"] = {}
@@ -449,7 +457,7 @@ class SpeakerLocalService:
                 }
                 dirty = True
             if mstate.get("active_live_session"):
-                mstate["active_live_session"] = None
+                self._revoke_session(mstate)
                 dirty = True
             if dirty:
                 mstate["version"] = int(mstate.get("version", 0)) + 1
@@ -629,7 +637,9 @@ class SpeakerLocalService:
         for _, sample in _all_by_project(db, SAMPLE_KIND, project_id):
             if sample.get("owner_id") != owner_id or (sample.get("meeting_id") and sample["meeting_id"] != mid):
                 continue
-            if sample.get("segment_id") and sample.get("meeting_id") == mid:
+            if sample.get("segment_id") and (
+                sample.get("meeting_id") == mid or sample.get("state") in {"removed", "cleanup_pending"}
+            ):
                 sample_ids.add(sample["segment_id"])
             elif not sample.get("segment_id") and sample.get("state") in {"removed", "cleanup_pending"}:
                 unlocated_removal = True
@@ -660,6 +670,10 @@ class SpeakerLocalService:
                 evidence = None
             if info and evidence:
                 info["basis"] = evidence
+            # A later classifier may have overwritten raw metadata after a
+            # recut. It cannot date a legacy annotation with ambiguous events.
+            if sid in originals and originals[sid] != evidence:
+                evidence = None
             if override:
                 override.setdefault("basis", evidence)
             if label:
@@ -670,11 +684,21 @@ class SpeakerLocalService:
                 override.pop("profile_id", None)
                 reviews.pop(sid, None)
                 continue
+            conflicting = False
+            if label.get("display_name") and override.get("display_name") and not _same_stored_name(label, override):
+                if (label["display_name"] == override["display_name"]
+                        and "profile_id" in label and label["profile_id"] is None):
+                    # Old name_segment cleared the confirmation's binding but left the override linked.
+                    override.pop("profile_id", None)
+                else:
+                    conflicting = True
             name = override if override.get("display_name") else label
             if not name.get("display_name"):
                 continue
             manual = name.get("provenance") == "manual"
-            suspect = not manual and (sid in sample_ids or unlocated_removal or (version == 1 and name.get("profile_id")))
+            suspect = conflicting or (not manual and (
+                sid in sample_ids or unlocated_removal or (version == 1 and name.get("profile_id"))
+            ))
             if suspect or not current or name.get("basis") != current:
                 reviews[sid] = {
                     "display_name": name["display_name"], "profile_id": name.get("profile_id"),
@@ -1361,6 +1385,39 @@ class SpeakerLocalService:
 
     # MARK: - Meeting Speaker View & Controls (Owner API)
 
+    @staticmethod
+    def _analysis_scope(meeting, mstate, settings, segments):
+        # Whole-track inference also reads the gaps between transcript windows.
+        grants = mstate.get("capture_grants") or {}
+        sources = set()
+        evidence = []
+        for track in meeting.get("recordings", []):
+            if track.get("state") not in {"saved", "partial"}:
+                continue
+            sources.add((track.get("epoch"), track.get("source")))
+            evidence.append([track.get(k) for k in (
+                "id", "path", "duration_ms", "closed_identity", "archive_identity", "identity", "unverified_source"
+            )])
+        merged = meeting.get("merged_audio") or {}
+        if merged.get("state") == "saved":
+            for source_id in merged.get("source_ids", []):
+                epoch, _, source = source_id.rpartition(":")
+                sources.add((epoch, source))
+            evidence.append([merged.get("identity"), merged.get("source_ids"), merged.get("duration_ms")])
+        windows = {s["segment_id"]: _segment_basis(s) for s in segments if _segment_basis(s)}
+        sources.update((basis[0], basis[1]) for basis in windows.values())
+        history_required = any(
+            not grants.get(ep, {}).get("full") or src not in grants[ep].get("sources", [])
+            for ep, src in sources
+        )
+        token = _sha256_json({
+            "meeting": meeting["id"], "consent": _consent_generations(settings, mstate),
+            "grants": grants, "audio": evidence, "windows": windows,
+            "generation": mstate.get("analysis_gen", 0),
+            "request": mstate.get("history_grant_gen", 0),
+        })
+        return history_required, token
+
     def _project_meeting_view(
         self,
         db,
@@ -1747,9 +1804,12 @@ class SpeakerLocalService:
             )
         )
 
+        history_required, consent_token = self._analysis_scope(meeting, mstate, settings, all_segs)
         return {
             "schema_version": SCHEMA_VERSION,
             "feature_enabled": settings["enabled"],
+            "history_consent_required": history_required,
+            "consent_token": consent_token,
             "enabled": bool(mstate.get("enabled", False)),
             "match_enabled": bool(mstate.get("match_enabled", True)),
             "version": int(mstate.get("version", 0)),
@@ -1788,7 +1848,7 @@ class SpeakerLocalService:
                 mstate["match_gen"] = int(mstate.get("match_gen", 1)) + 1
             if not req.enabled:
                 mstate["analysis_job"] = {"state": "idle"}
-                mstate["active_live_session"] = None
+                self._revoke_session(mstate)
                 mstate["group_suggestions"] = {}
                 for sid, sample in _all_by_project(db, SAMPLE_KIND, owner["project_id"]):
                     if (sample.get("owner_id") == owner["id"] and sample.get("meeting_id") == mid
@@ -1858,6 +1918,7 @@ class SpeakerLocalService:
                 tracks_by_key[tkey] = {
                     "output_root": output_root_str,
                     "audio_path": str(chosen["path"]),
+                    "audio_identity": chosen["identity"],
                     "source": src,
                     "epoch": ep,
                     "duration_ms": int(chosen.get("duration_ms") or 0),
@@ -1884,8 +1945,14 @@ class SpeakerLocalService:
             meeting = self._meeting(db, owner["project_id"], mid)
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             _require_enabled(settings, mstate)
-            # Pre-flight validate all timed segments + track readability before queuing!
-            self._build_analysis_manifest(db, meeting)
+            _, expected, _ = self._build_analysis_manifest(db, meeting)
+            history, consent = self._analysis_scope(meeting, mstate, settings, self._meeting_segments(db, meeting))
+            if history or req.include_history:
+                require(req.include_history, "请先确认允许处理整场历史录音，包括曾关闭识别的时段", 409,
+                        code="speaker_history_consent_required")
+                _require_token(consent, req.expected_consent_token)
+                mstate["history_grant_gen"] = int(mstate.get("history_grant_gen", 0)) + 1
+                _, consent = self._analysis_scope(meeting, mstate, settings, self._meeting_segments(db, meeting))
             cur_job = mstate.get("analysis_job") or {}
             require(cur_job.get("state") not in {"queued", "running"}, "本场发言人分析正在进行中，请稍候", 409)
             now = self.now()
@@ -1897,6 +1964,9 @@ class SpeakerLocalService:
             mstate["analysis_job"] = {
                 "job_id": job_id,
                 "state": "queued",
+                "consent_token": consent,
+                "include_history": req.include_history,
+                "audio_manifest": self._manifest_digest(expected),
                 "updated_at": now,
                 "queued_expires_at": now + QUEUED_JOB_TTL_SECONDS,
                 "attempt": int(cur_job.get("attempt", 0)) + 1,
@@ -1931,6 +2001,10 @@ class SpeakerLocalService:
                     if current_digest and suggestion.get("match_snapshot_digest") == current_digest
                 }
                 self._reconcile_segment_basis(mstate, segs_by_id)
+                anchors = self._anchored_groups(mstate)
+                mstate["group_labels"] = {
+                    gid: label for gid, label in mstate["group_labels"].items() if gid in anchors
+                }
             else:
                 # The same projection supplies the concurrency token and the exact eligible members.
                 view = self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
@@ -2163,6 +2237,7 @@ class SpeakerLocalService:
                         "sample_version": int(s.get("version", 1)),
                         "output_root": s["output_root"],
                         "audio_path": s["audio_path"],
+                        "audio_identity": s["audio_identity"],
                         "start_ms": int(s.get("start_ms", 0)),
                         "end_ms": int(s.get("end_ms", 0)),
                     })
@@ -2209,11 +2284,12 @@ class SpeakerLocalService:
                             self.wb.store._put(db, MEETING_KIND, mid, mstate)
                         active_analysis_job_id = job["job_id"]
                         active_claim_token = job.get("claim_token")
-                    if mstate.get("active_live_session"):
+                    session = mstate.get("active_live_session") or {}
+                    if session and self._valid_session(mstate, settings, session.get("capture_epoch")):
                         mdigest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, mstate)
                         active_live_sessions[mid] = {
                             "session_id": mstate["active_live_session"].get("session_id"),
-                            "match_enabled": bool(mstate.get("match_enabled", True)),
+                            "match_enabled": bool(settings["live_suggestions_enabled"] and mstate.get("match_enabled", True)),
                             "match_snapshot_digest": mdigest,
                         }
 
@@ -2318,6 +2394,29 @@ class SpeakerLocalService:
                 code="speaker_state_conflict")
         return {"sample_id": sid, "state": sample["state"]}
 
+    @staticmethod
+    def _manifest_digest(expected):
+        return _sha256_json({sid: [row["basis"], row["source"], row["audio_identity"]]
+                             for sid, row in expected.items()})
+
+    def _verify_analysis_scope(self, db, meeting, state, settings, expected):
+        job = state["analysis_job"]
+        history, token = self._analysis_scope(meeting, state, settings, self._meeting_segments(db, meeting))
+        require(job.get("consent_token") == token and (not history or job.get("include_history"))
+                and job.get("audio_manifest") == self._manifest_digest(expected),
+                "录音或识别范围已变化，请重新核对后再分析", 409, code="speaker_scope_changed")
+
+    def _stale_analysis_in(self, db, state):
+        job = state["analysis_job"]
+        message = "录音或识别范围已变化，请重新核对后再分析"
+        state["analysis_job"] = {
+            "job_id": job["job_id"], "state": "failed", "error": message,
+            "updated_at": self.now(), "attempt": job.get("attempt", 1),
+        }
+        state["version"] += 1
+        self.wb.store._put(db, MEETING_KIND, state["meeting_id"], state)
+        return {"ok": False, "state": "failed", "code": "speaker_scope_changed", "error": message}
+
     def claim_analysis(self, actor: dict, job_id: str) -> dict:
         with self.wb.store.transaction() as db:
             agent = self._agent_member(db, actor)
@@ -2339,7 +2438,11 @@ class SpeakerLocalService:
             require(target_mid and target_state, "找不到待分析任务", 404)
             require(target_state.get("enabled"), "本场发言人识别已关闭", 409)
             meeting = self._meeting(db, agent["project_id"], target_mid)
-            tracks_wire, expected_segments, total_duration_s = self._build_analysis_manifest(db, meeting)
+            try:
+                tracks_wire, expected_segments, total_duration_s = self._build_analysis_manifest(db, meeting)
+                self._verify_analysis_scope(db, meeting, target_state, settings, expected_segments)
+            except LiveError:
+                return self._stale_analysis_in(db, target_state)
 
             now = self.now()
             claim_token = secrets.token_hex(16)
@@ -2479,8 +2582,23 @@ class SpeakerLocalService:
             )
 
             meeting = self._meeting(db, agent["project_id"], target_mid)
+            try:
+                _, current_manifest, _ = self._build_analysis_manifest(db, meeting)
+                self._verify_analysis_scope(db, meeting, target_state, settings, current_manifest)
+            except LiveError:
+                return self._stale_analysis_in(db, target_state)
             current_segs = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
             self._reconcile_segment_basis(target_state, current_segs)
+
+            # A pending legacy name follows only the original unhandled rows, never the new cluster.
+            for sid, info in target_state["segments"].items():
+                ov = target_state["segment_overrides"].get(sid) or {}
+                group = ov.get("manual_group") or info.get("group")
+                old = target_state["legacy_review_groups"].get(group)
+                if (old and info.get("quality") != "overlap" and not ov.get("cleared")
+                        and not ov.get("display_name") and sid not in target_state["confirmed_segments"]
+                        and group not in target_state["group_labels"]):
+                    target_state["legacy_review_segments"].setdefault(sid, dict(old))
 
             # Increment analysis_gen so offline group IDs never collide with prior runs or live groups (R04).
             next_gen = int(target_state.get("analysis_gen", 0)) + 1
@@ -2488,17 +2606,10 @@ class SpeakerLocalService:
             target_state["history"] = []
             raw_to_namespaced: dict[str, str] = {}
 
-            # Preserve segments created AFTER claim_analysis (not in expected_segments), and skip
-            # segments that were retracted or had their audio interval changed mid-analysis.
-            merged_seg_map: dict[str, dict] = {
-                sid: info for sid, info in (target_state.get("segments") or {}).items()
-                if sid not in expected_segments and sid in current_segs
-            }
+            merged_seg_map = dict(target_state["segments"])
             for row in req.segments:
                 cur_s = current_segs.get(row.segment_id)
                 exp = expected_segments[row.segment_id]
-                if not exp.get("basis") or _segment_basis(cur_s) != exp["basis"]:
-                    continue
                 ns_group = None
                 if row.group:
                     ns_group = raw_to_namespaced.setdefault(row.group, f"A_{next_gen}_{row.group}")
@@ -2619,6 +2730,117 @@ class SpeakerLocalService:
             self.wb.store._put(db, MEETING_KIND, target_mid, target_state)
             return {"ok": True, "state": "completed"}
 
+    def _revoke_session(self, state):
+        session = state.get("active_live_session") or {}
+        grant = (state.get("capture_grants") or {}).get(session.get("capture_epoch"))
+        if grant and "finished_at" not in grant:
+            grant.update(full=False, interrupted_at=self.now())
+        state["active_live_session"] = None
+
+    def _allocate_session(self, db, state, settings, epoch, sources, *, from_start, tracked=True):
+        self._revoke_session(state)
+        state["live_gen"] += 1
+        sid = f"ls_{state['live_gen']}_{secrets.token_hex(6)}"
+        now = self.now()
+        grants = state.setdefault("capture_grants", {})
+        grant = grants.setdefault(epoch, {
+            "full": from_start, "sources": sorted(sources), "started_at": now,
+            **_consent_generations(settings, state),
+        })
+        if not from_start:
+            grant.update(full=False, resumed_at=now)
+        state["active_live_session"] = {
+            "session_id": sid, "capture_epoch": epoch, "live_gen": state["live_gen"], "started_at": now,
+            "sources": sorted(sources), **_consent_generations(settings, state),
+            "authorized_start_frames": {src: 0 for src in sources} if from_start or not tracked else {},
+        }
+        state["version"] += 1
+        self.wb.store._put(db, MEETING_KIND, state["meeting_id"], state)
+        return sid
+
+    def register_capture_in(self, db, meeting, epoch, sources):
+        """Bind the session inside recording registration. Never load profiles on this path."""
+        settings = self._settings_in(db)
+        state = _get(db, MEETING_KIND, meeting["id"])
+        if (not settings["enabled"] or not state or not state.get("enabled")
+                or state.get("project_id") != meeting["project_id"] or meeting.get("mode") == "demo"
+                or state.get("schema_version") != SCHEMA_VERSION):
+            return {"enabled": False}
+        sid = self._allocate_session(db, state, settings, epoch, sources, from_start=True)
+        return {"enabled": True, "live_session_id": sid}
+
+    def finish_capture_in(self, db, mid, epoch, result):
+        state = _get(db, MEETING_KIND, mid)
+        session = (state or {}).get("active_live_session") or {}
+        if session.get("capture_epoch") != epoch or "drain_until" in session:
+            return
+        now = self.now()
+        grant = (state.get("capture_grants") or {}).get(epoch)
+        if grant:
+            grant["finished_at"] = now
+            if result not in {"complete", "with_gaps"}:
+                grant["full"] = False
+        if result in {"complete", "with_gaps"}:
+            session["drain_until"] = now + 2.5
+        else:
+            state["active_live_session"] = None
+        self.wb.store._put(db, MEETING_KIND, mid, state)
+
+    def _valid_session(self, state, settings, epoch):
+        session = (state or {}).get("active_live_session") or {}
+        if (not settings["enabled"] or not state or not state.get("enabled")
+                or not session.get("session_id") or session.get("capture_epoch") != epoch
+                or session.get("live_gen") != state["live_gen"]
+                or any(session.get(k) != v for k, v in _consent_generations(settings, state).items())
+                or ("drain_until" in session and self.now() >= session["drain_until"])):
+            return None
+        return session
+
+    def live_boundary(self, actor, mid, req):
+        with self.wb.store.transaction() as db:
+            agent = self._agent_member(db, actor)
+            self._meeting(db, agent["project_id"], mid)
+            state = _get(db, MEETING_KIND, mid)
+            session = self._valid_session(state, self._settings_in(db), req.capture_epoch)
+            if not session or not hmac.compare_digest(session["session_id"], req.live_session_id):
+                return {"accepted": False}
+            if req.authorized_start_frames is None:
+                self._revoke_session(state)
+            else:
+                frames = req.authorized_start_frames
+                require(set(frames) == set(session["sources"]) and all(n >= 0 for n in frames.values()),
+                        "分人起点与采集音轨不一致", 409)
+                require(not session["authorized_start_frames"] or session["authorized_start_frames"] == frames,
+                        "本轮分人起点已经确定", 409)
+                session["authorized_start_frames"] = frames
+            self.wb.store._put(db, MEETING_KIND, mid, state)
+            return {"accepted": True}
+
+    def needs_replay_in(self, db, meeting, seg):
+        basis = _segment_basis(seg)
+        if (not basis or seg.get("type") != "transcript.final" or seg.get("retracted")
+                or seg.get("transcript_disputed") or seg.get("manually_corrected")):
+            return False
+        state = _get(db, MEETING_KIND, meeting["id"])
+        session = self._valid_session(state, self._settings_in(db), basis[0])
+        if not session or "drain_until" in session:
+            return False
+        floor = session["authorized_start_frames"].get(basis[1])
+        if floor is None or basis[2] * 16 < floor:
+            return False
+        result = (state.get("segments") or {}).get(seg["segment_id"]) or {}
+        return (result.get("basis") or _segment_basis(result)) != basis
+
+    def reconcile_changed_audio_in(self, db, meeting):
+        state = _get(db, MEETING_KIND, meeting["id"])
+        if not state:
+            return
+        state = self._ensure_schema_v3(db, state, persist=False)
+        current = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
+        self._reconcile_segment_basis(state, current)
+        state["version"] += 1
+        self.wb.store._put(db, MEETING_KIND, meeting["id"], state)
+
     def live_config(
         self,
         actor: dict,
@@ -2641,20 +2863,20 @@ class SpeakerLocalService:
             if not mstate.get("enabled"):
                 return {"enabled": False}
 
-            session_id = (mstate.get("active_live_session") or {}).get("session_id")
-            live_gen = int(mstate.get("live_gen", 0))
-            if allocate_session or not session_id:
-                live_gen += 1
-                session_id = f"ls_{live_gen}_{secrets.token_hex(6)}"
-                mstate["live_gen"] = live_gen
-                mstate["active_live_session"] = {
-                    "session_id": session_id,
-                    "live_gen": live_gen,
-                    "capture_epoch": capture_epoch or "",
-                    "started_at": self.now(),
-                }
-                mstate["version"] = int(mstate.get("version", 0)) + 1
-                self.wb.store._put(db, MEETING_KIND, mid, mstate)
+            if allocate_session:
+                epoch = (meeting.get("capture_epochs") or {}).get(capture_epoch)
+                sources = [r["source"] for r in meeting.get("recordings", [])
+                           if r.get("epoch") == capture_epoch and r.get("source") in {"microphone", "system"}]
+                if (not capture_epoch or meeting.get("state") != "active" or not sources
+                        or (meeting.get("capture_epochs") and (not epoch or epoch.get("state") != "recording"))):
+                    return {"enabled": False}
+                self._allocate_session(db, mstate, settings, capture_epoch, sources, from_start=False,
+                                       tracked=bool(epoch))
+            active = self._valid_session(mstate, settings, capture_epoch)
+            if not active:
+                return {"enabled": False}
+            session_id = active["session_id"]
+            live_gen = active["live_gen"]
 
             match_digest, active_samples = self._compute_match_snapshot_digest(
                 db, agent["project_id"], owner["id"], settings, mstate
@@ -2710,11 +2932,11 @@ class SpeakerLocalService:
             if not mstate.get("enabled"):
                 return {"accepted": False}
 
-            active_sess = mstate.get("active_live_session") or {}
-            if (not active_sess.get("session_id") or active_sess.get("capture_epoch") != req.capture_epoch
-                    or active_sess.get("live_gen") != mstate["live_gen"]
-                    or ("sources" in active_sess and req.source not in active_sess["sources"])
-                    or not hmac.compare_digest(req.live_session_id, active_sess["session_id"])):
+            active_sess = self._valid_session(mstate, settings, req.capture_epoch)
+            if not active_sess or not hmac.compare_digest(req.live_session_id, active_sess["session_id"]):
+                return {"accepted": False}
+            floor = active_sess["authorized_start_frames"].get(req.source)
+            if floor is None or req.audio_start_ms * 16 < floor:
                 return {"accepted": False}
             if req.revision < current_revision:
                 first_revision = wb_seg.get("acoustic_revision")
@@ -2877,6 +3099,16 @@ def register_speaker_local(app, wb, body):
         hb_tok = request.args.get("claim_token")
         return reply(service.pending_jobs(native(), heartbeat_job_id=hb_job, heartbeat_claim_token=hb_tok))
 
+    @app.get("/internal/live/v2/speaker-local/samples/<sid>/status")
+    def speaker_local_internal_sample_status(sid):
+        version = request.args.get("sample_version", type=int)
+        require(len(sid) == 32 and all(c in "0123456789abcdef" for c in sid) and version is not None, UNAVAILABLE, 404)
+        return reply(service.sample_activation_status(native(), sid, version))
+
+    @app.post("/internal/live/v2/meetings/<mid>/speaker-local/live-boundary")
+    def speaker_local_internal_live_boundary(mid):
+        return reply(service.live_boundary(native(), mid, body(NativeLiveBoundary)))
+
     @app.post("/internal/live/v2/speaker-local/samples/<sid>/receipt")
     def speaker_local_internal_sample_receipt(sid):
         require(len(sid) == 32 and all(c in "0123456789abcdef" for c in sid), UNAVAILABLE, 404)
@@ -2885,7 +3117,8 @@ def register_speaker_local(app, wb, body):
     @app.post("/internal/live/v2/speaker-local/analyze/<job_id>/claim")
     def speaker_local_internal_analyze_claim(job_id):
         require(len(job_id) == 32 and all(c in "0123456789abcdef" for c in job_id), UNAVAILABLE, 404)
-        return reply(service.claim_analysis(native(), job_id))
+        result = service.claim_analysis(native(), job_id)
+        return reply(result, 409 if result.get("code") == "speaker_scope_changed" else 200)
 
     @app.post("/internal/live/v2/speaker-local/analyze/<job_id>/heartbeat")
     def speaker_local_internal_analyze_heartbeat(job_id):
@@ -2895,7 +3128,8 @@ def register_speaker_local(app, wb, body):
     @app.post("/internal/live/v2/speaker-local/analyze/<job_id>/complete")
     def speaker_local_internal_analyze_complete(job_id):
         require(len(job_id) == 32 and all(c in "0123456789abcdef" for c in job_id), UNAVAILABLE, 404)
-        return reply(service.complete_analysis(native(), job_id, body(NativeAnalyzeComplete)))
+        result = service.complete_analysis(native(), job_id, body(NativeAnalyzeComplete))
+        return reply(result, 409 if result.get("code") == "speaker_scope_changed" else 200)
 
     @app.get("/internal/live/v2/meetings/<mid>/speaker-local/live-config")
     def speaker_local_internal_live_config(mid):

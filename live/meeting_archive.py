@@ -882,7 +882,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             recordings = m.setdefault("recordings", [])
             require(not any(r["state"] == "recording" for r in recordings), "请先停止当前录音", 409)
             require(not any(r["epoch"] == value.recording_id for r in recordings), "录音标识已使用", 409)
-            if value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS:
+            if value.speaker_ready or value.settings_revision is not None or value.provider not in LOCAL_SPEECH_PROVIDERS:
                 self._register_speech_capture(m, value)
             if isinstance(m.get("capture"), dict):
                 m["capture"].pop("interrupted_code", None)
@@ -898,6 +898,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             self._event(db, m, "recording.started", {"recording_id": value.recording_id, "sources": value.sources})
             self._save(db, m)
             response = {"recording_directory": str(self.writer_for(m).path(m["directory"])), "capture_epoch": value.recording_id}
+            response["speaker_live"] = {"enabled": False}
+            if value.speaker_ready and (speakers := getattr(self, "speaker_local", None)):
+                response["speaker_live"] = speakers.register_capture_in(db, m, value.recording_id, value.sources)
             if value.provider == "qwen_local":
                 from live.transcript_refiner import collect_speech_hotwords
                 response["hotwords"] = collect_speech_hotwords(self, db, m, limit=40, max_bytes=400)

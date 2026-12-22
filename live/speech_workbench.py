@@ -266,6 +266,8 @@ class SpeechWorkbench:
                     # audio. Unknown/missing files alone never establish this.
                     state = 'no_audio'
             epoch.update(state=state, finished_at=time.time())
+            if speakers := getattr(self, "speaker_local", None):
+                speakers.finish_capture_in(db, mid, value.capture_epoch, state)
             self._event(db, meeting, 'capture.finish', {'capture_epoch': value.capture_epoch, 'state': state})
             self._save(db, meeting)
             return {'state': state, 'gaps': epoch['gaps']}

@@ -98,6 +98,7 @@ class TranscriptCorrection(Contract):
 
 
 class RecordingStart(Contract):
+    speaker_ready: bool = False
     recording_id: str = Field(min_length=1, max_length=120, pattern=r"^[A-Za-z0-9_-]+$")
     sources: list[Literal["system", "microphone"]] = Field(min_length=1, max_length=2)
     provider: Literal["apple_local", "qwen_local", "dashscope", "deepseek"] = "apple_local"

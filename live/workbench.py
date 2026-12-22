@@ -1909,8 +1909,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     sid_p = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
                     cur_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid_p,)).fetchone()
                     cur_seg = json.loads(cur_row[0]) if cur_row else None
-                    if cur_seg and cur_seg.get("revision") != prior.get("current_revision"):
-                        prior = {**prior, **_transcript_meta(cur_seg, needs_cls=False)}
+                    needs_cls = bool(
+                        cur_seg and not manual and value.type == "transcript.final"
+                        and value.source in {"microphone", "system"} and m["state"] == "active"
+                        and cur_seg.get("revision") == prior.get("current_revision", value.revision)
+                        and (speakers := getattr(self, "speaker_local", None))
+                        and speakers.needs_replay_in(db, m, cur_seg)
+                    )
+                    prior = {**prior, **_transcript_meta(cur_seg, needs_cls=needs_cls)}
                 return prior
             epoch = self._capture_event_binding(m, value) if not manual and value.source != "file" else None
             if value.source == "file":
@@ -1999,6 +2005,15 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     value.type == "transcript.final" and value.code == "fallback_unrefined"
                 )
                 if value.type == "transcript.final":
+                    same_audio = (
+                        previous_segment is not None and previous_segment.get("type") == "transcript.final"
+                        and all(previous_segment.get(k) == segment.get(k)
+                                for k in ("capture_epoch", "source", "audio_start_ms", "audio_end_ms"))
+                    )
+                    segment["acoustic_revision"] = (
+                        previous_segment.get("acoustic_revision", previous_segment["revision"])
+                        if same_audio else effective_revision
+                    )
                     if value.code == "pending_refinement":
                         segment["asr_state"] = "pending_refinement"
                     elif is_acoustic_refinement:
@@ -2014,6 +2029,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if previous_segment and previous_segment["type"] != "transcript.interim":
                     segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
                 self.store._put(db, "wb_segment", key, segment)
+                if (previous_segment and previous_segment.get("type") == "transcript.final"
+                        and (value.type == "transcript.retracted" or (value.type == "transcript.final" and not same_audio))
+                        and (speakers := getattr(self, "speaker_local", None))):
+                    speakers.reconcile_changed_audio_in(db, m)
                 if value.type == "transcript.interim" and not manual:
                     return {"id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
                             "meeting_id": mid, "source_event_id": source, "type": value.type,
@@ -2102,12 +2121,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if is_transcript:
                 s_ms = segment.get("audio_start_ms")
                 e_ms = segment.get("audio_end_ms")
-                bounds_changed = (
-                    previous_segment is None
-                    or previous_segment.get("type") == "transcript.interim"
-                    or previous_segment.get("audio_start_ms") != s_ms
-                    or previous_segment.get("audio_end_ms") != e_ms
-                )
                 needs_cls = bool(
                     not manual
                     and value.source != "file"
@@ -2116,7 +2129,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     and isinstance(s_ms, int)
                     and isinstance(e_ms, int)
                     and 0 <= s_ms < e_ms
-                    and bounds_changed
+                    and not same_audio
                 )
                 event.update(_transcript_meta(segment, needs_cls=needs_cls))
                 db.execute(

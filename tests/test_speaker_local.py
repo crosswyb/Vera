@@ -196,10 +196,16 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
         return response.get_json()["accepted"]
 
+    def _request_analysis(self, mid):
+        # Hand-built historical tracks have no live consent receipt. Grant only this analysis.
+        view = self._speaker_view(mid)
+        consent = ({"include_history": True, "expected_consent_token": view["consent_token"]}
+                   if view["history_consent_required"] else {})
+        return self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze",
+                                headers=self._owner_headers(), json=consent)
+
     def _reanalyze(self, mid, *, ok=True):
-        job = self.client.post(
-            f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={},
-        ).get_json()["analysis"]["job_id"]
+        job = self._request_analysis(mid).get_json()["analysis"]["job_id"]
         url = f"/internal/live/v2/speaker-local/analyze/{job}"
         claim = self.client.post(f"{url}/claim", headers=self._native_headers(), json={}).get_json()
         rows = [
@@ -272,6 +278,16 @@ class SpeakerLocalTest(unittest.TestCase):
         with self.wb.store.transaction() as db:
             self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
         return mid
+
+    def test_legacy_inherited_review_survives_reanalysis_only_on_previous_members(self):
+        self._enable_feature()
+        mid = self._mixed_legacy_meeting()
+        rows = self._reanalyze(mid)["segments"]
+        self.assertEqual(rows["seg-3"]["legacy_review_name"], "乙")
+        self.assertEqual(rows["seg-3"]["legacy_review_scope"], "segment")
+        self.assertEqual(rows["seg-1"]["legacy_review_name"], "甲")
+        self.assertEqual(rows["seg-2"]["display_name"], "丙")
+        self.assertNotEqual(rows["seg-4"].get("legacy_review_name"), "乙")
 
     def test_legacy_row_confirm_or_clear_never_expands_to_the_group(self):
         self._enable_feature()
@@ -438,6 +454,21 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertNotIn("seg-1", state["confirmed_segments"])
         self.assertNotIn("seg-4", state["segment_overrides"])
         self.assertFalse(state["group_labels"])
+
+    def test_undo_never_revives_an_unanchored_group_after_live_reclassification(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        self._label(mid, "name_group", group="L1_m_g1", display_name="原姓名")
+        self._classify(mid, session, "seg-2")
+        self._label(mid, "name_segment", segment="seg-3", display_name="无关标注")
+        self._change_segment(mid, "seg-1", audio_start_ms=200)
+        self._classify(mid, session, "seg-1", group="g2")
+        self.assertEqual(self._speaker_view(mid)["segments"]["seg-2"]["state"], "anonymous")
+        restored = self._label(mid, "undo")
+        self.assertEqual(restored["segments"]["seg-2"]["state"], "anonymous")
+        self.assertNotIn("原姓名", self._export(mid))
 
     def test_explicit_manual_rename_unlinks_both_records_and_rejects_invalid_profile(self):
         self._enable_feature()
@@ -678,10 +709,54 @@ class SpeakerLocalTest(unittest.TestCase):
             self.assertEqual(rows[sid]["legacy_review_name"], names[sid])
             self.assertNotIn(names[sid], self._export(mid))
 
+    def test_migration_never_uses_latest_classification_to_disambiguate_a_legacy_name(self):
+        self._enable_feature()
+        for version in (1, 2):
+            with self.subTest(version=version):
+                mid = self._create_meeting_with_segments()
+                state = self._record(mid)
+                state["schema_version"] = version
+                state["confirmed_segments"] = {"seg-1": {"display_name": "旧姓名"}}
+                with self.wb.store.transaction() as db:
+                    m = self.wb.store._get(db, "wb_meeting", mid)
+                    seg = self.wb.store._get(db, "wb_segment", mid + ":seg-1")
+                    self.wb.store._append(db, m, "first", "transcript.final", state["owner_id"], dict(seg))
+                    seg.update(revision=2, audio_start_ms=5000, audio_end_ms=10000)
+                    self.wb.store._append(db, m, "second", "transcript.final", state["owner_id"], seg)
+                    self.wb.store._put(db, "wb_segment", mid + ":seg-1", seg)
+                    state["segments"] = {"seg-1": dict(epoch="ep1", source="microphone", group="g1",
+                                                       quality="speech", audio_start_ms=5000, audio_end_ms=10000)}
+                    self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+                    self.wb.store._put(db, "wb_meeting", mid, m)
+                self.assertEqual(self._speaker_view(mid)["segments"]["seg-1"]["state"], "legacy_review")
+                self.assertNotIn("旧姓名", self._export(mid))
+
+    def test_v2_explicit_unlink_repairs_the_other_half_of_the_same_manual_name(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments()
+        pid = secrets.token_hex(16)
+        state = self._record(mid)
+        state.update(schema_version=2,
+                     segments={"seg-1": dict(epoch="ep1", source="microphone", quality="speech",
+                                             audio_start_ms=0, audio_end_ms=5000)},
+                     segment_overrides={"seg-1": dict(display_name="用户手改", profile_id=pid)},
+                     confirmed_segments={"seg-1": dict(display_name="用户手改", profile_id=None)})
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+            self.wb.store._put(db, "wb_voice_local_profile", pid, {
+                "profile_id": pid, "display_name": "后来改名", "state": "active", "owner_id": state["owner_id"],
+                "project_id": state["project_id"], "version": 2,
+            })
+        self.assertIn("用户手改", self._export(mid))
+        self.assertNotIn("后来改名", self._export(mid))
+        self.wb.recover(publish=False)
+        for field in ("confirmed_segments", "segment_overrides"):
+            self.assertIsNone(self._record(mid)[field]["seg-1"].get("profile_id"))
+
     def test_v1_and_v2_tombstones_scope_verified_manual_basis_and_idempotent_recovery(self):
         self._enable_feature()
         other = self._create_meeting_with_segments()
-        for tombstone_scope in ("other", "foreign_owner", "self", "unknown"):
+        for tombstone_scope in ("other", "foreign_owner", "self", "unknown", "unlocated_segment"):
             for version in (1, 2):
                 with self.subTest(version=version, tombstone=tombstone_scope):
                     mid = self._create_meeting_with_segments()
@@ -710,8 +785,10 @@ class SpeakerLocalTest(unittest.TestCase):
                         tomb["meeting_id"] = other
                     elif tombstone_scope == "foreign_owner":
                         tomb["owner_id"] = "other"
-                    elif tombstone_scope == "unknown":
+                    elif tombstone_scope in {"unknown", "unlocated_segment"}:
                         tomb.pop("meeting_id")
+                        if tombstone_scope == "unlocated_segment":
+                            tomb["segment_id"] = "seg-1"
                     with self.wb.store.transaction() as db:
                         self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
                         self.wb.store._put(db, "wb_voice_local_sample", tomb_id, tomb)
@@ -721,7 +798,7 @@ class SpeakerLocalTest(unittest.TestCase):
                     first = self._speaker_view(mid)
                     self.assertEqual(first["schema_version"], 3)
                     self.assertEqual(self._record(mid), state)
-                    untrusted = tombstone_scope in {"self", "unknown"}
+                    untrusted = tombstone_scope in {"self", "unknown", "unlocated_segment"}
                     self.assertEqual(first["segments"]["seg-1"]["state"], "legacy_review" if untrusted else "confirmed")
                     self.assertEqual(first["segments"]["seg-2"]["state"], "confirmed")
                     self.assertEqual(first["segments"]["seg-3"]["state"], "legacy_review")
@@ -777,7 +854,7 @@ class SpeakerLocalTest(unittest.TestCase):
         init_view = self.client.get(f"/live/v2/meetings/{mid_a}/speaker-local", headers=self._owner_headers()).get_json()
         self.assertTrue(init_view["enabled"])
 
-        r_ana = self.client.post(f"/live/v2/meetings/{mid_a}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        r_ana = self._request_analysis(mid_a)
         self.assertEqual(r_ana.status_code, 200)
         job_id = r_ana.get_json()["analysis"]["job_id"]
 
@@ -1085,7 +1162,7 @@ class SpeakerLocalTest(unittest.TestCase):
         ep = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
         segs = [(f"{ep}:microphone-{ep}:s{i}", i * 5000, i * 5000 + 4000, f"合成长会第 {i} 句。") for i in range(1, 584)]
         mid = self._create_meeting_with_segments(title="62分钟长会583段", input_kind="audio_file", ended=True, segments=segs)
-        r_ana = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        r_ana = self._request_analysis(mid)
         self.assertEqual(r_ana.status_code, 200)
         job_id = r_ana.get_json()["analysis"]["job_id"]
         claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
@@ -1207,7 +1284,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertTrue(lcfg2["live_session_id"].startswith("ls_2_"))
 
         # Offline re-analysis correctly separates s4 ("乙") into g2, while keeping s1..s3 + s5..s15 in g1!
-        r_ana = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        r_ana = self._request_analysis(mid)
         job_id = r_ana.get_json()["analysis"]["job_id"]
         claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
         rows = [
@@ -1305,7 +1382,7 @@ class SpeakerLocalTest(unittest.TestCase):
         _, sid2 = self._enroll_and_activate(mid_src2, "seg-1", profile_id=pid)
 
         mid_t = self._create_meeting_with_segments(title="目标测试会", input_kind="audio_file", ended=True)
-        job1 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job1 = self._request_analysis(mid_t).get_json()["analysis"]["job_id"]
         claim1 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job1}/claim", headers=self._native_headers(), json={}).get_json()
         digest1 = claim1["match_snapshot_digest"]
         rows = [
@@ -1367,7 +1444,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertTrue(v_after_partial["suggestions_stale"])
 
         # 4. Re-analyze with remaining sid2 -> reject suggestion on A_2_g1 -> re-analyze again (A_3_g9) -> rejection inherited!
-        job2 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job2 = self._request_analysis(mid_t).get_json()["analysis"]["job_id"]
         claim2 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job2}/claim", headers=self._native_headers(), json={}).get_json()
         self.client.post(
             f"/internal/live/v2/speaker-local/analyze/{job2}/complete",
@@ -1396,7 +1473,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(v_undone["segments"]["seg-1"]["state"], "anonymous")
 
         # Re-reject and re-analyze under a brand-new group label "g9" -> span-inherited rejection blocks suggestion!
-        job3 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job3 = self._request_analysis(mid_t).get_json()["analysis"]["job_id"]
         claim3 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job3}/claim", headers=self._native_headers(), json={}).get_json()
         rows_g9 = [
             {"segment_id": f"seg-{i}", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g9" if i <= 2 else "g8", "voiced_ms": 3000}
@@ -1421,7 +1498,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(v_j3["segments"]["seg-1"]["state"], "anonymous")
 
         # Now reject explicitly on A_3_g9 after matching with valid digest, then rotate to A_4_g7!
-        job4 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job4 = self._request_analysis(mid_t).get_json()["analysis"]["job_id"]
         claim4 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job4}/claim", headers=self._native_headers(), json={}).get_json()
         self.client.post(
             f"/internal/live/v2/speaker-local/analyze/{job4}/complete",
@@ -1441,7 +1518,7 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._owner_headers(),
             json={"action": "reject_suggestion", "group_id": "A_4_g9", "profile_id": pid, "expected_group_token": tok_g9},
         )
-        job5 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job5 = self._request_analysis(mid_t).get_json()["analysis"]["job_id"]
         claim5 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job5}/claim", headers=self._native_headers(), json={}).get_json()
         self.assertIn(pid, claim5["rejected_by_segment"].get("seg-1", []))
         rows_g7 = [
@@ -1473,7 +1550,7 @@ class SpeakerLocalTest(unittest.TestCase):
 
         # Queued job expires after 60s even with ZERO native polling -> update_readiness unblocks!
         mid = self._create_meeting_with_segments(title="租约自愈测试", input_kind="audio_file", ended=True)
-        r_q = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        r_q = self._request_analysis(mid)
         self.assertEqual(r_q.status_code, 200)
         self.assertFalse(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
         self.clock += 65.0
@@ -1481,7 +1558,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()["analysis"]["state"], "failed")
 
         # Running job renewed via fast-lane /pending heartbeat stays alive past 45s, then expires 45s after last heartbeat!
-        job2 = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        job2 = self._request_analysis(mid).get_json()["analysis"]["job_id"]
         claim2 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job2}/claim", headers=self._native_headers(), json={}).get_json()
         tok2 = claim2["claim_token"]
         self.clock += 30.0
@@ -1646,7 +1723,7 @@ class SpeakerLocalTest(unittest.TestCase):
             self.wb.store._put(db, "wb_meeting", mid, m)
 
         # 1. Trigger, claim, and complete analysis using merged_audio fallback!
-        tr = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        tr = self._request_analysis(mid)
         self.assertEqual(tr.status_code, 200, tr.get_data(as_text=True))
         job_id = tr.get_json()["analysis"]["job_id"]
 
@@ -1721,7 +1798,7 @@ class SpeakerLocalTest(unittest.TestCase):
                 m = self.wb.store._get(db, "wb_meeting", mid)
                 m["merged_audio"].update(mut)
                 self.wb.store._put(db, "wb_meeting", mid, m)
-            bad_tr = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+            bad_tr = self._request_analysis(mid)
             self.assertEqual(bad_tr.status_code, 409, f"Expected 409 for {mut}: {bad_tr.get_data(as_text=True)}")
 
         # 5. Enrollment rejects overlap quality & unanalyzed cross-source overlap on merged_audio fallback!

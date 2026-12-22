@@ -721,7 +721,7 @@ def register_workbench(app, store):
     def workbench_recording(mid):
         require(caps.get("audio_enabled"), "本机音频接入尚未启用", 409)
         value = body(RecordingStart)
-        if value.settings_revision is not None or value.provider != "apple_local":
+        if value.speaker_ready or value.settings_revision is not None or value.provider != "apple_local":
             require_native_speech()
         return jsonify(wb.start_recording(g.member, mid, value))
 
