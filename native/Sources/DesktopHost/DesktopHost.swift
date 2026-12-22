@@ -187,6 +187,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speakerLastProgressPublish: ContinuousClock.Instant = .now
     private var speakerLocalCoordinator: SpeakerLocalCoordinator?
     private var speakerLocalTask: Task<Void, Never>?
+    private var activeSpeakerSessionID: String?
+    private var activeSpeakerSources: [AudioSourceKind] = []
+    private var speakerAttachTask: Task<Void, Never>?
+    private var pendingSpeakerArm: (sessionID: String, continuation: CheckedContinuation<[String: UInt64]?, Never>)?
+    private var markdownSaveBusy = false
     private var speechLiveProvider = "apple_local"
     private var speechFileProvider = "apple_local"
     private var speechFallbackToApple = true
@@ -940,13 +945,32 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func teardownSpeakerLocalCoordinator() {
+        speakerAttachTask?.cancel()
+        speakerAttachTask = nil
+        activeSpeakerSessionID = nil
+        activeSpeakerSources = []
+        if let pending = pendingSpeakerArm {
+            pendingSpeakerArm = nil
+            pending.continuation.resume(returning: nil)
+        }
         speakerLocalTask?.cancel()
         speakerLocalTask = nil
         if let coord = speakerLocalCoordinator {
             speakerLocalCoordinator = nil
-            Task { await coord.stopLiveSession() }
+            Task { await coord.shutdown() }
         }
         speakerLocalToken = ""
+    }
+
+    private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?) {
+        guard activeMeeting == meetingID, activeEpoch == epoch else { return }
+        if let sessionID, activeSpeakerSessionID != sessionID { return }
+        speakerAttachTask?.cancel()
+        speakerAttachTask = nil
+        var cmd: [String: Any] = ["command": "speaker_stop", "capture_epoch": epoch]
+        if let sid = activeSpeakerSessionID { cmd["speaker_session_id"] = sid }
+        activeSpeakerSessionID = nil
+        sendHelper(cmd)
     }
 
     private func reconnectHost() {
@@ -1621,6 +1645,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     Task { @MainActor [weak self] in
                         self?.notifyWorkbenchMeetingDirty(mid)
                     }
+                },
+                onLiveSessionRevoked: { [weak self] mid, ep, sid in
+                    Task { @MainActor [weak self] in
+                        self?.handleCoordinatorLiveRevoked(meetingID: mid, epoch: ep, sessionID: sid)
+                    }
                 }
             )
             speakerLocalCoordinator = coord
@@ -1683,11 +1712,22 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         guard message.name == "workbench", message.webView === webView, isWorkbench(webView.url),
               isWorkbenchFrame(message.frameInfo), let body = message.body as? [String: Any],
-              body.count <= 5, let action = body["action"] as? String else { return }
-        let allowedKeys: Set<String> = action == "playTranscriptSource"
-            ? ["action", "meetingId", "segmentId", "revision"]
-            : ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
-               "densityPreference", "testId"]
+              let action = body["action"] as? String else { return }
+        if action == "saveMarkdown" {
+            receiveSaveMarkdownMessage(body)
+            return
+        }
+        guard body.count <= 5 else { return }
+        let allowedKeys: Set<String>
+        switch action {
+        case "playTranscriptSource":
+            allowedKeys = ["action", "meetingId", "segmentId", "revision"]
+        case "syncLiveSpeakerSession":
+            allowedKeys = ["action", "meetingId", "enabled"]
+        default:
+            allowedKeys = ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
+                           "densityPreference", "testId"]
+        }
         guard Set(body.keys).isSubset(of: allowedKeys) else { return }
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQA != nil,["startCapture","stopCapture"].contains(action) {
@@ -1811,6 +1851,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "removeSpeakerModels": removeSpeakerModels()
         case "wakeSpeakerLocal":
             if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
+        case "syncLiveSpeakerSession":
+            guard let mid = body["meetingId"] as? String, validMeetingID(mid),
+                  let enabled = body["enabled"] as? Bool else { return }
+            syncLiveSpeakerSession(meetingID: mid, enabled: enabled)
         case "openConfiguration": openConfiguration()
         case "chooseOutputDirectory": chooseOutputDirectory()
         case "openOutput":
@@ -2256,6 +2300,134 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if (error as NSError).code != NSURLErrorCancelled { showNativeError("Markdown 导出未完成，请重试。") }
     }
 
+    private func emitMarkdownExportResult(requestId: String, meetingId: String, status: String, error: String? = nil) {
+        guard !requestId.isEmpty, let webView, pageLoaded, isWorkbench(webView.url), !closing else { return }
+        var detail: [String: Any] = [
+            "requestId": requestId,
+            "meetingId": meetingId,
+            "status": status,
+        ]
+        if let error, !error.isEmpty { detail["error"] = error }
+        guard let data = try? JSONSerialization.data(withJSONObject: detail),
+              let encoded = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript(
+            "window.dispatchEvent(new CustomEvent('zsjh-markdown-export-result',{detail:\(encoded)}));",
+            completionHandler: nil
+        )
+    }
+
+    /// Validated native Markdown save bridge with guaranteed one-shot receipt on every branch (G7).
+    func receiveSaveMarkdownMessage(_ body: [String: Any]) {
+        let reqID = (body["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mid = (body["meetingId"] as? String) ?? ""
+        var completed = false
+        let finishOnce: (String, String?) -> Void = { [weak self] status, err in
+            guard !completed else { return }
+            completed = true
+            self?.emitMarkdownExportResult(requestId: reqID, meetingId: mid, status: status, error: err)
+        }
+        let allowed: Set<String> = ["action", "requestId", "meetingId", "filename", "content"]
+        guard !reqID.isEmpty, reqID.utf8.count <= 120,
+              Set(body.keys).isSubset(of: allowed), body.count <= 5 else {
+            finishOnce("failed", "导出参数不合法，请重试。")
+            return
+        }
+        guard speakerQA == nil else {
+            finishOnce("failed", "当前处于隔离演示模式，无法保存文件。")
+            return
+        }
+        guard !updates.installing, !closing else {
+            finishOnce("failed", "应用正在更新或关闭，请稍后重试导出。")
+            return
+        }
+        guard !markdownSaveBusy else {
+            finishOnce("failed", "已有导出保存窗口打开，请先完成当前操作。")
+            return
+        }
+        guard let rawFilename = body["filename"] as? String,
+              let filename = markdownFilename(rawFilename),
+              let content = body["content"] as? String else {
+            finishOnce("failed", "导出文件名或内容格式无效。")
+            return
+        }
+        let contentBytes = Data(content.utf8)
+        guard contentBytes.count <= 8 * 1024 * 1024 else {
+            finishOnce("failed", "导出内容超过 8 MiB 上限。")
+            return
+        }
+        guard let win = window else {
+            finishOnce("failed", "应用窗口暂不可用，请重试。")
+            return
+        }
+
+        let staging: URL
+        let tempFile: URL
+        do {
+            staging = FileManager.default.temporaryDirectory
+                .appendingPathComponent("zsjh-md-save-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: staging, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700]
+            )
+            tempFile = staging.appendingPathComponent("document.md")
+            let fd = Darwin.open(tempFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard fd >= 0 else {
+                try? FileManager.default.removeItem(at: staging)
+                finishOnce("failed", "无法创建临时导出文件，请检查磁盘空间。")
+                return
+            }
+            defer { Darwin.close(fd) }
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: contentBytes)
+        } catch {
+            finishOnce("failed", "准备导出文件失败，请检查磁盘空间后重试。")
+            return
+        }
+
+        markdownSaveBusy = true
+        let panel = NSSavePanel()
+        panel.title = "导出实名阅读稿"
+        panel.nameFieldStringValue = filename
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        panel.canCreateDirectories = true
+
+        let handlePanelResult: (NSApplication.ModalResponse) -> Void = { [weak self] result in
+            defer {
+                try? FileManager.default.removeItem(at: staging)
+                self?.markdownSaveBusy = false
+            }
+            guard let self, !self.closing else {
+                finishOnce("cancelled", nil)
+                return
+            }
+            guard result == .OK, let destination = panel.url, destination.isFileURL else {
+                finishOnce("cancelled", nil)
+                return
+            }
+            guard destination.pathExtension.lowercased() == "md" else {
+                finishOnce("failed", "请保存为 .md 格式文件。")
+                return
+            }
+            do {
+                try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempFile.path)
+                if FileManager.default.fileExists(atPath: destination.path) {
+                    _ = try FileManager.default.replaceItemAt(destination, withItemAt: tempFile)
+                } else {
+                    try FileManager.default.moveItem(at: tempFile, to: destination)
+                }
+                finishOnce("saved", nil)
+            } catch {
+                finishOnce("failed", "文件未能保存到所选位置，请检查目录权限后重试。")
+            }
+        }
+
+        if win.isVisible && win.attachedSheet == nil {
+            panel.beginSheetModal(for: win, completionHandler: handlePanelResult)
+        } else {
+            let response = panel.runModal()
+            handlePanelResult(response)
+        }
+    }
+
     private func launchHelper() throws {
         guard let resource = Bundle.main.resourceURL else { throw DesktopError(message: "缺少音频组件。") }
         let process = Process(), input = Pipe(), output = Pipe()
@@ -2537,9 +2709,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    private func postAudio(_ meeting: String, _ data: Data) async throws {
-        _ = try await request("/internal/live/v2/meetings/\(meeting)/audio-events", body: data)
+    @discardableResult
+    private func postAudio(_ meeting: String, _ data: Data) async throws -> [String: Any]? {
+        let respData = try await request("/internal/live/v2/meetings/\(meeting)/audio-events", body: data)
         notifyWorkbenchMeetingDirty(meeting)
+        return (try? JSONSerialization.jsonObject(with: respData)) as? [String: Any]
     }
 
     private func notifyWorkbenchMeetingDirty(_ meeting: String) {
@@ -2990,14 +3164,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 var command: [String: Any] = ["command": "start", "meeting_id": meeting, "sources": sources.map(\.rawValue),
                     "locale": "zh-CN", "capture_epoch": epoch, "recording_directory": directory, "outbox": outbox.path]
-                if speakerQA == nil, let coord = speakerLocalCoordinator, let helperPID = helper?.processIdentifier {
-                    let liveTargets = await coord.startLiveSession(meetingID: meeting, epoch: epoch, sources: sources, helperPID: helperPID)
-                    if !liveTargets.isEmpty {
-                        command["speaker_tracks"] = liveTargets.map { [
-                            "source": $0.source.rawValue,
-                            "socket_path": $0.socketPath,
-                            "worker_pid": $0.workerPID,
-                        ] as [String: Any] }
+                // Non-blocking first-frame start (G3 / R08): only perform fast local config check here;
+                // never await SpeakerWorker CoreML load before sending "start" to AudioHelper!
+                var preparedSpeakerSessionID: String? = nil
+                if speakerQA == nil, isSpeakerModelsInstalled, let coord = speakerLocalCoordinator {
+                    if let prepared = await coord.prepareLivePrebuffer(meetingID: meeting, epoch: epoch) {
+                        preparedSpeakerSessionID = prepared.sessionID
+                        command["speaker_prebuffer_enabled"] = true
+                        command["speaker_session_id"] = prepared.sessionID
                     }
                 }
                 if provider == "qwen_local" {
@@ -3024,13 +3198,43 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 activeInput = "live"; activeEpoch = epoch; activeOutbox = outbox
                 activeRecordingDirectory = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
                 activeMeeting = meeting; lastMeeting = meeting
+                activeSpeakerSources = sources
+                activeSpeakerSessionID = preparedSpeakerSessionID
                 status = "正在连接音频…"
                 unopened = nil
                 sendHelper(command)
+                if let sid = preparedSpeakerSessionID, let coord = speakerLocalCoordinator, let helperPID = helper?.processIdentifier {
+                    speakerAttachTask?.cancel()
+                    speakerAttachTask = Task { @MainActor [weak self] in
+                        let targets = await coord.attachLiveSession(
+                            meetingID: meeting, epoch: epoch, sessionID: sid,
+                            sources: sources, helperPID: helperPID, authorizedStartFrames: [:]
+                        )
+                        guard let self, !Task.isCancelled,
+                              self.activeMeeting == meeting, self.activeEpoch == epoch,
+                              self.activeSpeakerSessionID == sid else { return }
+                        if !targets.isEmpty {
+                            self.sendHelper([
+                                "command": "speaker_attach",
+                                "meeting_id": meeting,
+                                "capture_epoch": epoch,
+                                "speaker_session_id": sid,
+                                "speaker_tracks": targets.map { [
+                                    "source": $0.source.rawValue,
+                                    "socket_path": $0.socketPath,
+                                    "worker_pid": $0.workerPID,
+                                ] as [String: Any] },
+                            ])
+                        }
+                    }
+                }
                 processActiveOutbox(manifest, directory: outbox)
                 if provider != "apple_local" && provider != "qwen_local" { renewSpeechLease(meeting: meeting, epoch: epoch, kind: "live", sources: sources) }
                 monitorMeeting(meeting: meeting, epoch: epoch)
             } catch {
+                speakerAttachTask?.cancel()
+                speakerAttachTask = nil
+                activeSpeakerSessionID = nil
                 if let coord = speakerLocalCoordinator {
                     await coord.stopLiveSession()
                 }
@@ -3521,10 +3725,115 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private func syncLiveSpeakerSession(meetingID: String, enabled: Bool) {
+        guard speakerQA == nil,
+              activeMeeting == meetingID,
+              let epoch = activeEpoch,
+              activeInput == "live",
+              captureState == "listening" || captureState == "starting",
+              let coord = speakerLocalCoordinator else {
+            if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
+            return
+        }
+        speakerAttachTask?.cancel()
+        speakerAttachTask = nil
+        if let pending = pendingSpeakerArm {
+            pendingSpeakerArm = nil
+            pending.continuation.resume(returning: nil)
+        }
+        if !enabled {
+            var stopCmd: [String: Any] = ["command": "speaker_stop", "capture_epoch": epoch]
+            if let sid = activeSpeakerSessionID { stopCmd["speaker_session_id"] = sid }
+            activeSpeakerSessionID = nil
+            sendHelper(stopCmd)
+            Task { await coord.stopLiveSession(); await coord.wake() }
+            return
+        }
+        guard isSpeakerModelsInstalled, let helperPID = helper?.processIdentifier else { return }
+        let sources = activeSpeakerSources.isEmpty ? selectedInput.sources : activeSpeakerSources
+        speakerAttachTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard let prepared = await coord.prepareLivePrebuffer(meetingID: meetingID, epoch: epoch) else { return }
+            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch else {
+                await coord.stopLiveSession()
+                return
+            }
+            let sid = prepared.sessionID
+            self.activeSpeakerSessionID = sid
+            // Mid-meeting enable: arm AudioHelper from current frame forward (strict No Look-Behind G3).
+            let armFrames: [String: UInt64] = await self.requestHelperSpeakerArm(meetingID: meetingID, epoch: epoch, sessionID: sid) ?? [:]
+            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch,
+                  self.activeSpeakerSessionID == sid else {
+                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
+                await coord.stopLiveSession()
+                return
+            }
+            let targets = await coord.attachLiveSession(
+                meetingID: meetingID, epoch: epoch, sessionID: sid,
+                sources: sources, helperPID: helperPID, authorizedStartFrames: armFrames
+            )
+            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch,
+                  self.activeSpeakerSessionID == sid else {
+                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
+                await coord.stopLiveSession()
+                return
+            }
+            if !targets.isEmpty {
+                self.sendHelper([
+                    "command": "speaker_attach",
+                    "meeting_id": meetingID,
+                    "capture_epoch": epoch,
+                    "speaker_session_id": sid,
+                    "speaker_tracks": targets.map { [
+                        "source": $0.source.rawValue,
+                        "socket_path": $0.socketPath,
+                        "worker_pid": $0.workerPID,
+                    ] as [String: Any] },
+                ])
+            } else {
+                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
+            }
+        }
+    }
+
+    private func requestHelperSpeakerArm(meetingID: String, epoch: String, sessionID: String) async -> [String: UInt64]? {
+        if let prev = pendingSpeakerArm {
+            pendingSpeakerArm = nil
+            prev.continuation.resume(returning: nil)
+        }
+        return await withCheckedContinuation { cont in
+            pendingSpeakerArm = (sessionID, cont)
+            sendHelper([
+                "command": "speaker_arm",
+                "meeting_id": meetingID,
+                "capture_epoch": epoch,
+                "speaker_session_id": sessionID,
+            ])
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(2))
+                guard let self, let pending = self.pendingSpeakerArm, pending.sessionID == sessionID else { return }
+                self.pendingSpeakerArm = nil
+                pending.continuation.resume(returning: nil)
+            }
+        }
+    }
+
     private func audioLine(_ data: Data) {
         guard !closing, let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String else { return }
         if type == "speech.probe" { finishSpeechProbe(event); return }
+        if type == "speaker.armed" {
+            if let sid = event["speaker_session_id"] as? String,
+               let pending = pendingSpeakerArm, pending.sessionID == sid {
+                pendingSpeakerArm = nil
+                var frames: [String: UInt64] = [:]
+                if let raw = event["authorized_start_frames"] as? [String: NSNumber] {
+                    for (k, v) in raw { frames[k] = v.uint64Value }
+                }
+                pending.continuation.resume(returning: frames)
+            }
+            return
+        }
         let meeting = event["meeting_id"] as? String ?? ""
         if type == "audio.error", event["code"] as? String == "model_install_failed" {
             // A failed download emits no model_status event. Clear the optimistic
@@ -3686,16 +3995,23 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         try Task.checkCancellation()
         for record in try CaptureEventOutbox.pending(in: directory) {
             let data = try Data(contentsOf: record)
-            try await postAudio(manifest.meetingID, data)
+            let audioResp = try await postAudio(manifest.meetingID, data)
             if let coord = speakerLocalCoordinator,
+               audioResp?["needs_acoustic_classification"] as? Bool == true,
+               let canonicalID = audioResp?["canonical_segment_id"] as? String, !canonicalID.isEmpty,
+               let sMS = audioResp?["audio_start_ms"] as? Int,
+               let eMS = audioResp?["audio_end_ms"] as? Int, eMS > sMS,
                let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               obj["type"] as? String == "transcript.final",
-               let segID = obj["segment_id"] as? String,
                let srcRaw = obj["source"] as? String,
                let src = AudioSourceKind(rawValue: srcRaw),
-               let sMS = obj["audio_start_ms"] as? Int,
-               let eMS = obj["audio_end_ms"] as? Int, eMS > sMS {
-                Task { await coord.classifyLiveSegment(meetingID: manifest.meetingID, epoch: manifest.epoch, source: src, segmentID: segID, startMS: sMS, endMS: eMS) }
+               src == .microphone || src == .system {
+                let rev = audioResp?["current_revision"] as? Int ?? 1
+                Task {
+                    await coord.classifyLiveSegment(
+                        meetingID: manifest.meetingID, epoch: manifest.epoch,
+                        source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS, revision: rev
+                    )
+                }
             }
             try Task.checkCancellation()
             try FileManager.default.removeItem(at: record)
@@ -3712,6 +4028,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             throw DesktopError(message: "会议服务未确认收尾结果。")
         }
         if result != "failed" { try? FileManager.default.removeItem(at: directory) }
+        speakerAttachTask?.cancel()
+        speakerAttachTask = nil
+        activeSpeakerSessionID = nil
         if let coord = speakerLocalCoordinator {
             Task { await coord.stopLiveSession() }
         }

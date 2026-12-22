@@ -1550,6 +1550,7 @@ export function MeetingView(props: MeetingViewProps) {
                   onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
                   onAnalyze={speakerLocal.triggerAnalyze}
                   onUndo={speakerLocal.undoLabel}
+                  onApplyLabel={speakerLocal.applyLabel}
                   onOpenSpeakerSettings={props.onOpenSpeakerSettings ?? props.onOpenSettings}
                   onNamedExport={speakerLocal.namedExport}
                   onNotify={props.onNotify}

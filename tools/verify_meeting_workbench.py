@@ -7,6 +7,7 @@ Optional --native runs Swift smoke checks without a physical device or a cloud a
 import argparse
 import io
 import json
+import os
 import subprocess
 import sys
 import time
@@ -20,6 +21,8 @@ sys.path.insert(0, str(ROOT))
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--native", action="store_true")
+    parser.add_argument("--require-speaker-models", action="store_true")
+    parser.add_argument("--speaker-model-dir", default=os.environ.get("VERA_SPEAKER_MODEL_DIR", ""))
     parser.add_argument("--output", type=Path, default=ROOT / ".zsjh/workbench-verification")
     args = parser.parse_args()
     output = args.output.resolve()
@@ -43,10 +46,13 @@ def main():
     ]
     commands.append(("tracked_diff_whitespace", ["git", "diff", "--check"]))
     if args.native:
+        speaker_engine_cmd = ["/bin/zsh", "native/scripts/test-speaker-local-engine.sh"]
+        if args.speaker_model_dir:
+            speaker_engine_cmd.append(args.speaker_model_dir)
         commands.extend([("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
                          ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
                          ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
-                         ("native_speaker_local_engine", ["/bin/zsh", "native/scripts/test-speaker-local-engine.sh"]),
+                         ("native_speaker_local_engine", speaker_engine_cmd),
                          ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh",
                                                             sys.executable, str(ROOT)]),
                          ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh",
@@ -58,22 +64,32 @@ def main():
                          ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
                          ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
                          ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"])])
+        if args.require_speaker_models:
+            commands.append(("native_speaker_real_coreml_required", [
+                "/bin/zsh",
+                "native/scripts/test-speaker-local-engine.sh",
+                args.speaker_model_dir or "__MISSING_REQUIRED_MODEL_DIR__",
+                "--require-models",
+            ]))
     for name, command in commands:
         try:
             # The first native smoke compiles the Swift package on a cold runner.
-            timeout = 240 if name == "native_framework_free_smoke" else 60
+            timeout = 240 if name in {"native_framework_free_smoke", "native_speaker_local_engine", "native_speaker_real_coreml_required"} else 60
             value = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
             (output / (name + ".log")).write_text(value.stdout + value.stderr, encoding="utf-8")
             checks.append({"name": name, "status": "passed" if value.returncode == 0 else "failed", "evidence": name + ".log"})
         except (OSError, subprocess.TimeoutExpired) as exc:
             checks.append({"name": name, "status": "blocked", "reason": type(exc).__name__})
+    not_covered = ["100-case frozen semantic evaluation", "20-question / 40-claim evidence evaluation",
+                   "60-minute audio and sleep/device recovery", "human meeting value acceptance",
+                   "clean second-machine installation and distribution", "Tencent bidirectional voice",
+                   "speaker-memory human accuracy, minimum hardware and signed Keychain migration"]
+    if args.native and not args.speaker_model_dir:
+        not_covered.append("real CoreML speaker inference (pass --speaker-model-dir and --require-speaker-models)")
     report = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "python": sys.version.split()[0],
               "engineering_status": "passed" if all(c["status"] == "passed" for c in checks) else "failed",
               "product_acceptance_status": "not_run", "checks": checks,
-              "not_covered": ["100-case frozen semantic evaluation", "20-question / 40-claim evidence evaluation",
-                              "60-minute audio and sleep/device recovery", "human meeting value acceptance",
-                              "clean second-machine installation and distribution", "Tencent bidirectional voice",
-                              "speaker-memory human accuracy, minimum hardware and signed Keychain migration"]}
+              "not_covered": not_covered}
     (output / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["engineering_status"] == "passed" else 1

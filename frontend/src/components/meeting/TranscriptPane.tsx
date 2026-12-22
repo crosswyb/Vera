@@ -420,31 +420,143 @@ export function TranscriptPane({
                             )
                           }
                           onConfirmSuggestion={() => {
-                            const gid = speakerLocalView.segments[seg.segment_id!]?.group
-                            if (gid && !busySpeakerSegId) {
+                            const info = speakerLocalView.segments[seg.segment_id!]
+                            if (info?.group && info.suggested_profile_id && !busySpeakerSegId) {
                               setBusySpeakerSegId(seg.segment_id!)
-                              void onApplySpeakerLabel({
-                                action: 'confirm_suggestion',
-                                group_id: gid,
-                              })
-                                .catch(() => {})
-                                .finally(() => setBusySpeakerSegId(null))
+                              void (async () => {
+                                try {
+                                  await onApplySpeakerLabel({
+                                    action: 'confirm_suggestion',
+                                    group_id: info.group!,
+                                    profile_id: info.suggested_profile_id!,
+                                    ...(info.group_state_token
+                                      ? { expected_group_token: info.group_state_token }
+                                      : {}),
+                                  })
+                                } catch {
+                                  // Error toast & 409 refresh are handled inside applyLabel.
+                                } finally {
+                                  setBusySpeakerSegId(null)
+                                }
+                              })()
                             }
                           }}
                           onRejectSuggestion={() => {
                             const info = speakerLocalView.segments[seg.segment_id!]
                             if (info?.group && !busySpeakerSegId) {
                               setBusySpeakerSegId(seg.segment_id!)
-                              void onApplySpeakerLabel({
-                                action: 'reject_suggestion',
-                                group_id: info.group,
-                                ...(info.suggested_profile_id
-                                  ? { profile_id: info.suggested_profile_id }
-                                  : {}),
-                              })
-                                .catch(() => {})
-                                .finally(() => setBusySpeakerSegId(null))
+                              void (async () => {
+                                try {
+                                  await onApplySpeakerLabel({
+                                    action: 'reject_suggestion',
+                                    group_id: info.group!,
+                                    ...(info.suggested_profile_id
+                                      ? { profile_id: info.suggested_profile_id }
+                                      : {}),
+                                    ...(info.group_state_token
+                                      ? { expected_group_token: info.group_state_token }
+                                      : {}),
+                                  })
+                                } catch {
+                                  // Error toast & 409 refresh are handled inside applyLabel.
+                                } finally {
+                                  setBusySpeakerSegId(null)
+                                }
+                              })()
                             }
+                          }}
+                          onConfirmTentative={() => {
+                            const info = speakerLocalView.segments[seg.segment_id!]
+                            if (info?.group && info.tentative_display_name && !busySpeakerSegId) {
+                              setBusySpeakerSegId(seg.segment_id!)
+                              void (async () => {
+                                try {
+                                  await onApplySpeakerLabel({
+                                    action: 'name_group',
+                                    group_id: info.group!,
+                                    display_name: info.tentative_display_name!,
+                                    ...(info.tentative_profile_id
+                                      ? { profile_id: info.tentative_profile_id }
+                                      : {}),
+                                    ...(info.group_state_token
+                                      ? { expected_group_token: info.group_state_token }
+                                      : {}),
+                                  })
+                                } catch {
+                                  // Error toast & 409 refresh are handled inside applyLabel.
+                                } finally {
+                                  setBusySpeakerSegId(null)
+                                }
+                              })()
+                            }
+                          }}
+                          onConfirmLegacy={() => {
+                            const info = speakerLocalView.segments[seg.segment_id!]
+                            if (!info || busySpeakerSegId) return
+                            const groupObj = info.group
+                              ? speakerLocalView.groups.find((g) => g.group_id === info.group)
+                              : undefined
+                            const isLegacyGroup = Boolean(info.group && groupObj?.legacy_review_name)
+                            setBusySpeakerSegId(seg.segment_id!)
+                            void (async () => {
+                              try {
+                                if (isLegacyGroup && info.group) {
+                                  await onApplySpeakerLabel({
+                                    action: 'confirm_legacy_group',
+                                    group_id: info.group,
+                                    ...(info.group_state_token
+                                      ? { expected_group_token: info.group_state_token }
+                                      : {}),
+                                  })
+                                } else {
+                                  await onApplySpeakerLabel({
+                                    action: 'confirm_legacy_segment',
+                                    segment_id: seg.segment_id!,
+                                    ...(info.segment_state_token
+                                      ? { expected_segment_token: info.segment_state_token }
+                                      : {}),
+                                  })
+                                }
+                              } catch {
+                                // Error toast & 409 refresh are handled inside applyLabel.
+                              } finally {
+                                setBusySpeakerSegId(null)
+                              }
+                            })()
+                          }}
+                          onClearLegacy={() => {
+                            const info = speakerLocalView.segments[seg.segment_id!]
+                            if (!info || busySpeakerSegId) return
+                            const groupObj = info.group
+                              ? speakerLocalView.groups.find((g) => g.group_id === info.group)
+                              : undefined
+                            const isLegacyGroup = Boolean(info.group && groupObj?.legacy_review_name)
+                            setBusySpeakerSegId(seg.segment_id!)
+                            void (async () => {
+                              try {
+                                if (isLegacyGroup && info.group) {
+                                  await onApplySpeakerLabel({
+                                    action: 'clear_legacy_group',
+                                    group_id: info.group,
+                                    ...(info.group_state_token
+                                      ? { expected_group_token: info.group_state_token }
+                                      : {}),
+                                  })
+                                } else {
+                                  await onApplySpeakerLabel({
+                                    action: 'clear_legacy_segment',
+                                    segment_id: seg.segment_id!,
+                                    ...(info.segment_state_token
+                                      ? { expected_segment_token: info.segment_state_token }
+                                      : {}),
+                                  })
+                                }
+                              } catch {
+                                // Error toast & 409 refresh are handled inside applyLabel.
+                              } finally {
+                                setBusySpeakerSegId(null)
+                              }
+                            })()
                           }}
                         />
                       )}

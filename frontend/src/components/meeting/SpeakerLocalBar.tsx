@@ -1,13 +1,16 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import {
+  AudioLines,
+  Check,
   Download,
+  Info,
   Loader2,
   Lock,
-  Sparkles,
   Undo2,
   Users,
 } from 'lucide-react'
-import { downloadMarkdownFile } from '../../lib/nativeBridge'
+import { saveMarkdownFileWithReceipt } from '../../lib/nativeBridge'
+import type { SpeakerLabelPayload } from './SpeakerSegmentControl'
 import type {
   SpeakerLocalMeetingView,
   SpeakerLocalNamedExportResponse,
@@ -27,12 +30,14 @@ export interface SpeakerLocalBarProps {
   onToggleMeetingEnabled: (next: boolean) => Promise<void>
   onAnalyze: () => Promise<void>
   onUndo: () => Promise<void>
+  onApplyLabel?: (payload: SpeakerLabelPayload) => Promise<void>
   onOpenSpeakerSettings: () => void
   onNamedExport: () => Promise<SpeakerLocalNamedExportResponse>
   onNotify?: (message: string) => void
 }
 
 export function SpeakerLocalBar({
+  meetingId,
   view,
   loading,
   modelsInstalled,
@@ -43,12 +48,19 @@ export function SpeakerLocalBar({
   onToggleMeetingEnabled,
   onAnalyze,
   onUndo,
+  onApplyLabel,
   onOpenSpeakerSettings,
   onNamedExport,
   onNotify,
 }: SpeakerLocalBarProps) {
-  const [busyAction, setBusyAction] = useState<'toggle' | 'analyze' | 'undo' | 'export' | null>(null)
+  const [busyAction, setBusyAction] = useState<'toggle' | 'analyze' | 'undo' | 'export' | 'confirm' | null>(null)
   const [inlineError, setInlineError] = useState('')
+  const activeMeetingIdRef = useRef(meetingId)
+  activeMeetingIdRef.current = meetingId
+
+  useEffect(() => {
+    setInlineError('')
+  }, [meetingId])
 
   if (!view || !view.feature_enabled) return null
 
@@ -56,11 +68,11 @@ export function SpeakerLocalBar({
   const isAnalyzing = analysisState === 'queued' || analysisState === 'running'
   const hasOverlap = Object.values(view.segments).some((s) => s.state === 'overlap')
   const hasConfirmed =
-    view.groups.some((g) => g.confirmed) ||
+    view.groups.some((g) => g.confirmed || (g.confirmed_count ?? 0) > 0) ||
     Object.values(view.segments).some((s) => s.state === 'confirmed')
 
   const run = async (
-    kind: 'toggle' | 'analyze' | 'undo' | 'export',
+    kind: 'toggle' | 'analyze' | 'undo' | 'export' | 'confirm',
     fn: () => Promise<void>,
   ) => {
     if (busyAction) return
@@ -131,7 +143,7 @@ export function SpeakerLocalBar({
                     </>
                   ) : (
                     <>
-                      <Sparkles className="w-3 h-3" strokeWidth={1.7} />
+                      <AudioLines className="w-3 h-3" strokeWidth={1.7} />
                       <span>{view.groups.length > 0 ? '重新分析发言人' : '本机分析发言人'}</span>
                     </>
                   )}
@@ -169,9 +181,19 @@ export function SpeakerLocalBar({
               disabled={busyAction !== null}
               onClick={() =>
                 void run('export', async () => {
+                  const targetMid = meetingId
                   const res = await onNamedExport()
-                  downloadMarkdownFile(res.filename, res.content)
-                  onNotify?.(`已导出「${res.filename}」（仅含已确认称呼）`)
+                  const receipt = await saveMarkdownFileWithReceipt(
+                    targetMid,
+                    res.filename,
+                    res.content,
+                  )
+                  if (activeMeetingIdRef.current !== targetMid) return
+                  if (receipt.status === 'saved' || receipt.status === 'browser_download') {
+                    onNotify?.(`已导出「${res.filename}」（仅含已确认称呼）`)
+                  } else if (receipt.status === 'failed') {
+                    setInlineError(receipt.error || '实名阅读稿保存失败，请重试')
+                  }
                 })
               }
               className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]"
@@ -191,6 +213,12 @@ export function SpeakerLocalBar({
         </div>
       </div>
 
+      {view.suggestions_stale && (
+        <p className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--muted)] dark:text-slate-300/85">
+          <Info className="w-3.5 h-3.5 shrink-0" strokeWidth={1.7} />
+          <span>声纹库已更新，重新分析可刷新建议</span>
+        </p>
+      )}
       {analysisState === 'failed' && view.analysis?.error && (
         <p role="alert" className="text-[12px] text-[var(--danger)]">
           发言人分析未能完成：{view.analysis.error}
@@ -219,29 +247,80 @@ export function SpeakerLocalBar({
           {view.groups.map((g) => {
             const key: SpeakerFilterValue = `group:${g.group_id}`
             const active = selectedFilter === key
+            const tentativeCount = g.tentative_count ?? 0
+            const legacyCount = g.legacy_review_count ?? 0
             const label = g.confirmed
               ? g.label_display
-              : g.suggested_name
-                ? `${g.label_display} · 建议:${g.suggested_name}`
-                : g.label_display
+              : tentativeCount > 0
+                ? `${g.label_display} · 待核对 ${tentativeCount}`
+                : g.legacy_review_name
+                  ? `${g.label_display} · 历史待复核：${g.legacy_review_name}`
+                  : g.suggested_name
+                    ? `${g.label_display} · 建议：${g.suggested_name}`
+                    : g.label_display
             return (
-              <button
-                key={g.group_id}
-                type="button"
-                onClick={() => onFilterChange(active ? 'all' : key)}
-                className={`rounded-full px-2.5 py-0.5 text-[11.5px] font-medium border transition cursor-pointer inline-flex items-center gap-1 ${
-                  active
-                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                    : g.confirmed
-                      ? 'border-[var(--success-line)] bg-[var(--success-bg)]/60 text-[var(--success)] hover:bg-[var(--success-bg)]'
-                      : g.suggested_name
-                        ? 'border-[var(--warning-line)] bg-[var(--warning-bg)]/60 text-[var(--warning)] hover:bg-[var(--warning-bg)]'
-                        : 'border-[var(--line)] bg-[var(--raised)] text-[var(--body-ink)] hover:bg-[var(--nav-hover)]'
-                }`}
-              >
-                <span>{label}</span>
-                <span className="mono-num tabular-nums opacity-75">{g.segment_count}</span>
-              </button>
+              <span key={g.group_id} className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => onFilterChange(active ? 'all' : key)}
+                  className={`rounded-full pl-2.5 pr-1.5 py-0.5 text-[11.5px] font-medium border transition cursor-pointer inline-flex items-center gap-1.5 ${
+                    active
+                      ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
+                      : g.confirmed
+                        ? 'border-[var(--success-line)] bg-[var(--success-bg)]/60 text-[var(--success)] hover:bg-[var(--success-bg)]'
+                        : g.suggested_name || tentativeCount > 0 || g.legacy_review_name
+                          ? 'border-[var(--warning-line)] bg-[var(--warning-bg)]/60 text-[var(--warning)] hover:bg-[var(--warning-bg)]'
+                          : 'border-[var(--line)] bg-[var(--raised)] text-[var(--body-ink)] hover:bg-[var(--nav-hover)]'
+                  }`}
+                >
+                  <span>{label}</span>
+                  <span className="mono-num tabular-nums rounded-full bg-black/[0.06] dark:bg-white/[0.12] px-1.5 py-[1px] text-[10.5px] leading-tight">
+                    {g.segment_count}
+                  </span>
+                </button>
+                {onApplyLabel && tentativeCount > 0 && g.group_state_token && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void run('confirm', () =>
+                        onApplyLabel({
+                          action: 'name_group',
+                          group_id: g.group_id,
+                          display_name: g.label_display,
+                          ...(g.profile_id ? { profile_id: g.profile_id } : {}),
+                          expected_group_token: g.group_state_token,
+                        }),
+                      )
+                    }
+                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--success-line)] bg-[var(--success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+                    title={`确认将本组当前全部 ${g.segment_count} 句纳入「${g.label_display}」`}
+                  >
+                    <Check className="w-3 h-3" strokeWidth={2} />
+                    <span>确认新增 {tentativeCount} 句</span>
+                  </button>
+                )}
+                {onApplyLabel && g.legacy_review_name && legacyCount > 0 && g.group_state_token && (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void run('confirm', () =>
+                        onApplyLabel({
+                          action: 'confirm_legacy_group',
+                          group_id: g.group_id,
+                          expected_group_token: g.group_state_token,
+                        }),
+                      )
+                    }
+                    className="inline-flex items-center gap-0.5 rounded-full border border-[var(--success-line)] bg-[var(--success-bg)] px-2 py-0.5 text-[11px] font-medium text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+                    title={`确认历史标注「${g.legacy_review_name}」`}
+                  >
+                    <Check className="w-3 h-3" strokeWidth={2} />
+                    <span>确认复核</span>
+                  </button>
+                )}
+              </span>
             )
           })}
           {hasOverlap && (

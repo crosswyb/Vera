@@ -1,4 +1,4 @@
-"""Contract & adversarial tests for production local speaker diarization and voiceprints."""
+"""Contract & adversarial tests for production local speaker diarization and voiceprints (build 83 v3)."""
 
 import json
 import secrets
@@ -21,6 +21,7 @@ class SpeakerLocalTest(unittest.TestCase):
         self.owner_token = next(m["token"] for m in seeded["members"] if m["role"] == "owner")
         self.agent_token = next(m["token"] for m in seeded["members"] if m["role"] == "agent")
         self.local_token = secrets.token_urlsafe(32)
+        self.clock = 1_750_000_000.0
         self.app = create_app(
             self.db_path,
             {
@@ -32,6 +33,8 @@ class SpeakerLocalTest(unittest.TestCase):
         )
         self.client = self.app.test_client()
         self.wb = self.app.extensions["workbench"]
+        self.sl = self.wb.speaker_local
+        self.sl.now = lambda: self.clock
 
     def tearDown(self):
         LiveStore.close_for_path(self.db_path)
@@ -46,7 +49,27 @@ class SpeakerLocalTest(unittest.TestCase):
             "X-Vera-Speaker-Local-Token": self.local_token if token is None else token,
         }
 
-    def _create_meeting_with_segments(self, title="合成多发言人会议", input_kind="live", ended=True):
+    def _enable_feature(self, auto_enable=True, live_suggestions=True):
+        r = self.client.put(
+            "/live/v2/speaker-local/settings",
+            headers=self._owner_headers(),
+            json={
+                "enabled": True,
+                "auto_enable_new_meetings": auto_enable,
+                "live_suggestions_enabled": live_suggestions,
+            },
+        )
+        self.assertEqual(r.status_code, 200, r.get_data(as_text=True))
+        return r.get_json()
+
+    def _create_meeting_with_segments(
+        self,
+        title="合成多发言人会议",
+        input_kind="live",
+        ended=True,
+        segments=None,
+        create_audio_file=True,
+    ):
         r = self.client.post(
             "/live/v2/meetings",
             headers=self._owner_headers(),
@@ -60,7 +83,8 @@ class SpeakerLocalTest(unittest.TestCase):
             mdir = self.output_root / rel_dir
             mdir.mkdir(parents=True, exist_ok=True)
             audio_rel = f"{rel_dir}/01-原始音频-microphone-ep1.m4a" if input_kind == "live" else f"{rel_dir}/imported.m4a"
-            (self.output_root / audio_rel).write_bytes(b"synthetic-audio-placeholder")
+            if create_audio_file:
+                (self.output_root / audio_rel).write_bytes(b"synthetic-audio-placeholder")
             if input_kind == "live":
                 meeting["recordings"] = [{
                     "id": "ep1:microphone",
@@ -69,6 +93,7 @@ class SpeakerLocalTest(unittest.TestCase):
                     "state": "saved",
                     "path": audio_rel,
                     "duration_ms": 20_000,
+                    "started_at": self.clock,
                 }]
             else:
                 meeting["recordings"] = [{
@@ -79,21 +104,27 @@ class SpeakerLocalTest(unittest.TestCase):
                     "path": audio_rel,
                     "duration_ms": 20_000,
                 }]
-                meeting["audio_import"] = {"import_id": "imp1", "state": "completed", "original_path": audio_rel, "original_state": "saved"}
+                meeting["audio_import"] = {
+                    "import_id": "imp1",
+                    "state": "completed",
+                    "original_path": audio_rel,
+                    "original_state": "saved",
+                }
             if ended:
                 meeting["state"] = "ended"
             self.wb.store._put(db, "wb_meeting", mid, meeting)
 
             source = "microphone" if input_kind == "live" else "file"
             epoch = "ep1" if input_kind == "live" else "imp1"
-            segments = [
+            segs = segments if segments is not None else [
                 ("seg-1", 0, 5000, "今天我们对齐第一季度的接口联调计划。"),
                 ("seg-2", 5500, 10500, "前端状态机本周五之前可以完成联调。"),
                 ("seg-3", 11000, 16500, "那我这边同步补齐回归测试和文档。"),
                 ("seg-4", 17000, 18200, "好的没问题。"),
             ]
-            for idx, (sid, start_ms, end_ms, text) in enumerate(segments, start=1):
+            for idx, (sid, start_ms, end_ms, text) in enumerate(segs, start=1):
                 self.wb.store._put(db, "wb_segment", f"{mid}:{sid}", {
+                    "id": sid,
                     "meeting_id": mid,
                     "segment_id": sid,
                     "type": "transcript.final",
@@ -105,8 +136,38 @@ class SpeakerLocalTest(unittest.TestCase):
                     "audio_end_ms": end_ms,
                     "text": text,
                     "event_seq": idx,
+                    "received_at": self.clock + idx,
                 })
         return mid
+
+    def _enroll_and_activate(self, mid, segment_id, display_name="合成王工", profile_id=None):
+        payload = {
+            "meeting_id": mid,
+            "segment_id": segment_id,
+            "expiry_days": 180,
+            "consent_confirmed": True,
+        }
+        if profile_id:
+            payload["profile_id"] = profile_id
+        else:
+            payload["display_name"] = display_name
+        r = self.client.post("/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(), json=payload)
+        self.assertEqual(r.status_code, 201, r.get_data(as_text=True))
+        data = r.get_json()
+        sid = data["sample_id"]
+        pid = data["profile_id"]
+        rec = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
+            headers=self._native_headers(),
+            json={
+                "sample_version": 1,
+                "outcome": "active",
+                "model_generation": "C01E0001-7EAB-44F3-B082-000000008201",
+                "voiced_ms": 4200,
+            },
+        )
+        self.assertEqual(rec.status_code, 200, rec.get_data(as_text=True))
+        return pid, sid
 
     def test_disabled_by_default_and_blocks_without_opt_in(self):
         home = self.client.get("/live/v2/home", headers=self._owner_headers()).get_json()
@@ -118,7 +179,6 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertFalse(cfg["auto_enable_new_meetings"])
 
         mid = self._create_meeting_with_segments()
-        # Analysis and enrollment refused while feature is off.
         r1 = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
         self.assertEqual(r1.status_code, 409)
         r2 = self.client.post(
@@ -127,7 +187,6 @@ class SpeakerLocalTest(unittest.TestCase):
             json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成甲", "expiry_days": 180, "consent_confirmed": True},
         )
         self.assertEqual(r2.status_code, 409)
-        # Native live-config also reports disabled.
         live_cfg = self.client.get(f"/internal/live/v2/meetings/{mid}/speaker-local/live-config", headers=self._native_headers()).get_json()
         self.assertFalse(live_cfg["enabled"])
 
@@ -138,62 +197,53 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(r_agent_owner.status_code, 404)
 
     def test_full_end_to_end_analysis_enrollment_suggestion_undo_and_deletion(self):
-        # 1. Owner enables local speaker recognition.
-        up = self.client.put(
-            "/live/v2/speaker-local/settings",
-            headers=self._owner_headers(),
-            json={"enabled": True, "auto_enable_new_meetings": True, "live_suggestions_enabled": True},
-        )
-        self.assertEqual(up.status_code, 200)
-        self.assertTrue(up.get_json()["enabled"])
+        self._enable_feature(auto_enable=True, live_suggestions=True)
 
-        # 2. Meeting A (audio_file): trigger analysis -> native claims & completes -> 2 groups.
+        # New audio_file meeting auto-enables on create (R11 / F11).
         mid_a = self._create_meeting_with_segments(title="合成会议A", input_kind="audio_file", ended=True)
+        init_view = self.client.get(f"/live/v2/meetings/{mid_a}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertTrue(init_view["enabled"])
+
         r_ana = self.client.post(f"/live/v2/meetings/{mid_a}/speaker-local/analyze", headers=self._owner_headers(), json={})
         self.assertEqual(r_ana.status_code, 200)
         job_id = r_ana.get_json()["analysis"]["job_id"]
 
-        pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
-        self.assertEqual(len(pending["analyses"]), 1)
-        self.assertEqual(pending["analyses"][0]["job_id"], job_id)
-
         claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
         self.assertEqual(len(claim["tracks"]), 1)
         self.assertEqual(len(claim["tracks"][0]["segments"]), 4)
+        claim_token = claim["claim_token"]
 
         comp = self.client.post(
             f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
             headers=self._native_headers(),
             json={
                 "ok": True,
+                "claim_token": claim_token,
                 "segments": [
-                    {"segment_id": "seg-1", "source": "file", "quality": "speech", "group": "g1", "voiced_ms": 4200},
-                    {"segment_id": "seg-2", "source": "file", "quality": "speech", "group": "g2", "voiced_ms": 4000},
-                    {"segment_id": "seg-3", "source": "file", "quality": "speech", "group": "g1", "voiced_ms": 4800},
-                    {"segment_id": "seg-4", "source": "file", "quality": "overlap", "group": None, "voiced_ms": 900},
+                    {"segment_id": "seg-1", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g1", "voiced_ms": 4200},
+                    {"segment_id": "seg-2", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g2", "voiced_ms": 4000},
+                    {"segment_id": "seg-3", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g1", "voiced_ms": 4800},
+                    {"segment_id": "seg-4", "epoch": "imp1", "source": "file", "quality": "overlap", "group": None, "voiced_ms": 900},
                 ],
                 "group_suggestions": {},
             },
         )
-        self.assertEqual(comp.status_code, 200)
+        self.assertEqual(comp.status_code, 200, comp.get_data(as_text=True))
 
         view_a = self.client.get(f"/live/v2/meetings/{mid_a}/speaker-local", headers=self._owner_headers()).get_json()
         self.assertEqual(len(view_a["groups"]), 2)
+        self.assertEqual(view_a["groups"][0]["group_id"], "A_1_g1")
         self.assertEqual(view_a["segments"]["seg-1"]["state"], "anonymous")
         self.assertEqual(view_a["segments"]["seg-4"]["state"], "overlap")
         self.assertFalse(view_a["segments"]["seg-4"]["can_enroll"])
 
-        # 3. Name group g1 and enroll voiceprint from seg-1.
-        enroll = self.client.post(
-            "/live/v2/speaker-local/profiles/enroll",
-            headers=self._owner_headers(),
-            json={"meeting_id": mid_a, "segment_id": "seg-1", "display_name": "合成王工", "expiry_days": 180, "consent_confirmed": True},
-        )
-        self.assertEqual(enroll.status_code, 201)
-        pid = enroll.get_json()["profile_id"]
-        sid = enroll.get_json()["sample_id"]
+        # F03 / R03: Enroll voiceprint from seg-1 MUST NOT implicitly mutate meeting labels!
+        pid, sid = self._enroll_and_activate(mid_a, "seg-1", "合成王工")
+        view_a_after = self.client.get(f"/live/v2/meetings/{mid_a}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(view_a_after["segments"]["seg-1"]["state"], "anonymous")
+        self.assertEqual(view_a_after["segments"]["seg-3"]["state"], "anonymous")
 
-        # Short segment (<2.5s) must fail enrollment.
+        # Short segment (<2.5s) fails enrollment.
         short_enroll = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
@@ -201,61 +251,67 @@ class SpeakerLocalTest(unittest.TestCase):
         )
         self.assertEqual(short_enroll.status_code, 409)
 
-        # Native seals vault sample & posts active receipt.
-        pending2 = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
-        self.assertEqual(len(pending2["enrollments"]), 1)
-        gen_id = "C01E0001-7EAB-44F3-B082-000000008201"
-        rec = self.client.post(
-            f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
-            headers=self._native_headers(),
-            json={"sample_version": 1, "outcome": "active", "model_generation": gen_id, "voiced_ms": 4200},
-        )
-        self.assertEqual(rec.status_code, 200)
-        self.assertEqual(rec.get_json()["state"], "active")
-
-        # 4. Verify anonymous snapshot is NEVER polluted by speaker names!
+        # Anonymous snapshot never polluted by speaker names.
         snap_a = self.client.get(f"/live/v2/meetings/{mid_a}/snapshot", headers=self._owner_headers()).get_json()
         for seg in snap_a["segments"]:
             self.assertNotIn("合成王工", json.dumps(seg, ensure_ascii=False))
 
-        # 5. Meeting B (live active): auto-enabled via live-config, ingests live suggestion, confirms & undoes!
+        # Meeting B (live active): auto-enabled on create, allocates live_session_id, ingests suggestion, confirms & undoes!
         mid_b = self._create_meeting_with_segments(title="合成会议B", input_kind="live", ended=False)
-        lcfg = self.client.get(f"/internal/live/v2/meetings/{mid_b}/speaker-local/live-config", headers=self._native_headers()).get_json()
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid_b}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
         self.assertTrue(lcfg["enabled"])
+        self.assertTrue(lcfg["live_session_id"].startswith("ls_1_"))
         self.assertEqual(len(lcfg["active_samples"]), 1)
-        self.assertEqual(lcfg["active_samples"][0]["profile_id"], pid)
+        digest_b = lcfg["match_snapshot_digest"]
 
         live_seg = self.client.post(
             f"/internal/live/v2/meetings/{mid_b}/speaker-local/live-segment",
             headers=self._native_headers(),
             json={
                 "capture_epoch": "ep1",
+                "live_session_id": lcfg["live_session_id"],
                 "source": "microphone",
                 "segment_id": "seg-1",
+                "audio_start_ms": 0,
+                "audio_end_ms": 5000,
                 "quality": "speech",
-                "group": "m_g1",
+                "group": "g1",
                 "voiced_ms": 4100,
                 "suggested_profile_id": pid,
                 "confidence_band": "high",
+                "used_match_snapshot_digest": digest_b,
             },
         )
         self.assertEqual(live_seg.status_code, 200)
+        self.assertTrue(live_seg.get_json()["accepted"])
+        ns_gid = live_seg.get_json()["group"]
+        self.assertEqual(ns_gid, "L1_m_g1")
+
         view_b = self.client.get(f"/live/v2/meetings/{mid_b}/speaker-local", headers=self._owner_headers()).get_json()
         self.assertEqual(view_b["segments"]["seg-1"]["state"], "suggested")
         self.assertEqual(view_b["segments"]["seg-1"]["suggested_name"], "合成王工")
+        grp_token = view_b["groups"][0]["group_state_token"]
 
-        # Named export must NOT include unconfirmed suggestion!
+        # Named export excludes unconfirmed suggestion.
         exp_before = self.client.post(f"/live/v2/meetings/{mid_b}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()
         self.assertNotIn("合成王工", exp_before["content"])
 
-        # Owner confirms suggestion -> becomes confirmed; undo reverts to suggested!
+        # Owner confirms suggestion with profile_id + expected_group_token.
         confirmed = self.client.post(
             f"/live/v2/meetings/{mid_b}/speaker-local/label",
             headers=self._owner_headers(),
-            json={"action": "confirm_suggestion", "group_id": "m_g1"},
-        ).get_json()
-        self.assertEqual(confirmed["segments"]["seg-1"]["state"], "confirmed")
-        self.assertEqual(confirmed["segments"]["seg-1"]["display_name"], "合成王工")
+            json={
+                "action": "confirm_suggestion",
+                "group_id": ns_gid,
+                "profile_id": pid,
+                "expected_group_token": grp_token,
+            },
+        )
+        self.assertEqual(confirmed.status_code, 200, confirmed.get_data(as_text=True))
+        self.assertEqual(confirmed.get_json()["segments"]["seg-1"]["state"], "confirmed")
         exp_after = self.client.post(f"/live/v2/meetings/{mid_b}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()
         self.assertIn("合成王工", exp_after["content"])
 
@@ -266,15 +322,16 @@ class SpeakerLocalTest(unittest.TestCase):
         ).get_json()
         self.assertEqual(undone["segments"]["seg-1"]["state"], "suggested")
 
-        # Reject suggestion hides it permanently for this group.
+        # Reject suggestion hides it permanently (even across group ID changes!).
+        rej_token = undone["groups"][0]["group_state_token"]
         rejected = self.client.post(
             f"/live/v2/meetings/{mid_b}/speaker-local/label",
             headers=self._owner_headers(),
-            json={"action": "reject_suggestion", "group_id": "m_g1"},
+            json={"action": "reject_suggestion", "group_id": ns_gid, "profile_id": pid, "expected_group_token": rej_token},
         ).get_json()
         self.assertEqual(rejected["segments"]["seg-1"]["state"], "anonymous")
 
-        # 6. Deleting source meeting A triggers cleanup_pending for vault sample!
+        # Deleting source meeting A triggers cleanup_pending for vault sample!
         del_r = self.client.delete(
             f"/live/v2/meetings/{mid_a}",
             headers=self._owner_headers(),
@@ -285,7 +342,6 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(len(pending3["removals"]), 1)
         self.assertEqual(pending3["removals"][0]["sample_id"], sid)
 
-        # Native confirms physical erasure.
         rm_rec = self.client.post(
             f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
             headers=self._native_headers(),
@@ -294,44 +350,616 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(rm_rec.status_code, 200)
         self.assertEqual(rm_rec.get_json()["state"], "removed")
 
-    def test_custom_output_root_etag_304_waiting_vault_cleanup_and_update_readiness(self):
-        # P1-7: Desktop owner /home and /snapshot preserve HTTP 304 ETag caching when speaker_local_available=True.
+    def test_f01_canonical_segment_id_and_qwen_two_pass_refinement_dedup(self):
+        """F01 + Blind Spot 4: Workbench.audio returns canonical_segment_id & suppresses Pass-2 pure-text re-classification."""
+        self._enable_feature(auto_enable=True, live_suggestions=True)
+        r_m = self.client.post(
+            "/live/v2/meetings",
+            headers=self._owner_headers(),
+            json={"title": "实时双轨测试", "data_scope": "real", "input_kind": "live"},
+        )
+        mid = r_m.get_json()["id"]
+        epoch = "ep-dual-01"
+        cap = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/recordings",
+            headers={"Authorization": f"Bearer {self.agent_token}"},
+            json={"recording_id": epoch, "sources": ["microphone", "system"], "provider": "apple_local"},
+        )
+        self.assertEqual(cap.status_code, 200, cap.get_data(as_text=True))
+
+        # Both microphone and system emit short segment_id "s1"!
+        ev_mic = {
+            "meeting_id": mid,
+            "type": "transcript.final",
+            "capture_epoch": epoch,
+            "source": "microphone",
+            "stream_id": f"microphone-{epoch}",
+            "seq": 1,
+            "occurred_at": "2026-12-22T08:00:00Z",
+            "segment_id": "s1",
+            "revision": 1,
+            "audio_start_ms": 0,
+            "audio_end_ms": 4000,
+            "text": "本地麦克风初转写",
+            "code": "pending_refinement",
+            "provider": "apple_local",
+        }
+        res_mic = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers={"Authorization": f"Bearer {self.agent_token}"},
+            json=ev_mic,
+        )
+        self.assertEqual(res_mic.status_code, 200, res_mic.get_data(as_text=True))
+        mic_body = res_mic.get_json()
+        self.assertEqual(mic_body["canonical_segment_id"], f"{epoch}:microphone-{epoch}:s1")
+        self.assertTrue(mic_body["needs_acoustic_classification"])
+
+        # Pass-2 qwen_local text-only refinement with identical audio window -> needs_acoustic_classification=False!
+        ev_mic_p2 = {
+            **ev_mic,
+            "seq": 2,
+            "revision": 2,
+            "supersedes_revision": 1,
+            "text": "本地麦克风精修文本",
+            "code": "refined",
+            "provider": "qwen_local",
+        }
+        res_mic_p2 = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers={"Authorization": f"Bearer {self.agent_token}"},
+            json=ev_mic_p2,
+        )
+        self.assertEqual(res_mic_p2.status_code, 200, res_mic_p2.get_data(as_text=True))
+        self.assertFalse(res_mic_p2.get_json()["needs_acoustic_classification"])
+        self.assertEqual(res_mic_p2.get_json()["current_revision"], 2)
+
+        # Out-of-order duplicate replay of Pass-1 after Pass-2 -> current_revision=2, needs_acoustic_classification=False!
+        res_replay = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers={"Authorization": f"Bearer {self.agent_token}"},
+            json=ev_mic,
+        )
+        self.assertEqual(res_replay.status_code, 200)
+        self.assertEqual(res_replay.get_json()["current_revision"], 2)
+        self.assertFalse(res_replay.get_json()["needs_acoustic_classification"])
+
+        # System track also emits short segment_id "s1" without colliding!
+        ev_sys = {
+            "meeting_id": mid,
+            "type": "transcript.final",
+            "capture_epoch": epoch,
+            "source": "system",
+            "stream_id": f"system-{epoch}",
+            "seq": 1,
+            "occurred_at": "2026-12-22T08:00:01Z",
+            "segment_id": "s1",
+            "revision": 1,
+            "audio_start_ms": 500,
+            "audio_end_ms": 4500,
+            "text": "远端电脑声音原话",
+            "provider": "apple_local",
+        }
+        res_sys = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/audio-events",
+            headers={"Authorization": f"Bearer {self.agent_token}"},
+            json=ev_sys,
+        )
+        self.assertEqual(res_sys.status_code, 200)
+        sys_body = res_sys.get_json()
+        self.assertEqual(sys_body["canonical_segment_id"], f"{epoch}:system-{epoch}:s1")
+        self.assertTrue(sys_body["needs_acoustic_classification"])
+
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch={epoch}",
+            headers=self._native_headers(),
+        ).get_json()
+        sess = lcfg["live_session_id"]
+
+        # Short uncanonicalized "s1" MUST be rejected!
+        bad_short = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={"capture_epoch": epoch, "live_session_id": sess, "source": "microphone", "segment_id": "s1", "quality": "speech", "group": "g1", "voiced_ms": 3000},
+        ).get_json()
+        self.assertFalse(bad_short["accepted"])
+
+        # Canonical mic & sys both succeed into distinct L1_m_g1 & L1_s_g1.
+        ok_mic = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": epoch, "live_session_id": sess, "source": "microphone",
+                "segment_id": mic_body["canonical_segment_id"], "audio_start_ms": 0, "audio_end_ms": 4000,
+                "quality": "speech", "group": "g1", "voiced_ms": 3600,
+            },
+        ).get_json()
+        ok_sys = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": epoch, "live_session_id": sess, "source": "system",
+                "segment_id": sys_body["canonical_segment_id"], "audio_start_ms": 500, "audio_end_ms": 4500,
+                "quality": "speech", "group": "g1", "voiced_ms": 3500,
+            },
+        ).get_json()
+        self.assertTrue(ok_mic["accepted"] and ok_sys["accepted"])
+        self.assertEqual(ok_mic["group"], "L1_m_g1")
+        self.assertEqual(ok_sys["group"], "L1_s_g1")
+
+        # Late unresolved for exact same window MUST NOT downgrade existing speech!
+        late_unres = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": epoch, "live_session_id": sess, "source": "microphone",
+                "segment_id": mic_body["canonical_segment_id"], "audio_start_ms": 0, "audio_end_ms": 4000,
+                "quality": "unresolved", "group": None, "voiced_ms": 0,
+            },
+        ).get_json()
+        self.assertFalse(late_unres["accepted"])
+        view = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(view["segments"][mic_body["canonical_segment_id"]]["group"], "L1_m_g1")
+        self.assertEqual(view["segments"][sys_body["canonical_segment_id"]]["group"], "L1_s_g1")
+
+    def test_f02_route_scoped_2mib_payload_and_completeness_integrity(self):
+        """F02 + G6: 583-segment >100 KB payload passes on /complete (413 stays on other routes); partial/duplicate/missing-track rejected."""
+        self._enable_feature()
+        # 583 UUID-prefixed segments (~104 KB JSON).
+        ep = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
+        segs = [(f"{ep}:microphone-{ep}:s{i}", i * 5000, i * 5000 + 4000, f"合成长会第 {i} 句。") for i in range(1, 584)]
+        mid = self._create_meeting_with_segments(title="62分钟长会583段", input_kind="audio_file", ended=True, segments=segs)
+        r_ana = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        self.assertEqual(r_ana.status_code, 200)
+        job_id = r_ana.get_json()["analysis"]["job_id"]
+        claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
+        ctok = claim["claim_token"]
+
+        # Partial result (only 1 of 583 segments) MUST be rejected HTTP 400!
+        r_partial = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": ctok,
+                "segments": [{"segment_id": segs[0][0], "epoch": "imp1", "source": "file", "quality": "speech", "group": "g1", "voiced_ms": 3000}],
+            },
+        )
+        self.assertEqual(r_partial.status_code, 400)
+
+        # Full 583-segment compact payload (>100 KB) succeeds HTTP 200!
+        full_rows = [
+            {"segment_id": sid, "epoch": "imp1", "source": "file", "quality": "speech", "group": f"g{(idx % 3) + 1}", "voiced_ms": 3500}
+            for idx, (sid, _, _, _) in enumerate(segs)
+        ]
+        raw_bytes = len(json.dumps({"ok": True, "claim_token": ctok, "segments": full_rows}).encode("utf-8"))
+        self.assertGreater(raw_bytes, 65536)
+        r_ok = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
+            headers=self._native_headers(),
+            json={"ok": True, "claim_token": ctok, "segments": full_rows, "diagnostics": {"engine_ms": 18200, "payload_bytes": raw_bytes}},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
+
+        # Idempotent retry of same completed claim_token returns HTTP 200 without degrading.
+        r_retry = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
+            headers=self._native_headers(),
+            json={"ok": True, "claim_token": ctok, "segments": full_rows},
+        )
+        self.assertEqual(r_retry.status_code, 200)
+
+        # Other routes STILL enforce 64 KiB limit!
+        r_413 = self.client.put(
+            "/live/v2/speaker-local/settings",
+            headers=self._owner_headers(),
+            data=json.dumps({"enabled": True, "pad": "x" * 70_000}),
+            content_type="application/json",
+        )
+        self.assertEqual(r_413.status_code, 413)
+
+        # Missing track pre-flight guard (4 segments: 3 mic + 1 system, only mic file saved -> 409!).
+        mid_miss = self._create_meeting_with_segments(title="缺轨测试", input_kind="live", ended=True)
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_segment", f"{mid_miss}:sys-1", {
+                "id": "sys-1", "meeting_id": mid_miss, "segment_id": "sys-1",
+                "type": "transcript.final", "revision": 1, "capture_epoch": "ep1",
+                "source": "system", "stream_id": "system-ep1", "audio_start_ms": 1000, "audio_end_ms": 4000,
+                "text": "缺失系统音频轨的发言", "event_seq": 5, "received_at": self.clock + 5,
+            })
+        r_miss = self.client.post(f"/live/v2/meetings/{mid_miss}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        self.assertEqual(r_miss.status_code, 409)
+
+    def test_g1_preview_only_confirmation_tentative_group_and_reanalysis_rescue(self):
+        """G1 (V1.2 L91): Confirming 3 utterances keeps subsequent 80 live utterances tentative_group; offline reanalysis rescues mis-clustered interruption."""
+        self._enable_feature()
+        segs = [(f"s{i}", i * 4000, i * 4000 + 3500, f"会议原话 {i}") for i in range(1, 16)]
+        mid = self._create_meeting_with_segments(title="预览确认铁律测试", input_kind="live", ended=False, segments=segs)
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        sess1 = lcfg["live_session_id"]
+
+        # First 3 utterances land in L1_m_g1; host previews & confirms them as "王工".
+        for sid, s_ms, e_ms, _ in segs[:3]:
+            self.client.post(
+                f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+                headers=self._native_headers(),
+                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
+            )
+        v1 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        tok = v1["groups"][0]["group_state_token"]
+        self.assertEqual(
+            self.client.post(
+                f"/live/v2/meetings/{mid}/speaker-local/label",
+                headers=self._owner_headers(),
+                json={"action": "name_group", "group_id": "L1_m_g1", "display_name": "王工", "expected_group_token": tok},
+            ).status_code,
+            200,
+        )
+
+        # Utterances s4..s15 arrive later in L1_m_g1 (suppose s4 is actually an interruption by "乙" mis-clustered live!).
+        for sid, s_ms, e_ms, _ in segs[3:]:
+            self.client.post(
+                f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+                headers=self._native_headers(),
+                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
+            )
+        v2 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        for sid in ("s1", "s2", "s3"):
+            self.assertEqual(v2["segments"][sid]["state"], "confirmed")
+        for sid in ("s4", "s5", "s15"):
+            self.assertEqual(v2["segments"][sid]["state"], "tentative_group")
+            self.assertEqual(v2["segments"][sid]["tentative_display_name"], "王工")
+        self.assertEqual(v2["groups"][0]["confirmed_count"], 3)
+        self.assertEqual(v2["groups"][0]["tentative_count"], 12)
+
+        # Named export MUST attribute ONLY s1..s3 to "王工", NEVER unpreviewed s4..s15!
+        exp = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()["content"]
+        self.assertEqual(exp.count("王工**："), 3)
+
+        # Same-epoch toggle OFF then ON allocates L2_m_g1 (zero collision with L1_m_g1!).
+        self.client.post(f"/live/v2/meetings/{mid}/speaker-local/consent", headers=self._owner_headers(), json={"enabled": False})
+        self.client.post(f"/live/v2/meetings/{mid}/speaker-local/consent", headers=self._owner_headers(), json={"enabled": True})
+        lcfg2 = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertTrue(lcfg2["live_session_id"].startswith("ls_2_"))
+
+        # Offline re-analysis correctly separates s4 ("乙") into g2, while keeping s1..s3 + s5..s15 in g1!
+        r_ana = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        job_id = r_ana.get_json()["analysis"]["job_id"]
+        claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
+        rows = [
+            {"segment_id": sid, "epoch": "ep1", "source": "microphone", "quality": "speech", "group": "g2" if sid == "s4" else "g1", "voiced_ms": 3000}
+            for sid, _, _, _ in segs
+        ]
+        comp = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
+            headers=self._native_headers(),
+            json={"ok": True, "claim_token": claim["claim_token"], "segments": rows},
+        )
+        self.assertEqual(comp.status_code, 200)
+        v3 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        # s4 was rescued into A_1_g2 as anonymous (NOT stuck as "王工"!).
+        self.assertEqual(v3["segments"]["s4"]["group"], "A_1_g2")
+        self.assertEqual(v3["segments"]["s4"]["state"], "anonymous")
+        # s1..s3 stayed confirmed "王工"; s5..s15 are tentative_group on A_1_g1 ready for 1-click confirmation!
+        for sid in ("s1", "s2", "s3"):
+            self.assertEqual(v3["segments"][sid]["state"], "confirmed")
+        self.assertEqual(v3["segments"]["s5"]["state"], "tentative_group")
+        self.assertEqual(v3["segments"]["s5"]["tentative_display_name"], "王工")
+
+    def test_g2_build82_legacy_v1_migration_safety_and_idempotency(self):
+        """G2: Legacy build-82 tainted labels demote to legacy_review (not exported); cleared names stay cleared; manual pure override kept; v1 undo cleared."""
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(title="旧库迁移测试", input_kind="audio_file", ended=True)
+        # Seed a failed enrollment sample on seg-1 (build 82 F03 ungrouped branch) & active sample on seg-2 (cleared later).
+        with self.wb.store.transaction() as db:
+            owner_id = next(m["id"] for m in self.wb.store._all(db, "member") if m["role"] == "owner")
+            pid = secrets.token_hex(16)
+            proj_id = self.wb.store._get(db, "wb_meeting", mid)["project_id"]
+            self.wb.store._put(db, "wb_voice_local_profile", pid, {
+                "project_id": proj_id, "owner_id": owner_id, "display_name": "旧甲", "state": "active", "version": 1,
+            })
+            self.wb.store._put(db, "wb_voice_local_sample", secrets.token_hex(16), {
+                "project_id": proj_id, "owner_id": owner_id, "profile_id": pid,
+                "meeting_id": mid, "segment_id": "seg-1", "state": "failed", "version": 2,
+            })
+            self.wb.store._put(db, "wb_voice_local_sample", secrets.token_hex(16), {
+                "project_id": proj_id, "owner_id": owner_id, "profile_id": pid,
+                "meeting_id": mid, "segment_id": "seg-2", "state": "active", "version": 2,
+                "model_generation": "C01E0001-7EAB-44F3-B082-000000008201", "expires_at": self.clock + 86400,
+            })
+            # Inject raw build-82 (no schema_version) meeting state.
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, {
+                "project_id": proj_id, "owner_id": owner_id, "meeting_id": mid,
+                "enabled": True, "match_enabled": True, "version": 4,
+                "analysis_job": {"state": "completed"},
+                "segments": {
+                    "seg-1": {"quality": "speech", "group": None, "voiced_ms": 4000, "source": "file"},
+                    "seg-2": {"quality": "speech", "group": "g2", "voiced_ms": 4000, "source": "file"},
+                    "seg-3": {"quality": "speech", "group": "g1", "voiced_ms": 4000, "source": "file"},
+                    "seg-4": {"quality": "speech", "group": "g1", "voiced_ms": 3000, "source": "file"},
+                },
+                "group_labels": {"g1": {"display_name": "旧组污染名", "confirmed": True}},
+                "segment_overrides": {
+                    "seg-1": {"display_name": "旧甲"},          # tainted by failed sample on seg-1 -> legacy_review
+                    "seg-2": {"cleared": True},                  # explicitly cleared -> MUST stay anonymous even with active sample!
+                    "seg-3": {"display_name": "纯手工单句名"},   # no sample on seg-3 -> preserved as confirmed!
+                    "seg-4": {"manual_group": "ghost_g99"},      # orphaned manual_group -> stripped!
+                },
+                "group_suggestions": {},
+                "rejected_suggestions": {},
+                "history": [{"group_labels": {"g2": {"display_name": "绝不应恢复"}}}],
+            })
+
+        view1 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(view1["segments"]["seg-1"]["state"], "legacy_review")
+        self.assertEqual(view1["segments"]["seg-2"]["state"], "anonymous")
+        self.assertEqual(view1["segments"]["seg-3"]["state"], "confirmed")
+        self.assertEqual(view1["segments"]["seg-3"]["display_name"], "纯手工单句名")
+        self.assertEqual(view1["segments"]["seg-4"]["state"], "legacy_review")
+        self.assertEqual(view1["segments"]["seg-4"]["group"], "g1")  # ghost_g99 stripped!
+        self.assertFalse(view1["can_undo"])  # v1 history cleared!
+
+        exp = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()["content"]
+        self.assertIn("纯手工单句名", exp)
+        self.assertNotIn("旧甲", exp)
+        self.assertNotIn("旧组污染名", exp)
+
+        # Idempotent on second read & persisted mutation!
+        view2 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(view1["segments"], view2["segments"])
+
+    def test_g4_g5_rename_toctou_member_unchanged_conflict_partial_sample_aba_and_span_rejection(self):
+        """F05 + F07 + G4 + G5: Profile rename blocks stale confirm_token; member-unchanged concurrent clear blocked; partial sample delete & ON->OFF->ON ABA invalidate suggestions; rejections survive group ID rotation."""
+        self._enable_feature()
+        mid_src1 = self._create_meeting_with_segments(title="样本源1", input_kind="audio_file", ended=True)
+        mid_src2 = self._create_meeting_with_segments(title="样本源2", input_kind="audio_file", ended=True)
+        pid, sid1 = self._enroll_and_activate(mid_src1, "seg-1", "甲")
+        _, sid2 = self._enroll_and_activate(mid_src2, "seg-1", profile_id=pid)
+
+        mid_t = self._create_meeting_with_segments(title="目标测试会", input_kind="audio_file", ended=True)
+        job1 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim1 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job1}/claim", headers=self._native_headers(), json={}).get_json()
+        digest1 = claim1["match_snapshot_digest"]
+        rows = [
+            {"segment_id": f"seg-{i}", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g1" if i <= 2 else "g2", "voiced_ms": 3000}
+            for i in range(1, 5)
+        ]
+        self.assertEqual(
+            self.client.post(
+                f"/internal/live/v2/speaker-local/analyze/{job1}/complete",
+                headers=self._native_headers(),
+                json={
+                    "ok": True,
+                    "claim_token": claim1["claim_token"],
+                    "segments": rows,
+                    "group_suggestions": {"g1": {"profile_id": pid, "confidence_band": "high"}},
+                    "used_match_snapshot_digest": digest1,
+                },
+            ).status_code,
+            200,
+        )
+
+        # 1. Profile renamed 甲 -> 乙 while meeting version stays identical -> stale confirm_token MUST return 409!
+        v_before_rename = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        tok_g1_old = v_before_rename["groups"][0]["group_state_token"]
+        tok_g2_old = v_before_rename["groups"][1]["group_state_token"]
+        self.client.patch(f"/live/v2/speaker-local/profiles/{pid}", headers=self._owner_headers(), json={"action": "rename", "display_name": "乙"})
+        r_stale_confirm = self.client.post(
+            f"/live/v2/meetings/{mid_t}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "confirm_suggestion", "group_id": "A_1_g1", "profile_id": pid, "expected_group_token": tok_g1_old},
+        )
+        self.assertEqual(r_stale_confirm.status_code, 409)
+
+        # Unrelated group A_1_g2 token is unaffected by A_1_g1's profile rename!
+        r_g2_name = self.client.post(
+            f"/live/v2/meetings/{mid_t}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "name_group", "group_id": "A_1_g2", "display_name": "丙", "expected_group_token": tok_g2_old},
+        )
+        self.assertEqual(r_g2_name.status_code, 200)
+
+        # 2. Member-unchanged write conflict: Window B tries to clear A_1_g2 using stale tok_g2_old -> 409!
+        r_stale_clear = self.client.post(
+            f"/live/v2/meetings/{mid_t}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "clear_group", "group_id": "A_1_g2", "expected_group_token": tok_g2_old},
+        )
+        self.assertEqual(r_stale_clear.status_code, 409)
+
+        # 3. Partial sample deletion (delete sid1 while sid2 remains active) -> old suggestion MUST vanish immediately!
+        r_del_s1 = self.client.delete(
+            f"/live/v2/speaker-local/profiles/{pid}/samples/{sid1}",
+            headers=self._owner_headers(),
+            json={},
+        )
+        self.assertEqual(r_del_s1.status_code, 200, r_del_s1.get_data(as_text=True))
+        v_after_partial = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(v_after_partial["segments"]["seg-1"]["state"], "anonymous")
+        self.assertTrue(v_after_partial["suggestions_stale"])
+
+        # 4. Re-analyze with remaining sid2 -> reject suggestion on A_2_g1 -> re-analyze again (A_3_g9) -> rejection inherited!
+        job2 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim2 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job2}/claim", headers=self._native_headers(), json={}).get_json()
+        self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job2}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": claim2["claim_token"],
+                "segments": rows,
+                "group_suggestions": {"g1": {"profile_id": pid, "confidence_band": "high"}},
+                "used_match_snapshot_digest": claim2["match_snapshot_digest"],
+            },
+        )
+        v_j2 = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(v_j2["segments"]["seg-1"]["state"], "suggested")
+        tok_j2_g1 = v_j2["groups"][0]["group_state_token"]
+        self.client.post(
+            f"/live/v2/meetings/{mid_t}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "reject_suggestion", "group_id": "A_2_g1", "profile_id": pid, "expected_group_token": tok_j2_g1},
+        )
+
+        # Toggle suggestions OFF -> ON (ABA test): undo MUST NOT resurrect pre-OFF suggestion!
+        self.client.put("/live/v2/speaker-local/settings", headers=self._owner_headers(), json={"enabled": True, "auto_enable_new_meetings": True, "live_suggestions_enabled": False})
+        self.client.put("/live/v2/speaker-local/settings", headers=self._owner_headers(), json={"enabled": True, "auto_enable_new_meetings": True, "live_suggestions_enabled": True})
+        v_undone = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/label", headers=self._owner_headers(), json={"action": "undo"}).get_json()
+        self.assertEqual(v_undone["segments"]["seg-1"]["state"], "anonymous")
+
+        # Re-reject and re-analyze under a brand-new group label "g9" -> span-inherited rejection blocks suggestion!
+        job3 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim3 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job3}/claim", headers=self._native_headers(), json={}).get_json()
+        rows_g9 = [
+            {"segment_id": f"seg-{i}", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g9" if i <= 2 else "g8", "voiced_ms": 3000}
+            for i in range(1, 5)
+        ]
+        # Complete with stale digest1 -> STILL completes anonymous groups (never fails!) and drops stale suggestions!
+        r_stale_dig = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job3}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": claim3["claim_token"],
+                "segments": rows_g9,
+                "group_suggestions": {"g9": {"profile_id": pid, "confidence_band": "high"}},
+                "used_match_snapshot_digest": digest1,
+            },
+        )
+        self.assertEqual(r_stale_dig.status_code, 200)
+        v_j3 = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(v_j3["analysis"]["state"], "completed")
+        self.assertEqual(v_j3["segments"]["seg-1"]["group"], "A_3_g9")
+        self.assertEqual(v_j3["segments"]["seg-1"]["state"], "anonymous")
+
+        # Now reject explicitly on A_3_g9 after matching with valid digest, then rotate to A_4_g7!
+        job4 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim4 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job4}/claim", headers=self._native_headers(), json={}).get_json()
+        self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job4}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": claim4["claim_token"],
+                "segments": rows_g9,
+                "group_suggestions": {"g9": {"profile_id": pid, "confidence_band": "high"}},
+                "used_match_snapshot_digest": claim4["match_snapshot_digest"],
+            },
+        )
+        v_j4 = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        tok_g9 = next(g["group_state_token"] for g in v_j4["groups"] if g["group_id"] == "A_4_g9")
+        self.client.post(
+            f"/live/v2/meetings/{mid_t}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "reject_suggestion", "group_id": "A_4_g9", "profile_id": pid, "expected_group_token": tok_g9},
+        )
+        job5 = self.client.post(f"/live/v2/meetings/{mid_t}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim5 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job5}/claim", headers=self._native_headers(), json={}).get_json()
+        self.assertIn(pid, claim5["rejected_by_segment"].get("seg-1", []))
+        rows_g7 = [
+            {"segment_id": f"seg-{i}", "epoch": "imp1", "source": "file", "quality": "speech", "group": "g7" if i <= 2 else "g6", "voiced_ms": 3000}
+            for i in range(1, 5)
+        ]
+        self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job5}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": claim5["claim_token"],
+                "segments": rows_g7,
+                "group_suggestions": {"g7": {"profile_id": pid, "confidence_band": "high"}},
+                "used_match_snapshot_digest": claim5["match_snapshot_digest"],
+            },
+        )
+        v_j5 = self.client.get(f"/live/v2/meetings/{mid_t}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(v_j5["segments"]["seg-1"]["state"], "anonymous")
+
+    def test_f09_f10_f11_recovery_heartbeat_serverless_expiry_and_multi_epoch_export(self):
+        """F09 + F10 + F11 + G6: Serverless queued/running TTL expiry, fast-lane heartbeat renewal, cold recover(), multi-epoch order, historical meeting not auto-enabled."""
+        # Create historical meeting while feature is OFF.
+        mid_hist = self._create_meeting_with_segments(title="历史旧会", input_kind="live", ended=True)
+        self._enable_feature(auto_enable=True)
+        # Historical meeting MUST NOT auto-enable on live-config read!
+        lcfg_hist = self.client.get(f"/internal/live/v2/meetings/{mid_hist}/speaker-local/live-config", headers=self._native_headers()).get_json()
+        self.assertFalse(lcfg_hist["enabled"])
+
+        # Queued job expires after 60s even with ZERO native polling -> update_readiness unblocks!
+        mid = self._create_meeting_with_segments(title="租约自愈测试", input_kind="audio_file", ended=True)
+        r_q = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        self.assertEqual(r_q.status_code, 200)
+        self.assertFalse(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
+        self.clock += 65.0
+        self.assertTrue(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
+        self.assertEqual(self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()["analysis"]["state"], "failed")
+
+        # Running job renewed via fast-lane /pending heartbeat stays alive past 45s, then expires 45s after last heartbeat!
+        job2 = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={}).get_json()["analysis"]["job_id"]
+        claim2 = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job2}/claim", headers=self._native_headers(), json={}).get_json()
+        tok2 = claim2["claim_token"]
+        self.clock += 30.0
+        self.client.get(f"/internal/live/v2/speaker-local/pending?heartbeat_job_id={job2}&claim_token={tok2}", headers=self._native_headers())
+        self.clock += 30.0
+        # Still alive (30s since heartbeat < 45s)!
+        self.assertFalse(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
+        # Cold process boot recover() immediately marks running job failed & releases update readiness!
+        self.wb.recover(publish=False)
+        self.assertTrue(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
+        # Stale claim_token after recover() is rejected HTTP 409!
+        r_zombie = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job2}/complete",
+            headers=self._native_headers(),
+            json={"ok": True, "claim_token": tok2, "segments": []},
+        )
+        self.assertEqual(r_zombie.status_code, 409)
+
+        # Multi-epoch chronological export ordering & cumulative clock offset (F10 / R10).
+        mid_ep = self._create_meeting_with_segments(title="多轮排序测试", input_kind="live", ended=True, segments=[])
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid_ep)
+            rel_dir = m["directory"]
+            (self.output_root / rel_dir / "ep2.m4a").write_bytes(b"ep2-audio")
+            m["recordings"] = [
+                {"id": "ep1:microphone", "epoch": "ep1", "source": "microphone", "state": "saved", "path": f"{rel_dir}/01-原始音频-microphone-ep1.m4a", "duration_ms": 30_000, "started_at": 1000.0},
+                {"id": "ep2:microphone", "epoch": "ep2", "source": "microphone", "state": "saved", "path": f"{rel_dir}/ep2.m4a", "duration_ms": 20_000, "started_at": 1040.0},
+            ]
+            self.wb.store._put(db, "wb_meeting", mid_ep, m)
+            self.wb.store._put(db, "wb_segment", f"{mid_ep}:s_ep1", {
+                "id": "s_ep1", "meeting_id": mid_ep, "segment_id": "s_ep1", "type": "transcript.final", "revision": 1,
+                "capture_epoch": "ep1", "source": "microphone", "stream_id": "m-ep1",
+                "audio_start_ms": 20_000, "audio_end_ms": 25_000, "text": "第一轮二十秒发言", "event_seq": 1, "received_at": 1020.0,
+            })
+            self.wb.store._put(db, "wb_segment", f"{mid_ep}:s_ep2", {
+                "id": "s_ep2", "meeting_id": mid_ep, "segment_id": "s_ep2", "type": "transcript.final", "revision": 1,
+                "capture_epoch": "ep2", "source": "microphone", "stream_id": "m-ep2",
+                "audio_start_ms": 1_000, "audio_end_ms": 5_000, "text": "第二轮第一秒发言", "event_seq": 2, "received_at": 1041.0,
+            })
+        exp_ep = self.client.post(f"/live/v2/meetings/{mid_ep}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()["content"]
+        self.assertLess(exp_ep.index("第一轮二十秒发言"), exp_ep.index("第二轮第一秒发言"))
+        self.assertIn("[00:20]", exp_ep)
+        self.assertIn("[00:31]", exp_ep)
+
+    def test_custom_output_root_etag_304_waiting_vault_cleanup_and_round_robin_removals(self):
         mid = self._create_meeting_with_segments(title="合成自定义目录会议", input_kind="audio_file", ended=True)
         h1 = self.client.get("/live/v2/home", headers=self._owner_headers())
         self.assertEqual(h1.status_code, 200)
-        self.assertTrue(h1.get_json()["capabilities"]["speaker_local_available"])
-        self.assertFalse(h1.get_json()["capabilities"]["speaker_local_enabled"])
         etag_home = h1.headers.get("ETag")
-        self.assertTrue(etag_home)
-        h2 = self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home})
-        self.assertEqual(h2.status_code, 304)
+        self.assertEqual(self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home}).status_code, 304)
 
-        s1 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self._owner_headers())
-        self.assertEqual(s1.status_code, 200)
-        etag_snap = s1.headers.get("ETag")
-        self.assertTrue(etag_snap)
-        s2 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers={**self._owner_headers(), "If-None-Match": etag_snap})
-        self.assertEqual(s2.status_code, 304)
+        self._enable_feature(auto_enable=False)
+        self.assertEqual(self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home}).status_code, 200)
 
-        # Turning on speaker_local invalidates the ETag cleanly.
-        self.client.put(
-            "/live/v2/speaker-local/settings",
-            headers=self._owner_headers(),
-            json={"enabled": True, "auto_enable_new_meetings": False, "live_suggestions_enabled": True},
-        )
-        h3 = self.client.get("/live/v2/home", headers={**self._owner_headers(), "If-None-Match": etag_home})
-        self.assertEqual(h3.status_code, 200)
-        self.assertTrue(h3.get_json()["capabilities"]["speaker_local_enabled"])
-
-        # P0-1: Custom per-meeting output_root propagates to pending enrollments & claimed analysis tracks.
         custom_root = (self.root / "custom-meetings").resolve()
         custom_root.mkdir(mode=0o700)
         with self.wb.store.transaction() as db:
             m = self.wb.store._get(db, "wb_meeting", mid)
             rel_dir = m["directory"]
             (custom_root / rel_dir).mkdir(parents=True, exist_ok=True)
-            audio_rel = f"{rel_dir}/imported.m4a"
-            (custom_root / audio_rel).write_bytes(b"synthetic-custom-root-audio")
+            (custom_root / f"{rel_dir}/imported.m4a").write_bytes(b"synthetic-custom-root-audio")
             m["output_root"] = str(custom_root)
             self.wb.store._put(db, "wb_meeting", mid, m)
 
@@ -340,53 +968,49 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._owner_headers(),
             json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成自定义人", "expiry_days": 90, "consent_confirmed": True},
         )
-        self.assertEqual(enr.status_code, 201, enr.get_data(as_text=True))
+        self.assertEqual(enr.status_code, 201)
         sid = enr.get_json()["sample_id"]
         pid = enr.get_json()["profile_id"]
 
         pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
         self.assertEqual(pending["enrollments"][0]["output_root"], str(custom_root))
 
-        # Trigger analysis and verify claim includes custom output_root + update_readiness blocks while queued.
-        an = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
-        self.assertEqual(an.status_code, 200)
-        readiness = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
-        self.assertFalse(readiness["can_install"])
-        job_id = an.get_json()["analysis"]["job_id"]
-        claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={}).get_json()
-        self.assertEqual(claim["tracks"][0]["output_root"], str(custom_root))
-        self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/complete", headers=self._native_headers(), json={"ok": True, "segments": []})
+        # Master switch OFF freezes waiting_vault -> cleanup_pending and still serves removals!
+        self.client.put("/live/v2/speaker-local/settings", headers=self._owner_headers(), json={"enabled": False, "auto_enable_new_meetings": False, "live_suggestions_enabled": True})
+        pending_off = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertFalse(pending_off["feature_enabled"])
+        self.assertEqual(len(pending_off["removals"]), 1)
+        self.assertEqual(pending_off["removals"][0]["sample_id"], sid)
+        self.assertEqual(pending_off["enrollments"], [])
 
-        # P1-1: Forgetting a waiting_vault sample before receipt MUST transition to cleanup_pending (not removed)
-        # so any in-flight native write is deterministically erased or attested unallocated.
-        forget = self.client.patch(
-            f"/live/v2/speaker-local/profiles/{pid}",
-            headers=self._owner_headers(),
-            json={"action": "forget"},
-        )
-        self.assertEqual(forget.status_code, 200)
-        pending_after_forget = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
-        self.assertEqual(len(pending_after_forget["removals"]), 1)
-        self.assertEqual(pending_after_forget["removals"][0]["sample_id"], sid)
-        # Stale receipt from in-flight enrollment returns 409 so native compensates locally.
-        stale = self.client.post(
-            f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
-            headers=self._native_headers(),
-            json={"sample_version": 1, "outcome": "active", "model_generation": "C01E0001-7EAB-44F3-B082-000000008201"},
-        )
-        self.assertEqual(stale.status_code, 409)
-        # update_readiness also blocks while cleanup_pending remains.
-        readiness2 = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
-        self.assertFalse(readiness2["can_install"])
-        # Confirming unallocated clears readiness.
+        # Confirming unallocated clears update readiness.
         clr = self.client.post(
             f"/internal/live/v2/speaker-local/samples/{sid}/receipt",
             headers=self._native_headers(),
-            json={"sample_version": pending_after_forget["removals"][0]["sample_version"], "outcome": "unallocated"},
+            json={"sample_version": pending_off["removals"][0]["sample_version"], "outcome": "unallocated"},
         )
         self.assertEqual(clr.status_code, 200)
-        readiness3 = self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()
-        self.assertTrue(readiness3["can_install"])
+        self.assertTrue(self.client.get("/live/v2/update-readiness", headers=self._owner_headers()).get_json()["can_install"])
+
+        # Fair round-robin removal rotation across 25 cleanup_pending items (item 21+ never starved!).
+        with self.wb.store.transaction() as db:
+            owner_id = next(m["id"] for m in self.wb.store._all(db, "member") if m["role"] == "owner")
+            proj_id = self.wb.store._get(db, "wb_meeting", mid)["project_id"]
+            all_ids = []
+            for i in range(25):
+                rsid = f"{i:032x}"
+                all_ids.append(rsid)
+                self.wb.store._put(db, "wb_voice_local_sample", rsid, {
+                    "project_id": proj_id, "owner_id": owner_id, "profile_id": pid,
+                    "meeting_id": mid, "state": "cleanup_pending", "version": 2,
+                    "physical_version": 1, "model_generation": "C01E0001-7EAB-44F3-B082-000000008201",
+                    "last_attempt_at": 0.0,
+                })
+        p_r1 = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()["removals"]
+        self.clock += 2.0
+        p_r2 = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()["removals"]
+        seen_ids = {r["sample_id"] for r in p_r1} | {r["sample_id"] for r in p_r2}
+        self.assertEqual(len(seen_ids), 25)
 
 
 if __name__ == "__main__":

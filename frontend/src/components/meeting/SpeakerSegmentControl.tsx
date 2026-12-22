@@ -1,9 +1,10 @@
 import { useState } from 'react'
 import {
+  AudioLines,
   Check,
+  Clock,
   Fingerprint,
   GitMerge,
-  Sparkles,
   User,
   UserCheck,
   Users,
@@ -24,11 +25,18 @@ export interface SpeakerLabelPayload {
     | 'merge_groups'
     | 'confirm_suggestion'
     | 'reject_suggestion'
+    | 'confirm_legacy_group'
+    | 'clear_legacy_group'
+    | 'confirm_legacy_segment'
+    | 'clear_legacy_segment'
   group_id?: string
   target_group_id?: string
   segment_id?: string
   display_name?: string
   profile_id?: string
+  expected_group_token?: string
+  expected_target_group_token?: string
+  expected_segment_token?: string
 }
 
 export interface SpeakerEnrollPayload {
@@ -61,6 +69,9 @@ export function SpeakerSegmentBadge({
   onToggleOpen,
   onConfirmSuggestion,
   onRejectSuggestion,
+  onConfirmTentative,
+  onConfirmLegacy,
+  onClearLegacy,
 }: {
   info: SpeakerLocalSegmentInfo | undefined
   isOpen: boolean
@@ -68,6 +79,9 @@ export function SpeakerSegmentBadge({
   onToggleOpen: () => void
   onConfirmSuggestion: () => void
   onRejectSuggestion: () => void
+  onConfirmTentative?: () => void
+  onConfirmLegacy?: () => void
+  onClearLegacy?: () => void
 }) {
   const state = info?.state ?? 'unresolved'
   const groupNum = info?.group_number
@@ -89,6 +103,91 @@ export function SpeakerSegmentBadge({
     )
   }
 
+  if (state === 'tentative_group' && info?.tentative_display_name && info.group) {
+    return (
+      <span className="inline-flex items-center gap-1">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleOpen()
+          }}
+          aria-expanded={isOpen}
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
+          title="同组新增发言，未确认前不写入实名阅读稿"
+        >
+          <Clock className="w-3 h-3 shrink-0" strokeWidth={1.8} />
+          <span>同组待核对：{info.tentative_display_name}</span>
+        </button>
+        {onConfirmTentative && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`确认同组新增为${info.tentative_display_name}`}
+            title={`确认本组当前全部成员为「${info.tentative_display_name}」`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onConfirmTentative()
+            }}
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+          >
+            <Check className="w-3 h-3" strokeWidth={2.1} />
+          </button>
+        )}
+      </span>
+    )
+  }
+
+  if (state === 'legacy_review' && info?.legacy_review_name) {
+    return (
+      <span className="inline-flex items-center gap-1">
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleOpen()
+          }}
+          aria-expanded={isOpen}
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
+          title="旧版本迁移的历史标注，需人工复核确认后才会进入实名阅读稿"
+        >
+          <Clock className="w-3 h-3 shrink-0" strokeWidth={1.8} />
+          <span>历史待复核：{info.legacy_review_name}</span>
+        </button>
+        {onConfirmLegacy && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`确认历史标注${info.legacy_review_name}`}
+            title={`确认历史标注为「${info.legacy_review_name}」`}
+            onClick={(e) => {
+              e.stopPropagation()
+              onConfirmLegacy()
+            }}
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+          >
+            <Check className="w-3 h-3" strokeWidth={2.1} />
+          </button>
+        )}
+        {onClearLegacy && (
+          <button
+            type="button"
+            disabled={busy}
+            aria-label={`忽略历史标注${info.legacy_review_name}`}
+            title="忽略此历史标注（保持匿名）"
+            onClick={(e) => {
+              e.stopPropagation()
+              onClearLegacy()
+            }}
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition cursor-pointer"
+          >
+            <X className="w-3 h-3" strokeWidth={2.1} />
+          </button>
+        )}
+      </span>
+    )
+  }
+
   if (state === 'suggested' && info?.suggested_name && info.group) {
     return (
       <span className="inline-flex items-center gap-1">
@@ -102,7 +201,7 @@ export function SpeakerSegmentBadge({
           className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
           title="本机声纹建议，需人工确认后才会成为正式称呼"
         >
-          <Sparkles className="w-3 h-3 shrink-0" strokeWidth={1.8} />
+          <AudioLines className="w-3 h-3 shrink-0" strokeWidth={1.8} />
           <span>建议：{info.suggested_name}</span>
         </button>
         <button
@@ -181,11 +280,20 @@ export function SpeakerSegmentPopover({
   onApplyLabel,
   onEnrollVoiceprint,
 }: Omit<SpeakerSegmentControlProps, 'isOpen' | 'onToggleOpen'>) {
-  const initialName = info?.display_name || info?.suggested_name || ''
+  const initialName =
+    info?.display_name ||
+    info?.tentative_display_name ||
+    info?.legacy_review_name ||
+    info?.suggested_name ||
+    ''
   const [panelTab, setPanelTab] = useState<'label' | 'enroll'>('label')
   const [nameInput, setNameInput] = useState(initialName)
   const [selectedProfileId, setSelectedProfileId] = useState<string>(
-    info?.profile_id || info?.suggested_profile_id || '',
+    info?.profile_id ||
+      info?.tentative_profile_id ||
+      info?.legacy_review_profile_id ||
+      info?.suggested_profile_id ||
+      '',
   )
   const [scope, setScope] = useState<'group' | 'segment'>(info?.group ? 'group' : 'segment')
   const [mergeTarget, setMergeTarget] = useState('')
@@ -198,10 +306,17 @@ export function SpeakerSegmentPopover({
   )
   const [expiryDays, setExpiryDays] = useState<30 | 90 | 180 | 365>(180)
   const [consentChecked, setConsentChecked] = useState(false)
+  const [alsoLabelOnEnroll, setAlsoLabelOnEnroll] = useState(false)
+  const [enrolledAwaitingLabelRetry, setEnrolledAwaitingLabelRetry] = useState<{
+    displayName: string
+    profileId?: string
+  } | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
 
   const currentGroup = info?.group ? groups.find((g) => g.group_id === info.group) : undefined
+  const groupToken = currentGroup?.group_state_token ?? info?.group_state_token
+  const segmentToken = info?.segment_state_token
   const otherGroups = info?.group ? groups.filter((g) => g.group_id !== info.group) : []
   const activeProfiles = profiles.filter((p) => p.state !== 'forgotten')
 
@@ -217,12 +332,15 @@ export function SpeakerSegmentPopover({
           group_id: info.group,
           display_name: clean,
           ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
+          ...(groupToken ? { expected_group_token: groupToken } : {}),
         })
       } else {
         await onApplyLabel({
           action: 'name_segment',
           segment_id: segmentId,
           display_name: clean,
+          ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
+          ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
         })
       }
       onClose()
@@ -239,9 +357,17 @@ export function SpeakerSegmentPopover({
     setError('')
     try {
       if (scope === 'group' && info?.group) {
-        await onApplyLabel({ action: 'clear_group', group_id: info.group })
+        await onApplyLabel({
+          action: 'clear_group',
+          group_id: info.group,
+          ...(groupToken ? { expected_group_token: groupToken } : {}),
+        })
       } else {
-        await onApplyLabel({ action: 'clear_segment', segment_id: segmentId })
+        await onApplyLabel({
+          action: 'clear_segment',
+          segment_id: segmentId,
+          ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
+        })
       }
       onClose()
     } catch (err) {
@@ -253,6 +379,7 @@ export function SpeakerSegmentPopover({
 
   const handleMerge = async () => {
     if (!info?.group || !mergeTarget || busy) return
+    const targetGroup = groups.find((g) => g.group_id === mergeTarget)
     setBusy(true)
     setError('')
     try {
@@ -260,10 +387,52 @@ export function SpeakerSegmentPopover({
         action: 'merge_groups',
         group_id: info.group,
         target_group_id: mergeTarget,
+        ...(groupToken ? { expected_group_token: groupToken } : {}),
+        ...(targetGroup?.group_state_token
+          ? { expected_target_group_token: targetGroup.group_state_token }
+          : {}),
       })
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '合并声音组失败')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const runEnrollFollowupLabel = async (displayName: string, profileId?: string) => {
+    if (info?.group && groupToken) {
+      await onApplyLabel({
+        action: 'name_group',
+        group_id: info.group,
+        display_name: displayName,
+        ...(profileId ? { profile_id: profileId } : {}),
+        expected_group_token: groupToken,
+      })
+    } else {
+      await onApplyLabel({
+        action: 'name_segment',
+        segment_id: segmentId,
+        display_name: displayName,
+        ...(profileId ? { profile_id: profileId } : {}),
+        ...(segmentToken ? { expected_segment_token: segmentToken } : {}),
+      })
+    }
+  }
+
+  const handleRetryLabelAfterEnroll = async () => {
+    if (!enrolledAwaitingLabelRetry || busy) return
+    setBusy(true)
+    setError('')
+    try {
+      await runEnrollFollowupLabel(
+        enrolledAwaitingLabelRetry.displayName,
+        enrolledAwaitingLabelRetry.profileId,
+      )
+      setEnrolledAwaitingLabelRetry(null)
+      onClose()
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '重试标注失败，请确认最新范围后再试')
     } finally {
       setBusy(false)
     }
@@ -279,6 +448,11 @@ export function SpeakerSegmentPopover({
       setError('请选择要补充声纹的已有档案')
       return
     }
+    const targetName =
+      enrollMode === 'existing'
+        ? activeProfiles.find((p) => p.profile_id === enrollProfileId)?.display_name || enrollName.trim()
+        : enrollName.trim()
+    const targetProfileId = enrollMode === 'existing' ? enrollProfileId : undefined
     setBusy(true)
     setError('')
     try {
@@ -291,6 +465,19 @@ export function SpeakerSegmentPopover({
         expiry_days: expiryDays,
         consent_confirmed: true,
       })
+      if (alsoLabelOnEnroll && targetName) {
+        try {
+          await runEnrollFollowupLabel(targetName, targetProfileId)
+        } catch (labelErr) {
+          setEnrolledAwaitingLabelRetry({ displayName: targetName, profileId: targetProfileId })
+          setError(
+            `声纹已提交保存，但同步标注本场失败（${
+              labelErr instanceof Error ? labelErr.message : '分组已更新'
+            }）；可点击下方按钮单独重试标注。`,
+          )
+          return
+        }
+      }
       onClose()
     } catch (err) {
       setError(err instanceof Error ? err.message : '登记本机声纹失败')
@@ -462,7 +649,7 @@ export function SpeakerSegmentPopover({
             </div>
           )}
 
-          {info?.state === 'confirmed' && (
+          {(info?.state === 'confirmed' || info?.state === 'tentative_group') && (
             <div className="pt-1 flex justify-end">
               <button
                 type="button"
@@ -576,6 +763,18 @@ export function SpeakerSegmentPopover({
                 </span>
               </label>
 
+              <label className="flex items-start gap-2 text-[12px] text-[var(--muted)] dark:text-slate-300/85 cursor-pointer select-none leading-relaxed">
+                <input
+                  type="checkbox"
+                  className="mac-checkbox mt-0.5 shrink-0"
+                  checked={alsoLabelOnEnroll}
+                  onChange={(e) => setAlsoLabelOnEnroll(e.target.checked)}
+                />
+                <span>
+                  同时将本场{info?.group ? `该组（${currentGroup?.segment_count ?? 1} 句）` : '该句'}标注为此称呼（默认仅建档不改名）
+                </span>
+              </label>
+
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
@@ -584,20 +783,31 @@ export function SpeakerSegmentPopover({
                 >
                   取消
                 </button>
-                <button
-                  type="button"
-                  disabled={
-                    busy ||
-                    !consentChecked ||
-                    (enrollMode === 'new' && !enrollName.trim()) ||
-                    (enrollMode === 'existing' && !enrollProfileId)
-                  }
-                  onClick={() => void handleEnroll()}
-                  className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
-                >
-                  <Fingerprint className="w-3.5 h-3.5" />
-                  <span>{busy ? '提交中…' : '保存本机声纹'}</span>
-                </button>
+                {enrolledAwaitingLabelRetry ? (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => void handleRetryLabelAfterEnroll()}
+                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+                  >
+                    <span>{busy ? '重试中…' : '重试标注本场'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      busy ||
+                      !consentChecked ||
+                      (enrollMode === 'new' && !enrollName.trim()) ||
+                      (enrollMode === 'existing' && !enrollProfileId)
+                    }
+                    onClick={() => void handleEnroll()}
+                    className="mac-btn-primary !h-[30px] !px-3 text-[12px]"
+                  >
+                    <Fingerprint className="w-3.5 h-3.5" />
+                    <span>{busy ? '提交中…' : '保存本机声纹'}</span>
+                  </button>
+                )}
               </div>
             </>
           )}

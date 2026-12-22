@@ -49,6 +49,8 @@ export type NativeAction =
   | 'cancelSpeakerModelsDownload'
   | 'removeSpeakerModels'
   | 'wakeSpeakerLocal'
+  | 'syncLiveSpeakerSession'
+  | 'saveMarkdown'
   | 'openConfiguration'
   | 'chooseOutputDirectory'
   | 'openOutput'
@@ -65,6 +67,10 @@ export interface NativeCommandPayload {
   testId?: string
   segmentId?: string
   revision?: number
+  requestId?: string
+  filename?: string
+  content?: string
+  enabled?: boolean
 }
 
 const STANDARD_KEYS = new Set([
@@ -80,6 +86,8 @@ const STANDARD_KEYS = new Set([
 
 const PLAY_SOURCE_KEYS = new Set(['action', 'meetingId', 'segmentId', 'revision'])
 const DELETED_ORIGINAL_KEYS = new Set(['action', 'meetingId'])
+const SAVE_MARKDOWN_KEYS = new Set(['action', 'requestId', 'meetingId', 'filename', 'content'])
+const SYNC_SPEAKER_KEYS = new Set(['action', 'meetingId', 'enabled'])
 
 declare global {
   interface Window {
@@ -108,7 +116,9 @@ export function isNativeAvailable(): boolean {
 
 export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
   const allowed = payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
-    : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS : STANDARD_KEYS
+    : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS
+      : payload.action === 'saveMarkdown' ? SAVE_MARKDOWN_KEYS
+        : payload.action === 'syncLiveSpeakerSession' ? SYNC_SPEAKER_KEYS : STANDARD_KEYS
   const cleaned: Record<string, unknown> = {}
   for (const [k, v] of Object.entries(payload)) {
     if (v === undefined || v === null) continue
@@ -161,4 +171,77 @@ export function downloadMarkdownFile(filename: string, content: string): void {
     URL.revokeObjectURL(url)
     link.remove()
   }, 1500)
+}
+
+export interface MarkdownExportReceipt {
+  status: 'saved' | 'cancelled' | 'failed' | 'browser_download'
+  meetingId?: string
+  error?: string
+}
+
+let markdownReqSeq = 0
+
+export function saveMarkdownFileWithReceipt(
+  meetingId: string,
+  filename: string,
+  content: string,
+  timeoutMs = 120_000,
+): Promise<MarkdownExportReceipt> {
+  const safeName = filename.endsWith('.md') ? filename : `${filename}.md`
+  if (!isNativeAvailable()) {
+    downloadMarkdownFile(safeName, content)
+    return Promise.resolve({ status: 'browser_download', meetingId })
+  }
+  markdownReqSeq += 1
+  const requestId = `md-${Date.now()}-${markdownReqSeq}`
+  return new Promise<MarkdownExportReceipt>((resolve) => {
+    let settled = false
+    const cleanup = () => {
+      window.removeEventListener('zsjh-markdown-export-result', onResult as EventListener)
+      window.clearTimeout(timer)
+    }
+    const finish = (receipt: MarkdownExportReceipt) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve(receipt)
+    }
+    const onResult = (evt: Event) => {
+      const detail = (evt as CustomEvent<{
+        requestId?: string
+        meetingId?: string
+        status?: 'saved' | 'cancelled' | 'failed'
+        error?: string
+      }>).detail
+      if (!detail || detail.requestId !== requestId) return
+      finish({
+        status: detail.status ?? 'failed',
+        meetingId: detail.meetingId ?? meetingId,
+        error: detail.error,
+      })
+    }
+    const timer = window.setTimeout(() => {
+      finish({ status: 'failed', meetingId, error: '保存文件超时，请重试。' })
+    }, timeoutMs)
+    window.addEventListener('zsjh-markdown-export-result', onResult as EventListener)
+    try {
+      const sent = postNative({
+        action: 'saveMarkdown',
+        requestId,
+        meetingId,
+        filename: safeName,
+        content,
+      })
+      if (!sent) {
+        downloadMarkdownFile(safeName, content)
+        finish({ status: 'browser_download', meetingId })
+      }
+    } catch (err) {
+      finish({
+        status: 'failed',
+        meetingId,
+        error: err instanceof Error ? err.message : '发起原生保存失败',
+      })
+    }
+  })
 }

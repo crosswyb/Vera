@@ -28,6 +28,7 @@ actor SpeakerLocalCoordinator {
     private let localSpeakerToken: String
     private let useLoginKeychainUnlock: Bool
     private let onMeetingUpdated: @Sendable (String) -> Void
+    private let onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)?
     private let session: URLSession
 
     private var rootIdentity: SpeakerFileIdentity?
@@ -35,11 +36,82 @@ actor SpeakerLocalCoordinator {
     private var wakeContinuation: CheckedContinuation<Void, Never>?
     private var wakePending = false
     private var sampleAttempts: [String: Int] = [:]
+    private var sampleNextRetryAt: [String: ContinuousClock.Instant] = [:]
     private var removalAttempts: [String: Int] = [:]
+    private var removalNextRetryAt: [String: ContinuousClock.Instant] = [:]
 
     private enum CoordinatorHTTPFailure: Error {
-        case conflictOrNotFound
+        case conflictOrNotFound(Int)
+        case httpStatus(Int)
         case unavailable
+    }
+
+    private enum WorkerInvocationError: Error {
+        case workerFailed(exitCode: Int32, errorCode: String?)
+        case timeout
+        case cancelled
+        case unavailable
+    }
+
+    private final class ActiveWorkerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var proc: Process?
+        private var terminatedByCancel = false
+
+        func set(_ process: Process) {
+            lock.lock()
+            proc = process
+            terminatedByCancel = false
+            lock.unlock()
+        }
+
+        func clear(_ process: Process) {
+            lock.lock()
+            if proc === process {
+                proc = nil
+            }
+            lock.unlock()
+        }
+
+        func terminateIfRunning() {
+            lock.lock()
+            terminatedByCancel = true
+            let p = proc
+            lock.unlock()
+            if let p, p.isRunning {
+                p.terminate()
+            }
+        }
+
+        var wasCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return terminatedByCancel
+        }
+    }
+
+    private enum LiveSessionState: String {
+        case inactive
+        case starting
+        case running
+        case degraded
+    }
+
+    private struct PendingLiveSegment {
+        let meetingID: String
+        let epoch: String
+        let sessionID: String
+        let source: AudioSourceKind
+        let segmentID: String
+        let startMS: Int
+        let endMS: Int
+        let revision: Int
+    }
+
+    private struct InFlightLiveMeta {
+        let startMS: Int
+        let endMS: Int
+        let revision: Int
     }
 
     private final class LiveTrackWorker {
@@ -59,11 +131,26 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private var activeAnalysisTask: Task<Void, Never>?
+    private var activeAnalysisJobID: String?
+    private var activeAnalysisClaimToken: String?
+    private var activeAnalysisMeetingID: String?
+    private var activeAnalysisCancelled = false
+    private let activeWorkerBox = ActiveWorkerBox()
+
     private var liveMeetingID: String?
     private var liveEpoch: String?
+    private var liveSessionID: String?
+    private var liveSessionState: LiveSessionState = .inactive
     private var liveWorkers: [AudioSourceKind: LiveTrackWorker] = [:]
     private var liveTemplatesCache: [String: [[Float]]] = [:]
+    private var liveTemplatesComplete = false
+    private var liveMatchSnapshotDigest: String?
     private var liveSuggestionsAllowed = false
+    private var pendingLiveSegments: [PendingLiveSegment] = []
+    private var classifiedLiveKeys: [String] = []
+    private var classifiedLiveKeySet: Set<String> = []
+    private var inFlightLiveMeta: [String: InFlightLiveMeta] = [:]
 
     private static func canonicalRealPath(_ url: URL) -> URL {
         if let resolved = Darwin.realpath(url.path, nil) {
@@ -85,7 +172,8 @@ actor SpeakerLocalCoordinator {
         agentToken: String,
         localSpeakerToken: String,
         useLoginKeychainUnlock: Bool,
-        onMeetingUpdated: @escaping @Sendable (String) -> Void
+        onMeetingUpdated: @escaping @Sendable (String) -> Void,
+        onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)? = nil
     ) {
         self.vaultRoot = Self.canonicalRealPath(vaultRoot)
         self.outputRoot = outputRoot
@@ -94,6 +182,7 @@ actor SpeakerLocalCoordinator {
         self.localSpeakerToken = localSpeakerToken
         self.useLoginKeychainUnlock = useLoginKeychainUnlock
         self.onMeetingUpdated = onMeetingUpdated
+        self.onLiveSessionRevoked = onLiveSessionRevoked
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 15
         cfg.timeoutIntervalForResource = 30
@@ -403,10 +492,12 @@ actor SpeakerLocalCoordinator {
             throw CoordinatorHTTPFailure.unavailable
         }
         if http.statusCode == 404 || http.statusCode == 409 {
-            throw CoordinatorHTTPFailure.conflictOrNotFound
+            throw CoordinatorHTTPFailure.conflictOrNotFound(http.statusCode)
         }
-        guard (200...299).contains(http.statusCode),
-              let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        guard (200...299).contains(http.statusCode) else {
+            throw CoordinatorHTTPFailure.httpStatus(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CoordinatorHTTPFailure.unavailable
         }
         return json
@@ -459,11 +550,15 @@ actor SpeakerLocalCoordinator {
         return erasure == .removed ? "removed" : "unallocated"
     }
 
-    private func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> [String: [[Float]]] {
-        guard !activeSamples.isEmpty else { return [:] }
+    /// Full-vault integrity loader (G4): requires 100% of authorized activeSamples to decrypt cleanly
+    /// into 256 finite non-zero-norm floats. If ANY sample fails, returns complete=false so matching
+    /// pauses for this batch instead of running against a partial competitor set.
+    private func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
+        guard !activeSamples.isEmpty else { return ([:], true) }
         guard let scope = try? vaultScope(project: projectID, owner: ownerID),
-              let keys = try? vaultKeys(scope: scope, create: false) else { return [:] }
+              let keys = try? vaultKeys(scope: scope, create: false) else { return ([:], false) }
         var refs: [(profileID: String, ref: SpeakerSampleVersion)] = []
+        refs.reserveCapacity(activeSamples.count)
         for row in activeSamples {
             guard let pid = row["profile_id"] as? String,
                   let sid = row["sample_id"] as? String,
@@ -471,35 +566,43 @@ actor SpeakerLocalCoordinator {
                   let genStr = row["model_generation"] as? String,
                   let gen = UUID(uuidString: genStr),
                   let pUUID = try? Self.opaqueUUID(pid),
-                  let sUUID = try? Self.opaqueUUID(sid) else { continue }
+                  let sUUID = try? Self.opaqueUUID(sid) else {
+                return ([:], false)
+            }
             refs.append((pid, SpeakerSampleVersion(scope: scope, profile: pUUID, source: sUUID, modelGeneration: gen, version: ver)))
         }
         let allowedRefs = refs.map(\.ref)
-        guard !allowedRefs.isEmpty,
+        guard allowedRefs.count == activeSamples.count,
               let vault = try? SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
                                             ownerSessionActive: { !Task.isCancelled },
                                             mayUse: { ref, op in op == .read && allowedRefs.contains(ref) }) else {
-            return [:]
+            return ([:], false)
         }
         var result: [String: [[Float]]] = [:]
+        var loadedCount = 0
         for entry in refs {
             guard let data = try? vault.read(entry.ref),
-                  data.count == 256 * MemoryLayout<Float>.size else { continue }
+                  data.count == 256 * MemoryLayout<Float>.size else {
+                return ([:], false)
+            }
             let vec = data.withUnsafeBytes { raw in
                 (0..<256).map { raw.loadUnaligned(fromByteOffset: $0 * MemoryLayout<Float>.size, as: Float.self) }
             }
-            if vec.allSatisfy({ $0.isFinite }) {
-                result[entry.profileID, default: []].append(vec)
-            }
+            guard vec.allSatisfy({ $0.isFinite }) else { return ([:], false) }
+            let norm = sqrt(vec.reduce(0.0) { $0 + Double($1) * Double($1) })
+            guard norm.isFinite && norm > 1e-6 else { return ([:], false) }
+            result[entry.profileID, default: []].append(vec)
+            loadedCount += 1
         }
-        return result
+        guard loadedCount == activeSamples.count else { return ([:], false) }
+        return (result, true)
     }
 
     // MARK: - Subprocess Invocation (Offline Embed & Analyze)
 
-    private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double = 300) async throws -> [String: Any] {
+    private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double = 300, trackBox: ActiveWorkerBox? = nil) async throws -> [String: Any] {
         guard let workerURL = resolveSpeakerWorkerURL() else {
-            throw SpeakerVaultError.unavailable
+            throw WorkerInvocationError.unavailable
         }
         let inputBytes = try JSONSerialization.data(withJSONObject: payload)
         return try await withCheckedThrowingContinuation { continuation in
@@ -512,29 +615,49 @@ actor SpeakerLocalCoordinator {
                 proc.standardInput = stdinPipe
                 proc.standardOutput = stdoutPipe
                 proc.standardError = FileHandle.nullDevice
+                let timedOutLock = NSLock()
+                var didTimeout = false
                 let timer = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
                 timer.schedule(deadline: .now() + timeoutSeconds)
                 timer.setEventHandler {
+                    timedOutLock.lock()
+                    didTimeout = true
+                    timedOutLock.unlock()
                     if proc.isRunning { proc.terminate() }
                 }
                 timer.resume()
-                defer { timer.cancel() }
+                defer {
+                    timer.cancel()
+                    trackBox?.clear(proc)
+                }
                 do {
                     try proc.run()
+                    trackBox?.set(proc)
                     try stdinPipe.fileHandleForWriting.write(contentsOf: inputBytes)
                     try stdinPipe.fileHandleForWriting.close()
                     let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
                     proc.waitUntilExit()
-                    guard proc.terminationStatus == 0,
-                          let obj = try JSONSerialization.jsonObject(with: outData) as? [String: Any],
-                          obj["ok"] as? Bool == true else {
-                        continuation.resume(throwing: SpeakerVaultError.unavailable)
+                    timedOutLock.lock()
+                    let timedOut = didTimeout
+                    timedOutLock.unlock()
+                    if trackBox?.wasCancelled == true {
+                        continuation.resume(throwing: WorkerInvocationError.cancelled)
+                        return
+                    }
+                    if timedOut {
+                        continuation.resume(throwing: WorkerInvocationError.timeout)
+                        return
+                    }
+                    let obj = (try? JSONSerialization.jsonObject(with: outData)) as? [String: Any]
+                    guard proc.terminationStatus == 0, let obj, obj["ok"] as? Bool == true else {
+                        let errCode = obj?["error"] as? String
+                        continuation.resume(throwing: WorkerInvocationError.workerFailed(exitCode: proc.terminationStatus, errorCode: errCode))
                         return
                     }
                     continuation.resume(returning: obj)
                 } catch {
                     if proc.isRunning { proc.terminate() }
-                    continuation.resume(throwing: error)
+                    continuation.resume(throwing: WorkerInvocationError.unavailable)
                 }
             }
         }
@@ -582,12 +705,68 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private func cancelActiveAnalysis() {
+        activeAnalysisCancelled = true
+        activeWorkerBox.terminateIfRunning()
+    }
+
     private func tick() async throws {
-        let queue = try await apiJSON("/internal/live/v2/speaker-local/pending")
+        var pendingPath = "/internal/live/v2/speaker-local/pending"
+        if let jid = activeAnalysisJobID, let tok = activeAnalysisClaimToken, !activeAnalysisCancelled {
+            pendingPath += "?heartbeat_job_id=\(jid)&claim_token=\(tok)"
+        }
+        let queue = try await apiJSON(pendingPath)
         guard let projectID = queue["project_id"] as? String,
               let ownerID = queue["owner_id"] as? String else { return }
 
-        // 1. Always process vault removals first (no model or key required).
+        let featureEnabled = queue["feature_enabled"] as? Bool ?? false
+        let serverActiveJobID = queue["active_analysis_job_id"] as? String
+        let activeLiveSessions = queue["active_live_sessions"] as? [String: [String: Any]] ?? [:]
+
+        // Fast-lane revocation (<2s worker kill on global disable, meeting disable, or deletion).
+        if !featureEnabled {
+            if let mid = liveMeetingID, let ep = liveEpoch {
+                let sid = liveSessionID
+                stopLiveSession()
+                onLiveSessionRevoked?(mid, ep, sid)
+            }
+            if activeAnalysisJobID != nil {
+                cancelActiveAnalysis()
+            }
+            liveTemplatesCache = [:]
+            liveTemplatesComplete = false
+            liveMatchSnapshotDigest = nil
+            liveSuggestionsAllowed = false
+        } else {
+            if let localJob = activeAnalysisJobID, serverActiveJobID != localJob {
+                cancelActiveAnalysis()
+            }
+            if let mid = liveMeetingID, let ep = liveEpoch, liveSessionState == .running {
+                if let sessInfo = activeLiveSessions[mid],
+                   sessInfo["session_id"] as? String == liveSessionID {
+                    let serverDigest = sessInfo["match_snapshot_digest"] as? String
+                    let serverMatch = sessInfo["match_enabled"] as? Bool ?? false
+                    if serverDigest != liveMatchSnapshotDigest || serverMatch != liveSuggestionsAllowed {
+                        // Invalidate stale cache immediately so zero out-of-date suggestions fire, then reload.
+                        liveTemplatesCache = [:]
+                        liveTemplatesComplete = false
+                        liveMatchSnapshotDigest = nil
+                        liveSuggestionsAllowed = serverMatch
+                        if serverMatch {
+                            await refreshLiveTemplates(meetingID: mid, epoch: ep)
+                        }
+                    }
+                } else {
+                    let sid = liveSessionID
+                    stopLiveSession()
+                    onLiveSessionRevoked?(mid, ep, sid)
+                }
+            }
+        }
+
+        let now = ContinuousClock.now
+
+        // 1. Always process vault removals first (no model or key required, even while analysis runs!).
         if let removals = queue["removals"] as? [[String: Any]] {
             for item in removals {
                 guard let sid = item["sample_id"] as? String,
@@ -595,8 +774,9 @@ actor SpeakerLocalCoordinator {
                       let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
                       let phys = (item["physical_version"] as? NSNumber)?.uint64Value else { continue }
                 let remKey = "\(sid):\(ver)"
-                if removalAttempts[remKey, default: 0] >= 5 { continue }
-                removalAttempts[remKey, default: 0] += 1
+                if let nextTry = removalNextRetryAt[remKey], now < nextTry { continue }
+                let attempts = removalAttempts[remKey, default: 0] + 1
+                removalAttempts[remKey] = attempts
                 let genStr = item["model_generation"] as? String ?? SpeakerModelManifest.productionEmbeddingGeneration.uuidString
                 let gen = UUID(uuidString: genStr) ?? SpeakerModelManifest.productionEmbeddingGeneration
                 do {
@@ -606,14 +786,17 @@ actor SpeakerLocalCoordinator {
                         "outcome": outcome,
                     ])
                     removalAttempts.removeValue(forKey: remKey)
+                    removalNextRetryAt.removeValue(forKey: remKey)
                 } catch {
                     if Task.isCancelled { return }
+                    let backoffSec = min(60, 5 * attempts)
+                    removalNextRetryAt[remKey] = now.advanced(by: .seconds(backoffSec))
                 }
             }
         }
 
-        // Remaining tasks require installed verified models.
-        guard await SpeakerModelManager.shared.isInstalled() else { return }
+        // Remaining tasks require feature enabled + installed verified models.
+        guard featureEnabled, await SpeakerModelManager.shared.isInstalled() else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
 
         // 2. Process enrollments (embed clean audio cut -> AES-GCM seal in SpeakerVault).
@@ -627,6 +810,7 @@ actor SpeakerLocalCoordinator {
                       let endMS = item["end_ms"] as? Int else { continue }
                 let attemptKey = "\(sid):\(ver)"
                 if sampleAttempts[attemptKey, default: 0] >= 3 { continue }
+                if let nextTry = sampleNextRetryAt[attemptKey], now < nextTry { continue }
                 sampleAttempts[attemptKey, default: 0] += 1
                 let sampleOutputRoot = item["output_root"] as? String
                 do {
@@ -654,6 +838,8 @@ actor SpeakerLocalCoordinator {
                                 "outcome": "failed",
                                 "error": "本机加密声纹库写入未完成，请重试或检查本机钥匙串与目录权限。",
                             ])
+                        } else {
+                            sampleNextRetryAt[attemptKey] = now.advanced(by: .seconds(4))
                         }
                         continue
                     }
@@ -665,10 +851,12 @@ actor SpeakerLocalCoordinator {
                             "voiced_ms": voicedMS,
                         ])
                         sampleAttempts.removeValue(forKey: attemptKey)
-                    } catch CoordinatorHTTPFailure.conflictOrNotFound {
+                        sampleNextRetryAt.removeValue(forKey: attemptKey)
+                    } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
                         // Sample was concurrently deleted/forgotten/revoked while extracting; erase local ciphertext immediately.
                         _ = try? eraseEmbedding(projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
                         sampleAttempts.removeValue(forKey: attemptKey)
+                        sampleNextRetryAt.removeValue(forKey: attemptKey)
                     }
                 } catch {
                     if sampleAttempts[attemptKey, default: 0] >= 3 {
@@ -677,40 +865,111 @@ actor SpeakerLocalCoordinator {
                             "outcome": "failed",
                             "error": "本机声纹提取未通过，请确认所选片段清晰且包含足够语音（≥2秒）后重试。",
                         ])
+                    } else {
+                        sampleNextRetryAt[attemptKey] = now.advanced(by: .seconds(4))
                     }
                 }
             }
         }
 
-        // 3. Process offline meeting analysis jobs (ended meetings & imported audio files).
-        if let analyses = queue["analyses"] as? [[String: Any]], let first = analyses.first,
+        // 3. Spawn background offline analysis without blocking the 1.5s heartbeat & fast-control lane (G6)!
+        if activeAnalysisTask == nil,
+           let analyses = queue["analyses"] as? [[String: Any]], let first = analyses.first,
            let jobID = first["job_id"] as? String, let meetingID = first["meeting_id"] as? String {
-            try await runOfflineAnalysis(jobID: jobID, meetingID: meetingID, projectID: projectID, ownerID: ownerID, modelDir: modelDir)
+            activeAnalysisTask = Task { [weak self] in
+                await self?.runOfflineAnalysis(jobID: jobID, meetingID: meetingID, projectID: projectID, ownerID: ownerID, modelDir: modelDir)
+            }
         }
     }
 
-    private func runOfflineAnalysis(jobID: String, meetingID: String, projectID: String, ownerID: String, modelDir: String) async throws {
-        let claim = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/claim", method: "POST", body: [:])
-        guard let tracks = claim["tracks"] as? [[String: Any]] else {
-            _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: [
-                "ok": false, "error": "本场没有可供本机分析的已保存音频轨。",
-            ])
-            return
+    private func localizedAnalysisError(_ error: Error) -> (message: String, exitCode: Int?, httpStatus: Int?) {
+        switch error {
+        case WorkerInvocationError.timeout:
+            return ("本机发言人分析超时，请稍后重试或检查本机资源占用。", nil, nil)
+        case WorkerInvocationError.workerFailed(let code, let errCode):
+            if errCode == "model_unavailable" || errCode == "model_unapproved" {
+                return ("本机发言人模型未就绪或校验未通过，请在「设置 → 发言人识别」检查或重新安装。", Int(code), nil)
+            }
+            if errCode == "audio_load_failed" {
+                return ("本场录音文件无法读取或已损坏，请确认录音完整后重试。", Int(code), nil)
+            }
+            return ("本机发言人引擎异常退出（代码 \(code)），请检查模型与录音后重试。", Int(code), nil)
+        case CoordinatorHTTPFailure.httpStatus(let status):
+            if status == 413 {
+                return ("本场发言人分析结果超出接口传输上限，请减少分段后重试。", nil, status)
+            }
+            return ("本机服务提交分析结果失败（HTTP \(status)），请重试。", nil, status)
+        case CoordinatorHTTPFailure.conflictOrNotFound(let status):
+            return ("分析任务状态已变化（HTTP \(status)），已保留原有分人状态。", nil, status)
+        case SpeakerVaultError.unavailable, SpeakerVaultError.unsafeDirectory:
+            return ("本场录音路径不可读或权限异常，请检查录音文件后重试。", nil, nil)
+        default:
+            return ("本机发言人分析未能完成，请检查模型文件与录音完整性后重试。", nil, nil)
         }
-        let activeSamples = claim["active_samples"] as? [[String: Any]] ?? []
-        let matchEnabled = claim["match_enabled"] as? Bool ?? true
-        let rejectedByGroup = claim["rejected_by_group"] as? [String: [String]] ?? [:]
-        let templates = matchEnabled ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples) : [:]
+    }
 
-        var allSegmentResults: [[String: Any]] = []
-        var embeddingsByGroup: [String: [[Float]]] = [:]
-        var nextGroupOffset = 0
+    private func runOfflineAnalysis(jobID: String, meetingID: String, projectID: String, ownerID: String, modelDir: String) async {
+        defer {
+            activeAnalysisJobID = nil
+            activeAnalysisClaimToken = nil
+            activeAnalysisMeetingID = nil
+            activeAnalysisCancelled = false
+            activeAnalysisTask = nil
+        }
+
+        var claimToken: String? = nil
+        var stage = "claim"
+        let startedAt = DispatchTime.now().uptimeNanoseconds
 
         do {
+            let claim = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/claim", method: "POST", body: [:])
+            guard let tok = claim["claim_token"] as? String, !tok.isEmpty,
+                  let tracks = claim["tracks"] as? [[String: Any]], !tracks.isEmpty else {
+                var failBody: [String: Any] = [
+                    "ok": false,
+                    "error": "本场没有可供本机分析的已保存音频轨。",
+                    "diagnostics": ["stage": "claim"],
+                ]
+                if let tok = claim["claim_token"] as? String { failBody["claim_token"] = tok }
+                _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: failBody)
+                onMeetingUpdated(meetingID)
+                return
+            }
+            claimToken = tok
+            activeAnalysisJobID = jobID
+            activeAnalysisClaimToken = tok
+            activeAnalysisMeetingID = meetingID
+            activeAnalysisCancelled = false
+
+            let activeSamples = claim["active_samples"] as? [[String: Any]] ?? []
+            let matchEnabled = claim["match_enabled"] as? Bool ?? true
+            let matchDigest = claim["match_snapshot_digest"] as? String
+            let rejectedBySegment = claim["rejected_by_segment"] as? [String: [String]] ?? [:]
+            let rawTimeout = Double(claim["timeout_seconds"] as? Int ?? 300)
+            let timeoutSeconds = max(300.0, min(1800.0, rawTimeout))
+
+            let templateLoad = matchEnabled
+                ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+                : (templates: [:], complete: true)
+            let templates = templateLoad.templates
+            let templatesComplete = templateLoad.complete
+
+            var allSegmentResults: [[String: Any]] = []
+            var embeddingsByGroup: [String: [[Float]]] = [:]
+            var segmentIDsByGroup: [String: [String]] = [:]
+            var nextGroupOffset = 0
+
+            stage = "worker"
             for track in tracks {
+                if activeAnalysisCancelled || Task.isCancelled {
+                    throw WorkerInvocationError.cancelled
+                }
                 guard let relPath = track["audio_path"] as? String,
                       let source = track["source"] as? String,
-                      let segs = track["segments"] as? [[String: Any]], !segs.isEmpty else { continue }
+                      let trackEpoch = track["epoch"] as? String,
+                      let segs = track["segments"] as? [[String: Any]], !segs.isEmpty else {
+                    throw SpeakerVaultError.unavailable
+                }
                 let trackRoot = track["output_root"] as? String
                 let audioURL = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath)
                 let workerOut = try await runWorkerSync(payload: [
@@ -719,12 +978,16 @@ actor SpeakerLocalCoordinator {
                     "audio_path": audioURL.path,
                     "segments": segs,
                     "cluster_threshold": 0.68,
-                ], timeoutSeconds: 300)
-                guard let outSegs = workerOut["segments"] as? [[String: Any]] else { continue }
+                ], timeoutSeconds: timeoutSeconds, trackBox: activeWorkerBox)
+                guard let outSegs = workerOut["segments"] as? [[String: Any]], outSegs.count == segs.count else {
+                    throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "incomplete_output")
+                }
                 var localGroupMap: [String: String] = [:]
                 for row in outSegs {
                     guard let segID = row["segment_id"] as? String,
-                          let quality = row["quality"] as? String else { continue }
+                          let quality = row["quality"] as? String else {
+                        throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "malformed_segment")
+                    }
                     let voicedMS = row["voiced_ms"] as? Int ?? 0
                     var globalGroup: String? = nil
                     if let rawGroup = row["group"] as? String, !rawGroup.isEmpty {
@@ -737,11 +1000,15 @@ actor SpeakerLocalCoordinator {
                             globalGroup = assigned
                         }
                     }
-                    if let gid = globalGroup, let nums = row["embedding"] as? [NSNumber], nums.count == 256 {
-                        embeddingsByGroup[gid, default: []].append(nums.map(\.floatValue))
+                    if let gid = globalGroup {
+                        segmentIDsByGroup[gid, default: []].append(segID)
+                        if let nums = row["embedding"] as? [NSNumber], nums.count == 256 {
+                            embeddingsByGroup[gid, default: []].append(nums.map(\.floatValue))
+                        }
                     }
                     var item: [String: Any] = [
                         "segment_id": segID,
+                        "epoch": trackEpoch,
                         "source": source,
                         "quality": quality,
                         "voiced_ms": voicedMS,
@@ -751,11 +1018,21 @@ actor SpeakerLocalCoordinator {
                 }
             }
 
-            // Score each speaker group locally against enrolled encrypted SpeakerVault templates.
+            if activeAnalysisCancelled || Task.isCancelled {
+                return
+            }
+
+            // Score each speaker group locally ONLY if full vault decrypted cleanly (G4), respecting span-inherited rejections (G5).
+            stage = "match"
             var groupSuggestions: [String: [String: Any]] = [:]
-            if !templates.isEmpty {
+            if matchEnabled && templatesComplete && !templates.isEmpty {
                 for (gid, vecs) in embeddingsByGroup {
-                    let rejected = Set(rejectedByGroup[gid] ?? [])
+                    var rejected = Set<String>()
+                    for sid in segmentIDsByGroup[gid] ?? [] {
+                        if let pids = rejectedBySegment[sid] {
+                            rejected.formUnion(pids)
+                        }
+                    }
                     if let match = SpeakerMatcher.matchLocalEmbedding(queries: vecs, templatesByProfile: templates, rejectedProfileIDs: rejected) {
                         groupSuggestions[gid] = [
                             "profile_id": match.profileID,
@@ -765,44 +1042,145 @@ actor SpeakerLocalCoordinator {
                 }
             }
 
-            _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: [
+            stage = "complete"
+            let engineMS = Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000)
+            var completeBody: [String: Any] = [
                 "ok": true,
+                "claim_token": tok,
                 "segments": allSegmentResults,
                 "group_suggestions": groupSuggestions,
-            ])
+                "diagnostics": [
+                    "engine_ms": engineMS,
+                    "exit_code": 0,
+                    "stage": "complete",
+                ] as [String: Any],
+            ]
+            if matchEnabled && templatesComplete, let matchDigest {
+                completeBody["used_match_snapshot_digest"] = matchDigest
+            }
+            if let encoded = try? JSONSerialization.data(withJSONObject: completeBody) {
+                var diag = completeBody["diagnostics"] as? [String: Any] ?? [:]
+                diag["payload_bytes"] = encoded.count
+                completeBody["diagnostics"] = diag
+            }
+
+            // Post completion with 1 idempotent retry on transient transport error (same claim_token).
+            do {
+                _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
+            } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
+                // Job cancelled/expired/reclaimed concurrently.
+            } catch {
+                if !activeAnalysisCancelled && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(400))
+                    _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
+                }
+            }
             onMeetingUpdated(meetingID)
+        } catch WorkerInvocationError.cancelled {
+            // Fast-lane revocation/disable already reset backend job state; exit quietly without overwriting idle -> failed.
+            return
         } catch {
-            _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: [
+            if activeAnalysisCancelled || Task.isCancelled { return }
+            let engineMS = Int((DispatchTime.now().uptimeNanoseconds - startedAt) / 1_000_000)
+            let (msg, exitCode, httpStatus) = localizedAnalysisError(error)
+            var diag: [String: Any] = [
+                "engine_ms": engineMS,
+                "stage": stage,
+            ]
+            if let exitCode { diag["exit_code"] = exitCode }
+            if let httpStatus { diag["http_status"] = httpStatus }
+            var failBody: [String: Any] = [
                 "ok": false,
-                "error": "本机发言人分析未能完成，请检查模型文件与录音完整性后重试。",
-            ])
+                "error": msg,
+                "diagnostics": diag,
+            ]
+            if let claimToken { failBody["claim_token"] = claimToken }
+            _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: failBody)
             onMeetingUpdated(meetingID)
         }
     }
 
     // MARK: - Live Meeting Diarization & Suggestions
 
-    func startLiveSession(meetingID: String, epoch: String, sources: [AudioSourceKind], helperPID: Int32) async -> [SpeakerLiveTrackTarget] {
-        stopLiveSession()
-        guard await SpeakerModelManager.shared.isInstalled(),
-              let workerURL = resolveSpeakerWorkerURL() else { return [] }
-        // Query backend whether this meeting has local speaker processing enabled.
-        guard let config = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config"),
-              config["enabled"] as? Bool == true else { return [] }
-
+    private func refreshLiveTemplates(meetingID: String, epoch: String) async {
+        guard let config = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?capture_epoch=\(epoch)"),
+              config["enabled"] as? Bool == true else {
+            liveTemplatesCache = [:]
+            liveTemplatesComplete = false
+            liveMatchSnapshotDigest = nil
+            liveSuggestionsAllowed = false
+            return
+        }
+        guard liveMeetingID == meetingID, liveEpoch == epoch else { return }
         let projectID = config["project_id"] as? String ?? ""
         let ownerID = config["owner_id"] as? String ?? ""
         let matchEnabled = config["match_enabled"] as? Bool ?? true
         let activeSamples = config["active_samples"] as? [[String: Any]] ?? []
-        liveSuggestionsAllowed = matchEnabled
-        liveTemplatesCache = matchEnabled ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples) : [:]
+        let digest = config["match_snapshot_digest"] as? String
+        let loaded = matchEnabled
+            ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+            : (templates: [:], complete: true)
+        liveSuggestionsAllowed = matchEnabled && loaded.complete
+        liveTemplatesCache = loaded.templates
+        liveTemplatesComplete = loaded.complete
+        liveMatchSnapshotDigest = loaded.complete ? digest : nil
+    }
+
+    /// Fast local loopback config query (<5 ms, never spawns SpeakerWorker) so AudioHelper can arm pre-buffering
+    /// at capture start without blocking first-frame recording (G3 / R08).
+    func prepareLivePrebuffer(meetingID: String, epoch: String) async -> (sessionID: String, config: [String: Any])? {
+        guard await SpeakerModelManager.shared.isInstalled(),
+              resolveSpeakerWorkerURL() != nil else { return nil }
+        guard let config = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?allocate_session=1&capture_epoch=\(epoch)"),
+              config["enabled"] as? Bool == true,
+              let sid = config["live_session_id"] as? String, !sid.isEmpty else {
+            return nil
+        }
+        stopLiveSession()
+        let projectID = config["project_id"] as? String ?? ""
+        let ownerID = config["owner_id"] as? String ?? ""
+        let matchEnabled = config["match_enabled"] as? Bool ?? true
+        let activeSamples = config["active_samples"] as? [[String: Any]] ?? []
+        let digest = config["match_snapshot_digest"] as? String
+        let loaded = matchEnabled
+            ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+            : (templates: [:], complete: true)
+
         liveMeetingID = meetingID
         liveEpoch = epoch
+        liveSessionID = sid
+        liveSessionState = .starting
+        liveSuggestionsAllowed = matchEnabled && loaded.complete
+        liveTemplatesCache = loaded.templates
+        liveTemplatesComplete = loaded.complete
+        liveMatchSnapshotDigest = loaded.complete ? digest : nil
+        pendingLiveSegments = []
+        classifiedLiveKeys = []
+        classifiedLiveKeySet = []
+        inFlightLiveMeta = [:]
+        return (sid, config)
+    }
+
+    /// Spawns SpeakerWorker(s) off the audio capture critical path and drains any segments queued while starting.
+    func attachLiveSession(
+        meetingID: String,
+        epoch: String,
+        sessionID: String,
+        sources: [AudioSourceKind],
+        helperPID: Int32,
+        authorizedStartFrames: [String: UInt64] = [:]
+    ) async -> [SpeakerLiveTrackTarget] {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
+              await SpeakerModelManager.shared.isInstalled(),
+              let workerURL = resolveSpeakerWorkerURL() else {
+            return []
+        }
 
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
         var targets: [SpeakerLiveTrackTarget] = []
 
         for source in sources where source == .microphone || source == .system {
+            guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else { break }
             var tmpl = Array("/private/tmp/vera-spk-live-XXXXXX".utf8CString)
             guard mkdtemp(&tmpl) != nil else { continue }
             let sockDir = URL(fileURLWithPath: String(cString: tmpl), isDirectory: true)
@@ -820,6 +1198,7 @@ actor SpeakerLocalCoordinator {
 
             do {
                 try proc.run()
+                let authFrame = authorizedStartFrames[source.rawValue] ?? 0
                 let initObj: [String: Any] = [
                     "mode": "live_session",
                     "model_dir": modelDir,
@@ -827,16 +1206,17 @@ actor SpeakerLocalCoordinator {
                     "host_pid": Int32(getpid()),
                     "source_pid": helperPID,
                     "cluster_threshold": 0.68,
+                    "authorized_start_frame": NSNumber(value: authFrame),
                 ]
                 let initLine = try JSONSerialization.data(withJSONObject: initObj) + Data([10])
                 try stdinPipe.fileHandleForWriting.write(contentsOf: initLine)
 
-                // Wait up to 6s for SpeakerWorker ready line off the actor.
+                // Wait up to 10s for SpeakerWorker CoreML cold-start ready line off the actor.
                 let readyOK: Bool = await withCheckedContinuation { cont in
                     DispatchQueue.global(qos: .utility).async {
                         let fh = stdoutPipe.fileHandleForReading
                         var buf = Data()
-                        let deadline = Date().addingTimeInterval(6.0)
+                        let deadline = Date().addingTimeInterval(10.0)
                         while Date() < deadline {
                             var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
                             if poll(&pfd, 1, 100) > 0 {
@@ -857,7 +1237,9 @@ actor SpeakerLocalCoordinator {
                         cont.resume(returning: false)
                     }
                 }
-                guard readyOK, proc.isRunning else {
+                // Re-verify session wasn't stopped or switched while CoreML initialized!
+                guard readyOK, proc.isRunning,
+                      liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
                     if proc.isRunning { proc.terminate() }
                     try? FileManager.default.removeItem(at: sockDir)
                     continue
@@ -867,9 +1249,9 @@ actor SpeakerLocalCoordinator {
                 liveWorkers[source] = worker
                 targets.append(SpeakerLiveTrackTarget(source: source, socketPath: sockPath, workerPID: proc.processIdentifier))
 
-                // Spawn reader for live segment results
                 let capturedMeeting = meetingID
                 let capturedEpoch = epoch
+                let capturedSession = sessionID
                 let capturedSource = source
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     let fh = stdoutPipe.fileHandleForReading
@@ -887,7 +1269,7 @@ actor SpeakerLocalCoordinator {
                                 Task {
                                     await self?.handleLiveSegmentResult(
                                         meetingID: capturedMeeting, epoch: capturedEpoch,
-                                        source: capturedSource, result: res
+                                        sessionID: capturedSession, source: capturedSource, result: res
                                     )
                                 }
                             }
@@ -899,38 +1281,82 @@ actor SpeakerLocalCoordinator {
                 try? FileManager.default.removeItem(at: sockDir)
             }
         }
+
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
+            return []
+        }
+        liveSessionState = targets.isEmpty ? .degraded : .running
+        let queued = pendingLiveSegments
+        pendingLiveSegments = []
+        if liveSessionState == .running {
+            for item in queued where item.meetingID == meetingID && item.epoch == epoch && item.sessionID == sessionID {
+                dispatchClassifyToWorker(item)
+            }
+        }
         return targets
     }
 
-    func classifyLiveSegment(meetingID: String, epoch: String, source: AudioSourceKind, segmentID: String, startMS: Int, endMS: Int) {
-        guard liveMeetingID == meetingID, liveEpoch == epoch,
-              let worker = liveWorkers[source], worker.process.isRunning else { return }
+    func classifyLiveSegment(meetingID: String, epoch: String, source: AudioSourceKind, segmentID: String, startMS: Int, endMS: Int, revision: Int = 1) {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, let sid = liveSessionID else { return }
+        let dedupKey = "\(sid):\(segmentID):\(startMS):\(endMS)"
+        if classifiedLiveKeySet.contains(dedupKey) { return }
+        classifiedLiveKeySet.insert(dedupKey)
+        classifiedLiveKeys.append(dedupKey)
+        if classifiedLiveKeys.count > 512 {
+            let old = classifiedLiveKeys.removeFirst()
+            classifiedLiveKeySet.remove(old)
+        }
+
+        let item = PendingLiveSegment(
+            meetingID: meetingID, epoch: epoch, sessionID: sid,
+            source: source, segmentID: segmentID, startMS: startMS, endMS: endMS, revision: revision
+        )
+        if liveSessionState == .starting {
+            if pendingLiveSegments.count >= 32 {
+                pendingLiveSegments.removeFirst()
+            }
+            pendingLiveSegments.append(item)
+            return
+        }
+        guard liveSessionState == .running else { return }
+        dispatchClassifyToWorker(item)
+    }
+
+    private func dispatchClassifyToWorker(_ item: PendingLiveSegment) {
+        guard let worker = liveWorkers[item.source], worker.process.isRunning else { return }
+        inFlightLiveMeta[item.segmentID] = InFlightLiveMeta(startMS: item.startMS, endMS: item.endMS, revision: item.revision)
         let cmd: [String: Any] = [
             "cmd": "classify_segment",
-            "segment_id": segmentID,
-            "start_ms": startMS,
-            "end_ms": endMS,
+            "segment_id": item.segmentID,
+            "start_ms": item.startMS,
+            "end_ms": item.endMS,
         ]
         if let bytes = try? JSONSerialization.data(withJSONObject: cmd) {
             try? worker.stdinHandle.write(contentsOf: bytes + Data([10]))
         }
     }
 
-    private func handleLiveSegmentResult(meetingID: String, epoch: String, source: AudioSourceKind, result: [String: Any]) async {
-        guard liveMeetingID == meetingID, liveEpoch == epoch,
+    private func handleLiveSegmentResult(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind, result: [String: Any]) async {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
               let segID = result["segment_id"] as? String,
               let quality = result["quality"] as? String else { return }
         let voicedMS = result["voiced_ms"] as? Int ?? 0
         let rawGroup = result["group"] as? String
-        // Prefix track when both tracks exist so microphone g1 & system g1 never collide.
         let groupID = rawGroup.map { source == .microphone ? "m_\($0)" : "s_\($0)" }
+        let meta = inFlightLiveMeta.removeValue(forKey: segID)
         var body: [String: Any] = [
             "capture_epoch": epoch,
+            "live_session_id": sessionID,
             "source": source.rawValue,
             "segment_id": segID,
             "quality": quality,
             "voiced_ms": voicedMS,
         ]
+        if let meta {
+            body["revision"] = meta.revision
+            body["audio_start_ms"] = meta.startMS
+            body["audio_end_ms"] = meta.endMS
+        }
         if let groupID {
             body["group"] = groupID
             if let nums = result["embedding"] as? [NSNumber], nums.count == 256,
@@ -940,25 +1366,37 @@ actor SpeakerLocalCoordinator {
                 if worker.embeddingsByGroup[groupID]!.count > 12 {
                     worker.embeddingsByGroup[groupID]!.removeFirst()
                 }
-                if liveSuggestionsAllowed, !liveTemplatesCache.isEmpty,
+                if liveSuggestionsAllowed, liveTemplatesComplete, !liveTemplatesCache.isEmpty,
+                   let digest = liveMatchSnapshotDigest,
                    let match = SpeakerMatcher.matchLocalEmbedding(
                     queries: worker.embeddingsByGroup[groupID]!,
                     templatesByProfile: liveTemplatesCache
                    ) {
                     body["suggested_profile_id"] = match.profileID
                     body["confidence_band"] = match.confidenceBand
+                    body["used_match_snapshot_digest"] = digest
                 }
             }
         }
-        _ = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-segment", method: "POST", body: body)
-        onMeetingUpdated(meetingID)
+        if let resp = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-segment", method: "POST", body: body),
+           resp["accepted"] as? Bool == true {
+            onMeetingUpdated(meetingID)
+        }
     }
 
     func stopLiveSession() {
         liveMeetingID = nil
         liveEpoch = nil
+        liveSessionID = nil
+        liveSessionState = .inactive
         liveTemplatesCache = [:]
+        liveTemplatesComplete = false
+        liveMatchSnapshotDigest = nil
         liveSuggestionsAllowed = false
+        pendingLiveSegments = []
+        classifiedLiveKeys = []
+        classifiedLiveKeySet = []
+        inFlightLiveMeta = [:]
         for (_, worker) in liveWorkers {
             try? worker.stdinHandle.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
             try? worker.stdinHandle.close()
@@ -966,5 +1404,12 @@ actor SpeakerLocalCoordinator {
             try? FileManager.default.removeItem(at: worker.socketDir)
         }
         liveWorkers.removeAll()
+    }
+
+    func shutdown() {
+        stopLiveSession()
+        cancelActiveAnalysis()
+        activeAnalysisTask?.cancel()
+        activeAnalysisTask = nil
     }
 }

@@ -156,7 +156,7 @@ export function SpeakerLocalSettingsTab({
       if (!aliveRef.current) return
       setCfg(updated)
       onSettingsChanged?.()
-      if (updated.enabled && nativeAvailable) {
+      if (nativeAvailable) {
         postNative({ action: 'wakeSpeakerLocal' })
       }
     } catch (err) {
@@ -190,6 +190,7 @@ export function SpeakerLocalSettingsTab({
       if (!aliveRef.current) return
       setRenamingId(null)
       setRenameDraft('')
+      if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
       setFeedback(`已将声纹称呼更新为「${clean}」`)
       await loadAll(true)
     } catch (err) {
@@ -211,6 +212,7 @@ export function SpeakerLocalSettingsTab({
         body: { action },
       })
       if (!aliveRef.current) return
+      if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
       setFeedback(
         action === 'pause'
           ? `已暂停「${profile.display_name}」的声纹匹配建议`
@@ -254,6 +256,7 @@ export function SpeakerLocalSettingsTab({
     try {
       await api(`/live/v2/speaker-local/profiles/${profileId}/samples/${sampleId}`, {
         method: 'DELETE',
+        body: {},
       })
       if (!aliveRef.current) return
       if (nativeAvailable) postNative({ action: 'wakeSpeakerLocal' })
@@ -308,7 +311,7 @@ export function SpeakerLocalSettingsTab({
           ? models?.errorMessage || '本机模型下载或校验失败，请重试或从本机缓存导入。'
           : modelUnsupported
             ? '当前设备架构暂不支持 Apple Silicon CoreML 说话人推理。'
-            : '首次使用前需下载约 60 MB 本机离线模型（支持断点续传与本机缓存导入）。'
+            : '首次使用需下载约 60 MB 本机离线模型，支持断点续传与本机缓存导入。'
 
   const accentHex = effectiveTheme === 'dark' ? '#0a84ff' : '#0071e3'
 
@@ -355,12 +358,16 @@ export function SpeakerLocalSettingsTab({
 
         {/* Sub-options */}
         <div className="divide-y divide-[var(--line)]">
-          <div className="px-5 py-3.5 flex items-center justify-between gap-4">
+          <div
+            className={`px-5 py-3.5 flex items-center justify-between gap-4 transition-opacity ${
+              !cfg?.enabled ? 'opacity-50' : ''
+            }`}
+          >
             <div className="min-w-0">
               <div className="text-[13.5px] font-medium text-[var(--text)]">
                 新建会议默认开启本场分人
               </div>
-              <p className="text-[12px] text-[var(--muted)] mt-0.5">
+              <p className="text-[12px] text-[var(--muted)] dark:text-slate-300/80 mt-0.5">
                 开启后，新的实时收听或录音导入会议会自动启用本机发言人分人，也可在单场会议中随时关闭。
               </p>
             </div>
@@ -374,12 +381,16 @@ export function SpeakerLocalSettingsTab({
             />
           </div>
 
-          <div className="px-5 py-3.5 flex items-center justify-between gap-4">
+          <div
+            className={`px-5 py-3.5 flex items-center justify-between gap-4 transition-opacity ${
+              !cfg?.enabled ? 'opacity-50' : ''
+            }`}
+          >
             <div className="min-w-0">
               <div className="text-[13.5px] font-medium text-[var(--text)]">
                 自动对照本机声纹给出建议名称
               </div>
-              <p className="text-[12px] text-[var(--muted)] mt-0.5">
+              <p className="text-[12px] text-[var(--muted)] dark:text-slate-300/80 mt-0.5">
                 分析或实时收听时对照下方已记住的声纹档案，高把握时显示「建议：姓名」供一键确认或排除。
               </p>
             </div>
@@ -427,7 +438,7 @@ export function SpeakerLocalSettingsTab({
                 id="speaker-model-state"
                 role="status"
                 aria-live="polite"
-                className="text-[13px] text-[var(--body-ink)]"
+                className="text-[13px] text-[var(--body-ink)] text-pretty"
               >
                 {modelDescription}
               </p>
@@ -524,7 +535,7 @@ export function SpeakerLocalSettingsTab({
             </div>
           )}
 
-          <p className="text-[11.5px] text-[var(--muted)] pt-1 border-t border-[var(--line)] leading-relaxed">
+          <p className="text-[11.5px] text-[var(--muted)] dark:text-slate-300/80 pt-1 border-t border-[var(--line)] leading-relaxed">
             模型许可：LS-EEND（MIT · Audio-WestlakeU / Fluid Inference CoreML 转换版）· Speaker Diarization Community-1（CC-BY-4.0 · pyannote / WeSpeaker / BUT Speech@FIT / Fluid Inference CoreML 转换版；完整条款与学术引用见应用包内 ThirdParty/speaker-models）。
           </p>
         </div>

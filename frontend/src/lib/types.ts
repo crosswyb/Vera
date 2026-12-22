@@ -859,21 +859,41 @@ export interface SpeakerLocalGroup {
   suggested_profile_id?: string | null
   suggested_name?: string | null
   confidence_band?: 'high' | 'medium' | string
+  legacy_review_name?: string | null
+  legacy_review_profile_id?: string | null
   segment_count: number
+  confirmed_count?: number
+  tentative_count?: number
+  legacy_review_count?: number
+  group_state_token?: string
 }
 
 export interface SpeakerLocalSegmentInfo {
   quality: 'speech' | 'overlap' | 'unresolved' | string
   group?: string | null
   group_number?: number | null
-  state: 'confirmed' | 'suggested' | 'anonymous' | 'overlap' | 'unresolved' | string
+  state:
+    | 'confirmed'
+    | 'suggested'
+    | 'tentative_group'
+    | 'legacy_review'
+    | 'anonymous'
+    | 'overlap'
+    | 'unresolved'
+    | string
   display_name?: string | null
   profile_id?: string | null
   suggested_profile_id?: string | null
   suggested_name?: string | null
   confidence_band?: 'high' | 'medium' | string
+  tentative_display_name?: string | null
+  tentative_profile_id?: string | null
+  legacy_review_name?: string | null
+  legacy_review_profile_id?: string | null
   voiced_ms: number
   can_enroll: boolean
+  segment_state_token?: string
+  group_state_token?: string
 }
 
 export interface SpeakerLocalAnalysisJob {
@@ -884,6 +904,7 @@ export interface SpeakerLocalAnalysisJob {
 }
 
 export interface SpeakerLocalMeetingView {
+  schema_version?: number
   feature_enabled: boolean
   enabled: boolean
   match_enabled: boolean
@@ -894,6 +915,7 @@ export interface SpeakerLocalMeetingView {
   segments: Record<string, SpeakerLocalSegmentInfo>
   can_undo: boolean
   active_profile_count: number
+  suggestions_stale?: boolean
 }
 
 export interface SpeakerLocalNamedExportResponse {

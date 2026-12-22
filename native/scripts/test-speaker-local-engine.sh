@@ -30,7 +30,12 @@ swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
 "$tmp/engine-smoke"
 
 model_cache="${1:-}"
+require_models="${2:-}"
 if [[ -z "$model_cache" ]]; then
+  if [[ "$require_models" == "--require-models" ]]; then
+    echo "FAIL: --require-models specified but no local CoreML model cache provided" >&2
+    exit 1
+  fi
   echo "test-speaker-local-engine: unit smoke passed (pass local CoreML cache dir as \$1 to run real inference test)"
   exit 0
 fi
@@ -38,9 +43,18 @@ fi
 # 2. Build an isolated verified model directory matching SpeakerModelManager's layout
 models_dir="$tmp/models"
 mkdir -p "$models_dir/ls_eend_dih3_step.mlmodelc" "$models_dir/FBank.mlmodelc" "$models_dir/Embedding.mlmodelc"
-cp -R "$model_cache/ls-eend-coreml/DIHARD III/ls_eend_dih3_step.mlmodelc/." "$models_dir/ls_eend_dih3_step.mlmodelc/"
-cp -R "$model_cache/speaker-diarization-coreml/FBank.mlmodelc/." "$models_dir/FBank.mlmodelc/"
-cp -R "$model_cache/speaker-diarization-coreml/Embedding.mlmodelc/." "$models_dir/Embedding.mlmodelc/"
+if [[ -d "$model_cache/ls_eend_dih3_step.mlmodelc" ]]; then
+  cp -R "$model_cache/ls_eend_dih3_step.mlmodelc/." "$models_dir/ls_eend_dih3_step.mlmodelc/"
+  cp -R "$model_cache/FBank.mlmodelc/." "$models_dir/FBank.mlmodelc/"
+  cp -R "$model_cache/Embedding.mlmodelc/." "$models_dir/Embedding.mlmodelc/"
+elif [[ -d "$model_cache/ls-eend-coreml/DIHARD III/ls_eend_dih3_step.mlmodelc" ]]; then
+  cp -R "$model_cache/ls-eend-coreml/DIHARD III/ls_eend_dih3_step.mlmodelc/." "$models_dir/ls_eend_dih3_step.mlmodelc/"
+  cp -R "$model_cache/speaker-diarization-coreml/FBank.mlmodelc/." "$models_dir/FBank.mlmodelc/"
+  cp -R "$model_cache/speaker-diarization-coreml/Embedding.mlmodelc/." "$models_dir/Embedding.mlmodelc/"
+else
+  echo "FAIL: cannot find compiled CoreML bundles under $model_cache" >&2
+  exit 1
+fi
 chmod -R go-w "$models_dir"
 
 # 3. Synthesize 2-speaker Chinese PCM WAV + AAC M4A clips using macOS `say` (zero real user audio)

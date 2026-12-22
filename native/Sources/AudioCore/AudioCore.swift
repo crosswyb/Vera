@@ -156,10 +156,36 @@ public final class AudioCore {
     }
     #endif
 
+    /// Arm consent-gated live speaker pre-buffering from each active stream's current frame forward (No Look-Behind).
+    public func armSpeakerProcessing(epoch expectedEpoch: String, sessionID: String) -> [String: UInt64]? {
+        guard (state == "running" || state == "preparing"), self.epoch == expectedEpoch else { return nil }
+        var starts: [String: UInt64] = [:]
+        for stream in streams where stream.kind == .microphone || stream.kind == .system {
+            starts[stream.kind.rawValue] = stream.armSpeakerProcessing(sessionID: sessionID)
+        }
+        return starts
+    }
+
+    /// Attach kernel-verified SpeakerWorker sockets for an armed live session.
+    @discardableResult
+    public func attachSpeakerProcessing(epoch expectedEpoch: String, sessionID: String, targets: [SpeakerLiveTrackTarget]) -> Bool {
+        guard (state == "running" || state == "preparing"), self.epoch == expectedEpoch else { return false }
+        var attachedAny = false
+        for target in targets {
+            if let stream = streams.first(where: { $0.kind == target.source }) {
+                if stream.attachSpeakerProcessing(sessionID: sessionID, target: target) {
+                    attachedAny = true
+                }
+            }
+        }
+        return attachedAny
+    }
+
     /// Revoke acoustic processing without changing audio consent, release,
-    /// recording, or ASR. A withdrawn side feed cannot be reopened in-place.
-    public func revokeSpeakerProcessing() {
-        for stream in streams { stream.revokeSpeakerProcessing() }
+    /// recording, or ASR. Optionally scoped to a specific epoch and session ID.
+    public func revokeSpeakerProcessing(epoch expectedEpoch: String? = nil, sessionID: String? = nil) {
+        if let expectedEpoch, self.epoch != expectedEpoch { return }
+        for stream in streams { stream.revokeSpeakerProcessing(sessionID: sessionID) }
     }
 
     public func pauseRecognitionForDeliveryBacklog() {
@@ -214,7 +240,7 @@ private final class CaptureStream {
     fileprivate let kind: AudioSourceKind
     private var speakerFeed: SpeakerAudioFeed?
     #else
-    private let kind: AudioSourceKind
+    fileprivate let kind: AudioSourceKind
     private let speakerFeed: SpeakerAudioFeed?
     #endif
     private let echoTracker: EchoBleedTracker
@@ -241,7 +267,7 @@ private final class CaptureStream {
     private var seconds = 0.0
     private var lastLevelSeconds = 0.0
     private let recording: CaptureRecording?
-    private let liveSpeakerSender: SpeakerLiveAudioSender?
+    private let liveSpeakerRelay = ConsentGatedSpeakerRelay()
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
          echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
@@ -252,9 +278,12 @@ private final class CaptureStream {
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
         if let target = config.speakerLiveTargets.first(where: { $0.source == kind }) {
-            self.liveSpeakerSender = SpeakerLiveAudioSender(socketPath: target.socketPath, workerPID: target.workerPID)
-        } else {
-            self.liveSpeakerSender = nil
+            let sid = config.speakerSessionID ?? epoch
+            liveSpeakerRelay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+            _ = liveSpeakerRelay.attach(sessionID: sid, target: target)
+        } else if config.speakerPrebufferEnabled, kind == .microphone || kind == .system {
+            let sid = config.speakerSessionID ?? epoch
+            liveSpeakerRelay.arm(sessionID: sid, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
         }
     }
 
@@ -343,7 +372,7 @@ private final class CaptureStream {
                 }
                 self.speakerFeed?.offer(buffer, meetingID: self.config.meetingID, epoch: self.epoch,
                                         source: self.kind, startFrame: sampleStart, suspectedBleed: suspectedBleed)
-                self.liveSpeakerSender?.enqueue(buffer, startFrameSourceRate: sampleStart, sourceSampleRate: rate)
+                self.liveSpeakerRelay.enqueue(buffer, startFrameSourceRate: sampleStart, sourceSampleRate: rate)
                 await Task.yield()
             }
         }
@@ -377,9 +406,22 @@ private final class CaptureStream {
 
     func pauseRecognitionForDeliveryBacklog() { recognition?.pauseForDeliveryBacklog() }
 
-    func revokeSpeakerProcessing() {
-        speakerFeed?.invalidate()
-        liveSpeakerSender?.close()
+    func armSpeakerProcessing(sessionID: String) -> UInt64 {
+        guard !stopped, !failed else { return 0 }
+        let rate = sampleRate > 0 ? sampleRate : 48_000.0
+        return liveSpeakerRelay.arm(sessionID: sessionID, authorizedStartFrameSourceRate: frames, sourceSampleRate: rate)
+    }
+
+    func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget) -> Bool {
+        guard !stopped, !failed else { return false }
+        return liveSpeakerRelay.attach(sessionID: sessionID, target: target)
+    }
+
+    func revokeSpeakerProcessing(sessionID: String? = nil) {
+        if sessionID == nil {
+            speakerFeed?.invalidate()
+        }
+        liveSpeakerRelay.revoke(sessionID: sessionID)
     }
 
     #if VERA_SPEAKER_QA && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
@@ -412,6 +454,7 @@ private final class CaptureStream {
 
     func halt(discardBuffered: Bool = false) {
         revokeSpeakerProcessing()
+        liveSpeakerRelay.close()
         silenceWatchdog?.cancel()
         silenceWatchdog = nil
         if discardBuffered { inputTask?.cancel() }

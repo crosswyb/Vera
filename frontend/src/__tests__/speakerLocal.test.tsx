@@ -1,8 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError } from '../lib/api'
+import { saveMarkdownFileWithReceipt } from '../lib/nativeBridge'
 import { SpeakerLocalSettingsTab } from '../components/settings/SpeakerLocalSettingsTab'
 import { SpeakerLocalBar } from '../components/meeting/SpeakerLocalBar'
 import { SpeakerSegmentBadge, SpeakerSegmentPopover } from '../components/meeting/SpeakerSegmentControl'
+import { useSpeakerLocalMeeting } from '../components/meeting/useSpeakerLocalMeeting'
 import type {
   NativeState,
   SpeakerLocalMeetingView,
@@ -245,7 +248,11 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
     const submitBtn = screen.getByRole('button', { name: '保存本机声纹' })
     expect(submitBtn).toBeDisabled()
-    fireEvent.click(screen.getByRole('checkbox'))
+    const checkboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(checkboxes).toHaveLength(2)
+    // Sync-label checkbox MUST default to unchecked (R03).
+    expect(checkboxes[1].checked).toBe(false)
+    fireEvent.click(checkboxes[0])
     expect(submitBtn).toBeEnabled()
     fireEvent.click(submitBtn)
     await waitFor(() => {
@@ -257,5 +264,262 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
         consent_confirmed: true,
       })
     })
+    // Default enroll must NOT mutate meeting speaker labels.
+    expect(onApplyLabel).not.toHaveBeenCalled()
+  })
+
+  it('renders tentative_group & legacy_review badges, threads state tokens, and supports 409 label retry after enroll', async () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 2,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 5,
+      can_analyze: true,
+      suggestions_stale: true,
+      analysis: { state: 'completed' },
+      groups: [
+        {
+          group_id: 'L1_m_g1',
+          group_number: 1,
+          label_display: '合成王工',
+          confirmed: false,
+          profile_id: 'c'.repeat(32),
+          segment_count: 5,
+          confirmed_count: 3,
+          tentative_count: 2,
+          legacy_review_count: 0,
+          group_state_token: 'tok-grp-tentative-01',
+        },
+        {
+          group_id: 'A_1_g2',
+          group_number: 2,
+          label_display: '声音 2',
+          confirmed: false,
+          legacy_review_name: '合成李工',
+          segment_count: 2,
+          confirmed_count: 0,
+          tentative_count: 0,
+          legacy_review_count: 2,
+          group_state_token: 'tok-grp-legacy-02',
+        },
+      ],
+      segments: {
+        'seg-t': {
+          quality: 'speech',
+          group: 'L1_m_g1',
+          group_number: 1,
+          state: 'tentative_group',
+          tentative_display_name: '合成王工',
+          tentative_profile_id: 'c'.repeat(32),
+          voiced_ms: 3200,
+          can_enroll: true,
+          segment_state_token: 'tok-seg-t-01',
+          group_state_token: 'tok-grp-tentative-01',
+        },
+        'seg-l': {
+          quality: 'speech',
+          group: 'A_1_g2',
+          group_number: 2,
+          state: 'legacy_review',
+          legacy_review_name: '合成李工',
+          voiced_ms: 3500,
+          can_enroll: true,
+          segment_state_token: 'tok-seg-l-02',
+          group_state_token: 'tok-grp-legacy-02',
+        },
+      },
+      can_undo: false,
+      active_profile_count: 1,
+    }
+
+    const onApplyLabel = vi.fn(async () => {})
+    render(
+      <SpeakerLocalBar
+        meetingId="m-2"
+        view={view}
+        loading={false}
+        modelsInstalled
+        isListening={false}
+        isImporting={false}
+        selectedFilter="all"
+        onFilterChange={() => {}}
+        onToggleMeetingEnabled={async () => {}}
+        onAnalyze={async () => {}}
+        onUndo={async () => {}}
+        onApplyLabel={onApplyLabel}
+        onOpenSpeakerSettings={() => {}}
+        onNamedExport={async () => ({ filename: 'real.md', content: '# 实名稿' })}
+      />,
+    )
+    expect(screen.getByText('声纹库已更新，重新分析可刷新建议')).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '确认新增 2 句' }))
+    await waitFor(() => {
+      expect(onApplyLabel).toHaveBeenCalledWith({
+        action: 'name_group',
+        group_id: 'L1_m_g1',
+        display_name: '合成王工',
+        profile_id: 'c'.repeat(32),
+        expected_group_token: 'tok-grp-tentative-01',
+      })
+    })
+    fireEvent.click(screen.getByRole('button', { name: '确认复核' }))
+    await waitFor(() => {
+      expect(onApplyLabel).toHaveBeenCalledWith({
+        action: 'confirm_legacy_group',
+        group_id: 'A_1_g2',
+        expected_group_token: 'tok-grp-legacy-02',
+      })
+    })
+
+    // Badge renderings for tentative_group & legacy_review
+    const onConfirmTentative = vi.fn()
+    const onConfirmLegacy = vi.fn()
+    const onClearLegacy = vi.fn()
+    render(
+      <>
+        <SpeakerSegmentBadge
+          info={view.segments['seg-t']}
+          isOpen={false}
+          onToggleOpen={() => {}}
+          onConfirmSuggestion={() => {}}
+          onRejectSuggestion={() => {}}
+          onConfirmTentative={onConfirmTentative}
+        />
+        <SpeakerSegmentBadge
+          info={view.segments['seg-l']}
+          isOpen={false}
+          onToggleOpen={() => {}}
+          onConfirmSuggestion={() => {}}
+          onRejectSuggestion={() => {}}
+          onConfirmLegacy={onConfirmLegacy}
+          onClearLegacy={onClearLegacy}
+        />
+      </>,
+    )
+    expect(screen.getByText('同组待核对：合成王工')).toBeVisible()
+    expect(screen.getByText('历史待复核：合成李工')).toBeVisible()
+    fireEvent.click(screen.getByLabelText('确认同组新增为合成王工'))
+    expect(onConfirmTentative).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByLabelText('确认历史标注合成李工'))
+    expect(onConfirmLegacy).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByLabelText('忽略历史标注合成李工'))
+    expect(onClearLegacy).toHaveBeenCalledTimes(1)
+
+    // Checked enroll with 409 label failure offers independent label retry without re-enrolling!
+    const enrollMock = vi.fn(async () => {})
+    const labelRetryMock = vi
+      .fn()
+      .mockRejectedValueOnce(new ApiError('分组刚更新，请刷新确认', 409))
+      .mockResolvedValueOnce(undefined)
+    const onClose = vi.fn()
+    cleanup()
+    render(
+      <SpeakerSegmentPopover
+        meetingId="m-2"
+        segmentId="seg-t"
+        info={view.segments['seg-t']}
+        groups={view.groups}
+        profiles={[]}
+        modelsInstalled
+        onClose={onClose}
+        onApplyLabel={labelRetryMock}
+        onEnrollVoiceprint={enrollMock}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    const cbs = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    fireEvent.click(cbs[0])
+    fireEvent.click(cbs[1])
+    fireEvent.click(screen.getByRole('button', { name: '保存本机声纹' }))
+    expect(await screen.findByRole('button', { name: '重试标注本场' })).toBeVisible()
+    expect(enrollMock).toHaveBeenCalledTimes(1)
+    expect(labelRetryMock).toHaveBeenCalledTimes(1)
+    fireEvent.click(screen.getByRole('button', { name: '重试标注本场' }))
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1))
+    expect(enrollMock).toHaveBeenCalledTimes(1)
+    expect(labelRetryMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('handles native saveMarkdownFileWithReceipt saved/cancelled/failed and zsjh-meeting-dirty + 409 refresh', async () => {
+    const postMessage = mockNativePost()
+    postMessage.mockImplementation((msg: Record<string, unknown>) => {
+      if (msg.action === 'saveMarkdown') {
+        const status = msg.filename === 'cancel.md' ? 'cancelled' : msg.filename === 'fail.md' ? 'failed' : 'saved'
+        window.setTimeout(() => {
+          window.dispatchEvent(
+            new CustomEvent('zsjh-markdown-export-result', {
+              detail: {
+                requestId: msg.requestId,
+                meetingId: msg.meetingId,
+                status,
+                ...(status === 'failed' ? { error: '目录不可写' } : {}),
+              },
+            }),
+          )
+        }, 5)
+      }
+    })
+    const saved = await saveMarkdownFileWithReceipt('m-1', 'ok.md', '# ok')
+    expect(saved.status).toBe('saved')
+    const cancelled = await saveMarkdownFileWithReceipt('m-1', 'cancel.md', '# cancel')
+    expect(cancelled.status).toBe('cancelled')
+    const failed = await saveMarkdownFileWithReceipt('m-1', 'fail.md', '# fail')
+    expect(failed.status).toBe('failed')
+    expect(failed.error).toBe('目录不可写')
+
+    // Hook subscribes to zsjh-meeting-dirty & refreshes on 409 conflict
+    let viewFetches = 0
+    const api = vi.fn(async (path: string, opts?: { method?: string }) => {
+      if (path.endsWith('/speaker-local') && (!opts?.method || opts.method === 'GET')) {
+        viewFetches += 1
+        return {
+          schema_version: 2,
+          feature_enabled: true,
+          enabled: true,
+          match_enabled: true,
+          version: viewFetches,
+          can_analyze: true,
+          analysis: { state: 'completed' },
+          groups: [],
+          segments: {},
+          can_undo: false,
+          active_profile_count: 0,
+        }
+      }
+      if (path.endsWith('/profiles')) return { profiles: [] }
+      if (path.endsWith('/label')) throw new ApiError('已过期', 409)
+      return {}
+    })
+    const onNotify = vi.fn()
+    const { result } = renderHook(() =>
+      useSpeakerLocalMeeting({
+        api: api as never,
+        meetingId: 'm-dirty',
+        enabledByContext: true,
+        featureEnabledHint: true,
+        meetingState: 'active',
+        isListening: true,
+        isImporting: false,
+        lastFinalSegmentKey: '',
+        onNotify,
+      }),
+    )
+    await waitFor(() => expect(viewFetches).toBeGreaterThanOrEqual(1))
+    const beforeDirty = viewFetches
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty' } }))
+    await waitFor(() => expect(viewFetches).toBeGreaterThan(beforeDirty), { timeout: 1500 })
+
+    const beforeConflict = viewFetches
+    await expect(
+      result.current.applyLabel({
+        action: 'name_group',
+        group_id: 'g1',
+        display_name: '合成甲',
+        expected_group_token: 'stale-token',
+      }),
+    ).rejects.toThrow()
+    await waitFor(() => expect(viewFetches).toBeGreaterThan(beforeConflict))
+    expect(onNotify).toHaveBeenCalledWith('已过期')
   })
 })

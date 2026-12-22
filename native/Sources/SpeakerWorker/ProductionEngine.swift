@@ -7,6 +7,15 @@ import Foundation
 
 // Production on-device speaker diarization (LS-EEND) + voiceprint embedding (Community-1).
 // Runs strictly in the isolated SpeakerWorker helper process. No audio or embeddings are logged.
+//
+// Performance & memory invariants (build 83):
+// - Pass 1 (LS-EEND): 4s streaming read buffers -> 16 kHz -> exact 2:1 decimation to 8 kHz ->
+//   cursor-indexed ProductionLSEEND (O(N), zero removeFirst memmove storms, <15 MB audio+mel RAM).
+// - Pass 2 (WeSpeaker): single opened AVAudioFile + AVAudioConverter advancing sequentially across
+//   time-sorted segments (forward seek with 100 ms source-rate preroll only when gap > 2s).
+// - Embed cut: single windowed read via source-rate framePosition + 100 ms AAC preroll trim.
+// - Live session: authorizedStartFrame floor, explicit gap-range subtraction (dropped packets never
+//   count as covered speech), and 400 ms watermark wait eliminating stdin/socket channel races.
 
 private enum WorkerEngineError: Error {
     case invalidRequest(String)
@@ -14,61 +23,304 @@ private enum WorkerEngineError: Error {
     case modelUnavailable
 }
 
-private func loadMonoAudio(_ url: URL, targetRate: Double) throws -> [Float] {
+/// Safe stride-aware MLMultiArray helpers preserving both Float32 fast-path and Float16/generic fallback.
+private enum MultiArrayFastIO {
+    @inline(__always)
+    static func zero(_ arr: MLMultiArray) {
+        let count = arr.count
+        if arr.dataType == .float32, isContiguous(arr) {
+            memset(arr.dataPointer, 0, count * MemoryLayout<Float>.size)
+            return
+        }
+        for i in 0..<count { arr[i] = 0 }
+    }
+
+    @inline(__always)
+    static func isContiguous(_ arr: MLMultiArray) -> Bool {
+        let shape = arr.shape.map(\.intValue)
+        let strides = arr.strides.map(\.intValue)
+        guard shape.count == strides.count, !shape.isEmpty else { return false }
+        var expected = 1
+        for i in stride(from: shape.count - 1, through: 0, by: -1) {
+            if shape[i] > 1 && strides[i] != expected { return false }
+            expected *= max(1, shape[i])
+        }
+        return true
+    }
+
+    @inline(__always)
+    static func writeScalar(_ arr: MLMultiArray, value: Float) {
+        if arr.dataType == .float32 {
+            arr.dataPointer.assumingMemoryBound(to: Float.self)[0] = value
+        } else {
+            arr[0] = NSNumber(value: value)
+        }
+    }
+
+    @inline(__always)
+    static func readFloat(_ arr: MLMultiArray, flatIndex: Int) -> Float {
+        if arr.dataType == .float32, isContiguous(arr) {
+            return arr.dataPointer.assumingMemoryBound(to: Float.self)[flatIndex]
+        }
+        return arr[flatIndex].floatValue
+    }
+
+    static func copyFlat(_ src: MLMultiArray, to dst: MLMultiArray) {
+        let n = min(src.count, dst.count)
+        if src.dataType == .float32 && dst.dataType == .float32 && isContiguous(src) && isContiguous(dst) {
+            memcpy(dst.dataPointer, src.dataPointer, n * MemoryLayout<Float>.size)
+            return
+        }
+        if src.dataType == .float32 && dst.dataType == .float32 && src.shape == dst.shape && src.shape.count >= 2 {
+            let sStrides = src.strides.map(\.intValue)
+            let dStrides = dst.strides.map(\.intValue)
+            let dims = src.shape.map(\.intValue)
+            let sPtr = src.dataPointer.assumingMemoryBound(to: Float.self)
+            let dPtr = dst.dataPointer.assumingMemoryBound(to: Float.self)
+            let lastDim = dims[dims.count - 1]
+            let prevDim = dims[dims.count - 2]
+            if dims.dropLast(2).allSatisfy({ $0 == 1 }) {
+                let sRow = sStrides[dims.count - 2]
+                let sCol = sStrides[dims.count - 1]
+                let dRow = dStrides[dims.count - 2]
+                let dCol = dStrides[dims.count - 1]
+                for r in 0..<prevDim {
+                    let sr = r * sRow
+                    let dr = r * dRow
+                    for c in 0..<lastDim {
+                        dPtr[dr + c * dCol] = sPtr[sr + c * sCol]
+                    }
+                }
+                return
+            }
+        }
+        for i in 0..<n { dst[i] = src[i] }
+    }
+
+    static func copyTransposed2D(_ src: MLMultiArray, rows: Int, cols: Int, to dst: MLMultiArray) {
+        // Maps src[t, k] (rows=998, cols=80) -> dst[k, t] (80 x 998), respecting exact strides.
+        if src.dataType == .float32 && dst.dataType == .float32 && src.shape.count >= 2 && dst.shape.count >= 2 {
+            let sStrides = src.strides.map(\.intValue)
+            let dStrides = dst.strides.map(\.intValue)
+            let sRow = sStrides[sStrides.count - 2]
+            let sCol = sStrides[sStrides.count - 1]
+            let dRow = dStrides[dStrides.count - 2]
+            let dCol = dStrides[dStrides.count - 1]
+            let sPtr = src.dataPointer.assumingMemoryBound(to: Float.self)
+            let dPtr = dst.dataPointer.assumingMemoryBound(to: Float.self)
+            for t in 0..<rows {
+                let srcBase = t * sRow
+                for k in 0..<cols {
+                    dPtr[k * dRow + t * dCol] = sPtr[srcBase + k * sCol]
+                }
+            }
+            return
+        }
+        for t in 0..<rows {
+            for k in 0..<cols {
+                dst[k * rows + t] = src[t * cols + k]
+            }
+        }
+    }
+}
+
+/// Bounded streaming 16 kHz mono decoder feeding 4s source blocks into a callback (zero full-file RAM buffer).
+private func streamDecodeMono16k(_ url: URL, chunkSeconds: Double = 4.0, onChunk: (UnsafeBufferPointer<Float>) throws -> Void) throws {
     let file = try AVAudioFile(forReading: url)
     let srcFmt = file.processingFormat
     let totalFrames = file.length
-    guard totalFrames > 0 else { return [] }
-    guard let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: targetRate, channels: 1, interleaved: false),
+    guard totalFrames > 0, srcFmt.sampleRate > 0 else { return }
+    guard let dstFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
           let converter = AVAudioConverter(from: srcFmt, to: dstFmt) else {
         throw WorkerEngineError.audioLoadFailed
     }
-    let chunkSize: AVAudioFrameCount = 65_536
-    var output: [Float] = []
-    output.reserveCapacity(Int(Double(totalFrames) * targetRate / srcFmt.sampleRate) + 1024)
+
+    let srcChunkFrames = AVAudioFrameCount(max(4_096, min(262_144, Int((srcFmt.sampleRate * chunkSeconds).rounded()))))
+    let dstChunkFrames = AVAudioFrameCount(max(4_096, Int((16_000.0 * chunkSeconds).rounded()) + 2_048))
+    guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: srcChunkFrames),
+          let dstBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: dstChunkFrames) else {
+        throw WorkerEngineError.audioLoadFailed
+    }
+
     while true {
-        guard let dstBuf = AVAudioPCMBuffer(pcmFormat: dstFmt, frameCapacity: chunkSize) else {
-            throw WorkerEngineError.audioLoadFailed
-        }
+        dstBuf.frameLength = 0
         var readFailed = false
         var err: NSError?
-        let convStatus = converter.convert(to: dstBuf, error: &err) { _, status in
+        let status = converter.convert(to: dstBuf, error: &err) { _, outStatus in
             if file.framePosition >= totalFrames {
-                status.pointee = .endOfStream
+                outStatus.pointee = .endOfStream
                 return nil
             }
             let left = totalFrames - file.framePosition
-            let toRead = AVAudioFrameCount(min(Int64(chunkSize), left))
-            guard let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: toRead) else {
-                readFailed = true
-                status.pointee = .endOfStream
-                return nil
-            }
+            let toRead = AVAudioFrameCount(min(Int64(srcChunkFrames), left))
+            srcBuf.frameLength = 0
             do {
                 try file.read(into: srcBuf, frameCount: toRead)
             } catch {
                 readFailed = true
-                status.pointee = .endOfStream
+                outStatus.pointee = .endOfStream
                 return nil
             }
             if srcBuf.frameLength == 0 {
-                status.pointee = .endOfStream
+                outStatus.pointee = .endOfStream
                 return nil
             }
-            status.pointee = .haveData
+            outStatus.pointee = .haveData
             return srcBuf
         }
-        if readFailed || err != nil || convStatus == .error {
+        if readFailed || err != nil || status == .error {
             throw WorkerEngineError.audioLoadFailed
         }
         if dstBuf.frameLength > 0, let ptr = dstBuf.floatChannelData?[0] {
-            output.append(contentsOf: UnsafeBufferPointer(start: ptr, count: Int(dstBuf.frameLength)))
+            try onChunk(UnsafeBufferPointer(start: ptr, count: Int(dstBuf.frameLength)))
         }
-        if convStatus == .endOfStream || (dstBuf.frameLength == 0 && file.framePosition >= totalFrames) {
+        if status == .endOfStream || (dstBuf.frameLength == 0 && file.framePosition >= totalFrames) {
             break
         }
     }
-    return output
+}
+
+/// Single-handle sequential 16 kHz mono window reader for Pass 2 & handleEmbedCut.
+/// Reuses one AVAudioFile + AVAudioConverter; seeks forward with 100 ms source-rate AAC preroll when gap > 2s.
+private final class SequentialAudioWindowReader {
+    private let file: AVAudioFile
+    private let srcFmt: AVAudioFormat
+    private let dstFmt: AVAudioFormat
+    private let converter: AVAudioConverter
+    private let totalFrames: Int64
+    private let srcChunkFrames: AVAudioFrameCount
+    private let dstChunkFrames: AVAudioFrameCount
+    private let srcBuf: AVAudioPCMBuffer
+    private let dstBuf: AVAudioPCMBuffer
+
+    private var ring: [Float] = []
+    private var ringHead = 0
+    private var ringStartFrame16k: Int64 = 0
+    private var eofReached = false
+
+    init(url: URL) throws {
+        let f = try AVAudioFile(forReading: url)
+        let sFmt = f.processingFormat
+        guard f.length > 0, sFmt.sampleRate > 0,
+              let dFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+              let conv = AVAudioConverter(from: sFmt, to: dFmt) else {
+            throw WorkerEngineError.audioLoadFailed
+        }
+        let sChunk = AVAudioFrameCount(max(4_096, min(131_072, Int((sFmt.sampleRate * 2.0).rounded()))))
+        let dChunk = AVAudioFrameCount(36_000)
+        guard let sb = AVAudioPCMBuffer(pcmFormat: sFmt, frameCapacity: sChunk),
+              let db = AVAudioPCMBuffer(pcmFormat: dFmt, frameCapacity: dChunk) else {
+            throw WorkerEngineError.audioLoadFailed
+        }
+        self.file = f
+        self.srcFmt = sFmt
+        self.dstFmt = dFmt
+        self.converter = conv
+        self.totalFrames = f.length
+        self.srcChunkFrames = sChunk
+        self.dstChunkFrames = dChunk
+        self.srcBuf = sb
+        self.dstBuf = db
+    }
+
+    private var bufferedCount: Int { ring.count - ringHead }
+    private var bufferedEndFrame16k: Int64 { ringStartFrame16k + Int64(bufferedCount) }
+
+    private func resetAndSeek(toTargetFrame16k target16k: Int64) {
+        // 100 ms AAC preroll in source file sample rate to eliminate MDCT transient distortion on seek.
+        let preroll16k: Int64 = 1_600
+        let seek16k = max(0, target16k - preroll16k)
+        let ratio = srcFmt.sampleRate / 16_000.0
+        let seekSrc = max(0, min(totalFrames, Int64((Double(seek16k) * ratio).rounded(.down))))
+        file.framePosition = seekSrc
+        converter.reset()
+        ring.removeAll(keepingCapacity: true)
+        ringHead = 0
+        ringStartFrame16k = Int64((Double(seekSrc) * 16_000.0 / srcFmt.sampleRate).rounded())
+        eofReached = seekSrc >= totalFrames
+    }
+
+    private func decodeMore() throws {
+        guard !eofReached else { return }
+        dstBuf.frameLength = 0
+        var readFailed = false
+        var err: NSError?
+        let status = converter.convert(to: dstBuf, error: &err) { _, outStatus in
+            if self.file.framePosition >= self.totalFrames {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            let left = self.totalFrames - self.file.framePosition
+            let toRead = AVAudioFrameCount(min(Int64(self.srcChunkFrames), left))
+            self.srcBuf.frameLength = 0
+            do {
+                try self.file.read(into: self.srcBuf, frameCount: toRead)
+            } catch {
+                readFailed = true
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            if self.srcBuf.frameLength == 0 {
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            outStatus.pointee = .haveData
+            return self.srcBuf
+        }
+        if readFailed || err != nil || status == .error {
+            throw WorkerEngineError.audioLoadFailed
+        }
+        if dstBuf.frameLength > 0, let ptr = dstBuf.floatChannelData?[0] {
+            ring.append(contentsOf: UnsafeBufferPointer(start: ptr, count: Int(dstBuf.frameLength)))
+        }
+        if status == .endOfStream || (dstBuf.frameLength == 0 && file.framePosition >= totalFrames) {
+            eofReached = true
+        }
+    }
+
+    private func discardBefore(_ frame16k: Int64) {
+        guard frame16k > ringStartFrame16k else { return }
+        let advance = min(bufferedCount, Int(frame16k - ringStartFrame16k))
+        ringHead += advance
+        ringStartFrame16k += Int64(advance)
+        if ringHead >= 32_768 {
+            ring.removeFirst(ringHead)
+            ringHead = 0
+        }
+    }
+
+    /// Read exact 16 kHz mono slice for [startMS, endMS). Supports sequential ascending calls or arbitrary seek.
+    func readWindow(startMS: Int, endMS: Int) throws -> [Float] {
+        guard endMS > startMS, startMS >= 0 else { return [] }
+        let wantStart = Int64(startMS) * 16
+        let wantEnd = Int64(endMS) * 16
+
+        if wantStart < ringStartFrame16k || wantStart > bufferedEndFrame16k + 32_000 {
+            resetAndSeek(toTargetFrame16k: wantStart)
+        }
+        while !eofReached && bufferedEndFrame16k < wantEnd {
+            try decodeMore()
+            if ringStartFrame16k + 32_768 < wantStart {
+                discardBefore(wantStart)
+            }
+        }
+        let availStart = max(wantStart, ringStartFrame16k)
+        let availEnd = min(wantEnd, bufferedEndFrame16k)
+        guard availEnd > availStart else { return [] }
+        let lo = ringHead + Int(availStart - ringStartFrame16k)
+        let hi = ringHead + Int(availEnd - ringStartFrame16k)
+        let out = Array(ring[lo..<hi])
+        // Trim past frames while keeping a small 1s overlap margin for slightly overlapping timestamps.
+        if wantStart > 16_000 {
+            discardBefore(wantStart - 16_000)
+        }
+        return out
+    }
+}
+
+private func loadMonoAudioWindow(_ url: URL, startMS: Int, endMS: Int) throws -> [Float] {
+    let reader = try SequentialAudioWindowReader(url: url)
+    return try reader.readWindow(startMS: startMS, endMS: endMS)
 }
 
 private func decimate16kTo8k(_ samples16k: [Float]) -> [Float] {
@@ -122,6 +374,12 @@ private final class Community1Embedder {
     private let emb: MLModel
     private let cleanupFBank: () -> Void
     private let cleanupEmb: () -> Void
+    private let audioArr: MLMultiArray
+    private let selectedArr: MLMultiArray
+    private let weightsArr: MLMultiArray
+    private let maxSamples: Int
+    private let fProvider: MLDictionaryFeatureProvider
+    private let eProvider: MLDictionaryFeatureProvider
 
     init(modelDir: URL) throws {
         let f = try SpeakerPinnedCoreML.loadIsolated(
@@ -133,10 +391,36 @@ private final class Community1Embedder {
                 modelDir.appendingPathComponent("Embedding.mlmodelc", isDirectory: true),
                 files: SpeakerModelManifest.embeddingFiles
             )
+            guard let cAudio = f.model.modelDescription.inputDescriptionsByName["audio"]?.multiArrayConstraint,
+                  let cSel = e.model.modelDescription.inputDescriptionsByName["fbank_features"]?.multiArrayConstraint,
+                  let cW = e.model.modelDescription.inputDescriptionsByName["weights"]?.multiArrayConstraint else {
+                e.cleanup()
+                throw WorkerEngineError.modelUnavailable
+            }
+            let aArr = try MLMultiArray(shape: cAudio.shape, dataType: cAudio.dataType)
+            let sArr = try MLMultiArray(shape: cSel.shape, dataType: cSel.dataType)
+            let wArr = try MLMultiArray(shape: cW.shape, dataType: cW.dataType)
+            if wArr.dataType == .float32 && MultiArrayFastIO.isContiguous(wArr) {
+                let wPtr = wArr.dataPointer.assumingMemoryBound(to: Float.self)
+                for i in 0..<wArr.count { wPtr[i] = 1.0 }
+            } else {
+                for i in 0..<wArr.count { wArr[i] = 1 }
+            }
             self.fbank = f.model
             self.cleanupFBank = f.cleanup
             self.emb = e.model
             self.cleanupEmb = e.cleanup
+            self.audioArr = aArr
+            self.selectedArr = sArr
+            self.weightsArr = wArr
+            self.maxSamples = cAudio.shape.map(\.intValue).reduce(1, *)
+            self.fProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "audio": MLFeatureValue(multiArray: aArr),
+            ])
+            self.eProvider = try MLDictionaryFeatureProvider(dictionary: [
+                "fbank_features": MLFeatureValue(multiArray: sArr),
+                "weights": MLFeatureValue(multiArray: wArr),
+            ])
         } catch {
             f.cleanup()
             throw error
@@ -150,13 +434,7 @@ private final class Community1Embedder {
 
     func extract(samples16k: ArraySlice<Float>) throws -> [Float] {
         guard !samples16k.isEmpty else { throw WorkerEngineError.audioLoadFailed }
-        guard let cAudio = fbank.modelDescription.inputDescriptionsByName["audio"]?.multiArrayConstraint,
-              let cSel = emb.modelDescription.inputDescriptionsByName["fbank_features"]?.multiArrayConstraint,
-              let cW = emb.modelDescription.inputDescriptionsByName["weights"]?.multiArrayConstraint else {
-            throw WorkerEngineError.modelUnavailable
-        }
         // Cap to 10s (160,000 samples) centered on utterance; tile shorter clean segments per FluidAudio Community-1 recipe.
-        let maxSamples = cAudio.shape.map(\.intValue).reduce(1, *)
         let slice: ArraySlice<Float>
         if samples16k.count > maxSamples {
             let excess = samples16k.count - maxSamples
@@ -165,38 +443,59 @@ private final class Community1Embedder {
         } else {
             slice = samples16k
         }
-        let audio = try MLMultiArray(shape: cAudio.shape, dataType: cAudio.dataType)
-        let outPtr = audio.dataPointer.bindMemory(to: Float.self, capacity: audio.count)
         let base = slice.startIndex
         let len = slice.count
-        for i in 0..<audio.count {
-            outPtr[i] = slice[base + (i % len)]
-        }
-        let fProvider = try MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audio)])
-        guard let fOut = try fbank.prediction(from: fProvider).featureValue(for: "fbank_features")?.multiArrayValue else {
-            throw WorkerEngineError.modelUnavailable
-        }
-        let selected = try MLMultiArray(shape: cSel.shape, dataType: cSel.dataType)
-        if fOut.shape == [1, 1, 80, 998] || fOut.shape == [1, 80, 998] {
-            for i in 0..<selected.count { selected[i] = fOut[i] }
-        } else if fOut.shape == [1, 998, 80] || fOut.shape == [1, 1, 998, 80] {
-            for t in 0..<998 { for k in 0..<80 { selected[k * 998 + t] = fOut[t * 80 + k] } }
+        if audioArr.dataType == .float32 && MultiArrayFastIO.isContiguous(audioArr) {
+            let outPtr = audioArr.dataPointer.assumingMemoryBound(to: Float.self)
+            var dstOff = 0
+            let total = audioArr.count
+            slice.withUnsafeBufferPointer { srcBuf in
+                guard let srcBase = srcBuf.baseAddress else { return }
+                while dstOff < total {
+                    let take = min(len, total - dstOff)
+                    memcpy(outPtr.advanced(by: dstOff), srcBase, take * MemoryLayout<Float>.size)
+                    dstOff += take
+                }
+            }
         } else {
-            throw WorkerEngineError.modelUnavailable
+            for i in 0..<audioArr.count {
+                audioArr[i] = NSNumber(value: slice[base + (i % len)])
+            }
         }
-        let weights = try MLMultiArray(shape: cW.shape, dataType: cW.dataType)
-        for i in 0..<weights.count { weights[i] = 1 }
-        let eProvider = try MLDictionaryFeatureProvider(dictionary: [
-            "fbank_features": MLFeatureValue(multiArray: selected),
-            "weights": MLFeatureValue(multiArray: weights),
-        ])
-        guard let eOut = try emb.prediction(from: eProvider).featureValue(for: "embedding")?.multiArrayValue,
-              eOut.count == 256 else {
-            throw WorkerEngineError.modelUnavailable
+        let raw: [Float] = try autoreleasepool {
+            guard let fOut = try fbank.prediction(from: fProvider).featureValue(for: "fbank_features")?.multiArrayValue else {
+                throw WorkerEngineError.modelUnavailable
+            }
+            if fOut.shape == [1, 1, 80, 998] || fOut.shape == [1, 80, 998] {
+                MultiArrayFastIO.copyFlat(fOut, to: selectedArr)
+            } else if fOut.shape == [1, 998, 80] || fOut.shape == [1, 1, 998, 80] {
+                MultiArrayFastIO.copyTransposed2D(fOut, rows: 998, cols: 80, to: selectedArr)
+            } else {
+                throw WorkerEngineError.modelUnavailable
+            }
+            guard let eOut = try emb.prediction(from: eProvider).featureValue(for: "embedding")?.multiArrayValue,
+                  eOut.count == 256 else {
+                throw WorkerEngineError.modelUnavailable
+            }
+            return (0..<256).map { MultiArrayFastIO.readFloat(eOut, flatIndex: $0) }
         }
-        let raw = (0..<256).map { eOut[$0].floatValue }
         guard let norm = normalizeVector(raw) else { throw WorkerEngineError.modelUnavailable }
         return norm
+    }
+}
+
+private final class StaticFeatureProvider: NSObject, MLFeatureProvider {
+    private let values: [String: MLFeatureValue]
+    let featureNames: Set<String>
+
+    init(values: [String: MLFeatureValue]) {
+        self.values = values
+        self.featureNames = Set(values.keys)
+        super.init()
+    }
+
+    func featureValue(for featureName: String) -> MLFeatureValue? {
+        values[featureName]
     }
 }
 
@@ -204,39 +503,70 @@ private final class ProductionLSEEND {
     private let model: MLModel
     private let cleanup: () -> Void
     private let fft: FFTSetup
-    private var input: [String: MLMultiArray] = [:]
     private let stateNames = ["enc_ret_kv", "enc_ret_scale", "enc_conv_cache", "dec_ret_kv", "dec_ret_scale", "top_buffer"]
+
+    // Ping-pong pre-allocated state banks + zero-copy MLPredictionOptions.outputBackings (eliminates 260k IOSurface allocs/hr).
+    private var frameArr: MLMultiArray!
+    private var ingestArr: MLMultiArray!
+    private var decodeArr: MLMultiArray!
+    private var logitsOut: MLMultiArray!
+    private var bankA: [String: MLMultiArray] = [:]
+    private var bankB: [String: MLMultiArray] = [:]
+    private var providerA: StaticFeatureProvider!
+    private var providerB: StaticFeatureProvider!
+    private var optionsAB: MLPredictionOptions!
+    private var optionsBA: MLPredictionOptions!
+    private var parity = 0
+
+    // O(1) cursor-indexed buffers (never O(N^2) removeFirst per frame).
     private var pcm = [Float](repeating: 0, count: 100)
-    private var mels = Array(repeating: [Float](repeating: 0, count: 23), count: 7)
+    private var pcmHead = 0
+    private var mels = [Float](repeating: 0, count: 7 * 23) // flat row-major (frames * 23)
+    private var melHeadFrames = 0
     private var mean = [Float](repeating: 0, count: 23)
     private var processedMels = 0
     private var modelSteps = 0
-    private let window = (0..<200).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / 200) }
-    private let filter: [[Float]]
 
-    init(modelDir: URL) throws {
+    // Pre-allocated DSP work buffers (zero per-10ms heap allocation).
+    private let window = (0..<200).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / 200) }
+    private let flatFilter: [Float] // contiguous 23 x 513 row-major matrix
+    private var fftReal = [Float](repeating: 0, count: 1024)
+    private var fftImag = [Float](repeating: 0, count: 1024)
+    private var fftPowers = [Float](repeating: 0, count: 513)
+    private var bandEnergies = [Float](repeating: 0, count: 23)
+
+    init(modelDir: URL, computeUnits: MLComputeUnits = .cpuOnly) throws {
+        // LS-EEND step is a tiny stateful recurrent model (15x23 inputs, ~37k steps/hour);
+        // .cpuOnly + ping-pong outputBackings avoids ANE IPC & per-step IOSurface allocation while staying bit-exact.
+        let envCU = ProcessInfo.processInfo.environment["VERA_LSEEND_COMPUTE_UNITS"]
+        let resolvedUnits: MLComputeUnits = (envCU == "ane") ? .cpuAndNeuralEngine : computeUnits
         let loaded = try SpeakerPinnedCoreML.loadIsolated(
             modelDir.appendingPathComponent("ls_eend_dih3_step.mlmodelc", isDirectory: true),
-            files: SpeakerModelManifest.lseendFiles
+            files: SpeakerModelManifest.lseendFiles,
+            computeUnits: resolvedUnits
         )
         self.model = loaded.model
         self.cleanup = loaded.cleanup
         func hz(_ mel: Double) -> Double { mel < 15 ? mel * (200 / 3) : 1000 * exp(log(6.4) / 27 * (mel - 15)) }
         let maxMel = 15 + log(4) / (log(6.4) / 27)
         let nodes = (0..<25).map { hz(maxMel * Double($0) / 24) }
-        self.filter = (0..<23).map { i in
-            (0...512).map { bin in
+        var flat = [Float](repeating: 0, count: 23 * 513)
+        for i in 0..<23 {
+            let rowBase = i * 513
+            for bin in 0...512 {
                 let f = Double(bin) * 8000 / 1024
                 let a = (f - nodes[i]) / (nodes[i + 1] - nodes[i])
                 let b = (nodes[i + 2] - f) / (nodes[i + 2] - nodes[i + 1])
-                return Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
+                flat[rowBase + bin] = Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
             }
         }
+        self.flatFilter = flat
         guard let fft = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
             loaded.cleanup()
             throw WorkerEngineError.modelUnavailable
         }
         self.fft = fft
+        try allocateBuffers()
         try reset()
     }
 
@@ -245,94 +575,180 @@ private final class ProductionLSEEND {
         cleanup()
     }
 
+    private func allocateBuffers() throws {
+        let inDescs = model.modelDescription.inputDescriptionsByName
+        let outDescs = model.modelDescription.outputDescriptionsByName
+        guard let cFrame = inDescs["frame"]?.multiArrayConstraint,
+              let cIngest = inDescs["ingest"]?.multiArrayConstraint,
+              let cDecode = inDescs["decode"]?.multiArrayConstraint,
+              let cLogits = outDescs["full_logits"]?.multiArrayConstraint else {
+            throw WorkerEngineError.modelUnavailable
+        }
+        frameArr = try MLMultiArray(shape: cFrame.shape, dataType: cFrame.dataType)
+        ingestArr = try MLMultiArray(shape: cIngest.shape, dataType: cIngest.dataType)
+        decodeArr = try MLMultiArray(shape: cDecode.shape, dataType: cDecode.dataType)
+        logitsOut = try MLMultiArray(shape: cLogits.shape, dataType: cLogits.dataType)
+
+        var aBank: [String: MLMultiArray] = [:]
+        var bBank: [String: MLMultiArray] = [:]
+        var aFeat: [String: MLFeatureValue] = [
+            "frame": MLFeatureValue(multiArray: frameArr),
+            "ingest": MLFeatureValue(multiArray: ingestArr),
+            "decode": MLFeatureValue(multiArray: decodeArr),
+        ]
+        var bFeat = aFeat
+        var backAB: [String: Any] = ["full_logits": logitsOut!]
+        var backBA: [String: Any] = ["full_logits": logitsOut!]
+
+        for name in stateNames {
+            guard let c = inDescs[name]?.multiArrayConstraint else { throw WorkerEngineError.modelUnavailable }
+            let arrA = try MLMultiArray(shape: c.shape, dataType: c.dataType)
+            let arrB = try MLMultiArray(shape: c.shape, dataType: c.dataType)
+            aBank[name] = arrA
+            bBank[name] = arrB
+            aFeat[name] = MLFeatureValue(multiArray: arrA)
+            bFeat[name] = MLFeatureValue(multiArray: arrB)
+            backAB[name + "_out"] = arrB
+            backBA[name + "_out"] = arrA
+        }
+
+        bankA = aBank
+        bankB = bBank
+        providerA = StaticFeatureProvider(values: aFeat)
+        providerB = StaticFeatureProvider(values: bFeat)
+        let optAB = MLPredictionOptions()
+        optAB.outputBackings = backAB
+        optionsAB = optAB
+        let optBA = MLPredictionOptions()
+        optBA.outputBackings = backBA
+        optionsBA = optBA
+    }
+
     func reset() throws {
         pcm = [Float](repeating: 0, count: 100)
-        mels = Array(repeating: [Float](repeating: 0, count: 23), count: 7)
+        pcmHead = 0
+        mels = [Float](repeating: 0, count: 7 * 23)
+        melHeadFrames = 0
         mean = [Float](repeating: 0, count: 23)
         processedMels = 0
         modelSteps = 0
-        var next: [String: MLMultiArray] = [:]
-        for (name, desc) in model.modelDescription.inputDescriptionsByName {
-            guard let c = desc.multiArrayConstraint else { throw WorkerEngineError.modelUnavailable }
-            let arr = try MLMultiArray(shape: c.shape, dataType: c.dataType)
-            for i in 0..<arr.count { arr[i] = 0 }
-            next[name] = arr
+        parity = 0
+        MultiArrayFastIO.zero(frameArr)
+        MultiArrayFastIO.zero(ingestArr)
+        MultiArrayFastIO.zero(decodeArr)
+        MultiArrayFastIO.zero(logitsOut)
+        for name in stateNames {
+            if let a = bankA[name] { MultiArrayFastIO.zero(a) }
+            if let b = bankB[name] { MultiArrayFastIO.zero(b) }
         }
-        input = next
     }
 
-    private func melFrame() -> [Float] {
-        var real = [Float](repeating: 0, count: 1024)
-        var imag = real
-        for i in window.indices { real[i + 412] = pcm[i] * window[i] }
-        real.withUnsafeMutableBufferPointer { r in
-            imag.withUnsafeMutableBufferPointer { im in
-                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                vDSP_fft_zip(fft, &split, 1, 10, FFTDirection(FFT_FORWARD))
+    private func computeNextMelFrame() {
+        _ = fftReal.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+        _ = fftImag.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+        pcm.withUnsafeBufferPointer { pBuf in
+            window.withUnsafeBufferPointer { wBuf in
+                fftReal.withUnsafeMutableBufferPointer { rBuf in
+                    vDSP_vmul(pBuf.baseAddress!.advanced(by: pcmHead), 1,
+                              wBuf.baseAddress!, 1,
+                              rBuf.baseAddress!.advanced(by: 412), 1,
+                              200)
+                }
             }
         }
-        let powers = (0...512).map { real[$0] * real[$0] + imag[$0] * imag[$0] }
-        return filter.map { band in
-            var e: Float = 0
-            vDSP_dotpr(powers, 1, band, 1, &e, 513)
-            return log10(max(e, 1e-10))
+        fftReal.withUnsafeMutableBufferPointer { r in
+            fftImag.withUnsafeMutableBufferPointer { im in
+                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
+                vDSP_fft_zip(fft, &split, 1, 10, FFTDirection(FFT_FORWARD))
+                fftPowers.withUnsafeMutableBufferPointer { pOut in
+                    vDSP_zvmags(&split, 1, pOut.baseAddress!, 1, 513)
+                }
+            }
+        }
+        vDSP_mmul(flatFilter, 1, fftPowers, 1, &bandEnergies, 1, 23, 1, 513)
+        processedMels += 1
+        let invN = 1.0 / Float(processedMels)
+        for bandIdx in 0..<23 {
+            let val = log10(max(bandEnergies[bandIdx], 1e-10))
+            mean[bandIdx] += (val - mean[bandIdx]) * invN
+            mels.append(val - mean[bandIdx])
         }
     }
 
     /// Push 8 kHz mono samples (arbitrary length) and return 10 Hz slot bitmasks (bit k = speaker slot k+1).
     func push(_ samples8k: [Float]) throws -> [UInt16] {
         pcm.append(contentsOf: samples8k)
-        while pcm.count >= 200 {
-            let row = melFrame()
-            processedMels += 1
-            for i in 0..<23 { mean[i] += (row[i] - mean[i]) / Float(processedMels) }
-            mels.append(zip(row, mean).map(-))
-            pcm.removeFirst(80)
+        while pcm.count - pcmHead >= 200 {
+            computeNextMelFrame()
+            pcmHead += 80
+        }
+        if pcmHead >= 16_384 {
+            pcm.removeFirst(pcmHead)
+            pcmHead = 0
         }
         return try stepAvailable()
     }
 
     func finish() throws -> [UInt16] {
-        pcm.append(contentsOf: [Float](repeating: 0, count: 8000))
-        while pcm.count >= 200 {
-            let row = melFrame()
-            processedMels += 1
-            for i in 0..<23 { mean[i] += (row[i] - mean[i]) / Float(processedMels) }
-            mels.append(zip(row, mean).map(-))
-            pcm.removeFirst(80)
-        }
-        return try stepAvailable()
+        return try push([Float](repeating: 0, count: 8000))
     }
 
     private func stepAvailable() throws -> [UInt16] {
         var masks: [UInt16] = []
-        while mels.count >= 15 {
-            guard let flat = input["frame"], let ingest = input["ingest"], let decode = input["decode"] else {
-                throw WorkerEngineError.modelUnavailable
-            }
-            for (i, v) in mels.prefix(15).joined().enumerated() { flat[i] = NSNumber(value: v) }
-            ingest[0] = 1
-            decode[0] = modelSteps >= 9 ? 1 : 0
-            let provider = try MLDictionaryFeatureProvider(dictionary: input.mapValues { MLFeatureValue(multiArray: $0) })
-            let pred = try model.prediction(from: provider)
-            for name in stateNames {
-                guard let st = pred.featureValue(for: name + "_out")?.multiArrayValue else {
-                    throw WorkerEngineError.modelUnavailable
+        guard let flat = frameArr, let ingest = ingestArr, let decode = decodeArr, let logits = logitsOut else {
+            throw WorkerEngineError.modelUnavailable
+        }
+        let flatIsFloat32Contig = (flat.dataType == .float32 && MultiArrayFastIO.isContiguous(flat) && flat.count >= 345)
+        let flatPtr = flatIsFloat32Contig ? flat.dataPointer.assumingMemoryBound(to: Float.self) : nil
+        let logitsIsFloat32Contig = (logits.dataType == .float32 && MultiArrayFastIO.isContiguous(logits) && logits.count >= 12)
+        let logitsPtr = logitsIsFloat32Contig ? logits.dataPointer.assumingMemoryBound(to: Float.self) : nil
+
+        while (mels.count / 23) - melHeadFrames >= 15 {
+            try autoreleasepool {
+                let baseFloatOffset = melHeadFrames * 23
+                if let flatPtr {
+                    _ = mels.withUnsafeBufferPointer { buf in
+                        memcpy(flatPtr, buf.baseAddress!.advanced(by: baseFloatOffset), 345 * MemoryLayout<Float>.size)
+                    }
+                } else {
+                    for i in 0..<345 {
+                        flat[i] = NSNumber(value: mels[baseFloatOffset + i])
+                    }
                 }
-                input[name] = st
-            }
-            if modelSteps >= 9 {
-                guard let logits = pred.featureValue(for: "full_logits")?.multiArrayValue, logits.count >= 12 else {
-                    throw WorkerEngineError.modelUnavailable
+                MultiArrayFastIO.writeScalar(ingest, value: 1.0)
+                MultiArrayFastIO.writeScalar(decode, value: modelSteps >= 9 ? 1.0 : 0.0)
+
+                if parity == 0 {
+                    _ = try model.prediction(from: providerA, options: optionsAB)
+                } else {
+                    _ = try model.prediction(from: providerB, options: optionsBA)
                 }
-                var mask: UInt16 = 0
-                for slot in 1...10 where logits[slot].doubleValue > 0.0 {
-                    mask |= (1 << UInt16(slot - 1))
+                parity ^= 1
+
+                if modelSteps >= 9 {
+                    var mask: UInt16 = 0
+                    if let logitsPtr {
+                        for slot in 1...10 {
+                            if logitsPtr[slot] > 0.0 {
+                                mask |= (1 << UInt16(slot - 1))
+                            }
+                        }
+                    } else {
+                        for slot in 1...10 {
+                            if MultiArrayFastIO.readFloat(logits, flatIndex: slot) > 0.0 {
+                                mask |= (1 << UInt16(slot - 1))
+                            }
+                        }
+                    }
+                    masks.append(mask)
                 }
-                masks.append(mask)
+                melHeadFrames += 10
+                modelSteps += 1
             }
-            mels.removeFirst(10)
-            modelSteps += 1
+        }
+        if melHeadFrames >= 1_024 {
+            mels.removeFirst(melHeadFrames * 23)
+            melHeadFrames = 0
         }
         return masks
     }
@@ -438,6 +854,8 @@ private struct SegmentResultOutput: Encodable {
 private struct AnalyzeFileResponse: Encodable {
     let ok: Bool
     let model_generation: String
+    let pass1_ms: Int
+    let pass2_ms: Int
     let segments: [SegmentResultOutput]
 }
 
@@ -447,11 +865,13 @@ private struct EmbedCutRequest: Decodable {
     let audio_path: String
     let start_ms: Int
     let end_ms: Int
+    let full_decode_reference: Bool?
 }
 
 private struct EmbedCutResponse: Encodable {
     let ok: Bool
     let voiced_ms: Int
+    let engine_ms: Int
     let model_generation: String
     let embedding: [Float]
 }
@@ -463,6 +883,7 @@ private struct LiveSessionInit: Decodable {
     let host_pid: Int32
     let source_pid: Int32
     let cluster_threshold: Double?
+    let authorized_start_frame: UInt64?
 }
 
 private struct LiveCommand: Decodable {
@@ -501,16 +922,51 @@ private func handleAnalyzeFile(_ data: Data) throws {
     let req = try JSONDecoder().decode(AnalyzeFileRequest.self, from: data)
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
-    let samples16k = try loadMonoAudio(audioURL, targetRate: 16_000)
-    let samples8k = decimate16kTo8k(samples16k)
 
-    let lseend = try ProductionLSEEND(modelDir: modelDir)
-    let rawMasks = try lseend.push(samples8k) + lseend.finish()
-    let smoothed = ProductionLSEEND.medianSmooth(rawMasks)
+    // Pass 1: Bounded 4s streaming decode -> exact 2:1 decimation -> O(N) cursor ProductionLSEEND.
+    // Scoped inside autoreleasepool so LS-EEND CoreML model & temp dir deallocate BEFORE Pass 2 loads Community-1.
+    let (smoothed, pass1MS): ([UInt16], Int) = try autoreleasepool {
+        let p1Start = DispatchTime.now().uptimeNanoseconds
+        let lseend = try ProductionLSEEND(modelDir: modelDir)
+        var rawMasks: [UInt16] = []
+        var carryOddSample: Float? = nil
+        var chunk8k: [Float] = []
+        chunk8k.reserveCapacity(36_000)
+
+        try streamDecodeMono16k(audioURL, chunkSeconds: 4.0) { buf in
+            guard !buf.isEmpty else { return }
+            chunk8k.removeAll(keepingCapacity: true)
+            var i = 0
+            if let carry = carryOddSample {
+                chunk8k.append(0.5 * (carry + buf[0]))
+                carryOddSample = nil
+                i = 1
+            }
+            while i + 1 < buf.count {
+                chunk8k.append(0.5 * (buf[i] + buf[i + 1]))
+                i += 2
+            }
+            if i < buf.count {
+                carryOddSample = buf[i]
+            }
+            if !chunk8k.isEmpty {
+                rawMasks.append(contentsOf: try lseend.push(chunk8k))
+            }
+        }
+        rawMasks.append(contentsOf: try lseend.finish())
+        let sm = ProductionLSEEND.medianSmooth(rawMasks)
+        let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
+        return (sm, elapsed)
+    }
+
+    // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments.
+    let p2Start = DispatchTime.now().uptimeNanoseconds
     let embedder = try Community1Embedder(modelDir: modelDir)
     let clusterer = OnlineCosineClusterer(threshold: req.cluster_threshold ?? 0.68)
+    let reader = try SequentialAudioWindowReader(url: audioURL)
 
     struct PendingSeg {
+        let origIndex: Int
         let input: AnalyzeFileRequest.SegmentInput
         let quality: String
         let voicedMS: Int
@@ -519,36 +975,47 @@ private func handleAnalyzeFile(_ data: Data) throws {
         var assignedGroup: String?
     }
 
-    var working: [PendingSeg] = []
+    let sortedIndices = req.segments.indices.sorted {
+        if req.segments[$0].start_ms != req.segments[$1].start_ms {
+            return req.segments[$0].start_ms < req.segments[$1].start_ms
+        }
+        return $0 < $1
+    }
+
+    var working = [PendingSeg?](repeating: nil, count: req.segments.count)
     var slotToGroupVotes: [Int: [String: Int]] = [:]
 
-    for seg in req.segments {
-        let sFrame = max(0, min(samples16k.count, seg.start_ms * 16))
-        let eFrame = max(sFrame, min(samples16k.count, seg.end_ms * 16))
-        guard eFrame > sFrame else {
-            working.append(PendingSeg(input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, assignedGroup: nil))
+    for origIdx in sortedIndices {
+        let seg = req.segments[origIdx]
+        guard seg.end_ms > seg.start_ms, seg.start_ms >= 0 else {
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, assignedGroup: nil)
             continue
         }
-        let slice = samples16k[sFrame..<eFrame]
-        let voiced = activeVoicedMS(slice)
         let (overlapFrac, dominantSlot) = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: seg.start_ms, endMS: seg.end_ms)
         if overlapFrac >= 0.35 {
-            working.append(PendingSeg(input: seg, quality: "overlap", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil))
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil)
             continue
         }
+        let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
+        guard !samples.isEmpty else {
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, assignedGroup: nil)
+            continue
+        }
+        let slice = samples[samples.startIndex..<samples.endIndex]
+        let voiced = activeVoicedMS(slice)
         if voiced >= 1_500 {
             let vec = try embedder.extract(samples16k: slice)
             let gid = clusterer.assign(vec)
             if let slot = dominantSlot {
                 slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
             }
-            working.append(PendingSeg(input: seg, quality: "speech", voicedMS: voiced, embedding: vec, dominantSlot: dominantSlot, assignedGroup: gid))
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "speech", voicedMS: voiced, embedding: vec, dominantSlot: dominantSlot, assignedGroup: gid)
         } else {
-            working.append(PendingSeg(input: seg, quality: "short", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil))
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "short", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil)
         }
     }
 
-    // Second pass: re-align clustered embeddings against final centroids & map short segments via dominant LS-EEND slot.
+    // Re-align clustered embeddings against final centroids & map short segments via dominant LS-EEND slot.
     var slotMajorityGroup: [Int: String] = [:]
     for (slot, votes) in slotToGroupVotes {
         if let top = votes.max(by: { $0.value < $1.value })?.key {
@@ -557,7 +1024,9 @@ private func handleAnalyzeFile(_ data: Data) throws {
     }
 
     var results: [SegmentResultOutput] = []
-    for item in working {
+    results.reserveCapacity(req.segments.count)
+    for itemOpt in working {
+        guard let item = itemOpt else { continue }
         if item.quality == "speech", let vec = item.embedding {
             let finalGroup = clusterer.bestExistingGroup(vec) ?? item.assignedGroup
             results.append(SegmentResultOutput(
@@ -596,13 +1065,37 @@ private func handleAnalyzeFile(_ data: Data) throws {
         }
     }
 
+    let pass2MS = Int((DispatchTime.now().uptimeNanoseconds - p2Start) / 1_000_000)
     let response = AnalyzeFileResponse(
         ok: true,
         model_generation: SpeakerModelManifest.productionEmbeddingGeneration.uuidString,
+        pass1_ms: pass1MS,
+        pass2_ms: pass2MS,
         segments: results
     )
     let encoded = try JSONEncoder().encode(response)
-    FileHandle.standardOutput.write(encoded + Data([10]))
+    try FileHandle.standardOutput.write(contentsOf: encoded + Data([10]))
+}
+
+private func loadMonoAudioFullStreamSlice(_ url: URL, startMS: Int, endMS: Int) throws -> [Float] {
+    let wantStart = Int64(startMS) * 16
+    let wantEnd = Int64(endMS) * 16
+    guard wantEnd > wantStart else { return [] }
+    var out: [Float] = []
+    out.reserveCapacity(Int(wantEnd - wantStart))
+    var cursor: Int64 = 0
+    try streamDecodeMono16k(url, chunkSeconds: 4.0) { buf in
+        let next = cursor + Int64(buf.count)
+        if next > wantStart && cursor < wantEnd {
+            let lo = Int(max(0, wantStart - cursor))
+            let hi = Int(min(Int64(buf.count), wantEnd - cursor))
+            if hi > lo {
+                out.append(contentsOf: buf[lo..<hi])
+            }
+        }
+        cursor = next
+    }
+    return out
 }
 
 private func handleEmbedCut(_ data: Data) throws {
@@ -613,88 +1106,155 @@ private func handleEmbedCut(_ data: Data) throws {
     }
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
-    let samples16k = try loadMonoAudio(audioURL, targetRate: 16_000)
-    let sFrame = max(0, min(samples16k.count, req.start_ms * 16))
-    let eFrame = max(sFrame, min(samples16k.count, req.end_ms * 16))
-    guard eFrame > sFrame else { throw WorkerEngineError.audioLoadFailed }
-    let slice = samples16k[sFrame..<eFrame]
+    let embedder = try Community1Embedder(modelDir: modelDir)
+    let t0 = DispatchTime.now().uptimeNanoseconds
+    // Windowed decode using source-rate framePosition + 100 ms AAC preroll (<0.5s on 2-hour M4A).
+    let samples16k: [Float]
+    if req.full_decode_reference == true {
+        samples16k = try loadMonoAudioFullStreamSlice(audioURL, startMS: req.start_ms, endMS: req.end_ms)
+    } else {
+        samples16k = try loadMonoAudioWindow(audioURL, startMS: req.start_ms, endMS: req.end_ms)
+    }
+    guard !samples16k.isEmpty else { throw WorkerEngineError.audioLoadFailed }
+    let slice = samples16k[samples16k.startIndex..<samples16k.endIndex]
     let voiced = activeVoicedMS(slice)
     guard voiced >= 2_000 else { throw WorkerEngineError.invalidRequest("insufficient_speech") }
-    let embedder = try Community1Embedder(modelDir: modelDir)
     let vec = try embedder.extract(samples16k: slice)
+    let engineMS = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
     let response = EmbedCutResponse(
         ok: true,
         voiced_ms: voiced,
+        engine_ms: engineMS,
         model_generation: SpeakerModelManifest.productionEmbeddingGeneration.uuidString,
         embedding: vec
     )
     let encoded = try JSONEncoder().encode(response)
-    FileHandle.standardOutput.write(encoded + Data([10]))
+    try FileHandle.standardOutput.write(contentsOf: encoded + Data([10]))
 }
 
-/// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + time-aligned 10 Hz LS-EEND masks.
+/// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + time-aligned 10 Hz LS-EEND masks,
+/// with authorized-start floor, explicit dropped-frame gap subtraction, and condition-based watermark waiting.
 private final class LiveAudioState: @unchecked Sendable {
-    private let lock = NSLock()
+    private let cond = NSCondition()
     private let maxSamples = 45 * 16_000
-    private let maxMaskGapFrames: UInt64 = 5 * 16_000 // >5s silence resets LS-EEND cleanly
     private var ring: [Float] = []
     private var ringStartFrame: UInt64 = 0
+    private var authorizedStartFrame: UInt64
+    private var authorizedPinned: Bool
+    private var maxIngestedFrame: UInt64 = 0
+    private var gapRanges: [(start: UInt64, end: UInt64)] = []
     private var rawMasks: [UInt16] = []
     private var masksStartStep: Int = 0
     private var masksFeedEndFrame: UInt64 = 0
     private var masksInitialized = false
     private let lseend: ProductionLSEEND
     private var residual16k: [Float] = []
+    private var stopped = false
 
-    init(lseend: ProductionLSEEND) {
+    init(lseend: ProductionLSEEND, authorizedStartFrame: UInt64? = nil) {
         self.lseend = lseend
+        if let floor = authorizedStartFrame {
+            self.authorizedStartFrame = floor
+            self.authorizedPinned = true
+        } else {
+            self.authorizedStartFrame = 0
+            self.authorizedPinned = false
+        }
         self.ring.reserveCapacity(maxSamples)
+    }
+
+    func signalStop() {
+        cond.lock()
+        stopped = true
+        cond.broadcast()
+        cond.unlock()
+    }
+
+    func waitForWatermark(targetEndFrame16k: UInt64, timeoutSeconds: TimeInterval = 0.40) {
+        let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
+        cond.lock()
+        while !stopped && maxIngestedFrame < targetEndFrame16k {
+            if !cond.wait(until: deadline) {
+                break
+            }
+        }
+        cond.unlock()
     }
 
     func ingest(startFrame: UInt64, samples: [Float]) {
         guard !samples.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        // 1. Maintain exact 16 kHz ring buffer timeline (never splice silence into speech after >45s gap).
+        cond.lock()
+        defer {
+            cond.broadcast()
+            cond.unlock()
+        }
+
+        // Enforce authorizedStartFrame floor: drop any pre-authorization frames (No Look-Behind G3).
+        var effStart = startFrame
+        var effSamples = samples
+        if authorizedPinned {
+            let pktEnd = startFrame + UInt64(samples.count)
+            if pktEnd <= authorizedStartFrame {
+                return
+            }
+            if startFrame < authorizedStartFrame {
+                let skip = Int(authorizedStartFrame - startFrame)
+                effStart = authorizedStartFrame
+                effSamples = Array(samples.dropFirst(skip))
+            }
+        } else {
+            authorizedStartFrame = startFrame
+            authorizedPinned = true
+        }
+
+        // 1. Maintain exact 16 kHz ring buffer timeline & record explicit gap ranges (dropped packets != speech).
         if ring.isEmpty {
-            ringStartFrame = startFrame
+            ringStartFrame = effStart
         } else {
             let expected = ringStartFrame + UInt64(ring.count)
-            if startFrame > expected {
-                let gap = startFrame - expected
+            if effStart > expected {
+                let gap = effStart - expected
+                gapRanges.append((start: expected, end: effStart))
                 if gap >= UInt64(maxSamples) {
                     ring.removeAll(keepingCapacity: true)
-                    ringStartFrame = startFrame
+                    ringStartFrame = effStart
                 } else {
                     ring.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
                 }
+            } else if effStart < expected {
+                // Overlapping/duplicate packet: trim already-ingested prefix.
+                let overlap = Int(expected - effStart)
+                if overlap >= effSamples.count { return }
+                effStart = expected
+                effSamples = Array(effSamples.dropFirst(overlap))
             }
         }
-        ring.append(contentsOf: samples)
+        ring.append(contentsOf: effSamples)
         if ring.count > maxSamples {
             let trim = ring.count - maxSamples
             ring.removeFirst(trim)
             ringStartFrame += UInt64(trim)
         }
+        gapRanges.removeAll { $0.end <= ringStartFrame }
+        maxIngestedFrame = max(maxIngestedFrame, ringStartFrame + UInt64(ring.count))
 
         // 2. Maintain time-aligned 10 Hz LS-EEND masks (1600 samples at 16 kHz = 100 ms = 1 step).
         if !masksInitialized {
             masksInitialized = true
-            masksStartStep = Int(startFrame / 1600)
-            masksFeedEndFrame = startFrame
-        } else if startFrame > masksFeedEndFrame {
-            let gap = startFrame - masksFeedEndFrame
-            if gap >= maxMaskGapFrames {
-                _ = try? lseend.reset()
+            masksStartStep = Int(effStart / 1600)
+            masksFeedEndFrame = effStart
+        } else if effStart > masksFeedEndFrame {
+            let gap = effStart - masksFeedEndFrame
+            if gap >= UInt64(maxSamples) {
                 residual16k.removeAll(keepingCapacity: true)
                 rawMasks.removeAll(keepingCapacity: true)
-                masksStartStep = Int(startFrame / 1600)
+                masksStartStep = Int(effStart / 1600)
             } else {
                 residual16k.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
             }
         }
-        residual16k.append(contentsOf: samples)
-        masksFeedEndFrame = max(masksFeedEndFrame, startFrame + UInt64(samples.count))
+        residual16k.append(contentsOf: effSamples)
+        masksFeedEndFrame = max(masksFeedEndFrame, effStart + UInt64(effSamples.count))
         let even = (residual16k.count / 2) * 2
         if even >= 1600 {
             let chunk16 = Array(residual16k.prefix(even))
@@ -712,8 +1272,8 @@ private final class LiveAudioState: @unchecked Sendable {
     }
 
     func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?) {
-        lock.lock()
-        // Slice only local window + 2-frame median halo (O(window) instead of O(N) inside lock).
+        cond.lock()
+        defer { cond.unlock() }
         let absLo = max(0, startMS / 100)
         let absHi = max(absLo + 1, (endMS + 99) / 100)
         let relLo = absLo - masksStartStep
@@ -746,21 +1306,38 @@ private final class LiveAudioState: @unchecked Sendable {
                 }
             }
         }
+
         let wantStart = UInt64(max(0, startMS)) * 16
         let wantEnd = UInt64(max(startMS, endMS)) * 16
+        let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
+        guard wantCount > 0 else { return (nil, overlap, slot) }
+
+        let floorFrame = max(ringStartFrame, authorizedStartFrame)
         let ringEnd = ringStartFrame + UInt64(ring.count)
-        let lo = max(wantStart, ringStartFrame)
+        let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
-        let extracted: [Float]?
-        if hi > lo && (hi - lo) >= 16_000 {
-            let iLo = Int(lo - ringStartFrame)
-            let iHi = Int(hi - ringStartFrame)
-            extracted = Array(ring[iLo..<iHi])
-        } else {
-            extracted = nil
+        guard hi > lo else { return (nil, overlap, slot) }
+
+        // Subtract all dropped-frame gap ranges inside [lo, hi) so dropped packets never inflate coverage (G3).
+        var droppedFrames: UInt64 = 0
+        for g in gapRanges {
+            let gLo = max(lo, g.start)
+            let gHi = min(hi, g.end)
+            if gHi > gLo {
+                droppedFrames += (gHi - gLo)
+            }
         }
-        lock.unlock()
-        return (extracted, overlap, slot)
+        let coveredFrames = hi - lo
+        let validFrames = coveredFrames > droppedFrames ? (coveredFrames - droppedFrames) : 0
+        let coverageRatio = Double(validFrames) / Double(wantCount)
+
+        // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
+        guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
+            return (nil, overlap, slot)
+        }
+        let iLo = Int(lo - ringStartFrame)
+        let iHi = Int(hi - ringStartFrame)
+        return (Array(ring[iLo..<iHi]), overlap, slot)
     }
 }
 
@@ -785,7 +1362,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
     let modelDir = URL(fileURLWithPath: cfg.model_dir, isDirectory: true)
     let lseend = try ProductionLSEEND(modelDir: modelDir)
     let embedder = try Community1Embedder(modelDir: modelDir)
-    let state = LiveAudioState(lseend: lseend)
+    let state = LiveAudioState(lseend: lseend, authorizedStartFrame: cfg.authorized_start_frame)
     let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.68)
     var slotToGroupVotes: [Int: [String: Int]] = [:]
 
@@ -807,6 +1384,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
         stopLock.lock()
         shouldStop = true
         stopLock.unlock()
+        state.signalStop()
     }
 
     // Background audio ingest thread
@@ -852,6 +1430,10 @@ private func handleLiveSession(_ firstLine: Data) throws {
         }
         if cmd.cmd == "classify_segment",
            let segID = cmd.segment_id, let sMS = cmd.start_ms, let eMS = cmd.end_ms {
+            // Wait up to 400 ms for in-flight AF_UNIX audio frames up to end_ms before slicing (G3).
+            if eMS > sMS {
+                state.waitForWatermark(targetEndFrame16k: UInt64(eMS) * 16, timeoutSeconds: 0.40)
+            }
             let (samples, overlapFrac, dominantSlot) = state.extractWindow(startMS: sMS, endMS: eMS)
             var out: SegmentResultOutput
             if overlapFrac >= 0.35 {

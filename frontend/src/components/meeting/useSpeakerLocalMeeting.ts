@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { LocalApi } from './LocalMeetingMaterials'
 import type { SpeakerFilterValue } from './SpeakerLocalBar'
@@ -105,6 +106,28 @@ export function useSpeakerLocalMeeting({
     return () => window.clearTimeout(timer)
   }, [liveActive, lastFinalSegmentKey, refresh])
 
+  // Subscribe to native DesktopHost `zsjh-meeting-dirty` events for zero-polling refresh when late live
+  // segment results or background offline analysis complete (G7).
+  const dirtySubActive = Boolean(enabledByContext && meetingId)
+  useEffect(() => {
+    if (!dirtySubActive) return
+    let pendingTimer: number | null = null
+    const onDirty = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ meetingId?: string }>).detail
+      if (detail?.meetingId && detail.meetingId !== meetingIdRef.current) return
+      if (pendingTimer !== null) return
+      pendingTimer = window.setTimeout(() => {
+        pendingTimer = null
+        void refresh(true, false)
+      }, 220)
+    }
+    window.addEventListener('zsjh-meeting-dirty', onDirty as EventListener)
+    return () => {
+      window.removeEventListener('zsjh-meeting-dirty', onDirty as EventListener)
+      if (pendingTimer !== null) window.clearTimeout(pendingTimer)
+    }
+  }, [dirtySubActive, refresh])
+
   const toggleMeetingEnabled = useCallback(async (next: boolean) => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
@@ -117,6 +140,8 @@ export function useSpeakerLocalMeeting({
       setView(updated)
       if (!next) setFilter('all')
     }
+    postNative({ action: 'syncLiveSpeakerSession', meetingId: mid, enabled: next })
+    postNative({ action: 'wakeSpeakerLocal' })
   }, [])
 
   const triggerAnalyze = useCallback(async () => {
@@ -151,11 +176,14 @@ export function useSpeakerLocalMeeting({
       )
       if (meetingIdRef.current === mid) setView(updated)
     } catch (err) {
+      if (err instanceof ApiError && err.status === 409) {
+        await refresh(true, true)
+      }
       const msg = err instanceof Error ? err.message : '更新发言人标注失败，请重试'
       onNotify?.(msg)
       throw err
     }
-  }, [onNotify])
+  }, [onNotify, refresh])
 
   const undoLabel = useCallback(async () => {
     const fn = apiRef.current

@@ -92,10 +92,14 @@ public struct AudioConfig: Equatable, Sendable {
     public let recordingDirectory: URL?
     public let captureEpoch: String?
     public let speakerLiveTargets: [SpeakerLiveTrackTarget]
+    public let speakerPrebufferEnabled: Bool
+    public let speakerSessionID: String?
     public init(meetingID: String, sources: [AudioSourceKind] = [.system], locale: String = "zh-CN",
                 transcribe: Bool = true, includedProcessID: Int32? = nil,
                 recordingDirectory: URL? = nil, captureEpoch: String? = nil,
-                speakerLiveTargets: [SpeakerLiveTrackTarget] = []) {
+                speakerLiveTargets: [SpeakerLiveTrackTarget] = [],
+                speakerPrebufferEnabled: Bool = false,
+                speakerSessionID: String? = nil) {
         self.meetingID = meetingID
         self.sources = sources
         self.locale = locale
@@ -104,6 +108,8 @@ public struct AudioConfig: Equatable, Sendable {
         self.recordingDirectory = recordingDirectory
         self.captureEpoch = captureEpoch
         self.speakerLiveTargets = speakerLiveTargets
+        self.speakerPrebufferEnabled = speakerPrebufferEnabled
+        self.speakerSessionID = speakerSessionID
     }
 }
 

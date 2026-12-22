@@ -601,6 +601,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return payload
 
     def update_readiness(self, principal):
+        if sl := getattr(self, "speaker_local", None):
+            sl.sweep_stale_jobs_if_needed(principal["project_id"])
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, principal["project_id"])
             meetings = [m for m in self.store._all(db, "wb_meeting") if m["project_id"] == principal["project_id"]]
@@ -724,6 +726,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 created["runtime"] = runtime_identity(include_backend=True)
             self._event(db, m, "meeting.created", created)
             self._save(db, m)
+            if (sl := getattr(self, "speaker_local", None)) and m.get("mode") != "demo":
+                sl.init_new_meeting_in(db, m, principal["id"])
         self.publish_index(m["id"])
         return m
 
@@ -1874,10 +1878,35 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 source = "manual:" + (event_id or f"{principal['id']}:{value.segment_id}:{value.revision}")
                 # The receive clock is not part of a manual event's identity.
                 data.pop("occurred_at", None)
+            def _transcript_meta(seg_row, *, needs_cls: bool) -> dict:
+                if not seg_row:
+                    return {
+                        "canonical_segment_id": f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}",
+                        "current_revision": int(value.revision),
+                        "current_type": value.type,
+                        "audio_start_ms": value.audio_start_ms,
+                        "audio_end_ms": value.audio_end_ms,
+                        "needs_acoustic_classification": False,
+                    }
+                return {
+                    "canonical_segment_id": seg_row["segment_id"],
+                    "current_revision": int(seg_row["revision"]),
+                    "current_type": seg_row["type"],
+                    "audio_start_ms": seg_row.get("audio_start_ms"),
+                    "audio_end_ms": seg_row.get("audio_end_ms"),
+                    "needs_acoustic_classification": bool(needs_cls),
+                }
+
             previous = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source)).fetchone()
             if previous:
                 prior = json.loads(previous[0])
                 require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
+                if value.type.startswith("transcript."):
+                    sid_p = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                    cur_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid_p,)).fetchone()
+                    cur_seg = json.loads(cur_row[0]) if cur_row else None
+                    if cur_seg and cur_seg.get("revision") != prior.get("current_revision"):
+                        prior = {**prior, **_transcript_meta(cur_seg, needs_cls=False)}
                 return prior
             epoch = self._capture_event_binding(m, value) if not manual and value.source != "file" else None
             if value.source == "file":
@@ -1904,7 +1933,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
                 previous_segment = json.loads(row[0]) if row else None
                 if previous_segment is None and value.code == "fallback_unrefined":
-                    return {"type": value.type, "accepted": True}
+                    return {"type": value.type, "accepted": True, **_transcript_meta(None, needs_cls=False)}
                 require(m["state"] != "ended" or previous_segment is not None, "结束后只接受已有片段的尾部修订", 409)
                 effective_revision = value.revision
                 if previous_segment:
@@ -1914,7 +1943,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 "seq": previous_segment["event_seq"], "meeting_id": mid,
                                 "source_event_id": source, "type": value.type,
                                 "actor_ref": principal["id"],
-                                "received_at": previous_segment["received_at"], "payload": data}
+                                "received_at": previous_segment["received_at"], "payload": data,
+                                **_transcript_meta(previous_segment, needs_cls=False)}
                     if previous_segment.get("manually_corrected"):
                         if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
                             cleaned = dict(previous_segment)
@@ -1923,11 +1953,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 cleaned.pop("code", None)
                             self.store._put(db, "wb_segment", key, cleaned)
                             self._save(db, m)
-                        return {"type": value.type, "accepted": True}
+                            previous_segment = cleaned
+                        return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
                     if (previous_segment["type"] == "transcript.retracted"
                             and value.supersedes_revision is not None
                             and value.supersedes_revision < previous_segment["revision"]):
-                        return {"type": value.type, "accepted": True}
+                        return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
                     if value.supersedes_revision is not None and value.revision <= previous_segment["revision"]:
                         if value.code == "fallback_unrefined":
                             if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
@@ -1936,13 +1967,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 cleaned["code"] = "fallback_unrefined"
                                 self.store._put(db, "wb_segment", key, cleaned)
                                 self._save(db, m)
-                            return {"type": value.type, "accepted": True}
+                                previous_segment = cleaned
+                            return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
                         if value.provider == "qwen_local" or value.code == "refined":
                             if previous_segment["type"] == "transcript.final" and not previous_segment.get("manually_corrected"):
                                 effective_revision = previous_segment["revision"] + 1
                                 data["revision"] = effective_revision
                             else:
-                                return {"type": value.type, "accepted": True}
+                                return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
                     require(effective_revision > previous_segment["revision"], "片段修订过期", 409)
                 now = time.time()
                 event_seq = (previous_segment["event_seq"] if previous_segment and value.type == "transcript.interim"
@@ -1981,7 +2013,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if value.type == "transcript.interim" and not manual:
                     return {"id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
                             "meeting_id": mid, "source_event_id": source, "type": value.type,
-                            "actor_ref": principal["id"], "received_at": now, "payload": data}
+                            "actor_ref": principal["id"], "received_at": now, "payload": data,
+                            **_transcript_meta(segment, needs_cls=False)}
                 was_final_retraction = (
                     value.type == "transcript.retracted"
                     and previous_segment is not None
@@ -2062,6 +2095,30 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                             recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
             event = self.store._append(db, m, source, value.type, principal["id"], data,
                                              is_transcript and value.type != "transcript.interim")
+            if is_transcript:
+                s_ms = segment.get("audio_start_ms")
+                e_ms = segment.get("audio_end_ms")
+                bounds_changed = (
+                    previous_segment is None
+                    or previous_segment.get("type") == "transcript.interim"
+                    or previous_segment.get("audio_start_ms") != s_ms
+                    or previous_segment.get("audio_end_ms") != e_ms
+                )
+                needs_cls = bool(
+                    not manual
+                    and value.source != "file"
+                    and m["state"] == "active"
+                    and segment.get("type") == "transcript.final"
+                    and isinstance(s_ms, int)
+                    and isinstance(e_ms, int)
+                    and 0 <= s_ms < e_ms
+                    and bounds_changed
+                )
+                event.update(_transcript_meta(segment, needs_cls=needs_cls))
+                db.execute(
+                    "UPDATE events SET data=? WHERE meeting=? AND seq=?",
+                    (json.dumps(event, ensure_ascii=False, separators=(",", ":")), mid, event["seq"]),
+                )
             if (value.type == "transcript.final" and
                     (previous_segment is None or previous_segment["type"] == "transcript.interim")):
                 invalidate_reading(m)
@@ -3367,6 +3424,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         merged_indices = []
         with self.store.transaction() as db:
             self.business_memory.recover(db)
+            if sl := getattr(self, "speaker_local", None):
+                sl.recover_in(db)
             meetings = self.store._all(db, "wb_meeting")
             if publish:
                 self._cleanup_revision_stages(db, meetings)

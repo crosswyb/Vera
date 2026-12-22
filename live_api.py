@@ -61,6 +61,8 @@ def create_app(database=None, config=None):
                 request.max_content_length = MAX_FILE_BYTES + 1024 * 1024
                 require(request.mimetype == "multipart/form-data", "请使用文件表单添加资料", 415)
             else:
+                if request.endpoint == "speaker_local_internal_analyze_complete":
+                    request.max_content_length = 2 * 1024 * 1024
                 require(request.is_json, "修改请求必须使用 JSON", 415, **rejected)
         if request.endpoint in {"workbench_attach_reference", "workbench_list_references",
                                 "workbench_search_references", "workbench_locate_reference",

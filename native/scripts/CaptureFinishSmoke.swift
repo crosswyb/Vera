@@ -665,12 +665,47 @@ extension DesktopController {
     }
 }
 
+private func verifyConsentGatedSpeakerRelay() throws {
+    let relay = ConsentGatedSpeakerRelay()
+    let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
+    func makeBuf(val: Float, frames: AVAudioFrameCount) -> AVAudioPCMBuffer {
+        let b = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: frames)!
+        b.frameLength = frames
+        for i in 0..<Int(frames) { b.floatChannelData![0][i] = val }
+        return b
+    }
+    // 1. Disarmed by default: zero buffering when OFF (G3).
+    relay.enqueue(makeBuf(val: 0.25, frames: 1600), startFrameSourceRate: 0, sourceSampleRate: 16_000)
+    let offState = relay.syncBufferedSummaryForTesting()
+    precondition(!offState.armed && offState.sampleCount == 0, "Disarmed relay must never buffer audio")
+
+    // 2. Arm at frame 320_000 (20s): pre-20s frames dropped, >= 20s frames buffered (No Look-Behind).
+    let authFloor = relay.arm(sessionID: "ls_test_1", authorizedStartFrameSourceRate: 320_000, sourceSampleRate: 16_000)
+    precondition(authFloor == 320_000)
+    relay.enqueue(makeBuf(val: 0.25, frames: 16_000), startFrameSourceRate: 192_000, sourceSampleRate: 16_000) // 12s..13s -> dropped!
+    relay.enqueue(makeBuf(val: 0.25, frames: 32_000), startFrameSourceRate: 304_000, sourceSampleRate: 16_000) // 19s..21s -> trimmed to 20s..21s!
+    let armedState = relay.syncBufferedSummaryForTesting()
+    precondition(armedState.armed && armedState.sampleCount > 0 && (armedState.minStartFrame ?? 0) >= 320_000,
+                 "Armed relay leaked pre-authorization frames: \(armedState)")
+
+    // 3. Wrong session revoke does not drop active session; matching revoke zeroes and deallocates immediately.
+    relay.revoke(sessionID: "ls_wrong")
+    precondition(relay.syncBufferedSummaryForTesting().armed)
+    relay.revoke(sessionID: "ls_test_1")
+    let revokedState = relay.syncBufferedSummaryForTesting()
+    precondition(!revokedState.armed && revokedState.sampleCount == 0 && revokedState.minStartFrame == nil,
+                 "Revoked relay did not zero/clear pre-buffer")
+    relay.close()
+    print("ConsentGatedSpeakerRelay passed: default-off zero-buffer, arm at 20s drops 12-20s look-behind, session-scoped revoke zeroes buffer.")
+}
+
 @main
 struct CaptureFinishSmokeMain {
     @MainActor static func main() async throws {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        try verifyConsentGatedSpeakerRelay()
         try await DesktopController.verifyQuitRequiresLocalReceipt()
         try await DesktopController.verifyConfigRecovery()
         if CommandLine.arguments.contains("--headless-quit-only") { return }

@@ -21,6 +21,8 @@ private struct Command: Decodable {
     var sampleVersion: String?
     var kind: String?
     var speakerTracks: [SpeakerLiveTrackTarget]?
+    var speakerPrebufferEnabled: Bool?
+    var speakerSessionID: String?
     enum CodingKeys: String, CodingKey {
         case command, source, sources, locale, seconds, outbox, speech, kind
         case leaseExpiresUptime = "lease_expires_uptime", testID = "test_id"
@@ -29,6 +31,8 @@ private struct Command: Decodable {
         case processID = "process_id"
         case recordingDirectory = "recording_directory", captureEpoch = "capture_epoch"
         case speakerTracks = "speaker_tracks"
+        case speakerPrebufferEnabled = "speaker_prebuffer_enabled"
+        case speakerSessionID = "speaker_session_id"
     }
 }
 
@@ -216,7 +220,9 @@ private final class Host {
                             includedProcessID: command.processID,
                             recordingDirectory: command.recordingDirectory.map { URL(fileURLWithPath: $0, isDirectory: true) },
                             captureEpoch: command.captureEpoch,
-                            speakerLiveTargets: command.speakerTracks ?? []), speech: command.speech, lease: lease)
+                            speakerLiveTargets: command.speakerTracks ?? [],
+                            speakerPrebufferEnabled: command.speakerPrebufferEnabled ?? false,
+                            speakerSessionID: command.speakerSessionID), speech: command.speech, lease: lease)
                     } catch AudioCoreError.microphoneDenied {
                         core.reportError(code: "microphone_denied", detail: "麦克风权限未开启，请在系统设置中允许真实交互使用麦克风，再重新开始收听。")
                     } catch AudioCoreError.systemAudioDenied {
@@ -229,8 +235,28 @@ private final class Host {
                 }
             case "speech_revoke":
                 if command.captureEpoch == currentEpoch { lease?.revoke() }
+            case "speaker_arm":
+                if let epoch = command.captureEpoch, epoch == currentEpoch,
+                   let sid = command.speakerSessionID, !sid.isEmpty,
+                   let starts = core.armSpeakerProcessing(epoch: epoch, sessionID: sid) {
+                    var encodedStarts: [String: NSNumber] = [:]
+                    for (k, v) in starts { encodedStarts[k] = NSNumber(value: v) }
+                    writer.write([
+                        "type": "speaker.armed",
+                        "meeting_id": command.meetingID ?? "",
+                        "capture_epoch": epoch,
+                        "speaker_session_id": sid,
+                        "authorized_start_frames": encodedStarts,
+                    ])
+                }
+            case "speaker_attach":
+                if let epoch = command.captureEpoch, epoch == currentEpoch,
+                   let sid = command.speakerSessionID, !sid.isEmpty,
+                   let tracks = command.speakerTracks, !tracks.isEmpty {
+                    _ = core.attachSpeakerProcessing(epoch: epoch, sessionID: sid, targets: tracks)
+                }
             case "speaker_stop":
-                core.revokeSpeakerProcessing()
+                core.revokeSpeakerProcessing(epoch: command.captureEpoch, sessionID: command.speakerSessionID)
             case "speech_probe": startProbe(command)
             case "cancel_speech_probe":
                 if command.testID == probeID { probe?.cancel() }
