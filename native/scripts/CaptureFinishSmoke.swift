@@ -126,6 +126,19 @@ extension DesktopController {
         precondition((try? host.resolveTranscriptAudio(source, meeting: info)) == nil)
         try FileManager.default.removeItem(at: url)
         precondition((try? host.resolveTranscriptAudio(source, meeting: info)) == nil)
+        let caf = folder.appendingPathComponent("valid.caf")
+        let format = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1)!
+        let audio = try AVAudioFile(forWriting: caf, settings: format.settings)
+        let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 32_016)!
+        pcm.frameLength = 32_016
+        pcm.floatChannelData![0].initialize(repeating: 0.05, count: 32_016)
+        try audio.write(from: pcm)
+        audio.close()
+        let duration = try Self.transcriptAudioPlayer(caf).duration
+        let valid = try Self.playbackRange(start: 100, end: 2051, duration: duration)
+        precondition(valid.lowerBound == 0 && valid.upperBound == duration)
+        precondition((try? Self.playbackRange(start: 100, end: 2052, duration: duration)) == nil)
+        precondition((try? Self.playbackRange(start: 2001, end: 2040, duration: duration)) == nil)
         print("transcript audio identity, bounds and localized decode failure passed")
     }
 

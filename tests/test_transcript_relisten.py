@@ -69,7 +69,13 @@ class TranscriptRelistenTests(unittest.TestCase):
         track, merged = self.archived_source()
         source = lambda: self.wb.transcript_source(self.owner, self.mid, self.sid)
         track.write_bytes(b"synthetic mic")
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["recordings"][0]["closed_identity"] = identity(track)
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
         self.assertEqual(source()["recording_id"], "ep1:microphone")
+        track.write_bytes(b"different capture")
+        self.assertEqual(source()["recording_id"], "merged")
         with self.wb.store.transaction() as db:
             meeting = self.wb.store._get(db, "wb_meeting", self.mid)
             new_track = track.rename(track.with_suffix(".m4a"))
@@ -91,6 +97,7 @@ class TranscriptRelistenTests(unittest.TestCase):
     def test_listen_refuses_unaligned_other_source_or_short_audio(self):
         self.archived_source()
         for change in [dict(epoch_count=2), dict(alignment_warning=True),
+                       dict(identity=None),
                        dict(source_ids=["ep1:system"]), dict(duration_ms=1449),
                        dict(state="pending"), dict(path="../other.m4a")]:
             with self.subTest(change=change):
@@ -105,6 +112,21 @@ class TranscriptRelistenTests(unittest.TestCase):
                 with self.wb.store.transaction() as db:
                     meeting["merged_audio"] = valid
                     self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+
+    def test_import_closed_identity_and_legacy_digest_are_verified(self):
+        original = self.audio.saved_recording(self.old)
+        sid = original["segments"][0]["segment_id"]
+        source = lambda: self.wb.transcript_source(self.owner, self.mid, sid)
+        self.assertEqual(source()["recording_id"], "file-test:file")
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            track = meeting["recordings"][0]
+            path = self.wb.writer.path(track["path"])
+            self.assertEqual(track.pop("closed_identity", None), identity(path))
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        self.assertEqual(source()["recording_id"], "file-test:file")
+        path.write_bytes(b"different import")
+        self.assertIsNone(source()["recording_id"])
 
     def test_single_source_relisten_never_claims_merged_audio(self):
         self.disputed()

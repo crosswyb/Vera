@@ -2828,6 +2828,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         catch { throw DesktopError(message: "无法读取这段本机音频，文件可能已损坏或格式不受支持。") }
     }
 
+    private static func playbackRange(start: Int, end: Int, duration: TimeInterval) throws -> Range<TimeInterval> {
+        let durationMS = duration * 1000
+        guard start >= 0, start < end, Double(start) < durationMS,
+              Double(end) <= durationMS + 50 + 0.000001 else {
+            throw DesktopError(message: "原音时间超出录音范围。")
+        }
+        return max(0, Double(start) / 1000 - 2)..<min(duration, Double(end) / 1000 + 2)
+    }
+
     private func playTranscriptSource(meeting: String, segmentID: String, revision: Int) {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ":_-"))
         guard segmentID.count <= 400, let key = segmentID.addingPercentEncoding(withAllowedCharacters: allowed) else { return }
@@ -2849,23 +2858,20 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     if let reason = source["audio_unavailable_reason"] as? String {
                         throw DesktopError(message: reason)
                     }
-                    let url: URL
-                    do { url = try resolveTranscriptAudio(source, meeting: info) }
-                    catch where attempt == 0 { continue }
-                    let player = try Self.transcriptAudioPlayer(url)
-                    guard try Self.playbackIdentity(url) == source["playback_identity"] as? String else {
-                        throw DesktopError(message: "录音已变化，请重新查看出处。")
-                    }
-                    let from = max(0, Double(start) / 1000 - 2)
-                    let until = min(player.duration, Double(end) / 1000 + 2)
-                    guard Double(end) / 1000 <= player.duration + 0.05, from < until else {
-                        throw DesktopError(message: "原音时间超出录音范围。")
-                    }
+                    let player: AVAudioPlayer
+                    do {
+                        let url = try resolveTranscriptAudio(source, meeting: info)
+                        player = try Self.transcriptAudioPlayer(url)
+                        guard try Self.playbackIdentity(url) == source["playback_identity"] as? String else {
+                            throw DesktopError(message: "录音已变化，请重新查看出处。")
+                        }
+                    } catch where attempt == 0 { continue }
+                    let range = try Self.playbackRange(start: start, end: end, duration: player.duration)
                     transcriptPlayer = player
-                    player.currentTime = from
+                    player.currentTime = range.lowerBound
                     guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
                     defer { player.stop() }
-                    try await Task.sleep(for: .seconds(until - from))
+                    try await Task.sleep(for: .seconds(range.upperBound - range.lowerBound))
                     return
                 }
             } catch is CancellationError {

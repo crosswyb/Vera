@@ -97,6 +97,17 @@ class AudioArchiveIntegrationTest(unittest.TestCase):
         self.assertFalse(capture.exists())
         self.assertNotIn('(' + capture.name + ')', self.index())
 
+    def test_replaced_closed_capture_cannot_be_resealed_by_archive(self):
+        capture = self.begin_capture()
+        capture.write_bytes(b"synthetic capture")
+        job = self.finish_capture()
+        capture.write_bytes(b"different capture")
+        with patch("live.recording_archive.encode_caf") as encoder:
+            self.wb.archive_recording(*job)
+            encoder.assert_not_called()
+        self.assertEqual(self.meeting()["recordings"][0]["archive_state"], "failed")
+        self.assertTrue(capture.exists())
+
     def test_end_waits_for_late_native_save_before_scheduling(self):
         capture = self.begin_capture()
         capture.write_bytes(b'still writing')

@@ -926,8 +926,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             recording["error"] = value.detail or "录音关闭后无法确认保存。"
         else:
             recording.pop("error", None)
+        recording["closed_identity"] = file_identity if saved else None
         if tracked_capture:
-            recording.update(closed_identity=file_identity if saved else None, closed_without_audio=closed_without_audio)
+            recording["closed_without_audio"] = closed_without_audio
         if m.get("state") == "ended":
             self._schedule_merged_audio_if_needed(m)
 

@@ -1495,6 +1495,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     source.update(transcript_playback(meeting, segment, self.writer_for(meeting)))
                 except (LiveError, OSError):
                     source.update(recording_id=None, audio_unavailable_reason="会议录音目录不可用，请检查存储位置。")
+            else:
+                source.update(recording_id=None, audio_unavailable_reason="这段原话缺少可定位的录音时间。")
             return source
 
     def correct_transcript(self, principal, mid, sid, value):

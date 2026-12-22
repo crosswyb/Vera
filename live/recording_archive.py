@@ -22,7 +22,7 @@ def identity(path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
-def audio_file_identity(meeting, record, root):
+def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
     """Return the current identity only for a usable file belonging to this meeting."""
     relative = record.get("path")
     directory = meeting.get("directory")
@@ -37,9 +37,20 @@ def audio_file_identity(meeting, record, root):
         current = identity(path)
         representation = (record.get("verified_track_archive") or {}).get("representation") or {}
         expected = record.get("identity") or record.get("archive_identity") or representation.get("identity")
-        if not expected and path.suffix.lower() == ".caf":
+        if not expected and (path.suffix.lower() == ".caf" or record.get("source") == "file"):
             expected = record.get("closed_identity")
-        if current[2] <= 0 or (expected is not None and expected != current):
+        if current[2] <= 0 or record.get("unverified_source"):
+            return None
+        # Legacy imports have a content receipt but no closing stat. Only the
+        # explicit playback reader may hash a whole file, never a writer.
+        if expected is None and verify_legacy_import and record.get("source") == "file":
+            original = meeting.get("audio_import") or {}
+            if (original.get("original_path") == relative and original.get("audio_digest")
+                    and original.get("import_id") == record.get("epoch")):
+                with path.open("rb") as stream:
+                    if hashlib.file_digest(stream, "sha256").hexdigest() == original["audio_digest"]:
+                        expected = identity(path)
+        if expected != current:
             return None
         return current
     except (OSError, ValueError, RuntimeError):
@@ -68,7 +79,7 @@ def transcript_playback(meeting, segment, writer):
             writer.path(record.get("path") or "")
         except (LiveError, OSError, RuntimeError, ValueError):
             return None
-        current = audio_file_identity(meeting, record, writer.root)
+        current = audio_file_identity(meeting, record, writer.root, verify_legacy_import=True)
         if current:
             # Do not expose file paths or inode numbers in the transcript response.
             return hashlib.sha256(":".join(map(str, current)).encode()).hexdigest()
@@ -201,8 +212,10 @@ class RecordingArchive:
                     src = self.writer_for(m).path(r['path'])
                     dst = self.writer_for(m).path(str(Path(r['path']).with_suffix('.m4a')))
                     require(src.suffix == '.caf' and src.parent == self.writer_for(m).path(m['directory']), '录音路径无效', 409)
+                    original = identity(src)
+                    require(not src.is_symlink() and r.get('closed_identity', original) == original,
+                            '录音在关闭后已变化，已保留原文件', 409)
                     if not r.get('archive_stage'):
-                        original = identity(src)
                         directory = Path(tempfile.mkdtemp(prefix='.zsjh-aac-', dir=src.parent))
                         r['archive_stage'] = {'path': str(directory.relative_to(self.writer_for(m).root)),
                                               'inode': identity(directory)[:2], 'source': original}
@@ -228,8 +241,11 @@ class RecordingArchive:
                     # A crash between the link and commit can leave our own inode at dst.
                     if not (dst.exists() and dst.samefile(staged)):
                         os.link(staged, dst)
+                    require(identity(dst) == staged_id, '归档录音已变化', 409)
                     r.update(raw_path=r['path'], path=str(dst.relative_to(self.writer_for(m).root)), bytes=dst.stat().st_size,
-                             archive_state='cleanup', archive_identity=identity(dst))
+                             archive_state='cleanup', archive_identity=staged_id)
+                    if not r.get('closed_identity'):
+                        r['unverified_source'] = True
                     # This receipt is internal and deliberately unavailable for
                     # historical/unsealed inputs, partial captures and mixed audio.
                     # The exact staged inode was decoded before publishing.
@@ -258,9 +274,10 @@ class RecordingArchive:
                         raw.unlink()
                     r.pop('raw_path')
                 clean_audio_stage(self.writer_for(m), r)
-                r.pop('archive_stage'); r.pop('archive_identity')
+                r.pop('archive_stage')
+                r['identity'] = r.pop('archive_identity')
                 r.pop('archive_error', None); r.pop('archive_error_code', None)
-                r.update(archive_state='saved', identity=identity(primary))
+                r.update(archive_state='saved')
                 self._save(db, m)
             self.publish_index(mid)
         except (AudioCodecError, OSError, LiveError) as err:
@@ -348,10 +365,16 @@ class RecordingArchive:
             for rec in grouped[ep]['records']:
                 path = writer.path(rec['path'])
                 require(path.parent == meeting_dir and path.is_file(), '分轨录音文件缺失或路径无效', 409)
+                expected = rec.get('identity') or rec.get('archive_identity')
+                if path.suffix.lower() == '.caf':
+                    expected = rec.get('closed_identity') or expected
+                require(not path.is_symlink() and (not expected or identity(path) == expected),
+                        '分轨录音已变化，不能合成', 409)
                 mix_path = path
                 if rec.get('raw_path'):
                     raw_candidate = writer.path(rec['raw_path'])
-                    if raw_candidate.parent == meeting_dir and raw_candidate.is_file():
+                    if (raw_candidate.parent == meeting_dir and raw_candidate.is_file()
+                            and identity(raw_candidate) == rec.get('closed_identity')):
                         mix_path = raw_candidate
                 elif isinstance(rec.get('deferred_caf'), dict):
                     deferred = rec['deferred_caf']
@@ -513,6 +536,8 @@ class RecordingArchive:
                     raise FileExistsError(dst)
                 require(identity(dst) == prepared['identity'], '完整音频已变化；原始文件已保留', 409)
                 m['merged_audio'] = {key: value for key, value in prepared.items() if key != 'inputs'}
+                if any(not audio_file_identity(m, record, writer.root) for record in current):
+                    m['merged_audio']['unverified_source'] = True
                 m['merged_audio'].update(state='saved', path=rel_path, stage=stage, updated_at=time.time())
                 self._event(db, m, 'recording.merged', {'epoch_count': prepared['epoch_count'],
                                                         'duration_ms': prepared['duration_ms']})
