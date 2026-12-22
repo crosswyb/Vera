@@ -1298,6 +1298,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                                          "received_at": time.time()}, principal["id"])
             if changed:
                 db.execute("PRAGMA secure_delete=ON")
+                if speakers := getattr(self, "speaker_local", None):
+                    speakers.reconcile_changed_audio_in(db, meeting)
                 self._refresh_transcript_dependents(db, meeting, affected, reconsider=True)
                 self.store.optimize_segment_fts(db)
             job["processed_ms"] = job["duration_ms"]

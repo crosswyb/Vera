@@ -75,6 +75,16 @@ describe('发言人操作范围', () => {
     expect(onApplyLabel).toHaveBeenCalledWith({ action, segment_id: 's1', expected_segment_token: 'segment-one' })
   })
 
+  it('整组忽略只清除继承的历史标注', () => {
+    const { bar, view, group, onApplyLabel } = fixture()
+    view.groups[0] = { ...group, legacy_review_name: '乙', legacy_review_count: 2 }
+    render(<SpeakerLocalBar {...bar} />)
+    fireEvent.click(screen.getByRole('button', { name: '忽略整组历史标注乙' }))
+    expect(onApplyLabel).toHaveBeenCalledWith({
+      action: 'clear_legacy_group', group_id: 'g1', expected_group_token: 'group-one',
+    })
+  })
+
   it('最后一个继承成员复核后隐藏历史组提示', () => {
     const { bar, view, group } = fixture()
     view.groups[0] = { ...group, legacy_review_name: '历史姓名', legacy_review_count: 0 }

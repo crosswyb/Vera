@@ -899,7 +899,7 @@ class SpeakerLocalService:
                 })
         return tracks
 
-    def _prepare_import(self, actor, mid):
+    def _prepare_import(self, actor, mid, *, enabling=False):
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             meeting = self._meeting(db, owner["project_id"], mid)
@@ -907,7 +907,7 @@ class SpeakerLocalService:
                 return
             settings = self._settings_in(db)
             state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
-            if settings["enabled"] and state["enabled"]:
+            if settings["enabled"] and (state["enabled"] or enabling):
                 self._verify_import(meeting, self.wb.writer_for(meeting).root)
 
     def _verify_import(self, meeting, root):
@@ -1907,6 +1907,8 @@ class SpeakerLocalService:
             return self._project_meeting_view(db, owner, meeting, settings, mstate=state)
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
+        if req.enabled:
+            self._prepare_import(actor, mid, enabling=True)
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -2056,6 +2058,7 @@ class SpeakerLocalService:
             return self._project_meeting_view(db, owner, meeting, settings)
 
     def apply_label(self, actor: dict, mid: str, req: MeetingLabelAction) -> dict:
+        self._prepare_import(actor, mid)
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -2920,6 +2923,13 @@ class SpeakerLocalService:
         state = self._ensure_schema_v3(db, state, persist=False)
         current = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
         self._reconcile_segment_basis(state, current)
+        for sid, sample in _all_by_project(db, SAMPLE_KIND, meeting["project_id"]):
+            if sample.get("meeting_id") != meeting["id"] or sample.get("state") != "waiting_vault":
+                continue
+            segment = current.get(sample.get("segment_id"))
+            if (not segment or segment.get("transcript_disputed") or _segment_basis(segment) != sample.get("basis")
+                    or segment.get("acoustic_revision", 0) != sample.get("acoustic_revision", 0)):
+                self._freeze_sample(db, sid, sample)
         state["version"] += 1
         self.wb.store._put(db, MEETING_KIND, meeting["id"], state)
 
