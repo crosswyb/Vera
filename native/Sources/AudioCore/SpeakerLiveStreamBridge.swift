@@ -325,7 +325,13 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     private var lastInputRate: Double = 0
     private var armGeneration: UInt64 = 0
     private var grant: Grant?
-    private var attachedTarget: SpeakerLiveTrackTarget?
+    // Returning to the same path and PID must not revive an earlier attempt.
+    private final class Endpoint: Sendable {
+        let target: SpeakerLiveTrackTarget
+        init(_ target: SpeakerLiveTrackTarget) { self.target = target }
+    }
+    private var requestedTarget: Endpoint?
+    private var attachedTarget: Endpoint?
     private var closed = false
     private var pendingCount = 0
     private let maxPending = 16
@@ -372,7 +378,10 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
             lastInputRate = buffer.format.sampleRate
             // A callback timestamp cannot prove when a device captured its input.
             // Untimed digital sources are driven by explicit frame position instead.
-            let eligible = !usesDeviceClock || validStart != nil
+            let eligible = !usesDeviceClock || validStart.map { startNs in
+                // The last sample must already exist at callback time.
+                Double(now - startNs) * buffer.format.sampleRate >= (Double(buffer.frameLength) - 1) * 1_000_000_000
+            } == true
             return CapturePacket(buffer: buffer, sequence: latestSequence, inputStartFrame: start,
                                  callbackNs: now, bufferStartNs: validStart,
                                  sessionID: eligible ? grant?.sessionID : nil, armGeneration: armGeneration)
@@ -385,7 +394,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     public func arm(sessionID: String, authorizedStartFrameSourceRate: UInt64,
                     sourceSampleRate: Double, consumedInputFrames: UInt64? = nil) -> UInt64 {
         lock.withLock {
-            guard !closed, !sessionID.isEmpty else { return 0 }
+            guard !closed, AudioCore.isValidSpeakerSessionID(sessionID) else { return 0 }
             let consumed = min(consumedInputFrames ?? inputFrames, inputFrames)
             let floor = authorizedStartFrameSourceRate + (inputFrames - consumed)
             let rate = consumedInputFrames != nil && lastInputRate > 0 ? lastInputRate : sourceSampleRate
@@ -404,6 +413,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     /// Enqueue the reset while holding the grant lock, before any new work can
     /// be scheduled. Neither a stale revoke nor an old same-ID arm can clear it.
     private func scheduleReset() {
+        requestedTarget = nil
         attachedTarget = nil
         pendingCount = 0
         let generation = armGeneration
@@ -425,43 +435,59 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     @discardableResult
     public func attach(sessionID: String, target: SpeakerLiveTrackTarget,
                        completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
-        guard let current = lock.withLock({ grant }), current.sessionID == sessionID,
-              target.workerPID > 1, !target.socketPath.isEmpty else {
+        let active = lock.withLock { () -> (Grant, Endpoint)? in
+            guard let grant, grant.sessionID == sessionID else { return nil }
+            if let requestedTarget, requestedTarget.target == target { return (grant, requestedTarget) }
+            let endpoint = Endpoint(target)
+            requestedTarget = endpoint
+            if attachedTarget != nil {
+                attachedTarget = nil
+                // Invalidate writes immediately. Only the PCM queue owns the descriptor.
+                queue.async { [self] in
+                    if fd >= 0 { Darwin.close(fd); fd = -1 }
+                }
+            }
+            return (grant, endpoint)
+        }
+        guard let (current, endpoint) = active, target.workerPID > 1, !target.socketPath.isEmpty else {
             completion(false)
             return false
         }
         connections.async { [self] in
-            guard isCurrent(current) else { completion(false); return }
+            func stillRequested() -> Bool {
+                lock.withLock { grant == current && requestedTarget === endpoint }
+            }
+            guard stillRequested() else { completion(false); return }
             if let existing = lock.withLock({ attachedTarget }) {
-                completion(existing == target && isCurrent(current))
+                completion(existing === endpoint && stillRequested())
                 return
             }
             let connection = SpeakerLiveSocket.connect(path: target.socketPath, expectedPID: target.workerPID,
-                                                       timeoutMs: 300, whileActive: { isCurrent(current) })
+                                                       timeoutMs: 300, whileActive: stillRequested)
             guard let connection else { completion(false); return }
             let success = queue.sync {
-                guard isCurrent(current) else {
+                guard stillRequested() else {
                     Darwin.close(connection)
                     return false
                 }
                 for chunk in bufferedChunks {
                     guard chunk.startFrame >= current.floor16k,
                           sendSamples(fd: connection, startFrame: chunk.startFrame,
-                                      samples: chunk.samples, grant: current) else {
+                                      samples: chunk.samples, grant: current, target: endpoint) else {
                         Darwin.close(connection)
                         return false
                     }
                 }
                 let installed = lock.withLock {
-                    guard grant == current else { Darwin.close(connection); return false }
+                    guard grant == current, requestedTarget === endpoint else { Darwin.close(connection); return false }
                     fd = connection
-                    attachedTarget = target
+                    attachedTarget = endpoint
                     return true
                 }
                 if installed, isCurrent(current) { zeroAndReleaseBuffer() }
                 return installed
             }
-            completion(success && isCurrent(current))
+            completion(success && stillRequested())
         }
         return true
     }
@@ -617,8 +643,8 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         let offset = Int(lower - start16k)
         let samples = Array(UnsafeBufferPointer(start: channel.advanced(by: offset), count: Int(upper - lower)))
         emittedFrames16k = upper
-        if fd >= 0 {
-            if !sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current) {
+        if fd >= 0, let target = lock.withLock({ attachedTarget }) {
+            if !sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current, target: target) {
                 Darwin.close(fd)
                 fd = -1
                 lock.withLock { if grant == current { attachedTarget = nil } }
@@ -636,20 +662,22 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         }
     }
 
-    private func sendSamples(fd: Int32, startFrame: UInt64, samples: [Float], grant current: Grant) -> Bool {
+    private func sendSamples(fd: Int32, startFrame: UInt64, samples: [Float], grant current: Grant,
+                             target: Endpoint) -> Bool {
         var offset = 0
         while offset < samples.count {
             guard isCurrent(current) else { return false }
             let end = min(offset + SpeakerLiveSocket.maxPacketSamples, samples.count)
             let chunk = Array(samples[offset..<end])
             let packet = SpeakerLiveSocket.encodePacket(startFrame: startFrame + UInt64(offset), samples: chunk)
-            guard writeAllNonBlocking(fd: fd, data: packet, grant: current) else { return false }
+            guard writeAllNonBlocking(fd: fd, data: packet, grant: current, target: target) else { return false }
             offset = end
         }
         return true
     }
 
-    private func writeAllNonBlocking(fd: Int32, data: Data, grant current: Grant) -> Bool {
+    private func writeAllNonBlocking(fd: Int32, data: Data, grant current: Grant,
+                                     target: Endpoint) -> Bool {
         data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var sent = 0
@@ -658,7 +686,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
                 // Only the nonblocking write is atomic with revoke. Never hold
                 // the capture lock while waiting for the peer to make room.
                 let n: Int? = lock.withLock {
-                    guard grant == current else { return nil }
+                    guard grant == current, requestedTarget === target else { return nil }
                     return Darwin.write(fd, base.advanced(by: sent), data.count - sent)
                 }
                 guard let n else { return false }

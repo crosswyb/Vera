@@ -19,7 +19,6 @@ public final class AudioCore {
         let id: String
         let starts: [String: UInt64]
         var pendingTargets: [AudioSourceKind: SpeakerLiveTrackTarget] = [:]
-        var attachmentGeneration = 0
 
         init(id: String, starts: [String: UInt64]) {
             self.id = id
@@ -193,12 +192,16 @@ public final class AudioCore {
     }
     #endif
 
+    nonisolated public static func isValidSpeakerSessionID(_ sessionID: String) -> Bool {
+        sessionID.range(of: #"\Als_[1-9][0-9]{0,18}_[0-9a-f]{12}\z"#, options: .regularExpression) != nil
+    }
+
     /// A pending device has not delivered any packets. Its first allowed frame
     /// is zero even when the microphone permission prompt is still open.
     public func armSpeakerProcessing(epoch expectedEpoch: String, sessionID: String) -> [String: UInt64]? {
         guard (state == "running" || state == "preparing"), epoch == expectedEpoch, !epoch.isEmpty,
               let config, sessionID != epoch, !retiredSpeakerSessions.contains(sessionID),
-              sessionID.range(of: #"\A[A-Za-z0-9_-]{1,96}\z"#, options: .regularExpression) != nil else { return nil }
+              Self.isValidSpeakerSessionID(sessionID) else { return nil }
         if let session = speakerSession {
             if session.id == sessionID { return session.starts }
             retiredSpeakerSessions.insert(session.id)
@@ -222,18 +225,15 @@ public final class AudioCore {
             for target in targets { session.pendingTargets[target.source] = target }
             return true
         }
-        session.attachmentGeneration += 1
-        let attempt = session.attachmentGeneration
         let group = DispatchGroup()
         for target in targets {
-            guard let stream = streams.first(where: { $0.kind == target.source }),
-                  !stream.isSpeakerAttached(sessionID: sessionID) else { continue }
+            guard let stream = streams.first(where: { $0.kind == target.source }) else { continue }
             group.enter()
             stream.attachSpeakerProcessing(sessionID: sessionID, target: target) { group.leave() }
         }
         group.notify(queue: .main) { [weak self] in
             guard let self, self.epoch == expectedEpoch, self.state == "running",
-                  self.speakerSession === session, session.attachmentGeneration == attempt,
+                  self.speakerSession === session,
                   let meeting = self.config?.meetingID else { return }
             let sources = self.streams.filter { $0.isSpeakerAttached(sessionID: sessionID) }
                 .map { $0.kind.rawValue }.sorted()

@@ -201,6 +201,11 @@ private final class Host {
                     catch { core.reportError(code: "capture_probe_failed", detail: error.localizedDescription) }
                 }
             case "start":
+                // Keep the active epoch, journal, lease and startup task intact.
+                guard core.state == "idle" || core.state == "stopped" else {
+                    core.reportError(code: "start_rejected", detail: AudioCoreError.alreadyRunning.localizedDescription)
+                    return
+                }
                 guard let meeting = command.meetingID else {
                     core.reportError(code: "invalid_command", detail: "start requires meeting_id."); return
                 }
@@ -268,7 +273,7 @@ private final class Host {
                     _ = core.attachSpeakerProcessing(epoch: epoch, sessionID: sid, targets: tracks)
                 }
             case "speaker_stop":
-                if let epoch = command.captureEpoch, epoch == currentEpoch {
+                if let epoch = command.captureEpoch {
                     core.revokeSpeakerProcessing(epoch: epoch, sessionID: command.speakerSessionID)
                 }
             case "speech_probe": startProbe(command)
