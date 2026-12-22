@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from live.recording_archive import identity
 from live.store import LiveStore
 from live_api import create_app
 
@@ -28,6 +29,7 @@ class SpeakerLocalTest(unittest.TestCase):
                 "TESTING": True,
                 "WORKBENCH_ROOT": self.output_root,
                 "WORKBENCH_SPEAKER_LOCAL_TOKEN": self.local_token,
+                "WORKBENCH_SPEECH_TOKEN": self.local_token,
                 "WORKBENCH_CAPABILITIES": {"audio_enabled": True},
             },
         )
@@ -110,6 +112,8 @@ class SpeakerLocalTest(unittest.TestCase):
                     "original_path": audio_rel,
                     "original_state": "saved",
                 }
+            if create_audio_file:
+                meeting["recordings"][0]["identity"] = identity(self.output_root / audio_rel)
             if ended:
                 meeting["state"] = "ended"
             self.wb.store._put(db, "wb_meeting", mid, meeting)
@@ -140,10 +144,81 @@ class SpeakerLocalTest(unittest.TestCase):
                 })
         return mid
 
+    def _speaker_view(self, mid):
+        response = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers())
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return response.get_json()
+
+    def _record(self, mid, kind="wb_voice_local_meeting"):
+        with self.wb.store.read_transaction() as db:
+            return self.wb.store._get(db, kind, mid)
+
+    def _change_segment(self, mid, sid, **changes):
+        with self.wb.store.transaction() as db:
+            key = f"{mid}:{sid}"
+            segment = self.wb.store._get(db, "wb_segment", key)
+            segment.update(changes)
+            self.wb.store._put(db, "wb_segment", key, segment)
+
+    def _label(self, mid, action, *, segment=None, group=None, view=None, status=200, **fields):
+        payload = {"action": action, **fields}
+        if segment:
+            row = (view or self._speaker_view(mid))["segments"][segment]
+            payload.update(segment_id=segment, expected_segment_token=row["segment_state_token"])
+        if group:
+            groups = (view or self._speaker_view(mid))["groups"]
+            row = next(g for g in groups if g["group_id"] == group)
+            payload.update(group_id=group, expected_group_token=row["group_state_token"])
+        response = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label", headers=self._owner_headers(), json=payload
+        )
+        self.assertEqual(response.status_code, status, response.get_data(as_text=True))
+        return response.get_json()
+
+    def _live_session(self, mid):
+        response = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        )
+        return response.get_json()["live_session_id"]
+
+    def _classify(self, mid, session, sid, **fields):
+        seg = self._record(f"{mid}:{sid}", "wb_segment")
+        payload = {k: seg[k] for k in (
+            "segment_id", "capture_epoch", "source", "revision", "audio_start_ms", "audio_end_ms",
+        )}
+        payload.update(live_session_id=session, quality="speech", group="g1")
+        payload.update(fields)
+        response = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(), json=payload,
+        )
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return response.get_json()["accepted"]
+
+    def _reanalyze(self, mid, *, ok=True):
+        job = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={},
+        ).get_json()["analysis"]["job_id"]
+        url = f"/internal/live/v2/speaker-local/analyze/{job}"
+        claim = self.client.post(f"{url}/claim", headers=self._native_headers(), json={}).get_json()
+        rows = [
+            {"segment_id": seg["segment_id"], "source": track["source"], "epoch": track["epoch"],
+             "quality": "speech", "group": "g1"}
+            for track in claim["tracks"] for seg in track["segments"]
+        ]
+        response = self.client.post(
+            f"{url}/complete", headers=self._native_headers(),
+            json={"ok": ok, "claim_token": claim["claim_token"], "segments": rows if ok else []},
+        )
+        self.assertEqual(response.status_code, 200, response.get_data(as_text=True))
+        return self._speaker_view(mid)
+
     def _enroll_and_activate(self, mid, segment_id, display_name="合成王工", profile_id=None):
         payload = {
             "meeting_id": mid,
             "segment_id": segment_id,
+            "expected_segment_token": self._speaker_view(mid)["segments"][segment_id]["segment_state_token"],
             "expiry_days": 180,
             "consent_confirmed": True,
         }
@@ -169,6 +244,503 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(rec.status_code, 200, rec.get_data(as_text=True))
         return pid, sid
 
+    def _export(self, mid):
+        return self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/named-export", headers=self._owner_headers(), json={},
+        ).get_json()["content"]
+
+    def _assert_manual(self, mid, sid, name):
+        segment = self._record(f"{mid}:{sid}", "wb_segment")
+        state = self._record(mid)
+        entry = state["confirmed_segments"][sid]
+        basis = [segment[k] for k in ("capture_epoch", "source", "audio_start_ms", "audio_end_ms")]
+        self.assertEqual(entry["basis"], basis)
+        self.assertEqual(entry["display_name"], name)
+        self.assertEqual(entry["provenance"], "manual")
+        if sid in state["segment_overrides"]:
+            self.assertEqual(state["segment_overrides"][sid]["basis"], basis)
+
+    def _mixed_legacy_meeting(self):
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        for i in range(1, 5):
+            self.assertTrue(self._classify(mid, session, f"seg-{i}", quality="overlap" if i == 4 else "speech"))
+        self._label(mid, "name_segment", segment="seg-2", display_name="丙")
+        state = self._record(mid)
+        state["legacy_review_groups"] = {"L1_m_g1": {"display_name": "乙"}}
+        state["legacy_review_segments"] = {"seg-1": {"display_name": "甲"}}
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+        return mid
+
+    def test_legacy_row_confirm_or_clear_never_expands_to_the_group(self):
+        self._enable_feature()
+        mid = self._mixed_legacy_meeting()
+        view = self._speaker_view(mid)
+        self.assertEqual(view["segments"]["seg-1"]["legacy_review_scope"], "segment")
+        self.assertEqual(view["segments"]["seg-3"]["legacy_review_scope"], "group")
+        one = self._label(mid, "confirm_legacy_segment", segment="seg-1")
+        self._assert_manual(mid, "seg-1", "甲")
+        self.assertEqual(one["segments"]["seg-3"]["state"], "legacy_review")
+        self.assertNotIn("乙", self._export(mid))
+        self._label(mid, "undo")
+        cleared = self._label(mid, "clear_legacy_segment", segment="seg-1")
+        self.assertEqual(cleared["segments"]["seg-1"]["state"], "anonymous")
+        self.assertTrue(self._record(mid)["segment_overrides"]["seg-1"]["cleared"])
+        final = self._label(mid, "confirm_legacy_segment", segment="seg-3")
+        self._assert_manual(mid, "seg-3", "乙")
+        self.assertEqual(final["segments"]["seg-2"]["display_name"], "丙")
+        self.assertEqual(self._record(mid)["legacy_review_groups"], {})
+        self.assertNotIn("legacy_review_name", final["groups"][0])
+        self._label(mid, "undo")
+        self._label(mid, "clear_legacy_segment", segment="seg-3")
+        self.assertTrue(self._record(mid)["segment_overrides"]["seg-3"]["cleared"])
+        self.assertEqual(self._record(mid)["legacy_review_groups"], {})
+
+    def test_legacy_group_protects_independent_names_reviews_and_overlap(self):
+        self._enable_feature()
+        mid = self._mixed_legacy_meeting()
+        group = "L1_m_g1"
+        after = self._label(mid, "confirm_legacy_group", group=group)
+        self.assertEqual(after["segments"]["seg-1"]["legacy_review_name"], "甲")
+        self.assertEqual(after["segments"]["seg-2"]["display_name"], "丙")
+        self._assert_manual(mid, "seg-3", "乙")
+        self.assertEqual(after["segments"]["seg-4"]["state"], "overlap")
+        self.assertEqual(self._export(mid).count("乙**"), 1)
+        self._label(mid, "undo")
+        after = self._label(mid, "clear_legacy_group", group=group)
+        self.assertEqual(after["segments"]["seg-1"]["legacy_review_name"], "甲")
+        self.assertEqual(after["segments"]["seg-3"]["state"], "anonymous")
+        self._label(mid, "undo")
+        self._label(mid, "name_segment", segment="seg-3", display_name="丁")
+        state = self._record(mid)
+        state["legacy_review_groups"] = {group: {"display_name": "乙"}}
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+        self.assertNotIn("legacy_review_name", self._speaker_view(mid)["groups"][0])
+
+    def test_legacy_group_does_not_collapse_distinct_missing_profiles_with_same_name(self):
+        self._enable_feature()
+        mid = self._mixed_legacy_meeting()
+        state = self._record(mid)
+        state["legacy_review_segments"]["seg-1"] = {"display_name": "乙", "profile_id": "a" * 32}
+        state["legacy_review_groups"]["L1_m_g1"]["profile_id"] = "b" * 32
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+        preview = self._speaker_view(mid)
+        self.assertEqual(preview["groups"][0]["legacy_review_count"], 1)
+        after = self._label(mid, "confirm_legacy_group", group="L1_m_g1")
+        self.assertEqual(after["segments"]["seg-1"]["state"], "legacy_review")
+        self.assertEqual(after["segments"]["seg-3"]["state"], "confirmed")
+        self.assertEqual(after["groups"][0]["legacy_review_count"], 0)
+
+    def test_tentative_actions_use_current_effective_members_and_precise_row_scope(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(
+            ended=False, segments=[(str(i), i * 3000, (i + 1) * 3000, f"合成第{i}句") for i in range(7)],
+        )
+        session = self._live_session(mid)
+        self._classify(mid, session, "0")
+        group = "L1_m_g1"
+        self._label(mid, "name_group", group=group, display_name="甲")
+        self._assert_manual(mid, "0", "甲")
+        for i in range(1, 7):
+            self._classify(mid, session, str(i), quality="overlap" if i == 6 else "speech")
+        self._label(mid, "clear_segment", segment="1")
+        self._label(mid, "name_segment", segment="2", display_name="丙")
+        state = self._record(mid)
+        state["legacy_review_segments"]["5"] = {"display_name": "旧"}
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+        before = self._speaker_view(mid)
+        self._label(mid, "confirm_tentative_segment", segment="1", status=409)
+        one = self._label(mid, "confirm_tentative_segment", segment="3")
+        self._assert_manual(mid, "3", "甲")
+        self.assertEqual(one["segments"]["4"]["state"], "tentative_group")
+        self._label(mid, "confirm_tentative_group", group=group, view=before, status=409)
+        all_new = self._label(mid, "confirm_tentative_group", group=group)
+        self._assert_manual(mid, "4", "甲")
+        rows = all_new["segments"]
+        self.assertEqual(rows["1"]["state"], "anonymous")
+        self.assertEqual(rows["2"]["display_name"], "丙")
+        self.assertEqual(rows["5"]["state"], "legacy_review")
+        self.assertEqual(rows["6"]["state"], "overlap")
+        self.assertEqual(self._export(mid).count("甲**"), 3)
+        self._label(mid, "confirm_tentative_group", group=group, status=409)
+
+    def test_unclassified_finals_are_labelable_before_late_classification(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        original = self._speaker_view(mid)
+        self.assertEqual(len(original["segments"]), 4)
+        self.assertTrue(all(s["state"] == "unresolved" for s in original["segments"].values()))
+        self._label(mid, "name_segment", segment="seg-1", display_name="甲")
+        self._assert_manual(mid, "seg-1", "甲")
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        self._classify(mid, session, "seg-2")
+        self.assertEqual(self._speaker_view(mid)["segments"]["seg-1"]["display_name"], "甲")
+        self.assertEqual(self._export(mid).count("甲**"), 1)
+        for sid, change in [
+            ("seg-2", {"transcript_disputed": True}), ("seg-3", {"type": "transcript.retracted"}),
+            ("seg-4", {"audio_end_ms": 1}),
+        ]:
+            self._change_segment(mid, sid, **change)
+            self.assertNotIn(sid, self._speaker_view(mid)["segments"])
+            self._label(mid, "name_segment", segment=sid, display_name="乙", view=original, status=409)
+
+    def test_basis_changed_before_live_write_or_reanalysis_downgrades_both_name_sources(self):
+        self._enable_feature()
+        for use_live in (True, False):
+            with self.subTest(use_live=use_live):
+                mid = self._create_meeting_with_segments(ended=False)
+                session = self._live_session(mid)
+                self._classify(mid, session, "seg-1")
+                self._label(mid, "name_segment", segment="seg-1", display_name="旧实名")
+                self._change_segment(mid, "seg-1", revision=2, text="只修订文字")
+                self.assertIn("旧实名", self._export(mid))
+                self._change_segment(mid, "seg-1", revision=3, audio_start_ms=5500, audio_end_ms=10500)
+                before = self._record(mid)
+                self.assertNotIn("旧实名", self._export(mid))
+                row = self._speaker_view(mid)["segments"]["seg-1"]
+                self.assertEqual(row["state"], "legacy_review")
+                self.assertIsNone(row["group"])
+                self.assertEqual(before, self._record(mid), "read-only projection must not mutate persisted state")
+                if use_live:
+                    self.assertTrue(self._classify(mid, session, "seg-1", group="g2"))
+                else:
+                    self._reanalyze(mid)
+                state = self._record(mid)
+                self.assertNotIn("seg-1", state["confirmed_segments"])
+                self.assertNotIn("seg-1", state["segment_overrides"])
+                self.assertEqual(state["legacy_review_segments"]["seg-1"]["reason"], "audio_window_changed")
+                self.assertFalse(state["group_labels"])
+                self.assertNotIn("旧实名", self._export(mid))
+
+    def test_changed_anchor_removes_stale_tentative_name_despite_another_individual_label(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        self._label(mid, "name_group", group="L1_m_g1", display_name="旧组名")
+        for sid in ("seg-2", "seg-3", "seg-4"):
+            self._classify(mid, session, sid)
+        self._label(mid, "name_segment", segment="seg-2", display_name="另一个人")
+        self._label(mid, "clear_segment", segment="seg-4")
+        self._change_segment(mid, "seg-1", source="system")
+        self._change_segment(mid, "seg-4", capture_epoch="ep2")
+        after = self._speaker_view(mid)
+        self.assertEqual(after["segments"]["seg-1"]["state"], "legacy_review")
+        self.assertEqual(after["segments"]["seg-3"]["state"], "anonymous")
+        self.assertEqual(after["segments"]["seg-4"]["state"], "unresolved")
+        self._label(mid, "name_segment", segment="seg-3", display_name="确认新名")
+        state = self._record(mid)
+        self.assertNotIn("seg-1", state["confirmed_segments"])
+        self.assertNotIn("seg-4", state["segment_overrides"])
+        self.assertFalse(state["group_labels"])
+
+    def test_explicit_manual_rename_unlinks_both_records_and_rejects_invalid_profile(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        pid, _ = self._enroll_and_activate(mid, "seg-1", "旧档案")
+        self._label(mid, "name_segment", segment="seg-1", profile_id=pid, display_name="旧档案")
+        self._label(mid, "name_segment", segment="seg-1", display_name="手改")
+        state = self._record(mid)
+        for key in ("confirmed_segments", "segment_overrides"):
+            self.assertIsNone(state[key]["seg-1"].get("profile_id"))
+        self.client.patch(f"/live/v2/speaker-local/profiles/{pid}", headers=self._owner_headers(),
+                          json={"action": "rename", "display_name": "旧档案新名"})
+        self.assertIn("手改", self._export(mid))
+        for field, value in [("owner_id", "other"), ("project_id", "other"), ("state", "forgotten")]:
+            altered = self._record(pid, "wb_voice_local_profile")
+            with self.wb.store.transaction() as db:
+                self.wb.store._put(db, "wb_voice_local_profile", pid, {**altered, field: value})
+            self._label(mid, "name_segment", segment="seg-1", profile_id=pid, display_name="无效", status=404)
+            with self.wb.store.transaction() as db:
+                self.wb.store._put(db, "wb_voice_local_profile", pid, altered)
+
+    def test_enrollment_requires_exact_preview_and_rechecks_before_dispatch_and_activation(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        first = self._speaker_view(mid)
+
+        def enroll(**fields):
+            return self.client.post(
+                "/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(),
+                json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "预览",
+                      "consent_confirmed": True, **fields},
+            )
+
+        row = first["segments"]["seg-1"]
+        token = row["segment_state_token"]
+        group = {"group_id": row["group"], "expected_group_token": row["group_state_token"]}
+        self.assertEqual(enroll().status_code, 400)
+        self.assertEqual(enroll(expected_segment_token=token, consent_confirmed=1).status_code, 400)
+        for key, value in group.items():
+            self.assertEqual(enroll(expected_segment_token=token, **{key: value}).status_code, 400)
+        self._classify(mid, session, "seg-2")
+        self.assertEqual(enroll(expected_segment_token=token, **group).status_code, 409)
+        self.assertEqual(enroll(expected_segment_token=token, segment_id="seg-2").status_code, 409)
+        self._change_segment(mid, "seg-1", audio_start_ms=5500, audio_end_ms=10500)
+        stale = enroll(expected_segment_token=token)
+        self.assertEqual(stale.status_code, 409)
+        self.assertEqual(stale.get_json()["code"], "speaker_state_conflict")
+        with self.wb.store.read_transaction() as db:
+            for kind in ("wb_voice_local_profile", "wb_voice_local_sample"):
+                self.assertFalse(self.wb.store._all(db, kind))
+        for dispatch_first in (False, True):
+            fresh = self._speaker_view(mid)["segments"]["seg-1"]
+            saved = enroll(expected_segment_token=fresh["segment_state_token"])
+            self.assertEqual(saved.status_code, 201, saved.get_data(as_text=True))
+            sid = saved.get_json()["sample_id"]
+            self.assertEqual(self._record(sid, "wb_voice_local_sample")["basis"], ["ep1", "microphone", 5500, 10500])
+            if dispatch_first:
+                pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+                self.assertEqual(pending["enrollments"][0]["sample_id"], sid)
+            self._change_segment(mid, "seg-1", audio_start_ms=0, audio_end_ms=5000)
+            if dispatch_first:
+                late = self.client.post(
+                    f"/internal/live/v2/speaker-local/samples/{sid}/receipt", headers=self._native_headers(),
+                    json={"outcome": "active", "sample_version": 1, "model_generation": "C01E0001-7EAB-44F3-B082-000000008201"},
+                )
+                self.assertEqual(late.status_code, 409)
+                self.assertEqual(self._record(sid, "wb_voice_local_sample")["state"], "cleanup_pending")
+            pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+            self.assertEqual(pending["enrollments"], [])
+            self.assertIn(sid, [s["sample_id"] for s in pending["removals"]])
+            self._change_segment(mid, "seg-1", audio_start_ms=5500, audio_end_ms=10500)
+
+    def test_group_enrollment_can_name_frozen_scope_without_editing_an_existing_profile(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        pid, _ = self._enroll_and_activate(mid, "seg-1", "甲")
+        self._classify(mid, session, "seg-2")
+        group = "L1_m_g1"
+        view = self._label(mid, "name_group", group=group, display_name="甲", profile_id=pid)
+        row = view["segments"]["seg-2"]
+        payload = {
+            "meeting_id": mid, "segment_id": "seg-2", "profile_id": pid, "consent_confirmed": True,
+            "expected_segment_token": row["segment_state_token"],
+            "group_id": group, "expected_group_token": row["group_state_token"],
+        }
+        url = "/live/v2/speaker-local/profiles/enroll"
+        conflict = self.client.post(url, headers=self._owner_headers(), json={**payload, "display_name": "乙"})
+        self.assertEqual(conflict.status_code, 409)
+        result = self.client.post(url, headers=self._owner_headers(), json=payload)
+        self.assertEqual(result.status_code, 201, result.get_data(as_text=True))
+        self.assertEqual(self._record(pid, "wb_voice_local_profile")["display_name"], "甲")
+        self._label(mid, "name_group", group=group, display_name="甲", profile_id=pid, view=view)
+        self.assertEqual(self._export(mid).count("甲**"), 1)
+
+    def test_sample_activation_status_matches_request_version_and_rechecks_physical_audio(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments()
+        with self.wb.store.read_transaction() as db:
+            actor = next(m for m in self.wb.store._all(db, "member") if m["role"] == "agent")
+        pid, sid = self._enroll_and_activate(mid, "seg-1")
+        self.assertEqual(self.sl.sample_activation_status(actor, sid, 1)["state"], "active")
+        self.assertEqual(self.sl.sample_activation_status(actor, sid, 2)["state"], "inactive")
+        removed = self.client.delete(
+            f"/live/v2/speaker-local/profiles/{pid}/samples/{sid}", headers=self._owner_headers(), json={},
+        )
+        self.assertEqual(removed.status_code, 200, removed.get_data(as_text=True))
+        self.assertEqual(self.sl.sample_activation_status(actor, sid, 1)["state"], "inactive")
+        token = self._speaker_view(mid)["segments"]["seg-2"]["segment_state_token"]
+        response = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(),
+            json={"meeting_id": mid, "segment_id": "seg-2", "profile_id": pid, "consent_confirmed": True,
+                  "expected_segment_token": token},
+        )
+        sample = response.get_json()["sample_id"]
+        self.assertEqual(self.sl.sample_activation_status(actor, sample, 1)["state"], "pending")
+        track = self._record(mid, "wb_meeting")["recordings"][0]
+        (self.output_root / track["path"]).write_bytes(b"different-audio")
+        self.assertEqual(self.sl.sample_activation_status(actor, sample, 1)["state"], "inactive")
+        self.assertEqual(self._record(sample, "wb_voice_local_sample")["state"], "waiting_vault")
+        pending = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertEqual(pending["enrollments"], [])
+        self.assertEqual(self._record(sample, "wb_voice_local_sample")["state"], "cleanup_pending")
+
+    def test_disabled_or_reenabled_meeting_cannot_reuse_old_tokens_undo_or_enrollment(self):
+        self._enable_feature()
+        for master in (True, False):
+            with self.subTest(master=master):
+                mid = self._create_meeting_with_segments(ended=False)
+                session = self._live_session(mid)
+                self._classify(mid, session, "seg-1")
+                view = self._label(mid, "name_group", group="L1_m_g1", display_name="甲")
+                old_row = view["segments"]["seg-1"]
+                request = {
+                    "meeting_id": mid, "segment_id": "seg-1", "display_name": "甲", "consent_confirmed": True,
+                    "expected_segment_token": old_row["segment_state_token"],
+                }
+                pending = self.client.post(
+                    "/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(), json=request,
+                )
+                self.assertEqual(pending.status_code, 201)
+                sid = pending.get_json()["sample_id"]
+                switch = self.client.put if master else self.client.post
+                url = "/live/v2/speaker-local/settings" if master else f"/live/v2/meetings/{mid}/speaker-local/consent"
+                self.assertEqual(switch(url, headers=self._owner_headers(), json={"enabled": False}).status_code, 200)
+                for op in ("undo", "clear_group"):
+                    fields = {"group": "L1_m_g1", "view": view} if op == "clear_group" else {}
+                    self.assertEqual(self._label(mid, op, **fields, status=409)["code"], "speaker_disabled")
+                self.assertFalse(self._speaker_view(mid)["can_undo"])
+                self.assertEqual(self._record(sid, "wb_voice_local_sample")["state"], "cleanup_pending")
+                self.assertEqual(switch(url, headers=self._owner_headers(), json={"enabled": True}).status_code, 200)
+                self._label(mid, "undo", status=409)
+                self._label(mid, "clear_group", group="L1_m_g1", view=view, status=409)
+                self._label(mid, "clear_segment", segment="seg-1", view=view, status=409)
+                self.assertEqual(self.client.post(
+                    "/live/v2/speaker-local/profiles/enroll", headers=self._owner_headers(), json=request,
+                ).status_code, 409)
+                self.assertFalse(self._classify(mid, session, "seg-1"))
+                if master:
+                    self._enable_feature()
+
+    def test_undo_only_restores_current_generation_and_existing_manual_groups(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        self._classify(mid, session, "seg-1")
+        self._classify(mid, session, "seg-2", group="g2")
+        view = self._speaker_view(mid)
+        self._label(
+            mid, "merge_groups", group="L1_m_g1", target_group_id="L1_m_g2",
+            expected_target_group_token=view["segments"]["seg-2"]["group_state_token"],
+        )
+        self.assertEqual(self._record(mid)["segment_overrides"]["seg-1"]["basis"], ["ep1", "microphone", 0, 5000])
+        self._label(mid, "name_segment", segment="seg-1", display_name="甲")
+        self._classify(mid, session, "seg-2", group="g3")
+        undo = self._label(mid, "undo")
+        self.assertEqual(undo["segments"]["seg-1"]["group"], "L1_m_g1")
+        self._live_session(mid)
+        self._label(mid, "undo", status=409)
+        self._label(mid, "name_segment", segment="seg-1", display_name="乙")
+        self.assertTrue(self._reanalyze(mid, ok=False)["can_undo"])
+        self._label(mid, "undo")
+        self._label(mid, "name_segment", segment="seg-1", display_name="丙")
+        self.assertFalse(self._reanalyze(mid)["can_undo"])
+        self.assertEqual(self._record(mid)["history"], [])
+        self._label(mid, "undo", status=409)
+
+    def test_live_requires_active_session_real_epoch_and_matching_acoustic_revision(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(ended=False)
+        self.assertFalse(self._classify(mid, "stale", "seg-1"))
+        session = self._live_session(mid)
+        payload = {
+            "capture_epoch": "ep1", "source": "microphone", "segment_id": "seg-1", "revision": 1,
+            "live_session_id": session, "audio_start_ms": 0, "audio_end_ms": 5000, "quality": "speech",
+        }
+        for missing in ("live_session_id", "revision", "audio_start_ms", "audio_end_ms"):
+            response = self.client.post(
+                f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment", headers=self._native_headers(),
+                json={k: v for k, v in payload.items() if k != missing},
+            )
+            self.assertEqual(response.status_code, 400, missing)
+        self.assertFalse(self._classify(mid, session, "seg-1", revision=2))
+        self.assertFalse(self._classify(mid, session, "seg-1", group="L1_s_g1"))
+        self._change_segment(mid, "seg-1", revision=2, acoustic_revision=1, text="第一处文字精修")
+        self.assertTrue(self._classify(mid, session, "seg-1", revision=1))
+        self._change_segment(mid, "seg-1", revision=4, acoustic_revision=3, text="换窗再换回后精修")
+        self.assertFalse(self._classify(mid, session, "seg-1", revision=1))
+        self.assertTrue(self._classify(mid, session, "seg-1", revision=3))
+        self._change_segment(mid, "seg-1", capture_epoch="ep2")
+        self.assertFalse(self._classify(mid, session, "seg-1"))
+
+    def test_migration_recovers_verified_original_event_but_never_guesses_from_current_audio(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments()
+        state = self._record(mid)
+        state["schema_version"] = 2
+        names = {"seg-1": "可信", "seg-2": "换窗", "seg-3": "缺证", "seg-4": "轨道冲突"}
+        state["confirmed_segments"] = {sid: {"display_name": name} for sid, name in names.items()}
+        state["segments"] = {"seg-4": {"epoch": "ep1", "source": "system"}}
+        with self.wb.store.transaction() as db:
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            for sid in ("seg-1", "seg-2", "seg-4"):
+                original = self.wb.store._get(db, "wb_segment", f"{mid}:{sid}")
+                self.wb.store._append(db, meeting, f"test-{sid}", "transcript.final", state["owner_id"], original)
+            self.wb.store._put(db, "wb_meeting", mid, meeting)
+        self._change_segment(mid, "seg-1", revision=2, text="同时间的精修")
+        self._change_segment(mid, "seg-2", revision=2, audio_start_ms=7000)
+        rows = self._speaker_view(mid)["segments"]
+        self.assertEqual(rows["seg-1"]["state"], "confirmed")
+        for sid in ("seg-2", "seg-3", "seg-4"):
+            self.assertEqual(rows[sid]["state"], "legacy_review")
+            self.assertEqual(rows[sid]["legacy_review_name"], names[sid])
+            self.assertNotIn(names[sid], self._export(mid))
+
+    def test_v1_and_v2_tombstones_scope_verified_manual_basis_and_idempotent_recovery(self):
+        self._enable_feature()
+        other = self._create_meeting_with_segments()
+        for tombstone_scope in ("other", "foreign_owner", "self", "unknown"):
+            for version in (1, 2):
+                with self.subTest(version=version, tombstone=tombstone_scope):
+                    mid = self._create_meeting_with_segments()
+                    state = self._record(mid)
+                    state["schema_version"] = version
+                    state["segments"] = {
+                        f"seg-{i}": {"epoch": "ep1", "source": "microphone", "quality": "speech", "group": "g1",
+                                     "audio_start_ms": start, "audio_end_ms": end}
+                        for i, start, end in [(1, 0, 5000), (2, 5500, 10500), (3, 11000, 16500)]
+                    }
+                    state["segment_overrides"] = {
+                        "seg-1": {"display_name": "无法证实来源"},
+                        "seg-2": {"display_name": "人工已证", "provenance": "manual",
+                                  "basis": ["ep1", "microphone", 5500, 10500]},
+                        "seg-3": {"display_name": "关联样本"},
+                        "seg-4": {"display_name": "无历史依据", "provenance": "manual"},
+                    }
+                    if version == 2:
+                        state["confirmed_segments"] = dict(state["segment_overrides"])
+                    state["history"] = [{"confirmed_segments": {"seg-1": {"display_name": "旧历史"}}}]
+                    self._change_segment(mid, "seg-4", revision=2, audio_start_ms=17500)
+                    tomb_id = secrets.token_hex(16)
+                    tomb = {"project_id": state["project_id"], "owner_id": state["owner_id"],
+                            "profile_id": secrets.token_hex(16), "meeting_id": mid, "state": "removed", "version": 3}
+                    if tombstone_scope == "other":
+                        tomb["meeting_id"] = other
+                    elif tombstone_scope == "foreign_owner":
+                        tomb["owner_id"] = "other"
+                    elif tombstone_scope == "unknown":
+                        tomb.pop("meeting_id")
+                    with self.wb.store.transaction() as db:
+                        self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
+                        self.wb.store._put(db, "wb_voice_local_sample", tomb_id, tomb)
+                        self.wb.store._put(db, "wb_voice_local_sample", secrets.token_hex(16), {
+                            **tomb, "owner_id": state["owner_id"], "meeting_id": mid, "segment_id": "seg-3", "state": "failed",
+                        })
+                    first = self._speaker_view(mid)
+                    self.assertEqual(first["schema_version"], 3)
+                    self.assertEqual(self._record(mid), state)
+                    untrusted = tombstone_scope in {"self", "unknown"}
+                    self.assertEqual(first["segments"]["seg-1"]["state"], "legacy_review" if untrusted else "confirmed")
+                    self.assertEqual(first["segments"]["seg-2"]["state"], "confirmed")
+                    self.assertEqual(first["segments"]["seg-3"]["state"], "legacy_review")
+                    self.assertEqual(first["segments"]["seg-4"]["state"], "legacy_review")
+                    self.assertFalse(first["can_undo"])
+                    self.wb.recover(publish=False)
+                    persisted = self._record(mid)
+                    self.assertEqual(persisted["schema_version"], 3)
+                    self.assertEqual(persisted["history"], [])
+                    self.assertNotIn("seg-3", persisted["segment_overrides"])
+                    if not untrusted:
+                        retained = persisted["confirmed_segments"]["seg-1"]
+                        self.assertEqual(retained["basis"], ["ep1", "microphone", 0, 5000])
+                        self.assertNotEqual(retained.get("provenance"), "manual")
+                    self.assertEqual(self._record(tomb_id, "wb_voice_local_sample"), tomb)
+                    self.wb.recover(publish=False)
+                    self.assertEqual(self._record(mid), persisted)
+                    self.assertEqual(first["segments"], self._speaker_view(mid)["segments"])
+
     def test_disabled_by_default_and_blocks_without_opt_in(self):
         home = self.client.get("/live/v2/home", headers=self._owner_headers()).get_json()
         self.assertTrue(home["capabilities"]["speaker_local_available"])
@@ -184,7 +756,8 @@ class SpeakerLocalTest(unittest.TestCase):
         r2 = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成甲", "expiry_days": 180, "consent_confirmed": True},
+            json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成甲", "expiry_days": 180,
+                  "consent_confirmed": True, "expected_segment_token": "disabled-preview"},
         )
         self.assertEqual(r2.status_code, 409)
         live_cfg = self.client.get(f"/internal/live/v2/meetings/{mid}/speaker-local/live-config", headers=self._native_headers()).get_json()
@@ -247,7 +820,8 @@ class SpeakerLocalTest(unittest.TestCase):
         short_enroll = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid_a, "segment_id": "seg-4", "display_name": "短句", "expiry_days": 90, "consent_confirmed": True},
+            json={"meeting_id": mid_a, "segment_id": "seg-4", "display_name": "短句", "expiry_days": 90,
+                  "consent_confirmed": True, "expected_segment_token": view_a["segments"]["seg-4"]["segment_state_token"]},
         )
         self.assertEqual(short_enroll.status_code, 409)
 
@@ -275,6 +849,7 @@ class SpeakerLocalTest(unittest.TestCase):
                 "live_session_id": lcfg["live_session_id"],
                 "source": "microphone",
                 "segment_id": "seg-1",
+                "revision": 1,
                 "audio_start_ms": 0,
                 "audio_end_ms": 5000,
                 "quality": "speech",
@@ -312,6 +887,7 @@ class SpeakerLocalTest(unittest.TestCase):
         )
         self.assertEqual(confirmed.status_code, 200, confirmed.get_data(as_text=True))
         self.assertEqual(confirmed.get_json()["segments"]["seg-1"]["state"], "confirmed")
+        self._assert_manual(mid_b, "seg-1", "合成王工")
         exp_after = self.client.post(f"/live/v2/meetings/{mid_b}/speaker-local/named-export", headers=self._owner_headers(), json={}).get_json()
         self.assertIn("合成王工", exp_after["content"])
 
@@ -459,7 +1035,8 @@ class SpeakerLocalTest(unittest.TestCase):
         bad_short = self.client.post(
             f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
             headers=self._native_headers(),
-            json={"capture_epoch": epoch, "live_session_id": sess, "source": "microphone", "segment_id": "s1", "quality": "speech", "group": "g1", "voiced_ms": 3000},
+            json={"capture_epoch": epoch, "live_session_id": sess, "source": "microphone", "segment_id": "s1",
+                  "revision": 1, "audio_start_ms": 0, "audio_end_ms": 4000, "quality": "speech", "group": "g1", "voiced_ms": 3000},
         ).get_json()
         self.assertFalse(bad_short["accepted"])
 
@@ -469,7 +1046,7 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._native_headers(),
             json={
                 "capture_epoch": epoch, "live_session_id": sess, "source": "microphone",
-                "segment_id": mic_body["canonical_segment_id"], "audio_start_ms": 0, "audio_end_ms": 4000,
+                "segment_id": mic_body["canonical_segment_id"], "revision": 1, "audio_start_ms": 0, "audio_end_ms": 4000,
                 "quality": "speech", "group": "g1", "voiced_ms": 3600,
             },
         ).get_json()
@@ -478,7 +1055,7 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._native_headers(),
             json={
                 "capture_epoch": epoch, "live_session_id": sess, "source": "system",
-                "segment_id": sys_body["canonical_segment_id"], "audio_start_ms": 500, "audio_end_ms": 4500,
+                "segment_id": sys_body["canonical_segment_id"], "revision": 1, "audio_start_ms": 500, "audio_end_ms": 4500,
                 "quality": "speech", "group": "g1", "voiced_ms": 3500,
             },
         ).get_json()
@@ -492,7 +1069,7 @@ class SpeakerLocalTest(unittest.TestCase):
             headers=self._native_headers(),
             json={
                 "capture_epoch": epoch, "live_session_id": sess, "source": "microphone",
-                "segment_id": mic_body["canonical_segment_id"], "audio_start_ms": 0, "audio_end_ms": 4000,
+                "segment_id": mic_body["canonical_segment_id"], "revision": 1, "audio_start_ms": 0, "audio_end_ms": 4000,
                 "quality": "unresolved", "group": None, "voiced_ms": 0,
             },
         ).get_json()
@@ -585,7 +1162,8 @@ class SpeakerLocalTest(unittest.TestCase):
             self.client.post(
                 f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
                 headers=self._native_headers(),
-                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
+                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid,
+                      "revision": 1, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
             )
         v1 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
         tok = v1["groups"][0]["group_state_token"]
@@ -603,7 +1181,8 @@ class SpeakerLocalTest(unittest.TestCase):
             self.client.post(
                 f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
                 headers=self._native_headers(),
-                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
+                json={"capture_epoch": "ep1", "live_session_id": sess1, "source": "microphone", "segment_id": sid,
+                      "revision": 1, "audio_start_ms": s_ms, "audio_end_ms": e_ms, "quality": "speech", "group": "g1", "voiced_ms": 3000},
             )
         v2 = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
         for sid in ("s1", "s2", "s3"):
@@ -678,10 +1257,14 @@ class SpeakerLocalTest(unittest.TestCase):
                 "enabled": True, "match_enabled": True, "version": 4,
                 "analysis_job": {"state": "completed"},
                 "segments": {
-                    "seg-1": {"quality": "speech", "group": None, "voiced_ms": 4000, "source": "file"},
-                    "seg-2": {"quality": "speech", "group": "g2", "voiced_ms": 4000, "source": "file"},
-                    "seg-3": {"quality": "speech", "group": "g1", "voiced_ms": 4000, "source": "file"},
-                    "seg-4": {"quality": "speech", "group": "g1", "voiced_ms": 3000, "source": "file"},
+                    "seg-1": {"quality": "speech", "group": None, "voiced_ms": 4000, "source": "file",
+                              "epoch": "imp1", "audio_start_ms": 0, "audio_end_ms": 5000},
+                    "seg-2": {"quality": "speech", "group": "g2", "voiced_ms": 4000, "source": "file",
+                              "epoch": "imp1", "audio_start_ms": 5500, "audio_end_ms": 10500},
+                    "seg-3": {"quality": "speech", "group": "g1", "voiced_ms": 4000, "source": "file",
+                              "epoch": "imp1", "audio_start_ms": 11000, "audio_end_ms": 16500},
+                    "seg-4": {"quality": "speech", "group": "g1", "voiced_ms": 3000, "source": "file",
+                              "epoch": "imp1", "audio_start_ms": 17000, "audio_end_ms": 18200},
                 },
                 "group_labels": {"g1": {"display_name": "旧组污染名", "confirmed": True}},
                 "segment_overrides": {
@@ -961,12 +1544,17 @@ class SpeakerLocalTest(unittest.TestCase):
             (custom_root / rel_dir).mkdir(parents=True, exist_ok=True)
             (custom_root / f"{rel_dir}/imported.m4a").write_bytes(b"synthetic-custom-root-audio")
             m["output_root"] = str(custom_root)
+            m["recordings"][0]["identity"] = identity(custom_root / f"{rel_dir}/imported.m4a")
             self.wb.store._put(db, "wb_meeting", mid, m)
 
+        consent = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/consent", headers=self._owner_headers(), json={"enabled": True},
+        ).get_json()
         enr = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成自定义人", "expiry_days": 90, "consent_confirmed": True},
+            json={"meeting_id": mid, "segment_id": "seg-1", "display_name": "合成自定义人", "expiry_days": 90,
+                  "consent_confirmed": True, "expected_segment_token": consent["segments"]["seg-1"]["segment_state_token"]},
         )
         self.assertEqual(enr.status_code, 201)
         sid = enr.get_json()["sample_id"]
@@ -1049,6 +1637,7 @@ class SpeakerLocalTest(unittest.TestCase):
             m["merged_audio"] = {
                 "state": "saved",
                 "path": merged_rel,
+                "identity": identity(self.output_root / merged_rel),
                 "duration_ms": 20_000,
                 "epoch_count": 1,
                 "alignment_warning": False,
@@ -1096,12 +1685,17 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(view["groups"][1]["group_number"], 2)
         self.assertEqual(view["groups"][1]["label_display"], "声音 2")
         self.assertTrue(view["segments"]["s2"]["can_enroll"])
+        merged = self._record(mid)["segments"]["s2"]
+        self.assertEqual(merged["source"], "merged")
+        self.assertEqual(merged["original_source"], "microphone")
+        self.assertEqual(merged["basis"], ["ep1", "microphone", 4500, 9000])
 
         # 2. Enrolling voiceprint also resolves merged_audio seamlessly.
         enr = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid, "segment_id": "s2", "display_name": "合成合轨主讲", "expiry_days": 180, "consent_confirmed": True},
+            json={"meeting_id": mid, "segment_id": "s2", "display_name": "合成合轨主讲", "expiry_days": 180,
+                  "consent_confirmed": True, "expected_segment_token": view["segments"]["s2"]["segment_state_token"]},
         )
         self.assertEqual(enr.status_code, 201, enr.get_data(as_text=True))
         pend = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
@@ -1149,6 +1743,7 @@ class SpeakerLocalTest(unittest.TestCase):
             m_ov["merged_audio"] = {
                 "state": "saved",
                 "path": merged_rel,
+                "identity": identity(self.output_root / merged_rel),
                 "duration_ms": 20_000,
                 "epoch_count": 1,
                 "alignment_warning": False,
@@ -1183,13 +1778,15 @@ class SpeakerLocalTest(unittest.TestCase):
         r_ov_m1 = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid_ov, "segment_id": "m1", "display_name": "跨轨混音误录", "expiry_days": 180, "consent_confirmed": True},
+            json={"meeting_id": mid_ov, "segment_id": "m1", "display_name": "跨轨混音误录", "expiry_days": 180,
+                  "consent_confirmed": True, "expected_segment_token": v_ov["segments"]["m1"]["segment_state_token"]},
         )
         self.assertEqual(r_ov_m1.status_code, 409)
         r_ov_m2 = self.client.post(
             "/live/v2/speaker-local/profiles/enroll",
             headers=self._owner_headers(),
-            json={"meeting_id": mid_ov, "segment_id": "m2", "display_name": "干净合轨样本", "expiry_days": 180, "consent_confirmed": True},
+            json={"meeting_id": mid_ov, "segment_id": "m2", "display_name": "干净合轨样本", "expiry_days": 180,
+                  "consent_confirmed": True, "expected_segment_token": v_ov["segments"]["m2"]["segment_state_token"]},
         )
         self.assertEqual(r_ov_m2.status_code, 201, r_ov_m2.get_data(as_text=True))
 

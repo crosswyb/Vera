@@ -20,6 +20,7 @@ import json
 import secrets
 import time
 import unicodedata
+from copy import deepcopy
 from pathlib import Path
 from typing import Literal
 
@@ -27,7 +28,7 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
-from live.meeting_archive import final_segments as archive_final_segments
+from live.recording_archive import audio_file_identity, merged_audio_fallback_track
 from live.speaker_attribution import LOCAL_CLIENTS, _get
 from live.store import require
 
@@ -48,7 +49,7 @@ MAX_UNDO_HISTORY = 20
 MAX_ANALYZE_SEGMENTS = 8000
 QUEUED_JOB_TTL_SECONDS = 60.0
 RUNNING_LEASE_SECONDS = 45.0
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 UNAVAILABLE = "本机发言人识别不可用"
 DEFAULT_MODEL_GENERATION = "C01E0001-7EAB-44F3-B082-000000008201"
 
@@ -73,6 +74,72 @@ def _all_by_project(db, kind: str, project_id: str) -> list[tuple[str, dict]]:
 def _sha256_json(payload) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
+
+
+def _segment_basis(segment: dict | None) -> list | None:
+    """The original acoustic window, independent of spelling and physical archive format."""
+    if not segment:
+        return None
+    epoch = segment.get("capture_epoch") or segment.get("epoch")
+    source = segment.get("original_source") or segment.get("source")
+    start, end = segment.get("audio_start_ms"), segment.get("audio_end_ms")
+    if (not epoch or source not in {"microphone", "system", "file"}
+            or type(start) is not int or type(end) is not int or not 0 <= start < end):
+        return None
+    return [epoch, source, start, end]
+
+
+def _consent_generations(settings: dict, mstate: dict) -> dict:
+    return {
+        "global_consent_gen": settings["global_consent_gen"],
+        "consent_gen": mstate["consent_gen"],
+    }
+
+
+def _history_generations(settings: dict, mstate: dict) -> dict:
+    return {
+        **_consent_generations(settings, mstate),
+        "analysis_gen": mstate["analysis_gen"],
+        "live_gen": mstate["live_gen"],
+    }
+
+
+def _can_undo(settings: dict, mstate: dict) -> bool:
+    history = mstate.get("history")
+    if not (settings["enabled"] and mstate["enabled"] and history):
+        return False
+    return all(history[-1].get(key) == value for key, value in _history_generations(settings, mstate).items())
+
+
+def _require_token(actual: str | None, expected: str | None) -> None:
+    require(
+        actual and expected and hmac.compare_digest(actual.encode(), expected.encode()),
+        "发言或声音组已更新，请刷新后重新核对",
+        409,
+        code="speaker_state_conflict",
+    )
+
+
+def _require_enabled(settings: dict, mstate: dict) -> None:
+    require(settings["enabled"] and mstate.get("enabled"), "请先开启本场发言人识别", 409, code="speaker_disabled")
+
+
+def _same_stored_name(first: dict, second: dict) -> bool:
+    # Two different forgotten profiles can project to the same text and a missing public ID.
+    return (first.get("display_name"), first.get("profile_id")) == (second.get("display_name"), second.get("profile_id"))
+
+
+GROUP_ACTIONS = {
+    "name_group", "clear_group", "confirm_suggestion", "reject_suggestion",
+    "confirm_legacy_group", "clear_legacy_group", "confirm_tentative_group",
+}
+SEGMENT_ACTIONS = {
+    "name_segment", "clear_segment", "confirm_legacy_segment", "clear_legacy_segment", "confirm_tentative_segment",
+}
+HISTORY_FIELDS = (
+    "group_labels", "confirmed_segments", "segment_overrides", "group_suggestions", "rejection_records",
+    "legacy_review_groups", "legacy_review_segments",
+)
 
 
 class SpeakerLocalSettingsUpdate(Contract):
@@ -103,6 +170,8 @@ class MeetingLabelAction(Contract):
         "clear_legacy_group",
         "confirm_legacy_segment",
         "clear_legacy_segment",
+        "confirm_tentative_group",
+        "confirm_tentative_segment",
         "undo",
     ]
     group_id: str | None = Field(default=None, pattern=GROUP_ID)
@@ -118,14 +187,9 @@ class MeetingLabelAction(Contract):
     def validate_fields(self):
         if self.action in {"name_group", "name_segment"}:
             self.display_name = _clean_display_name(self.display_name)
-        if self.action in {
-            "name_group",
-            "clear_group",
-            "confirm_suggestion",
-            "reject_suggestion",
-            "confirm_legacy_group",
-            "clear_legacy_group",
-        }:
+        if self.action in GROUP_ACTIONS:
+            if self.segment_id is not None or self.expected_segment_token is not None:
+                raise ValueError("单句操作不能同时提交声音组操作")
             if not self.group_id:
                 raise ValueError("需要指定声音组")
             if not self.expected_group_token:
@@ -133,7 +197,9 @@ class MeetingLabelAction(Contract):
         if self.action == "confirm_suggestion":
             if not self.profile_id:
                 raise ValueError("确认声纹建议必须指定候选档案")
-        if self.action in {"name_segment", "clear_segment", "confirm_legacy_segment", "clear_legacy_segment"}:
+        if self.action in SEGMENT_ACTIONS:
+            if self.group_id is not None or self.expected_group_token is not None:
+                raise ValueError("单句操作只能提交原话校验令牌")
             if not self.segment_id:
                 raise ValueError("需要指定发言段落")
             if not self.expected_segment_token:
@@ -149,13 +215,20 @@ class MeetingLabelAction(Contract):
 class ProfileEnrollRequest(Contract):
     meeting_id: str = Field(min_length=1, max_length=120)
     segment_id: str = Field(min_length=1, max_length=240)
+    expected_segment_token: str = Field(min_length=8, max_length=64)
+    group_id: str | None = Field(default=None, pattern=GROUP_ID)
+    expected_group_token: str | None = Field(default=None, min_length=8, max_length=64)
     profile_id: str | None = Field(default=None, pattern=OPAQUE_ID)
     display_name: str | None = Field(default=None, max_length=60)
     expiry_days: Literal[30, 90, 180, 365] = 180
-    consent_confirmed: Literal[True]
+    consent_confirmed: bool
 
     @model_validator(mode="after")
     def validate_target(self):
+        if not self.consent_confirmed:
+            raise ValueError("请先确认同意使用所选原音登记声纹")
+        if bool(self.group_id) != bool(self.expected_group_token):
+            raise ValueError("通过声音组登记时必须同时校验声音组与原话")
         if not self.profile_id:
             self.display_name = _clean_display_name(self.display_name)
         elif self.display_name is not None:
@@ -220,12 +293,12 @@ class NativeAnalyzeComplete(Contract):
 
 class NativeLiveSegment(Contract):
     capture_epoch: str = Field(min_length=1, max_length=96)
-    live_session_id: str | None = Field(default=None, pattern=SESSION_ID)
+    live_session_id: str = Field(pattern=SESSION_ID)
     source: Literal["microphone", "system"]
     segment_id: str = Field(min_length=1, max_length=240)
-    revision: int | None = Field(default=None, ge=1)
-    audio_start_ms: int | None = Field(default=None, ge=0)
-    audio_end_ms: int | None = Field(default=None, ge=0)
+    revision: int = Field(ge=1)
+    audio_start_ms: int = Field(ge=0)
+    audio_end_ms: int = Field(ge=1)
     quality: Literal["speech", "overlap", "unresolved"]
     group: str | None = Field(default=None, pattern=GROUP_ID)
     voiced_ms: int = Field(default=0, ge=0, le=7_200_000)
@@ -265,6 +338,7 @@ class SpeakerLocalService:
                 "live_suggestions_enabled": bool(row.get("live_suggestions_enabled", True)),
                 "version": int(row.get("version", 0)),
                 "match_auth_generation": int(row.get("match_auth_generation", 1)),
+                "global_consent_gen": int(row.get("global_consent_gen", 1)),
             }
         return {
             "enabled": False,
@@ -272,6 +346,7 @@ class SpeakerLocalService:
             "live_suggestions_enabled": True,
             "version": 0,
             "match_auth_generation": 1,
+            "global_consent_gen": 1,
         }
 
     def _bump_match_auth_generation(self, db) -> dict:
@@ -303,6 +378,7 @@ class SpeakerLocalService:
                 "live_suggestions_enabled": change.live_suggestions_enabled,
                 "version": cur["version"] + 1,
                 "match_auth_generation": cur["match_auth_generation"] + (1 if auth_changed else 0),
+                "global_consent_gen": cur["global_consent_gen"] + int(cur["enabled"] != change.enabled),
             }
             self.wb.store._put(db, SETTINGS_KIND, "default", updated)
 
@@ -312,7 +388,7 @@ class SpeakerLocalService:
                 # waiting_vault samples via cleanup_pending, while leaving already-active encrypted
                 # samples untouched per their retention policy until forgotten/expired.
                 for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
-                    mstate = self._ensure_schema_v2(db, mstate, persist=False)
+                    mstate = self._ensure_schema_v3(db, mstate, persist=False)
                     dirty = False
                     job = mstate.get("analysis_job") or {}
                     if job.get("state") in {"queued", "running"}:
@@ -332,7 +408,7 @@ class SpeakerLocalService:
                         self._freeze_sample(db, sid, s)
             elif not change.live_suggestions_enabled:
                 for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
-                    mstate = self._ensure_schema_v2(db, mstate, persist=False)
+                    mstate = self._ensure_schema_v3(db, mstate, persist=False)
                     if mstate.get("group_suggestions"):
                         mstate["group_suggestions"] = {}
                         mstate["version"] = int(mstate.get("version", 0)) + 1
@@ -360,7 +436,7 @@ class SpeakerLocalService:
         rows = db.execute("SELECT id, data FROM records WHERE kind=?", (MEETING_KIND,)).fetchall()
         for mid, raw in rows:
             mstate = json.loads(raw)
-            mstate = self._ensure_schema_v2(db, mstate, persist=False)
+            mstate = self._ensure_schema_v3(db, mstate, persist=True)
             dirty = False
             job = mstate.get("analysis_job") or {}
             if job.get("state") in {"queued", "running"}:
@@ -401,6 +477,7 @@ class SpeakerLocalService:
             "enabled": False,
             "match_enabled": bool(settings.get("live_suggestions_enabled", True)),
             "match_gen": 1,
+            "consent_gen": 1,
             "version": 0,
             "live_gen": 0,
             "analysis_gen": 0,
@@ -418,122 +495,214 @@ class SpeakerLocalService:
             "history": [],
         }
 
-    def _ensure_schema_v2(self, db, mstate: dict, *, persist: bool) -> dict:
-        """Idempotently migrate build-82 (v1) meeting speaker states to v2 without promoting tainted labels."""
-        if int(mstate.get("schema_version", 1)) >= SCHEMA_VERSION:
-            mstate.setdefault("confirmed_segments", {})
-            mstate.setdefault("rejection_records", [])
-            mstate.setdefault("legacy_review_groups", {})
-            mstate.setdefault("legacy_review_segments", {})
-            mstate.setdefault("match_gen", 1)
-            mstate.setdefault("live_gen", 0)
-            mstate.setdefault("analysis_gen", 0)
-            mstate.setdefault("active_live_session", None)
-            mstate.setdefault("suggestions_stale", False)
+    @staticmethod
+    def _original_windows(db, mid: str) -> dict[str, list | None]:
+        """A current transcript alone cannot prove which audio an old annotation described."""
+        windows: dict[str, list | None] = {}
+        rows = db.execute(
+            """SELECT data FROM events WHERE meeting=?
+               AND json_extract(data, '$.type') IN ('transcript.final', 'transcript.retracted')
+               ORDER BY seq""",
+            (mid,),
+        )
+        for (raw,) in rows:
+            event = json.loads(raw)
+            data = event.get("payload") or {}
+            sid = event.get("canonical_segment_id") or data.get("segment_id")
+            if not sid:
+                continue
+            if not event.get("canonical_segment_id") and event.get("source_event_id", "").startswith("audio:"):
+                sid = f"{data.get('capture_epoch')}:{data.get('stream_id')}:{sid}"
+            basis = _segment_basis(data) if event.get("type") == "transcript.final" else None
+            if sid in windows and windows[sid] != basis:
+                # The legacy name has no creation revision. Ambiguous windows require review.
+                windows[sid] = None
+            else:
+                windows[sid] = basis
+        return windows
+
+    @staticmethod
+    def _anchored_groups(mstate: dict) -> set[str]:
+        """Only a surviving confirmation of that identity can support its tentative name."""
+        anchored = set()
+        for sid, name in mstate["confirmed_segments"].items():
+            override = mstate["segment_overrides"].get(sid) or {}
+            group = override.get("manual_group") or (mstate["segments"].get(sid) or {}).get("group")
+            label = mstate["group_labels"].get(group)
+            if label and not override.get("cleared") and _same_stored_name(label, name):
+                anchored.add(group)
+        return anchored
+
+    @staticmethod
+    def _prune_groups(mstate: dict) -> None:
+        raw = mstate["segments"]
+        overrides = mstate["segment_overrides"]
+        valid = {info["group"] for info in raw.values() if info.get("group") and info.get("quality") != "overlap"}
+        for sid, override in list(overrides.items()):
+            if override.get("manual_group") and override["manual_group"] not in valid:
+                override.pop("manual_group")
+                if not (override.get("cleared") or override.get("display_name")):
+                    del overrides[sid]
+
+        # A standalone review never keeps a group prompt alive.
+        inherited = set()
+        for sid, info in raw.items():
+            override = overrides.get(sid) or {}
+            group = override.get("manual_group") or info.get("group")
+            if (group and info.get("quality") != "overlap" and not override.get("cleared")
+                    and not override.get("display_name") and sid not in mstate["confirmed_segments"]
+                    and sid not in mstate["legacy_review_segments"] and group not in mstate["group_labels"]):
+                inherited.add(group)
+        for key in ("group_labels", "group_suggestions", "legacy_review_groups"):
+            keep = inherited if key == "legacy_review_groups" else valid
+            mstate[key] = {gid: label for gid, label in mstate[key].items() if gid in keep}
+
+    @classmethod
+    def _reconcile_segment_basis(cls, mstate: dict, segments: dict[str, dict]) -> None:
+        """Run on a transaction-local copy, before projecting labels or inferring new groups."""
+        raw = mstate["segments"]
+        confirmed = mstate["confirmed_segments"]
+        overrides = mstate["segment_overrides"]
+        reviews = mstate["legacy_review_segments"]
+        changed_groups = set()
+        for sid in set(raw) | set(confirmed) | set(overrides):
+            current = _segment_basis(segments.get(sid))
+            info = raw.get(sid) or {}
+            override = overrides.get(sid) or {}
+            label = confirmed.get(sid) or {}
+            if info and (not current or (info.get("basis") or _segment_basis(info)) != current):
+                raw.pop(sid)
+                changed_groups.add(info.get("group"))
+            stale_override = override and (not current or override.get("basis") != current)
+            stale_label = label and (not current or label.get("basis") != current)
+            if stale_override:
+                changed_groups.add(override.get("manual_group"))
+                overrides.pop(sid)
+            if stale_label:
+                confirmed.pop(sid)
+            if (stale_override and override.get("display_name")) or stale_label:
+                old = override if override.get("display_name") else label
+                # Dual-written names represent one decision. Never fall back to its other copy.
+                confirmed.pop(sid, None)
+                if override.get("display_name"):
+                    overrides.pop(sid, None)
+                reviews[sid] = {
+                    "display_name": old["display_name"], "profile_id": old.get("profile_id"),
+                    "reason": "audio_window_changed",
+                }
+                changed_groups.add(info.get("group"))
+        if changed_groups:
+            anchored = cls._anchored_groups(mstate)
+            for group in changed_groups:
+                mstate["group_suggestions"].pop(group, None)
+                if group not in anchored:
+                    mstate["group_labels"].pop(group, None)
+        cls._prune_groups(mstate)
+
+    def _ensure_schema_v3(self, db, mstate: dict, *, persist: bool) -> dict:
+        """Upgrade v1 and repair v2 without reconstructing erased sample metadata."""
+        version = int(mstate.get("schema_version", 1))
+        if version >= SCHEMA_VERSION:
             return mstate
 
-        migrated = json.loads(json.dumps(mstate))
-        project_id = migrated["project_id"]
-        mid = migrated["meeting_id"]
-        raw_segs = migrated.get("segments") or {}
-        valid_groups = {info.get("group") for info in raw_segs.values() if info.get("group")}
-
-        # Collect every segment that ever had an enrollment sample on this meeting (could be F03 branch B).
-        sample_segment_ids = {
-            s.get("segment_id")
-            for _, s in _all_by_project(db, SAMPLE_KIND, project_id)
-            if s.get("meeting_id") == mid and s.get("segment_id")
-        }
-
-        new_overrides: dict[str, dict] = {}
-        confirmed_segments: dict[str, dict] = {}
-        legacy_review_segments: dict[str, dict] = {}
-        legacy_review_groups: dict[str, dict] = {}
-
-        # 1. Process single-segment overrides: explicit clears always win; sample-free overrides migrate to confirmed.
-        for sid, ov in (migrated.get("segment_overrides") or {}).items():
-            if not isinstance(ov, dict):
-                continue
-            cleaned_ov: dict = {}
-            mg = ov.get("manual_group")
-            if mg and mg in valid_groups:
-                cleaned_ov["manual_group"] = mg
-            if ov.get("cleared"):
-                cleaned_ov["cleared"] = True
-                new_overrides[sid] = cleaned_ov
-            elif ov.get("display_name"):
-                if sid not in sample_segment_ids:
-                    confirmed_segments[sid] = {
-                        "display_name": ov["display_name"],
-                        "profile_id": ov.get("profile_id"),
-                    }
-                else:
-                    legacy_review_segments[sid] = {
-                        "display_name": ov["display_name"],
-                        "profile_id": ov.get("profile_id"),
-                    }
-                if cleaned_ov:
-                    new_overrides[sid] = cleaned_ov
-            elif cleaned_ov:
-                new_overrides[sid] = cleaned_ov
-
-        # 2. Move legacy group_labels out of exportable confirmed layer into legacy_review_groups.
-        for gid, lbl in (migrated.get("group_labels") or {}).items():
-            if isinstance(lbl, dict) and lbl.get("display_name") and gid in valid_groups:
-                legacy_review_groups[gid] = {
-                    "display_name": lbl["display_name"],
-                    "profile_id": lbl.get("profile_id"),
-                }
-
-        # 3. Convert legacy group-keyed rejections into span-backed rejection_records where segments exist.
-        rejection_records = []
-        legacy_rejected = migrated.get("rejected_suggestions") or {}
-        if legacy_rejected:
-            segs_by_id = {}
-            prefix = mid + ":"
-            for (raw_seg,) in db.execute(
-                "SELECT data FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
-                (prefix, mid + ";"),
-            ):
-                srow = json.loads(raw_seg)
-                if srow.get("segment_id"):
-                    segs_by_id[srow["segment_id"]] = srow
-            for gid, pids in legacy_rejected.items():
-                members = [
-                    sid for sid, info in raw_segs.items()
-                    if (new_overrides.get(sid, {}).get("manual_group") or info.get("group")) == gid
-                ]
-                spans = []
-                for sid in members:
-                    srow = segs_by_id.get(sid)
-                    if srow and isinstance(srow.get("audio_start_ms"), int) and isinstance(srow.get("audio_end_ms"), int):
-                        spans.append({
-                            "epoch": srow.get("capture_epoch") or "",
-                            "source": srow.get("source") or "",
-                            "start_ms": srow["audio_start_ms"],
-                            "end_ms": srow["audio_end_ms"],
-                        })
-                for pid in pids or []:
-                    if members or spans:
-                        rejection_records.append({"profile_id": pid, "segment_ids": sorted(set(members)), "spans": spans})
-
+        mid = mstate["meeting_id"]
+        project_id = mstate["project_id"]
+        owner_id = mstate["owner_id"]
+        meeting = _get(db, "wb_meeting", mid) or {"id": mid, "project_id": project_id}
+        migrated = {**self._empty_meeting_state(meeting, owner_id, {}), **mstate}
         migrated["schema_version"] = SCHEMA_VERSION
-        migrated["confirmed_segments"] = confirmed_segments
-        migrated["group_labels"] = {}
-        migrated["segment_overrides"] = new_overrides
-        migrated["group_suggestions"] = {}
-        migrated["rejection_records"] = rejection_records
-        migrated.pop("rejected_suggestions", None)
-        migrated["legacy_review_groups"] = legacy_review_groups
-        migrated["legacy_review_segments"] = legacy_review_segments
-        # Clear pre-v2 undo stack so clicking undo cannot resurrect unmigrated tainted v1 dictionaries.
-        migrated["history"] = []
-        migrated.setdefault("match_gen", 1)
-        migrated.setdefault("live_gen", 0)
-        migrated.setdefault("analysis_gen", 0)
-        migrated.setdefault("active_live_session", None)
-        migrated.setdefault("suggestions_stale", False)
+        migrated["history"] = []  # No generation or trustworthy audio snapshots before v3.
+        segments = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
+        originals = self._original_windows(db, mid)
+        raw = migrated["segments"]
+        overrides = migrated["segment_overrides"]
+        confirmed = migrated["confirmed_segments"]
+        reviews = migrated["legacy_review_segments"]
+        legacy_groups = migrated["legacy_review_groups"]
+        if version == 1:
+            legacy_groups.update(migrated["group_labels"])
+            migrated["group_labels"] = {}
+            migrated["group_suggestions"] = {}
 
+        sample_ids = set()
+        unlocated_removal = False
+        for _, sample in _all_by_project(db, SAMPLE_KIND, project_id):
+            if sample.get("owner_id") != owner_id or (sample.get("meeting_id") and sample["meeting_id"] != mid):
+                continue
+            if sample.get("segment_id") and sample.get("meeting_id") == mid:
+                sample_ids.add(sample["segment_id"])
+            elif not sample.get("segment_id") and sample.get("state") in {"removed", "cleanup_pending"}:
+                unlocated_removal = True
+
+        # Keep legacy rejection spans, even when the original group cannot be restored.
+        for gid, pids in (migrated.pop("rejected_suggestions", None) or {}).items():
+            members = sorted(sid for sid, info in raw.items()
+                             if ((overrides.get(sid) or {}).get("manual_group") or info.get("group")) == gid)
+            spans = []
+            for sid in members:
+                basis = _segment_basis(segments.get(sid))
+                if basis:
+                    spans.append({"epoch": basis[0], "source": basis[1], "start_ms": basis[2], "end_ms": basis[3]})
+            if members:
+                for pid in pids or []:
+                    migrated["rejection_records"].append({"profile_id": pid, "segment_ids": members, "spans": spans})
+
+        for sid in set(raw) | set(overrides) | set(confirmed):
+            info = raw.get(sid) or {}
+            override = overrides.get(sid) or {}
+            label = confirmed.get(sid) or {}
+            current = _segment_basis(segments.get(sid))
+            evidence = info.get("basis") or _segment_basis(info) or originals.get(sid)
+            if evidence and any(actual is not None and actual != expected for actual, expected in zip(
+                (info.get("epoch"), info.get("original_source") or (None if info.get("source") == "merged" else info.get("source")),
+                 info.get("audio_start_ms"), info.get("audio_end_ms")), evidence,
+            )):
+                evidence = None
+            if info and evidence:
+                info["basis"] = evidence
+            if override:
+                override.setdefault("basis", evidence)
+            if label:
+                label.setdefault("basis", evidence)
+            if override.get("cleared"):
+                confirmed.pop(sid, None)
+                override.pop("display_name", None)
+                override.pop("profile_id", None)
+                reviews.pop(sid, None)
+                continue
+            name = override if override.get("display_name") else label
+            if not name.get("display_name"):
+                continue
+            manual = name.get("provenance") == "manual"
+            suspect = not manual and (sid in sample_ids or unlocated_removal or (version == 1 and name.get("profile_id")))
+            if suspect or not current or name.get("basis") != current:
+                reviews[sid] = {
+                    "display_name": name["display_name"], "profile_id": name.get("profile_id"),
+                    "reason": "legacy_unverified" if suspect or not name.get("basis") else "audio_window_changed",
+                }
+                confirmed.pop(sid, None)
+                if override.get("manual_group"):
+                    overrides[sid] = {"manual_group": override["manual_group"], "basis": override.get("basis")}
+                else:
+                    overrides.pop(sid, None)
+            else:
+                # Preserve surviving names and their actual provenance. Do not infer a manual action.
+                confirmed[sid] = {
+                    "display_name": name["display_name"], "profile_id": name.get("profile_id"), "basis": current,
+                }
+                if manual:
+                    confirmed[sid]["provenance"] = "manual"
+
+        anchored_groups = self._anchored_groups(migrated)
+        for gid in list(migrated["group_labels"]):
+            if gid not in anchored_groups:
+                legacy_groups[gid] = migrated["group_labels"].pop(gid)
+        for sid, info in raw.items():
+            group = legacy_groups.get(info.get("group"))
+            if (group and group.get("display_name") and info.get("basis") != _segment_basis(segments.get(sid))
+                    and sid not in confirmed and not (overrides.get(sid) or {}).get("cleared")):
+                reviews.setdefault(sid, dict(group))
+        self._reconcile_segment_basis(migrated, segments)
         if persist:
             self.wb.store._put(db, MEETING_KIND, mid, migrated)
         return migrated
@@ -541,7 +710,8 @@ class SpeakerLocalService:
     def _meeting_state_in(self, db, meeting: dict, owner_id: str, settings: dict, *, persist_migration: bool = True) -> dict:
         row = _get(db, MEETING_KIND, meeting["id"])
         if row and row.get("project_id") == meeting["project_id"]:
-            return self._ensure_schema_v2(db, row, persist=persist_migration)
+            require(row.get("owner_id") == owner_id, UNAVAILABLE, 404)
+            return self._ensure_schema_v3(db, row, persist=persist_migration)
         return self._empty_meeting_state(meeting, owner_id, settings)
 
     def _is_job_expired(self, job: dict, now: float) -> tuple[bool, str | None]:
@@ -563,7 +733,7 @@ class SpeakerLocalService:
             job = mstate.get("analysis_job") or {}
             expired, msg = self._is_job_expired(job, now)
             if expired:
-                mstate = self._ensure_schema_v2(db, mstate, persist=False)
+                mstate = self._ensure_schema_v3(db, mstate, persist=False)
                 mstate["analysis_job"] = {
                     "job_id": job.get("job_id"),
                     "state": "failed",
@@ -610,6 +780,8 @@ class SpeakerLocalService:
         updated.pop("segment_text_preview", None)
         updated.pop("audio_path", None)
         updated.pop("output_root", None)
+        updated.pop("audio_identity", None)
+        updated.pop("basis", None)
         updated.pop("error", None)
         # Transition both active and in-flight waiting_vault samples to cleanup_pending so any
         # concurrent native SpeakerWorker write is deterministically erased (or attested unallocated).
@@ -652,46 +824,7 @@ class SpeakerLocalService:
 
     # MARK: - Audio Track Resolution & Matching Snapshots
 
-    @staticmethod
-    def _merged_audio_fallback_track(
-        meeting: dict,
-        seg_epoch: str | None,
-        seg_source: str | None,
-        output_root: Path,
-    ) -> dict | None:
-        """Safe single-epoch fallback to `merged_audio` (01-完整会议音频.m4a) when original per-track
-        recordings were archived and cleaned from disk. Refuses multi-epoch or alignment-warning merges
-        to guarantee 0-based timeline alignment with segment audio_start_ms/audio_end_ms.
-        """
-        merged = meeting.get("merged_audio") or {}
-        if (
-            merged.get("state") != "saved"
-            or not merged.get("path")
-            or int(merged.get("epoch_count") or 0) != 1
-            or bool(merged.get("alignment_warning"))
-        ):
-            return None
-        if not seg_epoch or not seg_source:
-            return None
-        source_ids = merged.get("source_ids") or []
-        if f"{seg_epoch}:{seg_source}" not in source_ids:
-            return None
-        audio_file = (output_root / merged["path"]).resolve()
-        try:
-            audio_file.relative_to(output_root.resolve())
-        except ValueError:
-            return None
-        if not audio_file.is_file() or audio_file.stat().st_size <= 0:
-            return None
-        return {
-            "id": f"{seg_epoch}:merged",
-            "epoch": seg_epoch,
-            "source": "merged",
-            "state": "saved",
-            "path": merged["path"],
-            "duration_ms": int(merged.get("duration_ms") or 0),
-        }
-
+    # Track selection is shared with transcript playback for aligned single-epoch archives.
     @staticmethod
     def _saved_tracks(meeting: dict) -> list[dict]:
         tracks = []
@@ -734,17 +867,12 @@ class SpeakerLocalService:
             if rec.get("epoch") == seg_epoch and rec.get("source") == seg_source:
                 chosen = rec
                 break
-        if chosen is None and meeting.get("input_kind") == "audio_file" and seg_source == "file" and tracks:
-            chosen = tracks[0]
-        if chosen and chosen.get("path"):
-            audio_file = (output_root / chosen["path"]).resolve()
-            try:
-                audio_file.relative_to(output_root.resolve())
-                if audio_file.is_file() and audio_file.stat().st_size > 0:
-                    return chosen
-            except ValueError:
-                pass
-        return self._merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
+        if chosen and (identity := audio_file_identity(meeting, chosen, output_root)):
+            return {**chosen, "identity": identity}
+        merged = merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
+        if merged and (identity := audio_file_identity(meeting, meeting["merged_audio"], output_root)):
+            return {**merged, "identity": identity}
+        return None
 
     @staticmethod
     def _has_cross_source_overlap(seg: dict, all_segs: list[dict]) -> bool:
@@ -786,23 +914,41 @@ class SpeakerLocalService:
                     return False
         return True
 
-    def _resolve_segment_audio(self, meeting: dict, seg: dict) -> tuple[str, int, int, str]:
-        start_ms = seg.get("audio_start_ms")
-        end_ms = seg.get("audio_end_ms")
-        require(
-            isinstance(start_ms, int) and isinstance(end_ms, int) and 0 <= start_ms < end_ms,
-            "该发言没有有效的原音时间区间",
-            409,
-        )
-        duration = end_ms - start_ms
-        require(duration >= 2500, "所选发言不足 2.5 秒，请选择更长且清晰的单人原话登记声纹", 409)
-        clamped_end = min(end_ms, start_ms + 10_000)
-
-        tracks = self._saved_tracks(meeting)
-        output_root = Path(self.wb.writer_for(meeting).root)
-        chosen = self._resolve_track_for_segment(meeting, seg, tracks, output_root)
-        require(chosen and chosen.get("path"), "找不到该发言对应的本机已保存原音文件，请先结束本轮录音后再登记声纹", 409)
-        return str(chosen["path"]), start_ms, clamped_end, str(chosen.get("source") or "")
+    def _pending_enrollment_valid(self, db, sample: dict, settings: dict, owner: dict | None) -> bool:
+        """Enrollment approves one window, independently of later name edits or group changes."""
+        if (not owner or not settings["enabled"] or sample.get("owner_id") != owner["id"]
+                or sample.get("project_id") != owner["project_id"] or sample.get("expires_at", 0) <= self.now()):
+            return False
+        mid = sample.get("meeting_id")
+        sid = sample.get("segment_id")
+        meeting = _get(db, "wb_meeting", mid)
+        mstate = _get(db, MEETING_KIND, mid)
+        profile = _get(db, PROFILE_KIND, sample.get("profile_id"))
+        if (not meeting or meeting.get("state") not in {"active", "ended"} or meeting.get("mode") == "demo"
+                or meeting.get("project_id") != owner["project_id"] or not mstate or not mstate.get("enabled")
+                or mstate.get("project_id") != owner["project_id"] or mstate.get("owner_id") != owner["id"]
+                or mstate.get("consent_gen") != sample.get("consent_gen")
+                or settings["global_consent_gen"] != sample.get("global_consent_gen")
+                or not profile or profile.get("project_id") != owner["project_id"]
+                or profile.get("owner_id") != owner["id"] or profile.get("state") not in {"active", "paused"}):
+            return False
+        segment = _get(db, "wb_segment", f"{mid}:{sid}")
+        basis = _segment_basis(segment)
+        if (not basis or basis != sample.get("basis") or segment.get("meeting_id") != mid
+                or segment.get("segment_id") != sid or segment.get("type") != "transcript.final"
+                or segment.get("retracted") or segment.get("transcript_disputed")
+                or sample.get("start_ms") != basis[2] or sample.get("end_ms") != min(basis[3], basis[2] + 10_000)):
+            return False
+        root = Path(self.wb.writer_for(meeting).root)
+        chosen = self._resolve_track_for_segment(meeting, segment, self._saved_tracks(meeting), root)
+        if (not chosen or sample.get("output_root") != str(root) or sample.get("audio_path") != chosen["path"]
+                or sample.get("audio_identity") != chosen["identity"] or sample.get("source") != chosen["source"]):
+            return False
+        info = mstate.get("segments", {}).get(sid)
+        if info and info.get("basis") != basis:
+            info = None
+        all_segments = self._meeting_segments(db, meeting) if chosen["source"] == "merged" else []
+        return self._can_enroll_on_track(chosen, info, segment, all_segments)
 
     def _active_samples_wire(self, db, project_id: str, owner_id: str) -> list[dict]:
         now = self.now()
@@ -1044,33 +1190,23 @@ class SpeakerLocalService:
             settings = self._settings_in(db)
             require(settings["enabled"], "请先在「设置 → 发言人识别」开启本机发言人识别", 409)
             meeting = self._meeting(db, owner["project_id"], req.meeting_id)
-            seg = _get(db, "wb_segment", f"{req.meeting_id}:{req.segment_id}")
-            require(
-                seg
-                and seg.get("meeting_id") == req.meeting_id
-                and seg.get("type") == "transcript.final"
-                and not seg.get("retracted")
-                and not seg.get("transcript_disputed"),
-                "找不到可登记声纹的稳定原话",
-                404,
+            mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
+            _require_enabled(settings, mstate)
+            all_segs = self._meeting_segments(db, meeting)
+            selected_tracks = {}
+            view = self._project_meeting_view(
+                db, owner, meeting, settings, mstate=mstate, all_segs=all_segs, selected_tracks=selected_tracks,
             )
-            audio_path, start_ms, end_ms, chosen_source = self._resolve_segment_audio(meeting, seg)
-            mstate = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
-            seg_info = (mstate.get("segments") or {}).get(req.segment_id)
-            require(
-                not seg_info or seg_info.get("quality") != "overlap",
-                "多人同时发言的片段不能用于登记声纹，请选择清晰单人原话",
-                409,
-            )
-            if chosen_source == "merged" and not (
-                seg_info and seg_info.get("source") == "merged" and seg_info.get("quality") != "overlap"
-            ):
-                all_segs = self._meeting_segments(db, meeting)
-                require(
-                    not self._has_cross_source_overlap(seg, all_segs),
-                    "合轨归档音频的该时段存在跨声道重叠发言，请先执行「本机分析发言人」或改选单人清晰原话",
-                    409,
-                )
+            row = view["segments"].get(req.segment_id) or {}
+            _require_token(row.get("segment_state_token"), req.expected_segment_token)
+            if req.group_id:
+                _require_token(row.get("group_state_token") if row.get("group") == req.group_id else None,
+                               req.expected_group_token)
+            require(row.get("can_enroll"), "请选择至少 2.5 秒、有本机录音的清晰单人发言", 409)
+            seg = next(s for s in all_segs if s["segment_id"] == req.segment_id)
+            track = selected_tracks[(seg["capture_epoch"], seg["source"])]
+            start_ms = seg["audio_start_ms"]
+            end_ms = min(seg["audio_end_ms"], start_ms + 10_000)
             now = self.now()
             project_id = owner["project_id"]
 
@@ -1085,10 +1221,9 @@ class SpeakerLocalService:
                     "找不到目标声纹档案",
                     404,
                 )
-                if req.display_name and req.display_name != profile["display_name"]:
-                    profile["display_name"] = req.display_name
-                profile["version"] = int(profile.get("version", 1)) + 1
-                profile["updated_at"] = now
+                # Registering another sample does not grant permission to rename the profile.
+                require(not req.display_name or req.display_name == profile["display_name"],
+                        "档案称呼已变化，请重新核对后登记", 409, code="speaker_state_conflict")
             else:
                 active_profiles = [
                     p for _, p in _all_by_project(db, PROFILE_KIND, project_id)
@@ -1127,7 +1262,8 @@ class SpeakerLocalService:
             )
             require(not dup, "这条发言已登记过声纹样本", 409)
 
-            self.wb.store._put(db, PROFILE_KIND, pid, profile)
+            if not req.profile_id:
+                self.wb.store._put(db, PROFILE_KIND, pid, profile)
             sid = secrets.token_hex(16)
             preview = (seg.get("text") or "").strip()[:80]
             sample = {
@@ -1139,7 +1275,11 @@ class SpeakerLocalService:
                 "segment_id": req.segment_id,
                 "segment_text_preview": preview,
                 "output_root": str(self.wb.writer_for(meeting).root),
-                "audio_path": audio_path,
+                "audio_path": track["path"],
+                "audio_identity": track["identity"],
+                "source": track["source"],
+                "basis": _segment_basis(seg),
+                **_consent_generations(settings, mstate),
                 "start_ms": start_ms,
                 "end_ms": end_ms,
                 "voiced_ms": 0,
@@ -1229,8 +1369,19 @@ class SpeakerLocalService:
         settings: dict,
         *,
         persist_migration: bool = False,
+        mstate: dict | None = None,
+        all_segs: list[dict] | None = None,
+        selected_tracks: dict | None = None,
     ) -> dict:
-        mstate = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=persist_migration)
+        if mstate is None:
+            mstate = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=persist_migration)
+        if all_segs is None:
+            all_segs = self._meeting_segments(db, meeting)
+        if selected_tracks is None:
+            selected_tracks = {}
+        segs_by_id = {s["segment_id"]: s for s in all_segs if _segment_basis(s)}
+        self._reconcile_segment_basis(mstate, segs_by_id)
+        enabled = settings["enabled"] and mstate["enabled"]
         now = self.now()
         profiles_by_id = {
             pid: p for pid, p in _all_by_project(db, PROFILE_KIND, owner["project_id"])
@@ -1242,14 +1393,8 @@ class SpeakerLocalService:
         eligible_profile_ids = {s["profile_id"] for s in active_samples}
 
         tracks = self._saved_tracks(meeting)
-        all_segs = self._meeting_segments(db, meeting)
-        segs_by_id = {s["segment_id"]: s for s in all_segs}
         output_root = Path(self.wb.writer_for(meeting).root)
-        has_timed_segs = any(
-            isinstance(s.get("audio_start_ms"), int) and isinstance(s.get("audio_end_ms"), int)
-            and 0 <= s["audio_start_ms"] < s["audio_end_ms"]
-            for s in all_segs
-        )
+        has_timed_segs = bool(segs_by_id)
 
         # Project expired job state cleanly even in read transactions.
         job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
@@ -1282,8 +1427,7 @@ class SpeakerLocalService:
         # (tie-break by first appearance) so the primary speaker is always "声音 1".
         first_seen: dict[str, int] = {}
         group_members: dict[str, list[str]] = {}
-        for idx_seg, seg in enumerate(all_segs):
-            sid = seg["segment_id"]
+        for idx_seg, sid in enumerate(segs_by_id):
             info = raw_segs.get(sid)
             override = seg_overrides.get(sid) or {}
             gid = override.get("manual_group") or (info.get("group") if info else None)
@@ -1334,24 +1478,24 @@ class SpeakerLocalService:
         group_tentative_counts: dict[str, int] = {gid: 0 for gid in group_order}
         group_legacy_counts: dict[str, int] = {gid: 0 for gid in group_order}
 
-        for seg in all_segs:
-            sid = seg["segment_id"]
+        for sid, seg in segs_by_id.items():
             info = raw_segs.get(sid)
             override = seg_overrides.get(sid) or {}
             conf = confirmed_segs.get(sid)
             leg_seg = legacy_segs.get(sid)
             start_ms = seg.get("audio_start_ms")
             end_ms = seg.get("audio_end_ms")
-            chosen_track = (
-                self._resolve_track_for_segment(meeting, seg, tracks, output_root)
-                if tracks and isinstance(start_ms, int) and isinstance(end_ms, int) and end_ms - start_ms >= 2500
-                else None
-            )
-            can_enroll = self._can_enroll_on_track(chosen_track, info, seg, all_segs)
-            if not info and not override and not conf and not leg_seg:
+            if not enabled and not (info or override or conf or leg_seg):
                 continue
+            chosen_track = None
+            if enabled and tracks and end_ms - start_ms >= 2500:
+                track_key = (seg["capture_epoch"], seg["source"])
+                if track_key not in selected_tracks:
+                    selected_tracks[track_key] = self._resolve_track_for_segment(meeting, seg, tracks, output_root)
+                chosen_track = selected_tracks[track_key]
+            can_enroll = self._can_enroll_on_track(chosen_track, info, seg, all_segs)
 
-            quality = (info or {}).get("quality", "speech" if (override or conf or leg_seg) else "unresolved")
+            quality = (info or {}).get("quality", "unresolved")
             gid = override.get("manual_group") or (info or {}).get("group")
             voiced_ms = int((info or {}).get("voiced_ms", 0))
 
@@ -1414,12 +1558,13 @@ class SpeakerLocalService:
                     "group": gid,
                     "group_number": group_index.get(gid) if gid else None,
                     "state": "legacy_review",
+                    "legacy_review_scope": "segment",
                     "legacy_review_name": name,
                     "legacy_review_profile_id": pid,
                     "voiced_ms": voiced_ms,
                     "can_enroll": can_enroll,
                 }
-                if gid:
+                if gid in legacy_groups and _same_stored_name(leg_seg, legacy_groups[gid]):
                     group_legacy_counts[gid] += 1
             elif gid:
                 glbl = group_labels.get(gid)
@@ -1446,6 +1591,7 @@ class SpeakerLocalService:
                         "group": gid,
                         "group_number": group_index.get(gid),
                         "state": "legacy_review",
+                        "legacy_review_scope": "group",
                         "legacy_review_name": name,
                         "legacy_review_profile_id": pid,
                         "voiced_ms": voiced_ms,
@@ -1486,14 +1632,13 @@ class SpeakerLocalService:
             entry["segment_state_token"] = _sha256_json({
                 "mid": meeting["id"],
                 "sid": sid,
-                "bounds": [start_ms, end_ms],
-                "state": entry["state"],
-                "group": entry.get("group"),
-                "display_name": entry.get("display_name"),
-                "profile_id": entry.get("profile_id"),
-                "tentative": entry.get("tentative_display_name"),
-                "legacy": entry.get("legacy_review_name"),
-                "suggested": [entry.get("suggested_profile_id"), entry.get("suggested_name")],
+                "basis": _segment_basis(seg),
+                "track": [chosen_track["source"], chosen_track["identity"]] if chosen_track else None,
+                "authorization": _consent_generations(settings, mstate),
+                "effective": {key: value for key, value in entry.items() if key != "group_number"},
+                "cleared": bool(override.get("cleared")),
+                "manual_group": override.get("manual_group"),
+                "legacy_identity": [leg_seg.get("display_name"), leg_seg.get("profile_id")] if leg_seg else None,
             })[:24]
             seg_view[sid] = entry
 
@@ -1510,20 +1655,7 @@ class SpeakerLocalService:
             l_cnt = group_legacy_counts[gid]
 
             # Build deterministic member snapshot covering bounds + effective state/name (catches member-unchanged concurrent edits!).
-            member_fingerprints = []
-            for sid in sorted(members):
-                srow = segs_by_id.get(sid) or {}
-                sv = seg_view.get(sid) or {}
-                member_fingerprints.append([
-                    sid,
-                    srow.get("audio_start_ms"),
-                    srow.get("audio_end_ms"),
-                    sv.get("state"),
-                    sv.get("display_name"),
-                    sv.get("profile_id"),
-                    sv.get("tentative_display_name"),
-                    sv.get("legacy_review_name"),
-                ])
+            member_fingerprints = [[sid, seg_view[sid]["segment_state_token"]] for sid in sorted(members)]
 
             label_name, label_pid, label_pver = _resolve_name(glbl)
             leg_name, leg_pid, leg_pver = _resolve_name(lgrp)
@@ -1531,9 +1663,10 @@ class SpeakerLocalService:
             group_state_token = _sha256_json({
                 "mid": meeting["id"],
                 "gid": gid,
+                "authorization": _consent_generations(settings, mstate),
                 "members": member_fingerprints,
                 "label": [label_name, label_pid, label_pver, bool(glbl and glbl.get("confirmed"))],
-                "legacy": [leg_name, leg_pid, leg_pver],
+                "legacy": [leg_name, leg_pid, leg_pver, (lgrp or {}).get("profile_id")],
                 "sugg": [
                     vsugg["profile_id"],
                     vsugg["profile_version"],
@@ -1624,7 +1757,7 @@ class SpeakerLocalService:
             "analysis": public_job,
             "groups": groups_out,
             "segments": seg_view,
-            "can_undo": bool(mstate.get("history")),
+            "can_undo": _can_undo(settings, mstate),
             "active_profile_count": len(eligible_profile_ids),
             "suggestions_stale": has_stale_raw_sugg,
         }
@@ -1647,6 +1780,8 @@ class SpeakerLocalService:
             prev_enabled = bool(mstate.get("enabled", False))
             prev_match = bool(mstate.get("match_enabled", True))
             mstate["enabled"] = req.enabled
+            if prev_enabled != req.enabled:
+                mstate["consent_gen"] += 1
             if req.match_enabled is not None:
                 mstate["match_enabled"] = req.match_enabled
             if prev_enabled != mstate["enabled"] or prev_match != mstate["match_enabled"]:
@@ -1655,6 +1790,10 @@ class SpeakerLocalService:
                 mstate["analysis_job"] = {"state": "idle"}
                 mstate["active_live_session"] = None
                 mstate["group_suggestions"] = {}
+                for sid, sample in _all_by_project(db, SAMPLE_KIND, owner["project_id"]):
+                    if (sample.get("owner_id") == owner["id"] and sample.get("meeting_id") == mid
+                            and sample.get("state") == "waiting_vault"):
+                        self._freeze_sample(db, sid, sample)
             elif not mstate["match_enabled"]:
                 mstate["group_suggestions"] = {}
             mstate["version"] = int(mstate.get("version", 0)) + 1
@@ -1672,11 +1811,7 @@ class SpeakerLocalService:
         tracks = self._saved_tracks(meeting)
         require(bool(tracks), "本场尚无已保存的录音文件，请等待录音结束或导入完成后再分析", 409)
         segs = self._meeting_segments(db, meeting)
-        timed = [
-            s for s in segs
-            if isinstance(s.get("audio_start_ms"), int) and isinstance(s.get("audio_end_ms"), int)
-            and 0 <= s["audio_start_ms"] < s["audio_end_ms"]
-        ]
+        timed = [s for s in segs if _segment_basis(s)]
         require(bool(timed), "本场尚无带时间轴的稳定转写段落", 409)
         require(
             len(timed) <= MAX_ANALYZE_SEGMENTS,
@@ -1691,9 +1826,13 @@ class SpeakerLocalService:
         track_order: list[tuple[str, str]] = []
         total_duration_ms = 0
         seen_track_durations: set[tuple[str, str]] = set()
+        selected_tracks = {}
 
         for s in timed:
-            chosen = self._resolve_track_for_segment(meeting, s, tracks, output_root)
+            key = (s["capture_epoch"], s["source"])
+            if key not in selected_tracks:
+                selected_tracks[key] = self._resolve_track_for_segment(meeting, s, tracks, output_root)
+            chosen = selected_tracks[key]
             require(
                 chosen is not None,
                 "本场部分发言缺少对应的已保存录音轨，无法生成完整分人结果，已保留原有分人状态",
@@ -1707,6 +1846,8 @@ class SpeakerLocalService:
             expected_segments[sid] = {
                 "epoch": ep,
                 "source": src,
+                "basis": _segment_basis(s),
+                "audio_identity": chosen["identity"],
                 "revision": int(s.get("revision", 1)),
                 "start_ms": s_ms,
                 "end_ms": e_ms,
@@ -1741,14 +1882,14 @@ class SpeakerLocalService:
             settings = self._settings_in(db)
             require(settings["enabled"], "请先在「设置 → 发言人识别」开启本机发言人识别", 409)
             meeting = self._meeting(db, owner["project_id"], mid)
+            mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
+            _require_enabled(settings, mstate)
             # Pre-flight validate all timed segments + track readability before queuing!
             self._build_analysis_manifest(db, meeting)
-            mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             cur_job = mstate.get("analysis_job") or {}
             require(cur_job.get("state") not in {"queued", "running"}, "本场发言人分析正在进行中，请稍候", 409)
             now = self.now()
             job_id = secrets.token_hex(16)
-            mstate["enabled"] = True
             if req.match_enabled is not None:
                 if bool(mstate.get("match_enabled", True)) != req.match_enabled:
                     mstate["match_gen"] = int(mstate.get("match_gen", 1)) + 1
@@ -1768,322 +1909,181 @@ class SpeakerLocalService:
     def apply_label(self, actor: dict, mid: str, req: MeetingLabelAction) -> dict:
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
-            self._sweep_expired_samples(db, owner["project_id"])
             settings = self._settings_in(db)
             meeting = self._meeting(db, owner["project_id"], mid)
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
-
-            if req.action == "undo":
-                history = mstate.get("history") or []
-                require(bool(history), "没有可撤销的发言人标注操作", 409)
-                prev = history.pop()
-                mstate["group_labels"] = prev.get("group_labels") or {}
-                mstate["confirmed_segments"] = prev.get("confirmed_segments") or {}
-                mstate["segment_overrides"] = prev.get("segment_overrides") or {}
-                mstate["rejection_records"] = prev.get("rejection_records") or []
-                mstate["legacy_review_groups"] = prev.get("legacy_review_groups") or {}
-                mstate["legacy_review_segments"] = prev.get("legacy_review_segments") or {}
-                # Never resurrect invalidated suggestions on undo: re-filter by current_digest!
-                current_digest, _ = self._compute_match_snapshot_digest(
-                    db, owner["project_id"], owner["id"], settings, mstate
-                )
-                restored_suggs = prev.get("group_suggestions") or {}
-                if current_digest:
-                    mstate["group_suggestions"] = {
-                        gid: s for gid, s in restored_suggs.items()
-                        if s.get("match_snapshot_digest") == current_digest
-                    }
-                else:
-                    mstate["group_suggestions"] = {}
-                mstate["history"] = history
-                mstate["version"] = int(mstate.get("version", 0)) + 1
-                self.wb.store._put(db, MEETING_KIND, mid, mstate)
-                return self._project_meeting_view(db, owner, meeting, settings)
-
-            # Project current authoritative view to validate full-state concurrency tokens (G5 / R05).
-            cur_view = self._project_meeting_view(db, owner, meeting, settings)
-            groups_by_id = {g["group_id"]: g for g in cur_view["groups"]}
-            seg_view = cur_view["segments"]
+            _require_enabled(settings, mstate)
+            if self._sweep_expired_samples(db, owner["project_id"]):
+                settings = self._settings_in(db)
             all_segs = self._meeting_segments(db, meeting)
             segs_by_id = {s["segment_id"]: s for s in all_segs}
 
-            def _group_members(gid: str) -> list[str]:
-                return [sid for sid, sv in seg_view.items() if sv.get("group") == gid]
-
-            def _require_group_token(gid: str, expected: str | None) -> dict:
-                gobj = groups_by_id.get(gid)
-                require(gobj is not None, "找不到目标声音组，请刷新后重试", 409, code="speaker_state_conflict")
-                require(
-                    expected is not None and hmac.compare_digest(gobj["group_state_token"], expected),
-                    "发言人分组或档案刚更新，已刷新最新状态，请重新确认",
-                    409,
-                    code="speaker_state_conflict",
-                )
-                return gobj
-
-            def _require_segment_token(sid: str, expected: str | None) -> None:
-                require(sid in segs_by_id, "找不到目标发言段落", 404)
-                sv = seg_view.get(sid)
-                if sv is not None:
-                    actual_tok = sv["segment_state_token"]
-                else:
-                    srow = segs_by_id[sid]
-                    actual_tok = _sha256_json({
-                        "mid": meeting["id"],
-                        "sid": sid,
-                        "bounds": [srow.get("audio_start_ms"), srow.get("audio_end_ms")],
-                        "state": "unresolved",
-                        "group": None,
-                        "display_name": None,
-                        "profile_id": None,
-                        "tentative": None,
-                        "legacy": None,
-                        "suggested": [None, None],
-                    })[:24]
-                require(
-                    expected is not None and hmac.compare_digest(actual_tok, expected),
-                    "该句发言人状态已更新，请刷新后重试",
-                    409,
-                    code="speaker_state_conflict",
-                )
-
-            # Validate tokens BEFORE taking undo snapshot or mutating.
-            if req.action in {
-                "name_group",
-                "clear_group",
-                "confirm_suggestion",
-                "reject_suggestion",
-                "confirm_legacy_group",
-                "clear_legacy_group",
-            }:
-                gobj = _require_group_token(req.group_id, req.expected_group_token)
-            elif req.action == "merge_groups":
-                _require_group_token(req.group_id, req.expected_group_token)
-                _require_group_token(req.target_group_id, req.expected_target_group_token)
-            elif req.action in {"name_segment", "clear_segment", "confirm_legacy_segment", "clear_legacy_segment"}:
-                _require_segment_token(req.segment_id, req.expected_segment_token)
-
-            # Additional pre-mutation validation for confirm_suggestion & legacy actions.
-            if req.action == "confirm_suggestion":
-                gid = req.group_id
-                current_digest, active_samples = self._compute_match_snapshot_digest(
+            if req.action == "undo":
+                require(_can_undo(settings, mstate), "没有可撤销的本轮发言人标注操作", 409)
+                previous = mstate["history"].pop()
+                for key in HISTORY_FIELDS:
+                    mstate[key] = previous[key]
+                current_digest, _ = self._compute_match_snapshot_digest(
                     db, owner["project_id"], owner["id"], settings, mstate
                 )
-                eligible_pids = {s["profile_id"] for s in active_samples}
-                sugg = (mstate.get("group_suggestions") or {}).get(gid)
-                require(
-                    sugg
-                    and current_digest is not None
-                    and sugg.get("match_snapshot_digest") == current_digest
-                    and sugg.get("profile_id") == req.profile_id
-                    and req.profile_id in eligible_pids,
-                    "声纹建议已失效或已变更，请刷新后重试",
-                    409,
-                    code="speaker_state_conflict",
-                )
-                prof = _get(db, PROFILE_KIND, req.profile_id)
-                require(
-                    prof and prof.get("project_id") == owner["project_id"] and prof.get("state") == "active",
-                    "建议对应的声纹档案已停用或删除",
-                    409,
-                )
-
-            # Save complete undo snapshot before mutating.
-            snap = {
-                "group_labels": json.loads(json.dumps(mstate.get("group_labels") or {})),
-                "confirmed_segments": json.loads(json.dumps(mstate.get("confirmed_segments") or {})),
-                "segment_overrides": json.loads(json.dumps(mstate.get("segment_overrides") or {})),
-                "group_suggestions": json.loads(json.dumps(mstate.get("group_suggestions") or {})),
-                "rejection_records": json.loads(json.dumps(mstate.get("rejection_records") or [])),
-                "legacy_review_groups": json.loads(json.dumps(mstate.get("legacy_review_groups") or {})),
-                "legacy_review_segments": json.loads(json.dumps(mstate.get("legacy_review_segments") or {})),
-            }
-            history = list(mstate.get("history") or [])
-            history.append(snap)
-            if len(history) > MAX_UNDO_HISTORY:
-                history = history[-MAX_UNDO_HISTORY:]
-            mstate["history"] = history
-            mstate["enabled"] = True
-
-            if req.action == "name_group":
-                gid = req.group_id
-                bound_pid = None
-                if req.profile_id:
-                    prof = _get(db, PROFILE_KIND, req.profile_id)
-                    require(
-                        prof
-                        and prof.get("project_id") == owner["project_id"]
-                        and prof.get("owner_id") == owner["id"]
-                        and prof.get("state") != "forgotten",
-                        "找不到目标声纹档案",
-                        404,
-                    )
-                    bound_pid = req.profile_id
-                mstate["group_labels"][gid] = {
-                    "display_name": req.display_name,
-                    "confirmed": True,
-                    "profile_id": bound_pid,
+                mstate["group_suggestions"] = {
+                    gid: suggestion for gid, suggestion in mstate["group_suggestions"].items()
+                    if current_digest and suggestion.get("match_snapshot_digest") == current_digest
                 }
-                mstate["group_suggestions"].pop(gid, None)
-                mstate["legacy_review_groups"].pop(gid, None)
-                # Write confirmed_segments ONLY for the exact currently previewed members of gid (G1).
-                for sid in _group_members(gid):
-                    ov = mstate["segment_overrides"].get(sid) or {}
-                    if ov.get("display_name"):
-                        continue
-                    if ov.get("cleared"):
-                        ov = dict(ov)
-                        ov.pop("cleared", None)
-                        if ov:
-                            mstate["segment_overrides"][sid] = ov
-                        else:
-                            mstate["segment_overrides"].pop(sid, None)
-                    mstate["legacy_review_segments"].pop(sid, None)
-                    mstate["confirmed_segments"][sid] = {
-                        "display_name": req.display_name,
-                        "profile_id": bound_pid,
-                    }
-
-            elif req.action == "name_segment":
-                sid = req.segment_id
-                ov = dict(mstate["segment_overrides"].get(sid) or {})
-                ov.pop("cleared", None)
-                ov["display_name"] = req.display_name
-                if req.profile_id:
-                    ov["profile_id"] = req.profile_id
-                mstate["segment_overrides"][sid] = ov
-                mstate["confirmed_segments"][sid] = {
-                    "display_name": req.display_name,
-                    "profile_id": req.profile_id,
-                }
-                mstate["legacy_review_segments"].pop(sid, None)
-
-            elif req.action == "clear_group":
-                gid = req.group_id
-                mstate["group_labels"].pop(gid, None)
-                mstate["legacy_review_groups"].pop(gid, None)
-                for sid in _group_members(gid):
-                    mstate["confirmed_segments"].pop(sid, None)
-                    mstate["legacy_review_segments"].pop(sid, None)
-                    ov = mstate["segment_overrides"].get(sid)
-                    if ov and ov.get("display_name"):
-                        new_ov = dict(ov)
-                        new_ov.pop("display_name", None)
-                        new_ov.pop("profile_id", None)
-                        if new_ov:
-                            mstate["segment_overrides"][sid] = new_ov
-                        else:
-                            mstate["segment_overrides"].pop(sid, None)
-
-            elif req.action == "clear_segment":
-                sid = req.segment_id
-                ov = dict(mstate["segment_overrides"].get(sid) or {})
-                ov.pop("display_name", None)
-                ov.pop("profile_id", None)
-                ov["cleared"] = True
-                mstate["segment_overrides"][sid] = ov
-                mstate["confirmed_segments"].pop(sid, None)
-                mstate["legacy_review_segments"].pop(sid, None)
-
-            elif req.action == "merge_groups":
-                src_g = req.group_id
-                dst_g = req.target_group_id
-                src_members = _group_members(src_g)
-                for sid in src_members:
-                    ov = dict(mstate["segment_overrides"].get(sid) or {})
-                    ov["manual_group"] = dst_g
-                    mstate["segment_overrides"][sid] = ov
-                # Do NOT silently fabricate confirmed_segments for unconfirmed src_members (G1);
-                # if dst_g has a group_label, unconfirmed src_members appear as tentative_group for 1-click confirm.
-                mstate["group_labels"].pop(src_g, None)
-                mstate["group_suggestions"].pop(src_g, None)
-                mstate["legacy_review_groups"].pop(src_g, None)
-
-            elif req.action == "confirm_suggestion":
-                gid = req.group_id
-                pid = req.profile_id
-                prof = _get(db, PROFILE_KIND, pid)
-                mstate["group_labels"][gid] = {
-                    "display_name": prof["display_name"],
-                    "confirmed": True,
-                    "profile_id": pid,
-                }
-                mstate["group_suggestions"].pop(gid, None)
-                mstate["legacy_review_groups"].pop(gid, None)
-                for sid in _group_members(gid):
-                    ov = mstate["segment_overrides"].get(sid) or {}
-                    if ov.get("display_name") or ov.get("cleared"):
-                        continue
-                    mstate["legacy_review_segments"].pop(sid, None)
-                    mstate["confirmed_segments"][sid] = {
-                        "display_name": prof["display_name"],
-                        "profile_id": pid,
-                    }
-
-            elif req.action == "reject_suggestion":
-                gid = req.group_id
-                sugg = (mstate.get("group_suggestions") or {}).get(gid)
-                pid = req.profile_id or (sugg or {}).get("profile_id")
-                if pid:
-                    members = _group_members(gid)
-                    spans = []
-                    for sid in members:
-                        srow = segs_by_id.get(sid)
-                        if srow and isinstance(srow.get("audio_start_ms"), int) and isinstance(srow.get("audio_end_ms"), int):
-                            spans.append({
-                                "epoch": srow.get("capture_epoch") or "",
-                                "source": srow.get("source") or "",
-                                "start_ms": srow["audio_start_ms"],
-                                "end_ms": srow["audio_end_ms"],
-                            })
-                    records = list(mstate.get("rejection_records") or [])
-                    records.append({
-                        "profile_id": pid,
-                        "segment_ids": sorted(set(members)),
-                        "spans": spans,
-                    })
-                    mstate["rejection_records"] = records
-                mstate["group_suggestions"].pop(gid, None)
-
-            elif req.action == "confirm_legacy_group":
-                gid = req.group_id
-                lgrp = (mstate.get("legacy_review_groups") or {}).pop(gid, None)
-                require(lgrp and lgrp.get("display_name"), "找不到待复核的历史分组标注", 409)
-                mstate["group_labels"][gid] = {
-                    "display_name": lgrp["display_name"],
-                    "confirmed": True,
-                    "profile_id": lgrp.get("profile_id"),
-                }
-                for sid in _group_members(gid):
-                    ov = mstate["segment_overrides"].get(sid) or {}
-                    if ov.get("cleared") or ov.get("display_name"):
-                        continue
-                    mstate["legacy_review_segments"].pop(sid, None)
-                    mstate["confirmed_segments"][sid] = {
-                        "display_name": lgrp["display_name"],
-                        "profile_id": lgrp.get("profile_id"),
-                    }
-
-            elif req.action == "clear_legacy_group":
-                gid = req.group_id
-                mstate["legacy_review_groups"].pop(gid, None)
-
-            elif req.action == "confirm_legacy_segment":
-                sid = req.segment_id
-                lseg = (mstate.get("legacy_review_segments") or {}).pop(sid, None)
-                require(lseg and lseg.get("display_name"), "找不到待复核的历史单句标注", 409)
-                mstate["confirmed_segments"][sid] = {
-                    "display_name": lseg["display_name"],
-                    "profile_id": lseg.get("profile_id"),
-                }
-
-            elif req.action == "clear_legacy_segment":
-                sid = req.segment_id
-                mstate["legacy_review_segments"].pop(sid, None)
+                self._reconcile_segment_basis(mstate, segs_by_id)
+            else:
+                # The same projection supplies the concurrency token and the exact eligible members.
+                view = self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
+                self._apply_previewed_label(db, owner, settings, mstate, req, view, segs_by_id)
 
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self.wb.store._put(db, MEETING_KIND, mid, mstate)
-            return self._project_meeting_view(db, owner, meeting, settings)
+            return self._project_meeting_view(db, owner, meeting, settings, mstate=mstate, all_segs=all_segs)
+
+    def _apply_previewed_label(
+        self, db, owner: dict, settings: dict, mstate: dict, req: MeetingLabelAction, view: dict, segments: dict,
+    ) -> None:
+        rows = view["segments"]
+        action = req.action
+        gid = req.group_id
+        sid = req.segment_id
+        groups = {group["group_id"]: group for group in view["groups"]}
+        group = groups.get(gid) or {}
+        row = rows.get(sid) or {}
+        if action in GROUP_ACTIONS or action == "merge_groups":
+            _require_token(group.get("group_state_token"), req.expected_group_token)
+            if action == "merge_groups":
+                target = groups.get(req.target_group_id) or {}
+                _require_token(target.get("group_state_token"), req.expected_target_group_token)
+        elif action in SEGMENT_ACTIONS:
+            _require_token(row.get("segment_state_token"), req.expected_segment_token)
+
+        if action in {"name_group", "name_segment"} and req.profile_id:
+            profile = _get(db, PROFILE_KIND, req.profile_id)
+            require(
+                profile and profile.get("project_id") == owner["project_id"] and profile.get("owner_id") == owner["id"]
+                and profile.get("state") in {"active", "paused"},
+                "找不到目标声纹档案", 404,
+            )
+        if action == "confirm_suggestion":
+            # Projection has already checked active samples, digest, profile ownership and rejections.
+            require(group.get("suggested_profile_id") == req.profile_id,
+                    "声纹建议已失效或已变更，请刷新后重试", 409, code="speaker_state_conflict")
+        if action in {"confirm_legacy_segment", "clear_legacy_segment"}:
+            require(row.get("state") == "legacy_review", "找不到待复核的历史单句标注", 409)
+        if action in {"confirm_legacy_group", "clear_legacy_group"}:
+            require(group.get("legacy_review_name"), "找不到待复核的历史分组标注", 409)
+        if action == "confirm_tentative_segment":
+            require(row.get("state") == "tentative_group", "该句已不在待核对范围内", 409)
+        if action == "confirm_tentative_group":
+            require(group.get("tentative_count"), "该组暂无新增待核对发言", 409)
+
+        snapshot = {key: deepcopy(mstate[key]) for key in HISTORY_FIELDS}
+        snapshot.update(_history_generations(settings, mstate))
+        mstate["history"] = [*mstate["history"], snapshot][-MAX_UNDO_HISTORY:]
+        members = [key for key, entry in rows.items() if entry.get("group") == gid] if gid else []
+        confirmed = mstate["confirmed_segments"]
+        overrides = mstate["segment_overrides"]
+        reviews = mstate["legacy_review_segments"]
+
+        def manual_basis(key: str) -> dict:
+            return {"basis": _segment_basis(segments[key]), "provenance": "manual"}
+
+        def confirm(key: str, name: str, profile_id: str | None) -> None:
+            confirmed[key] = {"display_name": name, "profile_id": profile_id, **manual_basis(key)}
+            reviews.pop(key, None)
+
+        if action == "name_segment":
+            confirm(sid, req.display_name, req.profile_id)
+            override = overrides.setdefault(sid, {})
+            override.pop("cleared", None)
+            override.update(confirmed[sid])
+            if req.profile_id is None:
+                override.pop("profile_id", None)
+
+        elif action in {"clear_segment", "clear_legacy_segment"}:
+            override = overrides.setdefault(sid, {})
+            override.pop("display_name", None)
+            override.pop("profile_id", None)
+            override.update(cleared=True, **manual_basis(sid))
+            confirmed.pop(sid, None)
+            reviews.pop(sid, None)
+
+        elif action == "confirm_legacy_segment":
+            confirm(sid, row["legacy_review_name"], row.get("legacy_review_profile_id"))
+
+        elif action in {"confirm_tentative_segment", "confirm_tentative_group"}:
+            targets = [sid] if action == "confirm_tentative_segment" else members
+            for key in targets:
+                entry = rows[key]
+                if entry["state"] == "tentative_group":
+                    confirm(key, entry["tentative_display_name"], entry.get("tentative_profile_id"))
+
+        elif action in {"name_group", "confirm_legacy_group", "confirm_suggestion"}:
+            if action == "name_group":
+                name, pid = req.display_name, req.profile_id
+            elif action == "confirm_legacy_group":
+                name, pid = group["legacy_review_name"], group.get("legacy_review_profile_id")
+            else:
+                name, pid = group["suggested_name"], req.profile_id
+            mstate["group_labels"][gid] = {"display_name": name, "confirmed": True, "profile_id": pid}
+            mstate["group_suggestions"].pop(gid, None)
+            historical_name = mstate["legacy_review_groups"].pop(gid, None)
+            for key in members:
+                entry = rows[key]
+                override = overrides.get(key) or {}
+                if entry["quality"] == "overlap" or override.get("display_name"):
+                    continue
+                if action == "confirm_legacy_group":
+                    if entry["state"] != "legacy_review":
+                        continue
+                    if key in reviews and not _same_stored_name(reviews[key], historical_name):
+                        continue
+                if action == "confirm_suggestion" and entry["state"] != "suggested":
+                    continue
+                if override.get("cleared"):
+                    # Only an explicit rename can replace an intentional clear.
+                    override.pop("cleared")
+                    if not override.get("manual_group"):
+                        overrides.pop(key)
+                confirm(key, name, pid)
+
+        elif action == "clear_legacy_group":
+            mstate["legacy_review_groups"].pop(gid, None)
+
+        elif action == "clear_group":
+            mstate["group_labels"].pop(gid, None)
+            mstate["legacy_review_groups"].pop(gid, None)
+            for key in members:
+                confirmed.pop(key, None)
+                override = overrides.get(key) or {}
+                if override.get("display_name"):
+                    override.pop("display_name")
+                    override.pop("profile_id", None)
+                    if not override.get("manual_group"):
+                        overrides.pop(key)
+
+        elif action == "merge_groups":
+            for key in members:
+                override = overrides.setdefault(key, {})
+                override.update(manual_group=req.target_group_id, **manual_basis(key))
+            mstate["group_labels"].pop(gid, None)
+            mstate["group_suggestions"].pop(gid, None)
+            mstate["legacy_review_groups"].pop(gid, None)
+
+        elif action == "reject_suggestion":
+            suggestion = mstate["group_suggestions"].pop(gid, None) or {}
+            pid = req.profile_id or suggestion.get("profile_id")
+            if pid:
+                spans = []
+                for key in members:
+                    segment = segments[key]
+                    spans.append({
+                        "epoch": segment["capture_epoch"], "source": segment["source"],
+                        "start_ms": segment["audio_start_ms"], "end_ms": segment["audio_end_ms"],
+                    })
+                mstate["rejection_records"].append({"profile_id": pid, "segment_ids": sorted(members), "spans": spans})
+        self._prune_groups(mstate)
 
     def named_export(self, actor: dict, mid: str) -> dict:
         with self.wb.store.read_transaction() as db:
@@ -2151,19 +2151,17 @@ class SpeakerLocalService:
             for sid, s in _all_by_project(db, SAMPLE_KIND, project_id):
                 if s.get("owner_id") != owner["id"]:
                     continue
+                if s.get("state") == "waiting_vault" and not self._pending_enrollment_valid(db, s, settings, owner):
+                    self._freeze_sample(db, sid, s)
+                    s = _get(db, SAMPLE_KIND, sid)
                 if s.get("state") == "cleanup_pending":
                     raw_removals.append((float(s.get("last_attempt_at") or 0.0), sid, s))
-                elif settings["enabled"] and s.get("state") == "waiting_vault" and s.get("audio_path"):
-                    sample_root = s.get("output_root")
-                    if not sample_root and s.get("meeting_id"):
-                        src_meeting = _get(db, "wb_meeting", s["meeting_id"])
-                        if src_meeting:
-                            sample_root = str(self.wb.writer_for(src_meeting).root)
+                elif s.get("state") == "waiting_vault":
                     enrollments.append({
                         "sample_id": sid,
                         "profile_id": s["profile_id"],
                         "sample_version": int(s.get("version", 1)),
-                        "output_root": sample_root or str(self.wb.output_root),
+                        "output_root": s["output_root"],
                         "audio_path": s["audio_path"],
                         "start_ms": int(s.get("start_ms", 0)),
                         "end_ms": int(s.get("end_ms", 0)),
@@ -2191,7 +2189,7 @@ class SpeakerLocalService:
                 for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
                     if mstate.get("owner_id") != owner["id"]:
                         continue
-                    mstate = self._ensure_schema_v2(db, mstate, persist=False)
+                    mstate = self._ensure_schema_v3(db, mstate, persist=False)
                     if not mstate.get("enabled"):
                         continue
                     job = mstate.get("analysis_job") or {}
@@ -2258,6 +2256,22 @@ class SpeakerLocalService:
                     return {"ok": True, "lease_expires_at": job["lease_expires_at"]}
             require(False, "分析任务不存在或已结束", 404)
 
+    def sample_activation_status(self, actor: dict, sample_id: str, sample_version: int) -> dict:
+        """Resolve a lost activation response without changing or removing an accepted template."""
+        with self.wb.store.read_transaction() as db:
+            agent = self._agent_member(db, actor)
+            owner = self._project_owner(db, agent["project_id"])
+            sample = _get(db, SAMPLE_KIND, sample_id)
+            if (not owner or not sample or sample.get("project_id") != agent["project_id"]
+                    or sample.get("owner_id") != owner["id"] or sample.get("expires_at", 0) <= self.now()):
+                return {"state": "inactive"}
+            if sample.get("state") == "active" and sample.get("version") == sample_version + 1:
+                return {"state": "active"}
+            if (sample.get("state") == "waiting_vault" and sample.get("version") == sample_version
+                    and self._pending_enrollment_valid(db, sample, self._settings_in(db), owner)):
+                return {"state": "pending"}
+            return {"state": "inactive"}
+
     def sample_receipt(self, actor: dict, sid: str, req: NativeSampleReceipt) -> dict:
         with self.wb.store.transaction() as db:
             agent = self._agent_member(db, actor)
@@ -2271,30 +2285,38 @@ class SpeakerLocalService:
                     "project_id": sample["project_id"],
                     "owner_id": sample["owner_id"],
                     "profile_id": sample["profile_id"],
-                    "meeting_id": sample["meeting_id"],
+                    **({"meeting_id": sample["meeting_id"]} if "meeting_id" in sample else {}),
                     "version": req.sample_version + 1,
                     "state": "removed",
                 }
             elif req.outcome == "active":
                 require(sample.get("state") == "waiting_vault" and req.model_generation, "样本状态或模型标识不符", 409)
                 settings = self._settings_in(db)
-                require(settings["enabled"], "本机发言人识别已关闭", 409)
-                sample["state"] = "active"
-                sample["model_generation"] = req.model_generation.upper()
-                if req.voiced_ms is not None:
-                    sample["voiced_ms"] = req.voiced_ms
-                sample["error"] = None
-                sample["version"] = req.sample_version + 1
-                bump_auth = True
+                owner = self._project_owner(db, agent["project_id"])
+                if self._pending_enrollment_valid(db, sample, settings, owner):
+                    sample["state"] = "active"
+                    sample["model_generation"] = req.model_generation.upper()
+                    if req.voiced_ms is not None:
+                        sample["voiced_ms"] = req.voiced_ms
+                    sample["error"] = None
+                    sample["version"] = req.sample_version + 1
+                    bump_auth = True
+                else:
+                    self._freeze_sample(db, sid, sample)
+                    sample = _get(db, SAMPLE_KIND, sid)
             elif req.outcome == "failed":
                 require(sample.get("state") == "waiting_vault", "样本状态不符", 409)
                 sample["state"] = "failed"
                 sample["error"] = req.error or "声纹提取失败"
                 sample["version"] = req.sample_version + 1
-            self.wb.store._put(db, SAMPLE_KIND, sid, sample)
+            if sample["state"] != "cleanup_pending":
+                self.wb.store._put(db, SAMPLE_KIND, sid, sample)
             if bump_auth:
                 self._bump_match_auth_generation(db)
-            return {"sample_id": sid, "state": sample["state"]}
+        # A conflict must not roll back the cleanup request for the native vault.
+        require(sample["state"] != "cleanup_pending", "该样本的授权或原音已变化，已取消登记", 409,
+                code="speaker_state_conflict")
+        return {"sample_id": sid, "state": sample["state"]}
 
     def claim_analysis(self, actor: dict, job_id: str) -> dict:
         with self.wb.store.transaction() as db:
@@ -2312,7 +2334,7 @@ class SpeakerLocalService:
                 job = mstate.get("analysis_job") or {}
                 if job.get("job_id") == job_id and job.get("state") == "queued":
                     target_mid = mid
-                    target_state = self._ensure_schema_v2(db, mstate, persist=False)
+                    target_state = self._ensure_schema_v3(db, mstate, persist=False)
                     break
             require(target_mid and target_state, "找不到待分析任务", 404)
             require(target_state.get("enabled"), "本场发言人识别已关闭", 409)
@@ -2376,7 +2398,7 @@ class SpeakerLocalService:
                 job = mstate.get("analysis_job") or {}
                 if job.get("job_id") == job_id:
                     target_mid = mid
-                    target_state = self._ensure_schema_v2(db, mstate, persist=False)
+                    target_state = self._ensure_schema_v3(db, mstate, persist=False)
                     break
             require(target_mid and target_state, "分析任务不存在或已结束", 404)
             job = target_state.get("analysis_job") or {}
@@ -2456,15 +2478,18 @@ class SpeakerLocalService:
                 400,
             )
 
+            meeting = self._meeting(db, agent["project_id"], target_mid)
+            current_segs = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
+            self._reconcile_segment_basis(target_state, current_segs)
+
             # Increment analysis_gen so offline group IDs never collide with prior runs or live groups (R04).
             next_gen = int(target_state.get("analysis_gen", 0)) + 1
             target_state["analysis_gen"] = next_gen
+            target_state["history"] = []
             raw_to_namespaced: dict[str, str] = {}
 
             # Preserve segments created AFTER claim_analysis (not in expected_segments), and skip
             # segments that were retracted or had their audio interval changed mid-analysis.
-            meeting = self._meeting(db, agent["project_id"], target_mid)
-            current_segs = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
             merged_seg_map: dict[str, dict] = {
                 sid: info for sid, info in (target_state.get("segments") or {}).items()
                 if sid not in expected_segments and sid in current_segs
@@ -2472,11 +2497,7 @@ class SpeakerLocalService:
             for row in req.segments:
                 cur_s = current_segs.get(row.segment_id)
                 exp = expected_segments[row.segment_id]
-                if (
-                    cur_s is None
-                    or cur_s.get("audio_start_ms") != exp["start_ms"]
-                    or cur_s.get("audio_end_ms") != exp["end_ms"]
-                ):
+                if not exp.get("basis") or _segment_basis(cur_s) != exp["basis"]:
                     continue
                 ns_group = None
                 if row.group:
@@ -2487,22 +2508,19 @@ class SpeakerLocalService:
                     "voiced_ms": row.voiced_ms,
                     "source": row.source,
                     "epoch": exp["epoch"],
+                    "original_source": cur_s["source"],
+                    "capture_epoch": cur_s["capture_epoch"],
+                    "audio_start_ms": cur_s["audio_start_ms"],
+                    "audio_end_ms": cur_s["audio_end_ms"],
+                    "basis": exp["basis"],
+                    "audio_identity": exp["audio_identity"],
                 }
 
             target_state["segments"] = merged_seg_map
             valid_groups = {info.get("group") for info in merged_seg_map.values() if info.get("group")}
 
-            # Strip orphaned manual_group overrides pointing to previous-generation groups (F04 / G1).
-            cleaned_overrides: dict[str, dict] = {}
-            for sid, ov in (target_state.get("segment_overrides") or {}).items():
-                if not isinstance(ov, dict):
-                    continue
-                copy_ov = dict(ov)
-                if copy_ov.get("manual_group") and copy_ov["manual_group"] not in valid_groups:
-                    copy_ov.pop("manual_group", None)
-                if copy_ov:
-                    cleaned_overrides[sid] = copy_ov
-            target_state["segment_overrides"] = cleaned_overrides
+            self._prune_groups(target_state)
+            cleaned_overrides = target_state["segment_overrides"]
 
             # Rebuild group_labels ONLY for still-valid groups + carry over previewed confirmed_segments
             # cleanly without promoting unconfirmed utterances (G1).
@@ -2585,11 +2603,7 @@ class SpeakerLocalService:
                 )
             target_state["group_suggestions"] = suggestions
 
-            # Drop legacy review items for groups that no longer exist.
-            target_state["legacy_review_groups"] = {
-                gid: lbl for gid, lbl in (target_state.get("legacy_review_groups") or {}).items()
-                if gid in valid_groups
-            }
+            self._prune_groups(target_state)
 
             target_state["analysis_job"] = {
                 "job_id": job_id,
@@ -2672,22 +2686,24 @@ class SpeakerLocalService:
             epochs = meeting.get("capture_epochs") or {}
             if epochs and req.capture_epoch not in epochs:
                 return {"accepted": False}
+            sources = (epochs.get(req.capture_epoch) or {}).get("sources")
+            if sources is not None and req.source not in sources:
+                return {"accepted": False}
 
             # Verify canonical wb_segment exists, is final, not retracted/disputed, and matches track & bounds (F01 / G1).
             wb_seg = _get(db, "wb_segment", f"{mid}:{req.segment_id}")
             if (
                 not wb_seg
                 or wb_seg.get("meeting_id") != mid
+                or wb_seg.get("segment_id") != req.segment_id
                 or wb_seg.get("type") != "transcript.final"
                 or wb_seg.get("retracted")
                 or wb_seg.get("transcript_disputed")
-                or wb_seg.get("capture_epoch") != req.capture_epoch
-                or wb_seg.get("source") != req.source
+                or _segment_basis(wb_seg) != [req.capture_epoch, req.source, req.audio_start_ms, req.audio_end_ms]
             ):
                 return {"accepted": False}
-            if req.audio_start_ms is not None and wb_seg.get("audio_start_ms") != req.audio_start_ms:
-                return {"accepted": False}
-            if req.audio_end_ms is not None and wb_seg.get("audio_end_ms") != req.audio_end_ms:
+            current_revision = int(wb_seg.get("revision") or 0)
+            if req.revision > current_revision:
                 return {"accepted": False}
 
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
@@ -2695,9 +2711,21 @@ class SpeakerLocalService:
                 return {"accepted": False}
 
             active_sess = mstate.get("active_live_session") or {}
-            if req.live_session_id and active_sess.get("session_id"):
-                if req.live_session_id != active_sess.get("session_id"):
+            if (not active_sess.get("session_id") or active_sess.get("capture_epoch") != req.capture_epoch
+                    or active_sess.get("live_gen") != mstate["live_gen"]
+                    or ("sources" in active_sess and req.source not in active_sess["sources"])
+                    or not hmac.compare_digest(req.live_session_id, active_sess["session_id"])):
+                return {"accepted": False}
+            if req.revision < current_revision:
+                first_revision = wb_seg.get("acoustic_revision")
+                if first_revision is not None:
+                    if req.revision < first_revision:
+                        return {"accepted": False}
+                elif self._original_windows(db, mid).get(req.segment_id) != _segment_basis(wb_seg):
                     return {"accepted": False}
+
+            segs_by_id = {s["segment_id"]: s for s in self._meeting_segments(db, meeting)}
+            self._reconcile_segment_basis(mstate, segs_by_id)
 
             # Never let a late unresolved result downgrade an existing speech/overlap for the exact same audio window (G1 / Blind Spot 4).
             existing = (mstate.get("segments") or {}).get(req.segment_id)
@@ -2716,10 +2744,14 @@ class SpeakerLocalService:
             ns_group = None
             if req.group:
                 if req.group.startswith(f"L{live_gen}_"):
+                    if not req.group.startswith(f"L{live_gen}_{track_prefix}_"):
+                        return {"accepted": False}
                     ns_group = req.group
                 else:
                     clean_raw = req.group
                     if clean_raw.startswith(("m_", "s_")):
+                        if not clean_raw.startswith(f"{track_prefix}_"):
+                            return {"accepted": False}
                         clean_raw = clean_raw[2:]
                     ns_group = f"L{live_gen}_{track_prefix}_{clean_raw}"
 
@@ -2730,8 +2762,9 @@ class SpeakerLocalService:
                 "voiced_ms": req.voiced_ms,
                 "source": req.source,
                 "epoch": req.capture_epoch,
-                "live_session_id": req.live_session_id or active_sess.get("session_id"),
-                "revision": int(req.revision or wb_seg.get("revision") or 1),
+                "basis": _segment_basis(wb_seg),
+                "live_session_id": req.live_session_id,
+                "revision": req.revision,
                 "audio_start_ms": wb_seg.get("audio_start_ms"),
                 "audio_end_ms": wb_seg.get("audio_end_ms"),
             }
@@ -2749,8 +2782,6 @@ class SpeakerLocalService:
                     and req.suggested_profile_id in eligible_pids
                 )
                 if digest_ok and ns_group not in (mstate.get("group_labels") or {}):
-                    all_segs = self._meeting_segments(db, meeting)
-                    segs_by_id = {s["segment_id"]: s for s in all_segs}
                     group_members = [
                         sid for sid, info in mstate["segments"].items()
                         if (mstate["segment_overrides"].get(sid, {}).get("manual_group") or info.get("group")) == ns_group
@@ -2763,6 +2794,7 @@ class SpeakerLocalService:
                             "match_snapshot_digest": current_digest,
                         }
 
+            self._prune_groups(mstate)
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self.wb.store._put(db, MEETING_KIND, mid, mstate)
             return {"accepted": True, "group": ns_group}
