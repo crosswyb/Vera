@@ -1,0 +1,93 @@
+// Compiled alongside the production coordinator, isolated from DesktopHost.
+@main
+private struct SpeakerCoordinatorSmoke {
+    static func main() async throws {
+        let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+        let port = Int(CommandLine.arguments[2])!
+        let coordinator = SpeakerLocalCoordinator(
+            vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
+            outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
+            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in }
+        )
+        signal(SIGPIPE, SIG_IGN)
+        if CommandLine.arguments.contains("--live") {
+            try await coordinator.exerciseLive()
+            return
+        }
+        let loop = Task { await coordinator.serve() }
+        while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        loop.cancel()
+        await coordinator.shutdown()
+        await loop.value
+    }
+}
+
+// This extension is only concatenated into the temporary smoke binary.
+private extension SpeakerTemplateStore {
+    func delayReads() { Thread.sleep(forTimeInterval: 0.5) }
+}
+
+private extension SpeakerLocalCoordinator {
+    func exerciseLive() async throws {
+        func send(_ name: String, _ revision: Int, start: Int = 0, generation: Int? = nil) {
+            classifyLiveSegment(meetingID: "m", epoch: "e", sessionID: "ls_1_0123456789ab", source: .microphone,
+                                segmentID: name, startMS: start, endMS: 3200, revision: revision,
+                                acousticRevision: generation ?? revision)
+        }
+        let first = "ls_1_0123456789ab"
+        let second = "ls_2_0123456789ab"
+        let third = "ls_3_0123456789ab"
+        Task { await store.delayReads() }
+        let began = ContinuousClock.now
+        adoptLiveSession(meetingID: "m", epoch: "e", sessionID: first)
+        let elapsed = began.duration(to: .now)
+        precondition(elapsed < .milliseconds(200))
+        print("Registration adoption with concurrent 500ms config and vault delay: \(elapsed)")
+        let targets = await attachLiveSession(meetingID: "m", epoch: "e", sessionID: first,
+                                              sources: [.microphone, .system], helperPID: getpid())
+        precondition(targets.count == 2 && liveSessionState == .starting)
+        send("aba", 1)
+        precondition(pendingLiveSegments.count == 1)
+        acknowledgeLiveTracks(sessionID: first, sources: [.microphone])
+        precondition(liveSessionState == .starting)
+        acknowledgeLiveTracks(sessionID: first, sources: [.microphone, .system])
+        precondition(liveSessionState == .running)
+        send("aba", 2, start: 200)
+        send("aba", 3)
+        send("aba", 4, generation: 3) // same audio, spelling only
+        send("rejected", 1)
+        send("delayed", 1)
+        let waitStart = ContinuousClock.now
+        await finishLiveSession(sessionID: first)
+        let drained = waitStart.duration(to: .now)
+        precondition(drained > .milliseconds(600) && drained < .milliseconds(2600))
+        precondition(liveSessionID == nil)
+        print("350ms inference + HTTP acknowledgement drained in \(drained)")
+        adoptLiveSession(meetingID: "m", epoch: "e", sessionID: second)
+        _ = await attachLiveSession(meetingID: "m", epoch: "e", sessionID: second,
+                                    sources: [.microphone], helperPID: getpid())
+        acknowledgeLiveTracks(sessionID: second, sources: [.microphone])
+        classifyLiveSegment(meetingID: "m", epoch: "e", sessionID: second, source: .microphone,
+                            segmentID: "never", startMS: 0, endMS: 3200, revision: 1, acousticRevision: 1)
+        let timeout = ContinuousClock.now
+        await finishLiveSession(sessionID: second)
+        let expired = timeout.duration(to: .now)
+        precondition(expired >= .milliseconds(2400) && expired < .milliseconds(2750))
+        precondition(liveSessionID == nil)
+        print("Silent worker deadline \(expired)")
+        adoptLiveSession(meetingID: "m", epoch: "e", sessionID: third)
+        classifyLiveSegment(meetingID: "m", epoch: "e", sessionID: third, source: .microphone,
+                            segmentID: "pending", startMS: 0, endMS: 3200, revision: 1, acousticRevision: 1)
+        let drain = Task { await finishLiveSession(sessionID: third) }
+        try await Task.sleep(for: .milliseconds(75))
+        let next = "ls_4_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "f", sessionID: next)
+        await drain.value
+        stopLiveSession(sessionID: third)
+        precondition(liveSessionID == next && pendingLiveSegments.isEmpty)
+        stopLiveSession(sessionID: next)
+        print("New-session preemption, partial tracks and stale-stop rejection PASS")
+    }
+}

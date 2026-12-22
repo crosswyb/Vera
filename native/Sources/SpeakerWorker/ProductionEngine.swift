@@ -1125,6 +1125,9 @@ private struct AnalyzeFileRequest: Decodable {
 
 private struct SegmentResultOutput: Encodable {
     var request_id: String? = nil
+    var start_ms: Int? = nil
+    var end_ms: Int? = nil
+    var revision: Int? = nil
     let segment_id: String
     let quality: String // "speech" | "overlap" | "unresolved"
     let group: String?
@@ -1169,6 +1172,7 @@ private struct LiveSessionInit: Decodable {
 
 private struct LiveCommand: Decodable {
     let request_id: String?
+    let revision: Int?
     let cmd: String
     let segment_id: String?
     let start_ms: Int?
@@ -1760,6 +1764,9 @@ private func handleLiveSession(_ firstLine: Data) throws {
                 out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
             }
             out.request_id = requestID
+            out.start_ms = sMS
+            out.end_ms = eMS
+            out.revision = cmd.revision
             struct Envelope: Encodable {
                 let type: String
                 let result: SegmentResultOutput

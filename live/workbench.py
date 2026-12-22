@@ -1896,6 +1896,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "canonical_segment_id": seg_row["segment_id"],
                     "current_revision": int(seg_row["revision"]),
                     "current_type": seg_row["type"],
+                    "acoustic_revision": seg_row.get("acoustic_revision", 0),
                     "audio_start_ms": seg_row.get("audio_start_ms"),
                     "audio_end_ms": seg_row.get("audio_end_ms"),
                     "needs_acoustic_classification": bool(needs_cls),

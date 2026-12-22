@@ -1,0 +1,273 @@
+"""Exercise real coordinator tasks, HTTP, subprocess cancellation and the isolated vault.
+Workers return synthetic observations. Model quality has separate real CoreML checks.
+"""
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import urlparse
+
+NATIVE = Path(__file__).resolve().parents[1]
+SAMPLE = "a" * 32
+PROFILE = "b" * 32
+WORKER = r"""
+import json, os, sys, time
+from pathlib import Path
+root = Path(os.environ["FIXTURE_DIR"])
+if "--live-session" in sys.argv:
+    first = json.loads(sys.stdin.readline())
+    assert first["mode"] == "live_session"
+    print('{"type":"ready"}', flush=True)
+    buffered = []
+
+    def reply(cmd, **extra):
+        result = dict(request_id=cmd["request_id"], segment_id=cmd["segment_id"],
+                      start_ms=cmd["start_ms"], end_ms=cmd["end_ms"], revision=cmd["revision"],
+                      quality="speech", group="g1", embedding=[0.5]*256, voiced_ms=3100)
+        result.update(extra)
+        print(json.dumps(dict(type="segment_result", result=result)), flush=True)
+
+    for line in sys.stdin:
+        cmd = json.loads(line)
+        if cmd["cmd"] == "stop":
+            break
+        with (root / "commands").open("a") as f:
+            f.write(json.dumps(cmd) + "\n")
+        if cmd["segment_id"] == "aba":
+            buffered.append(cmd)
+            if len(buffered) == 3:
+                reply(cmd, request_id=None)
+                reply(cmd, segment_id="other")
+                reply(cmd, start_ms=999)
+                reply(cmd, revision=1)
+                for prior in reversed(buffered):
+                    reply(prior)
+                reply(cmd)
+        if cmd["segment_id"] == "rejected":
+            reply(cmd)
+        if cmd["segment_id"] == "delayed":
+            time.sleep(.35)
+            reply(cmd)
+    sys.exit(0)
+request = json.load(sys.stdin)
+mode = request["mode"]
+(root / mode).write_text(str(os.getpid()))
+time.sleep(float(os.environ["DELAY_" + mode]))
+if mode == "embed_cut":
+    out = dict(embedding=[0.125]*256, voiced_ms=3100, model_generation="C01E0001-7EAB-44F3-B082-000000008201")
+else:
+    out = dict(segments=[dict(segment_id="one", group="g1", quality="speech", voiced_ms=3100)])
+print(json.dumps(dict(ok=True, **out)))
+"""
+
+
+def compile_fixture(folder):
+    source = NATIVE / "Sources" / "DesktopHost"
+    (folder / "SpeakerWorker").write_text("#!" + sys.executable + "\n" + WORKER)
+    (folder / "SpeakerWorker").chmod(0o700)
+    coordinator = folder / "Coordinator.swift"
+    coordinator.write_text((source / "SpeakerLocalCoordinator.swift").read_text() + "\n" +
+                           (NATIVE / "scripts/SpeakerCoordinatorSmoke.swift").read_text())
+    subprocess.run(["swiftc", "-parse-as-library", "-swift-version", "5", "-target", "arm64-apple-macos26.0",
+                    *sorted((NATIVE / "Sources/AudioCore").glob("*.swift")), source / "SpeakerVault.swift",
+                    source / "SpeakerMatcher.swift", coordinator, "-o", folder / "Smoke"], check=True)
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        state = self.server.state
+        url = urlparse(self.path)
+        data = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        assert self.headers["X-Vera-Speaker-Local-Token"] == "fixture"
+        assert "embedding" not in str(data) and "templates" not in str(data)
+        sample = dict(sample_id=SAMPLE, profile_id=PROFILE, sample_version=1, start_ms=0, end_ms=3200,
+                      audio_path="sample.caf", audio_identity=state["identity"])
+        if url.path.endswith("/live-segment"):
+            state["calls"].append(data)
+            if data["segment_id"] == "delayed":
+                time.sleep(.35)
+                state["http_ok"] = True
+            reply = dict(accepted=data["segment_id"] != "rejected")
+        elif url.path.endswith("/live-config"):
+            state["config_started"] = True
+            time.sleep(.5)
+            reply = dict(enabled=True, live_session_id="ls_1_0123456789ab", match_enabled=True,
+                         project_id="p", owner_id="o", active_samples=[], match_snapshot_digest="fixture")
+        elif url.path.endswith("/live-boundary"):
+            state["closed"].append(data["live_session_id"])
+            reply = dict(accepted=True)
+        elif url.path.endswith("/pending"):
+            state["polls"].append(time.monotonic())
+            if "heartbeat_job_id=offline" in url.query and "claim_token=lease" in url.query:
+                state["heartbeats"].append(time.monotonic())
+            job = dict(job_id="offline", meeting_id="m")
+            active = not state["disabled"]
+            reply = dict(feature_enabled=active, project_id="project", owner_id="owner",
+                         enrollments=[sample] if active and not state["receipt"] else [],
+                         active_analysis_job_id="offline" if active and state["claimed"] else None,
+                         active_claim_token="lease" if active and state["claimed"] else None,
+                         analyses=[job] if active and state["offline"] and not state["claimed"] else [],
+                         removals=[])
+        elif url.path.endswith("/claim"):
+            state["claimed"] = True
+            reply = dict(claim_token="lease", match_enabled=False, tracks=[
+                dict(audio_path="sample.caf", audio_identity=state["identity"], source="microphone", epoch="e",
+                     segments=[dict(segment_id="one", start_ms=0, end_ms=3200)])])
+        elif url.path.endswith("/complete"):
+            state["complete"] = data
+            reply = dict(ok=True)
+        elif url.path.endswith("/receipt"):
+            state["receipt"] = data
+            if state["mode"] == "lost":
+                self.close_connection = True
+                return
+            if state["mode"] == "staged":
+                state["disabled"] = True
+                time.sleep(1.6)
+                self.send_error(409)
+                return
+            reply = dict(state="active")
+        elif url.path.endswith("/status"):
+            state["checked"] = True
+            reply = dict(state="inactive" if state["disabled"] else "active" if state["receipt"] else "pending")
+        else:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        try:
+            self.wfile.write(json.dumps(reply).encode())
+        except BrokenPipeError:
+            pass
+
+    do_POST = do_GET
+
+
+def wait_until(check, limit, failure):
+    deadline = time.monotonic() + limit
+    while not check():
+        if time.monotonic() >= deadline:
+            raise AssertionError(failure)
+        time.sleep(.025)
+
+
+@contextmanager
+def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
+    root = folder / mode
+    root.mkdir()
+    audio = root / "sample.caf"
+    audio.write_bytes(b"isolated fixture")
+    st = audio.stat()
+    state = dict(polls=[], heartbeats=[], receipt=None, claimed=False, disabled=False, checked=False,
+                 mode=mode, complete=None, identity=[st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns],
+                 offline=mode in {"cancel", "slow"})
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        service.state = state
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
+                   DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds))
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port)], env=env,
+                                   start_new_session=True)
+        try:
+            yield root, state
+        finally:
+            (root / "finish").touch()
+            try:
+                assert process.wait(timeout=4) == 0
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, 15)
+                process.wait(timeout=4)
+                raise
+            finally:
+                service.shutdown()
+                try:
+                    os.killpg(process.pid, 15)
+                except ProcessLookupError:
+                    pass
+
+
+def running(marker):
+    if not marker.exists():
+        return False
+    try:
+        os.kill(int(marker.read_text()), 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def check_control(folder, long):
+    with run_fixture(folder, "cancel") as (root, state):
+        workers = [root / "embed_cut", root / "analyze_file"]
+        wait_until(lambda: all(map(running, workers)), 4, "enrollment blocked analysis startup")
+        time.sleep(3 if long else .1)
+        start = time.monotonic()
+        state["disabled"] = True
+        wait_until(lambda: not any(map(running, workers)), 1.5, "workers outlived consent")
+        assert not list(root.rglob("*.vsc"))
+        print(f"cancel: both workers exited {(time.monotonic()-start)*1000:.0f} ms after disable", flush=True)
+    for mode in ("staged", "lost"):
+        with run_fixture(folder, mode, .1) as (root, state):
+            wait_until(lambda: state["receipt"], 10, "missing activation request")
+            assert state["receipt"]["outcome"] == "active", state["receipt"]
+            if mode == "staged":
+                wait_until(lambda: not list(root.rglob("*.vsc")), 2.5, "uncommitted sample survived revoke")
+            else:
+                wait_until(lambda: state["checked"], 4, "lost response not reconciled")
+                assert len(list(root.rglob("*.vsc"))) == 1, "activated ciphertext was erased"
+            print(mode, "receipt reconciliation PASS", flush=True)
+    if long:
+        with run_fixture(folder, "slow", 50, 55) as (root, state):
+            wait_until(lambda: state["receipt"] and state["complete"], 65, "slow tasks failed to finish")
+            heartbeats = state["heartbeats"]
+            gap = max(b-a for a, b in zip(heartbeats, heartbeats[1:]))
+            assert len(heartbeats) > 34 and gap < 1.5 and state["complete"]["ok"]
+            assert state["receipt"]["outcome"] == "active"
+            print(f"50s enrollment + 55s analysis: {len(heartbeats)} renewals, max gap {gap:.3f}s", flush=True)
+
+
+def check_live(folder):
+    root = folder / "live"
+    root.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        state = service.state = dict(calls=[], http_ok=False, config_started=False, closed=[], identity=[])
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root))
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--live"],
+                                   env=env, start_new_session=True)
+        try:
+            assert process.wait(timeout=20) == 0
+            assert state["config_started"] and state["http_ok"], state
+            commands = [json.loads(line) for line in (root / "commands").read_text().splitlines()]
+            assert len(set(c["request_id"] for c in commands)) == len(commands)
+            assert [c["revision"] for c in commands if c["segment_id"] == "aba"] == [1, 2, 3]
+            assert sorted((d["segment_id"], d["revision"]) for d in state["calls"]) == [
+                ("aba", 3), ("delayed", 1), ("rejected", 1)], state
+            assert set(state["closed"]) >= {"ls_1_0123456789ab", "ls_2_0123456789ab"}, state
+            print("Reordered, malformed, duplicate, missing and old requests, ABA and HTTP drain PASS", flush=True)
+        finally:
+            service.shutdown()
+            try:
+                os.killpg(process.pid, 15)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=4)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="vera-coordinator-") as tmp:
+        folder = Path(tmp)
+        compile_fixture(folder)
+        if "--live-only" not in sys.argv:
+            check_control(folder, "--long" in sys.argv)
+        check_live(folder)

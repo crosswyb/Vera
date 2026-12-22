@@ -103,6 +103,90 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifySpeakerReceipts() async throws {
+        let sid = "ls_9_23456789abcd"
+        let active: [String: Any] = ["capture_epoch": "e", "speaker_live": ["enabled": true, "live_session_id": sid]]
+        precondition(registeredSpeakerSession(active, epoch: "e") == sid)
+        precondition(registeredSpeakerSession(active, epoch: "other") == nil)
+        precondition(registeredSpeakerSession([:], epoch: "e") == nil)
+        for invalid in ["", "provisional", "e", "ls_0_23456789abcd", "ls_1_12345"] {
+            let input: [String: Any] = ["capture_epoch": "e", "speaker_live": ["enabled": true, "live_session_id": invalid]]
+            precondition(registeredSpeakerSession(input, epoch: "e") == nil)
+        }
+        let host = DesktopController()
+        let sources: [AudioSourceKind] = [.microphone, .system]
+        let targets = sources.map { SpeakerLiveTrackTarget(source: $0, socketPath: "/tmp/synthetic", workerPID: 123) }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/cat")
+        let input = Pipe()
+        let output = Pipe()
+        process.standardInput = input
+        process.standardOutput = output
+        try process.run()
+        defer { if process.isRunning { process.terminate() } }
+        host.helper = process
+        host.helperInput = input.fileHandleForWriting
+        host.activeSpeakerSessionID = sid
+        host.activeMeeting = "m"
+        host.activeEpoch = "e"
+        host.activeSpeakerSources = sources
+        host.captureState = "starting"
+        func receive(_ tracks: [String], meeting: String = "m", epoch: String = "e", session: String = sid) throws {
+            let receipt: [String: Any] = [
+                "type": "speaker.attached", "meeting_id": meeting, "capture_epoch": epoch,
+                "speaker_session_id": session, "sources": tracks,
+            ]
+            host.audioLine(try JSONSerialization.data(withJSONObject: receipt))
+        }
+        func readCommand() async throws -> [String] {
+            let file = output.fileHandleForReading
+            for _ in 0..<150 {
+                var item = pollfd(fd: file.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                if poll(&item, 1, 0) > 0 {
+                    let row = try JSONSerialization.jsonObject(with: file.availableData) as! [String: Any]
+                    precondition(row["speaker_session_id"] as? String == sid)
+                    if row["command"] as? String == "speaker_stop" { return ["stop"] }
+                    return (row["speaker_tracks"] as! [[String: Any]]).map { $0["source"] as! String }
+                }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            throw DesktopError(message: "分人挂接命令超时")
+        }
+        let first = Task {
+            await host.attachSpeakerTargets(targets, meetingID: "m", epoch: "e", sessionID: sid)
+        }
+        let initial = try await readCommand()
+        precondition(initial == ["microphone", "system"])
+        try receive(["microphone", "system"], epoch: "other")
+        try receive(["microphone", "system"], meeting: "other")
+        try receive(["microphone", "system"], session: "old")
+        try receive(["microphone", "unknown"])
+        precondition(host.attachedSpeakerSources.isEmpty)
+        try await Task.sleep(for: .milliseconds(910))
+        host.captureState = "listening"
+        try receive(["microphone"])
+        let retry = try await readCommand()
+        precondition(retry == ["system"])
+        try receive(["microphone", "system"])
+        let attached = await first.value
+        precondition(attached && host.speakerLiveWarning == nil)
+        host.attachedSpeakerSources = [.microphone]
+        let failure = Task {
+            await host.attachSpeakerTargets(targets, meetingID: "m", epoch: "e", sessionID: sid)
+        }
+        for _ in 0..<3 {
+            let command = try await readCommand()
+            precondition(command == ["system"])
+        }
+        let success = await failure.value
+        let stop = try await readCommand()
+        precondition(!success && stop == ["stop"] && host.captureState == "listening")
+        precondition(host.activeSpeakerSessionID == nil && host.speakerLiveWarning?.contains("录音和转写继续") == true)
+        try input.fileHandleForWriting.close()
+        process.waitUntilExit()
+        print("Host speaker grant, 910ms permission wait, partial ACK, 2 retries, wrong epoch, degraded status PASS")
+    }
+
     @MainActor static func verifyTranscriptAudio() throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
         let folder = root.appendingPathComponent("meeting")
@@ -1086,6 +1170,7 @@ struct CaptureFinishSmokeMain {
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
         try DesktopController.verifyTranscriptAudio()
+        try await DesktopController.verifySpeakerReceipts()
         try verifyConsentGatedSpeakerRelay()
         try verifySpeakerResampling()
         try await verifySpeakerBacklog()

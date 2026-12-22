@@ -7,150 +7,22 @@ import Foundation
 import LocalAuthentication
 import Security
 
-/// Production on-device Speaker Vault + Diarization/Voiceprint Coordinator.
-/// - Owns encrypted 256-dim voiceprint templates via SpeakerVault (AES-GCM + dedicated file Keychain).
-/// - In standard user workspaces, the dedicated file keychain's unlock secret is stored in macOS
-///   login.keychain-db (non-synchronizable, interactionNotAllowed) so no plaintext secret sits on disk.
-/// - In isolated custom state directories (VERA_WORKBENCH_STATE_DIR), uses an isolated workspace secret
-///   so QA/test runs never touch the user's real macOS login keychain.
-/// - Runs SpeakerWorker subprocesses for live diarization, offline track analysis, and enrollment cuts.
-/// - Never transmits raw PCM or template vectors over HTTP to Python or WebKit.
-actor SpeakerLocalCoordinator {
+/// Serializes file and keychain operations without blocking consent checks or lease renewals.
+private actor SpeakerTemplateStore {
     private static let vaultKeychainService = "com.zsjh.workbench.speaker-vault.v1"
     private static let unlockKeychainService = "com.zsjh.workbench.speaker-vault-unlock.v1"
     private static let vaultKeychainFile = "vera-speaker-vault.keychain-db"
     private static let isolatedUnlockFile = ".isolated-vault-pass"
 
     private let vaultRoot: URL
-    private let outputRoot: URL
-    private let port: Int
-    private let agentToken: String
-    private let localSpeakerToken: String
     private let useLoginKeychainUnlock: Bool
-    private let onMeetingUpdated: @Sendable (String) -> Void
-    private let onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)?
-    private let session: URLSession
-
     private var rootIdentity: SpeakerFileIdentity?
     private var boundScope: SpeakerVaultScope?
-    private var wakeContinuation: CheckedContinuation<Void, Never>?
-    private var wakePending = false
-    private var sampleAttempts: [String: Int] = [:]
-    private var sampleNextRetryAt: [String: ContinuousClock.Instant] = [:]
-    private var removalAttempts: [String: Int] = [:]
-    private var removalNextRetryAt: [String: ContinuousClock.Instant] = [:]
 
-    private enum CoordinatorHTTPFailure: Error {
-        case conflictOrNotFound(Int)
-        case httpStatus(Int)
-        case unavailable
+    init(root: URL, useLoginKeychainUnlock: Bool) {
+        self.vaultRoot = Self.canonicalRealPath(root)
+        self.useLoginKeychainUnlock = useLoginKeychainUnlock
     }
-
-    private enum WorkerInvocationError: Error {
-        case workerFailed(exitCode: Int32, errorCode: String?)
-        case timeout
-        case cancelled
-        case unavailable
-    }
-
-    private final class ActiveWorkerBox: @unchecked Sendable {
-        private let lock = NSLock()
-        private var proc: Process?
-        private var terminatedByCancel = false
-
-        func set(_ process: Process) {
-            lock.lock()
-            proc = process
-            terminatedByCancel = false
-            lock.unlock()
-        }
-
-        func clear(_ process: Process) {
-            lock.lock()
-            if proc === process {
-                proc = nil
-            }
-            lock.unlock()
-        }
-
-        func terminateIfRunning() {
-            lock.lock()
-            terminatedByCancel = true
-            let p = proc
-            lock.unlock()
-            if let p, p.isRunning {
-                p.terminate()
-            }
-        }
-
-        var wasCancelled: Bool {
-            lock.lock()
-            defer { lock.unlock() }
-            return terminatedByCancel
-        }
-    }
-
-    private enum LiveSessionState: String {
-        case inactive
-        case starting
-        case running
-        case degraded
-    }
-
-    private struct PendingLiveSegment {
-        let meetingID: String
-        let epoch: String
-        let sessionID: String
-        let source: AudioSourceKind
-        let segmentID: String
-        let startMS: Int
-        let endMS: Int
-        let revision: Int
-    }
-
-    private struct InFlightLiveMeta {
-        let startMS: Int
-        let endMS: Int
-        let revision: Int
-    }
-
-    private final class LiveTrackWorker {
-        let source: AudioSourceKind
-        let process: Process
-        let stdinHandle: FileHandle
-        let socketDir: URL
-        let socketPath: String
-        var embeddingsByGroup: [String: [[Float]]] = [:]
-
-        init(source: AudioSourceKind, process: Process, stdinHandle: FileHandle, socketDir: URL, socketPath: String) {
-            self.source = source
-            self.process = process
-            self.stdinHandle = stdinHandle
-            self.socketDir = socketDir
-            self.socketPath = socketPath
-        }
-    }
-
-    private var activeAnalysisTask: Task<Void, Never>?
-    private var activeAnalysisJobID: String?
-    private var activeAnalysisClaimToken: String?
-    private var activeAnalysisMeetingID: String?
-    private var activeAnalysisCancelled = false
-    private let activeWorkerBox = ActiveWorkerBox()
-
-    private var liveMeetingID: String?
-    private var liveEpoch: String?
-    private var liveSessionID: String?
-    private var liveSessionState: LiveSessionState = .inactive
-    private var liveWorkers: [AudioSourceKind: LiveTrackWorker] = [:]
-    private var liveTemplatesCache: [String: [[Float]]] = [:]
-    private var liveTemplatesComplete = false
-    private var liveMatchSnapshotDigest: String?
-    private var liveSuggestionsAllowed = false
-    private var pendingLiveSegments: [PendingLiveSegment] = []
-    private var classifiedLiveKeys: [String] = []
-    private var classifiedLiveKeySet: Set<String> = []
-    private var inFlightLiveMeta: [String: InFlightLiveMeta] = [:]
 
     private static func canonicalRealPath(_ url: URL) -> URL {
         if let resolved = Darwin.realpath(url.path, nil) {
@@ -163,31 +35,6 @@ actor SpeakerLocalCoordinator {
             return canonicalParent.appendingPathComponent(url.lastPathComponent, isDirectory: url.hasDirectoryPath)
         }
         return url
-    }
-
-    init(
-        vaultRoot: URL,
-        outputRoot: URL,
-        port: Int,
-        agentToken: String,
-        localSpeakerToken: String,
-        useLoginKeychainUnlock: Bool,
-        onMeetingUpdated: @escaping @Sendable (String) -> Void,
-        onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)? = nil
-    ) {
-        self.vaultRoot = Self.canonicalRealPath(vaultRoot)
-        self.outputRoot = outputRoot
-        self.port = port
-        self.agentToken = agentToken
-        self.localSpeakerToken = localSpeakerToken
-        self.useLoginKeychainUnlock = useLoginKeychainUnlock
-        self.onMeetingUpdated = onMeetingUpdated
-        self.onLiveSessionRevoked = onLiveSessionRevoked
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 15
-        cfg.timeoutIntervalForResource = 30
-        cfg.httpShouldSetCookies = false
-        self.session = URLSession(configuration: cfg)
     }
 
     // MARK: - Keychain & Vault Scope
@@ -424,88 +271,9 @@ actor SpeakerLocalCoordinator {
         return keys
     }
 
-    // MARK: - Helper Binary & Safe Path Resolution
-
-    private func resolveSpeakerWorkerURL() -> URL? {
-        let fm = FileManager.default
-        if let bundle = Bundle.main.bundleURL as URL? {
-            let helper = bundle.appendingPathComponent("Contents/Helpers/SpeakerWorker")
-            if fm.isExecutableFile(atPath: helper.path) { return helper }
-        }
-        if let exec = Bundle.main.executableURL {
-            let sibling = exec.deletingLastPathComponent().appendingPathComponent("SpeakerWorker")
-            if fm.isExecutableFile(atPath: sibling.path) { return sibling }
-        }
-        return nil
-    }
-
-    private func safeMeetingAudioURL(outputRootPath: String? = nil, relativePath: String) throws -> URL {
-        guard !relativePath.isEmpty, !relativePath.hasPrefix("/"),
-              !relativePath.contains(".."), !relativePath.utf8.contains(0) else {
-            throw SpeakerVaultError.unsafeDirectory
-        }
-        let baseRoot: URL
-        if let customPath = outputRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !customPath.isEmpty {
-            guard customPath.hasPrefix("/"), !customPath.contains(".."), !customPath.utf8.contains(0) else {
-                throw SpeakerVaultError.unsafeDirectory
-            }
-            let rawRoot = URL(fileURLWithPath: customPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
-            var rootStat = stat()
-            guard lstat(rawRoot.path, &rootStat) == 0,
-                  rootStat.st_mode & S_IFMT == S_IFDIR,
-                  rootStat.st_uid == geteuid() else {
-                throw SpeakerVaultError.unsafeDirectory
-            }
-            baseRoot = rawRoot
-        } else {
-            baseRoot = outputRoot.resolvingSymlinksInPath().standardizedFileURL
-        }
-        let candidate = baseRoot.appendingPathComponent(relativePath).standardizedFileURL
-        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
-        guard resolved.path.hasPrefix(baseRoot.path + "/") else {
-            throw SpeakerVaultError.unsafeDirectory
-        }
-        var st = stat()
-        guard lstat(resolved.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid() else {
-            throw SpeakerVaultError.unavailable
-        }
-        return resolved
-    }
-
-    // MARK: - Internal HTTP Client
-
-    private func apiJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil) async throws -> [String: Any] {
-        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
-            throw CoordinatorHTTPFailure.unavailable
-        }
-        var req = URLRequest(url: url)
-        req.httpMethod = method
-        req.setValue("Bearer " + agentToken, forHTTPHeaderField: "Authorization")
-        req.setValue(localSpeakerToken, forHTTPHeaderField: "X-Vera-Speaker-Local-Token")
-        if let body {
-            req.httpMethod = method == "GET" ? "POST" : method
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try JSONSerialization.data(withJSONObject: body)
-        }
-        let (data, resp) = try await session.data(for: req)
-        guard let http = resp as? HTTPURLResponse else {
-            throw CoordinatorHTTPFailure.unavailable
-        }
-        if http.statusCode == 404 || http.statusCode == 409 {
-            throw CoordinatorHTTPFailure.conflictOrNotFound(http.statusCode)
-        }
-        guard (200...299).contains(http.statusCode) else {
-            throw CoordinatorHTTPFailure.httpStatus(http.statusCode)
-        }
-        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            throw CoordinatorHTTPFailure.unavailable
-        }
-        return json
-    }
-
     // MARK: - Vault Template Read/Write/Erase
 
-    private func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
+    func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
         let scope = try vaultScope(project: projectID, owner: ownerID)
         let keys = try prepareVaultScope(scope)
         let ref = SpeakerSampleVersion(
@@ -527,7 +295,7 @@ actor SpeakerLocalCoordinator {
         try vault.verifyPublishedStage(ref)
     }
 
-    private func eraseEmbedding(projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws -> String {
+    func eraseEmbedding(projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws -> String {
         let scope = try vaultScope(project: projectID, owner: ownerID)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         var st = stat()
@@ -553,7 +321,7 @@ actor SpeakerLocalCoordinator {
     /// Full-vault integrity loader (G4): requires 100% of authorized activeSamples to decrypt cleanly
     /// into 256 finite non-zero-norm floats. If ANY sample fails, returns complete=false so matching
     /// pauses for this batch instead of running against a partial competitor set.
-    private func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
+    func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
         guard !activeSamples.isEmpty else { return ([:], true) }
         guard let scope = try? vaultScope(project: projectID, owner: ownerID),
               let keys = try? vaultKeys(scope: scope, create: false) else { return ([:], false) }
@@ -597,10 +365,272 @@ actor SpeakerLocalCoordinator {
         guard loadedCount == activeSamples.count else { return ([:], false) }
         return (result, true)
     }
+}
+
+/// Production on-device Speaker Vault + Diarization/Voiceprint Coordinator.
+/// - Owns encrypted 256-dim voiceprint templates via SpeakerVault (AES-GCM + dedicated file Keychain).
+/// - In standard user workspaces, the dedicated file keychain's unlock secret is stored in macOS
+///   login.keychain-db (non-synchronizable, interactionNotAllowed) so no plaintext secret sits on disk.
+/// - In isolated custom state directories (VERA_WORKBENCH_STATE_DIR), uses an isolated workspace secret
+///   so QA/test runs never touch the user's real macOS login keychain.
+/// - Runs SpeakerWorker subprocesses for live diarization, offline track analysis, and enrollment cuts.
+/// - Never transmits raw PCM or template vectors over HTTP to Python or WebKit.
+actor SpeakerLocalCoordinator {
+    private let store: SpeakerTemplateStore
+    private let outputRoot: URL
+    private let port: Int
+    private let agentToken: String
+    private let localSpeakerToken: String
+    private let onMeetingUpdated: @Sendable (String) -> Void
+    private let onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)?
+    private let session: URLSession
+
+    private var wakeContinuation: CheckedContinuation<Void, Never>?
+    private var wakePending = false
+    private var wakeTimer: Task<Void, Never>?
+    private var stopped = false
+    private var removalTask: Task<Void, Never>?
+    private var enrollmentTask: Task<Void, Never>?
+    private var enrollmentKey: String?
+    private var enrollmentWorker: ActiveWorkerBox?
+    private var templateTask: Task<Void, Never>?
+    private var templateGeneration: UInt64 = 0
+    private var sampleAttempts: [String: Int] = [:]
+    private var sampleNextRetryAt: [String: ContinuousClock.Instant] = [:]
+    private var removalAttempts: [String: Int] = [:]
+    private var removalNextRetryAt: [String: ContinuousClock.Instant] = [:]
+
+    private enum CoordinatorHTTPFailure: Error {
+        case conflictOrNotFound(Int)
+        case httpStatus(Int)
+        case unavailable
+    }
+
+    private enum WorkerInvocationError: Error {
+        case workerFailed(exitCode: Int32, errorCode: String?)
+        case timeout
+        case cancelled
+        case unavailable
+    }
+
+    private final class ActiveWorkerBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var proc: Process?
+        private var terminatedByCancel = false
+
+        func set(_ process: Process) {
+            lock.lock()
+            proc = process
+            let cancelled = terminatedByCancel
+            lock.unlock()
+            if cancelled, process.isRunning { process.terminate() }
+        }
+
+        func clear(_ process: Process) {
+            lock.lock()
+            if proc === process {
+                proc = nil
+            }
+            lock.unlock()
+        }
+
+        func terminateIfRunning() {
+            lock.lock()
+            terminatedByCancel = true
+            let p = proc
+            lock.unlock()
+            if let p, p.isRunning {
+                p.terminate()
+            }
+        }
+
+        var wasCancelled: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return terminatedByCancel
+        }
+    }
+
+    private enum LiveSessionState: String {
+        case inactive
+        case starting
+        case running
+        case degraded
+    }
+
+    private struct PendingLiveSegment {
+        let meetingID: String
+        let epoch: String
+        let sessionID: String
+        let source: AudioSourceKind
+        let segmentID: String
+        let startMS: Int
+        let endMS: Int
+        let revision: Int
+        let acousticRevision: Int
+        let requestID = UUID().uuidString
+    }
+
+    private struct LiveEvidence {
+        let segmentID: String
+        let vector: [Float]
+    }
+
+    private final class LiveTrackWorker {
+        let source: AudioSourceKind
+        let process: Process
+        let stdinHandle: FileHandle
+        let socketDir: URL
+        let socketPath: String
+        var embeddingsByGroup: [String: [LiveEvidence]] = [:]
+        let writes = DispatchQueue(label: "vera.speaker.classify", qos: .utility)
+
+        init(source: AudioSourceKind, process: Process, stdinHandle: FileHandle, socketDir: URL, socketPath: String) {
+            self.source = source
+            self.process = process
+            self.stdinHandle = stdinHandle
+            self.socketDir = socketDir
+            self.socketPath = socketPath
+        }
+    }
+
+    private var activeAnalysisTask: Task<Void, Never>?
+    private var activeAnalysisJobID: String?
+    private var activeAnalysisClaimToken: String?
+    private var activeAnalysisMeetingID: String?
+    private var activeAnalysisCancelled = false
+    private var activeWorkerBox: ActiveWorkerBox?
+
+    private var liveMeetingID: String?
+    private var liveEpoch: String?
+    private var liveSessionID: String?
+    private var liveSessionState: LiveSessionState = .inactive
+    private var liveWorkers: [AudioSourceKind: LiveTrackWorker] = [:]
+    private var liveTemplatesCache: [String: [[Float]]] = [:]
+    private var liveTemplatesComplete = false
+    private var liveMatchSnapshotDigest: String?
+    private var liveSuggestionsAllowed = false
+    private var pendingLiveSegments: [PendingLiveSegment] = []
+    private var expectedSources: Set<AudioSourceKind> = []
+    private var startingWorkers: [AudioSourceKind: Process] = [:]
+    private var latestRequests: [String: PendingLiveSegment] = [:]
+    private var inFlightLiveMeta: [String: PendingLiveSegment] = [:]
+    private var liveDeliveries: [String: Task<Void, Never>] = [:]
+
+    init(
+        vaultRoot: URL,
+        outputRoot: URL,
+        port: Int,
+        agentToken: String,
+        localSpeakerToken: String,
+        useLoginKeychainUnlock: Bool,
+        onMeetingUpdated: @escaping @Sendable (String) -> Void,
+        onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)? = nil
+    ) {
+        self.store = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: useLoginKeychainUnlock)
+        self.outputRoot = outputRoot
+        self.port = port
+        self.agentToken = agentToken
+        self.localSpeakerToken = localSpeakerToken
+        self.onMeetingUpdated = onMeetingUpdated
+        self.onLiveSessionRevoked = onLiveSessionRevoked
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 15
+        cfg.timeoutIntervalForResource = 30
+        cfg.httpShouldSetCookies = false
+        self.session = URLSession(configuration: cfg)
+    }
+
+    // MARK: - Helper Binary & Safe Path Resolution
+
+    nonisolated func workerAvailable() -> Bool { resolveSpeakerWorkerURL() != nil }
+
+    nonisolated private func resolveSpeakerWorkerURL() -> URL? {
+        let fm = FileManager.default
+        if let bundle = Bundle.main.bundleURL as URL? {
+            let helper = bundle.appendingPathComponent("Contents/Helpers/SpeakerWorker")
+            if fm.isExecutableFile(atPath: helper.path) { return helper }
+        }
+        if let exec = Bundle.main.executableURL {
+            let sibling = exec.deletingLastPathComponent().appendingPathComponent("SpeakerWorker")
+            if fm.isExecutableFile(atPath: sibling.path) { return sibling }
+        }
+        return nil
+    }
+
+    private func safeMeetingAudioURL(outputRootPath: String? = nil, relativePath: String, identity: Any?) throws -> URL {
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/"),
+              !relativePath.contains(".."), !relativePath.utf8.contains(0) else {
+            throw SpeakerVaultError.unsafeDirectory
+        }
+        let baseRoot: URL
+        if let customPath = outputRootPath?.trimmingCharacters(in: .whitespacesAndNewlines), !customPath.isEmpty {
+            guard customPath.hasPrefix("/"), !customPath.contains(".."), !customPath.utf8.contains(0) else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            let rawRoot = URL(fileURLWithPath: customPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
+            var rootStat = stat()
+            guard lstat(rawRoot.path, &rootStat) == 0,
+                  rootStat.st_mode & S_IFMT == S_IFDIR,
+                  rootStat.st_uid == geteuid() else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            baseRoot = rawRoot
+        } else {
+            baseRoot = outputRoot.resolvingSymlinksInPath().standardizedFileURL
+        }
+        let candidate = baseRoot.appendingPathComponent(relativePath).standardizedFileURL
+        let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
+        guard resolved.path == candidate.path, resolved.path.hasPrefix(baseRoot.path + "/") else {
+            throw SpeakerVaultError.unsafeDirectory
+        }
+        var st = stat()
+        guard lstat(resolved.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid(),
+              let expected = identity as? [NSNumber], expected.count == 4,
+              expected[0].int64Value == Int64(st.st_dev), expected[1].uint64Value == st.st_ino,
+              expected[2].int64Value == st.st_size, st.st_size > 0,
+              expected[3].int64Value == Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec) else {
+            throw SpeakerVaultError.unavailable
+        }
+        return resolved
+    }
+
+    // MARK: - Internal HTTP Client
+
+    private func apiJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil,
+                         timeout: TimeInterval = 15) async throws -> [String: Any] {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
+            throw CoordinatorHTTPFailure.unavailable
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = method
+        req.setValue("Bearer " + agentToken, forHTTPHeaderField: "Authorization")
+        req.setValue(localSpeakerToken, forHTTPHeaderField: "X-Vera-Speaker-Local-Token")
+        if let body {
+            req.httpMethod = method == "GET" ? "POST" : method
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw CoordinatorHTTPFailure.unavailable
+        }
+        if http.statusCode == 404 || http.statusCode == 409 {
+            throw CoordinatorHTTPFailure.conflictOrNotFound(http.statusCode)
+        }
+        guard (200...299).contains(http.statusCode) else {
+            throw CoordinatorHTTPFailure.httpStatus(http.statusCode)
+        }
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CoordinatorHTTPFailure.unavailable
+        }
+        return json
+    }
 
     // MARK: - Subprocess Invocation (Offline Embed & Analyze)
 
-    private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double = 300, trackBox: ActiveWorkerBox? = nil) async throws -> [String: Any] {
+    private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double, trackBox: ActiveWorkerBox) async throws -> [String: Any] {
+        guard !Task.isCancelled, !trackBox.wasCancelled else { throw WorkerInvocationError.cancelled }
         guard let workerURL = resolveSpeakerWorkerURL() else {
             throw WorkerInvocationError.unavailable
         }
@@ -628,11 +658,19 @@ actor SpeakerLocalCoordinator {
                 timer.resume()
                 defer {
                     timer.cancel()
-                    trackBox?.clear(proc)
+                    trackBox.clear(proc)
                 }
                 do {
+                    guard !trackBox.wasCancelled else {
+                        continuation.resume(throwing: WorkerInvocationError.cancelled)
+                        return
+                    }
                     try proc.run()
-                    trackBox?.set(proc)
+                    trackBox.set(proc)
+                    if trackBox.wasCancelled {
+                        continuation.resume(throwing: WorkerInvocationError.cancelled)
+                        return
+                    }
                     try stdinPipe.fileHandleForWriting.write(contentsOf: inputBytes)
                     try stdinPipe.fileHandleForWriting.close()
                     let outData = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
@@ -640,7 +678,7 @@ actor SpeakerLocalCoordinator {
                     timedOutLock.lock()
                     let timedOut = didTimeout
                     timedOutLock.unlock()
-                    if trackBox?.wasCancelled == true {
+                    if trackBox.wasCancelled {
                         continuation.resume(throwing: WorkerInvocationError.cancelled)
                         return
                     }
@@ -666,6 +704,8 @@ actor SpeakerLocalCoordinator {
     // MARK: - Background Queue Loop
 
     func wake() {
+        wakeTimer?.cancel()
+        wakeTimer = nil
         if let cont = wakeContinuation {
             wakeContinuation = nil
             wakePending = false
@@ -687,197 +727,234 @@ actor SpeakerLocalCoordinator {
                 return
             }
             wakeContinuation = cont
-            Task { [weak self] in
-                try? await Task.sleep(for: .seconds(1.5))
-                await self?.wake()
+            wakeTimer = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(800))
+                    await self?.wake()
+                } catch {}
             }
         }
     }
 
     func serve() async {
-        while !Task.isCancelled {
-            do {
-                try await tick()
-            } catch {
-                if Task.isCancelled { return }
-            }
+        while !Task.isCancelled && !stopped {
+            await tick()
+            if Task.isCancelled || stopped { break }
             await waitOrSleep()
         }
     }
 
     private func cancelActiveAnalysis() {
         activeAnalysisCancelled = true
-        activeWorkerBox.terminateIfRunning()
+        activeWorkerBox?.terminateIfRunning()
+        activeAnalysisTask?.cancel()
     }
 
-    private func tick() async throws {
-        var pendingPath = "/internal/live/v2/speaker-local/pending"
-        if let jid = activeAnalysisJobID, let tok = activeAnalysisClaimToken, !activeAnalysisCancelled {
-            pendingPath += "?heartbeat_job_id=\(jid)&claim_token=\(tok)"
+    private func cancelEnrollment() {
+        enrollmentWorker?.terminateIfRunning()
+        enrollmentTask?.cancel()
+    }
+
+    private func revokeLocalSession(_ sessionID: String?) {
+        guard let sessionID, sessionID == liveSessionID,
+              let mid = liveMeetingID, let ep = liveEpoch else { return }
+        stopLiveSession()
+        onLiveSessionRevoked?(mid, ep, sessionID)
+    }
+
+    private func tick() async {
+        let polledSession = liveSessionID
+        let polledAnalysis = activeWorkerBox
+        let polledClaim = activeAnalysisClaimToken
+        let polledEnrollment = enrollmentWorker
+        var path = "/internal/live/v2/speaker-local/pending"
+        if let job = activeAnalysisJobID, let token = polledClaim, !activeAnalysisCancelled {
+            path += "?heartbeat_job_id=\(job)&claim_token=\(token)"
         }
-        let queue = try await apiJSON(pendingPath)
-        guard let projectID = queue["project_id"] as? String,
-              let ownerID = queue["owner_id"] as? String else { return }
-
-        let featureEnabled = queue["feature_enabled"] as? Bool ?? false
-        let serverActiveJobID = queue["active_analysis_job_id"] as? String
-        let activeLiveSessions = queue["active_live_sessions"] as? [String: [String: Any]] ?? [:]
-
-        // Fast-lane revocation (<2s worker kill on global disable, meeting disable, or deletion).
-        if !featureEnabled {
-            if let mid = liveMeetingID, let ep = liveEpoch {
-                let sid = liveSessionID
-                stopLiveSession()
-                onLiveSessionRevoked?(mid, ep, sid)
-            }
-            if activeAnalysisJobID != nil {
-                cancelActiveAnalysis()
-            }
-            liveTemplatesCache = [:]
-            liveTemplatesComplete = false
-            liveMatchSnapshotDigest = nil
-            liveSuggestionsAllowed = false
-        } else {
-            if let localJob = activeAnalysisJobID, serverActiveJobID != localJob {
-                cancelActiveAnalysis()
-            }
-            if let mid = liveMeetingID, let ep = liveEpoch, liveSessionState == .running {
-                if let sessInfo = activeLiveSessions[mid],
-                   sessInfo["session_id"] as? String == liveSessionID {
-                    let serverDigest = sessInfo["match_snapshot_digest"] as? String
-                    let serverMatch = sessInfo["match_enabled"] as? Bool ?? false
-                    if serverDigest != liveMatchSnapshotDigest || serverMatch != liveSuggestionsAllowed {
-                        // Invalidate stale cache immediately so zero out-of-date suggestions fire, then reload.
-                        liveTemplatesCache = [:]
-                        liveTemplatesComplete = false
-                        liveMatchSnapshotDigest = nil
-                        liveSuggestionsAllowed = serverMatch
-                        if serverMatch {
-                            await refreshLiveTemplates(meetingID: mid, epoch: ep)
-                        }
-                    }
-                } else {
-                    let sid = liveSessionID
-                    stopLiveSession()
-                    onLiveSessionRevoked?(mid, ep, sid)
+        // A delayed poll may describe an older recording or claim. Never revoke
+        // a task launched after that request left the coordinator.
+        guard let queue = try? await apiJSON(path, timeout: 0.6),
+              let projectID = queue["project_id"] as? String, let ownerID = queue["owner_id"] as? String,
+              !stopped, !Task.isCancelled else {
+            if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
+            if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
+            revokeLocalSession(polledSession)
+            return
+        }
+        let enabled = queue["feature_enabled"] as? Bool == true
+        if let polledAnalysis, polledAnalysis === activeWorkerBox {
+            let staleClaim = polledClaim != nil && polledClaim == activeAnalysisClaimToken &&
+                (queue["active_analysis_job_id"] as? String != activeAnalysisJobID ||
+                 queue["active_claim_token"] as? String != polledClaim)
+            if !enabled || staleClaim { cancelActiveAnalysis() }
+        }
+        if let polledSession, polledSession == liveSessionID, let mid = liveMeetingID, let ep = liveEpoch {
+            let sessions = queue["active_live_sessions"] as? [String: [String: Any]]
+            if enabled, let remote = sessions?[mid], remote["session_id"] as? String == polledSession {
+                let digest = remote["match_snapshot_digest"] as? String
+                let match = remote["match_enabled"] as? Bool == true && digest != nil
+                if match != liveSuggestionsAllowed || (match && digest != liveMatchSnapshotDigest) {
+                    scheduleTemplates(meetingID: mid, epoch: ep, sessionID: polledSession,
+                                      expectedDigest: match ? digest : nil, enabled: match)
                 }
+            } else {
+                revokeLocalSession(polledSession)
             }
         }
 
-        let now = ContinuousClock.now
-
-        // 1. Always process vault removals first (no model or key required, even while analysis runs!).
-        if let removals = queue["removals"] as? [[String: Any]] {
-            for item in removals {
-                guard let sid = item["sample_id"] as? String,
-                      let pid = item["profile_id"] as? String,
-                      let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
-                      let phys = (item["physical_version"] as? NSNumber)?.uint64Value else { continue }
-                let remKey = "\(sid):\(ver)"
-                if let nextTry = removalNextRetryAt[remKey], now < nextTry { continue }
-                let attempts = removalAttempts[remKey, default: 0] + 1
-                removalAttempts[remKey] = attempts
-                let genStr = item["model_generation"] as? String ?? SpeakerModelManifest.productionEmbeddingGeneration.uuidString
-                let gen = UUID(uuidString: genStr) ?? SpeakerModelManifest.productionEmbeddingGeneration
-                do {
-                    let outcome = try eraseEmbedding(projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: phys, modelGeneration: gen)
-                    _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
-                        "sample_version": ver,
-                        "outcome": outcome,
-                    ])
-                    removalAttempts.removeValue(forKey: remKey)
-                    removalNextRetryAt.removeValue(forKey: remKey)
-                } catch {
-                    if Task.isCancelled { return }
-                    let backoffSec = min(60, 5 * attempts)
-                    removalNextRetryAt[remKey] = now.advanced(by: .seconds(backoffSec))
-                }
+        let enrollments = queue["enrollments"] as? [[String: Any]] ?? []
+        if let polledEnrollment, polledEnrollment === enrollmentWorker, let key = enrollmentKey,
+           !enabled || !enrollments.contains(where: { Self.sampleKey($0) == key }) {
+            cancelEnrollment()
+        }
+        if removalTask == nil, let removals = queue["removals"] as? [[String: Any]], !removals.isEmpty {
+            removalTask = Task {
+                await processRemovals(removals, projectID: projectID, ownerID: ownerID)
+                removalTask = nil
             }
         }
-
-        // Remaining tasks require feature enabled + installed verified models.
-        guard featureEnabled, await SpeakerModelManager.shared.isInstalled() else { return }
+        guard enabled, await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
-
-        // 2. Process enrollments (embed clean audio cut -> AES-GCM seal in SpeakerVault).
-        if let enrollments = queue["enrollments"] as? [[String: Any]] {
+        if enrollmentTask == nil, polledEnrollment == nil {
             for item in enrollments {
-                guard let sid = item["sample_id"] as? String,
-                      let pid = item["profile_id"] as? String,
-                      let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
-                      let relPath = item["audio_path"] as? String,
-                      let startMS = item["start_ms"] as? Int,
-                      let endMS = item["end_ms"] as? Int else { continue }
-                let attemptKey = "\(sid):\(ver)"
-                if sampleAttempts[attemptKey, default: 0] >= 3 { continue }
-                if let nextTry = sampleNextRetryAt[attemptKey], now < nextTry { continue }
-                sampleAttempts[attemptKey, default: 0] += 1
-                let sampleOutputRoot = item["output_root"] as? String
-                do {
-                    let audioURL = try safeMeetingAudioURL(outputRootPath: sampleOutputRoot, relativePath: relPath)
-                    let workerOut = try await runWorkerSync(payload: [
-                        "mode": "embed_cut",
-                        "model_dir": modelDir,
-                        "audio_path": audioURL.path,
-                        "start_ms": startMS,
-                        "end_ms": endMS,
-                    ], timeoutSeconds: 60)
-                    guard let rawNums = workerOut["embedding"] as? [NSNumber], rawNums.count == 256,
-                          let genStr = workerOut["model_generation"] as? String,
-                          let gen = UUID(uuidString: genStr) else {
-                        throw SpeakerVaultError.corrupt
-                    }
-                    let vector = rawNums.map(\.floatValue)
-                    let voicedMS = workerOut["voiced_ms"] as? Int ?? 0
-                    do {
-                        try storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
-                    } catch {
-                        if sampleAttempts[attemptKey, default: 0] >= 3 {
-                            _ = try? await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
-                                "sample_version": ver,
-                                "outcome": "failed",
-                                "error": "本机加密声纹库写入未完成，请重试或检查本机钥匙串与目录权限。",
-                            ])
-                        } else {
-                            sampleNextRetryAt[attemptKey] = now.advanced(by: .seconds(4))
-                        }
-                        continue
-                    }
-                    do {
-                        _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
-                            "sample_version": ver,
-                            "outcome": "active",
-                            "model_generation": gen.uuidString,
-                            "voiced_ms": voicedMS,
-                        ])
-                        sampleAttempts.removeValue(forKey: attemptKey)
-                        sampleNextRetryAt.removeValue(forKey: attemptKey)
-                    } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
-                        // Sample was concurrently deleted/forgotten/revoked while extracting; erase local ciphertext immediately.
-                        _ = try? eraseEmbedding(projectID: projectID, ownerID: ownerID, profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
-                        sampleAttempts.removeValue(forKey: attemptKey)
-                        sampleNextRetryAt.removeValue(forKey: attemptKey)
-                    }
-                } catch {
-                    if sampleAttempts[attemptKey, default: 0] >= 3 {
-                        _ = try? await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt", method: "POST", body: [
-                            "sample_version": ver,
-                            "outcome": "failed",
-                            "error": "本机声纹提取未通过，请确认所选片段清晰且包含足够语音（≥2秒）后重试。",
-                        ])
-                    } else {
-                        sampleNextRetryAt[attemptKey] = now.advanced(by: .seconds(4))
+                guard let key = Self.sampleKey(item) else { continue }
+                if let next = sampleNextRetryAt[key], ContinuousClock.now < next { continue }
+                let worker = ActiveWorkerBox()
+                enrollmentWorker = worker
+                enrollmentKey = key
+                enrollmentTask = Task {
+                    await enroll(item, key: key, worker: worker, projectID: projectID, ownerID: ownerID, modelDir: modelDir)
+                    if worker === enrollmentWorker {
+                        enrollmentWorker = nil
+                        enrollmentTask = nil
+                        enrollmentKey = nil
+                        wake()
                     }
                 }
+                break
             }
         }
-
-        // 3. Spawn background offline analysis without blocking the 1.5s heartbeat & fast-control lane (G6)!
-        if activeAnalysisTask == nil,
+        if activeAnalysisTask == nil, polledAnalysis == nil,
            let analyses = queue["analyses"] as? [[String: Any]], let first = analyses.first,
            let jobID = first["job_id"] as? String, let meetingID = first["meeting_id"] as? String {
-            activeAnalysisTask = Task { [weak self] in
-                await self?.runOfflineAnalysis(jobID: jobID, meetingID: meetingID, projectID: projectID, ownerID: ownerID, modelDir: modelDir)
+            let worker = ActiveWorkerBox()
+            activeWorkerBox = worker
+            activeAnalysisCancelled = false
+            activeAnalysisTask = Task {
+                await runOfflineAnalysis(jobID: jobID, meetingID: meetingID, projectID: projectID,
+                                         ownerID: ownerID, modelDir: modelDir, worker: worker)
+            }
+        }
+    }
+
+    private static func sampleKey(_ item: [String: Any]) -> String? {
+        guard let id = item["sample_id"] as? String,
+              let version = (item["sample_version"] as? NSNumber)?.uint64Value else { return nil }
+        return "\(id):\(version)"
+    }
+
+    private func processRemovals(_ removals: [[String: Any]], projectID: String, ownerID: String) async {
+        for item in removals {
+            guard !stopped, !Task.isCancelled else { return }
+            guard let sid = item["sample_id"] as? String, let pid = item["profile_id"] as? String,
+                  let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
+                  let phys = (item["physical_version"] as? NSNumber)?.uint64Value,
+                  let key = Self.sampleKey(item) else { continue }
+            if let retry = removalNextRetryAt[key], ContinuousClock.now < retry { continue }
+            let gen = (item["model_generation"] as? String).flatMap(UUID.init(uuidString:))
+                ?? SpeakerModelManifest.productionEmbeddingGeneration
+            do {
+                let outcome = try await store.eraseEmbedding(projectID: projectID, ownerID: ownerID,
+                    profileID: pid, sampleID: sid, version: phys, modelGeneration: gen)
+                _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt",
+                                      method: "POST", body: ["sample_version": ver, "outcome": outcome])
+                removalAttempts[key] = nil
+                removalNextRetryAt[key] = nil
+            } catch {
+                removalAttempts[key, default: 0] += 1
+                let backoff = min(60, 5 * removalAttempts[key, default: 1])
+                removalNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(backoff))
+            }
+        }
+    }
+
+    private func enroll(_ item: [String: Any], key: String, worker: ActiveWorkerBox,
+                        projectID: String, ownerID: String, modelDir: String) async {
+        guard let sid = item["sample_id"] as? String, let pid = item["profile_id"] as? String,
+              let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
+              let relPath = item["audio_path"] as? String, let startMS = item["start_ms"] as? Int,
+              let endMS = item["end_ms"] as? Int, !worker.wasCancelled else { return }
+        let root = item["output_root"] as? String
+        let base = "/internal/live/v2/speaker-local/samples/\(sid)"
+        var stagedGeneration: UUID?
+        var activating = false
+        do {
+            let audioURL = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath,
+                                                   identity: item["audio_identity"])
+            let output = try await runWorkerSync(payload: [
+                "mode": "embed_cut", "model_dir": modelDir, "audio_path": audioURL.path,
+                "start_ms": startMS, "end_ms": endMS,
+            ], timeoutSeconds: 60, trackBox: worker)
+            guard !Task.isCancelled, !worker.wasCancelled else { return }
+            _ = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath, identity: item["audio_identity"])
+            guard let raw = output["embedding"] as? [NSNumber], raw.count == 256,
+                  let genStr = output["model_generation"] as? String, let gen = UUID(uuidString: genStr),
+                  gen == SpeakerModelManifest.productionEmbeddingGeneration else { throw SpeakerVaultError.corrupt }
+            let vector = raw.map(\.floatValue)
+            guard vector.allSatisfy(\.isFinite), vector.contains(where: { $0 != 0 }) else {
+                throw SpeakerVaultError.corrupt
+            }
+            stagedGeneration = gen
+            try await store.storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid,
+                                           sampleID: sid, version: ver, modelGeneration: gen)
+            try Task.checkCancellation()
+            guard !worker.wasCancelled else { throw WorkerInvocationError.cancelled }
+            activating = true
+            let receipt = try await apiJSON(base + "/receipt", method: "POST", body: [
+                "sample_version": ver, "outcome": "active", "model_generation": gen.uuidString,
+                "voiced_ms": output["voiced_ms"] as? Int ?? 0,
+            ])
+            guard receipt["state"] as? String == "active" else { throw CoordinatorHTTPFailure.unavailable }
+            sampleAttempts[key] = nil
+            sampleNextRetryAt[key] = nil
+        } catch {
+            if let gen = stagedGeneration {
+                // A cancelled URLSession can hide an already committed activation. Resolve
+                // in a fresh task so cancellation cannot suppress verification or erasure.
+                let status = await Task {
+                    let response = try? await apiJSON(base + "/status?sample_version=\(ver)", timeout: 2)
+                    let state = response?["state"] as? String
+                    if state == "inactive" || (state == "pending" && !activating) {
+                        _ = try? await store.eraseEmbedding(projectID: projectID, ownerID: ownerID,
+                            profileID: pid, sampleID: sid, version: ver, modelGeneration: gen)
+                    }
+                    return state
+                }.value
+                if status == "active" || status == "inactive" {
+                    sampleAttempts[key] = nil
+                    sampleNextRetryAt[key] = nil
+                    return
+                }
+                // A pending or unreachable activation can be retried idempotently
+                // against this same physical version. Never erase an ambiguous commit.
+                if activating || status == nil {
+                    sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
+                    return
+                }
+            }
+            guard !worker.wasCancelled, !Task.isCancelled else { return }
+            sampleAttempts[key, default: 0] += 1
+            sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
+            if sampleAttempts[key, default: 0] >= 3 {
+                let message = stagedGeneration != nil
+                    ? "本机加密声纹库写入未完成，请检查钥匙串与目录权限后重试。"
+                    : "本机声纹提取未通过，请确认所选片段清晰且包含至少 2 秒语音后重试。"
+                if (try? await apiJSON(base + "/receipt", method: "POST", body: [
+                    "sample_version": ver, "outcome": "failed", "error": message,
+                ])) != nil {
+                    sampleAttempts[key] = nil
+                    sampleNextRetryAt[key] = nil
+                }
             }
         }
     }
@@ -908,13 +985,15 @@ actor SpeakerLocalCoordinator {
         }
     }
 
-    private func runOfflineAnalysis(jobID: String, meetingID: String, projectID: String, ownerID: String, modelDir: String) async {
+    private func runOfflineAnalysis(jobID: String, meetingID: String, projectID: String, ownerID: String,
+                                    modelDir: String, worker: ActiveWorkerBox) async {
         defer {
             activeAnalysisJobID = nil
             activeAnalysisClaimToken = nil
             activeAnalysisMeetingID = nil
             activeAnalysisCancelled = false
             activeAnalysisTask = nil
+            activeWorkerBox = nil
         }
 
         var claimToken: String? = nil
@@ -939,7 +1018,7 @@ actor SpeakerLocalCoordinator {
             activeAnalysisJobID = jobID
             activeAnalysisClaimToken = tok
             activeAnalysisMeetingID = meetingID
-            activeAnalysisCancelled = false
+            guard !worker.wasCancelled, !Task.isCancelled else { return }
 
             let activeSamples = claim["active_samples"] as? [[String: Any]] ?? []
             let matchEnabled = claim["match_enabled"] as? Bool ?? true
@@ -949,7 +1028,7 @@ actor SpeakerLocalCoordinator {
             let timeoutSeconds = max(300.0, min(1800.0, rawTimeout))
 
             let templateLoad = matchEnabled
-                ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+                ? await store.loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
                 : (templates: [:], complete: true)
             let templates = templateLoad.templates
             let templatesComplete = templateLoad.complete
@@ -971,13 +1050,16 @@ actor SpeakerLocalCoordinator {
                     throw SpeakerVaultError.unavailable
                 }
                 let trackRoot = track["output_root"] as? String
-                let audioURL = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath)
+                let audioURL = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath,
+                                                       identity: track["audio_identity"])
                 let workerOut = try await runWorkerSync(payload: [
                     "mode": "analyze_file",
                     "model_dir": modelDir,
                     "audio_path": audioURL.path,
                     "segments": segs,
-                ], timeoutSeconds: timeoutSeconds, trackBox: activeWorkerBox)
+                ], timeoutSeconds: timeoutSeconds, trackBox: worker)
+                guard !worker.wasCancelled, !Task.isCancelled else { return }
+                _ = try safeMeetingAudioURL(outputRootPath: trackRoot, relativePath: relPath, identity: track["audio_identity"])
                 guard let outSegs = workerOut["segments"] as? [[String: Any]], outSegs.count == segs.count else {
                     throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "incomplete_output")
                 }
@@ -1063,6 +1145,7 @@ actor SpeakerLocalCoordinator {
                 completeBody["diagnostics"] = diag
             }
 
+            guard !worker.wasCancelled, !Task.isCancelled else { return }
             // Post completion with 1 idempotent retry on transient transport error (same claim_token).
             do {
                 _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
@@ -1070,7 +1153,8 @@ actor SpeakerLocalCoordinator {
                 // Job cancelled/expired/reclaimed concurrently.
             } catch {
                 if !activeAnalysisCancelled && !Task.isCancelled {
-                    try? await Task.sleep(for: .milliseconds(400))
+                    try await Task.sleep(for: .milliseconds(400))
+                    guard !worker.wasCancelled else { return }
                     _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
                 }
             }
@@ -1101,63 +1185,81 @@ actor SpeakerLocalCoordinator {
 
     // MARK: - Live Meeting Diarization & Suggestions
 
-    private func refreshLiveTemplates(meetingID: String, epoch: String) async {
-        guard let config = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?capture_epoch=\(epoch)"),
-              config["enabled"] as? Bool == true else {
-            liveTemplatesCache = [:]
-            liveTemplatesComplete = false
-            liveMatchSnapshotDigest = nil
-            liveSuggestionsAllowed = false
-            return
+    private func scheduleTemplates(meetingID: String, epoch: String, sessionID: String,
+                                   expectedDigest: String?, enabled: Bool) {
+        templateTask?.cancel()
+        templateGeneration &+= 1
+        let generation = templateGeneration
+        liveTemplatesCache = [:]
+        liveTemplatesComplete = false
+        liveMatchSnapshotDigest = expectedDigest
+        liveSuggestionsAllowed = enabled
+        for worker in liveWorkers.values { worker.embeddingsByGroup.removeAll() }
+        guard enabled else { return }
+        templateTask = Task {
+            let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?capture_epoch=\(epoch)"
+            let config = try? await apiJSON(path)
+            guard generation == templateGeneration, sessionID == liveSessionID, !Task.isCancelled else { return }
+            guard let config, config["enabled"] as? Bool == true, config["live_session_id"] as? String == sessionID,
+                  config["match_enabled"] as? Bool == true, let digest = config["match_snapshot_digest"] as? String,
+                  expectedDigest == nil || expectedDigest == digest,
+                  let projectID = config["project_id"] as? String, let ownerID = config["owner_id"] as? String,
+                  let samples = config["active_samples"] as? [[String: Any]] else {
+                liveSuggestionsAllowed = false
+                liveMatchSnapshotDigest = nil
+                return
+            }
+            liveMatchSnapshotDigest = digest
+            let loaded = await store.loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: samples)
+            guard generation == templateGeneration, liveSessionID == sessionID, !Task.isCancelled else { return }
+            liveSuggestionsAllowed = loaded.complete
+            liveTemplatesCache = loaded.templates
+            liveTemplatesComplete = loaded.complete
+            liveMatchSnapshotDigest = loaded.complete ? digest : nil
         }
-        guard liveMeetingID == meetingID, liveEpoch == epoch else { return }
-        let projectID = config["project_id"] as? String ?? ""
-        let ownerID = config["owner_id"] as? String ?? ""
-        let matchEnabled = config["match_enabled"] as? Bool ?? true
-        let activeSamples = config["active_samples"] as? [[String: Any]] ?? []
-        let digest = config["match_snapshot_digest"] as? String
-        let loaded = matchEnabled
-            ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
-            : (templates: [:], complete: true)
-        liveSuggestionsAllowed = matchEnabled && loaded.complete
-        liveTemplatesCache = loaded.templates
-        liveTemplatesComplete = loaded.complete
-        liveMatchSnapshotDigest = loaded.complete ? digest : nil
     }
 
-    /// Fast local loopback config query (<5 ms, never spawns SpeakerWorker) so AudioHelper can arm pre-buffering
-    /// at capture start without blocking first-frame recording (G3 / R08).
-    func prepareLivePrebuffer(meetingID: String, epoch: String) async -> (sessionID: String, config: [String: Any])? {
-        guard await SpeakerModelManager.shared.isInstalled(),
-              resolveSpeakerWorkerURL() != nil else { return nil }
-        guard let config = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?allocate_session=1&capture_epoch=\(epoch)"),
-              config["enabled"] as? Bool == true,
-              let sid = config["live_session_id"] as? String, !sid.isEmpty else {
-            return nil
-        }
+    /// Registration already authorized this ID. This operation performs no HTTP or keychain I/O.
+    func adoptLiveSession(meetingID: String, epoch: String, sessionID: String) {
+        guard !stopped, !Task.isCancelled, !sessionID.isEmpty, sessionID != liveSessionID else { return }
         stopLiveSession()
-        let projectID = config["project_id"] as? String ?? ""
-        let ownerID = config["owner_id"] as? String ?? ""
-        let matchEnabled = config["match_enabled"] as? Bool ?? true
-        let activeSamples = config["active_samples"] as? [[String: Any]] ?? []
-        let digest = config["match_snapshot_digest"] as? String
-        let loaded = matchEnabled
-            ? loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
-            : (templates: [:], complete: true)
-
         liveMeetingID = meetingID
         liveEpoch = epoch
-        liveSessionID = sid
+        liveSessionID = sessionID
         liveSessionState = .starting
-        liveSuggestionsAllowed = matchEnabled && loaded.complete
-        liveTemplatesCache = loaded.templates
-        liveTemplatesComplete = loaded.complete
-        liveMatchSnapshotDigest = loaded.complete ? digest : nil
-        pendingLiveSegments = []
-        classifiedLiveKeys = []
-        classifiedLiveKeySet = []
-        inFlightLiveMeta = [:]
-        return (sid, config)
+        scheduleTemplates(meetingID: meetingID, epoch: epoch, sessionID: sessionID,
+                          expectedDigest: nil, enabled: true)
+    }
+
+    /// Only a mid-recording opt-in needs a new grant. The helper must then attest its actual frame floors.
+    func enableDuringCapture(meetingID: String, epoch: String) async -> String? {
+        guard !stopped, !Task.isCancelled, await SpeakerModelManager.shared.isInstalled(), workerAvailable() else {
+            return nil
+        }
+        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?allocate_session=1&capture_epoch=\(epoch)"
+        guard let config = try? await apiJSON(path), config["enabled"] as? Bool == true,
+              let sid = config["live_session_id"] as? String, !sid.isEmpty else { return nil }
+        guard !Task.isCancelled, !stopped else {
+            Task { await closeGrant(meetingID: meetingID, epoch: epoch, sessionID: sid) }
+            return nil
+        }
+        adoptLiveSession(meetingID: meetingID, epoch: epoch, sessionID: sid)
+        return sid
+    }
+
+    func recordBoundary(meetingID: String, epoch: String, sessionID: String, frames: [String: UInt64]) async -> Bool {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID, !frames.isEmpty else { return false }
+        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-boundary"
+        let response = try? await apiJSON(path, method: "POST", body: [
+            "capture_epoch": epoch, "live_session_id": sessionID, "authorized_start_frames": frames,
+        ])
+        return !Task.isCancelled && sessionID == liveSessionID && response?["accepted"] as? Bool == true
+    }
+
+    private func closeGrant(meetingID: String, epoch: String, sessionID: String) async {
+        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-boundary"
+        _ = try? await apiJSON(path, method: "POST",
+                               body: ["capture_epoch": epoch, "live_session_id": sessionID], timeout: 2)
     }
 
     /// Spawns SpeakerWorker(s) off the audio capture critical path and drains any segments queued while starting.
@@ -1175,11 +1277,14 @@ actor SpeakerLocalCoordinator {
             return []
         }
 
+        guard liveSessionID == sessionID, !Task.isCancelled, liveSessionState == .starting else { return [] }
+        expectedSources = Set(sources)
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
         var targets: [SpeakerLiveTrackTarget] = []
 
         for source in sources where source == .microphone || source == .system {
-            guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else { break }
+            guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
+                  !Task.isCancelled else { break }
             var tmpl = Array("/private/tmp/vera-spk-live-XXXXXX".utf8CString)
             guard mkdtemp(&tmpl) != nil else { continue }
             let sockDir = URL(fileURLWithPath: String(cString: tmpl), isDirectory: true)
@@ -1197,6 +1302,8 @@ actor SpeakerLocalCoordinator {
 
             do {
                 try proc.run()
+                startingWorkers[source] = proc
+                defer { if startingWorkers[source] === proc { startingWorkers[source] = nil } }
                 let authFrame = authorizedStartFrames[source.rawValue] ?? 0
                 let initObj: [String: Any] = [
                     "mode": "live_session",
@@ -1236,7 +1343,7 @@ actor SpeakerLocalCoordinator {
                     }
                 }
                 // Re-verify session wasn't stopped or switched while CoreML initialized!
-                guard readyOK, proc.isRunning,
+                guard readyOK, proc.isRunning, !Task.isCancelled,
                       liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
                     if proc.isRunning { proc.terminate() }
                     try? FileManager.default.removeItem(at: sockDir)
@@ -1283,106 +1390,173 @@ actor SpeakerLocalCoordinator {
         guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
             return []
         }
-        liveSessionState = targets.isEmpty ? .degraded : .running
-        let queued = pendingLiveSegments
-        pendingLiveSegments = []
-        if liveSessionState == .running {
-            for item in queued where item.meetingID == meetingID && item.epoch == epoch && item.sessionID == sessionID {
-                dispatchClassifyToWorker(item)
-            }
-        }
+        if targets.isEmpty { liveSessionState = .degraded }
         return targets
     }
 
-    func classifyLiveSegment(meetingID: String, epoch: String, source: AudioSourceKind, segmentID: String, startMS: Int, endMS: Int, revision: Int = 1) {
-        guard liveMeetingID == meetingID, liveEpoch == epoch, let sid = liveSessionID else { return }
-        let dedupKey = "\(sid):\(segmentID):\(startMS):\(endMS)"
-        if classifiedLiveKeySet.contains(dedupKey) { return }
-        classifiedLiveKeySet.insert(dedupKey)
-        classifiedLiveKeys.append(dedupKey)
-        if classifiedLiveKeys.count > 512 {
-            let old = classifiedLiveKeys.removeFirst()
-            classifiedLiveKeySet.remove(old)
+    func acknowledgeLiveTracks(sessionID: String, sources: Set<AudioSourceKind>) {
+        guard liveSessionID == sessionID, liveSessionState == .starting,
+              !expectedSources.isEmpty, expectedSources == sources,
+              sources.allSatisfy({ liveWorkers[$0]?.process.isRunning == true }) else { return }
+        liveSessionState = .running
+        let queued = pendingLiveSegments
+        pendingLiveSegments = []
+        for item in queued where latestRequests[item.segmentID]?.requestID == item.requestID {
+            dispatchClassifyToWorker(item)
         }
+    }
 
-        let item = PendingLiveSegment(
-            meetingID: meetingID, epoch: epoch, sessionID: sid,
-            source: source, segmentID: segmentID, startMS: startMS, endMS: endMS, revision: revision
-        )
+    func classifyLiveSegment(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind,
+                             segmentID: String, startMS: Int, endMS: Int, revision: Int, acousticRevision: Int) {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
+              liveSessionState == .running || liveSessionState == .starting,
+              revision > 0, acousticRevision >= 0, acousticRevision <= revision, startMS >= 0, endMS > startMS else { return }
+        if let last = latestRequests[segmentID] {
+            guard revision >= last.revision else { return }
+            if last.source == source, last.startMS == startMS, last.endMS == endMS,
+               last.acousticRevision == acousticRevision { return }
+            inFlightLiveMeta[last.requestID] = nil
+            pendingLiveSegments.removeAll { $0.requestID == last.requestID }
+            if let worker = liveWorkers[last.source] {
+                for group in worker.embeddingsByGroup.keys {
+                    worker.embeddingsByGroup[group]?.removeAll { $0.segmentID == segmentID }
+                }
+            }
+        }
+        let item = PendingLiveSegment(meetingID: meetingID, epoch: epoch, sessionID: sessionID, source: source,
+                                      segmentID: segmentID, startMS: startMS, endMS: endMS, revision: revision,
+                                      acousticRevision: acousticRevision)
+        latestRequests[segmentID] = item
         if liveSessionState == .starting {
-            if pendingLiveSegments.count >= 32 {
-                pendingLiveSegments.removeFirst()
+            if pendingLiveSegments.count >= 64 {
+                latestRequests.removeValue(forKey: pendingLiveSegments.removeFirst().segmentID)
             }
             pendingLiveSegments.append(item)
-            return
+        } else {
+            dispatchClassifyToWorker(item)
         }
-        guard liveSessionState == .running else { return }
-        dispatchClassifyToWorker(item)
     }
 
     private func dispatchClassifyToWorker(_ item: PendingLiveSegment) {
-        guard let worker = liveWorkers[item.source], worker.process.isRunning else { return }
-        inFlightLiveMeta[item.segmentID] = InFlightLiveMeta(startMS: item.startMS, endMS: item.endMS, revision: item.revision)
-        let cmd: [String: Any] = [
-            "cmd": "classify_segment",
-            "segment_id": item.segmentID,
-            "start_ms": item.startMS,
-            "end_ms": item.endMS,
+        guard let worker = liveWorkers[item.source], worker.process.isRunning,
+              inFlightLiveMeta.count < 256 else {
+            latestRequests[item.segmentID] = nil
+            return
+        }
+        let command: [String: Any] = [
+            "cmd": "classify_segment", "request_id": item.requestID, "segment_id": item.segmentID,
+            "start_ms": item.startMS, "end_ms": item.endMS, "revision": item.revision,
         ]
-        if let bytes = try? JSONSerialization.data(withJSONObject: cmd) {
-            try? worker.stdinHandle.write(contentsOf: bytes + Data([10]))
+        guard let bytes = try? JSONSerialization.data(withJSONObject: command) else { return }
+        inFlightLiveMeta[item.requestID] = item
+        let handle = worker.stdinHandle
+        worker.writes.async { [weak self] in
+            do {
+                try handle.write(contentsOf: bytes + Data([10]))
+            } catch {
+                Task { await self?.writeFailed(item) }
+            }
         }
     }
 
-    private func handleLiveSegmentResult(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind, result: [String: Any]) async {
-        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
-              let segID = result["segment_id"] as? String,
-              let quality = result["quality"] as? String else { return }
-        let voicedMS = result["voiced_ms"] as? Int ?? 0
-        let rawGroup = result["group"] as? String
-        let groupID = rawGroup.map { source == .microphone ? "m_\($0)" : "s_\($0)" }
-        let meta = inFlightLiveMeta.removeValue(forKey: segID)
-        var body: [String: Any] = [
-            "capture_epoch": epoch,
-            "live_session_id": sessionID,
-            "source": source.rawValue,
-            "segment_id": segID,
-            "quality": quality,
-            "voiced_ms": voicedMS,
-        ]
-        if let meta {
-            body["revision"] = meta.revision
-            body["audio_start_ms"] = meta.startMS
-            body["audio_end_ms"] = meta.endMS
+    private func writeFailed(_ item: PendingLiveSegment) {
+        inFlightLiveMeta[item.requestID] = nil
+        if latestRequests[item.segmentID]?.requestID == item.requestID {
+            latestRequests[item.segmentID] = nil
         }
-        if let groupID {
-            body["group"] = groupID
-            if let nums = result["embedding"] as? [NSNumber], nums.count == 256,
-               let worker = liveWorkers[source] {
-                let vec = nums.map(\.floatValue)
-                worker.embeddingsByGroup[groupID, default: []].append(vec)
-                if worker.embeddingsByGroup[groupID]!.count > 12 {
-                    worker.embeddingsByGroup[groupID]!.removeFirst()
-                }
-                if liveSuggestionsAllowed, liveTemplatesComplete, !liveTemplatesCache.isEmpty,
-                   let digest = liveMatchSnapshotDigest,
-                   let match = SpeakerMatcher.matchLocalEmbedding(
-                    queries: worker.embeddingsByGroup[groupID]!,
-                    templatesByProfile: liveTemplatesCache
-                   ) {
+    }
+
+    private func handleLiveSegmentResult(meetingID: String, epoch: String, sessionID: String,
+                                         source: AudioSourceKind, result: [String: Any]) {
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
+              let id = result["request_id"] as? String, let item = inFlightLiveMeta[id],
+              item.sessionID == sessionID, item.meetingID == meetingID, item.epoch == epoch, item.source == source,
+              result["segment_id"] as? String == item.segmentID, result["start_ms"] as? Int == item.startMS,
+              result["end_ms"] as? Int == item.endMS, result["revision"] as? Int == item.revision,
+              latestRequests[item.segmentID]?.requestID == id,
+              let quality = result["quality"] as? String, ["speech", "overlap", "unresolved"].contains(quality) else { return }
+        inFlightLiveMeta[id] = nil
+        liveDeliveries[id] = Task {
+            defer { liveDeliveries[id] = nil }
+            await deliverLiveResult(item, quality: quality, result: result)
+        }
+    }
+
+    private func deliverLiveResult(_ item: PendingLiveSegment, quality: String, result: [String: Any]) async {
+        guard !Task.isCancelled, liveSessionID == item.sessionID,
+              latestRequests[item.segmentID]?.requestID == item.requestID, let worker = liveWorkers[item.source] else { return }
+        var body: [String: Any] = [
+            "capture_epoch": item.epoch, "live_session_id": item.sessionID,
+            "source": item.source.rawValue, "segment_id": item.segmentID,
+            "quality": quality, "voiced_ms": result["voiced_ms"] as? Int ?? 0,
+            "revision": item.revision, "audio_start_ms": item.startMS, "audio_end_ms": item.endMS,
+        ]
+        let templateVersion = templateGeneration
+        var evidence: (group: String, sample: LiveEvidence)?
+        if quality == "speech", let raw = result["group"] as? String {
+            let group = (item.source == .microphone ? "m_" : "s_") + raw
+            body["group"] = group
+            if liveSuggestionsAllowed, liveTemplatesComplete, !liveTemplatesCache.isEmpty,
+               let digest = liveMatchSnapshotDigest, let nums = result["embedding"] as? [NSNumber], nums.count == 256 {
+                let vector = nums.map(\.floatValue)
+                guard vector.allSatisfy(\.isFinite) else { return }
+                evidence = (group, LiveEvidence(segmentID: item.segmentID, vector: vector))
+                // The current observation is provisional until the backend accepts this exact window.
+                let previous = (worker.embeddingsByGroup[group] ?? []).suffix(11).map(\.vector)
+                if let match = SpeakerMatcher.matchLocalEmbedding(queries: previous + [vector],
+                                                                  templatesByProfile: liveTemplatesCache) {
                     body["suggested_profile_id"] = match.profileID
                     body["confidence_band"] = match.confidenceBand
                     body["used_match_snapshot_digest"] = digest
                 }
             }
         }
-        if let resp = try? await apiJSON("/internal/live/v2/meetings/\(meetingID)/speaker-local/live-segment", method: "POST", body: body),
-           resp["accepted"] as? Bool == true {
-            onMeetingUpdated(meetingID)
+        let path = "/internal/live/v2/meetings/\(item.meetingID)/speaker-local/live-segment"
+        let response = try? await apiJSON(path, method: "POST", body: body)
+        guard !Task.isCancelled, liveSessionID == item.sessionID,
+              latestRequests[item.segmentID]?.requestID == item.requestID else { return }
+        guard response?["accepted"] as? Bool == true else {
+            latestRequests[item.segmentID] = nil
+            return
         }
+        if let evidence, liveSuggestionsAllowed, templateGeneration == templateVersion {
+            worker.embeddingsByGroup[evidence.group, default: []].append(evidence.sample)
+            if (worker.embeddingsByGroup[evidence.group]?.count ?? 0) > 12 {
+                worker.embeddingsByGroup[evidence.group]?.removeFirst()
+            }
+        }
+        onMeetingUpdated(item.meetingID)
     }
 
-    func stopLiveSession() {
+    /// Called after capture/finish. Main recording completion never waits on this task.
+    func finishLiveSession(sessionID: String) async {
+        guard liveSessionID == sessionID, let mid = liveMeetingID, let epoch = liveEpoch else { return }
+        let deadline = ContinuousClock.now.advanced(by: .milliseconds(2450))
+        while liveSessionID == sessionID, !Task.isCancelled, ContinuousClock.now < deadline,
+              !pendingLiveSegments.isEmpty || !inFlightLiveMeta.isEmpty || !liveDeliveries.isEmpty {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        guard liveSessionID == sessionID else { return }
+        clearLiveSession()
+        Task { await closeGrant(meetingID: mid, epoch: epoch, sessionID: sessionID) }
+    }
+
+    func stopLiveSession(sessionID: String) {
+        guard sessionID == liveSessionID else { return }
+        stopLiveSession()
+    }
+
+    private func stopLiveSession() {
+        if let mid = liveMeetingID, let ep = liveEpoch, let sid = liveSessionID {
+            Task { await closeGrant(meetingID: mid, epoch: ep, sessionID: sid) }
+        }
+        clearLiveSession()
+    }
+
+    private func clearLiveSession() {
+        templateTask?.cancel()
+        templateTask = nil
+        templateGeneration &+= 1
         liveMeetingID = nil
         liveEpoch = nil
         liveSessionID = nil
@@ -1392,22 +1566,34 @@ actor SpeakerLocalCoordinator {
         liveMatchSnapshotDigest = nil
         liveSuggestionsAllowed = false
         pendingLiveSegments = []
-        classifiedLiveKeys = []
-        classifiedLiveKeySet = []
+        latestRequests = [:]
         inFlightLiveMeta = [:]
-        for (_, worker) in liveWorkers {
-            try? worker.stdinHandle.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
-            try? worker.stdinHandle.close()
+        expectedSources = []
+        for task in liveDeliveries.values { task.cancel() }
+        liveDeliveries.removeAll()
+        for process in startingWorkers.values where process.isRunning { process.terminate() }
+        startingWorkers.removeAll()
+        for worker in liveWorkers.values {
             if worker.process.isRunning { worker.process.terminate() }
+            let handle = worker.stdinHandle
+            worker.writes.async { try? handle.close() }
             try? FileManager.default.removeItem(at: worker.socketDir)
         }
         liveWorkers.removeAll()
     }
 
-    func shutdown() {
+    func stopForModelRemoval() {
         stopLiveSession()
         cancelActiveAnalysis()
-        activeAnalysisTask?.cancel()
-        activeAnalysisTask = nil
+        cancelEnrollment()
+    }
+
+    func shutdown() {
+        stopped = true
+        wake()
+        stopLiveSession()
+        cancelActiveAnalysis()
+        cancelEnrollment()
+        removalTask?.cancel()
     }
 }

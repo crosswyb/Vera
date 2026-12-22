@@ -186,11 +186,12 @@ def delayed_tail():
     send_frames(half, floats[half:])
 t_send = threading.Thread(target=delayed_tail)
 t_send.start()
-proc.stdin.write((json.dumps({"cmd": "classify_segment", "request_id": "watermark-1", "segment_id": "wm-1", "start_ms": 0, "end_ms": dur_ms}) + "\n").encode())
+proc.stdin.write((json.dumps({"cmd": "classify_segment", "request_id": "watermark-1", "revision": 3, "segment_id": "wm-1", "start_ms": 0, "end_ms": dur_ms}) + "\n").encode())
 proc.stdin.flush()
 res1 = json.loads(proc.stdout.readline().decode())
 t_send.join()
 assert res1["result"]["request_id"] == "watermark-1"
+assert [res1["result"][k] for k in ("revision", "start_ms", "end_ms")] == [3, 0, dur_ms]
 assert res1["result"]["quality"] == "speech" and res1["result"]["group"] == "g1", f"Watermark wait failed: {res1}"
 print(f"  live watermark-wait (180ms socket lag): PASS -> {res1['result']['quality']} / {res1['result']['group']}")
 
@@ -200,10 +201,11 @@ cut_a = int(len(floats) * 0.30)
 cut_b = int(len(floats) * 0.65)
 send_frames(base2, floats[:cut_a])
 send_frames(base2 + cut_b, floats[cut_b:])
-proc.stdin.write((json.dumps({"cmd": "classify_segment", "request_id": "gap-2-rev1", "segment_id": "gap-2", "start_ms": 10000, "end_ms": 10000 + dur_ms}) + "\n").encode())
+proc.stdin.write((json.dumps({"cmd": "classify_segment", "request_id": "gap-2-rev1", "revision": 1, "segment_id": "gap-2", "start_ms": 10000, "end_ms": 10000 + dur_ms}) + "\n").encode())
 proc.stdin.flush()
 res2 = json.loads(proc.stdout.readline().decode())
 assert res2["result"]["request_id"] == "gap-2-rev1"
+assert [res2["result"][k] for k in ("revision", "start_ms", "end_ms")] == [1, 10000, 10000 + dur_ms]
 assert res2["result"]["quality"] == "unresolved", f"35% dropped gap should be unresolved: {res2}"
 print(f"  live 35% dropped-frame gap rejection: PASS -> {res2['result']['quality']}")
 

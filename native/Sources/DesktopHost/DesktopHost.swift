@@ -189,6 +189,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speakerLocalTask: Task<Void, Never>?
     private var activeSpeakerSessionID: String?
     private var activeSpeakerSources: [AudioSourceKind] = []
+    private var attachedSpeakerSources: Set<AudioSourceKind> = []
+    private var speakerLiveWarning: String?
+    private var pendingSpeakerIntent: (meeting: String, enabled: Bool)?
     private var speakerAttachTask: Task<Void, Never>?
     private var pendingSpeakerArm: (sessionID: String, continuation: CheckedContinuation<[String: UInt64]?, Never>)?
     private var markdownSaveBusy = false
@@ -945,14 +948,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func teardownSpeakerLocalCoordinator() {
-        speakerAttachTask?.cancel()
-        speakerAttachTask = nil
+        if let sid = activeSpeakerSessionID, let epoch = activeEpoch {
+            sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
+        }
+        cancelSpeakerAttachment()
         activeSpeakerSessionID = nil
         activeSpeakerSources = []
-        if let pending = pendingSpeakerArm {
-            pendingSpeakerArm = nil
-            pending.continuation.resume(returning: nil)
-        }
+        speakerLiveWarning = nil
         speakerLocalTask?.cancel()
         speakerLocalTask = nil
         if let coord = speakerLocalCoordinator {
@@ -963,14 +965,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?) {
-        guard activeMeeting == meetingID, activeEpoch == epoch else { return }
-        if let sessionID, activeSpeakerSessionID != sessionID { return }
-        speakerAttachTask?.cancel()
-        speakerAttachTask = nil
-        var cmd: [String: Any] = ["command": "speaker_stop", "capture_epoch": epoch]
-        if let sid = activeSpeakerSessionID { cmd["speaker_session_id"] = sid }
-        activeSpeakerSessionID = nil
-        sendHelper(cmd)
+        guard activeMeeting == meetingID, let sessionID else { return }
+        disconnectSpeaker(sessionID: sessionID, epoch: epoch)
     }
 
     private func reconnectHost() {
@@ -1562,6 +1558,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             // Product speaker-memory status (local suggestion-only beta, default opt-in off).
             "speakerMemory": [
                 "protocolVersion": 2,
+                "liveWarning": speakerLiveWarning as Any? ?? NSNull(),
                 "diarizationAvailable": speakerQA == nil && isSpeakerModelsInstalled,
                 "voiceProfilesAvailable": speakerQA == nil && isSpeakerModelsInstalled,
                 "mode": "local_suggestion_beta",
@@ -3217,8 +3214,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let requestedInput = input ?? selectedInput
         beginningCapture = true
         status = "正在准备会议…"
+        pendingSpeakerIntent = nil
         Task { [self] in
-            defer { beginningCapture = false }
+            defer { beginningCapture = false; pendingSpeakerIntent = nil }
             var unopened: (CaptureEventOutbox.Manifest, URL)?
             do {
                 let meeting: String
@@ -3241,8 +3239,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 let outbox = outboxRoot.appendingPathComponent(epoch, isDirectory: true)
                 try manifest.write(to: outbox)
                 unopened = (manifest, outbox)
+                let speakerReady = speakerQA == nil && isSpeakerModelsInstalled &&
+                    speakerLocalCoordinator?.workerAvailable() == true
                 let body = try JSONSerialization.data(withJSONObject: ["recording_id": epoch, "sources": sources.map(\.rawValue),
-                    "provider": provider, "settings_revision": speechRevision])
+                    "provider": provider, "settings_revision": speechRevision, "speaker_ready": speakerReady])
                 let registration = try await request("/internal/live/v2/meetings/\(meeting)/recordings", body: body, speech: true)
                 let snapshot = try await meetingSnapshot(meeting)
                 guard let registered = try JSONSerialization.jsonObject(with: registration) as? [String: Any],
@@ -3254,16 +3254,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 var command: [String: Any] = ["command": "start", "meeting_id": meeting, "sources": sources.map(\.rawValue),
                     "locale": "zh-CN", "capture_epoch": epoch, "recording_directory": directory, "outbox": outbox.path]
-                // Non-blocking first-frame start (G3 / R08): only perform fast local config check here;
-                // never await SpeakerWorker CoreML load before sending "start" to AudioHelper!
-                var preparedSpeakerSessionID: String? = nil
-                if speakerQA == nil, isSpeakerModelsInstalled, let coord = speakerLocalCoordinator {
-                    if let prepared = await coord.prepareLivePrebuffer(meetingID: meeting, epoch: epoch) {
-                        preparedSpeakerSessionID = prepared.sessionID
-                        command["speaker_prebuffer_enabled"] = true
-                        command["speaker_session_id"] = prepared.sessionID
-                    }
-                }
+                // The authenticated registration response is the only initial speaker grant.
                 if provider == "qwen_local" {
                     let hotwords = registered["hotwords"] as? [String] ?? []
                     command["speech"] = SpeechSessionConfig.localQwen(
@@ -3289,44 +3280,38 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 activeRecordingDirectory = URL(fileURLWithPath: directory, isDirectory: true).resolvingSymlinksInPath()
                 activeMeeting = meeting; lastMeeting = meeting
                 activeSpeakerSources = sources
-                activeSpeakerSessionID = preparedSpeakerSessionID
+                speakerLiveWarning = nil
+                cancelSpeakerAttachment()
+                let intent = pendingSpeakerIntent.flatMap { $0.meeting == meeting ? $0.enabled : nil }
+                let granted = speakerReady ? Self.registeredSpeakerSession(registered, epoch: epoch) : nil
+                // A toggle while registration was in flight invalidates its prebuffer decision.
+                activeSpeakerSessionID = intent == nil ? granted : nil
+                if let sid = activeSpeakerSessionID {
+                    command["speaker_prebuffer_enabled"] = true
+                    command["speaker_session_id"] = sid
+                }
                 status = "正在连接音频…"
                 unopened = nil
                 sendHelper(command)
-                if let sid = preparedSpeakerSessionID, let coord = speakerLocalCoordinator, let helperPID = helper?.processIdentifier {
-                    speakerAttachTask?.cancel()
-                    speakerAttachTask = Task { @MainActor [weak self] in
-                        let targets = await coord.attachLiveSession(
-                            meetingID: meeting, epoch: epoch, sessionID: sid,
-                            sources: sources, helperPID: helperPID, authorizedStartFrames: [:]
-                        )
-                        guard let self, !Task.isCancelled,
-                              self.activeMeeting == meeting, self.activeEpoch == epoch,
-                              self.activeSpeakerSessionID == sid else { return }
-                        if !targets.isEmpty {
-                            self.sendHelper([
-                                "command": "speaker_attach",
-                                "meeting_id": meeting,
-                                "capture_epoch": epoch,
-                                "speaker_session_id": sid,
-                                "speaker_tracks": targets.map { [
-                                    "source": $0.source.rawValue,
-                                    "socket_path": $0.socketPath,
-                                    "worker_pid": $0.workerPID,
-                                ] as [String: Any] },
-                            ])
+                if let sid = activeSpeakerSessionID, let coord = speakerLocalCoordinator, let pid = helper?.processIdentifier {
+                    await coord.adoptLiveSession(meetingID: meeting, epoch: epoch, sessionID: sid)
+                    if activeEpoch == epoch, activeSpeakerSessionID == sid {
+                        speakerAttachTask = Task { @MainActor [weak self] in
+                            await self?.connectSpeakerTracks(coord, meetingID: meeting, epoch: epoch, sessionID: sid,
+                                                             sources: sources, pid: pid, frames: [:])
                         }
+                    } else {
+                        await coord.stopLiveSession(sessionID: sid)
                     }
+                } else if intent == true {
+                    syncLiveSpeakerSession(meetingID: meeting, enabled: true)
                 }
                 processActiveOutbox(manifest, directory: outbox)
                 if provider != "apple_local" && provider != "qwen_local" { renewSpeechLease(meeting: meeting, epoch: epoch, kind: "live", sources: sources) }
                 monitorMeeting(meeting: meeting, epoch: epoch)
             } catch {
-                speakerAttachTask?.cancel()
-                speakerAttachTask = nil
-                activeSpeakerSessionID = nil
-                if let coord = speakerLocalCoordinator {
-                    await coord.stopLiveSession()
+                if let sid = activeSpeakerSessionID, let ep = activeEpoch {
+                    disconnectSpeaker(sessionID: sid, epoch: ep)
                 }
                 if let (manifest, outbox) = unopened {
                     // A returned error cannot prove registration didn't commit.
@@ -3457,8 +3442,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         stopWatchdog = Task { [weak self] in
             do { try await Task.sleep(for: .seconds(10)) } catch { return }
             guard let self, self.activeMeeting != nil else { return }
-            if let coord = self.speakerLocalCoordinator {
-                await coord.stopLiveSession()
+            if let sid = self.activeSpeakerSessionID, let ep = self.activeEpoch {
+                self.disconnectSpeaker(sessionID: sid, epoch: ep)
             }
             self.captureFinish = "failed"
             self.captureState = "error"
@@ -3597,7 +3582,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 self.speakerMutatingModel = false
                 self.publishNativeState()
             }
-            if let coord = self.speakerLocalCoordinator { await coord.stopLiveSession() }
+            if let coord = self.speakerLocalCoordinator { await coord.stopForModelRemoval() }
             do {
                 let snap = try await SpeakerModelManager.shared.removeModels()
                 self.speakerModelSnapshot = snap
@@ -3815,75 +3800,124 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
-    private func syncLiveSpeakerSession(meetingID: String, enabled: Bool) {
-        guard speakerQA == nil,
-              activeMeeting == meetingID,
-              let epoch = activeEpoch,
-              activeInput == "live",
-              captureState == "listening" || captureState == "starting",
-              let coord = speakerLocalCoordinator else {
-            if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
-            return
-        }
+    private static func registeredSpeakerSession(_ registration: [String: Any], epoch: String) -> String? {
+        guard registration["capture_epoch"] as? String == epoch,
+              let config = registration["speaker_live"] as? [String: Any], config["enabled"] as? Bool == true,
+              let sid = config["live_session_id"] as? String,
+              sid.range(of: #"\Als_[1-9][0-9]{0,18}_[0-9a-f]{12}\z"#, options: .regularExpression) != nil else { return nil }
+        return sid
+    }
+
+    private func cancelSpeakerAttachment() {
         speakerAttachTask?.cancel()
         speakerAttachTask = nil
+        attachedSpeakerSources = []
         if let pending = pendingSpeakerArm {
             pendingSpeakerArm = nil
             pending.continuation.resume(returning: nil)
         }
-        if !enabled {
-            var stopCmd: [String: Any] = ["command": "speaker_stop", "capture_epoch": epoch]
-            if let sid = activeSpeakerSessionID { stopCmd["speaker_session_id"] = sid }
-            activeSpeakerSessionID = nil
-            sendHelper(stopCmd)
-            Task { await coord.stopLiveSession(); await coord.wake() }
+    }
+
+    private func disconnectSpeaker(sessionID: String, epoch: String, warn: Bool = false) {
+        guard activeEpoch == epoch, activeSpeakerSessionID == sessionID else { return }
+        activeSpeakerSessionID = nil
+        cancelSpeakerAttachment()
+        if warn { speakerLiveWarning = "实时分人暂不可用，录音和转写继续。" }
+        sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sessionID])
+        if let coord = speakerLocalCoordinator {
+            Task { await coord.stopLiveSession(sessionID: sessionID) }
+        }
+        publishNativeState()
+    }
+
+    private func syncLiveSpeakerSession(meetingID: String, enabled: Bool) {
+        guard let coord = speakerLocalCoordinator else { return }
+        Task { await coord.wake() }
+        if beginningCapture && activeMeeting == nil {
+            pendingSpeakerIntent = (meetingID, enabled)
+        }
+        guard speakerQA == nil, activeMeeting == meetingID, let epoch = activeEpoch,
+              activeInput == "live", captureState == "listening" || captureState == "starting" else { return }
+        speakerLiveWarning = nil
+        if let current = activeSpeakerSessionID {
+            if enabled { return }
+            disconnectSpeaker(sessionID: current, epoch: epoch)
+        }
+        cancelSpeakerAttachment()
+        guard enabled, isSpeakerModelsInstalled, coord.workerAvailable(), let pid = helper?.processIdentifier else {
+            publishNativeState()
             return
         }
-        guard isSpeakerModelsInstalled, let helperPID = helper?.processIdentifier else { return }
-        let sources = activeSpeakerSources.isEmpty ? selectedInput.sources : activeSpeakerSources
+        let sources = activeSpeakerSources
         speakerAttachTask = Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard let prepared = await coord.prepareLivePrebuffer(meetingID: meetingID, epoch: epoch) else { return }
-            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch else {
-                await coord.stopLiveSession()
+            guard let self, let sid = await coord.enableDuringCapture(meetingID: meetingID, epoch: epoch) else { return }
+            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch,
+                  self.captureState == "starting" || self.captureState == "listening" else {
+                await coord.stopLiveSession(sessionID: sid)
                 return
             }
-            let sid = prepared.sessionID
             self.activeSpeakerSessionID = sid
-            // Mid-meeting enable: arm AudioHelper from current frame forward (strict No Look-Behind G3).
-            let armFrames: [String: UInt64] = await self.requestHelperSpeakerArm(meetingID: meetingID, epoch: epoch, sessionID: sid) ?? [:]
-            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch,
-                  self.activeSpeakerSessionID == sid else {
-                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
-                await coord.stopLiveSession()
+            guard let frames = await self.requestHelperSpeakerArm(meetingID: meetingID, epoch: epoch, sessionID: sid),
+                  Set(frames.keys) == Set(sources.map(\.rawValue)), !Task.isCancelled,
+                  await coord.recordBoundary(meetingID: meetingID, epoch: epoch, sessionID: sid, frames: frames) else {
+                self.disconnectSpeaker(sessionID: sid, epoch: epoch, warn: true)
                 return
             }
-            let targets = await coord.attachLiveSession(
-                meetingID: meetingID, epoch: epoch, sessionID: sid,
-                sources: sources, helperPID: helperPID, authorizedStartFrames: armFrames
-            )
-            guard !Task.isCancelled, self.activeMeeting == meetingID, self.activeEpoch == epoch,
-                  self.activeSpeakerSessionID == sid else {
-                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
-                await coord.stopLiveSession()
-                return
-            }
-            if !targets.isEmpty {
-                self.sendHelper([
-                    "command": "speaker_attach",
-                    "meeting_id": meetingID,
-                    "capture_epoch": epoch,
-                    "speaker_session_id": sid,
-                    "speaker_tracks": targets.map { [
-                        "source": $0.source.rawValue,
-                        "socket_path": $0.socketPath,
-                        "worker_pid": $0.workerPID,
+            await self.connectSpeakerTracks(coord, meetingID: meetingID, epoch: epoch, sessionID: sid,
+                                            sources: sources, pid: pid, frames: frames)
+        }
+    }
+
+    private func connectSpeakerTracks(_ coord: SpeakerLocalCoordinator, meetingID: String, epoch: String,
+                                      sessionID: String, sources: [AudioSourceKind], pid: Int32,
+                                      frames: [String: UInt64]) async {
+        let targets = await coord.attachLiveSession(meetingID: meetingID, epoch: epoch, sessionID: sessionID,
+                                                   sources: sources, helperPID: pid, authorizedStartFrames: frames)
+        guard !Task.isCancelled, activeMeeting == meetingID, activeEpoch == epoch,
+              activeSpeakerSessionID == sessionID else { return }
+        let expected = Set(sources)
+        guard !expected.isEmpty, Set(targets.map(\.source)) == expected else {
+            disconnectSpeaker(sessionID: sessionID, epoch: epoch, warn: true)
+            return
+        }
+        if await attachSpeakerTargets(targets, meetingID: meetingID, epoch: epoch, sessionID: sessionID) {
+            await coord.acknowledgeLiveTracks(sessionID: sessionID, sources: expected)
+        }
+    }
+
+    private func attachSpeakerTargets(_ targets: [SpeakerLiveTrackTarget], meetingID: String,
+                                      epoch: String, sessionID: String) async -> Bool {
+        let expected = Set(targets.map(\.source))
+        for _ in 0..<3 {
+            let missing = targets.filter { !attachedSpeakerSources.contains($0.source) }
+            if !missing.isEmpty {
+                sendHelper([
+                    "command": "speaker_attach", "meeting_id": meetingID, "capture_epoch": epoch,
+                    "speaker_session_id": sessionID,
+                    "speaker_tracks": missing.map { [
+                        "source": $0.source.rawValue, "socket_path": $0.socketPath, "worker_pid": $0.workerPID,
                     ] as [String: Any] },
                 ])
-            } else {
-                self.sendHelper(["command": "speaker_stop", "capture_epoch": epoch, "speaker_session_id": sid])
             }
+            // Permission dialogs may outlast connection retries. Only count time after the inputs start.
+            var deadline: ContinuousClock.Instant?
+            while !Task.isCancelled, activeEpoch == epoch, activeMeeting == meetingID,
+                  activeSpeakerSessionID == sessionID {
+                if attachedSpeakerSources == expected {
+                    return true
+                }
+                if captureState != "starting" {
+                    if captureState != "listening" { return false }
+                    if deadline == nil { deadline = ContinuousClock.now.advanced(by: .milliseconds(850)) }
+                    if let deadline, ContinuousClock.now >= deadline { break }
+                }
+                do { try await Task.sleep(for: .milliseconds(25)) } catch { return false }
+            }
+            guard !Task.isCancelled, activeEpoch == epoch, activeMeeting == meetingID,
+                  activeSpeakerSessionID == sessionID else { return false }
         }
+        disconnectSpeaker(sessionID: sessionID, epoch: epoch, warn: true)
+        return false
     }
 
     private func requestHelperSpeakerArm(meetingID: String, epoch: String, sessionID: String) async -> [String: UInt64]? {
@@ -3912,15 +3946,23 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard !closing, let event = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = event["type"] as? String else { return }
         if type == "speech.probe" { finishSpeechProbe(event); return }
-        if type == "speaker.armed" {
-            if let sid = event["speaker_session_id"] as? String,
-               let pending = pendingSpeakerArm, pending.sessionID == sid {
+        if type == "speaker.armed" || type == "speaker.attached" {
+            guard let sid = event["speaker_session_id"] as? String, sid == activeSpeakerSessionID,
+                  let mid = event["meeting_id"] as? String, mid == activeMeeting,
+                  let epoch = event["capture_epoch"] as? String, epoch == activeEpoch else { return }
+            if type == "speaker.attached" {
+                guard let names = event["sources"] as? [String] else { return }
+                let sources = Set(names.compactMap(AudioSourceKind.init(rawValue:)))
+                guard sources.count == names.count, sources.isSubset(of: Set(activeSpeakerSources)) else { return }
+                attachedSpeakerSources = sources
+            } else if let pending = pendingSpeakerArm, pending.sessionID == sid {
                 pendingSpeakerArm = nil
-                var frames: [String: UInt64] = [:]
-                if let raw = event["authorized_start_frames"] as? [String: NSNumber] {
-                    for (k, v) in raw { frames[k] = v.uint64Value }
+                guard let raw = event["authorized_start_frames"] as? [String: NSNumber],
+                      raw.values.allSatisfy({ $0.int64Value >= 0 && $0.doubleValue == Double($0.uint64Value) }) else {
+                    pending.continuation.resume(returning: nil)
+                    return
                 }
-                pending.continuation.resume(returning: frames)
+                pending.continuation.resume(returning: raw.mapValues { $0.uint64Value })
             }
             return
         }
@@ -4035,7 +4077,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                   let (meeting, data) = pendingInterims.removeValue(forKey: key), meeting == activeMeeting {
                 // A final may already have reached the backend. Superseded or
                 // unavailable interim text never blocks durable delivery.
-                try? await postAudio(meeting, data)
+                _ = try? await postAudio(meeting, data)
             }
         }
     }
@@ -4085,8 +4127,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         try Task.checkCancellation()
         for record in try CaptureEventOutbox.pending(in: directory) {
             let data = try Data(contentsOf: record)
+            let sessionID = activeSpeakerSessionID
             let audioResp = try await postAudio(manifest.meetingID, data)
-            if let coord = speakerLocalCoordinator,
+            if let coord = speakerLocalCoordinator, let sessionID, sessionID == activeSpeakerSessionID,
+               manifest.meetingID == activeMeeting, manifest.epoch == activeEpoch,
+               let revision = audioResp?["current_revision"] as? Int,
+               let acousticRevision = audioResp?["acoustic_revision"] as? Int,
                audioResp?["needs_acoustic_classification"] as? Bool == true,
                let canonicalID = audioResp?["canonical_segment_id"] as? String, !canonicalID.isEmpty,
                let sMS = audioResp?["audio_start_ms"] as? Int,
@@ -4095,13 +4141,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                let srcRaw = obj["source"] as? String,
                let src = AudioSourceKind(rawValue: srcRaw),
                src == .microphone || src == .system {
-                let rev = audioResp?["current_revision"] as? Int ?? 1
-                Task {
-                    await coord.classifyLiveSegment(
-                        meetingID: manifest.meetingID, epoch: manifest.epoch,
-                        source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS, revision: rev
-                    )
-                }
+                await coord.classifyLiveSegment(
+                    meetingID: manifest.meetingID, epoch: manifest.epoch, sessionID: sessionID,
+                    source: src, segmentID: canonicalID, startMS: sMS, endMS: eMS,
+                    revision: revision, acousticRevision: acousticRevision
+                )
             }
             try Task.checkCancellation()
             try FileManager.default.removeItem(at: record)
@@ -4109,6 +4153,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent("seal.json").path) else { return nil }
         let seal = try CaptureEventOutbox.Seal.read(from: directory)
         guard try CaptureEventOutbox.pending(in: directory).isEmpty else { return nil }
+        let finishingSession = (activeMeeting == manifest.meetingID && activeEpoch == manifest.epoch)
+            ? activeSpeakerSessionID : nil
         let body = try JSONSerialization.data(withJSONObject: ["capture_epoch": manifest.epoch,
             "saved": seal.saved, "no_audio": seal.saved && !seal.hadAudio])
         let data = try await request("/live/v2/meetings/\(manifest.meetingID)/capture/finish", body: body, speech: true)
@@ -4118,11 +4164,19 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             throw DesktopError(message: "会议服务未确认收尾结果。")
         }
         if result != "failed" { try? FileManager.default.removeItem(at: directory) }
-        speakerAttachTask?.cancel()
-        speakerAttachTask = nil
-        activeSpeakerSessionID = nil
-        if let coord = speakerLocalCoordinator {
-            Task { await coord.stopLiveSession() }
+        if activeMeeting == manifest.meetingID, activeEpoch == manifest.epoch, activeSpeakerSessionID == finishingSession {
+            cancelSpeakerAttachment()
+            activeSpeakerSessionID = nil
+            speakerLiveWarning = nil
+            if let coord = speakerLocalCoordinator, let sid = finishingSession {
+                Task {
+                    if result == "complete" || result == "with_gaps" {
+                        await coord.finishLiveSession(sessionID: sid)
+                    } else {
+                        await coord.stopLiveSession(sessionID: sid)
+                    }
+                }
+            }
         }
         return result
     }
@@ -4273,8 +4327,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         recoveryMessage = message
         diagnosticsCopied = false
         bridgeFailed = true; healthTask?.cancel(); stopWatchdog?.cancel()
-        if let coord = speakerLocalCoordinator {
-            Task { await coord.stopLiveSession() }
+        cancelSpeakerAttachment()
+        if let coord = speakerLocalCoordinator, let sid = activeSpeakerSessionID {
+            activeSpeakerSessionID = nil
+            Task { await coord.stopLiveSession(sessionID: sid) }
         }
         if helper?.isRunning == true {
             // EOF synchronously releases the capture inputs in AudioHelper.
