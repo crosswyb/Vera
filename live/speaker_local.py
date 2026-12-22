@@ -613,6 +613,10 @@ class SpeakerLocalService:
             anchored = cls._anchored_groups(mstate)
             for group in changed_groups:
                 mstate["group_suggestions"].pop(group, None)
+                # Undo restores labels, not the classification that produced this suggestion.
+                # The remaining members alone cannot attest the old voice sample.
+                for snapshot in mstate.get("history", []):
+                    snapshot.get("group_suggestions", {}).pop(group, None)
                 if group not in anchored:
                     mstate["group_labels"].pop(group, None)
         cls._prune_groups(mstate)

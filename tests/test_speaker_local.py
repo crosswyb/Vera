@@ -503,6 +503,26 @@ class SpeakerLocalTest(unittest.TestCase):
             with self.wb.store.transaction() as db:
                 self.wb.store._put(db, "wb_voice_local_profile", pid, altered)
 
+    def test_undo_cannot_recover_a_suggestion_whose_source_was_recut(self):
+        self._enable_feature()
+        profile, _ = self._enroll_and_activate(self._create_meeting_with_segments(), "seg-1")
+        mid = self._create_meeting_with_segments(ended=False)
+        session = self._live_session(mid)
+        cfg = self.client.get(f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+                              headers=self._native_headers()).get_json()
+        self.assertTrue(self._classify(mid, session, "seg-1", suggested_profile_id=profile, confidence_band="high",
+                                       used_match_snapshot_digest=cfg["match_snapshot_digest"]))
+        self.assertTrue(self._classify(mid, session, "seg-2"))
+        view = self._label(mid, "name_segment", segment="seg-3", display_name="合成丙")
+        self.assertEqual(view["segments"]["seg-2"]["state"], "suggested")
+        for revision, start in [(2, 150), (3, 0)]:
+            self._change_segment(mid, "seg-1", audio_start_ms=start, revision=revision, acoustic_revision=revision)
+            with self.wb.store.transaction() as db:
+                self.wb.speaker_local.reconcile_changed_audio_in(db, self.wb.store._get(db, "wb_meeting", mid))
+        self.assertEqual(self._speaker_view(mid)["segments"]["seg-2"]["state"], "anonymous")
+        undone = self._label(mid, "undo")
+        self.assertEqual(undone["segments"]["seg-2"]["state"], "anonymous")
+
     def test_recut_and_return_never_reactivates_old_authorizations(self):
         self._enable_feature()
         mid = self._create_meeting_with_segments(ended=False)
