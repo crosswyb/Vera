@@ -1130,6 +1130,69 @@ class SpeakerLocalTest(unittest.TestCase):
             bad_tr = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
             self.assertEqual(bad_tr.status_code, 409, f"Expected 409 for {mut}: {bad_tr.get_data(as_text=True)}")
 
+        # 5. Enrollment rejects overlap quality & unanalyzed cross-source overlap on merged_audio fallback!
+        mid_ov = self._create_meeting_with_segments(
+            title="合轨叠音防线测试",
+            input_kind="live",
+            ended=True,
+            segments=[
+                ("m1", 1000, 5000, "麦克风主讲原话"),
+                ("m2", 12000, 16000, "单独安静原话"),
+            ],
+        )
+        with self.wb.store.transaction() as db:
+            m_ov = self.wb.store._get(db, "wb_meeting", mid_ov)
+            rel_dir = m_ov["directory"]
+            merged_rel = f"{rel_dir}/01-完整会议音频.m4a"
+            (self.output_root / merged_rel).write_bytes(b"synthetic-merged-m4a-bytes")
+            m_ov["recordings"] = []
+            m_ov["merged_audio"] = {
+                "state": "saved",
+                "path": merged_rel,
+                "duration_ms": 20_000,
+                "epoch_count": 1,
+                "alignment_warning": False,
+                "source_ids": ["ep1:microphone", "ep1:system"],
+            }
+            self.wb.store._put(db, "wb_meeting", mid_ov, m_ov)
+            # Add an overlapping system-source segment in the exact same [2000, 4500] window as m1.
+            self.wb.store._put(
+                db,
+                "wb_segment",
+                f"{mid_ov}:sys1",
+                {
+                    "meeting_id": mid_ov,
+                    "project_id": m_ov["project_id"],
+                    "segment_id": "sys1",
+                    "type": "transcript.final",
+                    "source": "system",
+                    "capture_epoch": "ep1",
+                    "audio_start_ms": 2000,
+                    "audio_end_ms": 4500,
+                    "text": "远端同步插话",
+                    "transcript_order": 2,
+                    "event_seq": 2,
+                    "occurred_at": "10:00:02",
+                    "retracted": False,
+                },
+            )
+        # Before merged-audio analysis, m1 overlaps sys1 -> MUST be rejected (409) and can_enroll=False,
+        # while non-overlapping m2 is allowed!
+        v_ov = self.client.get(f"/live/v2/meetings/{mid_ov}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertFalse(v_ov["segments"].get("m1", {}).get("can_enroll", False))
+        r_ov_m1 = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={"meeting_id": mid_ov, "segment_id": "m1", "display_name": "跨轨混音误录", "expiry_days": 180, "consent_confirmed": True},
+        )
+        self.assertEqual(r_ov_m1.status_code, 409)
+        r_ov_m2 = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={"meeting_id": mid_ov, "segment_id": "m2", "display_name": "干净合轨样本", "expiry_days": 180, "consent_confirmed": True},
+        )
+        self.assertEqual(r_ov_m2.status_code, 201, r_ov_m2.get_data(as_text=True))
+
 
 if __name__ == "__main__":
     unittest.main()

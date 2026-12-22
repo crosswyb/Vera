@@ -1567,6 +1567,7 @@ export function MeetingView(props: MeetingViewProps) {
                         meetingId={meeting.id}
                         view={speakerLocal.view}
                         profiles={speakerLocal.profiles}
+                        segments={segments}
                         loading={speakerLocal.loading}
                         modelsInstalled={speakerModelsInstalled}
                         isListening={isListeningThis}

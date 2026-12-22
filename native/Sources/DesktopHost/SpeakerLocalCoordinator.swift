@@ -1204,7 +1204,6 @@ actor SpeakerLocalCoordinator {
                     "capture_socket": sockPath,
                     "host_pid": Int32(getpid()),
                     "source_pid": helperPID,
-                    "cluster_threshold": 0.68,
                     "authorized_start_frame": NSNumber(value: authFrame),
                 ]
                 let initLine = try JSONSerialization.data(withJSONObject: initObj) + Data([10])

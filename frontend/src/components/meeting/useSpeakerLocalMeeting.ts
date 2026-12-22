@@ -43,11 +43,20 @@ export function useSpeakerLocalMeeting({
   apiRef.current = api
   const meetingIdRef = useRef(meetingId)
   meetingIdRef.current = meetingId
-  const requestSeqRef = useRef(0)
+  const refreshSeqRef = useRef(0)
+  const mutationSeqRef = useRef(0)
+
+  const applyViewUpdate = useCallback((nextView: SpeakerLocalMeetingView) => {
+    setView((prev) => {
+      if (prev && nextView.version < prev.version) return prev
+      return nextView
+    })
+  }, [])
 
   // Reset when switching meetings or leaving context.
   useEffect(() => {
-    requestSeqRef.current += 1
+    refreshSeqRef.current += 1
+    mutationSeqRef.current += 1
     setView(null)
     setFilter('all')
     if (!enabledByContext || !meetingId) {
@@ -59,7 +68,8 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid || !enabledByContext) return
-    const seq = ++requestSeqRef.current
+    const rSeq = ++refreshSeqRef.current
+    const startMutSeq = mutationSeqRef.current
     if (!quiet) setLoading(true)
     try {
       const viewPromise = fn<SpeakerLocalMeetingView>(
@@ -70,15 +80,21 @@ export function useSpeakerLocalMeeting({
         ? fn<SpeakerLocalProfilesResponse>('/live/v2/speaker-local/profiles', { fresh: true })
         : Promise.resolve(null)
       const [nextView, nextProfiles] = await Promise.all([viewPromise, profPromise])
-      if (meetingIdRef.current !== mid || seq !== requestSeqRef.current) return
-      setView(nextView)
+      if (
+        meetingIdRef.current !== mid ||
+        rSeq !== refreshSeqRef.current ||
+        mutationSeqRef.current !== startMutSeq
+      ) {
+        return
+      }
+      applyViewUpdate(nextView)
       if (nextProfiles) setProfiles(nextProfiles.profiles ?? [])
     } catch {
       // Do not clobber existing view on transient poll error.
     } finally {
       if (!quiet && meetingIdRef.current === mid) setLoading(false)
     }
-  }, [enabledByContext])
+  }, [enabledByContext, applyViewUpdate])
 
   // Initial load + reload on primitive meeting state / feature flag transitions.
   useEffect(() => {
@@ -135,31 +151,31 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
-    const seq = ++requestSeqRef.current
+    const mSeq = ++mutationSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/consent`,
       { method: 'POST', body: { enabled: next } },
     )
-    if (meetingIdRef.current === mid && seq === requestSeqRef.current) {
-      setView(updated)
+    if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) {
+      applyViewUpdate(updated)
       if (!next) setFilter('all')
     }
     postNative({ action: 'syncLiveSpeakerSession', meetingId: mid, enabled: next })
     postNative({ action: 'wakeSpeakerLocal' })
-  }, [])
+  }, [applyViewUpdate])
 
   const triggerAnalyze = useCallback(async () => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
-    const seq = ++requestSeqRef.current
+    const mSeq = ++mutationSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/analyze`,
       { method: 'POST', body: {} },
     )
-    if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
+    if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
     postNative({ action: 'wakeSpeakerLocal' })
-  }, [])
+  }, [applyViewUpdate])
 
   // Reset stale group:* filter if the group disappeared after merge/undo/re-analysis.
   useEffect(() => {
@@ -174,13 +190,13 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
-    const seq = ++requestSeqRef.current
+    const mSeq = ++mutationSeqRef.current
     try {
       const updated = await fn<SpeakerLocalMeetingView>(
         `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
         { method: 'POST', body: payload },
       )
-      if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
+      if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         await refresh(true, true)
@@ -189,19 +205,19 @@ export function useSpeakerLocalMeeting({
       onNotify?.(msg)
       throw err
     }
-  }, [onNotify, refresh])
+  }, [onNotify, refresh, applyViewUpdate])
 
   const undoLabel = useCallback(async () => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
-    const seq = ++requestSeqRef.current
+    const mSeq = ++mutationSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
       { method: 'POST', body: { action: 'undo' } },
     )
-    if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
-  }, [])
+    if (meetingIdRef.current === mid && mSeq === mutationSeqRef.current) applyViewUpdate(updated)
+  }, [applyViewUpdate])
 
   const enrollVoiceprint = useCallback(async (payload: SpeakerEnrollPayload) => {
     const fn = apiRef.current

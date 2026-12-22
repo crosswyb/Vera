@@ -912,13 +912,21 @@ private final class OfflineSpeakerClusterer {
         var sizes: [Int] = []
 
         if items.count > 1_500 {
+            let maxMicro = 1_500
             var microCentroids: [[Double]] = []
+            microCentroids.reserveCapacity(maxMicro)
             for idx in 0..<items.count {
                 let u = unitVecs[idx]
                 var bestM: Int?
                 var bestS = 0.78
+                var bestOverallM: Int?
+                var bestOverallS = -2.0
                 for m in 0..<microCentroids.count {
                     let s = Self.dotProduct(microCentroids[m], u)
+                    if s > bestOverallS {
+                        bestOverallS = s
+                        bestOverallM = m
+                    }
                     if s >= bestS {
                         bestS = s
                         bestM = m
@@ -929,11 +937,17 @@ private final class OfflineSpeakerClusterer {
                     sizes[m] += 1
                     for d in 0..<dim { sums[m][d] += u[d] }
                     microCentroids[m] = Self.l2Normalize(sums[m])
-                } else {
+                } else if microCentroids.count < maxMicro {
                     members.append([idx])
                     sums.append(u)
                     sizes.append(1)
                     microCentroids.append(u)
+                } else if let m = bestOverallM {
+                    // Hard-cap micro-clusters at 1,500 so sumDot never exceeds ~18 MB even on noisy 8k-seg inputs.
+                    members[m].append(idx)
+                    sizes[m] += 1
+                    for d in 0..<dim { sums[m][d] += u[d] }
+                    microCentroids[m] = Self.l2Normalize(sums[m])
                 }
             }
         } else {
@@ -1042,6 +1056,23 @@ private final class OfflineSpeakerClusterer {
                         combined.append(contentsOf: extra)
                     }
                     finalClusters.append(combined)
+                }
+                distinctGuests.sort {
+                    if $0.voicedMS != $1.voicedMS { return $0.voicedMS > $1.voicedMS }
+                    return members[$0.clusterIdx][0] < members[$1.clusterIdx][0]
+                }
+                for guest in distinctGuests.prefix(maxDistinctSingletonGuests) {
+                    finalClusters.append(members[guest.clusterIdx])
+                }
+            } else if multi.isEmpty && !singles.isEmpty {
+                // Extreme all-singleton meeting (N >= 12 with zero pairs >= threshold): keep only
+                // up to maxDistinctSingletonGuests clean long utterances, pruning noisy fragments.
+                var distinctGuests: [(clusterIdx: Int, voicedMS: Int)] = []
+                for s in singles {
+                    let itemIdx = members[s][0]
+                    if items[itemIdx].voicedMS >= distinctGuestMinVoicedMS {
+                        distinctGuests.append((s, items[itemIdx].voicedMS))
+                    }
                 }
                 distinctGuests.sort {
                     if $0.voicedMS != $1.voicedMS { return $0.voicedMS > $1.voicedMS }
@@ -1163,7 +1194,7 @@ private func inspectOverlapAndSlot(smoothedMasks: [UInt16], startMS: Int, endMS:
         }
     }
     let overlapFrac = activeFrames > 0 ? Double(overlapFrames) / Double(activeFrames) : 0.0
-    let dominant = slotCounts.max(by: { $0.value < $1.value })?.key
+    let dominant = slotCounts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key
     return (overlapFrac, dominant)
 }
 
@@ -1274,7 +1305,7 @@ private func handleAnalyzeFile(_ data: Data) throws {
     }
     var slotMajorityGroup: [Int: String] = [:]
     for (slot, votes) in slotToGroupVotes {
-        if let top = votes.max(by: { $0.value < $1.value })?.key {
+        if let top = votes.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key {
             slotMajorityGroup[slot] = top
         }
     }
@@ -1568,7 +1599,7 @@ private final class LiveAudioState: @unchecked Sendable {
                 }
                 if total > 0 {
                     overlap = Double(overlapCount) / Double(total)
-                    slot = slotCounts.max(by: { $0.value < $1.value })?.key
+                    slot = slotCounts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key
                 }
             }
         }
@@ -1714,7 +1745,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
                     }
                     out = SegmentResultOutput(segment_id: segID, quality: "speech", group: gid, voiced_ms: voiced, embedding: vec)
                 } else if let slot = dominantSlot,
-                          let gid = slotToGroupVotes[slot]?.max(by: { $0.value < $1.value })?.key {
+                          let gid = slotToGroupVotes[slot]?.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key {
                     out = SegmentResultOutput(segment_id: segID, quality: "speech", group: gid, voiced_ms: voiced, embedding: nil)
                 } else {
                     out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: voiced, embedding: nil)

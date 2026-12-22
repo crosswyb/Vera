@@ -610,6 +610,14 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
         meetingId="m-30"
         view={view}
         profiles={[]}
+        segments={[
+          {
+            segment_id: 'seg-longest',
+            source: 'microphone',
+            text: '这是用于采样核验的合成主讲原话全文',
+            occurred_at: '10:02:15',
+          },
+        ]}
         loading={false}
         modelsInstalled
         isListening={false}
@@ -647,8 +655,12 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       ),
     )
 
-    // Direct enroll picks longest clean segment ('seg-longest') and keeps alsoLabelOnEnroll default UNCHECKED
+    // Direct enroll picks longest clean segment ('seg-longest'), previews sampled utterance,
+    // keeps alsoLabelOnEnroll default UNCHECKED, and offers independent label retry on 409!
+    onApplyLabel.mockRejectedValueOnce(new ApiError('分组刚更新，请刷新确认', 409))
     fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    expect(screen.getByTestId('speaker-bar-enroll-preview')).toHaveTextContent('[10:02:15]')
+    expect(screen.getByTestId('speaker-bar-enroll-preview')).toHaveTextContent('这是用于采样核验的合成主讲原话全文')
     const enrollCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
     expect(enrollCheckboxes[0].checked).toBe(false)
     expect(enrollCheckboxes[1].checked).toBe(false)
@@ -656,17 +668,21 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     expect(saveVpBtn).toBeDisabled()
     fireEvent.change(screen.getByPlaceholderText(/声纹档案称呼/), { target: { value: '合成周工' } })
     fireEvent.click(enrollCheckboxes[0])
+    fireEvent.click(enrollCheckboxes[1])
     expect(saveVpBtn).not.toBeDisabled()
     fireEvent.click(saveVpBtn)
-    await waitFor(() =>
-      expect(onEnrollVoiceprint).toHaveBeenCalledWith(
-        expect.objectContaining({
-          meeting_id: 'm-30',
-          segment_id: 'seg-longest',
-          display_name: '合成周工',
-          consent_confirmed: true,
-        }),
-      ),
+    expect(await screen.findByRole('button', { name: '重试标注本场' })).toBeVisible()
+    expect(onEnrollVoiceprint).toHaveBeenCalledTimes(1)
+    expect(onEnrollVoiceprint).toHaveBeenCalledWith(
+      expect.objectContaining({
+        meeting_id: 'm-30',
+        segment_id: 'seg-longest',
+        display_name: '合成周工',
+        consent_confirmed: true,
+      }),
     )
+    fireEvent.click(screen.getByRole('button', { name: '重试标注本场' }))
+    await waitFor(() => expect(screen.queryByRole('button', { name: '重试标注本场' })).toBeNull())
+    expect(onEnrollVoiceprint).toHaveBeenCalledTimes(1)
   })
 })

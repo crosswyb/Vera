@@ -746,7 +746,47 @@ class SpeakerLocalService:
                 pass
         return self._merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
 
-    def _resolve_segment_audio(self, meeting: dict, seg: dict) -> tuple[str, int, int]:
+    @staticmethod
+    def _has_cross_source_overlap(seg: dict, all_segs: list[dict]) -> bool:
+        s1 = seg.get("audio_start_ms")
+        e1 = seg.get("audio_end_ms")
+        epoch = seg.get("capture_epoch")
+        source = seg.get("source")
+        sid = seg.get("segment_id")
+        if not isinstance(s1, int) or not isinstance(e1, int) or not epoch or not source:
+            return False
+        for other in all_segs:
+            if other.get("segment_id") == sid:
+                continue
+            if other.get("capture_epoch") != epoch or other.get("source") == source:
+                continue
+            s2 = other.get("audio_start_ms")
+            e2 = other.get("audio_end_ms")
+            if isinstance(s2, int) and isinstance(e2, int) and s2 < e1 and s1 < e2:
+                return True
+        return False
+
+    @classmethod
+    def _can_enroll_on_track(
+        cls,
+        chosen: dict | None,
+        info: dict | None,
+        seg: dict,
+        all_segs: list[dict],
+    ) -> bool:
+        if not chosen:
+            return False
+        if info and info.get("quality") == "overlap":
+            return False
+        if chosen.get("source") == "merged":
+            # Merged audio mixes microphone + system. Unless LS-EEND already confirmed non-overlap
+            # directly on source=="merged", refuse enrolling windows that overlap another track's segment.
+            if not (info and info.get("source") == "merged" and info.get("quality") != "overlap"):
+                if cls._has_cross_source_overlap(seg, all_segs):
+                    return False
+        return True
+
+    def _resolve_segment_audio(self, meeting: dict, seg: dict) -> tuple[str, int, int, str]:
         start_ms = seg.get("audio_start_ms")
         end_ms = seg.get("audio_end_ms")
         require(
@@ -762,7 +802,7 @@ class SpeakerLocalService:
         output_root = Path(self.wb.writer_for(meeting).root)
         chosen = self._resolve_track_for_segment(meeting, seg, tracks, output_root)
         require(chosen and chosen.get("path"), "找不到该发言对应的本机已保存原音文件，请先结束本轮录音后再登记声纹", 409)
-        return str(chosen["path"]), start_ms, clamped_end
+        return str(chosen["path"]), start_ms, clamped_end, str(chosen.get("source") or "")
 
     def _active_samples_wire(self, db, project_id: str, owner_id: str) -> list[dict]:
         now = self.now()
@@ -1014,7 +1054,23 @@ class SpeakerLocalService:
                 "找不到可登记声纹的稳定原话",
                 404,
             )
-            audio_path, start_ms, end_ms = self._resolve_segment_audio(meeting, seg)
+            audio_path, start_ms, end_ms, chosen_source = self._resolve_segment_audio(meeting, seg)
+            mstate = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
+            seg_info = (mstate.get("segments") or {}).get(req.segment_id)
+            require(
+                not seg_info or seg_info.get("quality") != "overlap",
+                "多人同时发言的片段不能用于登记声纹，请选择清晰单人原话",
+                409,
+            )
+            if chosen_source == "merged" and not (
+                seg_info and seg_info.get("source") == "merged" and seg_info.get("quality") != "overlap"
+            ):
+                all_segs = self._meeting_segments(db, meeting)
+                require(
+                    not self._has_cross_source_overlap(seg, all_segs),
+                    "合轨归档音频的该时段存在跨声道重叠发言，请先执行「本机分析发言人」或改选单人清晰原话",
+                    409,
+                )
             now = self.now()
             project_id = owner["project_id"]
 
@@ -1286,14 +1342,12 @@ class SpeakerLocalService:
             leg_seg = legacy_segs.get(sid)
             start_ms = seg.get("audio_start_ms")
             end_ms = seg.get("audio_end_ms")
-            can_enroll = bool(
-                tracks
-                and isinstance(start_ms, int)
-                and isinstance(end_ms, int)
-                and end_ms - start_ms >= 2500
-                and (not info or info.get("quality") != "overlap")
-                and self._resolve_track_for_segment(meeting, seg, tracks, output_root) is not None
+            chosen_track = (
+                self._resolve_track_for_segment(meeting, seg, tracks, output_root)
+                if tracks and isinstance(start_ms, int) and isinstance(end_ms, int) and end_ms - start_ms >= 2500
+                else None
             )
+            can_enroll = self._can_enroll_on_track(chosen_track, info, seg, all_segs)
             if not info and not override and not conf and not leg_seg:
                 continue
 

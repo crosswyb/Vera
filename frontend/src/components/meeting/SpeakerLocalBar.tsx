@@ -24,16 +24,42 @@ import type {
   SpeakerLocalMeetingView,
   SpeakerLocalNamedExportResponse,
   SpeakerLocalProfile,
+  TranscriptSegment,
 } from '../../lib/types'
 
 export type SpeakerFilterValue = 'all' | 'overlap' | `group:${string}`
 
 const DEFAULT_VISIBLE_GROUPS = 8
 
+function formatSegmentPreviewTime(seg: TranscriptSegment): string {
+  if (typeof seg.occurred_at === 'string') {
+    const match = seg.occurred_at.match(/(\d{2}:\d{2}:\d{2})/)
+    if (match) return match[1]
+  } else if (typeof seg.occurred_at === 'number' && Number.isFinite(seg.occurred_at)) {
+    const ms = seg.occurred_at > 1e11 ? seg.occurred_at : seg.occurred_at * 1000
+    const d = new Date(ms)
+    if (!Number.isNaN(d.getTime())) {
+      const hh = String(d.getHours()).padStart(2, '0')
+      const mm = String(d.getMinutes()).padStart(2, '0')
+      const ss = String(d.getSeconds()).padStart(2, '0')
+      return `${hh}:${mm}:${ss}`
+    }
+  }
+  const startMs = (seg as { audio_start_ms?: unknown }).audio_start_ms
+  if (typeof startMs === 'number' && Number.isFinite(startMs) && startMs >= 0) {
+    const totalSec = Math.floor(startMs / 1000)
+    const mm = String(Math.floor(totalSec / 60)).padStart(2, '0')
+    const ss = String(totalSec % 60).padStart(2, '0')
+    return `${mm}:${ss}`
+  }
+  return ''
+}
+
 export interface SpeakerLocalBarProps {
   meetingId: string
   view: SpeakerLocalMeetingView | null
   profiles?: SpeakerLocalProfile[]
+  segments?: TranscriptSegment[]
   loading: boolean
   modelsInstalled: boolean
   isListening: boolean
@@ -58,6 +84,7 @@ export function SpeakerLocalBar({
   meetingId,
   view,
   profiles = [],
+  segments = [],
   loading,
   modelsInstalled,
   isListening,
@@ -91,6 +118,10 @@ export function SpeakerLocalBar({
   const [enrollExpiry, setEnrollExpiry] = useState<30 | 90 | 180 | 365>(180)
   const [enrollConsent, setEnrollConsent] = useState(false)
   const [alsoLabelOnEnroll, setAlsoLabelOnEnroll] = useState(false)
+  const [enrolledRetryContext, setEnrolledRetryContext] = useState<{
+    displayName: string
+    profileId?: string
+  } | null>(null)
 
   const activeMeetingIdRef = useRef(meetingId)
   activeMeetingIdRef.current = meetingId
@@ -99,11 +130,13 @@ export function SpeakerLocalBar({
     setInlineError('')
     setShowAllGroups(false)
     setInlinePanel(null)
+    setEnrolledRetryContext(null)
   }, [meetingId])
 
   useEffect(() => {
     setInlinePanel(null)
     setInlineError('')
+    setEnrolledRetryContext(null)
   }, [selectedFilter])
 
   const sortedGroups = useMemo(() => {
@@ -126,7 +159,7 @@ export function SpeakerLocalBar({
   )
 
   // Pick the longest clean enrollable segment in the selected group for direct top-bar voiceprint enrollment.
-  const bestEnrollSegmentId = useMemo(() => {
+  const bestEnrollCandidate = useMemo(() => {
     if (!selectedGroupId || !view?.segments) return null
     let bestId: string | null = null
     let bestVoiced = -1
@@ -139,8 +172,11 @@ export function SpeakerLocalBar({
         bestId = sid
       }
     }
-    return bestId
-  }, [selectedGroupId, view?.segments])
+    if (!bestId) return null
+    const matchedSeg = segments.find((s) => s.segment_id === bestId) ?? null
+    return { segmentId: bestId, voicedMs: Math.max(0, bestVoiced), segment: matchedSeg }
+  }, [selectedGroupId, view?.segments, segments])
+  const bestEnrollSegmentId = bestEnrollCandidate?.segmentId ?? null
 
   if (!view || !view.feature_enabled) return null
 
@@ -208,6 +244,7 @@ export function SpeakerLocalBar({
     setEnrollExpiry(180)
     setEnrollConsent(false)
     setAlsoLabelOnEnroll(false)
+    setEnrolledRetryContext(null)
     setInlineError('')
     setInlinePanel('enroll')
   }
@@ -712,6 +749,31 @@ export function SpeakerLocalBar({
           {/* Inline Consent-Gated Voiceprint Enrollment Panel (strict F03 / G1 / G3 invariants) */}
           {inlinePanel === 'enroll' && onEnrollVoiceprint && bestEnrollSegmentId && (
             <div className="pt-2 border-t border-[var(--line)] space-y-2">
+              {bestEnrollCandidate && (
+                <div
+                  data-testid="speaker-bar-enroll-preview"
+                  className="rounded-[7px] border border-[var(--line)] bg-[var(--panel)]/70 px-2.5 py-1.5 text-[11.5px] text-[var(--muted)] leading-relaxed"
+                >
+                  <span className="font-medium text-[var(--body-ink)]">采样原话：</span>
+                  {bestEnrollCandidate.segment ? (
+                    <>
+                      {formatSegmentPreviewTime(bestEnrollCandidate.segment) && (
+                        <span className="mono-num tabular-nums mr-1.5">
+                          [{formatSegmentPreviewTime(bestEnrollCandidate.segment)}]
+                        </span>
+                      )}
+                      <span className="text-[var(--body-ink)]">
+                        {bestEnrollCandidate.segment.text.trim().slice(0, 72)}
+                        {bestEnrollCandidate.segment.text.trim().length > 72 ? '…' : ''}
+                      </span>
+                    </>
+                  ) : (
+                    <span>
+                      已选取本组最长清晰原话（约 {(bestEnrollCandidate.voicedMs / 1000).toFixed(1)} 秒，位于更早发言页）
+                    </span>
+                  )}
+                </div>
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 <div className="inline-flex rounded-[7px] border border-[var(--line)] bg-[var(--panel)] p-0.5 text-[11.5px]">
                   <button
@@ -821,54 +883,101 @@ export function SpeakerLocalBar({
               <div className="flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  onClick={() => setInlinePanel(null)}
+                  onClick={() => {
+                    setEnrolledRetryContext(null)
+                    setInlinePanel(null)
+                  }}
                   className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]"
                 >
-                  取消
+                  {enrolledRetryContext ? '稍后处理' : '取消'}
                 </button>
-                <button
-                  type="button"
-                  disabled={
-                    busyAction !== null ||
-                    !enrollConsent ||
-                    (enrollMode === 'new' ? !enrollName.trim() : !enrollProfileId)
-                  }
-                  onClick={() =>
-                    void run('enroll', async () => {
-                      const targetName =
-                        enrollMode === 'existing'
-                          ? activeProfiles.find((p) => p.profile_id === enrollProfileId)
-                              ?.display_name || enrollName.trim()
-                          : enrollName.trim()
-                      let targetPid = enrollMode === 'existing' ? enrollProfileId : undefined
-                      const created = await onEnrollVoiceprint({
-                        meeting_id: meetingId,
-                        segment_id: bestEnrollSegmentId,
-                        ...(enrollMode === 'existing'
-                          ? { profile_id: enrollProfileId }
-                          : { display_name: enrollName.trim() }),
-                        expiry_days: enrollExpiry,
-                        consent_confirmed: true,
-                      })
-                      if (!targetPid && created && typeof created.profile_id === 'string' && created.profile_id) {
-                        targetPid = created.profile_id
-                      }
-                      if (alsoLabelOnEnroll && targetName && onApplyLabel && selectedGroup.group_state_token) {
+                {enrolledRetryContext && onApplyLabel && selectedGroup.group_state_token ? (
+                  <button
+                    type="button"
+                    disabled={busyAction !== null}
+                    onClick={() =>
+                      void run('enroll', async () => {
                         await onApplyLabel({
                           action: 'name_group',
                           group_id: selectedGroup.group_id,
-                          display_name: targetName,
-                          ...(targetPid ? { profile_id: targetPid } : {}),
+                          display_name: enrolledRetryContext.displayName,
+                          ...(enrolledRetryContext.profileId
+                            ? { profile_id: enrolledRetryContext.profileId }
+                            : {}),
                           expected_group_token: selectedGroup.group_state_token,
                         })
-                      }
-                      setInlinePanel(null)
-                    })
-                  }
-                  className="mac-btn-primary !h-[26px] !px-3 text-[11.5px]"
-                >
-                  保存本机声纹
-                </button>
+                        setEnrolledRetryContext(null)
+                        setInlinePanel(null)
+                      })
+                    }
+                    className="mac-btn-primary !h-[26px] !px-3 text-[11.5px]"
+                  >
+                    重试标注本场
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    disabled={
+                      busyAction !== null ||
+                      !enrollConsent ||
+                      (enrollMode === 'new' ? !enrollName.trim() : !enrollProfileId)
+                    }
+                    onClick={() =>
+                      void run('enroll', async () => {
+                        const targetName =
+                          enrollMode === 'existing'
+                            ? activeProfiles.find((p) => p.profile_id === enrollProfileId)
+                                ?.display_name || enrollName.trim()
+                            : enrollName.trim()
+                        let targetPid = enrollMode === 'existing' ? enrollProfileId : undefined
+                        const created = await onEnrollVoiceprint({
+                          meeting_id: meetingId,
+                          segment_id: bestEnrollSegmentId,
+                          ...(enrollMode === 'existing'
+                            ? { profile_id: enrollProfileId }
+                            : { display_name: enrollName.trim() }),
+                          expiry_days: enrollExpiry,
+                          consent_confirmed: true,
+                        })
+                        if (
+                          !targetPid &&
+                          created &&
+                          typeof created.profile_id === 'string' &&
+                          created.profile_id
+                        ) {
+                          targetPid = created.profile_id
+                        }
+                        if (
+                          alsoLabelOnEnroll &&
+                          targetName &&
+                          onApplyLabel &&
+                          selectedGroup.group_state_token
+                        ) {
+                          try {
+                            await onApplyLabel({
+                              action: 'name_group',
+                              group_id: selectedGroup.group_id,
+                              display_name: targetName,
+                              ...(targetPid ? { profile_id: targetPid } : {}),
+                              expected_group_token: selectedGroup.group_state_token,
+                            })
+                          } catch (labelErr) {
+                            setEnrolledRetryContext({
+                              displayName: targetName,
+                              profileId: targetPid,
+                            })
+                            throw labelErr
+                          }
+                        }
+                        setEnrolledRetryContext(null)
+                        setInlinePanel(null)
+                      })
+                    }
+                    className="mac-btn-primary !h-[26px] !px-3 text-[11.5px]"
+                  >
+                    保存本机声纹
+                  </button>
+                )}
               </div>
             </div>
           )}
