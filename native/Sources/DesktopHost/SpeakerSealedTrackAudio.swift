@@ -171,19 +171,21 @@ enum SpeakerSealedTrackAudio {
         converter.primeMethod = .normal
         var supplied = 0
         var problem: NSError?
-        let status = converter.convert(to:output,error:&problem) { count,ready in
-            let requested = min(Int(count),Int(input.frameLength)-supplied)
-            guard requested > 0, current(),
-                  let piece = AVAudioPCMBuffer(pcmFormat:input.format,frameCapacity:AVAudioFrameCount(requested)),
-                  let target = piece.floatChannelData?[0] else {
-                ready.pointee = .endOfStream
-                return nil
+        let status = withoutActuallyEscaping(current) { current in
+            converter.convert(to:output,error:&problem) { count,ready in
+                let requested = min(Int(count),Int(input.frameLength)-supplied)
+                guard requested > 0, current(),
+                      let piece = AVAudioPCMBuffer(pcmFormat:input.format,frameCapacity:AVAudioFrameCount(requested)),
+                      let target = piece.floatChannelData?[0] else {
+                    ready.pointee = .endOfStream
+                    return nil
+                }
+                piece.frameLength = AVAudioFrameCount(requested)
+                target.update(from:source.advanced(by:supplied),count:requested)
+                supplied += requested
+                ready.pointee = .haveData
+                return piece
             }
-            piece.frameLength = AVAudioFrameCount(requested)
-            target.update(from:source.advanced(by:supplied),count:requested)
-            supplied += requested
-            ready.pointee = .haveData
-            return piece
         }
         guard current(), problem == nil, status != .error, supplied == Int(input.frameLength),
               output.frameLength == expected else {

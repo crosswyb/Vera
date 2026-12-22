@@ -433,7 +433,7 @@ extension SpeakerQAVaultCoordinator {
         }
         let window=SpeakerMatcher.Window(ticket:ticket,turn:cut.id,frames:cut.frames,voicedFrames:UInt64(voiced),
                                           quality:.cleanSingleVoice,embedding:vector)
-        let decision=SpeakerMatcher.qaArchive(repeated:true).decide(ticket,windows:[window],
+        let decision=SpeakerMatcher.qaLive().decide(ticket,windows:[window],
                    current:{ live() ? snapshot : nil },read:{ ref in
             guard live(),let bytes=try? vault.read(ref),bytes.count == encoder.dimension * MemoryLayout<Float>.size else { return nil }
             return bytes.withUnsafeBytes { data in

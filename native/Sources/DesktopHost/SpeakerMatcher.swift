@@ -157,6 +157,17 @@ struct SpeakerMatcher {
                                   automaticFloor: 1.0, suggestionMargin: 0.10, automaticMargin: 0.20,
                                   g2: true, g3: false))
     }
+
+    #if VERA_SPEAKER_LIVE_MATCH_QA
+    /// Checked-in QA threshold for comparing an archived 64 kbps AAC reference
+    /// template against live uncompressed 16 kHz synthetic PCM. Never auto-applies.
+    static func qaLive() -> Self {
+        Self(point: OperatingPoint(encoder: qaArchiveEncoder(repeated: true), scene: .roomMic,
+                                  maxProfiles: 8, singletonCalibrated: true, suggestionFloor: 0.82,
+                                  automaticFloor: 1.0, suggestionMargin: 0.10, automaticMargin: 0.20,
+                                  g2: true, g3: false))
+    }
+    #endif
     #endif
 
     /// Synchronously invoke at the final native projection boundary. Do not queue
