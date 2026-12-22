@@ -325,6 +325,7 @@ class SpeakerLocalService:
     def __init__(self, wb, now=time.time):
         self.wb = wb
         self.now = now
+        self._verified_imports: dict[tuple[str, str], list[int]] = {}
 
     def _owner_member(self, db, actor: dict) -> dict:
         member = _get(db, "member", actor["id"])
@@ -898,6 +899,48 @@ class SpeakerLocalService:
                 })
         return tracks
 
+    def _prepare_import(self, actor, mid):
+        with self.wb.store.read_transaction() as db:
+            owner = self._owner_member(db, actor)
+            meeting = self._meeting(db, owner["project_id"], mid)
+            if meeting.get("input_kind") != "audio_file":
+                return
+            settings = self._settings_in(db)
+            state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
+            if settings["enabled"] and state["enabled"]:
+                self._verify_import(meeting, self.wb.writer_for(meeting).root)
+
+    def _verify_import(self, meeting, root):
+        # Only hash old imports on the read path. Writers recheck the file stat.
+        original = meeting.get("audio_import") or {}
+        digest = original.get("audio_digest")
+        if not digest or original.get("verified_speaker_source"):
+            return
+        for track in self._saved_tracks(meeting):
+            if (track.get("source") != "file" or track.get("closed_identity") or track.get("identity")
+                    or track.get("epoch") != original.get("import_id")
+                    or track.get("path") != original.get("original_path")):
+                continue
+            expected = self._verified_imports.get((meeting["id"], digest))
+            if expected and audio_file_identity(meeting, {**track, "closed_identity": expected}, root):
+                return
+            verified = audio_file_identity(meeting, track, root, verify_legacy_import=True)
+            if verified:
+                if len(self._verified_imports) >= 128:
+                    self._verified_imports.clear()
+                self._verified_imports[(meeting["id"], digest)] = verified
+            return
+
+    def _retain_import_receipt(self, db, meeting):
+        # Persist only as part of a successful user action, so queued work
+        # remains verifiable when a different process claims it.
+        original = meeting.get("audio_import") or {}
+        digest = original.get("audio_digest")
+        verified = self._verified_imports.get((meeting["id"], digest))
+        if verified and not original.get("verified_speaker_source"):
+            original["verified_speaker_source"] = {"digest": digest, "identity": verified}
+            self.wb.store._put(db, "wb_meeting", meeting["id"], meeting)
+
     def _resolve_track_for_segment(self, meeting: dict, seg: dict, tracks: list[dict], output_root: Path) -> dict | None:
         seg_epoch = seg.get("capture_epoch")
         seg_source = seg.get("source")
@@ -906,6 +949,16 @@ class SpeakerLocalService:
             if rec.get("epoch") == seg_epoch and rec.get("source") == seg_source:
                 chosen = rec
                 break
+        if chosen and seg_source == "file" and not chosen.get("closed_identity"):
+            original = meeting.get("audio_import") or {}
+            if original.get("original_path") == chosen["path"] and original.get("import_id") == seg_epoch:
+                receipt = original.get("verified_speaker_source") or {}
+                digest = original.get("audio_digest")
+                if receipt.get("digest") == digest:
+                    verified = receipt.get("identity")
+                else:
+                    verified = self._verified_imports.get((meeting["id"], digest))
+                chosen = {**chosen, "closed_identity": verified}
         if chosen and (identity := audio_file_identity(meeting, chosen, output_root)):
             return {**chosen, "identity": identity}
         merged = merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
@@ -1225,6 +1278,7 @@ class SpeakerLocalService:
         """Pure voiceprint enrollment: creates/updates profile and queues waiting_vault sample ONLY.
         Zero implicit mutation of current meeting group_labels or segment_overrides (F03 / R03).
         """
+        self._prepare_import(actor, req.meeting_id)
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -1243,6 +1297,7 @@ class SpeakerLocalService:
                 _require_token(row.get("group_state_token") if row.get("group") == req.group_id else None,
                                req.expected_group_token)
             require(row.get("can_enroll"), "请选择至少 2.5 秒、有本机录音的清晰单人发言", 409)
+            self._retain_import_receipt(db, meeting)
             seg = next(s for s in all_segs if s["segment_id"] == req.segment_id)
             track = selected_tracks[(seg["capture_epoch"], seg["source"])]
             start_ms = seg["audio_start_ms"]
@@ -1467,7 +1522,7 @@ class SpeakerLocalService:
 
         tracks = self._saved_tracks(meeting)
         output_root = Path(self.wb.writer_for(meeting).root)
-        has_timed_segs = bool(segs_by_id)
+        can_analyze = enabled and bool(tracks) and 0 < len(segs_by_id) <= MAX_ANALYZE_SEGMENTS
 
         # Project expired job state cleanly even in read transactions.
         job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
@@ -1561,11 +1616,14 @@ class SpeakerLocalService:
             if not enabled and not (info or override or conf or leg_seg):
                 continue
             chosen_track = None
-            if enabled and tracks and end_ms - start_ms >= 2500:
+            if enabled and tracks:
                 track_key = (seg["capture_epoch"], seg["source"])
                 if track_key not in selected_tracks:
                     selected_tracks[track_key] = self._resolve_track_for_segment(meeting, seg, tracks, output_root)
-                chosen_track = selected_tracks[track_key]
+                if selected_tracks[track_key] is None:
+                    can_analyze = False
+                elif end_ms - start_ms >= 2500:
+                    chosen_track = selected_tracks[track_key]
             can_enroll = self._can_enroll_on_track(chosen_track, info, seg, all_segs)
 
             quality = (info or {}).get("quality", "unresolved")
@@ -1829,7 +1887,7 @@ class SpeakerLocalService:
             "enabled": bool(mstate.get("enabled", False)),
             "match_enabled": bool(mstate.get("match_enabled", True)),
             "version": int(mstate.get("version", 0)),
-            "can_analyze": bool(tracks and has_timed_segs),
+            "can_analyze": can_analyze,
             "analysis": public_job,
             "groups": groups_out,
             "segments": seg_view,
@@ -1843,7 +1901,10 @@ class SpeakerLocalService:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
             meeting = self._meeting(db, owner["project_id"], mid)
-            return self._project_meeting_view(db, owner, meeting, settings, persist_migration=False)
+            state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
+            if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
+                self._verify_import(meeting, self.wb.writer_for(meeting).root)
+            return self._project_meeting_view(db, owner, meeting, settings, mstate=state)
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
         with self.wb.store.transaction() as db:
@@ -1953,6 +2014,7 @@ class SpeakerLocalService:
         return tracks_wire, expected_segments, total_duration_ms / 1000.0
 
     def trigger_analysis(self, actor: dict, mid: str, req: MeetingAnalyzeRequest) -> dict:
+        self._prepare_import(actor, mid)
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
             self._sweep_stale_analysis_jobs_in(db, owner["project_id"])
@@ -1962,6 +2024,7 @@ class SpeakerLocalService:
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             _require_enabled(settings, mstate)
             _, expected, _ = self._build_analysis_manifest(db, meeting)
+            self._retain_import_receipt(db, meeting)
             history, consent = self._analysis_scope(meeting, mstate, settings, self._meeting_segments(db, meeting))
             if history or req.include_history:
                 require(req.include_history, "请先确认允许处理整场历史录音，包括曾关闭识别的时段", 409,

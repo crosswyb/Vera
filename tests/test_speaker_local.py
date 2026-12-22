@@ -1,5 +1,6 @@
 """Contract & adversarial tests for production local speaker diarization and voiceprints (build 83 v3)."""
 
+import hashlib
 import json
 import secrets
 import tempfile
@@ -289,6 +290,42 @@ class SpeakerLocalTest(unittest.TestCase):
         with self.wb.store.transaction() as db:
             self.wb.store._put(db, "wb_voice_local_meeting", mid, state)
         return mid
+
+    def test_legacy_import_digest_supports_analysis_and_rejects_replacement(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(input_kind="audio_file")
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", mid)
+            track = meeting["recordings"][0]
+            track.pop("identity")
+            path = self.output_root / track["path"]
+            meeting["audio_import"]["audio_digest"] = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.wb.store._put(db, "wb_meeting", mid, meeting)
+        view = self._speaker_view(mid)
+        self.assertTrue(view["can_analyze"])
+        self.assertTrue(view["segments"]["seg-1"]["can_enroll"])
+        self.sl._verified_imports.clear()
+        result = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze",
+                                  headers=self._owner_headers(), json={
+                                      "include_history": True, "expected_consent_token": view["consent_token"],
+                                  })
+        job = result.get_json()["analysis"]["job_id"]
+        self.sl._verified_imports.clear()
+        claim = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job}/claim",
+                                 headers=self._native_headers(), json={})
+        self.assertEqual(claim.get_json()["tracks"][0]["audio_identity"], identity(path))
+        path.write_bytes(b"substituted synthetic audio")
+        view = self._speaker_view(mid)
+        self.assertFalse(view["can_analyze"])
+        self.assertFalse(view["segments"]["seg-1"]["can_enroll"])
+        self.assertEqual(self._request_analysis(mid).status_code, 409)
+
+    def test_missing_short_segment_track_disables_full_analysis(self):
+        self._enable_feature()
+        mid = self._create_meeting_with_segments()
+        self._change_segment(mid, "seg-4", source="system")
+        self.assertFalse(self._speaker_view(mid)["can_analyze"])
+        self.assertEqual(self._request_analysis(mid).status_code, 409)
 
     def test_legacy_inherited_review_survives_reanalysis_only_on_previous_members(self):
         self._enable_feature()
