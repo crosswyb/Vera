@@ -22,6 +22,73 @@ def identity(path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+def audio_file_identity(meeting, record, root):
+    """Return the current identity only for a usable file belonging to this meeting."""
+    relative = record.get("path")
+    directory = meeting.get("directory")
+    if not isinstance(relative, str) or not relative or not directory or Path(relative).is_absolute():
+        return None
+    try:
+        path = root / relative
+        folder = (root / directory).resolve()
+        if (folder == root.resolve() or not folder.is_relative_to(root.resolve()) or path.parent.resolve() != folder
+                or path.is_symlink() or not path.is_file()):
+            return None
+        current = identity(path)
+        representation = (record.get("verified_track_archive") or {}).get("representation") or {}
+        expected = record.get("identity") or record.get("archive_identity") or representation.get("identity")
+        if not expected and path.suffix.lower() == ".caf":
+            expected = record.get("closed_identity")
+        if current[2] <= 0 or (expected is not None and expected != current):
+            return None
+        return current
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
+def merged_audio_fallback_track(meeting, epoch, source, root):
+    """Only a single aligned capture can use the original segment's time coordinates."""
+    merged = meeting.get("merged_audio") or {}
+    if (not epoch or source not in {"microphone", "system"}
+            or merged.get("state") != "saved" or merged.get("epoch_count") != 1
+            or merged.get("alignment_warning") or f"{epoch}:{source}" not in (merged.get("source_ids") or [])
+            or not audio_file_identity(meeting, merged, root)):
+        return None
+    return {"id": f"{epoch}:merged", "epoch": epoch, "source": "merged",
+            "state": "saved", "path": merged["path"], "duration_ms": merged.get("duration_ms") or 0}
+
+
+def transcript_playback(meeting, segment, writer):
+    epoch, source, end = segment.get("capture_epoch"), segment.get("source"), segment["audio_end_ms"]
+
+    def available(record):
+        if (record.get("duration_ms") or 0) + 50 < end:
+            return None
+        try:
+            writer.path(record.get("path") or "")
+        except (LiveError, OSError, RuntimeError, ValueError):
+            return None
+        current = audio_file_identity(meeting, record, writer.root)
+        if current:
+            # Do not expose file paths or inode numbers in the transcript response.
+            return hashlib.sha256(":".join(map(str, current)).encode()).hexdigest()
+        return None
+
+    for record in meeting.get("recordings", ()):
+        if (record.get("epoch") == epoch and record.get("source") == source
+                and record.get("state") in {"saved", "partial"} and record.get("id")
+                and (token := available(record))):
+            return {"recording_id": record["id"], "playback_identity": token}
+    merged = meeting.get("merged_audio") or {}
+    if (merged_audio_fallback_track(meeting, epoch, source, writer.root)
+            and (token := available(merged))):
+        return {"recording_id": "merged", "playback_via": "merged_audio", "playback_identity": token}
+    reason = "未找到可核对的本机录音，文件可能已移动或更改。"
+    if merged.get("state") == "saved" and (merged.get("epoch_count") != 1 or merged.get("alignment_warning")):
+        reason = "单轨录音不可用，完整录音的时间轴无法准确定位这段原话。"
+    return {"recording_id": None, "audio_unavailable_reason": reason}
+
+
 def clean_audio_stage(writer, recording, key='archive_stage'):
     stage = recording.get(key)
     if stage:
@@ -193,7 +260,7 @@ class RecordingArchive:
                 clean_audio_stage(self.writer_for(m), r)
                 r.pop('archive_stage'); r.pop('archive_identity')
                 r.pop('archive_error', None); r.pop('archive_error_code', None)
-                r.update(archive_state='saved')
+                r.update(archive_state='saved', identity=identity(primary))
                 self._save(db, m)
             self.publish_index(mid)
         except (AudioCodecError, OSError, LiveError) as err:

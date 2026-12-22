@@ -2780,6 +2780,54 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }.value
     }
 
+    private static func playbackIdentity(_ url: URL) throws -> String {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_size > 0 else {
+            throw DesktopError(message: "未找到可播放的本机录音，请检查会议文件夹。")
+        }
+        let mtime = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        let fingerprint = "\(st.st_dev):\(st.st_ino):\(st.st_size):\(mtime)"
+        return SHA256.hash(data: Data(fingerprint.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private func resolveTranscriptAudio(_ source: [String: Any], meeting: [String: Any]) throws -> URL {
+        let unavailable = DesktopError(message: "录音来源或时间已变化，请重新查看出处。")
+        guard let epoch = source["capture_epoch"] as? String, !epoch.isEmpty,
+              let channel = source["source"] as? String,
+              let recordID = source["recording_id"] as? String,
+              let end = source["audio_end_ms"] as? Int,
+              let expected = source["playback_identity"] as? String else { throw unavailable }
+        let record: [String: Any]
+        if recordID == "merged" {
+            guard source["playback_via"] as? String == "merged_audio",
+                  ["microphone", "system"].contains(channel),
+                  let merged = meeting["merged_audio"] as? [String: Any],
+                  merged["state"] as? String == "saved",
+                  merged["epoch_count"] as? Int == 1,
+                  merged["alignment_warning"] as? Bool != true,
+                  let sources = merged["source_ids"] as? [String], sources.contains("\(epoch):\(channel)") else {
+                throw unavailable
+            }
+            record = merged
+        } else {
+            guard let recordings = meeting["recordings"] as? [[String: Any]],
+                  let track = recordings.first(where: { $0["id"] as? String == recordID }),
+                  track["source"] as? String == channel, track["epoch"] as? String == epoch,
+                  ["saved", "partial"].contains(track["state"] as? String ?? "") else { throw unavailable }
+            record = track
+        }
+        guard let duration = record["duration_ms"] as? Int, duration >= end - 50,
+              let path = record["path"] as? String else { throw unavailable }
+        let url = try meetingFileURL(path, meeting: meeting)
+        guard try Self.playbackIdentity(url) == expected else { throw unavailable }
+        return url
+    }
+
+    private static func transcriptAudioPlayer(_ url: URL) throws -> AVAudioPlayer {
+        do { return try AVAudioPlayer(contentsOf: url) }
+        catch { throw DesktopError(message: "无法读取这段本机音频，文件可能已损坏或格式不受支持。") }
+    }
+
     private func playTranscriptSource(meeting: String, segmentID: String, revision: Int) {
         let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ":_-"))
         guard segmentID.count <= 400, let key = segmentID.addingPercentEncoding(withAllowedCharacters: allowed) else { return }
@@ -2787,33 +2835,44 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         transcriptPlayer?.stop()
         transcriptPlayback = Task {
             do {
-                let data = try await request("/live/v2/meetings/\(meeting)/transcript/\(key)", owner: true)
-                let snapshot = try await meetingSnapshot(meeting)
-                try Task.checkCancellation()
-                guard let source = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      source["revision"] as? Int == revision,
-                      let recordID = source["recording_id"] as? String,
-                      let start = source["audio_start_ms"] as? Int, let end = source["audio_end_ms"] as? Int,
-                      let info = snapshot["meeting"] as? [String: Any],
-                      let recordings = info["recordings"] as? [[String: Any]],
-                      let record = recordings.first(where: { $0["id"] as? String == recordID }),
-                      let path = record["path"] as? String else {
-                    throw DesktopError(message: "这段原音不可用，请重新查看出处。")
+                // A single refresh lets a concurrently archived track resolve through the same checks.
+                for attempt in 0...1 {
+                    let data = try await request("/live/v2/meetings/\(meeting)/transcript/\(key)", owner: true)
+                    let snapshot = try await meetingSnapshot(meeting)
+                    try Task.checkCancellation()
+                    guard let source = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          source["revision"] as? Int == revision,
+                          let start = source["audio_start_ms"] as? Int, let end = source["audio_end_ms"] as? Int,
+                          start >= 0, end > start, let info = snapshot["meeting"] as? [String: Any] else {
+                        throw DesktopError(message: "这段原话已更新，请重新查看出处。")
+                    }
+                    if let reason = source["audio_unavailable_reason"] as? String {
+                        throw DesktopError(message: reason)
+                    }
+                    let url: URL
+                    do { url = try resolveTranscriptAudio(source, meeting: info) }
+                    catch where attempt == 0 { continue }
+                    let player = try Self.transcriptAudioPlayer(url)
+                    guard try Self.playbackIdentity(url) == source["playback_identity"] as? String else {
+                        throw DesktopError(message: "录音已变化，请重新查看出处。")
+                    }
+                    let from = max(0, Double(start) / 1000 - 2)
+                    let until = min(player.duration, Double(end) / 1000 + 2)
+                    guard Double(end) / 1000 <= player.duration + 0.05, from < until else {
+                        throw DesktopError(message: "原音时间超出录音范围。")
+                    }
+                    transcriptPlayer = player
+                    player.currentTime = from
+                    guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
+                    defer { player.stop() }
+                    try await Task.sleep(for: .seconds(until - from))
+                    return
                 }
-                let player = try AVAudioPlayer(contentsOf: meetingFileURL(path, meeting: info))
-                let from = Double(max(0, start - 2000)) / 1000
-                let until = min(player.duration, Double(end + 2000) / 1000)
-                guard Double(end) / 1000 <= player.duration + 0.05, from < until else {
-                    throw DesktopError(message: "原音时间超出录音范围。")
-                }
-                transcriptPlayer = player
-                player.currentTime = from
-                guard player.play() else { throw DesktopError(message: "无法播放这段原音。") }
-                defer { player.stop() }
-                try await Task.sleep(for: .seconds(until - from))
             } catch is CancellationError {
                 return
-            } catch { showNativeError(error.localizedDescription) }
+            } catch {
+                if !Task.isCancelled { showNativeError((error as? DesktopError)?.message ?? "无法打开本机录音，请重新查看出处。") }
+            }
         }
     }
 
@@ -2896,6 +2955,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
     }
 
+    private static func inspectAudioFile(_ url: URL) async throws -> AudioFileInfo {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw DesktopError(message: "找不到所选音频，请检查原文件。")
+        }
+        do { return try await AudioFileInfo.inspect(url) }
+        catch is CancellationError { throw CancellationError() }
+        catch AudioCoreError.invalidConfig(let reason) { throw DesktopError(message: reason) }
+        catch { throw DesktopError(message: "无法读取所选音频，请检查文件格式和访问权限。") }
+    }
+
     private func chooseAudioFile() {
         guard hostReady, activeMeeting == nil, !beginningCapture, let window else {
             selectedAudioError = "请先停止当前收听或导入。"; publishNativeState(); return
@@ -2913,7 +2982,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             self.audioSelectionTask = Task { [weak self] in
                 guard let self else { return }
                 do {
-                    let info = try await AudioFileInfo.inspect(url)
+                    let info = try await Self.inspectAudioFile(url)
                     try Task.checkCancellation()
                     guard info.name.count <= 255 else { throw DesktopError(message: "文件名过长，请缩短后重试。") }
                     let digest = try await Self.audioDigest(url)
@@ -2921,7 +2990,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     self.selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
                 } catch {
                     guard !Task.isCancelled else { return }
-                    self.selectedAudioError = error.localizedDescription
+                    self.selectedAudioError = (error as? DesktopError)?.message ?? "无法读取所选音频，请重新选择。"
                 }
                 self.audioSelectionTask = nil
                 self.publishNativeState()
@@ -2941,14 +3010,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                       ["saved", "partial"].contains(record["state"] as? String ?? ""),
                       let relative = record["path"] as? String else { throw DesktopError(message: "找不到已保存的录音。") }
                 let url = try meetingFileURL(relative, meeting: source)
-                let info = try await AudioFileInfo.inspect(url)
+                let info = try await Self.inspectAudioFile(url)
                 let digest = try await Self.audioDigest(url)
                 guard !Task.isCancelled, activeMeeting == nil, !beginningCapture else { return }
                 selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
                 selectedAudioError = ""
             } catch {
                 guard !Task.isCancelled else { return }
-                selectedAudio = nil; selectedAudioError = error.localizedDescription
+                selectedAudio = nil; selectedAudioError = (error as? DesktopError)?.message ?? "无法读取指定录音，请检查原文件。"
             }
             publishNativeState()
         }
@@ -2980,7 +3049,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     throw DesktopError(message: "应用状态已变化，请重新导入。")
                 }
                 try await refreshSpeechConfiguration()
-                let info = try await AudioFileInfo.inspect(selection.url)
+                let info = try await Self.inspectAudioFile(selection.url)
                 let replacingProvider: String
                 if speechFileProvider == "apple_local", fileModelState == "installed" {
                     replacingProvider = "apple_local"

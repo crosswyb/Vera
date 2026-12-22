@@ -1,5 +1,6 @@
 import unittest
 
+from live.recording_archive import identity
 from live.store import LiveError
 from live.transcript_relisten import claim_relisten, finish_relisten
 from live.workbench_contracts import NewMeeting, TranscriptCorrection
@@ -42,6 +43,77 @@ class TranscriptRelistenTests(unittest.TestCase):
         current = self.wb.transcript_source(self.owner, self.mid, sid)
         return self.wb.correct_transcript(self.owner, self.mid, sid,
             TranscriptCorrection(expected_revision=current["revision"], text=text))
+
+    def archived_source(self):
+        original = self.audio.saved_recording(self.old)
+        self.sid = original["segments"][0]["segment_id"]
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["input_kind"] = "live"
+            seg = self.wb.store._get(db, "wb_segment", self.mid + ":" + self.sid)
+            seg.update(capture_epoch="ep1", source="microphone")
+            self.wb.store._put(db, "wb_segment", self.mid + ":" + self.sid, seg)
+            rel = meeting["directory"]
+            track = dict(id="ep1:microphone", epoch="ep1", source="microphone",
+                         state="saved", path=rel + "/mic.caf", duration_ms=1500)
+            meeting["recordings"] = [track]
+            merged = self.wb.writer.path(rel + "/01-完整会议音频.m4a")
+            merged.write_bytes(b"synthetic merge")
+            meeting["merged_audio"] = dict(state="saved", path=rel + "/" + merged.name,
+                epoch_count=1, alignment_warning=False, source_ids=["ep1:microphone", "ep1:system"],
+                duration_ms=1450, identity=identity(merged))
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        return self.wb.writer.path(track["path"]), merged
+
+    def test_listen_follows_archival_and_never_uses_a_replaced_merge(self):
+        track, merged = self.archived_source()
+        source = lambda: self.wb.transcript_source(self.owner, self.mid, self.sid)
+        track.write_bytes(b"synthetic mic")
+        self.assertEqual(source()["recording_id"], "ep1:microphone")
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            new_track = track.rename(track.with_suffix(".m4a"))
+            meeting["recordings"][0].update(path=meeting["directory"] + "/mic.m4a",
+                                             identity=identity(new_track), duration_ms=1470)
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        self.assertEqual(source()["recording_id"], "ep1:microphone")
+        new_track.unlink()
+        playback = source()
+        self.assertEqual(playback["recording_id"], "merged")
+        self.assertEqual(playback["playback_via"], "merged_audio")
+        self.assertEqual(playback["source"], "microphone")
+        self.assertEqual(playback["capture_epoch"], "ep1")
+        merged.write_bytes(b"unrelated recording")
+        self.assertIsNone(source()["recording_id"])
+        merged.unlink()
+        self.assertIn("录音", source()["audio_unavailable_reason"])
+
+    def test_listen_refuses_unaligned_other_source_or_short_audio(self):
+        self.archived_source()
+        for change in [dict(epoch_count=2), dict(alignment_warning=True),
+                       dict(source_ids=["ep1:system"]), dict(duration_ms=1449),
+                       dict(state="pending"), dict(path="../other.m4a")]:
+            with self.subTest(change=change):
+                with self.wb.store.transaction() as db:
+                    meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+                    valid = meeting["merged_audio"].copy()
+                    meeting["merged_audio"].update(change)
+                    self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+                result = self.wb.transcript_source(self.owner, self.mid, self.sid)
+                self.assertIsNone(result["recording_id"])
+                self.assertTrue(result["audio_unavailable_reason"])
+                with self.wb.store.transaction() as db:
+                    meeting["merged_audio"] = valid
+                    self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+
+    def test_single_source_relisten_never_claims_merged_audio(self):
+        self.disputed()
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            recording = meeting["recordings"].pop()
+            meeting["merged_audio"] = {**recording, "epoch_count": 1, "source_ids": [recording["id"]]}
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        self.assertFalse(claim_relisten(self.wb, self.agent))
 
     def test_machine_agreement_alone_stays_disputed_and_is_not_retried(self):
         self.disputed()

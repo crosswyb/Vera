@@ -720,7 +720,9 @@ export interface TranscriptSourceDetail {
   source?: string
   occurred_at?: string | number
   received_at?: string | number
-  recording_id?: string
+  recording_id?: string | null
+  playback_via?: 'merged_audio'
+  audio_unavailable_reason?: string
   audio_start_ms?: number
   audio_end_ms?: number
   can_correct?: boolean

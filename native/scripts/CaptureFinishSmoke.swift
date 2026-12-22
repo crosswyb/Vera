@@ -100,6 +100,35 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifyTranscriptAudio() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        let folder = root.appendingPathComponent("meeting")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = folder.appendingPathComponent("merge.m4a")
+        try Data("invalid synthetic audio".utf8).write(to: url)
+        let host = DesktopController()
+        let merged: [String: Any] = ["state": "saved", "path": "meeting/merge.m4a", "epoch_count": 1,
+            "alignment_warning": false, "source_ids": ["e:microphone"], "duration_ms": 1450]
+        let info: [String: Any] = ["output_root": root.path, "directory": "meeting", "merged_audio": merged]
+        let source: [String: Any] = ["source": "microphone", "capture_epoch": "e",
+            "recording_id": "merged", "playback_via": "merged_audio", "audio_end_ms": 1500,
+            "playback_identity": try Self.playbackIdentity(url)]
+        let playable = try host.resolveTranscriptAudio(source, meeting: info)
+        precondition(playable.path == url.path)
+        do { _ = try Self.transcriptAudioPlayer(playable); preconditionFailure("corrupt audio played") }
+        catch let error as DesktopError { precondition(error.message.contains("音频") && !error.message.contains("OSStatus")) }
+        for change: [String: Any] in [["source": "system"], ["capture_epoch": "other"], ["audio_end_ms": 1501]] {
+            let wrong = source.merging(change) { _, new in new }
+            precondition((try? host.resolveTranscriptAudio(wrong, meeting: info)) == nil)
+        }
+        try Data("different file".utf8).write(to: url, options: .atomic)
+        precondition((try? host.resolveTranscriptAudio(source, meeting: info)) == nil)
+        try FileManager.default.removeItem(at: url)
+        precondition((try? host.resolveTranscriptAudio(source, meeting: info)) == nil)
+        print("transcript audio identity, bounds and localized decode failure passed")
+    }
+
     @MainActor static func verifyQuitRequiresLocalReceipt() async throws {
         let host = DesktopController()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -705,6 +734,7 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        try DesktopController.verifyTranscriptAudio()
         try verifyConsentGatedSpeakerRelay()
         try await DesktopController.verifyQuitRequiresLocalReceipt()
         try await DesktopController.verifyConfigRecovery()

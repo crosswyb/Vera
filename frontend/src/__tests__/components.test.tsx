@@ -15,7 +15,7 @@ import { FeishuSettingsTab } from '../components/settings/FeishuSettingsTab'
 import { GeneralSettingsTab } from '../components/settings/GeneralSettingsTab'
 import { AiSettingsTab } from '../components/settings/AiSettingsTab'
 import { SettingsView } from '../components/settings/SettingsView'
-import { SummaryRevisionDialog } from '../components/dialogs/ContentDialogs'
+import { SummaryRevisionDialog, TranscriptSourceDialog } from '../components/dialogs/ContentDialogs'
 import { VeraChatView } from '../components/views/VeraChatView'
 import { MaterialsView } from '../components/views/MaterialsView'
 import { DeleteMeetingDialog, SpeechConsentDialog, StartMeetingDialog, ImportAudioDialog, PermissionsDialog } from '../components/dialogs/MeetingDialogs'
@@ -2443,6 +2443,22 @@ describe('MemorySettingsTab in-place entry editing', () => {
     const meetingFilter = screen.getByDisplayValue('全部来源会议') as HTMLSelectElement
     fireEvent.change(meetingFilter, { target: { value: 'wb-m1' } })
     expect(screen.getByText('匹配 1 / 2 条')).toBeInTheDocument()
+  })
+})
+
+describe('本机片段回放', () => {
+  it('仅为可定位的合轨显示播放按钮，切换后显示缺失原因', async () => {
+    const api = vi.fn().mockResolvedValueOnce({
+      text: '甲', revision: 1, recording_id: 'merged', playback_via: 'merged_audio',
+    }).mockResolvedValueOnce({ text: '乙', revision: 2, recording_id: null,
+      audio_unavailable_reason: '无法定位这段录音。' })
+    const props = { open: true, onOpenChange: vi.fn(), meetingId: 'm1', isOwner: true,
+      nativeAvailable: true, api, onLocate: vi.fn(), onCorrected: vi.fn() }
+    const view = render(<TranscriptSourceDialog {...props} segmentId="a" />)
+    expect(await screen.findByRole('button', { name: '听这一段' })).toBeInTheDocument()
+    view.rerender(<TranscriptSourceDialog {...props} segmentId="b" />)
+    expect(await screen.findByText('无法定位这段录音。')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: '听这一段' })).not.toBeInTheDocument()
   })
 })
 

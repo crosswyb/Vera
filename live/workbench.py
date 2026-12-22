@@ -31,6 +31,7 @@ from live.claim_audit import (
 from live.meeting_archive import MAX_SUMMARY_TERM_CORRECTIONS, MeetingArchive, SUMMARY_REVISION_RECORD, _bounded_term_diff_pair, _grant_version, _summary_refs_current, distinct_utterances, final_segments, transcript_fingerprint
 from live.meeting_references import MeetingReferences, has_local_material, remove_materials
 from live.meeting_storage import MeetingStorage
+from live.recording_archive import transcript_playback
 from live.memory_preferences import MemoryPreferences
 from live.original_evidence import target_for, target_key, with_original_evidence
 from live.output_validation import failure_message, output_presentation
@@ -1489,10 +1490,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             source["can_correct"] = principal["role"] == "owner" and meeting["state"] == "ended"
             start, end = source["audio_start_ms"], source["audio_end_ms"]
             if isinstance(start, int) and isinstance(end, int) and 0 <= start < end:
-                source["recording_id"] = next((r["id"] for r in meeting.get("recordings", [])
-                    if r["epoch"] == segment.get("capture_epoch") and r["source"] == segment.get("source")
-                    and r["state"] in {"saved", "partial"}
-                    and (r.get("duration_ms") or 0) >= end), None)
+                source.update(source=segment.get("source"), capture_epoch=segment.get("capture_epoch"))
+                try:
+                    source.update(transcript_playback(meeting, segment, self.writer_for(meeting)))
+                except (LiveError, OSError):
+                    source.update(recording_id=None, audio_unavailable_reason="会议录音目录不可用，请检查存储位置。")
             return source
 
     def correct_transcript(self, principal, mid, sid, value):

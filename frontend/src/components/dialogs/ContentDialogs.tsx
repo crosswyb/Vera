@@ -621,6 +621,9 @@ export function TranscriptSourceDialog({
 
   useEffect(() => {
     if (!open || !meetingId || !segmentId) return
+    let active = true
+    setDetail(null)
+    setDraft('')
     setEditing(false)
     setStatus('')
     setLoading(true)
@@ -629,14 +632,16 @@ export function TranscriptSourceDialog({
         const res = await api<TranscriptSourceDetail>(
           `/live/v2/meetings/${encodeURIComponent(meetingId)}/transcript/${encodeURIComponent(segmentId)}`,
         )
+        if (!active) return
         setDetail(res)
         setDraft(res.text || '')
       } catch (err) {
-        setStatus(err instanceof Error ? err.message : '读取会议原话失败')
+        if (active) setStatus(err instanceof Error ? err.message : '读取会议原话失败')
       } finally {
-        setLoading(false)
+        if (active) setLoading(false)
       }
     })()
+    return () => { active = false }
   }, [open, meetingId, segmentId])
 
   const handleSave = async (e: React.FormEvent) => {
@@ -706,9 +711,13 @@ export function TranscriptSourceDialog({
             {status && <p role="status" className="text-[12.5px] text-[var(--body-ink)]">{status}</p>}
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-[var(--line)]">
+              {nativeAvailable && !detail?.recording_id && detail?.audio_unavailable_reason && (
+                <span role="status" className="mr-auto text-xs text-[var(--muted)]">{detail.audio_unavailable_reason}</span>
+              )}
               {nativeAvailable && detail?.recording_id && (
                 <button
                   type="button"
+                  title={detail.playback_via === 'merged_audio' ? '从完整会议录音播放此片段' : undefined}
                   onClick={() =>
                     postNative({
                       action: 'playTranscriptSource',
