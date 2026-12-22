@@ -99,6 +99,14 @@
   --diff-del-bg: rgba(255, 123, 114, 0.16);
 }
 
+/* Suppress CSS transitions for 1 frame during Light/Dark switch so buttons/chips snap atomically */
+.vera-theme-switching,
+.vera-theme-switching *,
+.vera-theme-switching *::before,
+.vera-theme-switching *::after {
+  transition: none !important;
+}
+
 html,
 body,
 #root {

@@ -63,9 +63,23 @@ export function applyThemeToDom(pref: ThemePreference): 'light' | 'dark' {
   const effective = resolveEffectiveTheme(pref)
   if (typeof document !== 'undefined') {
     const root = document.documentElement
+    const switching = Boolean(root.dataset.theme && root.dataset.theme !== effective)
+    if (switching) {
+      root.classList.add('vera-theme-switching')
+    }
     root.dataset.theme = effective
     root.classList.toggle('dark', effective === 'dark')
     root.style.colorScheme = effective
+    if (switching) {
+      void root.offsetHeight
+      if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+        window.requestAnimationFrame(() => {
+          root.classList.remove('vera-theme-switching')
+        })
+      } else {
+        root.classList.remove('vera-theme-switching')
+      }
+    }
   }
   return effective
 }

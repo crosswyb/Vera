@@ -861,7 +861,7 @@ export function SpeakerLocalBar({
                   type="checkbox"
                   checked={enrollConsent}
                   onChange={(e) => setEnrollConsent(e.target.checked)}
-                  className="mt-0.5 rounded border-[var(--line)] accent-[var(--accent)]"
+                  className="mac-checkbox mt-0.5 shrink-0"
                 />
                 <span>我确认已告知发言人并仅在本机加密保存其声纹特征（后续仅作跨场建议展示）。</span>
               </label>
@@ -872,7 +872,7 @@ export function SpeakerLocalBar({
                     type="checkbox"
                     checked={alsoLabelOnEnroll}
                     onChange={(e) => setAlsoLabelOnEnroll(e.target.checked)}
-                    className="mt-0.5 rounded border-[var(--line)] accent-[var(--accent)]"
+                    className="mac-checkbox mt-0.5 shrink-0"
                   />
                   <span>
                     同时将本场该组（{selectedGroup.segment_count} 句）标注为此称呼（默认仅建档不改名）
