@@ -48,6 +48,8 @@ export interface SpeakerEnrollPayload {
   consent_confirmed: true
 }
 
+export type SpeakerEnrollResult = { profile_id?: string; display_name?: string } | void
+
 export interface SpeakerSegmentControlProps {
   meetingId: string
   segmentId: string
@@ -59,7 +61,7 @@ export interface SpeakerSegmentControlProps {
   onToggleOpen: () => void
   onClose: () => void
   onApplyLabel: (payload: SpeakerLabelPayload) => Promise<void>
-  onEnrollVoiceprint: (payload: SpeakerEnrollPayload) => Promise<void>
+  onEnrollVoiceprint: (payload: SpeakerEnrollPayload) => Promise<SpeakerEnrollResult>
 }
 
 export function SpeakerSegmentBadge({
@@ -452,11 +454,11 @@ export function SpeakerSegmentPopover({
       enrollMode === 'existing'
         ? activeProfiles.find((p) => p.profile_id === enrollProfileId)?.display_name || enrollName.trim()
         : enrollName.trim()
-    const targetProfileId = enrollMode === 'existing' ? enrollProfileId : undefined
+    let targetProfileId = enrollMode === 'existing' ? enrollProfileId : undefined
     setBusy(true)
     setError('')
     try {
-      await onEnrollVoiceprint({
+      const created = await onEnrollVoiceprint({
         meeting_id: meetingId,
         segment_id: segmentId,
         ...(enrollMode === 'existing'
@@ -465,6 +467,9 @@ export function SpeakerSegmentPopover({
         expiry_days: expiryDays,
         consent_confirmed: true,
       })
+      if (!targetProfileId && created && typeof created.profile_id === 'string' && created.profile_id) {
+        targetProfileId = created.profile_id
+      }
       if (alsoLabelOnEnroll && targetName) {
         try {
           await runEnrollFollowupLabel(targetName, targetProfileId)

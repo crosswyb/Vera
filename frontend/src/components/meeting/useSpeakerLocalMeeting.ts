@@ -43,9 +43,11 @@ export function useSpeakerLocalMeeting({
   apiRef.current = api
   const meetingIdRef = useRef(meetingId)
   meetingIdRef.current = meetingId
+  const requestSeqRef = useRef(0)
 
   // Reset when switching meetings or leaving context.
   useEffect(() => {
+    requestSeqRef.current += 1
     setView(null)
     setFilter('all')
     if (!enabledByContext || !meetingId) {
@@ -57,6 +59,7 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid || !enabledByContext) return
+    const seq = ++requestSeqRef.current
     if (!quiet) setLoading(true)
     try {
       const viewPromise = fn<SpeakerLocalMeetingView>(
@@ -67,7 +70,7 @@ export function useSpeakerLocalMeeting({
         ? fn<SpeakerLocalProfilesResponse>('/live/v2/speaker-local/profiles', { fresh: true })
         : Promise.resolve(null)
       const [nextView, nextProfiles] = await Promise.all([viewPromise, profPromise])
-      if (meetingIdRef.current !== mid) return
+      if (meetingIdRef.current !== mid || seq !== requestSeqRef.current) return
       setView(nextView)
       if (nextProfiles) setProfiles(nextProfiles.profiles ?? [])
     } catch {
@@ -132,11 +135,12 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
+    const seq = ++requestSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/consent`,
       { method: 'POST', body: { enabled: next } },
     )
-    if (meetingIdRef.current === mid) {
+    if (meetingIdRef.current === mid && seq === requestSeqRef.current) {
       setView(updated)
       if (!next) setFilter('all')
     }
@@ -148,11 +152,12 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
+    const seq = ++requestSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/analyze`,
       { method: 'POST', body: {} },
     )
-    if (meetingIdRef.current === mid) setView(updated)
+    if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
     postNative({ action: 'wakeSpeakerLocal' })
   }, [])
 
@@ -169,12 +174,13 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
+    const seq = ++requestSeqRef.current
     try {
       const updated = await fn<SpeakerLocalMeetingView>(
         `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
         { method: 'POST', body: payload },
       )
-      if (meetingIdRef.current === mid) setView(updated)
+      if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
     } catch (err) {
       if (err instanceof ApiError && err.status === 409) {
         await refresh(true, true)
@@ -189,24 +195,29 @@ export function useSpeakerLocalMeeting({
     const fn = apiRef.current
     const mid = meetingIdRef.current
     if (!fn || !mid) return
+    const seq = ++requestSeqRef.current
     const updated = await fn<SpeakerLocalMeetingView>(
       `/live/v2/meetings/${encodeURIComponent(mid)}/speaker-local/label`,
       { method: 'POST', body: { action: 'undo' } },
     )
-    if (meetingIdRef.current === mid) setView(updated)
+    if (meetingIdRef.current === mid && seq === requestSeqRef.current) setView(updated)
   }, [])
 
   const enrollVoiceprint = useCallback(async (payload: SpeakerEnrollPayload) => {
     const fn = apiRef.current
     const mid = meetingIdRef.current
-    if (!fn || !mid) return
-    await fn('/live/v2/speaker-local/profiles/enroll', {
-      method: 'POST',
-      body: payload,
-    })
+    if (!fn || !mid) return undefined
+    const res = await fn<{ profile_id?: string; display_name?: string }>(
+      '/live/v2/speaker-local/profiles/enroll',
+      {
+        method: 'POST',
+        body: payload,
+      },
+    )
     postNative({ action: 'wakeSpeakerLocal' })
     onNotify?.('已提交本机声纹提取，可在「设置 → 发言人识别」查看进度与管理')
     await refresh(true, true)
+    return res
   }, [onNotify, refresh])
 
   const namedExport = useCallback(async () => {

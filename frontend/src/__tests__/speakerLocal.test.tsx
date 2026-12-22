@@ -522,4 +522,151 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     await waitFor(() => expect(viewFetches).toBeGreaterThan(beforeConflict))
     expect(onNotify).toHaveBeenCalledWith('已过期')
   })
+
+  it('bounds SpeakerLocalBar to 8 default chips for 30 groups and supports direct top-bar rename & consent-gated enroll', async () => {
+    const groups = Array.from({ length: 30 }, (_, idx) => ({
+      group_id: `A_1_g${idx + 1}`,
+      group_number: idx + 1,
+      segment_count: 50 - idx,
+      label_display: `声音 ${idx + 1}`,
+      confirmed: false,
+      group_state_token: `tok-${idx + 1}`,
+    }))
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 2,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 1,
+      can_analyze: true,
+      analysis: { state: 'completed' },
+      groups,
+      segments: {
+        'seg-short': {
+          quality: 'speech',
+          group: 'A_1_g1',
+          group_number: 1,
+          state: 'anonymous',
+          voiced_ms: 2600,
+          can_enroll: true,
+        },
+        'seg-longest': {
+          quality: 'speech',
+          group: 'A_1_g1',
+          group_number: 1,
+          state: 'anonymous',
+          voiced_ms: 8200,
+          can_enroll: true,
+        },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const onFilterChange = vi.fn()
+    const onApplyLabel = vi.fn().mockResolvedValue(undefined)
+    const onEnrollVoiceprint = vi.fn().mockResolvedValue({ profile_id: 'prof-new-1', display_name: '合成周工' })
+    const onLoadOlder = vi.fn()
+
+    const { rerender } = render(
+      <SpeakerLocalBar
+        meetingId="m-30"
+        view={view}
+        profiles={[]}
+        loading={false}
+        modelsInstalled
+        isListening={false}
+        isImporting={false}
+        selectedFilter="all"
+        filteredVisibleCount={0}
+        hasMoreOlder
+        onLoadOlder={onLoadOlder}
+        onFilterChange={onFilterChange}
+        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+        onAnalyze={vi.fn().mockResolvedValue(undefined)}
+        onUndo={vi.fn().mockResolvedValue(undefined)}
+        onApplyLabel={onApplyLabel}
+        onEnrollVoiceprint={onEnrollVoiceprint}
+        onOpenSpeakerSettings={vi.fn()}
+        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+      />,
+    )
+
+    // Default collapsed: 声音 1..8 shown, 声音 9 hidden behind "更多 +22 个声音"
+    expect(screen.getByText('声音 1')).toBeVisible()
+    expect(screen.getByText('声音 8')).toBeVisible()
+    expect(screen.queryByText('声音 9')).toBeNull()
+    const moreBtn = screen.getByRole('button', { name: /更多 \+22 个声音/ })
+    expect(moreBtn).toBeVisible()
+
+    // Expand into bounded scrollable container
+    fireEvent.click(moreBtn)
+    expect(screen.getByText('声音 30')).toBeVisible()
+    expect(screen.getByTestId('speaker-filter-chips').className).toContain('max-h-[112px]')
+    expect(screen.getByTestId('speaker-filter-chips').className).toContain('overflow-y-auto')
+
+    // Selecting group 1 displays contextual action strip for direct rename & enroll + paginated older hint
+    rerender(
+      <SpeakerLocalBar
+        meetingId="m-30"
+        view={view}
+        profiles={[]}
+        loading={false}
+        modelsInstalled
+        isListening={false}
+        isImporting={false}
+        selectedFilter="group:A_1_g1"
+        filteredVisibleCount={0}
+        hasMoreOlder
+        onLoadOlder={onLoadOlder}
+        onFilterChange={onFilterChange}
+        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+        onAnalyze={vi.fn().mockResolvedValue(undefined)}
+        onUndo={vi.fn().mockResolvedValue(undefined)}
+        onApplyLabel={onApplyLabel}
+        onEnrollVoiceprint={onEnrollVoiceprint}
+        onOpenSpeakerSettings={vi.fn()}
+        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+      />,
+    )
+    expect(screen.getByText(/已筛选「声音 1」/)).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: /加载更早发言/ }))
+    expect(onLoadOlder).toHaveBeenCalledTimes(1)
+
+    // Direct rename from top bar sends expected_group_token
+    fireEvent.click(screen.getByRole('button', { name: '命名此声音' }))
+    fireEvent.change(screen.getByPlaceholderText(/输入发言人称呼/), { target: { value: '合成周工' } })
+    fireEvent.click(screen.getByRole('button', { name: '保存本组命名' }))
+    await waitFor(() =>
+      expect(onApplyLabel).toHaveBeenCalledWith(
+        expect.objectContaining({
+          action: 'name_group',
+          group_id: 'A_1_g1',
+          display_name: '合成周工',
+          expected_group_token: 'tok-1',
+        }),
+      ),
+    )
+
+    // Direct enroll picks longest clean segment ('seg-longest') and keeps alsoLabelOnEnroll default UNCHECKED
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    const enrollCheckboxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    expect(enrollCheckboxes[0].checked).toBe(false)
+    expect(enrollCheckboxes[1].checked).toBe(false)
+    const saveVpBtn = screen.getByRole('button', { name: '保存本机声纹' })
+    expect(saveVpBtn).toBeDisabled()
+    fireEvent.change(screen.getByPlaceholderText(/声纹档案称呼/), { target: { value: '合成周工' } })
+    fireEvent.click(enrollCheckboxes[0])
+    expect(saveVpBtn).not.toBeDisabled()
+    fireEvent.click(saveVpBtn)
+    await waitFor(() =>
+      expect(onEnrollVoiceprint).toHaveBeenCalledWith(
+        expect.objectContaining({
+          meeting_id: 'm-30',
+          segment_id: 'seg-longest',
+          display_name: '合成周工',
+          consent_confirmed: true,
+        }),
+      ),
+    )
+  })
 })

@@ -26,6 +26,7 @@ import {
   SpeakerSegmentBadge,
   SpeakerSegmentPopover,
   type SpeakerEnrollPayload,
+  type SpeakerEnrollResult,
   type SpeakerLabelPayload,
 } from './SpeakerSegmentControl'
 import type {
@@ -66,8 +67,11 @@ export interface TranscriptPaneProps {
   speakerLocalView?: SpeakerLocalMeetingView | null
   speakerProfiles?: SpeakerLocalProfile[]
   speakerModelsInstalled?: boolean
+  speakerFilterKey?: string
+  speakerFilterLabel?: string
+  onClearSpeakerFilter?: () => void
   onApplySpeakerLabel?: (payload: SpeakerLabelPayload) => Promise<void>
-  onEnrollVoiceprint?: (payload: SpeakerEnrollPayload) => Promise<void>
+  onEnrollVoiceprint?: (payload: SpeakerEnrollPayload) => Promise<SpeakerEnrollResult>
 }
 
 export function TranscriptPane({
@@ -98,6 +102,9 @@ export function TranscriptPane({
   speakerLocalView = null,
   speakerProfiles = [],
   speakerModelsInstalled = false,
+  speakerFilterKey = 'all',
+  speakerFilterLabel,
+  onClearSpeakerFilter,
   onApplySpeakerLabel,
   onEnrollVoiceprint,
 }: TranscriptPaneProps) {
@@ -158,14 +165,22 @@ export function TranscriptPane({
     : ''
   const focusKey = focusedSegmentId ? `${focusedSegmentId}:${focusRequestSeq}` : null
 
+  // Scroll to top cleanly whenever the user switches to a specific speaker filter
+  useEffect(() => {
+    if (!speakerFilterKey || speakerFilterKey === 'all') return
+    if (scrollerRef.current) {
+      scrollerRef.current.scrollTop = 0
+    }
+  }, [speakerFilterKey])
+
   // Auto-scroll when following latest
   useEffect(() => {
-    if (!followLatest || showingOlderPage || focusedSegmentId) return
+    if (!followLatest || showingOlderPage || focusedSegmentId || speakerFilterKey !== 'all') return
     const el = scrollerRef.current
     if (el) {
       el.scrollTop = el.scrollHeight
     }
-  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId])
+  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, speakerFilterKey])
 
   // Scroll to located segment ONCE per focus request — never yank back on live transcript updates
   useEffect(() => {
@@ -360,18 +375,54 @@ export function TranscriptPane({
         className="flex-1 min-h-0 overflow-y-auto vera-scroll px-5 pt-4 pb-28 space-y-3"
       >
         {segments.length === 0 ? (
-          <div className="py-16 text-center space-y-2">
-            <p className="text-[14px] font-medium text-[var(--text)]">还没有发言记录</p>
-            <p className="text-[13px] text-[var(--muted)]">
-              {isEnded
-                ? '本场会议未记录到转写发言。'
-                : meeting.input_kind === 'audio_file'
-                  ? isImporting
-                    ? '正在识别音频，转写结果会逐段出现在这里。'
-                    : '暂未识别到转写发言，可在上方选择音频导入或在下方手动补充。'
-                  : '点击上方「开始收听」采集会议声音，或在下方直接补充讨论内容。'}
-            </p>
-          </div>
+          speakerFilterLabel ? (
+            <div className="py-14 text-center space-y-3">
+              <p className="text-[14px] font-medium text-[var(--text)]">
+                {hasMoreOlder
+                  ? `当前已加载的发言中暂未包含「${speakerFilterLabel}」的片段`
+                  : `本场暂未匹配到「${speakerFilterLabel}」的发言`}
+              </p>
+              <p className="text-[12.5px] text-[var(--muted)]">
+                {hasMoreOlder
+                  ? '该发言人的原话可能出现在会议更早时段，可继续加载更早发言查看。'
+                  : '可切回全部发言查看完整会议转写。'}
+              </p>
+              <div className="flex items-center justify-center gap-2 pt-1">
+                {hasMoreOlder && (
+                  <button
+                    type="button"
+                    disabled={loadingOlder}
+                    onClick={onLoadOlder}
+                    className="mac-btn-primary !h-[30px] !px-3.5 text-[12px]"
+                  >
+                    {loadingOlder ? '正在加载更早发言…' : '加载更早发言'}
+                  </button>
+                )}
+                {onClearSpeakerFilter && (
+                  <button
+                    type="button"
+                    onClick={onClearSpeakerFilter}
+                    className="mac-btn-secondary !h-[30px] !px-3.5 text-[12px]"
+                  >
+                    显示全部发言
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="py-16 text-center space-y-2">
+              <p className="text-[14px] font-medium text-[var(--text)]">还没有发言记录</p>
+              <p className="text-[13px] text-[var(--muted)]">
+                {isEnded
+                  ? '本场会议未记录到转写发言。'
+                  : meeting.input_kind === 'audio_file'
+                    ? isImporting
+                      ? '正在识别音频，转写结果会逐段出现在这里。'
+                      : '暂未识别到转写发言，可在上方选择音频导入或在下方手动补充。'
+                    : '点击上方「开始收听」采集会议声音，或在下方直接补充讨论内容。'}
+              </p>
+            </div>
+          )
         ) : (
           segments.map((seg, idx) => {
             const segId = seg.segment_id || seg.id || `seg-${idx}`

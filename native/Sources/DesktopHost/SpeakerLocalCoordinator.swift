@@ -977,7 +977,6 @@ actor SpeakerLocalCoordinator {
                     "model_dir": modelDir,
                     "audio_path": audioURL.path,
                     "segments": segs,
-                    "cluster_threshold": 0.68,
                 ], timeoutSeconds: timeoutSeconds, trackBox: activeWorkerBox)
                 guard let outSegs = workerOut["segments"] as? [[String: Any]], outSegs.count == segs.count else {
                     throw WorkerInvocationError.workerFailed(exitCode: 0, errorCode: "incomplete_output")

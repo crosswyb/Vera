@@ -786,7 +786,7 @@ private final class OnlineCosineClusterer {
     private let threshold: Double
     private(set) var clusters: [Cluster] = []
 
-    init(threshold: Double = 0.68) {
+    init(threshold: Double = 0.56) {
         self.threshold = threshold
     }
 
@@ -825,6 +825,255 @@ private final class OnlineCosineClusterer {
             }
         }
         return bestScore >= threshold ? bestGID : nil
+    }
+}
+
+/// Offline exact average-linkage AHC speaker clusterer for full-meeting analysis (build 84).
+/// - Uses exact mean pairwise cosine similarity `dot(sum_A, sum_B) / (|A| * |B|)` to avoid
+///   centroid-linkage snowball collapse while handling real conference-room acoustic variance.
+/// - For large meetings (`N >= 12`), absorbs high-confidence singletons into nearest multi-segment
+///   clusters (with margin check) and prunes ambiguous/mixed-speaker singletons to `unresolved`
+///   instead of exploding into dozens of 1-utterance noise groups.
+private final class OfflineSpeakerClusterer {
+    struct InputItem {
+        let origIndex: Int
+        let embedding: [Float]
+        let voicedMS: Int
+    }
+
+    private let threshold: Double
+    private let absorbThreshold: Double
+    private let absorbMargin: Double
+    private let distinctGuestMaxSim: Double
+    private let distinctGuestMinVoicedMS: Int
+    private let maxDistinctSingletonGuests: Int
+
+    init(
+        threshold: Double = 0.42,
+        absorbThreshold: Double = 0.48,
+        absorbMargin: Double = 0.04,
+        distinctGuestMaxSim: Double = 0.30,
+        distinctGuestMinVoicedMS: Int = 3_000,
+        maxDistinctSingletonGuests: Int = 5
+    ) {
+        self.threshold = threshold
+        self.absorbThreshold = absorbThreshold
+        self.absorbMargin = absorbMargin
+        self.distinctGuestMaxSim = distinctGuestMaxSim
+        self.distinctGuestMinVoicedMS = distinctGuestMinVoicedMS
+        self.maxDistinctSingletonGuests = maxDistinctSingletonGuests
+    }
+
+    private static func unitNormalized(_ v: [Float]) -> [Double] {
+        var sq = 0.0
+        for x in v {
+            let d = Double(x)
+            sq += d * d
+        }
+        let norm = sqrt(sq)
+        if norm <= 1e-12 {
+            return [Double](repeating: 0.0, count: v.count)
+        }
+        let inv = 1.0 / norm
+        return v.map { Double($0) * inv }
+    }
+
+    private static func dotProduct(_ a: [Double], _ b: [Double]) -> Double {
+        let n = min(a.count, b.count)
+        var s = 0.0
+        for i in 0..<n { s += a[i] * b[i] }
+        return s
+    }
+
+    private static func l2Normalize(_ v: [Double]) -> [Double] {
+        var sq = 0.0
+        for x in v { sq += x * x }
+        let norm = sqrt(sq)
+        if norm <= 1e-12 { return v }
+        let inv = 1.0 / norm
+        return v.map { $0 * inv }
+    }
+
+    /// Returns `[origIndex: groupID]` sorted descending by cluster size (`g1` = primary speaker).
+    /// Items pruned as noisy/mixed singletons are omitted (caller marks them `unresolved`).
+    func cluster(_ items: [InputItem]) -> [Int: String] {
+        guard !items.isEmpty else { return [:] }
+        if items.count == 1 {
+            return [items[0].origIndex: "g1"]
+        }
+
+        let unitVecs = items.map { Self.unitNormalized($0.embedding) }
+        let dim = unitVecs[0].count
+
+        // Initialize base clusters; for very large meetings (> 1,500 embedded segments),
+        // pre-compress tight pairs (>= 0.78) so exact average-linkage AHC stays < 300 ms.
+        var members: [[Int]] = []
+        var sums: [[Double]] = []
+        var sizes: [Int] = []
+
+        if items.count > 1_500 {
+            var microCentroids: [[Double]] = []
+            for idx in 0..<items.count {
+                let u = unitVecs[idx]
+                var bestM: Int?
+                var bestS = 0.78
+                for m in 0..<microCentroids.count {
+                    let s = Self.dotProduct(microCentroids[m], u)
+                    if s >= bestS {
+                        bestS = s
+                        bestM = m
+                    }
+                }
+                if let m = bestM {
+                    members[m].append(idx)
+                    sizes[m] += 1
+                    for d in 0..<dim { sums[m][d] += u[d] }
+                    microCentroids[m] = Self.l2Normalize(sums[m])
+                } else {
+                    members.append([idx])
+                    sums.append(u)
+                    sizes.append(1)
+                    microCentroids.append(u)
+                }
+            }
+        } else {
+            members.reserveCapacity(items.count)
+            sums.reserveCapacity(items.count)
+            sizes.reserveCapacity(items.count)
+            for idx in 0..<items.count {
+                members.append([idx])
+                sums.append(unitVecs[idx])
+                sizes.append(1)
+            }
+        }
+
+        let mCount = members.count
+        var sumDot = [Double](repeating: 0.0, count: mCount * mCount)
+        for i in 0..<mCount {
+            let si = sums[i]
+            sumDot[i * mCount + i] = Self.dotProduct(si, si)
+            if i + 1 < mCount {
+                for j in (i + 1)..<mCount {
+                    let val = Self.dotProduct(si, sums[j])
+                    sumDot[i * mCount + j] = val
+                    sumDot[j * mCount + i] = val
+                }
+            }
+        }
+
+        var active = Array(0..<mCount)
+        while active.count > 1 {
+            var bestSim = -2.0
+            var bestAI = 0
+            var bestBI = 1
+            let activeCount = active.count
+            for ai in 0..<(activeCount - 1) {
+                let a = active[ai]
+                let rowBase = a * mCount
+                let sa = Double(sizes[a])
+                for bi in (ai + 1)..<activeCount {
+                    let b = active[bi]
+                    let avgSim = sumDot[rowBase + b] / (sa * Double(sizes[b]))
+                    if avgSim > bestSim {
+                        bestSim = avgSim
+                        bestAI = ai
+                        bestBI = bi
+                    }
+                }
+            }
+            if bestSim < threshold {
+                break
+            }
+            let a = active[bestAI]
+            let b = active[bestBI]
+            sizes[a] += sizes[b]
+            members[a].append(contentsOf: members[b])
+            for d in 0..<dim { sums[a][d] += sums[b][d] }
+            let rowA = a * mCount
+            let rowB = b * mCount
+            for c in active where c != a && c != b {
+                let updated = sumDot[rowA + c] + sumDot[rowB + c]
+                sumDot[rowA + c] = updated
+                sumDot[c * mCount + a] = updated
+            }
+            active.remove(at: bestBI)
+        }
+
+        // Smart singleton handling for non-trivial meetings (N >= 12).
+        // Short meetings (N < 12) keep all clusters verbatim so single-utterance speakers stay intact.
+        var finalClusters: [[Int]] = []
+        if items.count >= 12 {
+            let multi = active.filter { sizes[$0] >= 2 }
+            let singles = active.filter { sizes[$0] == 1 }
+            if !multi.isEmpty && !singles.isEmpty {
+                let multiCentroids = multi.map { Self.l2Normalize(sums[$0]) }
+                var absorbed: [Int: [Int]] = [:]
+                var distinctGuests: [(clusterIdx: Int, voicedMS: Int)] = []
+
+                for s in singles {
+                    let itemIdx = members[s][0]
+                    let sVec = unitVecs[itemIdx]
+                    var bestPos = 0
+                    var bestSim = -2.0
+                    var secondSim = -2.0
+                    for pos in 0..<multiCentroids.count {
+                        let sim = Self.dotProduct(sVec, multiCentroids[pos])
+                        if sim > bestSim {
+                            secondSim = bestSim
+                            bestSim = sim
+                            bestPos = pos
+                        } else if sim > secondSim {
+                            secondSim = sim
+                        }
+                    }
+                    let marginOK = (multiCentroids.count == 1) || ((bestSim - secondSim) >= absorbMargin)
+                    if bestSim >= absorbThreshold && marginOK {
+                        let targetCluster = multi[bestPos]
+                        absorbed[targetCluster, default: []].append(itemIdx)
+                    } else if bestSim < distinctGuestMaxSim && items[itemIdx].voicedMS >= distinctGuestMinVoicedMS {
+                        distinctGuests.append((s, items[itemIdx].voicedMS))
+                    }
+                    // Otherwise ambiguous/noisy/mixed singleton -> omitted (marked unresolved).
+                }
+
+                for m in multi {
+                    var combined = members[m]
+                    if let extra = absorbed[m] {
+                        combined.append(contentsOf: extra)
+                    }
+                    finalClusters.append(combined)
+                }
+                distinctGuests.sort {
+                    if $0.voicedMS != $1.voicedMS { return $0.voicedMS > $1.voicedMS }
+                    return members[$0.clusterIdx][0] < members[$1.clusterIdx][0]
+                }
+                for guest in distinctGuests.prefix(maxDistinctSingletonGuests) {
+                    finalClusters.append(members[guest.clusterIdx])
+                }
+            } else {
+                finalClusters = active.map { members[$0] }
+            }
+        } else {
+            finalClusters = active.map { members[$0] }
+        }
+
+        // Sort deterministically: largest speaker count first, tie-break by earliest segment index.
+        finalClusters.sort { a, b in
+            if a.count != b.count { return a.count > b.count }
+            let minA = a.map { items[$0].origIndex }.min() ?? Int.max
+            let minB = b.map { items[$0].origIndex }.min() ?? Int.max
+            return minA < minB
+        }
+
+        var assignments: [Int: String] = [:]
+        assignments.reserveCapacity(items.count)
+        for (idx, clusterMembers) in finalClusters.enumerated() {
+            let gid = "g\(idx + 1)"
+            for itemIdx in clusterMembers {
+                assignments[items[itemIdx].origIndex] = gid
+            }
+        }
+        return assignments
     }
 }
 
@@ -959,10 +1208,9 @@ private func handleAnalyzeFile(_ data: Data) throws {
         return (sm, elapsed)
     }
 
-    // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments.
+    // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments + offline AHC clustering.
     let p2Start = DispatchTime.now().uptimeNanoseconds
     let embedder = try Community1Embedder(modelDir: modelDir)
-    let clusterer = OnlineCosineClusterer(threshold: req.cluster_threshold ?? 0.68)
     let reader = try SequentialAudioWindowReader(url: audioURL)
 
     struct PendingSeg {
@@ -972,7 +1220,6 @@ private func handleAnalyzeFile(_ data: Data) throws {
         let voicedMS: Int
         let embedding: [Float]?
         let dominantSlot: Int?
-        var assignedGroup: String?
     }
 
     let sortedIndices = req.segments.indices.sorted {
@@ -983,39 +1230,48 @@ private func handleAnalyzeFile(_ data: Data) throws {
     }
 
     var working = [PendingSeg?](repeating: nil, count: req.segments.count)
-    var slotToGroupVotes: [Int: [String: Int]] = [:]
+    var clusterInputs: [OfflineSpeakerClusterer.InputItem] = []
+    clusterInputs.reserveCapacity(req.segments.count)
 
     for origIdx in sortedIndices {
         let seg = req.segments[origIdx]
         guard seg.end_ms > seg.start_ms, seg.start_ms >= 0 else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, assignedGroup: nil)
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil)
             continue
         }
         let (overlapFrac, dominantSlot) = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: seg.start_ms, endMS: seg.end_ms)
         if overlapFrac >= 0.35 {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil)
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: dominantSlot)
             continue
         }
         let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
         guard !samples.isEmpty else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, assignedGroup: nil)
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil)
             continue
         }
         let slice = samples[samples.startIndex..<samples.endIndex]
         let voiced = activeVoicedMS(slice)
         if voiced >= 1_500 {
             let vec = try embedder.extract(samples16k: slice)
-            let gid = clusterer.assign(vec)
-            if let slot = dominantSlot {
-                slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
-            }
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "speech", voicedMS: voiced, embedding: vec, dominantSlot: dominantSlot, assignedGroup: gid)
+            clusterInputs.append(OfflineSpeakerClusterer.InputItem(origIndex: origIdx, embedding: vec, voicedMS: voiced))
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "speech", voicedMS: voiced, embedding: vec, dominantSlot: dominantSlot)
         } else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "short", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot, assignedGroup: nil)
+            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "short", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot)
         }
     }
 
-    // Re-align clustered embeddings against final centroids & map short segments via dominant LS-EEND slot.
+    let clusterer = OfflineSpeakerClusterer(threshold: req.cluster_threshold ?? 0.42)
+    let assignedByOrigIndex = clusterer.cluster(clusterInputs)
+
+    // Vote LS-EEND slot -> final AHC group ID so short (< 1.5s) utterances align cleanly.
+    var slotToGroupVotes: [Int: [String: Int]] = [:]
+    for itemOpt in working {
+        guard let item = itemOpt,
+              item.quality == "speech",
+              let gid = assignedByOrigIndex[item.origIndex],
+              let slot = item.dominantSlot else { continue }
+        slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
+    }
     var slotMajorityGroup: [Int: String] = [:]
     for (slot, votes) in slotToGroupVotes {
         if let top = votes.max(by: { $0.value < $1.value })?.key {
@@ -1028,14 +1284,24 @@ private func handleAnalyzeFile(_ data: Data) throws {
     for itemOpt in working {
         guard let item = itemOpt else { continue }
         if item.quality == "speech", let vec = item.embedding {
-            let finalGroup = clusterer.bestExistingGroup(vec) ?? item.assignedGroup
-            results.append(SegmentResultOutput(
-                segment_id: item.input.segment_id,
-                quality: "speech",
-                group: finalGroup,
-                voiced_ms: item.voicedMS,
-                embedding: vec
-            ))
+            if let finalGroup = assignedByOrigIndex[item.origIndex] {
+                results.append(SegmentResultOutput(
+                    segment_id: item.input.segment_id,
+                    quality: "speech",
+                    group: finalGroup,
+                    voiced_ms: item.voicedMS,
+                    embedding: vec
+                ))
+            } else {
+                // Ambiguous/mixed-speaker singleton pruned to unresolved rather than creating a noise group.
+                results.append(SegmentResultOutput(
+                    segment_id: item.input.segment_id,
+                    quality: "unresolved",
+                    group: nil,
+                    voiced_ms: item.voicedMS,
+                    embedding: nil
+                ))
+            }
         } else if item.quality == "short" {
             if let slot = item.dominantSlot, let gid = slotMajorityGroup[slot] {
                 results.append(SegmentResultOutput(
@@ -1363,7 +1629,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
     let lseend = try ProductionLSEEND(modelDir: modelDir)
     let embedder = try Community1Embedder(modelDir: modelDir)
     let state = LiveAudioState(lseend: lseend, authorizedStartFrame: cfg.authorized_start_frame)
-    let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.68)
+    let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.56)
     var slotToGroupVotes: [Int: [String: Int]] = [:]
 
     let listenFD = try SpeakerLiveSocket.listen(path: cfg.capture_socket)

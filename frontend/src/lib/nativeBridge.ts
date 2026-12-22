@@ -176,6 +176,7 @@ export function downloadMarkdownFile(filename: string, content: string): void {
 export interface MarkdownExportReceipt {
   status: 'saved' | 'cancelled' | 'failed' | 'browser_download'
   meetingId?: string
+  filename?: string
   error?: string
 }
 
@@ -211,12 +212,14 @@ export function saveMarkdownFileWithReceipt(
         requestId?: string
         meetingId?: string
         status?: 'saved' | 'cancelled' | 'failed'
+        filename?: string
         error?: string
       }>).detail
       if (!detail || detail.requestId !== requestId) return
       finish({
         status: detail.status ?? 'failed',
         meetingId: detail.meetingId ?? meetingId,
+        filename: detail.filename,
         error: detail.error,
       })
     }

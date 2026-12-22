@@ -1012,6 +1012,124 @@ class SpeakerLocalTest(unittest.TestCase):
         seen_ids = {r["sample_id"] for r in p_r1} | {r["sample_id"] for r in p_r2}
         self.assertEqual(len(seen_ids), 25)
 
+    def test_merged_audio_fallback_and_count_descending_group_order(self):
+        """Archived single-epoch merged_audio fallback (when raw .caf tracks were cleaned),
+        safety refusals on multi-epoch/alignment_warning, count-descending group numbering,
+        and structured speaker_state_conflict code on CAS 409.
+        """
+        self._enable_feature(auto_enable=True)
+        mid = self._create_meeting_with_segments(
+            title="合成归档合轨测试会",
+            input_kind="live",
+            ended=True,
+            create_audio_file=False,
+            segments=[
+                ("s1", 0, 4000, "少量发言人第一句"),
+                ("s2", 4500, 9000, "主讲人第一句"),
+                ("s3", 9500, 14000, "主讲人第二句"),
+                ("s4", 14500, 19000, "主讲人第三句"),
+            ],
+        )
+        # Simulate post-archive state: original .caf deleted, merged_audio saved & single-epoch aligned.
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            rel_dir = m["directory"]
+            merged_rel = f"{rel_dir}/01-完整会议音频.m4a"
+            (self.output_root / merged_rel).write_bytes(b"synthetic-merged-m4a-bytes")
+            m["recordings"] = [
+                {
+                    "id": "ep1:microphone",
+                    "epoch": "ep1",
+                    "source": "microphone",
+                    "state": "partial",
+                    "path": f"{rel_dir}/01-原始音频-microphone-ep1.caf",
+                    "duration_ms": 20_000,
+                }
+            ]
+            m["merged_audio"] = {
+                "state": "saved",
+                "path": merged_rel,
+                "duration_ms": 20_000,
+                "epoch_count": 1,
+                "alignment_warning": False,
+                "source_ids": ["ep1:microphone", "ep1:system"],
+            }
+            self.wb.store._put(db, "wb_meeting", mid, m)
+
+        # 1. Trigger, claim, and complete analysis using merged_audio fallback!
+        tr = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+        self.assertEqual(tr.status_code, 200, tr.get_data(as_text=True))
+        job_id = tr.get_json()["analysis"]["job_id"]
+
+        cl = self.client.post(f"/internal/live/v2/speaker-local/analyze/{job_id}/claim", headers=self._native_headers(), json={})
+        self.assertEqual(cl.status_code, 200, cl.get_data(as_text=True))
+        claim = cl.get_json()
+        self.assertEqual(len(claim["tracks"]), 1)
+        self.assertEqual(claim["tracks"][0]["source"], "merged")
+        self.assertTrue(claim["tracks"][0]["audio_path"].endswith("01-完整会议音频.m4a"))
+
+        # Complete with g_small having 1 seg (first in transcript) and g_big having 3 segs -> g_big MUST be 声音 1!
+        comp = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/complete",
+            headers=self._native_headers(),
+            json={
+                "ok": True,
+                "claim_token": claim["claim_token"],
+                "segments": [
+                    {"segment_id": "s1", "epoch": "ep1", "source": "merged", "quality": "speech", "group": "g2", "voiced_ms": 3500},
+                    {"segment_id": "s2", "epoch": "ep1", "source": "merged", "quality": "speech", "group": "g1", "voiced_ms": 4000},
+                    {"segment_id": "s3", "epoch": "ep1", "source": "merged", "quality": "speech", "group": "g1", "voiced_ms": 4000},
+                    {"segment_id": "s4", "epoch": "ep1", "source": "merged", "quality": "speech", "group": "g1", "voiced_ms": 4000},
+                ],
+                "group_suggestions": {},
+            },
+        )
+        self.assertEqual(comp.status_code, 200, comp.get_data(as_text=True))
+
+        view = self.client.get(f"/live/v2/meetings/{mid}/speaker-local", headers=self._owner_headers()).get_json()
+        self.assertEqual(len(view["groups"]), 2)
+        # Count-descending: 3-segment group MUST be first ("声音 1", group_number=1), 1-segment group second ("声音 2")
+        self.assertEqual(view["groups"][0]["segment_count"], 3)
+        self.assertEqual(view["groups"][0]["group_number"], 1)
+        self.assertEqual(view["groups"][0]["label_display"], "声音 1")
+        self.assertEqual(view["groups"][1]["segment_count"], 1)
+        self.assertEqual(view["groups"][1]["group_number"], 2)
+        self.assertEqual(view["groups"][1]["label_display"], "声音 2")
+        self.assertTrue(view["segments"]["s2"]["can_enroll"])
+
+        # 2. Enrolling voiceprint also resolves merged_audio seamlessly.
+        enr = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={"meeting_id": mid, "segment_id": "s2", "display_name": "合成合轨主讲", "expiry_days": 180, "consent_confirmed": True},
+        )
+        self.assertEqual(enr.status_code, 201, enr.get_data(as_text=True))
+        pend = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertTrue(pend["enrollments"][0]["audio_path"].endswith("01-完整会议音频.m4a"))
+
+        # 3. CAS 409 returns structured code="speaker_state_conflict".
+        bad_cas = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={
+                "action": "name_group",
+                "group_id": view["groups"][0]["group_id"],
+                "display_name": "合成冲突测试",
+                "expected_group_token": "stale-token-000000000000",
+            },
+        )
+        self.assertEqual(bad_cas.status_code, 409)
+        self.assertEqual(bad_cas.get_json().get("code"), "speaker_state_conflict")
+
+        # 4. Unsafe merged_audio (alignment_warning=True or epoch_count=2) MUST be refused cleanly!
+        for mut in ({"alignment_warning": True}, {"epoch_count": 2, "alignment_warning": False}):
+            with self.wb.store.transaction() as db:
+                m = self.wb.store._get(db, "wb_meeting", mid)
+                m["merged_audio"].update(mut)
+                self.wb.store._put(db, "wb_meeting", mid, m)
+            bad_tr = self.client.post(f"/live/v2/meetings/{mid}/speaker-local/analyze", headers=self._owner_headers(), json={})
+            self.assertEqual(bad_tr.status_code, 409, f"Expected 409 for {mut}: {bad_tr.get_data(as_text=True)}")
+
 
 if __name__ == "__main__":
     unittest.main()

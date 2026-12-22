@@ -209,6 +209,129 @@ proc.stdin.write(b'{"cmd":"stop"}\n')
 proc.stdin.flush()
 cli.close()
 proc.wait(timeout=10)
+
+# 4C. Realistic room-perturbed multi-speaker clustering gate (varying sentences, speech rates,
+#     gain/distance attenuation, mild additive room noise, plus 2 simulated mixed-turn utterances).
+#     Verifies OfflineSpeakerClusterer neither over-fragments into singletons nor collapses speakers.
+print("  running 4C realistic room-perturbed multi-speaker clustering gate...")
+import random
+rng = random.Random(20261222)
+voices = [
+    ("Tingting (中文（中国大陆）)", [
+        ("今天重点复盘第一季度核心交付进度和风险清单，请各位逐条确认。", 165, 1.00),
+        ("我们把离线声纹聚类的准确率指标再核对一遍，确保真实会议室稳定。", 195, 0.72),
+        ("下午三点前把发布检查清单同步到项目空间，大家各自复核签字。", 220, 0.48),
+        ("如果出现多人同时插话，系统应当保持匿名提示而不要误写成实名。", 180, 0.85),
+        ("另外关于历史归档合轨音频的回退读取，今天也要补齐自动化用例。", 205, 0.60),
+        ("好的，那就按这个节奏推进，明天上午十点再过一次最终验收结果。", 175, 0.92),
+    ]),
+    ("Eddy (中文（中国大陆）)", [
+        ("收到，客户端长录音流式压测的内存峰值和延迟指标都已经全部达标。", 170, 0.95),
+        ("单句柄顺序读取加上百毫秒预滚寻址后，跨边界切片余弦相似度达到一。", 200, 0.65),
+        ("平均链层次聚类在真实远近麦距波动下不会雪崩合并，也不会裂出碎片。", 220, 0.42),
+        ("我这边已经把顶部筛选条的折叠上限和内联命名建档入口一起补齐了。", 185, 0.80),
+        ("跨页筛选空状态现在会直接提示加载更早发言，不会再误报没有发言记录。", 210, 0.55),
+        ("所有单元与集成门禁跑完之后，我会把实测数据和构建版本号一并汇报。", 175, 0.90),
+    ]),
+    ("Grandpa (中文（中国大陆）)", [
+        ("好的，周三之前我会把上线检查项、隐私扫描和回滚预案全部复核完毕。", 160, 0.95),
+        ("请务必确保任何真实会议标题和正文都不会出现在测试样例或提交记录里。", 190, 0.68),
+        ("单样本物理擦除和加密声纹库钥匙串隔离语义在升级后要保持百分百兼容。", 215, 0.45),
+        ("实名阅读稿导出要等原生保存面板真正落盘后再给出已保存的实际文件名提示。", 180, 0.82),
+        ("如果原始分轨文件已经归档清理，单轮对齐的完整会议音频可以安全回退读取。", 200, 0.58),
+        ("没问题，大家各自收尾后通知我一起看最终的真机明暗双主题验收截图。", 170, 0.88),
+    ]),
+]
+
+pert_wav = os.path.join(tmp, "perturbed.wav")
+pert_m4a = os.path.join(tmp, "perturbed.m4a")
+pert_segs = []
+clip_pcm = []
+for v_idx, (voice_name, utts) in enumerate(voices):
+    for u_idx, (text, rate, gain) in enumerate(utts):
+        aiff_p = os.path.join(tmp, f"p_{v_idx}_{u_idx}.aiff")
+        wav_p = os.path.join(tmp, f"p_{v_idx}_{u_idx}.wav")
+        subprocess.run(["say", "-v", voice_name, "-r", str(rate), text, "-o", aiff_p], check=True)
+        subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@16000", "-c", "1", aiff_p, wav_p], check=True)
+        with wave.open(wav_p, "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+        samples = struct.unpack(f"<{len(raw)//2}h", raw)
+        # Apply mic-distance gain attenuation + mild room noise floor (~-38 dB)
+        perturbed = []
+        for s in samples:
+            noise = rng.gauss(0.0, 220.0)
+            val = int(max(-32767, min(32767, s * gain + noise)))
+            perturbed.append(val)
+        pcm_bytes = struct.pack(f"<{len(perturbed)}h", *perturbed)
+        dur = int(round(len(perturbed) * 1000.0 / 16000.0))
+        clip_pcm.append((v_idx, pcm_bytes, dur))
+
+# Interleave across speakers + add 2 simulated mixed-speaker turn segments (50% spk0 + 50% spk1)
+ordered_clips = []
+for u_idx in range(6):
+    for v_idx in range(3):
+        ordered_clips.append(clip_pcm[v_idx * 6 + u_idx])
+# Create 2 mixed-turn segments (concatenating half of spk0 + half of spk1, and spk1 + spk2)
+def half_bytes(b, first=True):
+    half = (len(b) // 4) * 2
+    return b[:half] if first else b[half:]
+mix1 = half_bytes(clip_pcm[0][1], True) + half_bytes(clip_pcm[6][1], False)
+mix2 = half_bytes(clip_pcm[7][1], True) + half_bytes(clip_pcm[12][1], False)
+ordered_clips.append((-1, mix1, int(round((len(mix1) // 2) * 1000.0 / 16000.0))))
+ordered_clips.append((-1, mix2, int(round((len(mix2) // 2) * 1000.0 / 16000.0))))
+
+cursor_ms = 500
+sil_400 = b"\x00\x00" * 6400
+with wave.open(pert_wav, "wb") as out_w:
+    out_w.setnchannels(1)
+    out_w.setsampwidth(2)
+    out_w.setframerate(16000)
+    out_w.writeframes(b"\x00\x00" * 8000)
+    for idx, (truth_spk, pcm_b, dur_ms) in enumerate(ordered_clips):
+        out_w.writeframes(pcm_b)
+        out_w.writeframes(sil_400)
+        pert_segs.append({
+            "segment_id": f"pert:s{idx+1}",
+            "start_ms": cursor_ms,
+            "end_ms": cursor_ms + dur_ms,
+            "truth_spk": truth_spk,
+        })
+        cursor_ms += dur_ms + 400
+
+subprocess.run(["afconvert", "-f", "m4af", "-d", "aac@48000", "-b", "64000", pert_wav, pert_m4a], check=True)
+pert_req = {
+    "mode": "analyze_file",
+    "model_dir": models_dir,
+    "audio_path": pert_m4a,
+    "segments": [{"segment_id": s["segment_id"], "start_ms": s["start_ms"], "end_ms": s["end_ms"]} for s in pert_segs],
+}
+p_proc = subprocess.run([worker, "--production-mode"], input=json.dumps(pert_req).encode(), capture_output=True, check=True)
+p_out = json.loads(p_proc.stdout.decode())
+assert p_out["ok"] is True, p_out
+by_id = {r["segment_id"]: r for r in p_out["segments"]}
+all_groups = {r["group"] for r in p_out["segments"] if r.get("group")}
+assert 3 <= len(all_groups) <= 5, f"Expected 3..5 clusters under room perturbation, got {len(all_groups)}: {all_groups}"
+# Verify >= 85% dominant-cluster consistency for each of the 3 real speakers and distinct dominant clusters
+dom_groups = set()
+correct = 0
+total_clean = 0
+for spk in (0, 1, 2):
+    counts = {}
+    for s in pert_segs:
+        if s["truth_spk"] != spk:
+            continue
+        total_clean += 1
+        g = by_id[s["segment_id"]].get("group")
+        if g:
+            counts[g] = counts.get(g, 0) + 1
+    assert counts, f"Speaker {spk} got no group"
+    top_g, top_c = max(counts.items(), key=lambda kv: kv[1])
+    dom_groups.add(top_g)
+    correct += top_c
+purity = correct / total_clean
+assert len(dom_groups) == 3, f"Speakers collapsed into fewer than 3 dominant clusters: {dom_groups}"
+assert purity >= 0.85, f"Room-perturbed speaker consistency {purity:.2%} < 85%"
+print(f"  4C room-perturbed clustering: PASS -> groups={len(all_groups)}, purity={purity:.1%} ({correct}/{total_clean})")
 PY
 
 echo "[5/5] Benchmarking 62-minute (600-seg) and 120-minute (900-seg) real-CoreML Release analysis..."
@@ -224,7 +347,6 @@ def run_bench(prefix: str, max_seconds: float, max_rss_mb: float):
         "model_dir": models_dir,
         "audio_path": meta["m4a"],
         "segments": [{"segment_id": s["segment_id"], "start_ms": s["start_ms"], "end_ms": s["end_ms"]} for s in meta["segments"]],
-        "cluster_threshold": 0.68,
     }
     req_path = os.path.join(tmp, f"{prefix}_req.json")
     with open(req_path, "w") as f:

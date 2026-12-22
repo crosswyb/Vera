@@ -185,7 +185,7 @@ class NativeSampleReceipt(Contract):
 class NativeAnalyzedSegment(Contract):
     segment_id: str = Field(min_length=1, max_length=240)
     epoch: str | None = Field(default=None, min_length=1, max_length=96)
-    source: Literal["microphone", "system", "file"]
+    source: Literal["microphone", "system", "file", "merged"]
     quality: Literal["speech", "overlap", "unresolved"]
     group: str | None = Field(default=None, pattern=GROUP_ID)
     voiced_ms: int = Field(default=0, ge=0, le=7_200_000)
@@ -653,6 +653,46 @@ class SpeakerLocalService:
     # MARK: - Audio Track Resolution & Matching Snapshots
 
     @staticmethod
+    def _merged_audio_fallback_track(
+        meeting: dict,
+        seg_epoch: str | None,
+        seg_source: str | None,
+        output_root: Path,
+    ) -> dict | None:
+        """Safe single-epoch fallback to `merged_audio` (01-完整会议音频.m4a) when original per-track
+        recordings were archived and cleaned from disk. Refuses multi-epoch or alignment-warning merges
+        to guarantee 0-based timeline alignment with segment audio_start_ms/audio_end_ms.
+        """
+        merged = meeting.get("merged_audio") or {}
+        if (
+            merged.get("state") != "saved"
+            or not merged.get("path")
+            or int(merged.get("epoch_count") or 0) != 1
+            or bool(merged.get("alignment_warning"))
+        ):
+            return None
+        if not seg_epoch or not seg_source:
+            return None
+        source_ids = merged.get("source_ids") or []
+        if f"{seg_epoch}:{seg_source}" not in source_ids:
+            return None
+        audio_file = (output_root / merged["path"]).resolve()
+        try:
+            audio_file.relative_to(output_root.resolve())
+        except ValueError:
+            return None
+        if not audio_file.is_file() or audio_file.stat().st_size <= 0:
+            return None
+        return {
+            "id": f"{seg_epoch}:merged",
+            "epoch": seg_epoch,
+            "source": "merged",
+            "state": "saved",
+            "path": merged["path"],
+            "duration_ms": int(merged.get("duration_ms") or 0),
+        }
+
+    @staticmethod
     def _saved_tracks(meeting: dict) -> list[dict]:
         tracks = []
         for rec in meeting.get("recordings", ()):
@@ -668,6 +708,22 @@ class SpeakerLocalService:
                     "path": imp["original_path"],
                     "duration_ms": imp.get("duration_ms") or 0,
                 })
+        if not tracks:
+            merged = meeting.get("merged_audio") or {}
+            if (
+                merged.get("state") == "saved"
+                and merged.get("path")
+                and int(merged.get("epoch_count") or 0) == 1
+                and not bool(merged.get("alignment_warning"))
+            ):
+                tracks.append({
+                    "id": "merged:merged",
+                    "epoch": "merged",
+                    "source": "merged",
+                    "state": "saved",
+                    "path": merged["path"],
+                    "duration_ms": int(merged.get("duration_ms") or 0),
+                })
         return tracks
 
     def _resolve_track_for_segment(self, meeting: dict, seg: dict, tracks: list[dict], output_root: Path) -> dict | None:
@@ -680,16 +736,15 @@ class SpeakerLocalService:
                 break
         if chosen is None and meeting.get("input_kind") == "audio_file" and seg_source == "file" and tracks:
             chosen = tracks[0]
-        if not chosen or not chosen.get("path"):
-            return None
-        audio_file = (output_root / chosen["path"]).resolve()
-        try:
-            audio_file.relative_to(output_root.resolve())
-        except ValueError:
-            return None
-        if not audio_file.is_file() or audio_file.stat().st_size <= 0:
-            return None
-        return chosen
+        if chosen and chosen.get("path"):
+            audio_file = (output_root / chosen["path"]).resolve()
+            try:
+                audio_file.relative_to(output_root.resolve())
+                if audio_file.is_file() and audio_file.stat().st_size > 0:
+                    return chosen
+            except ValueError:
+                pass
+        return self._merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
 
     def _resolve_segment_audio(self, meeting: dict, seg: dict) -> tuple[str, int, int]:
         start_ms = seg.get("audio_start_ms")
@@ -1167,20 +1222,25 @@ class SpeakerLocalService:
         legacy_groups = mstate.get("legacy_review_groups") or {}
         legacy_segs = mstate.get("legacy_review_segments") or {}
 
-        # Build group ordering & membership list in authoritative transcript order.
-        group_order: list[str] = []
+        # Build group membership list and number groups descending by segment count
+        # (tie-break by first appearance) so the primary speaker is always "声音 1".
+        first_seen: dict[str, int] = {}
         group_members: dict[str, list[str]] = {}
-        for seg in all_segs:
+        for idx_seg, seg in enumerate(all_segs):
             sid = seg["segment_id"]
             info = raw_segs.get(sid)
             override = seg_overrides.get(sid) or {}
             gid = override.get("manual_group") or (info.get("group") if info else None)
             if gid:
                 if gid not in group_members:
-                    group_order.append(gid)
+                    first_seen[gid] = idx_seg
                     group_members[gid] = []
                 group_members[gid].append(sid)
 
+        group_order = sorted(
+            group_members.keys(),
+            key=lambda gid: (-len(group_members[gid]), first_seen[gid]),
+        )
         group_index = {gid: idx + 1 for idx, gid in enumerate(group_order)}
 
         def _resolve_name(entry: dict | None) -> tuple[str | None, str | None, int]:
@@ -1698,11 +1758,12 @@ class SpeakerLocalService:
 
             def _require_group_token(gid: str, expected: str | None) -> dict:
                 gobj = groups_by_id.get(gid)
-                require(gobj is not None, "找不到目标声音组，请刷新后重试", 409)
+                require(gobj is not None, "找不到目标声音组，请刷新后重试", 409, code="speaker_state_conflict")
                 require(
                     expected is not None and hmac.compare_digest(gobj["group_state_token"], expected),
                     "发言人分组或档案刚更新，已刷新最新状态，请重新确认",
                     409,
+                    code="speaker_state_conflict",
                 )
                 return gobj
 
@@ -1729,6 +1790,7 @@ class SpeakerLocalService:
                     expected is not None and hmac.compare_digest(actual_tok, expected),
                     "该句发言人状态已更新，请刷新后重试",
                     409,
+                    code="speaker_state_conflict",
                 )
 
             # Validate tokens BEFORE taking undo snapshot or mutating.
@@ -1763,6 +1825,7 @@ class SpeakerLocalService:
                     and req.profile_id in eligible_pids,
                     "声纹建议已失效或已变更，请刷新后重试",
                     409,
+                    code="speaker_state_conflict",
                 )
                 prof = _get(db, PROFILE_KIND, req.profile_id)
                 require(

@@ -1537,72 +1537,100 @@ export function MeetingView(props: MeetingViewProps) {
                     canEnable={!isEnded && !isListeningThis && !isStartingThis}
                     onInspect={props.onInspectSegment} /></SpeakerViewFence>
                 )}
-              {speakerLocalContextOk && speakerLocal.view?.feature_enabled && (
-                <SpeakerLocalBar
-                  meetingId={meeting.id}
-                  view={speakerLocal.view}
-                  loading={speakerLocal.loading}
-                  modelsInstalled={speakerModelsInstalled}
-                  isListening={isListeningThis}
-                  isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
-                  selectedFilter={speakerLocal.filter}
-                  onFilterChange={speakerLocal.setFilter}
-                  onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
-                  onAnalyze={speakerLocal.triggerAnalyze}
-                  onUndo={speakerLocal.undoLabel}
-                  onApplyLabel={speakerLocal.applyLabel}
-                  onOpenSpeakerSettings={props.onOpenSpeakerSettings ?? props.onOpenSettings}
-                  onNamedExport={speakerLocal.namedExport}
-                  onNotify={props.onNotify}
-                />
-              )}
-              <div className="flex-1 min-h-0">
-                <TranscriptPane
-                  meeting={meeting}
-                  effectiveTheme={effectiveTheme}
-                  segments={
-                    speakerLocal.filter === 'all' || !speakerLocal.view?.enabled
-                      ? segments
-                      : segments.filter((seg) => {
-                          const sid = seg.segment_id
-                          if (!sid) return false
-                          const info = speakerLocal.view?.segments[sid]
-                          if (!info) return false
-                          if (speakerLocal.filter === 'overlap') return info.state === 'overlap'
-                          if (speakerLocal.filter.startsWith('group:')) {
-                            return info.group === speakerLocal.filter.slice(6)
+              {(() => {
+                const speakerFilterActive =
+                  speakerLocal.filter !== 'all' && Boolean(speakerLocal.view?.enabled)
+                const filteredTranscriptSegments = !speakerFilterActive
+                  ? segments
+                  : segments.filter((seg) => {
+                      const sid = seg.segment_id
+                      if (!sid) return false
+                      const info = speakerLocal.view?.segments[sid]
+                      if (!info) return false
+                      if (speakerLocal.filter === 'overlap') return info.state === 'overlap'
+                      if (speakerLocal.filter.startsWith('group:')) {
+                        return info.group === speakerLocal.filter.slice(6)
+                      }
+                      return true
+                    })
+                const speakerFilterLabel = !speakerFilterActive
+                  ? undefined
+                  : speakerLocal.filter === 'overlap'
+                    ? '多人同时发言'
+                    : speakerLocal.view?.groups.find(
+                        (g) => `group:${g.group_id}` === speakerLocal.filter,
+                      )?.label_display || '所选发言人'
+                return (
+                  <>
+                    {speakerLocalContextOk && speakerLocal.view?.feature_enabled && (
+                      <SpeakerLocalBar
+                        meetingId={meeting.id}
+                        view={speakerLocal.view}
+                        profiles={speakerLocal.profiles}
+                        loading={speakerLocal.loading}
+                        modelsInstalled={speakerModelsInstalled}
+                        isListening={isListeningThis}
+                        isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+                        selectedFilter={speakerLocal.filter}
+                        filteredVisibleCount={filteredTranscriptSegments.length}
+                        hasMoreOlder={hasMoreOlder}
+                        loadingOlder={loadingOlder}
+                        onLoadOlder={props.onLoadOlderSegments}
+                        onFilterChange={(nextFilter) => {
+                          speakerLocal.setFilter(nextFilter)
+                          if (nextFilter !== 'all' && followLatest) {
+                            props.onFollowLatestChange(false)
                           }
-                          return true
-                        })
-                  }
-                  questions={currentQuestions}
-                  evidenceContext={evidenceContext}
-                  isOwner={isOwner}
-                  searchQuery={searchQuery}
-                  hasMoreOlder={hasMoreOlder}
-                  showingOlderPage={showingOlderPage}
-                  loadingOlder={loadingOlder}
-                  followLatest={followLatest}
-                  focusedSegmentId={focusedSegmentId}
-                  focusRequestSeq={focusRequestSeq}
-                  selectedQuestionId={selectedQuestionId}
-                  isListening={isListeningThis}
-                  isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
-                  onFollowLatestChange={props.onFollowLatestChange}
-                  onClearFocusedSegment={props.onClearFocusedSegment}
-                  onLoadOlder={props.onLoadOlderSegments}
-                  onReturnToLatest={props.onReturnToLatestSegments}
-                  onInspectSegment={props.onInspectSegment}
-                  onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
-                  onAddUtterance={props.onAddUtterance}
-                  onOpenQuestionFromComposer={(prefill) => props.onOpenQuestionDialog(prefill)}
-                  speakerLocalView={speakerLocalContextOk ? speakerLocal.view : null}
-                  speakerProfiles={speakerLocal.profiles}
-                  speakerModelsInstalled={speakerModelsInstalled}
-                  onApplySpeakerLabel={speakerLocalContextOk ? speakerLocal.applyLabel : undefined}
-                  onEnrollVoiceprint={speakerLocalContextOk ? speakerLocal.enrollVoiceprint : undefined}
-                />
-              </div>
+                        }}
+                        onToggleMeetingEnabled={speakerLocal.toggleMeetingEnabled}
+                        onAnalyze={speakerLocal.triggerAnalyze}
+                        onUndo={speakerLocal.undoLabel}
+                        onApplyLabel={speakerLocal.applyLabel}
+                        onEnrollVoiceprint={speakerLocal.enrollVoiceprint}
+                        onOpenSpeakerSettings={props.onOpenSpeakerSettings ?? props.onOpenSettings}
+                        onNamedExport={speakerLocal.namedExport}
+                        onNotify={props.onNotify}
+                      />
+                    )}
+                    <div className="flex-1 min-h-0">
+                      <TranscriptPane
+                        meeting={meeting}
+                        effectiveTheme={effectiveTheme}
+                        segments={filteredTranscriptSegments}
+                        questions={currentQuestions}
+                        evidenceContext={evidenceContext}
+                        isOwner={isOwner}
+                        searchQuery={searchQuery}
+                        hasMoreOlder={hasMoreOlder}
+                        showingOlderPage={showingOlderPage}
+                        loadingOlder={loadingOlder}
+                        followLatest={followLatest}
+                        focusedSegmentId={focusedSegmentId}
+                        focusRequestSeq={focusRequestSeq}
+                        selectedQuestionId={selectedQuestionId}
+                        isListening={isListeningThis}
+                        isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+                        onFollowLatestChange={props.onFollowLatestChange}
+                        onClearFocusedSegment={props.onClearFocusedSegment}
+                        onLoadOlder={props.onLoadOlderSegments}
+                        onReturnToLatest={props.onReturnToLatestSegments}
+                        onInspectSegment={props.onInspectSegment}
+                        onSelectQuestion={(qid) => props.onSelectQuestion(qid)}
+                        onAddUtterance={props.onAddUtterance}
+                        onOpenQuestionFromComposer={(prefill) => props.onOpenQuestionDialog(prefill)}
+                        speakerLocalView={speakerLocalContextOk ? speakerLocal.view : null}
+                        speakerProfiles={speakerLocal.profiles}
+                        speakerModelsInstalled={speakerModelsInstalled}
+                        speakerFilterKey={speakerLocal.filter}
+                        speakerFilterLabel={speakerFilterLabel}
+                        onClearSpeakerFilter={() => speakerLocal.setFilter('all')}
+                        onApplySpeakerLabel={speakerLocalContextOk ? speakerLocal.applyLabel : undefined}
+                        onEnrollVoiceprint={speakerLocalContextOk ? speakerLocal.enrollVoiceprint : undefined}
+                      />
+                    </div>
+                  </>
+                )
+              })()}
             </div>
           ) : effectiveTab === 'summary' ? (
             (() => {

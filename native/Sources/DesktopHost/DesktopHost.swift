@@ -2300,7 +2300,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if (error as NSError).code != NSURLErrorCancelled { showNativeError("Markdown 导出未完成，请重试。") }
     }
 
-    private func emitMarkdownExportResult(requestId: String, meetingId: String, status: String, error: String? = nil) {
+    private func emitMarkdownExportResult(
+        requestId: String,
+        meetingId: String,
+        status: String,
+        error: String? = nil,
+        filename: String? = nil
+    ) {
         guard !requestId.isEmpty, let webView, pageLoaded, isWorkbench(webView.url), !closing else { return }
         var detail: [String: Any] = [
             "requestId": requestId,
@@ -2308,6 +2314,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "status": status,
         ]
         if let error, !error.isEmpty { detail["error"] = error }
+        if let filename, !filename.isEmpty { detail["filename"] = filename }
         guard let data = try? JSONSerialization.data(withJSONObject: detail),
               let encoded = String(data: data, encoding: .utf8) else { return }
         webView.evaluateJavaScript(
@@ -2321,42 +2328,48 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let reqID = (body["requestId"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let mid = (body["meetingId"] as? String) ?? ""
         var completed = false
-        let finishOnce: (String, String?) -> Void = { [weak self] status, err in
+        let finishOnce: (String, String?, String?) -> Void = { [weak self] status, err, savedName in
             guard !completed else { return }
             completed = true
-            self?.emitMarkdownExportResult(requestId: reqID, meetingId: mid, status: status, error: err)
+            self?.emitMarkdownExportResult(
+                requestId: reqID,
+                meetingId: mid,
+                status: status,
+                error: err,
+                filename: savedName
+            )
         }
         let allowed: Set<String> = ["action", "requestId", "meetingId", "filename", "content"]
         guard !reqID.isEmpty, reqID.utf8.count <= 120,
               Set(body.keys).isSubset(of: allowed), body.count <= 5 else {
-            finishOnce("failed", "导出参数不合法，请重试。")
+            finishOnce("failed", "导出参数不合法，请重试。", nil)
             return
         }
         guard speakerQA == nil else {
-            finishOnce("failed", "当前处于隔离演示模式，无法保存文件。")
+            finishOnce("failed", "当前处于隔离演示模式，无法保存文件。", nil)
             return
         }
         guard !updates.installing, !closing else {
-            finishOnce("failed", "应用正在更新或关闭，请稍后重试导出。")
+            finishOnce("failed", "应用正在更新或关闭，请稍后重试导出。", nil)
             return
         }
         guard !markdownSaveBusy else {
-            finishOnce("failed", "已有导出保存窗口打开，请先完成当前操作。")
+            finishOnce("failed", "已有导出保存窗口打开，请先完成当前操作。", nil)
             return
         }
         guard let rawFilename = body["filename"] as? String,
               let filename = markdownFilename(rawFilename),
               let content = body["content"] as? String else {
-            finishOnce("failed", "导出文件名或内容格式无效。")
+            finishOnce("failed", "导出文件名或内容格式无效。", nil)
             return
         }
         let contentBytes = Data(content.utf8)
         guard contentBytes.count <= 8 * 1024 * 1024 else {
-            finishOnce("failed", "导出内容超过 8 MiB 上限。")
+            finishOnce("failed", "导出内容超过 8 MiB 上限。", nil)
             return
         }
         guard let win = window else {
-            finishOnce("failed", "应用窗口暂不可用，请重试。")
+            finishOnce("failed", "应用窗口暂不可用，请重试。", nil)
             return
         }
 
@@ -2373,13 +2386,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             let fd = Darwin.open(tempFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
             guard fd >= 0 else {
                 try? FileManager.default.removeItem(at: staging)
-                finishOnce("failed", "无法创建临时导出文件，请检查磁盘空间。")
+                finishOnce("failed", "无法创建临时导出文件，请检查磁盘空间。", nil)
                 return
             }
             defer { Darwin.close(fd) }
             try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: contentBytes)
         } catch {
-            finishOnce("failed", "准备导出文件失败，请检查磁盘空间后重试。")
+            finishOnce("failed", "准备导出文件失败，请检查磁盘空间后重试。", nil)
             return
         }
 
@@ -2396,15 +2409,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 self?.markdownSaveBusy = false
             }
             guard let self, !self.closing else {
-                finishOnce("cancelled", nil)
+                finishOnce("cancelled", nil, nil)
                 return
             }
             guard result == .OK, let destination = panel.url, destination.isFileURL else {
-                finishOnce("cancelled", nil)
+                finishOnce("cancelled", nil, nil)
                 return
             }
             guard destination.pathExtension.lowercased() == "md" else {
-                finishOnce("failed", "请保存为 .md 格式文件。")
+                finishOnce("failed", "请保存为 .md 格式文件。", nil)
                 return
             }
             do {
@@ -2414,9 +2427,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 } else {
                     try FileManager.default.moveItem(at: tempFile, to: destination)
                 }
-                finishOnce("saved", nil)
+                finishOnce("saved", nil, destination.lastPathComponent)
             } catch {
-                finishOnce("failed", "文件未能保存到所选位置，请检查目录权限后重试。")
+                finishOnce("failed", "文件未能保存到所选位置，请检查目录权限后重试。", nil)
             }
         }
 
