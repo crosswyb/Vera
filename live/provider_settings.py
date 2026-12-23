@@ -8,6 +8,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import stat
 import tempfile
 import threading
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from live.speech_settings import SpeechSettings
 from live.store import LiveError, require
@@ -29,8 +30,8 @@ def loopback_url(value):
         return host.lower() == "localhost"
 
 
-def normalize_base_url(value):
-    value = value.strip().rstrip("/")
+def normalize_base_url(value, *, strip_completion=True, preserve_path=False):
+    value = value.strip()
     try:
         parsed = urlsplit(value)
         port = parsed.port
@@ -41,9 +42,9 @@ def normalize_base_url(value):
             or parsed.scheme not in {"https", "http"} or port == 0
             or (parsed.scheme == "http" and not loopback_url(value))):
         raise ValueError("请使用 HTTPS BaseURL；本机服务可使用 http://localhost")
-    path = parsed.path.rstrip("/")
-    # Accept the common copied completion URL without appending it a second time.
-    if path.endswith("/chat/completions"):
+    path = parsed.path if preserve_path and parsed.path != "/" else parsed.path.rstrip("/")
+    # Accept copied completion URLs for model and legacy search settings only.
+    if strip_completion and path.endswith("/chat/completions"):
         path = path[:-len("/chat/completions")]
     return urlunsplit((parsed.scheme, parsed.netloc.lower(), path, "", ""))
 
@@ -53,24 +54,91 @@ def origin(value):
     return parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80)
 
 
+SEARCH_PROVIDER_LABELS = {
+    "deepseek": "DeepSeek Search",
+    "tavily": "Tavily",
+    "keenable": "Keenable",
+    "exa": "Exa",
+    "firecrawl": "Firecrawl",
+    "jina": "Jina Search",
+    "perplexity": "Perplexity Search",
+}
+
+SEARCH_PROVIDER_DEFAULTS = {
+    "deepseek": "https://api.deepseek.com",
+    "tavily": "https://api.tavily.com",
+    "keenable": "https://api.keenable.ai",
+    "exa": "https://api.exa.ai",
+    "firecrawl": "https://api.firecrawl.dev",
+    "jina": "https://s.jina.ai",
+    "perplexity": "https://api.perplexity.ai",
+}
+
+
+def normalize_search_base_url(provider, base_url):
+    return normalize_base_url(base_url, strip_completion=provider in {"deepseek", "tavily"},
+                              preserve_path=provider == "jina")
+
+
 def credential_endpoint(provider, base_url):
-    """Keep path-routed accounts distinct; only DeepSeek's documented public aliases coincide."""
+    """Keep path-routed accounts distinct; canonicalize documented public aliases only."""
     scheme, host, port = origin(base_url)
-    path = urlsplit(base_url).path.rstrip("/")
-    if provider == "deepseek" and (scheme, host, port) == ("https", "api.deepseek.com", 443):
-        if path == "/v1":
+    path = urlsplit(base_url).path
+    if provider != "jina" or path == "/":
+        path = path.rstrip("/")
+    if (scheme, host, port) == origin(SEARCH_PROVIDER_DEFAULTS.get(provider, "https://invalid.invalid")):
+        aliases = {
+            "deepseek": {"/v1"},
+            "keenable": {"/v1", "/v1/search"},
+            "exa": {"/search"},
+            "perplexity": {"/search"},
+            "firecrawl": {"/v2", "/v2/search"},
+        }
+        if path in aliases.get(provider, set()):
             path = ""
+        elif provider == "firecrawl" and path == "/v1/search":
+            path = "/v1"
     return [provider, scheme, host, str(port), path]
 
 
 def search_request_endpoint(provider, base_url):
     """The exact normalized POST target of the production search client."""
-    base_url = normalize_base_url(base_url)
-    if provider == "tavily":
-        return base_url if base_url.endswith("/search") else base_url + "/search"
-    if base_url.endswith("/v1/tools/search"):
+    if provider not in SEARCH_PROVIDER_DEFAULTS:
+        raise ValueError("未知搜索服务商")
+    base_url = normalize_search_base_url(provider, base_url)
+    path = urlsplit(base_url).path
+    if provider == "jina":
+        return base_url if path else base_url + "/"
+    if provider in {"tavily", "exa", "perplexity"}:
+        return base_url if path.endswith("/search") else base_url + "/search"
+    if provider == "keenable":
+        if path.endswith("/search"):
+            return base_url
+        return base_url + ("/search" if path.endswith("/v1") else "/v1/search")
+    if provider == "firecrawl":
+        if path.endswith(("/v1/search", "/v2/search")):
+            return base_url
+        return base_url + ("/search" if path.endswith(("/v1", "/v2")) else "/v2/search")
+    if path.endswith("/v1/tools/search"):
         return base_url
-    return base_url + ("/tools/search" if base_url.endswith("/v1") else "/v1/tools/search")
+    return base_url + ("/tools/search" if path.endswith("/v1") else "/v1/tools/search")
+
+
+def search_fetch_endpoint(provider, base_url):
+    if provider != "keenable":
+        return None
+    return search_request_endpoint(provider, base_url)[:-len("/search")] + "/fetch"
+
+
+def search_account_identity(config):
+    search = config.search
+    endpoint = search_request_endpoint(search.provider, search.base_url)
+    key = search.key(config.model)
+    identity = [credential_endpoint(search.provider, endpoint), key, bool(search.enabled and key)]
+    fetch = search_fetch_endpoint(search.provider, search.base_url)
+    if fetch:
+        identity.append(fetch)
+    return identity
 
 
 class ModelService(BaseModel):
@@ -178,13 +246,28 @@ class ModelService(BaseModel):
 
 class SearchService(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
-    provider: Literal["deepseek", "tavily"] = "deepseek"
+    provider: Literal["deepseek", "tavily", "keenable", "exa", "firecrawl", "jina", "perplexity"] = "deepseek"
     base_url: str = "https://api.deepseek.com"
     api_key: str = Field(default="", max_length=4096, repr=False)
     enabled: bool = True
     use_model_key: bool = True
 
-    _base_url = field_validator("base_url")(normalize_base_url)
+    @model_validator(mode="before")
+    @classmethod
+    def default_endpoint(cls, fields):
+        if isinstance(fields, dict):
+            provider = fields.get("provider", "deepseek")
+            if isinstance(provider, str) and provider in SEARCH_PROVIDER_DEFAULTS:
+                fields = dict(fields)
+                fields.setdefault("base_url", SEARCH_PROVIDER_DEFAULTS[provider])
+                fields.setdefault("use_model_key", provider == "deepseek")
+        return fields
+
+    @field_validator("base_url")
+    @classmethod
+    def normalized_endpoint(cls, value, info):
+        return normalize_search_base_url(info.data.get("provider", "deepseek"), value)
+
     _plain_key = field_validator("api_key")(ModelService.plain_field.__func__)
 
     def key(self, model):
@@ -280,8 +363,9 @@ def from_environment(env=None):
         max_tokens=max_tokens,
         timeout_seconds=int(env.get("ZSJH_LIVE_MODEL_TIMEOUT_SECONDS", "180")),
         token_parameter=token_parameter)
-    search = SearchService(provider=env.get("ZSJH_WB_SEARCH_PROVIDER", "deepseek"),
-        base_url=env.get("ZSJH_WB_SEARCH_ENDPOINT") or "https://api.deepseek.com",
+    search_provider = env.get("ZSJH_WB_SEARCH_PROVIDER", "deepseek")
+    search = SearchService(provider=search_provider,
+        base_url=env.get("ZSJH_WB_SEARCH_ENDPOINT") or SEARCH_PROVIDER_DEFAULTS.get(search_provider, ""),
         api_key=env.get("ZSJH_WB_SEARCH_API_KEY", ""), enabled=yes("ZSJH_WB_SEARCH_APPROVED"),
         use_model_key=not bool(env.get("ZSJH_WB_SEARCH_API_KEY")) and env.get("ZSJH_WB_SEARCH_PROVIDER", "deepseek") == "deepseek")
     return Services(model=model, search=search)
@@ -294,11 +378,30 @@ class ProviderSettings:
         self.current = None
         self.model_profiles = []
         self.load_error = ""
+        self.search_epoch = ""
+        self.search_state_invalid = False
+        self.search_addresses = {}
+        self.search_state_path = self.path.with_name(self.path.name + ".search-state.json") if self.path else None
         if self.path and (self.path.exists() or self.path.is_symlink()):
             try:
                 self._check_file()
                 require(self.path.stat().st_size <= 4 * 1024 * 1024, "设置文件过大", 409)
-                saved = SavedServices.model_validate_json(self.path.read_text(encoding="utf-8"))
+                raw = json.loads(self.path.read_text(encoding="utf-8"))
+                try:
+                    saved = SavedServices.model_validate(raw)
+                except ValidationError as exc:
+                    # A future unknown search protocol cannot authorize anything.
+                    # Only isolate search-related errors; validate the rest strictly.
+                    errors = exc.errors(include_input=False)
+                    if not errors or any(
+                        not error["loc"] or error["loc"][0] not in {"search", "search_key_scope"}
+                        for error in errors
+                    ):
+                        raise
+                    raw = {**raw, "search": SearchService(enabled=False, use_model_key=False).model_dump(),
+                           "search_key_scope": None}
+                    saved = SavedServices.model_validate(raw)
+                    self.load_error = "已保存的搜索格式不受支持，仅搜索已关闭；保存前请备份设置，并重新选择搜索服务。"
                 self.current = Services.model_validate(saved.model_dump(exclude={"model_profiles", "search_key_scope"}))
                 if saved.search.api_key and saved.search_key_scope != credential_endpoint(saved.search.provider, saved.search.base_url):
                     # Legacy files do not say where a separately stored key was originally approved.
@@ -322,6 +425,27 @@ class ProviderSettings:
                     "model": self.current.model.model_copy(update={"enabled": False}),
                     "search": self.current.search.model_copy(update={"enabled": False})})
         self.model_profiles = self._profiles_for(self.current.model)
+        if self.search_state_path and (self.search_state_path.exists() or self.search_state_path.is_symlink()):
+            try:
+                self._check_file(self.search_state_path)
+                require(self.search_state_path.stat().st_size <= 32768, "搜索状态文件过大", 409)
+                state = json.loads(self.search_state_path.read_text(encoding="utf-8"))
+                if (not isinstance(state, dict) or not isinstance(state.get("epoch"), str)
+                        or not re.fullmatch(r"[0-9a-f]{64}", state["epoch"])
+                        or not isinstance(state.get("addresses"), dict)):
+                    raise ValueError("invalid search state")
+                self.search_epoch = state["epoch"]
+                self.search_addresses = {
+                    provider: normalize_search_base_url(provider, address) for provider, address in state["addresses"].items()
+                    if provider in SEARCH_PROVIDER_DEFAULTS and isinstance(address, str)
+                }
+                self.search_state_path.chmod(0o600)
+            except (OSError, ValueError, LiveError):
+                self.search_state_invalid = True
+                self.current = self.current.model_copy(update={
+                    "search": self.current.search.model_copy(update={"enabled": False, "api_key": "", "use_model_key": False})})
+                self.load_error = "已保存的搜索授权状态无法读取，搜索已关闭；请检查状态文件后重新确认设置。"
+        self.search_addresses[self.current.search.provider] = self.current.search.base_url
 
     def _profiles_for(self, active):
         profiles = [active] if active.name else []
@@ -334,14 +458,19 @@ class ProviderSettings:
             profiles.append(profile)
         return profiles
 
-    def _check_file(self):
-        info = self.path.lstat()
+    def _check_file(self, path=None):
+        info = (path or self.path).lstat()
         require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(), "设置文件必须是当前用户的普通文件", 409)
 
     def public(self):
         with self.lock:
+            warning = self.load_error
+            if self.current.search.provider not in {"deepseek", "tavily"}:
+                rollback = "回退旧版前，请先切回 DeepSeek 或 Tavily 并保存，或恢复旧版可读的设置备份；直接用旧版保存当前配置可能丢失模型和语音设置。"
+                warning = " ".join(filter(None, (warning, rollback)))
             return {**self.current.public(), "model_profiles": [p.public() for p in self.model_profiles],
-                    "editable": self.path is not None, "warning": self.load_error}
+                    "search_addresses": dict(self.search_addresses),
+                    "editable": self.path is not None, "warning": warning}
 
     @staticmethod
     def _key(update, previous):
@@ -400,16 +529,39 @@ class ProviderSettings:
                                   "search_key_scope": credential_endpoint(candidate.search.provider, candidate.search.base_url)
                                   if candidate.search.api_key else None}, ensure_ascii=False, indent=2) + "\n"
             require(len(encoded.encode("utf-8")) <= 4 * 1024 * 1024, "模型配置列表过大", 409)
-            fd, temporary = tempfile.mkstemp(prefix=".providers-", dir=self.path.parent)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    output.write(encoded)
-                    output.flush()
-                    os.fsync(output.fileno())
-                os.replace(temporary, self.path)
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
+            if self.search_state_invalid or search_account_identity(candidate) != search_account_identity(self.current):
+                # Persist rotation BEFORE the new provider. A crash or failed
+                # second write can invalidate an old approval but never revive it.
+                epoch = secrets.token_hex(32)
+                addresses = {**self.search_addresses, candidate.search.provider: candidate.search.base_url}
+                if self.search_state_path.exists() or self.search_state_path.is_symlink():
+                    self._check_file(self.search_state_path)
+                self._atomic_write(self.search_state_path, json.dumps({"epoch": epoch, "addresses": addresses}))
+                self.search_epoch = epoch
+                self.search_state_invalid = False
+                self.search_addresses = addresses
+            self._atomic_write(self.path, encoded)
             self.current = candidate
             self.model_profiles = profiles
+            self.search_addresses[candidate.search.provider] = candidate.search.base_url
             self.load_error = ""
+
+    @staticmethod
+    def _atomic_write(path, encoded):
+        fd, temporary = tempfile.mkstemp(prefix=".providers-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as output:
+                output.write(encoded)
+                output.flush()
+                os.fsync(output.fileno())
+            os.replace(temporary, path)
+            # Persist directory entries, not only the contents, before
+            # allowing a second state transition after a crash.
+            directory = os.open(path.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)

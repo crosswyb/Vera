@@ -140,9 +140,13 @@ function ModelDestination({ recipient }: { recipient?: ModelConsent }) {
 }
 
 function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
-  return <p className="break-words text-xs text-[var(--muted)]">
-    {recipient ? `公开检索词接收方：${recipient.name} · ${recipient.base_url}` : '搜索服务未启用或接收方尚未确认。'}
-  </p>
+  return <div className="space-y-1 text-xs text-[var(--muted)]">
+    <p className="break-words">{recipient ? `公开检索词接收方：${recipient.name} · ${recipient.base_url}` : '搜索服务未启用或接收方尚未确认。'}</p>
+    {recipient?.fetch_url && <>
+      <p className="break-words">读取正文时，还将向 {recipient.name} 发送选中的网页 URL：{recipient.fetch_url}</p>
+      <p>搜索和读取分别计费，读取可能按页计费。</p>
+    </>}
+  </div>
 }
 
 import {liveMinutes,type NewSpeakerMode} from '../meeting/speakerLiveConsent'

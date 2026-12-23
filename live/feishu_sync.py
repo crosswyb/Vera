@@ -88,7 +88,15 @@ def _result_signature(question):
     material = {field: result.get(field) for field in fields}
     material['title'] = question['title']
     source_fields = ('id', 'title', 'url', 'published_at', 'read_status', 'content_hash')
-    material['sources'] = [{field: source.get(field) for field in source_fields} for source in result.get('sources', [])]
+    material['sources'] = []
+    for source in result.get('sources', []):
+        stamp = {field: source.get(field) for field in source_fields}
+        method = source.get('read_method')
+        # Preserve build86's signature for old jobs. New evidence mechanisms
+        # (especially extracts) must invalidate a stale confirmation on change.
+        if method not in (None, 'synthetic_fixture', 'deepseek_search_returned_content', 'tavily_search_returned_raw_content'):
+            stamp['read_method'] = method
+        material['sources'].append(stamp)
     return hashlib.sha256(json.dumps(material, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 

@@ -230,7 +230,12 @@ def register_workbench(app, store):
             candidate = settings.preview(update)
             runtime = getattr(wb, "runtime", None)
             services = runtime.prepare_configuration(candidate) if runtime else None
-            settings.commit(candidate)
+            try:
+                settings.commit(candidate)
+            except Exception:
+                if runtime:
+                    runtime.retire_configuration(services)
+                raise
             if runtime:
                 runtime.install_configuration(services, candidate.capabilities())
             else:
@@ -245,24 +250,33 @@ def register_workbench(app, store):
         candidate = settings.preview(body(SettingsUpdate))
         require(probe_slot.acquire(blocking=False), "连接测试正在进行，请稍候。", 409)
         from live.workbench_runtime import OutcomeUnknown, TextModel
-        from live.source_reader import DeepSeekSearch, SearchOutcomeUnknown, TavilySearch, read_sources
+        from live.source_reader import SearchOutcomeUnknown, build_search_client, read_sources
         started = time.monotonic()
+        service = None
         try:
             if kind == "model":
                 require(candidate.model.configured, "请先填写 BaseURL、模型名称和 APIKey；本机免密服务可留空密钥。", 400)
-                model = TextModel(ModelBudget(limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), candidate.model)
-                result = model.call('This is a synthetic connection test. Return only JSON: {"ok":true}.', {"test": "synthetic"})
+                service = TextModel(ModelBudget(limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), candidate.model)
+                result = service.call('This is a synthetic connection test. Return only JSON: {"ok":true}.', {"test": "synthetic"})
                 require(isinstance(result, dict) and result.get("ok") is True, "模型已响应，但未返回预期 JSON；请检查模型与输出参数。", 400)
                 return jsonify(ok=True, message="模型已连接，JSON 回答正常。", elapsed_ms=round((time.monotonic() - started) * 1000))
             key = candidate.search.key(candidate.model)
             require(bool(key), "请填写搜索服务的 APIKey。", 400)
-            provider = TavilySearch if candidate.search.provider == "tavily" else DeepSeekSearch
-            search = provider(key, ModelBudget(path=os.getenv("ZSJH_WB_SEARCH_USAGE_DB", ".zsjh/workbench-search-usage.sqlite3"),
-                limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10")), candidate.search.base_url)
-            results = search.search("Python official documentation")
+            budget = ModelBudget(path=os.getenv("ZSJH_WB_SEARCH_USAGE_DB", ".zsjh/workbench-search-usage.sqlite3"),
+                                 limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10"))
+            service = build_search_client(candidate.search.provider, key, budget, candidate.search.base_url)
+
+            def still_approved():
+                # Testing an unsaved draft authorizes this fixed synthetic probe
+                # only. A concurrent settings change invalidates remaining POSTs.
+                with settings.lock:
+                    require(settings.current.revision == candidate.revision - 1, "设置已变更，请重新测试搜索连接。", 409)
+
+            results = service.search("Python official documentation", before_dispatch=still_approved)
             sources = read_sources(results)
-            return jsonify(ok=True, message=f"搜索已连接，返回 {len(results)} 条结果、{len(sources)} 份可引用正文。",
-                           source_count=len(sources), elapsed_ms=round((time.monotonic() - started) * 1000))
+            warning = "" if sources else "已连通搜索接口，但未取得可引用原文；请检查服务商状态、额度或内容覆盖。"
+            return jsonify(ok=True, message=warning or f"搜索已连接，返回 {len(results)} 条结果、{len(sources)} 份可引用资料。",
+                           warning=warning, source_count=len(sources), elapsed_ms=round((time.monotonic() - started) * 1000))
         except LiveError:
             raise
         except Exception as exc:
@@ -287,7 +301,12 @@ def register_workbench(app, store):
                 message = failure_message(details) + " " + details.get("suggestion", "")
             return jsonify(ok=False, message=message, error_details=details, elapsed_ms=round((time.monotonic() - started) * 1000))
         finally:
-            probe_slot.release()
+            try:
+                if service is not None:
+                    service.close()
+                    service.budget.close()
+            finally:
+                probe_slot.release()
 
     def body(contract, **invalid_body_details):
         data = request.get_json(silent=True)

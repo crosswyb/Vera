@@ -39,7 +39,7 @@ from live.memory_learning_quality import (
 from live.memory_preferences import MemoryPreferences, folded, mentions
 from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
-from live.source_reader import DeepSeekSearch, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, TavilySearch, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
+from live.source_reader import SEARCH_CLIENT_CLASSES, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, build_search_client, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
 from live.store import LiveError, require
 from live.claim_audit import (
     LISTEN_DELEGATION_ONLY_INSTRUCTION,
@@ -1561,23 +1561,38 @@ class WorkbenchRuntime:
         search_enabled = caps["search_enabled"] if search_enabled is None else search_enabled
         model = TextModel(ModelBudget(limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), config.model) if model_enabled else None
         search = None
-        if model and search_enabled:
-            provider = TavilySearch if config.search.provider == "tavily" else DeepSeekSearch
-            search = provider(config.search.key(config.model), ModelBudget(path=os.getenv("ZSJH_WB_SEARCH_USAGE_DB", ".zsjh/workbench-search-usage.sqlite3"),
-                limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10")), config.search.base_url)
-        researcher = Researcher(search, model, choose_search=model.choose_search) if model else None
-        return model, researcher
+        try:
+            if model and search_enabled:
+                budget = ModelBudget(path=os.getenv("ZSJH_WB_SEARCH_USAGE_DB", ".zsjh/workbench-search-usage.sqlite3"),
+                                     limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10"))
+                search = build_search_client(config.search.provider, config.search.key(config.model), budget, config.search.base_url)
+            researcher = Researcher(search, model, choose_search=model.choose_search) if model else None
+            return model, researcher
+        except Exception:
+            if search is not None:
+                search.close()
+            if model is not None:
+                model.close()
+            raise
+
+    @staticmethod
+    def retire_configuration(previous, replacement=(None, None)):
+        old_model, old_researcher = previous
+        model, researcher = replacement
+        if old_researcher is not researcher and isinstance(old_researcher, Researcher):
+            old_researcher.close()
+        search = getattr(old_researcher, "search", None)
+        if search is not getattr(researcher, "search", None) and callable(getattr(search, "close", None)):
+            search.close()
+        if old_model is not model and isinstance(old_model, TextModel):
+            old_model.close()
 
     def install_configuration(self, services, caps):
         with self.services_lock:
-            previous = self.model
-            previous_search = getattr(self.researcher, "search", None)
+            previous = self.model, self.researcher
             self.model, self.researcher = services
             self.wb.capabilities.update(caps)
-            if previous is not self.model and isinstance(previous, TextModel):
-                previous.close()
-            if previous_search is not getattr(self.researcher, "search", None) and callable(getattr(previous_search, "close", None)):
-                previous_search.close()
+            self.retire_configuration(previous, services)
 
     def start(self, *, maintain_attachment_index=False):
         self.lock.acquire(timeout=0)
@@ -1604,10 +1619,7 @@ class WorkbenchRuntime:
         self.learning_pool.shutdown(wait=False, cancel_futures=True)
         self.audio_pool.shutdown(wait=False, cancel_futures=True)
         self.refiner_pool.shutdown(wait=False, cancel_futures=True)
-        if isinstance(self.model, TextModel):
-            self.model.close()
-        if callable(getattr(getattr(self.researcher, "search", None), "close", None)):
-            self.researcher.search.close()
+        self.retire_configuration((self.model, self.researcher))
         if self.lock.is_locked:
             self.lock.release()
 
@@ -2484,7 +2496,8 @@ class WorkbenchRuntime:
                         # Only the immutable client whose actual target/account is
                         # still configured may use the meeting's live permission.
                         if isinstance(engine.search, SearchHTTP):
-                            require(current.enabled and engine.search.matches_credential(
+                            require(current.enabled and isinstance(engine.search, SEARCH_CLIENT_CLASSES[current.provider])
+                                and engine.search.matches_credential(
                                 search_request_endpoint(current.provider, current.base_url),
                                 current.key(config.model)),
                                 "搜索接收方已变更，请重新确认", 403)

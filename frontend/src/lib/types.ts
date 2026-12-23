@@ -14,6 +14,7 @@ export interface MemberInfo {
 }
 
 export interface ModelConsent {
+  fetch_url?: string
   recipient_id: string
   name: string
   base_url: string
@@ -985,7 +986,11 @@ export interface ModelProfileOption {
   [key: string]: unknown
 }
 
+export type SearchProvider = 'deepseek' | 'tavily' | 'keenable' | 'exa' | 'firecrawl' | 'jina' | 'perplexity'
+
 export interface ServiceSettingsResponse {
+  warning?: string
+  search_addresses?: Record<string, string>
   revision: number
   editable?: boolean
   keep_original_caf?: boolean
@@ -1008,7 +1013,7 @@ export interface ServiceSettingsResponse {
   model_profiles?: ModelProfileOption[]
   search?: {
     enabled?: boolean
-    provider?: string
+    provider?: SearchProvider | (string & {})
     base_url?: string
     use_model_key?: boolean
     shared_key?: boolean

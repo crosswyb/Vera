@@ -1,23 +1,80 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import type { ModelProfileOption, ServiceSettingsResponse } from '../../lib/types'
 
-function compatibleAddress(value?: string): string {
+// Keep the display choices in sync with live/provider_settings.py.
+// The backend remains authoritative for scope, defaults, and dispatch.
+const SEARCH_PROVIDER_OPTIONS = [
+  { value: 'deepseek', label: 'DeepSeek Search', defaultUrl: 'https://api.deepseek.com', hint: '返回网页内容；同一 DeepSeek 接口可复用文字模型密钥。' },
+  { value: 'tavily', label: 'Tavily', defaultUrl: 'https://api.tavily.com', hint: '返回网页正文，使用独立搜索密钥。' },
+  { value: 'keenable', label: 'Keenable', defaultUrl: 'https://api.keenable.ai', hint: '先搜索，再将选中的网页 URL 发送给同一服务读取正文；仅在适用的缓存未命中时尝试实时读取。搜索和读取分别计费，读取可能按页计费。' },
+  { value: 'exa', label: 'Exa', defaultUrl: 'https://api.exa.ai', hint: '检索并获取网页文本，缓存未命中可能暂时没有可引用正文。' },
+  { value: 'firecrawl', label: 'Firecrawl', defaultUrl: 'https://api.firecrawl.dev', hint: '支持云服务、自托管接口；查询和正文读取可能产生费用。' },
+  { value: 'jina', label: 'Jina Search', defaultUrl: 'https://s.jina.ai', hint: '读取网页文本，使用独立密钥；额度和费用以服务商为准。' },
+  { value: 'perplexity', label: 'Perplexity Search', defaultUrl: 'https://api.perplexity.ai', hint: '返回网页摘录，不保证整页或连续全文；摘录不足以核实标准、公文时不作已核验依据。' },
+] as const
+
+function searchOption(provider: string) {
+  return SEARCH_PROVIDER_OPTIONS.find((option) => option.value === provider)
+}
+
+function compatibleAddress(value?: string, searchProvider?: string): string {
   const address = value?.trim() || ''
   const parts = /^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?$/i.exec(address)
   if (!parts) return ''
   // Mirror normalize_base_url without resolving path segments, removing
   // explicit ports, or folding tenant path case as a browser URL might do.
-  const path = (parts[2] || '').replace(/\/+$/, '').replace(/\/chat\/completions$/, '')
+  let path = parts[2] || ''
+  if (searchProvider !== 'jina' || path === '/') path = path.replace(/\/+$/, '')
+  if (!searchProvider || searchProvider === 'deepseek' || searchProvider === 'tavily') {
+    path = path.replace(/\/chat\/completions$/, '')
+  }
   return parts[1].toLowerCase() + path
 }
 
 // Mirror the backend's account boundary without folding case-sensitive gateway paths.
 function credentialAddress(provider: string, value?: string) {
-  const address = compatibleAddress(value)
+  const address = compatibleAddress(value, provider)
     .replace(/^(https:\/\/[^/]+):443(\/|$)/, '$1$2')
     .replace(/^(http:\/\/[^/]+):80(\/|$)/, '$1$2')
-  return provider === 'deepseek' && address === 'https://api.deepseek.com/v1'
-    ? 'https://api.deepseek.com' : address
+  if (provider === 'deepseek' && address === 'https://api.deepseek.com/v1') return 'https://api.deepseek.com'
+  if (provider === 'keenable' && ['https://api.keenable.ai/v1', 'https://api.keenable.ai/v1/search'].includes(address)) return 'https://api.keenable.ai'
+  if (provider === 'exa' && address === 'https://api.exa.ai/search') return 'https://api.exa.ai'
+  if (provider === 'perplexity' && address === 'https://api.perplexity.ai/search') return 'https://api.perplexity.ai'
+  if (provider === 'firecrawl' && ['https://api.firecrawl.dev/v2', 'https://api.firecrawl.dev/v2/search'].includes(address)) return 'https://api.firecrawl.dev'
+  if (provider === 'firecrawl' && address === 'https://api.firecrawl.dev/v1/search') return 'https://api.firecrawl.dev/v1'
+  return address
+}
+
+function searchRequestAddress(provider: string, value: string) {
+  const address = compatibleAddress(value, provider)
+  if (!address || !searchOption(provider)) return ''
+  const path = address.replace(/^https?:\/\/[^/]+/, '')
+  if (provider === 'jina') return path ? address : address + '/'
+  if (provider === 'deepseek') {
+    if (path.endsWith('/v1/tools/search')) return address
+    return address + (path.endsWith('/v1') ? '/tools/search' : '/v1/tools/search')
+  }
+  if (provider === 'firecrawl') {
+    if (/\/v[12]\/search$/.test(path)) return address
+    return address + (/\/v[12]$/.test(path) ? '/search' : '/v2/search')
+  }
+  if (path.endsWith('/search')) return address
+  if (provider === 'keenable') {
+    return address + (path.endsWith('/v1') ? '/search' : '/v1/search')
+  }
+  return address + '/search'
+}
+
+function isDefaultSearchAddress(value: string) {
+  if (!value.trim()) return true
+  const address = compatibleAddress(value)
+  if (!address) return false
+  return SEARCH_PROVIDER_OPTIONS.some((option) => {
+    const normalized = credentialAddress(option.value, value)
+    return normalized === option.defaultUrl ||
+      normalized === searchRequestAddress(option.value, option.defaultUrl).replace(/\/$/, '') ||
+      (option.value === 'firecrawl' && ['https://api.firecrawl.dev/v1', 'https://api.firecrawl.dev/v1/search', 'https://api.firecrawl.dev/v2'].includes(normalized))
+  })
 }
 
 // Match ModelService.profile_key for compatible endpoints. The service moves
@@ -93,7 +150,13 @@ export function AiSettingsTab({
   // Search state
   const [searchEnabled, setSearchEnabled] = useState(Boolean(search?.enabled))
   const [searchProvider, setSearchProvider] = useState(search?.provider || 'deepseek')
-  const [searchUrl, setSearchUrl] = useState(search?.base_url || 'https://api.deepseek.com')
+  const [searchUrl, setSearchUrl] = useState(search?.base_url || searchOption(search?.provider || 'deepseek')?.defaultUrl || '')
+  // Keep per-provider draft addresses for this form session, never draft keys.
+  const [draftSearchAddresses, setDraftSearchAddresses] = useState<Record<string, string>>({})
+  const selectedSearchOption = searchOption(searchProvider)
+  const searchDestination = searchRequestAddress(searchProvider, searchUrl)
+  const searchFetchDestination = searchProvider === 'keenable' && searchDestination
+    ? searchDestination.replace(/\/search$/, '/fetch') : ''
   const [searchSharedKey, setSearchSharedKey] = useState(
     search?.use_model_key ?? search?.shared_key ?? true,
   )
@@ -111,6 +174,13 @@ export function AiSettingsTab({
   const [testingSearch, setTestingSearch] = useState(false)
   const [modelTestMsg, setModelTestMsg] = useState('')
   const [searchTestMsg, setSearchTestMsg] = useState('')
+  const [searchTestWarning, setSearchTestWarning] = useState(false)
+  const searchTestGeneration = useRef(0)
+  const resetSearchTest = () => {
+    searchTestGeneration.current += 1
+    setSearchTestWarning(false)
+    setSearchTestMsg('')
+  }
   const [saveMsg, setSaveMsg] = useState('')
 
   useEffect(() => {
@@ -135,11 +205,19 @@ export function AiSettingsTab({
 
     setSearchEnabled(Boolean(s?.enabled))
     setSearchProvider(s?.provider || 'deepseek')
-    setSearchUrl(s?.base_url || '')
+    setSearchUrl(s?.base_url || searchOption(s?.provider || 'deepseek')?.defaultUrl || '')
+    setDraftSearchAddresses({})
+    resetSearchTest()
     setSearchSharedKey(s?.use_model_key ?? s?.shared_key ?? true)
     setSearchKey('')
     setClearSearchKey(false)
   }, [settings])
+
+  // A shared search credential can change when editing the model form.
+  // Do not display a previous connection result for that new configuration.
+  useEffect(() => {
+    resetSearchTest()
+  }, [modelProvider, modelUrl, modelKey, clearModelKey])
 
   const resetKeyDraft = () => {
     setModelKey('')
@@ -153,6 +231,20 @@ export function AiSettingsTab({
     setCustomModelName(profile?.name || profile?.model || '')
     setModelUrl(profile?.base_url || '')
     resetKeyDraft()
+  }
+
+  const changeSearchProvider = (provider: string) => {
+    if (!searchOption(provider)) return
+    const previousAddress = provider === search?.provider ? search.base_url : settings?.search_addresses?.[provider]
+    const restoredAddress = draftSearchAddresses[provider] || previousAddress
+    const nextUrl = restoredAddress || (isDefaultSearchAddress(searchUrl) ? searchOption(provider)?.defaultUrl : searchUrl)
+    setDraftSearchAddresses((addresses) => ({ ...addresses, [searchProvider]: searchUrl }))
+    setSearchProvider(provider)
+    setSearchUrl(nextUrl || '')
+    setSearchSharedKey(false)
+    setSearchKey('')
+    setClearSearchKey(false)
+    resetSearchTest()
   }
 
   const buildPayload = () => ({
@@ -174,7 +266,7 @@ export function AiSettingsTab({
       thinking: thinking ? 'enabled' : 'disabled',
     },
     search: {
-      enabled: searchEnabled,
+      enabled: searchEnabled && Boolean(selectedSearchOption),
       provider: searchProvider,
       base_url: searchUrl.trim(),
       use_model_key: useSharedKey,
@@ -185,7 +277,7 @@ export function AiSettingsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!settings || saving) return
+    if (!settings || saving || !selectedSearchOption) return
     setSaving(true)
     setSaveMsg('')
     try {
@@ -203,25 +295,34 @@ export function AiSettingsTab({
   }
 
   const runTest = async (kind: 'model' | 'search') => {
+    const generation = searchTestGeneration.current
     if (kind === 'model') {
       setTestingModel(true)
       setModelTestMsg('正在测试文字模型连接…')
     } else {
       setTestingSearch(true)
+      setSearchTestWarning(false)
       setSearchTestMsg('正在测试搜索服务连接…')
     }
     try {
-      const res = await api<{ ok: boolean; message?: string; elapsed_ms?: number }>(
+      const res = await api<{ ok: boolean; message?: string; elapsed_ms?: number; warning?: string | boolean; source_count?: number }>(
         `/live/v2/settings/test/${kind}`,
         { method: 'POST', body: buildPayload() },
       )
       const msg = `${res.ok ? '连接正常' : '测试失败'}${res.message ? ` · ${res.message}` : ''}${res.elapsed_ms ? ` (${res.elapsed_ms} ms)` : ''}`
       if (kind === 'model') setModelTestMsg(msg)
-      else setSearchTestMsg(msg)
+      else if (generation === searchTestGeneration.current) {
+        const warning = res.ok && (Boolean(res.warning) || res.source_count === 0)
+        setSearchTestWarning(warning)
+        const warningDetails = typeof res.warning === 'string' ? res.warning : res.message
+        setSearchTestMsg(warning
+          ? `已连通，但没有可引用正文。${warningDetails ? ` · ${warningDetails}` : ''}`
+          : msg)
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : '连接测试失败'
       if (kind === 'model') setModelTestMsg(msg)
-      else setSearchTestMsg(msg)
+      else if (generation === searchTestGeneration.current) setSearchTestMsg(msg)
     } finally {
       if (kind === 'model') setTestingModel(false)
       else setTestingSearch(false)
@@ -530,14 +631,15 @@ export function AiSettingsTab({
           </span>
         </div>
 
+        {settings?.warning && <p role="alert" className="text-[12.5px] text-[var(--warning)]">{settings.warning}</p>}
         <label className="flex items-center gap-2.5 text-[13.5px] font-medium text-[var(--text)] cursor-pointer">
           <input
             id="service-search-enabled"
             type="checkbox"
             className="mac-checkbox"
-            disabled={!editable}
-            checked={searchEnabled}
-            onChange={(e) => setSearchEnabled(e.target.checked)}
+            disabled={!editable || !selectedSearchOption}
+            checked={searchEnabled && Boolean(selectedSearchOption)}
+            onChange={(e) => { setSearchEnabled(e.target.checked); resetSearchTest() }}
           />
           启用网页搜索
         </label>
@@ -551,16 +653,13 @@ export function AiSettingsTab({
               id="service-search-provider"
               disabled={!editable}
               value={searchProvider}
-              onChange={(e) => {
-                setSearchProvider(e.target.value)
-                setSearchSharedKey(false)
-                setSearchKey('')
-                setClearSearchKey(false)
-              }}
+              onChange={(e) => changeSearchProvider(e.target.value)}
               className="vera-select w-full"
             >
-              <option value="deepseek">DeepSeek Search</option>
-              <option value="tavily">Tavily</option>
+              {!selectedSearchOption && <option value={searchProvider} disabled>不支持的搜索服务（请选择）</option>}
+              {SEARCH_PROVIDER_OPTIONS.map((option) => (
+                <option key={option.value} value={option.value}>{option.label}</option>
+              ))}
             </select>
           </div>
           <div className="space-y-1">
@@ -573,12 +672,18 @@ export function AiSettingsTab({
               required
               disabled={!editable}
               value={searchUrl}
-              onChange={(e) => { setSearchUrl(e.target.value); setSearchKey(''); setClearSearchKey(false) }}
-              placeholder="https://api.tavily.com"
+              onChange={(e) => { setSearchUrl(e.target.value); setSearchKey(''); setClearSearchKey(false); resetSearchTest() }}
+              placeholder={selectedSearchOption?.defaultUrl || 'https://'}
               className="vera-field"
             />
           </div>
         </div>
+
+        <p className="text-[12px] text-[var(--muted)]">{selectedSearchOption?.hint || '此版本不支持当前搜索服务，请选择受支持的服务。'}</p>
+        {searchDestination && <div className="space-y-1 break-words text-[12px] text-[var(--muted)]">
+          <p>检索词接收地址：{searchDestination}</p>
+          {searchFetchDestination && <p>网页 URL 接收地址：{searchFetchDestination}</p>}
+        </div>}
 
         {searchProvider === 'deepseek' && (
           <label className="flex items-center gap-2.5 text-[13px] text-[var(--body-ink)] cursor-pointer">
@@ -587,7 +692,7 @@ export function AiSettingsTab({
               className="mac-checkbox"
               disabled={!editable || !canShareKey}
               checked={useSharedKey}
-              onChange={(e) => setSearchSharedKey(e.target.checked)}
+              onChange={(e) => { setSearchSharedKey(e.target.checked); resetSearchTest() }}
             />
             复用文字模型的 DeepSeek 密钥
           </label>
@@ -599,7 +704,7 @@ export function AiSettingsTab({
               <label htmlFor="service-search-key" className="text-[var(--body-ink)]">
                 API Key{' '}
                 <span className="text-[var(--muted)]">
-                  ({clearSearchKey ? '将清除' : searchKeySaved ? '已保存' : '未配置'})
+                  ({clearSearchKey ? '将清除' : searchKey.trim() ? '已填入，待保存' : searchKeySaved ? '已保存' : '未配置'})
                 </span>
               </label>
               <button
@@ -608,6 +713,7 @@ export function AiSettingsTab({
                 onClick={() => {
                   setClearSearchKey(true)
                   setSearchKey('')
+                  resetSearchTest()
                 }}
                 className="text-[12px] text-[var(--danger)] hover:underline disabled:opacity-40"
               >
@@ -622,26 +728,29 @@ export function AiSettingsTab({
               onChange={(e) => {
                 setSearchKey(e.target.value)
                 setClearSearchKey(false)
+                resetSearchTest()
               }}
               placeholder={searchKeySaved && !clearSearchKey ? '留空保留密钥' : '填写搜索服务密钥'}
               className="vera-field"
             />
+            {searchProvider !== search?.provider && <p className="text-[12px] text-[var(--muted)]">切换服务商后需重新填写独立密钥，旧密钥不会转移。</p>}
           </div>
         )}
 
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={!editable || testingSearch}
+            disabled={!editable || !selectedSearchOption || !searchDestination || testingSearch}
             onClick={() => void runTest('search')}
             className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
           >
             {testingSearch ? '测试中…' : '测试搜索连接'}
           </button>
-          <span role="status" className="text-[12.5px] text-[var(--body-ink)]">
+          <span role="status" className={`text-[12.5px] ${searchTestWarning ? 'text-[var(--warning)]' : 'text-[var(--body-ink)]'}`}>
             {searchTestMsg}
           </span>
         </div>
+        <p className="text-[12px] text-[var(--muted)]">测试会发送固定公开检索词，不包含会议内容，可能产生服务费用。</p>
       </section>
 
       <div className="flex items-center justify-between gap-3">
@@ -658,7 +767,7 @@ export function AiSettingsTab({
           </button>
           <button
             type="submit"
-            disabled={!editable || saving}
+            disabled={!editable || saving || !selectedSearchOption}
             className="mac-btn-primary"
           >
             {saving ? '保存中…' : '保存模型与搜索设置'}

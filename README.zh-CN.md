@@ -41,7 +41,7 @@
 | 阿里云百炼（DashScope） | 支持 | 支持 | 填百炼服务地址和语音 API Key。实时默认 `fun-asr-realtime`，文件默认 `qwen-audio-3.1-asr-flash`。分别用内置样本测试，通过后可选为对应用途的默认服务。 |
 | DeepSeek 官方语音识别（ASR） | 不支持 | 支持 | 在语音转写设置中填写 DeepSeek API Key，文件转写测试通过后即可选用。 |
 
-**文字模型**用来识别问题、分析资料和生成 AI 会议纪要。当前支持 DeepSeek 和兼容 OpenAI Chat Completions 协议的服务。**网页搜索**用来找外部来源，可选 DeepSeek Search 或 Tavily。Tavily 使用自己的 Key，同地址的 DeepSeek 搜索可复用 DeepSeek 文字模型的 Key。语音、文字和搜索是三个独立设置，第三方服务的用量计入你自己的账户。
+**文字模型**用来识别问题、分析资料和生成 AI 会议纪要。当前支持 DeepSeek 和兼容 OpenAI Chat Completions 协议的服务。**网页搜索**用来找外部来源，每次只用选定的一家：DeepSeek Search、Tavily、Keenable、Exa、Firecrawl、Jina Search 或 Perplexity Search。仅同一凭据范围的 DeepSeek 搜索可复用文字模型 Key。Keenable 还会收到候选网址，读取网页与搜索分别计次；Perplexity 返回的是网页摘录，不能证明读过整份文件。语音、文字和搜索是三个独立设置，第三方服务的用量计入你自己的账户。
 
 新建文字模型配置默认使用「自动」生成额度和输出上限参数，通常无需调整。应用为普通生成和快速识别预留 8192 token，为推理生成预留 32768 token，DeepSeek 官方思考模式使用 65536 token；推理生成的额度同时供思考和回答使用。未识别的兼容模型采用保守默认值，遇到接口限制可在高级设置中覆盖。已有配置的数值会保留，选择「自动」并保存后才启用新策略。
 

@@ -134,7 +134,7 @@ def describe_failure(exc, stage, service="model"):
         }
     status = getattr(exc, "status", None)
     if type(status) is int and 100 <= status <= 599:
-        labels = {401: "鉴权失败", 403: "访问被拒绝", 404: "接口或模型不存在", 429: "限流或额度不足"}
+        labels = {401: "鉴权失败", 402: "余额或额度不足", 403: "访问被拒绝", 404: "接口或模型不存在", 429: "限流或额度不足"}
         details = {"category": "request", "code": "http_error", "service": service, "stage": stage,
                    "http_status": status, "label": ("搜索" if service == "search" else "模型") + labels.get(status, f"服务错误 HTTP {status}"),
                    "message": exc.public_message() if callable(getattr(exc, "public_message", None)) else f"服务返回 HTTP {status}，未接受本次请求。",

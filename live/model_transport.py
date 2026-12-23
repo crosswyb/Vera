@@ -22,7 +22,7 @@ class ModelHTTPError(RuntimeError):
 GO_PATHS = {"/zen/go/v1", "/inference/go/v1", "/inference/go/openai/v1"}
 ERROR_CODES = {"MissingSessionID", "api_key_expired", "invalid_api_key", "authentication_error",
                "invalid_request_error", "unsupported_parameter", "invalid_parameter", "model_not_found",
-               "permission_denied", "rate_limit_exceeded", "insufficient_quota"}
+               "permission_denied", "rate_limit_exceeded", "insufficient_quota", "insufficient_credits"}
 PARAMETERS = {"model": "模型名称", "max_tokens": "单次输出上限", "max_completion_tokens": "单次输出上限",
               "reasoning_effort": "推理强度", "response_format": "JSON 输出格式", "messages": "消息格式",
               "thinking": "思考开关", "stream": "流式输出"}
@@ -121,6 +121,8 @@ class ModelRequestError(ModelHTTPError):
             reason = "APIKey 已过期，请在 OpenCode 控制台创建新密钥并替换；重新登录不会续期旧密钥。"
         elif self.code in {"invalid_api_key", "authentication_error"} or self.status == 401:
             reason = "APIKey 校验失败，请检查密钥是否有效或已过期。"
+        elif self.status == 402 or self.code == "insufficient_credits":
+            reason = "服务账户余额或额度不足，请充值或调整账户用量后再试。"
         elif self.status == 400:
             reason = (f"服务拒绝了参数 {self.parameter}（{PARAMETERS[self.parameter]}），请按服务商支持范围调整。"
                       if self.parameter else "请求参数被服务拒绝，请检查接口类型与高级参数。")

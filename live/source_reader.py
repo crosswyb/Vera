@@ -1,185 +1,41 @@
 """Use the selected provider's search and returned originals, not a crawler.
 
-Only content is evidence; snippets locate pages. Result URLs are data and are
-never fetched by this process, including URLs found inside hostile webpages.
+Only returned originals or explicitly identified source extracts are evidence.
+Result URLs are data and are never fetched by this process.
 """
 
 import hashlib
-import ipaddress
-import json
 import math
 import re
 import threading
-import time
-from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from urllib.parse import parse_qsl, urlencode, urlsplit
 
-import requests
-
 from live.meeting_references import has_local_material
-from live.provider_settings import loopback_url, search_request_endpoint
 from live.output_validation import OutputValidationError
-from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
-from live.model_transport import ModelSessions, model_http_error
+from live.failure_diagnostics import RequestOutcomeUnknown
+# These public imports preserve existing callers of live.source_reader.
+from live.search_providers import (
+    SEARCH_CLIENT_CLASSES, DeepSeekSearch, ExaSearch, FirecrawlSearch, JinaSearch, KeenableSearch,
+    PerplexitySearch, SearchHTTP, SearchOutcomeUnknown, TavilySearch, build_search_client,
+    clean_source_text, source_url,
+)
 from live.original_evidence import infer_candidate_standard, official_source, related_standard_sources, target_for
 from live.workbench_contracts import ResearchAnswer
-
-
-def source_url(url):
-    parsed = urlsplit(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError("public HTTP(S) source required")
-    host = parsed.hostname.lower()
-    if host in {"localhost", "metadata.google.internal"} or host.endswith((".local", ".localhost", ".internal")):
-        raise ValueError("private source URL rejected")
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        address = None
-    if address is not None and not address.is_global:
-        raise ValueError("private source URL rejected")
-    if (parsed.port or 443) not in {80, 443} or len(url) > 3000:
-        raise ValueError("unsupported source URL")
-    return url
-
-
-class SearchOutcomeUnknown(RequestOutcomeUnknown):
-    pass
 
 
 class PublicQueryRequired(ValueError):
     """Raised when a safe public query cannot be produced automatically."""
 
 
-class SearchHTTP:
-    _CACHE_TTL_SECONDS = 600
-    _CACHE_MAX_ENTRIES = 128
-
-    def _init_transport(self):
-        if not hasattr(self, "sessions"):
-            self.sessions = ModelSessions()
-        if not hasattr(self, "_cache"):
-            self._cache = OrderedDict()
-            self._cache_lock = threading.Lock()
-
-    def close(self):
-        if hasattr(self, "sessions"):
-            self.sessions.close()
-
-    def matches_credential(self, endpoint, key):
-        return bool(key) and self.endpoint == endpoint and self._credential == (endpoint, key)
-
-    def request(self, query, payload, *, before_dispatch=None):
-        if not isinstance(query, str) or not query.strip() or len(query) > 128:
-            raise ValueError("search query requires 1 to 128 Unicode characters")
-        self._init_transport()
-        # Use the immutable credential binding, not a destination changed independently
-        # of the client. Redirects are disabled on both send paths below.
-        endpoint, key = self._credential
-        if not key or endpoint != self.endpoint:
-            raise ValueError("搜索凭据与当前接收方不匹配，请重新确认设置")
-        cache_key = (endpoint, json.dumps(payload, sort_keys=True, ensure_ascii=False))
-        use_cache = not loopback_url(self.endpoint)
-        now = time.monotonic()
-        if use_cache:
-            cached_raw = None
-            with self._cache_lock:
-                cached = self._cache.get(cache_key)
-                if cached is not None:
-                    expires_at, data = cached
-                    if expires_at > now:
-                        self._cache.move_to_end(cache_key)
-                        cached_raw = data
-                    else:
-                        self._cache.pop(cache_key, None)
-            if cached_raw is not None:
-                return json.loads(cached_raw)
-        reservation = self.budget.reserve()
-        started = time.monotonic()
-        with self.sessions.acquire() as session:
-            try:
-                headers = {"Authorization": "Bearer " + key}
-                options = {"timeout": (5, 25), "stream": True, "allow_redirects": False}
-                if before_dispatch:
-                    try:
-                        request = session.prepare_request(requests.Request("POST", endpoint, headers=headers, json=payload))
-                        before_dispatch()
-                    except Exception:
-                        self.budget.release_unused(reservation)
-                        raise
-                    response = session.send(request, **options)
-                else:
-                    response = session.post(endpoint, headers=headers, json=payload, **options)
-                with response:
-                    if response.status_code != 200:
-                        error = model_http_error(response)
-                        error.diagnostic = {**describe_failure(error, "searching", "search"), "request_id": reservation,
-                                            "elapsed_ms": round((time.monotonic() - started) * 1000)}
-                        self.budget.record(reservation, {"http_status": response.status_code, "diagnostic": error.diagnostic})
-                        raise error
-                    chunks, size = [], 0
-                    for chunk in response.iter_content(32768):
-                        size += len(chunk)
-                        if size > 1_000_000 or time.monotonic() - started > 25:
-                            diagnostic = request_details("response_too_large" if size > 1_000_000 else "response_deadline", "search",
-                                timeout=25, elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
-                            self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
-                            raise SearchOutcomeUnknown(diagnostic=diagnostic)
-                        chunks.append(chunk)
-            except requests.RequestException as exc:
-                diagnostic = transport_details(exc, "search", timeout=25,
-                    elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
-                self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
-                raise SearchOutcomeUnknown(diagnostic=diagnostic) from None
-        raw_bytes = b"".join(chunks)
-        parsed = json.loads(raw_bytes)
-        self.budget.record(reservation, {"state": "received"})
-        if use_cache:
-            with self._cache_lock:
-                self._cache[cache_key] = (time.monotonic() + self._CACHE_TTL_SECONDS, raw_bytes.decode("utf-8"))
-                self._cache.move_to_end(cache_key)
-                while len(self._cache) > self._CACHE_MAX_ENTRIES:
-                    self._cache.popitem(last=False)
-        return parsed
-
-
-class DeepSeekSearch(SearchHTTP):
-    def __init__(self, key, budget, endpoint="https://api.deepseek.com"):
-        self.endpoint = search_request_endpoint("deepseek", endpoint)
-        self._credential = (self.endpoint, key)
-        self.budget = budget
-        self._init_transport()
-
-    def search(self, query, *, before_dispatch=None):
-        result = self.request(query, {"query": query, "need_content": True, "count": 6},
-                              before_dispatch=before_dispatch)
-        # Actual API: {results}; published example: {code:0,data:{results}}.
-        data = result if isinstance(result.get("results"), list) else result.get("data") if result.get("code") == 0 else None
-        if not isinstance(data, dict) or not isinstance(data.get("results"), list):
-            raise RuntimeError("search response contract rejected")
-        return data["results"][:6]
-
-
-class TavilySearch(SearchHTTP):
-    def __init__(self, key, budget, endpoint="https://api.tavily.com"):
-        self.endpoint = search_request_endpoint("tavily", endpoint)
-        self._credential = (self.endpoint, key)
-        self.budget = budget
-        self._init_transport()
-
-    def search(self, query, *, fast=False, before_dispatch=None):
-        depth = "basic" if fast else "advanced"
-        result = self.request(query, {"query": query, "search_depth": depth, "max_results": 4,
-            "include_answer": False, "include_raw_content": "text", "auto_parameters": False}, before_dispatch=before_dispatch)
-        if not isinstance(result, dict) or not isinstance(result.get("results"), list):
-            raise RuntimeError("search response contract rejected")
-        # Tavily's content is a relevance snippet. Only raw_content can serve as
-        # a returned original; never silently promote a snippet to evidence.
-        return [{"url": item.get("url"), "title": item.get("title"), "date": item.get("published_date"),
-                 "content": item.get("raw_content"), "read_method": "tavily_search_returned_raw_content"}
-                for item in result["results"][:4] if isinstance(item, dict)]
+PERPLEXITY_EXTRACT = "perplexity_search_returned_extract"
+VALID_READ_METHODS = frozenset({
+    "deepseek_search_returned_content", "tavily_search_returned_raw_content",
+    "keenable_search_fetched_content", "exa_search_returned_text",
+    "firecrawl_search_returned_markdown", "jina_search_returned_markdown",
+    PERPLEXITY_EXTRACT, "synthetic_fixture",
+})
 
 
 def read_sources(results, *, include_metadata=False):
@@ -192,11 +48,22 @@ def read_sources(results, *, include_metadata=False):
             source_url(url)
         except (ValueError, TypeError):
             continue
+        # Only omission means a legacy DeepSeek-shaped record. A malformed or
+        # explicitly unknown source can never be promoted to an original.
+        method = item.get("read_method", "deepseek_search_returned_content")
+        if not isinstance(method, str) or method not in VALID_READ_METHODS:
+            continue
         body = item.get("content")
         if isinstance(body, str):
             if len(body) > 96_000:
                 body = body[:96_000]
-            body = clean_source_text(body)
+            if method == PERPLEXITY_EXTRACT:
+                # The vendor returns an extract, not a webpage. Choose one
+                # literal span; never join separate paragraphs/omitted text.
+                spans = re.split(r"(?:\.{3,}|…+|\r?\n)", body)
+                body = max((span.strip() for span in spans), key=len, default="")
+            else:
+                body = clean_source_text(body)
         has_body = isinstance(body, str) and len(body.strip()) >= 80
         if url in seen or not (has_body or include_metadata):
             continue
@@ -207,7 +74,7 @@ def read_sources(results, *, include_metadata=False):
                   "url": url, "text": text, "content_hash": content_hash,
                   "published_at": str(item.get("date"))[:100] if item.get("date") else None,
                   "retrieved_at": datetime.now(timezone.utc).isoformat(), "read_status": "read" if has_body else "metadata_only",
-                  "read_method": "tavily_search_returned_raw_content" if item.get("read_method") == "tavily_search_returned_raw_content" else "deepseek_search_returned_content",
+                  "read_method": method,
                   "date_origin": "provider_reported"}
         if content_hash:
             if content_hash in hashes:
@@ -234,30 +101,6 @@ def quote_catalog(sources):
                 options.append({"id": f"{source['id']}-quote-{number}", "source_id": source["id"], "quote": quote})
             start = end
     return options
-
-
-_BOILERPLATE_LINE = re.compile(
-    r"^(?:首页|导航|登录|注册|隐私政策|版权所有|联系我们|关于我们|网站地图|ICP备|公安网备|"
-    r"Skip to content|Sign in|Log in|Cookie|Privacy Policy|Terms of Service|All rights reserved|"
-    r"Copyright\s*©).*$", re.I
-)
-
-
-def clean_source_text(text):
-    """Strip obvious boilerplate nav/footer lines while preserving exact verbatim spans."""
-    if not isinstance(text, str) or len(text) < 200:
-        return text or ""
-    lines = text.splitlines()
-    kept = []
-    for line in lines:
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if len(stripped) <= 45 and _BOILERPLATE_LINE.match(stripped):
-            continue
-        kept.append(line)
-    cleaned = "\n".join(kept).strip()
-    return cleaned if len(cleaned) >= 80 else text.strip()
 
 
 def select_relevant_quotes(question, options, *, max_quotes=18, max_chars=6500):
@@ -705,15 +548,29 @@ class Researcher:
         self.choose_search = choose_search
         self._pool_lock = threading.Lock()
         self._search_pool = None
+        self._retired = False
 
-    def _get_search_pool(self):
+    def _parallel_queries(self, call, queries):
         with self._pool_lock:
-            if self._search_pool is None:
-                self._search_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="vera-search")
-            return self._search_pool
+            # An already pinned task may finish after an unrelated settings
+            # save. Do not create a new long-lived pool on a retired researcher.
+            if self._retired:
+                pending = None
+            else:
+                if self._search_pool is None:
+                    self._search_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="vera-search")
+                pending = [self._search_pool.submit(call, query) for query in queries]
+        if pending is None:
+            return [call(query) for query in queries]
+        try:
+            return [f.result() for f in pending]
+        finally:
+            for future in pending:
+                future.cancel()
 
     def close(self):
         with self._pool_lock:
+            self._retired = True
             pool, self._search_pool = self._search_pool, None
         if pool is not None:
             pool.shutdown(wait=False)
@@ -798,37 +655,60 @@ class Researcher:
         multi_search = (meeting.get("data_scope") == "real"
                         and (isinstance(self.search, SearchHTTP) or getattr(self.search, "supports_multi_query", False) is True))
 
-        def call_search(q_str):
-            # Validate before cache access, then again at the actual prepared POST.
-            # Search authorization is not a side effect of checking the model.
-            search_guard = search_dispatch or guard
+        deferred = getattr(self.search, "supports_deferred_fetch", False) is True
+        search_guard = search_dispatch or guard
+        options = {"before_dispatch": search_guard} if search_guard and isinstance(self.search, SearchHTTP) else {}
+
+        def call_search(q_str, *, fast=fast_search):
             if search_guard:
                 search_guard()
-            options = {"before_dispatch": search_guard} if search_guard and isinstance(self.search, SearchHTTP) else {}
-            if isinstance(self.search, TavilySearch):
-                options["fast"] = fast_search
-            return self.search.search(q_str, **options)
+            kwargs = dict(options)
+            if getattr(self.search, "supports_fast_mode", False) is True:
+                kwargs["fast"] = fast
+            lookup = self.search.search_candidates if deferred else self.search.search
+            return lookup(q_str, **kwargs)
 
-        if multi_search:
-            queries = build_search_queries(question, target, query)
-            if len(queries) > 1:
-                batches = list(self._get_search_pool().map(call_search, queries))
-                results = [item for batch in batches for item in (batch or [])]
-            else:
-                results = call_search(query)
+        # An explicitly approved owner query is not permission to send words
+        # from a private title, nor to expand the query or incur another search.
+        expand = multi_search and not (question.get("web_search_requested") or question.get("public_query_origin") == "owner")
+        if expand:
+            public_context = {"title": query, "public_query": query}
+            queries = build_search_queries(public_context, target_for(public_context), query)
         else:
-            results = call_search(query)
+            queries = [query]
+        if not queries:
+            raise PublicQueryRequired("请核对并填写允许公开发送的检索词")
+        if len(queries) > 1:
+            batches = self._parallel_queries(call_search, queries)
+            results = [item for batch in batches for item in (batch or [])]
+        else:
+            results = call_search(queries[0])
+        if deferred:
+            # Only a transient ranking copy sees the snippet. Drop it before
+            # passing URL/title/date to the content request or to persistence.
+            ranked = []
+            for item in results:
+                view = {**item, "text": item.get("_rank_snippet", "")}
+                ranked.append((authority_score(view, question, target), item))
+            ranked.sort(key=lambda pair: pair[0], reverse=True)
+            candidates, seen = [], set()
+            for _, item in ranked:
+                key = _canonical_source_key(item)
+                if key and key not in seen:
+                    seen.add(key)
+                    candidates.append({field: item.get(field) for field in ("url", "title", "date")})
+                if len(candidates) == 6:
+                    break
+            results = self.search.fetch_pages(candidates, **options)
         stage("reading")
         sources = read_sources(results, include_metadata=bool(target))
-        if multi_search and not any(s.get("read_status") == "read" for s in sources):
+        if expand and not deferred and not any(s.get("read_status") == "read" for s in sources):
             fallback_q = _broadened_fallback_query(query)
-            if fallback_q:
-                try:
-                    extra = call_search(fallback_q)
-                    if extra:
-                        sources = read_sources([*results, *extra], include_metadata=bool(target))
-                except Exception:
-                    pass
+            if fallback_q and fallback_q not in queries:
+                # Only a *successful*, empty round can broaden the query.
+                # Denied/unknown/over-budget is terminal, including on fallback.
+                extra = call_search(fallback_q, fast=False)
+                sources = read_sources([*results, *extra], include_metadata=bool(target))
         if len(sources) > 1:
             scored_sources = [(authority_score(s, question, target), idx, s) for idx, s in enumerate(sources)]
             scored_sources.sort(key=lambda item: (item[0], -item[1]), reverse=True)

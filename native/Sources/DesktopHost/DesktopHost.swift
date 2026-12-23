@@ -1981,7 +1981,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 ZSJH_WB_MODEL_MEETING_IDS=
                 ZSJH_WB_SEARCH_APPROVED=true
                 ZSJH_WB_SEARCH_MEETING_IDS=
-                ZSJH_WB_SEARCH_ENDPOINT=https://api.deepseek.com
+                # 搜索接口留空即使用所选服务商的默认地址。
+                ZSJH_WB_SEARCH_PROVIDER=deepseek
+                ZSJH_WB_SEARCH_ENDPOINT=
                 ZSJH_WB_SEARCH_API_KEY=
                 ZSJH_WB_SEARCH_REQUEST_LIMIT=unlimited
 

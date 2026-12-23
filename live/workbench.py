@@ -2893,8 +2893,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     sources.append({"id": str(source.get("id", ""))[:40], "url": url,
                         "title": str(source.get("title", ""))[:300], "excerpt": str(source.get("text", ""))[:240],
                         "retrieved_at": source.get("retrieved_at"), "published_at": source.get("published_at"),
-                        "read_status": "read", "read_method": source.get("read_method")})
-                p.update(sources=sources, result_count=max(0, int(details.get("result_count", 0))))
+                        "read_status": source.get("read_status", "metadata_only"), "read_method": source.get("read_method")})
+                p.update(sources=sources, result_count=max(0, int(details.get("result_count", 0))),
+                         source_count=sum(s["read_status"] == "read" for s in sources))
             elif kind.startswith("model_"):
                 model = p.setdefault("model", {})
                 if kind == "model_queued":
@@ -2926,7 +2927,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 raise ValueError("unknown research progress")
             if kind not in {"model_delta", "model_response"}:
                 p["events"] = (p.get("events", []) + [{"kind": kind, "at": now,
-                    **({"count": len(p["sources"])} if kind == "sources_ready" else {})}])[-16:]
+                    **({"count": p["source_count"]} if kind == "sources_ready" else {})}])[-16:]
             self.store._put(db, "wb_question", q["id"], q)
 
     def _valid_work(self, db, principal, work):

@@ -150,6 +150,10 @@ def article_number(value):
 
 
 def official_source(target, source):
+    if source.get("read_method") == "perplexity_search_returned_extract":
+        # An extract is useful for general questions, but does not establish
+        # the original document, its structure, version or clause context.
+        return "", "unverified"
     parsed = urlsplit(source["url"])
     host, path = (parsed.hostname or "").lower(), parsed.path.lower()
     if parsed.scheme != "https" or parsed.port not in {None, 443}:
@@ -239,7 +243,7 @@ def infer_candidate_standard(target, sources):
     all_hits = {}
     sources_by_id = {}
     for source in sources or []:
-        if source.get("read_status") != "read":
+        if source.get("read_status") != "read" or source.get("read_method") == "perplexity_search_returned_extract":
             continue
         parsed = urlsplit(source.get("url") or "")
         host = (parsed.hostname or "").lower()
@@ -298,7 +302,7 @@ def related_standard_sources(target, sources):
         return []
     matched = []
     for source in sources or []:
-        if source.get("read_status") != "read":
+        if source.get("read_status") != "read" or source.get("read_method") == "perplexity_search_returned_extract":
             continue
         text = (source.get("text") or "").strip()
         if len(text) < 40:

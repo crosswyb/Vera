@@ -244,7 +244,8 @@ class MeetingAsk:
 
     def _search_recipient(self, db, *, allow_write=False):
         """Track the active search account without storing its credential in a meeting."""
-        from live.provider_settings import credential_endpoint, search_request_endpoint
+        from live.provider_settings import (SEARCH_PROVIDER_LABELS, search_account_identity,
+                                           search_fetch_endpoint, search_request_endpoint)
 
         config = self.settings.current
         search = config.search
@@ -252,7 +253,10 @@ class MeetingAsk:
         endpoint = search_request_endpoint(search.provider, search.base_url)
         enabled = bool(search.enabled and key)
         # Key rotation, disable/enable and A→B→A are distinct approval epochs.
-        identity = json.dumps([credential_endpoint(search.provider, endpoint), key, enabled])
+        identity_fields = search_account_identity(config)
+        if self.settings.search_epoch:
+            identity_fields.append(self.settings.search_epoch)
+        identity = json.dumps(identity_fields)
         fingerprint = hmac.new(self.recipient_key, ("search:" + identity).encode(), hashlib.sha256).hexdigest()
         row = db.execute("SELECT data FROM records WHERE kind='wb_history_private' AND id='active_search_recipient'").fetchone()
         binding = json.loads(row[0]) if row else {}
@@ -263,9 +267,13 @@ class MeetingAsk:
             self.store._put(db, "wb_history_private", "active_search_recipient", binding)
         if not enabled:
             return None
-        return {"recipient_id": binding["recipient_id"],
-                "name": "Tavily" if search.provider == "tavily" else "DeepSeek Search",
-                "base_url": endpoint}
+        recipient = {"recipient_id": binding["recipient_id"],
+                     "name": SEARCH_PROVIDER_LABELS[search.provider],
+                     "base_url": endpoint}
+        fetch_url = search_fetch_endpoint(search.provider, search.base_url)
+        if fetch_url:
+            recipient["fetch_url"] = fetch_url
+        return recipient
 
     def _owned_meeting(self, db, principal, mid):
         m = self.evidence.check_meeting(db, principal, mid)

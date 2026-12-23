@@ -425,6 +425,153 @@ describe('saved compatible profiles', () => {
   })
 })
 
+describe('seven search provider settings', () => {
+  const baseSettings: ServiceSettingsResponse = {
+    revision: 1,
+    editable: true,
+    model: { provider: 'deepseek', name: 'deepseek-flash', base_url: 'https://api.deepseek.com', api_key_configured: true },
+    search: { provider: 'deepseek', base_url: 'https://api.deepseek.com/v1', enabled: true, use_model_key: true },
+  }
+  const mount = (settings: ServiceSettingsResponse = baseSettings, api = vi.fn()) =>
+    render(<AiSettingsTab settings={settings} api={api} isOwner onSettingsUpdated={vi.fn()} onReload={vi.fn()} />)
+  const provider = () => screen.getByLabelText('服务商', { selector: '#service-search-provider' }) as HTMLSelectElement
+  const url = () => document.getElementById('service-search-url') as HTMLInputElement
+  const key = () => document.getElementById('service-search-key') as HTMLInputElement
+  const select = (value: string) => fireEvent.change(provider(), { target: { value } })
+
+  it('shows seven choices and their exact POST targets, resets drafts between providers, and submits only the selected key', async () => {
+    const api = vi.fn().mockResolvedValue(baseSettings)
+    mount(baseSettings, api)
+    expect(Array.from(provider().options).map((o) => o.textContent)).toEqual([
+      'DeepSeek Search', 'Tavily', 'Keenable', 'Exa', 'Firecrawl', 'Jina Search', 'Perplexity Search',
+    ])
+    expect(screen.getByLabelText('复用文字模型的 DeepSeek 密钥')).toBeChecked()
+    const choices = [
+      ['tavily', 'https://api.tavily.com', '/search'],
+      ['keenable', 'https://api.keenable.ai', '/v1/search'],
+      ['exa', 'https://api.exa.ai', '/search'],
+      ['firecrawl', 'https://api.firecrawl.dev', '/v2/search'],
+      ['jina', 'https://s.jina.ai', '/'],
+      ['perplexity', 'https://api.perplexity.ai', '/search'],
+    ]
+    for (const [name, address, path] of choices) {
+      select(name)
+      expect(url()).toHaveValue(address)
+      expect(url()).toHaveAttribute('placeholder', address)
+      expect(key()).toHaveValue('')
+      expect(screen.queryByLabelText('复用文字模型的 DeepSeek 密钥')).toBeNull()
+      expect(screen.getByText(`检索词接收地址：${address}${path}`)).toBeVisible()
+      if (name === 'keenable') {
+        expect(screen.getByText('网页 URL 接收地址：https://api.keenable.ai/v1/fetch')).toBeVisible()
+        expect(screen.getByText(/搜索和读取分别计费，读取可能按页计费/)).toBeVisible()
+      }
+      fireEvent.change(key(), { target: { value: '<synthetic-current-key>' } })
+    }
+    expect(screen.getByText(/不保证整页或连续全文/)).toBeVisible()
+    fireEvent.click(screen.getByText('保存模型与搜索设置'))
+    await waitFor(() => expect(api).toHaveBeenCalledOnce())
+    expect(api.mock.calls[0][1].body.search).toMatchObject({
+      provider: 'perplexity', base_url: 'https://api.perplexity.ai', use_model_key: false, api_key: '<synthetic-current-key>',
+    })
+  })
+
+  it('restores saved per-provider addresses and preserves custom tenant case without borrowing a credential', () => {
+    mount({
+      ...baseSettings,
+      search: { provider: 'keenable', base_url: 'https://gateway.invalid/Team-A/v1', api_key_configured: true },
+      search_addresses: { exa: 'https://gateway.invalid/Team-B', firecrawl: 'http://localhost:3002/v1' },
+    })
+    expect(key().placeholder).toBe('留空保留密钥')
+    fireEvent.change(key(), { target: { value: 'synthetic-keenable-draft' } })
+    select('exa')
+    expect(url()).toHaveValue('https://gateway.invalid/Team-B')
+    expect(key()).toHaveValue('')
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+    select('jina')
+    expect(url()).toHaveValue('https://gateway.invalid/Team-B')
+    expect(screen.getByText('检索词接收地址：https://gateway.invalid/Team-B')).toBeVisible()
+    select('firecrawl')
+    expect(url()).toHaveValue('http://localhost:3002/v1')
+    expect(screen.getByText('检索词接收地址：http://localhost:3002/v1/search')).toBeVisible()
+    select('keenable')
+    expect(url()).toHaveValue('https://gateway.invalid/Team-A/v1')
+    expect(key().placeholder).toBe('留空保留密钥')
+    expect(key()).toHaveValue('')
+    fireEvent.change(url(), { target: { value: 'https://gateway.invalid/team-a/v1' } })
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+  })
+
+  it.each([
+    ['keenable', 'https://api.keenable.ai', 'https://API.KEENABLE.AI:443/v1/search/'],
+    ['exa', 'https://api.exa.ai', 'https://api.exa.ai/search'],
+    ['firecrawl', 'https://api.firecrawl.dev', 'https://api.firecrawl.dev/v2/search'],
+    ['jina', 'https://s.jina.ai', 'https://s.jina.ai/'],
+    ['perplexity', 'https://api.perplexity.ai', 'https://api.perplexity.ai/search'],
+  ])('recognizes the %s official endpoint alias and clears it when switching providers', (name, address, alias) => {
+    mount({ ...baseSettings, search: { provider: name, base_url: address, api_key_configured: true } })
+    fireEvent.change(url(), { target: { value: alias } })
+    expect(key().placeholder).toBe('留空保留密钥')
+    select('tavily')
+    expect(url()).toHaveValue('https://api.tavily.com')
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+  })
+
+  it('does not alter explicit Jina self-hosted routes or mistake a hostname for a path', () => {
+    mount({ ...baseSettings, search: { provider: 'jina', base_url: 'https://fixture.invalid/Team-A/chat/completions/', api_key_configured: true } })
+    expect(screen.getByText('检索词接收地址：https://fixture.invalid/Team-A/chat/completions/')).toBeVisible()
+    expect(key().placeholder).toBe('留空保留密钥')
+    fireEvent.change(url(), { target: { value: 'https://fixture.invalid/Team-A/chat/completions' } })
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+    expect(screen.getByText('检索词接收地址：https://fixture.invalid/Team-A/chat/completions')).toBeVisible()
+    fireEvent.change(url(), { target: { value: 'https://search' } })
+    select('keenable')
+    expect(screen.getByText('检索词接收地址：https://search/v1/search')).toBeVisible()
+  })
+
+  it('does not conflate Firecrawl v1 and v2 credential scopes', () => {
+    mount({ ...baseSettings, search: { provider: 'firecrawl', base_url: 'https://api.firecrawl.dev/v1', api_key_configured: true } })
+    fireEvent.change(url(), { target: { value: 'https://api.firecrawl.dev/v1/search' } })
+    expect(key().placeholder).toBe('留空保留密钥')
+    fireEvent.change(url(), { target: { value: 'https://api.firecrawl.dev/v2' } })
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+    expect(screen.getByText('检索词接收地址：https://api.firecrawl.dev/v2/search')).toBeVisible()
+  })
+
+  it('distinguishes zero-body connectivity from a usable result and ignores a response after switching', async () => {
+    let resolveLate!: (value: object) => void
+    const api = vi.fn()
+      .mockResolvedValueOnce({ ok: true, source_count: 0, warning: '请检查额度' })
+      .mockResolvedValueOnce({ ok: true, source_count: 2, message: '返回 2 份可引用正文' })
+      .mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve }))
+    mount({ ...baseSettings, search: { provider: 'exa', base_url: 'https://api.exa.ai' } }, api)
+    const test = screen.getByRole('button', { name: '测试搜索连接' })
+    fireEvent.click(test)
+    expect(await screen.findByText(/已连通，但没有可引用正文/)).toHaveClass('text-[var(--warning)]')
+    expect(screen.queryByText(/连接正常/)).toBeNull()
+    fireEvent.click(test)
+    expect(await screen.findByText(/连接正常.*2 份可引用正文/)).toBeVisible()
+    fireEvent.click(test)
+    select('jina')
+    await act(async () => resolveLate({ ok: true, source_count: 3, message: '过时结果' }))
+    expect(screen.queryByText(/过时结果|连接正常|没有可引用正文/)).toBeNull()
+    expect(test).toBeEnabled()
+  })
+
+  it('surfaces an explicit disabled-search load warning without disabling model settings', () => {
+    mount({
+      ...baseSettings,
+      search: { provider: 'deepseek', base_url: 'https://api.deepseek.com', enabled: false, use_model_key: false },
+      warning: '旧搜索服务无法识别，请重新配置。其他服务保持不变。',
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('旧搜索服务无法识别')
+    expect(screen.getByLabelText('启用网页搜索')).not.toBeChecked()
+    expect(screen.getByLabelText('启用文字模型')).toBeEnabled()
+    select('perplexity')
+    expect(url()).toHaveValue('https://api.perplexity.ai')
+    expect(screen.getByText(/网页摘录/)).toBeVisible()
+  })
+})
+
 describe('meeting model consent', () => {
   const a = { recipient_id: 'a'.repeat(64), name: '示例模型', base_url: 'https://model.invalid/v1' }
   const b = { ...a, recipient_id: 'b'.repeat(64) }
@@ -468,6 +615,25 @@ describe('meeting model consent', () => {
       model: true, model_recipient: a.recipient_id, search: true,
       search_recipient: search2.recipient_id, auto_search: false,
     }))
+  })
+
+  it('discloses both Keenable recipients before allowing a new search grant', async () => {
+    const searchRecipient = { recipient_id: 'k'.repeat(64), name: 'Keenable',
+      base_url: 'https://fixture.invalid/v1/search', fetch_url: 'https://fixture.invalid/v1/fetch' }
+    const onSave = vi.fn().mockResolvedValue(undefined)
+    render(<PermissionsDialog open onOpenChange={vi.fn()} onSave={onSave}
+      initial={{ model: true, model_recipient: a.recipient_id, search: false, auto_search: false }}
+      recipient={a} searchRecipient={searchRecipient} />)
+    expect(screen.getByText(/公开检索词接收方：Keenable.*fixture.invalid\/v1\/search/)).toBeVisible()
+    expect(screen.getByText(/发送选中的网页 URL：https:\/\/fixture.invalid\/v1\/fetch/)).toBeVisible()
+    expect(screen.getByText('搜索和读取分别计费，读取可能按页计费。')).toBeVisible()
+    const search = screen.getByLabelText('允许使用搜索服务')
+    expect(search).not.toBeChecked()
+    fireEvent.click(search)
+    fireEvent.click(screen.getByText('保存授权'))
+    await waitFor(() => expect(onSave).toHaveBeenCalledWith(expect.objectContaining({
+      search: true, search_recipient: searchRecipient.recipient_id,
+    })))
   })
 
   it('does not transfer opt-in across targets in a new meeting', async () => {
