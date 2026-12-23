@@ -49,6 +49,39 @@ struct SpeakerKeychainTarget: Codable, Equatable {
     }
 }
 
+/// Suppresses legacy CSSM `SecurityAgent` UI prompts during file-keychain operations so an
+/// untrusted ACL or locked keychain fails closed immediately instead of hanging background work.
+enum SpeakerKeychainInteractionGuard {
+    private static let lock = NSRecursiveLock()
+    private static var depth = 0
+    private static var savedPrevious: Bool?
+
+    static func withoutUI<T>(_ body: () throws -> T) rethrows -> T {
+        lock.lock()
+        if depth == 0 {
+            var previous: DarwinBoolean = false
+            if SecKeychainGetUserInteractionAllowed(&previous) == errSecSuccess {
+                savedPrevious = previous.boolValue
+            } else {
+                savedPrevious = nil
+            }
+            _ = SecKeychainSetUserInteractionAllowed(false)
+        }
+        depth += 1
+        defer {
+            depth -= 1
+            if depth == 0 {
+                if let restore = savedPrevious, restore {
+                    _ = SecKeychainSetUserInteractionAllowed(true)
+                }
+                savedPrevious = nil
+            }
+            lock.unlock()
+        }
+        return try body()
+    }
+}
+
 /// Only DesktopHost can bind the explicitly selected file-Keychain target.
 /// There is no production-created instance until signed upgrade tests pass.
 struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
@@ -91,34 +124,246 @@ struct FileKeychainSpeakerKeys: SpeakerMasterKeyProvider {
         return q
     }
     func create(domain: UUID) throws -> SymmetricKey {
-        let key = SymmetricKey(size: .bits256)
-        var q = query(domain)
-        q[kSecUseKeychain] = try keychain()
-        q[kSecValueData] = key.withUnsafeBytes { Data($0) }
-        guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw SpeakerVaultError.unavailable }
-        // macOS securityd atomically rewrites the file-keychain inode on write;
-        // verify the path still resolves to a regular, single-link, uid-owned file on the same device.
-        let rewritten = try SpeakerKeychainTarget(path: target.path)
-        guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
-        return key
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let key = SymmetricKey(size: .bits256)
+            var q = query(domain)
+            q[kSecUseKeychain] = try keychain()
+            q[kSecValueData] = key.withUnsafeBytes { Data($0) }
+            guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { throw SpeakerVaultError.unavailable }
+            // macOS securityd atomically rewrites the file-keychain inode on write;
+            // verify the path still resolves to a regular, single-link, uid-owned file on the same device.
+            let rewritten = try SpeakerKeychainTarget(path: target.path)
+            guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
+            return key
+        }
     }
     func read(domain: UUID) throws -> SymmetricKey {
-        var q = try lookup(domain)
-        q[kSecReturnData] = true
-        q[kSecMatchLimit] = kSecMatchLimitOne
-        var result: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
-              let data = result as? Data, data.count == 32 else { throw SpeakerVaultError.unavailable }
-        try target.verify()
-        return SymmetricKey(data: data)
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            var q = try lookup(domain)
+            q[kSecReturnData] = true
+            q[kSecMatchLimit] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(q as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data, data.count == 32 else { throw SpeakerVaultError.unavailable }
+            try target.verify()
+            return SymmetricKey(data: data)
+        }
     }
     func delete(domain: UUID) throws {
-        let status = SecItemDelete(try lookup(domain) as CFDictionary)
-        let rewritten = try SpeakerKeychainTarget(path: target.path)
-        guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
-        // Only an explicit success proves a file-Keychain item was erased.
-        // Missing in this target is not evidence of another target's deletion.
-        guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let status = SecItemDelete(try lookup(domain) as CFDictionary)
+            let rewritten = try SpeakerKeychainTarget(path: target.path)
+            guard rewritten.identity.device == target.identity.device else { throw SpeakerVaultError.unavailable }
+            // Only an explicit success proves a file-Keychain item was erased.
+            // Missing in this target is not evidence of another target's deletion.
+            guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
+        }
+    }
+}
+
+/// Stores the 32-byte AES-256 domain master key directly in the user's macOS login keychain
+/// (version 512, partition-ID aware across same-Team Developer ID upgrades) instead of nesting
+/// a deprecated file-based SecKeychain inside the vault directory.
+struct LoginKeychainSpeakerKeys: SpeakerMasterKeyProvider {
+    let service: String
+    let resolveKeychain: @Sendable () throws -> SecKeychain
+
+    init(service: String = "com.zsjh.workbench.speaker-vault-master.v2",
+         resolveKeychain: (@Sendable () throws -> SecKeychain)? = nil) {
+        self.service = service
+        if let resolveKeychain {
+            self.resolveKeychain = resolveKeychain
+        } else {
+            self.resolveKeychain = {
+                var defaultKC: SecKeychain?
+                guard SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC else {
+                    throw SpeakerVaultError.unavailable
+                }
+                var status: SecKeychainStatus = 0
+                guard SecKeychainGetStatus(defaultKC, &status) == errSecSuccess,
+                      (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                    throw SpeakerVaultError.unavailable
+                }
+                return defaultKC
+            }
+        }
+    }
+
+    private func baseQuery(_ domain: UUID) -> [CFString: Any] {
+        let context = LAContext()
+        context.interactionNotAllowed = true
+        return [
+            kSecClass: kSecClassGenericPassword,
+            kSecAttrService: service,
+            kSecAttrAccount: domain.uuidString,
+            kSecAttrSynchronizable: false,
+            kSecUseAuthenticationContext: context,
+        ]
+    }
+
+    func create(domain: UUID) throws -> SymmetricKey {
+        let key = SymmetricKey(size: .bits256)
+        try importKey(key, domain: domain)
+        return key
+    }
+
+    func importKey(_ key: SymmetricKey, domain: UUID) throws {
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let raw = key.withUnsafeBytes { Data($0) }
+            guard raw.count == 32 else { throw SpeakerVaultError.corrupt }
+            if let existing = try? read(domain: domain),
+               existing.withUnsafeBytes({ Data($0) }) == raw {
+                return
+            }
+            let kc = try resolveKeychain()
+            var addQuery = baseQuery(domain)
+            addQuery[kSecUseKeychain] = kc
+            addQuery[kSecValueData] = raw
+            var status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                var delQuery = baseQuery(domain)
+                delQuery[kSecMatchSearchList] = [kc]
+                SecItemDelete(delQuery as CFDictionary)
+                status = SecItemAdd(addQuery as CFDictionary, nil)
+            }
+            guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
+            let verified = try read(domain: domain)
+            guard verified.withUnsafeBytes({ Data($0) }) == raw else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+    }
+
+    func read(domain: UUID) throws -> SymmetricKey {
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let kc = try resolveKeychain()
+            var query = baseQuery(domain)
+            query[kSecMatchSearchList] = [kc]
+            query[kSecReturnData] = true
+            query[kSecMatchLimit] = kSecMatchLimitOne
+            var result: CFTypeRef?
+            guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+                  let data = result as? Data, data.count == 32 else {
+                throw SpeakerVaultError.unavailable
+            }
+            return SymmetricKey(data: data)
+        }
+    }
+
+    func delete(domain: UUID) throws {
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let kc = try resolveKeychain()
+            var query = baseQuery(domain)
+            query[kSecMatchSearchList] = [kc]
+            guard SecItemDelete(query as CFDictionary) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+    }
+}
+
+/// Workspace-scoped 32-byte key file (0600, no-backup) used by isolated custom state
+/// directories and unsigned local ad-hoc builds so they never pollute or prompt login.keychain-db.
+struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
+    let root: URL
+
+    init(root: URL) {
+        self.root = root
+    }
+
+    private func keyFileName(domain: UUID) -> String {
+        ".isolated-vault-key.\(domain.uuidString)"
+    }
+
+    private func keyURL(domain: UUID) -> URL {
+        root.appendingPathComponent(keyFileName(domain: domain))
+    }
+
+    func hasKey(domain: UUID) -> Bool {
+        var st = stat()
+        return lstat(keyURL(domain: domain).path, &st) == 0
+            && (st.st_mode & S_IFMT) == S_IFREG
+            && st.st_uid == geteuid()
+            && st.st_nlink == 1
+            && (st.st_mode & 0o077) == 0
+            && st.st_size == 32
+    }
+
+    func create(domain: UUID) throws -> SymmetricKey {
+        let key = SymmetricKey(size: .bits256)
+        try importKey(key, domain: domain)
+        return key
+    }
+
+    func importKey(_ key: SymmetricKey, domain: UUID) throws {
+        let raw = key.withUnsafeBytes { Data($0) }
+        guard raw.count == 32 else { throw SpeakerVaultError.corrupt }
+        let dirFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { throw SpeakerVaultError.unavailable }
+        defer { close(dirFD) }
+        var dirStat = stat()
+        guard fstat(dirFD, &dirStat) == 0, dirStat.st_uid == geteuid(),
+              (dirStat.st_mode & S_IFMT) == S_IFDIR, (dirStat.st_mode & 0o077) == 0 else {
+            throw SpeakerVaultError.unsafeDirectory
+        }
+        let finalName = keyFileName(domain: domain)
+        let tmpName = finalName + ".tmp"
+        var stale = stat()
+        if fstatat(dirFD, tmpName, &stale, AT_SYMLINK_NOFOLLOW) == 0 {
+            guard (stale.st_mode & S_IFMT) == S_IFREG, stale.st_uid == geteuid(),
+                  stale.st_nlink == 1, (stale.st_mode & 0o077) == 0,
+                  unlinkat(dirFD, tmpName, 0) == 0 else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+        }
+        let fd = openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SpeakerVaultError.unavailable }
+        do {
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
+            guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
+        } catch {
+            close(fd)
+            _ = unlinkat(dirFD, tmpName, 0)
+            throw error
+        }
+        close(fd)
+        var tmpURL = root.appendingPathComponent(tmpName)
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try tmpURL.setResourceValues(vals)
+        guard renameat(dirFD, tmpName, dirFD, finalName) == 0, fsync(dirFD) == 0 else {
+            _ = unlinkat(dirFD, tmpName, 0)
+            throw SpeakerVaultError.unavailable
+        }
+        let verified = try read(domain: domain)
+        guard verified.withUnsafeBytes({ Data($0) }) == raw else {
+            throw SpeakerVaultError.unavailable
+        }
+    }
+
+    func read(domain: UUID) throws -> SymmetricKey {
+        let fd = open(keyURL(domain: domain).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw SpeakerVaultError.unavailable }
+        defer { close(fd) }
+        var st = stat()
+        guard fstat(fd, &st) == 0, st.st_uid == geteuid(),
+              (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1,
+              (st.st_mode & 0o777) == 0o600, st.st_size == 32,
+              let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: 33),
+              data.count == 32 else {
+            throw SpeakerVaultError.unavailable
+        }
+        return SymmetricKey(data: data)
+    }
+
+    func delete(domain: UUID) throws {
+        let path = keyURL(domain: domain).path
+        var st = stat()
+        guard lstat(path, &st) == 0, st.st_uid == geteuid(),
+              (st.st_mode & S_IFMT) == S_IFREG, st.st_nlink == 1,
+              (st.st_mode & 0o077) == 0, unlink(path) == 0 else {
+            throw SpeakerVaultError.unavailable
+        }
     }
 }
 
@@ -156,6 +401,7 @@ enum SpeakerVaultUse { case stage, read, erase }
 final class SpeakerVault {
     enum OpenMode { case create, use, cleanup }
     enum Erasure { case removed, unallocated }
+    enum LegacyMigrationOutcome { case notNeeded, migrated }
     private struct DirectoryReceipt: Codable, Equatable {
         let scope: SpeakerVaultScope
         let identity: SpeakerFileIdentity
@@ -463,5 +709,162 @@ final class SpeakerVault {
         // failed, absence alone does not acknowledge a durable cleanup.
         guard synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.unavailable }
         return .removed
+    }
+
+    private static func domainHasNoCiphertextBlobs(dirPath: String) -> Bool {
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dirPath) else {
+            return false
+        }
+        return !entries.contains { $0.hasSuffix(".vsc") || $0.hasSuffix(".pending") }
+    }
+
+    /// Migrates a legacy V1 file-keychain domain receipt (`.domain` with `keychain != nil`)
+    /// to a V2 receipt (`keychain == nil`) backed by `destinationKeys`, tolerating `st_ino`
+    /// rotation caused by macOS `securityd` atomic rewrites of `.keychain-db` while still
+    /// enforcing canonical path, same device, UID ownership, 0600 permissions, and single link.
+    /// When `allowEmptyDomainRekey` is true and the legacy keychain item cannot be read (e.g.
+    /// orphaned by a deleted unsigned dev build), re-keys ONLY if zero `.vsc`/`.pending`
+    /// ciphertext blobs remain in the domain directory.
+    static func migrateLegacyKeychainIfNeeded(
+        parent: URL,
+        scope: SpeakerVaultScope,
+        expectedLegacyKeychainPath: String,
+        legacyService: String = "com.zsjh.workbench.speaker-vault.v1",
+        allowEmptyDomainRekey: Bool = false,
+        unlockLegacyKeychain: @escaping (SecKeychain) throws -> Void,
+        importKey: (SymmetricKey) throws -> Void,
+        destinationKeys: any SpeakerMasterKeyProvider,
+        ownerSessionActive: @escaping () -> Bool
+    ) throws -> LegacyMigrationOutcome {
+        guard ownerSessionActive() else { throw SpeakerVaultError.unauthorized }
+        let domainName = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
+        let location = parent.appendingPathComponent(domainName, isDirectory: true)
+        do {
+            let flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+            let parentFD = open(parent.path, flags)
+            if parentFD < 0 {
+                if errno == ENOENT { return .notNeeded }
+                throw SpeakerVaultError.unavailable
+            }
+            defer { close(parentFD) }
+            _ = try Self.directoryIdentity(parentFD)
+            let fd = openat(parentFD, domainName, flags)
+            if fd < 0 {
+                if errno == ENOENT { return .notNeeded }
+                throw SpeakerVaultError.unavailable
+            }
+            defer { close(fd) }
+            guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
+            let identity = try Self.directoryIdentity(fd)
+            var dotStat = stat()
+            if fstatat(fd, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { return .notNeeded }
+                throw SpeakerVaultError.unavailable
+            }
+            let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
+            guard receipt.scope == scope, receipt.identity == identity else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            guard let legacyTarget = receipt.keychain else {
+                return .notNeeded
+            }
+            try Self.assertExcludedFromBackup(location)
+            guard legacyTarget.path == expectedLegacyKeychainPath else {
+                throw SpeakerVaultError.unsafeDirectory
+            }
+            let migratedMasterKey: SymmetricKey
+            do {
+                var kcInfo = stat()
+                guard lstat(expectedLegacyKeychainPath, &kcInfo) == 0,
+                      Self.regularInfo(kcInfo),
+                      kcInfo.st_dev == legacyTarget.identity.device else {
+                    throw SpeakerVaultError.unavailable
+                }
+                let currentTarget = try SpeakerKeychainTarget(path: expectedLegacyKeychainPath)
+                let legacyKeys = FileKeychainSpeakerKeys(
+                    target: currentTarget,
+                    service: legacyService,
+                    unlock: unlockLegacyKeychain
+                )
+                let existingMaster = try legacyKeys.read(domain: scope.domain)
+                try importKey(existingMaster)
+                migratedMasterKey = existingMaster
+            } catch {
+                guard allowEmptyDomainRekey, Self.domainHasNoCiphertextBlobs(dirPath: location.path) else {
+                    throw error
+                }
+                migratedMasterKey = try destinationKeys.create(domain: scope.domain)
+            }
+            let verifiedKey = try destinationKeys.read(domain: scope.domain)
+            guard verifiedKey.withUnsafeBytes({ Data($0) }) == migratedMasterKey.withUnsafeBytes({ Data($0) }) else {
+                throw SpeakerVaultError.unavailable
+            }
+            let tmpName = ".domain.migrating"
+            var stale = stat()
+            if fstatat(fd, tmpName, &stale, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard Self.regularInfo(stale), unlinkat(fd, tmpName, 0) == 0 else {
+                    throw SpeakerVaultError.unsafeDirectory
+                }
+            }
+            let tmpFD = openat(fd, tmpName, O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0o600)
+            guard tmpFD >= 0 else { throw SpeakerVaultError.unavailable }
+            do {
+                let encoded = try JSONEncoder().encode(DirectoryReceipt(scope: scope, identity: identity, keychain: nil))
+                try FileHandle(fileDescriptor: tmpFD, closeOnDealloc: false).write(contentsOf: encoded)
+                guard fsync(tmpFD) == 0 else { throw SpeakerVaultError.unavailable }
+            } catch {
+                close(tmpFD)
+                _ = unlinkat(fd, tmpName, 0)
+                throw error
+            }
+            close(tmpFD)
+            guard try Self.directoryIdentity(fd) == identity,
+                  renameat(fd, tmpName, fd, ".domain") == 0,
+                  fsync(fd) == 0, fsync(parentFD) == 0 else {
+                _ = unlinkat(fd, tmpName, 0)
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        // Lock on `fd` has been released; confirm normal V2 reopen succeeds.
+        _ = try SpeakerVault(
+            parent: parent,
+            scope: scope,
+            mode: .use,
+            keys: destinationKeys,
+            ownerSessionActive: ownerSessionActive
+        ) { _, _ in false }
+        return .migrated
+    }
+
+    /// Returns true if any domain directory under `parent` still has a `.domain` receipt
+    /// referencing a legacy file keychain (or cannot be verified as V2).
+    static func hasAnyLegacyKeychainReference(parent: URL) -> Bool {
+        let flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW
+        let parentFD = open(parent.path, flags)
+        guard parentFD >= 0 else { return true }
+        defer { close(parentFD) }
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
+            return true
+        }
+        for name in entries {
+            var st = stat()
+            guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR else { continue }
+            let subFD = openat(parentFD, name, flags)
+            guard subFD >= 0 else { return true }
+            defer { close(subFD) }
+            var dotStat = stat()
+            if fstatat(subFD, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) != 0 {
+                if errno == ENOENT { continue }
+                return true
+            }
+            guard let receipt: DirectoryReceipt = try? Self.getReceipt(".domain", subFD) else {
+                return true
+            }
+            if receipt.keychain != nil {
+                return true
+            }
+        }
+        return false
     }
 }

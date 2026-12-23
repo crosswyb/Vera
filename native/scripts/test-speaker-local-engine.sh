@@ -29,6 +29,187 @@ swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
   -o "$tmp/engine-smoke"
 "$tmp/engine-smoke"
 
+# 1b. Two-binary cross-signature non-interactive ACL check:
+# Prove an untrusted foreign V1 file keychain fails closed immediately (<3s, zero SecurityAgent hang)
+# while .vsc exists, and self-heals to V2 once all .vsc blobs are erased via key-free cleanup.
+mkdir -p "$tmp/untrusted-v1"
+chmod 0700 "$tmp/untrusted-v1"
+cat > "$tmp/ForeignWriter.swift" <<'EOF'
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+@main
+struct ForeignWriter {
+    static func main() throws {
+        let dirPath = CommandLine.arguments[1]
+        let realC = Darwin.realpath(dirPath, nil)!
+        let dir = URL(fileURLWithPath: String(cString: realC), isDirectory: true)
+        free(realC)
+        let pass = Array("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".utf8)
+        let kcPath = dir.appendingPathComponent("vera-speaker-vault.keychain-db").path
+        var kc: SecKeychain?
+        precondition(SecKeychainCreate(kcPath, UInt32(pass.count), pass, false, nil, &kc) == errSecSuccess)
+        precondition(chmod(kcPath, 0o600) == 0)
+        var kcURL = URL(fileURLWithPath: kcPath)
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try kcURL.setResourceValues(vals)
+        let scope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        let initKeys = FileKeychainSpeakerKeys(target: try SpeakerKeychainTarget(path: kcPath),
+                                               service: "com.zsjh.workbench.speaker-vault.v1") { k in
+            guard SecKeychainUnlock(k, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        _ = try SpeakerVault(parent: dir, scope: scope, mode: .create, keys: initKeys, ownerSessionActive: { true }) { _, _ in false }
+        precondition(chmod(kcPath, 0o600) == 0)
+        try kcURL.setResourceValues(vals)
+        let settledKeys = FileKeychainSpeakerKeys(target: try SpeakerKeychainTarget(path: kcPath),
+                                                  service: "com.zsjh.workbench.speaker-vault.v1") { k in
+            guard SecKeychainUnlock(k, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let ref = SpeakerSampleVersion(scope: scope, profile: UUID(), source: UUID(),
+                                       modelGeneration: UUID(), version: 1)
+        let writer = try SpeakerVault(parent: dir, scope: scope, mode: .use, keys: settledKeys,
+                                      ownerSessionActive: { true }) { r, op in r == ref && op == .stage }
+        try writer.recordClaimIntent(ref)
+        try writer.stage(Data(repeating: 0x33, count: 1024), as: ref)
+        try writer.verifyPublishedStage(ref)
+        let meta: [String: String] = [
+            "project": scope.project.uuidString,
+            "owner": scope.owner.uuidString,
+            "domain": scope.domain.uuidString,
+            "profile": ref.profile.uuidString,
+            "source": ref.source.uuidString,
+            "gen": ref.modelGeneration.uuidString,
+        ]
+        try JSONSerialization.data(withJSONObject: meta).write(to: dir.appendingPathComponent("meta.json"))
+    }
+}
+EOF
+cat > "$tmp/ForeignMigrator.swift" <<'EOF'
+import CryptoKit
+import Darwin
+import Foundation
+import Security
+
+@main
+struct ForeignMigrator {
+    static func main() throws {
+        let dirPath = CommandLine.arguments[1]
+        let realC = Darwin.realpath(dirPath, nil)!
+        let dir = URL(fileURLWithPath: String(cString: realC), isDirectory: true)
+        free(realC)
+        let meta = try JSONSerialization.jsonObject(with: Data(contentsOf: dir.appendingPathComponent("meta.json"))) as! [String: String]
+        let scope = SpeakerVaultScope(
+            project: UUID(uuidString: meta["project"]!)!,
+            owner: UUID(uuidString: meta["owner"]!)!,
+            domain: UUID(uuidString: meta["domain"]!)!
+        )
+        let ref = SpeakerSampleVersion(
+            scope: scope,
+            profile: UUID(uuidString: meta["profile"]!)!,
+            source: UUID(uuidString: meta["source"]!)!,
+            modelGeneration: UUID(uuidString: meta["gen"]!)!,
+            version: 1
+        )
+        let pass = Array("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".utf8)
+        let kcPath = dir.appendingPathComponent("vera-speaker-vault.keychain-db").path
+        let isoKeys = IsolatedFileSpeakerKeys(root: dir)
+
+        let t0 = ContinuousClock.now
+        var failedClosed = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: dir, scope: scope, expectedLegacyKeychainPath: kcPath,
+                legacyService: "com.zsjh.workbench.speaker-vault.v1",
+                allowEmptyDomainRekey: false,
+                unlockLegacyKeychain: { k in
+                    guard SecKeychainUnlock(k, UInt32(pass.count), pass, true) == errSecSuccess else {
+                        throw SpeakerVaultError.unavailable
+                    }
+                },
+                importKey: { try isoKeys.importKey($0, domain: scope.domain) },
+                destinationKeys: isoKeys, ownerSessionActive: { true }
+            )
+        } catch SpeakerVaultError.unavailable {
+            failedClosed = true
+        }
+        let elapsed = t0.duration(to: .now)
+        precondition(failedClosed && elapsed < .seconds(3), "untrusted V1 must fail closed fast without SecurityAgent: \(elapsed)")
+
+        // With existing .vsc still on disk, allowEmptyDomainRekey=true must STILL refuse re-keying!
+        var refusedNonEmptyRekey = false
+        do {
+            _ = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+                parent: dir, scope: scope, expectedLegacyKeychainPath: kcPath,
+                legacyService: "com.zsjh.workbench.speaker-vault.v1",
+                allowEmptyDomainRekey: true,
+                unlockLegacyKeychain: { k in
+                    guard SecKeychainUnlock(k, UInt32(pass.count), pass, true) == errSecSuccess else {
+                        throw SpeakerVaultError.unavailable
+                    }
+                },
+                importKey: { try isoKeys.importKey($0, domain: scope.domain) },
+                destinationKeys: isoKeys, ownerSessionActive: { true }
+            )
+        } catch SpeakerVaultError.unavailable {
+            refusedNonEmptyRekey = true
+        }
+        precondition(refusedNonEmptyRekey, "must never re-key while .vsc ciphertext exists")
+
+        // After key-free cleanup removes the only .vsc blob, allowEmptyDomainRekey=true self-heals to V2.
+        do {
+            let cleaner = try SpeakerVault(parent: dir, scope: scope, mode: .cleanup,
+                                           ownerSessionActive: { true }) { r, op in r == ref && op == .erase }
+            let erased = try cleaner.erase(ref, attestUnallocated: true)
+            precondition(erased == .removed)
+        }
+        let healed = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: dir, scope: scope, expectedLegacyKeychainPath: kcPath,
+            legacyService: "com.zsjh.workbench.speaker-vault.v1",
+            allowEmptyDomainRekey: true,
+            unlockLegacyKeychain: { k in
+                guard SecKeychainUnlock(k, UInt32(pass.count), pass, true) == errSecSuccess else {
+                    throw SpeakerVaultError.unavailable
+                }
+            },
+            importKey: { try isoKeys.importKey($0, domain: scope.domain) },
+            destinationKeys: isoKeys, ownerSessionActive: { true }
+        )
+        precondition(healed == .migrated && !SpeakerVault.hasAnyLegacyKeychainReference(parent: dir), "empty domain must self-heal to V2")
+        let ref2 = SpeakerSampleVersion(scope: scope, profile: UUID(), source: UUID(), modelGeneration: ref.modelGeneration, version: 1)
+        let payload2 = Data(repeating: 0x77, count: 1024)
+        do {
+            let writer2 = try SpeakerVault(parent: dir, scope: scope, mode: .use, keys: isoKeys,
+                                           ownerSessionActive: { true }) { r, op in r == ref2 && op == .stage }
+            try writer2.recordClaimIntent(ref2)
+            try writer2.stage(payload2, as: ref2)
+            try writer2.verifyPublishedStage(ref2)
+        }
+        do {
+            let reader2 = try SpeakerVault(parent: dir, scope: scope, mode: .use, keys: isoKeys,
+                                           ownerSessionActive: { true }) { r, op in r == ref2 && op == .read }
+            let read2 = try reader2.read(ref2)
+            precondition(read2 == payload2, "re-keyed empty domain V2 round-trip mismatch")
+        }
+        print("Two-binary non-interactive ACL fail-closed + empty-domain V2 self-heal OK (\(elapsed))")
+    }
+}
+EOF
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
+  "$root/Sources/DesktopHost/SpeakerVault.swift" "$tmp/ForeignWriter.swift" -o "$tmp/foreign-writer"
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
+  "$root/Sources/DesktopHost/SpeakerVault.swift" "$tmp/ForeignMigrator.swift" -o "$tmp/foreign-migrator"
+codesign --force --sign - --identifier com.zsjh.smoke.foreignwriter "$tmp/foreign-writer" >/dev/null 2>&1
+codesign --force --sign - --identifier com.zsjh.smoke.migrator "$tmp/foreign-migrator" >/dev/null 2>&1
+"$tmp/foreign-writer" "$tmp/untrusted-v1"
+"$tmp/foreign-migrator" "$tmp/untrusted-v1"
+
 model_cache="${1:-}"
 require_models="${2:-}"
 if [[ -z "$model_cache" ]]; then

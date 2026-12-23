@@ -9,15 +9,17 @@ import Security
 
 /// Serializes file and keychain operations without blocking consent checks or lease renewals.
 private actor SpeakerTemplateStore {
-    private static let vaultKeychainService = "com.zsjh.workbench.speaker-vault.v1"
-    private static let unlockKeychainService = "com.zsjh.workbench.speaker-vault-unlock.v1"
-    private static let vaultKeychainFile = "vera-speaker-vault.keychain-db"
-    private static let isolatedUnlockFile = ".isolated-vault-pass"
+    private static let legacyVaultKeychainService = "com.zsjh.workbench.speaker-vault.v1"
+    private static let legacyUnlockKeychainService = "com.zsjh.workbench.speaker-vault-unlock.v1"
+    private static let masterKeychainService = "com.zsjh.workbench.speaker-vault-master.v2"
+    private static let legacyVaultKeychainFile = "vera-speaker-vault.keychain-db"
+    private static let legacyIsolatedUnlockFile = ".isolated-vault-pass"
 
     private let vaultRoot: URL
     private let useLoginKeychainUnlock: Bool
     private var rootIdentity: SpeakerFileIdentity?
     private var boundScope: SpeakerVaultScope?
+    private var readBackoffUntil: ContinuousClock.Instant?
 
     init(root: URL, useLoginKeychainUnlock: Bool) {
         self.vaultRoot = Self.canonicalRealPath(root)
@@ -91,59 +93,29 @@ private actor SpeakerTemplateStore {
         try mutable.setResourceValues(vals)
     }
 
-    private func loginKeychainUnlockSecret(account: String, create: Bool) throws -> [UInt8] {
-        let ctx = LAContext()
-        ctx.interactionNotAllowed = true
-        if create {
-            let randomHex = SymmetricKey(size: .bits256).withUnsafeBytes {
-                $0.map { String(format: "%02x", $0) }.joined()
-            }
-            let raw = Data(randomHex.utf8)
-            var query: [CFString: Any] = [
-                kSecClass: kSecClassGenericPassword,
-                kSecAttrService: Self.unlockKeychainService,
-                kSecAttrAccount: account,
-                kSecAttrSynchronizable: false,
-                kSecUseAuthenticationContext: ctx,
-                kSecValueData: raw,
-            ]
-            // Explicitly target the user's login keychain without modifying default search order.
+    private static func legacyLoginKeychainUnlockSecret(account: String) throws -> [UInt8] {
+        try SpeakerKeychainInteractionGuard.withoutUI {
             var defaultKC: SecKeychain?
-            if SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC {
-                query[kSecUseKeychain] = defaultKC
+            guard SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC else {
+                throw SpeakerVaultError.unavailable
             }
-            var status = SecItemAdd(query as CFDictionary, nil)
-            if status == errSecDuplicateItem {
-                // Safe self-heal: caller verified neither .domain nor vera-speaker-vault.keychain-db exists on disk.
-                var delQuery: [CFString: Any] = [
-                    kSecClass: kSecClassGenericPassword,
-                    kSecAttrService: Self.unlockKeychainService,
-                    kSecAttrAccount: account,
-                    kSecAttrSynchronizable: false,
-                    kSecUseAuthenticationContext: ctx,
-                ]
-                if let defaultKC {
-                    delQuery[kSecMatchSearchList] = [defaultKC]
-                }
-                SecItemDelete(delQuery as CFDictionary)
-                status = SecItemAdd(query as CFDictionary, nil)
+            var status: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(defaultKC, &status) == errSecSuccess,
+                  (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                throw SpeakerVaultError.unavailable
             }
-            guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
-            return Array(raw)
-        } else {
-            var query: [CFString: Any] = [
+            let ctx = LAContext()
+            ctx.interactionNotAllowed = true
+            let query: [CFString: Any] = [
                 kSecClass: kSecClassGenericPassword,
-                kSecAttrService: Self.unlockKeychainService,
+                kSecAttrService: Self.legacyUnlockKeychainService,
                 kSecAttrAccount: account,
                 kSecAttrSynchronizable: false,
                 kSecUseAuthenticationContext: ctx,
+                kSecMatchSearchList: [defaultKC],
                 kSecReturnData: true,
                 kSecMatchLimit: kSecMatchLimitOne,
             ]
-            var defaultKC: SecKeychain?
-            if SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC {
-                query[kSecMatchSearchList] = [defaultKC]
-            }
             var result: CFTypeRef?
             guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
                   let data = result as? Data, data.count == 64 else {
@@ -153,25 +125,26 @@ private actor SpeakerTemplateStore {
         }
     }
 
-    private func isolatedUnlockSecret(create: Bool) throws -> [UInt8] {
-        let passURL = vaultRoot.appendingPathComponent(Self.isolatedUnlockFile)
-        if create {
-            var existing = stat()
-            guard lstat(passURL.path, &existing) != 0, errno == ENOENT else {
-                throw SpeakerVaultError.conflict
-            }
-            let randomHex = SymmetricKey(size: .bits256).withUnsafeBytes {
-                $0.map { String(format: "%02x", $0) }.joined()
-            }
-            let raw = Data(randomHex.utf8)
-            let fd = open(passURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw SpeakerVaultError.conflict }
-            defer { close(fd) }
-            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
-            guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
-            try excludeFromBackup(passURL)
-            return Array(raw)
+    private static func deleteLegacyLoginKeychainUnlockSecret(account: String) {
+        SpeakerKeychainInteractionGuard.withoutUI {
+            var defaultKC: SecKeychain?
+            guard SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC else { return }
+            let ctx = LAContext()
+            ctx.interactionNotAllowed = true
+            let query: [CFString: Any] = [
+                kSecClass: kSecClassGenericPassword,
+                kSecAttrService: Self.legacyUnlockKeychainService,
+                kSecAttrAccount: account,
+                kSecAttrSynchronizable: false,
+                kSecUseAuthenticationContext: ctx,
+                kSecMatchSearchList: [defaultKC],
+            ]
+            SecItemDelete(query as CFDictionary)
         }
+    }
+
+    private static func legacyIsolatedUnlockSecret(vaultRoot: URL) throws -> [UInt8] {
+        let passURL = vaultRoot.appendingPathComponent(Self.legacyIsolatedUnlockFile)
         let fd = open(passURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard fd >= 0 else { throw SpeakerVaultError.unavailable }
         defer { close(fd) }
@@ -185,54 +158,20 @@ private actor SpeakerTemplateStore {
         return Array(data)
     }
 
-    private func vaultKeys(scope: SpeakerVaultScope, create: Bool) throws -> FileKeychainSpeakerKeys {
-        try validateRoot(create: create)
-        let kcURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.vaultKeychainFile))
-        let account = scope.domain.uuidString
-        let passBytes: [UInt8]
-        if create {
-            var existing = stat()
-            guard lstat(kcURL.path, &existing) != 0, errno == ENOENT else {
-                throw SpeakerVaultError.conflict
-            }
-            if useLoginKeychainUnlock {
-                passBytes = try loginKeychainUnlockSecret(account: account, create: true)
-            } else {
-                passBytes = try isolatedUnlockSecret(create: true)
-            }
-            var created: SecKeychain?
-            let status = SecKeychainCreate(kcURL.path, UInt32(passBytes.count), passBytes, false, nil, &created)
-            guard status == errSecSuccess, created != nil else { throw SpeakerVaultError.unavailable }
-            guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
-            try excludeFromBackup(kcURL)
-        } else {
-            if useLoginKeychainUnlock {
-                passBytes = try loginKeychainUnlockSecret(account: account, create: false)
-            } else {
-                passBytes = try isolatedUnlockSecret(create: false)
-            }
-            var info = stat()
-            guard lstat(kcURL.path, &info) == 0, info.st_uid == geteuid(),
-                  info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-                  info.st_mode & 0o077 == 0 else {
-                throw SpeakerVaultError.unavailable
-            }
-        }
-        let target = try SpeakerKeychainTarget(path: kcURL.path)
-        return FileKeychainSpeakerKeys(target: target, service: Self.vaultKeychainService) { keychain in
-            let unlockStatus = SecKeychainUnlock(keychain, UInt32(passBytes.count), passBytes, true)
-            guard unlockStatus == errSecSuccess else { throw SpeakerVaultError.unavailable }
-        }
-    }
-
-    private func prepareVaultScope(_ scope: SpeakerVaultScope) throws -> FileKeychainSpeakerKeys {
-        try validateRoot(create: true)
+    private func resolveVaultKeys(scope: SpeakerVaultScope, createIfMissing: Bool) throws -> any SpeakerMasterKeyProvider {
+        try validateRoot(create: createIfMissing)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         let leafURL = vaultRoot.appendingPathComponent(leaf, isDirectory: true)
         let domainReceiptURL = leafURL.appendingPathComponent(".domain")
         var info = stat()
         let noDomain = lstat(domainReceiptURL.path, &info) != 0 && errno == ENOENT
+
+        let loginKeys = useLoginKeychainUnlock ? LoginKeychainSpeakerKeys(service: Self.masterKeychainService) : nil
+        let isolatedKeys = IsolatedFileSpeakerKeys(root: vaultRoot)
+        let destinationKeys: any SpeakerMasterKeyProvider = loginKeys ?? isolatedKeys
+
         if noDomain {
+            guard createIfMissing else { throw SpeakerVaultError.unavailable }
             // Roll back any empty half-created directory left behind by a prior aborted initialization.
             var leafStat = stat()
             if lstat(leafURL.path, &leafStat) == 0,
@@ -240,42 +179,92 @@ private actor SpeakerTemplateStore {
                contents.isEmpty {
                 try? FileManager.default.removeItem(at: leafURL)
             }
-            let kcURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.vaultKeychainFile))
-            let kcExistedBefore = lstat(kcURL.path, &leafStat) == 0
             do {
-                let createdKeys = try vaultKeys(scope: scope, create: !kcExistedBefore)
-                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: createdKeys,
+                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: destinationKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-                guard chmod(kcURL.path, 0o600) == 0 else { throw SpeakerVaultError.unsafeDirectory }
-                try excludeFromBackup(kcURL)
-                return try vaultKeys(scope: scope, create: false)
+                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
+                                     ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
+                return destinationKeys
             } catch {
-                // Clean up half-created empty domain directory so retries never wedge on mode: .use.
+                // Clean up half-created empty domain directory and newly created key so retries never wedge.
                 if lstat(domainReceiptURL.path, &info) != 0 {
                     if let contents = try? FileManager.default.contentsOfDirectory(atPath: leafURL.path), contents.isEmpty {
                         try? FileManager.default.removeItem(at: leafURL)
                     }
-                    if !kcExistedBefore {
-                        try? FileManager.default.removeItem(at: kcURL)
-                        if !useLoginKeychainUnlock {
-                            try? FileManager.default.removeItem(at: vaultRoot.appendingPathComponent(Self.isolatedUnlockFile))
-                        }
-                    }
+                    try? destinationKeys.delete(domain: scope.domain)
                 }
                 throw error
             }
         }
-        let keys = try vaultKeys(scope: scope, create: false)
-        _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
+
+        // Existing domain directory: transparently migrate legacy V1 file-keychain receipts (including
+        // vaults whose `.keychain-db` inode changed after macOS securityd ACL updates) to V2.
+        let legacyKCURL = Self.canonicalRealPath(vaultRoot.appendingPathComponent(Self.legacyVaultKeychainFile))
+        let account = scope.domain.uuidString
+        let rootForLegacy = vaultRoot
+        let useLoginForLegacy = useLoginKeychainUnlock
+        let migrated = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: vaultRoot,
+            scope: scope,
+            expectedLegacyKeychainPath: legacyKCURL.path,
+            legacyService: Self.legacyVaultKeychainService,
+            allowEmptyDomainRekey: createIfMissing,
+            unlockLegacyKeychain: { keychain in
+                let passBytes: [UInt8]
+                if useLoginForLegacy {
+                    if let loginPass = try? Self.legacyLoginKeychainUnlockSecret(account: account) {
+                        passBytes = loginPass
+                    } else {
+                        passBytes = try Self.legacyIsolatedUnlockSecret(vaultRoot: rootForLegacy)
+                    }
+                } else {
+                    passBytes = try Self.legacyIsolatedUnlockSecret(vaultRoot: rootForLegacy)
+                }
+                let unlockStatus = SecKeychainUnlock(keychain, UInt32(passBytes.count), passBytes, true)
+                guard unlockStatus == errSecSuccess else { throw SpeakerVaultError.unavailable }
+            },
+            importKey: { masterKey in
+                if let loginKeys {
+                    try loginKeys.importKey(masterKey, domain: scope.domain)
+                } else {
+                    try isolatedKeys.importKey(masterKey, domain: scope.domain)
+                }
+            },
+            destinationKeys: destinationKeys,
+            ownerSessionActive: { !Task.isCancelled }
+        )
+        if migrated == .migrated {
+            if useLoginKeychainUnlock {
+                Self.deleteLegacyLoginKeychainUnlockSecret(account: account)
+            }
+            if !SpeakerVault.hasAnyLegacyKeychainReference(parent: vaultRoot) {
+                try? FileManager.default.removeItem(at: legacyKCURL)
+                try? FileManager.default.removeItem(at: vaultRoot.appendingPathComponent(Self.legacyIsolatedUnlockFile))
+            }
+        }
+
+        // Seamless promotion: if a signed build opens a V2 domain originally initialized with an
+        // isolated key file, import the 32-byte key into login.keychain-db and remove the key file.
+        if let loginKeys, (try? loginKeys.read(domain: scope.domain)) == nil,
+           isolatedKeys.hasKey(domain: scope.domain) {
+            let isoKey = try isolatedKeys.read(domain: scope.domain)
+            try loginKeys.importKey(isoKey, domain: scope.domain)
+            _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: loginKeys,
+                                 ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
+            try? isolatedKeys.delete(domain: scope.domain)
+        }
+
+        _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
                              ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
-        return keys
+        return destinationKeys
     }
 
     // MARK: - Vault Template Read/Write/Erase
 
     func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
+        readBackoffUntil = nil
         let scope = try vaultScope(project: projectID, owner: ownerID)
-        let keys = try prepareVaultScope(scope)
+        let keys = try resolveVaultKeys(scope: scope, createIfMissing: true)
         let ref = SpeakerSampleVersion(
             scope: scope,
             profile: try Self.opaqueUUID(profileID),
@@ -323,8 +312,14 @@ private actor SpeakerTemplateStore {
     /// pauses for this batch instead of running against a partial competitor set.
     func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
         guard !activeSamples.isEmpty else { return ([:], true) }
+        if let until = readBackoffUntil, ContinuousClock.now < until {
+            return ([:], false)
+        }
         guard let scope = try? vaultScope(project: projectID, owner: ownerID),
-              let keys = try? vaultKeys(scope: scope, create: false) else { return ([:], false) }
+              let keys = try? resolveVaultKeys(scope: scope, createIfMissing: false) else {
+            readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
+            return ([:], false)
+        }
         var refs: [(profileID: String, ref: SpeakerSampleVersion)] = []
         refs.reserveCapacity(activeSamples.count)
         for row in activeSamples {
@@ -344,6 +339,7 @@ private actor SpeakerTemplateStore {
               let vault = try? SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
                                             ownerSessionActive: { !Task.isCancelled },
                                             mayUse: { ref, op in op == .read && allowedRefs.contains(ref) }) else {
+            readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
             return ([:], false)
         }
         var result: [String: [[Float]]] = [:]
@@ -363,16 +359,18 @@ private actor SpeakerTemplateStore {
             loadedCount += 1
         }
         guard loadedCount == activeSamples.count else { return ([:], false) }
+        readBackoffUntil = nil
         return (result, true)
     }
 }
 
 /// Production on-device Speaker Vault + Diarization/Voiceprint Coordinator.
-/// - Owns encrypted 256-dim voiceprint templates via SpeakerVault (AES-GCM + dedicated file Keychain).
-/// - In standard user workspaces, the dedicated file keychain's unlock secret is stored in macOS
-///   login.keychain-db (non-synchronizable, interactionNotAllowed) so no plaintext secret sits on disk.
-/// - In isolated custom state directories (VERA_WORKBENCH_STATE_DIR), uses an isolated workspace secret
-///   so QA/test runs never touch the user's real macOS login keychain.
+/// - Owns encrypted 256-dim voiceprint templates via SpeakerVault (AES-GCM).
+/// - In signed standard workspaces, stores the 32-byte AES-256 domain master key directly in macOS
+///   login.keychain-db (non-synchronizable, partition-ID aware across Developer ID upgrades).
+/// - In isolated custom state directories (VERA_WORKBENCH_STATE_DIR) or unsigned local ad-hoc builds,
+///   uses an isolated workspace key file (0600, no-backup) so QA/dev runs never pollute or prompt
+///   the user's real macOS login keychain.
 /// - Runs SpeakerWorker subprocesses for live diarization, offline track analysis, and enrollment cuts.
 /// - Never transmits raw PCM or template vectors over HTTP to Python or WebKit.
 actor SpeakerLocalCoordinator {
@@ -381,6 +379,7 @@ actor SpeakerLocalCoordinator {
     private let port: Int
     private let agentToken: String
     private let localSpeakerToken: String
+    private let isUnsignedStandardWorkspace: Bool
     private let onMeetingUpdated: @Sendable (String) -> Void
     private let onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)?
     private let session: URLSession
@@ -511,12 +510,29 @@ actor SpeakerLocalCoordinator {
     private var liveTemplatesComplete = false
     private var liveMatchSnapshotDigest: String?
     private var liveSuggestionsAllowed = false
+    private var liveTemplateFailedDigest: String?
+    private var liveTemplateRetryAfter: ContinuousClock.Instant?
     private var pendingLiveSegments: [PendingLiveSegment] = []
     private var expectedSources: Set<AudioSourceKind> = []
     private var startingWorkers: [AudioSourceKind: Process] = [:]
     private var latestRequests: [String: PendingLiveSegment] = [:]
     private var inFlightLiveMeta: [String: PendingLiveSegment] = [:]
     private var liveDeliveries: [String: Task<Void, Never>] = [:]
+
+    nonisolated static func currentProcessHasTeamIdentifier() -> Bool {
+        var code: SecCode?
+        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return false }
+        var staticCode: SecStaticCode?
+        guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else { return false }
+        var infoCF: CFDictionary?
+        guard SecCodeCopySigningInformation(staticCode, SecCSFlags(rawValue: kSecCSSigningInformation), &infoCF) == errSecSuccess,
+              let info = infoCF as? [String: Any],
+              let team = info[kSecCodeInfoTeamIdentifier as String] as? String,
+              !team.isEmpty else {
+            return false
+        }
+        return true
+    }
 
     init(
         vaultRoot: URL,
@@ -525,6 +541,7 @@ actor SpeakerLocalCoordinator {
         agentToken: String,
         localSpeakerToken: String,
         useLoginKeychainUnlock: Bool,
+        isUnsignedStandardWorkspace: Bool = false,
         onMeetingUpdated: @escaping @Sendable (String) -> Void,
         onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)? = nil
     ) {
@@ -533,6 +550,7 @@ actor SpeakerLocalCoordinator {
         self.port = port
         self.agentToken = agentToken
         self.localSpeakerToken = localSpeakerToken
+        self.isUnsignedStandardWorkspace = isUnsignedStandardWorkspace
         self.onMeetingUpdated = onMeetingUpdated
         self.onLiveSessionRevoked = onLiveSessionRevoked
         let cfg = URLSessionConfiguration.ephemeral
@@ -794,7 +812,9 @@ actor SpeakerLocalCoordinator {
             if enabled, let remote = sessions?[mid], remote["session_id"] as? String == polledSession {
                 let digest = remote["match_snapshot_digest"] as? String
                 let match = remote["match_enabled"] as? Bool == true && digest != nil
-                if match != liveSuggestionsAllowed || (match && digest != liveMatchSnapshotDigest) {
+                let backedOff = match && !liveSuggestionsAllowed && liveTemplateFailedDigest == digest
+                    && (liveTemplateRetryAfter.map { ContinuousClock.now < $0 } ?? false)
+                if !backedOff && (match != liveSuggestionsAllowed || (match && digest != liveMatchSnapshotDigest)) {
                     scheduleTemplates(meetingID: mid, epoch: ep, sessionID: polledSession,
                                       expectedDigest: match ? digest : nil, enabled: match)
                 }
@@ -871,6 +891,8 @@ actor SpeakerLocalCoordinator {
                                       method: "POST", body: ["sample_version": ver, "outcome": outcome])
                 removalAttempts[key] = nil
                 removalNextRetryAt[key] = nil
+                liveTemplateFailedDigest = nil
+                liveTemplateRetryAfter = nil
             } catch {
                 removalAttempts[key, default: 0] += 1
                 let backoff = min(60, 5 * removalAttempts[key, default: 1])
@@ -918,6 +940,8 @@ actor SpeakerLocalCoordinator {
             guard receipt["state"] as? String == "active" else { throw CoordinatorHTTPFailure.unavailable }
             sampleAttempts[key] = nil
             sampleNextRetryAt[key] = nil
+            liveTemplateFailedDigest = nil
+            liveTemplateRetryAfter = nil
         } catch {
             if let gen = stagedGeneration {
                 // A cancelled URLSession can hide an already committed activation. Resolve
@@ -947,9 +971,14 @@ actor SpeakerLocalCoordinator {
             sampleAttempts[key, default: 0] += 1
             sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
             if sampleAttempts[key, default: 0] >= 3 {
-                let message = stagedGeneration != nil
-                    ? "本机加密声纹库写入未完成，请检查钥匙串与目录权限后重试。"
-                    : "本机声纹提取未通过，请确认所选片段清晰且包含至少 2 秒语音后重试。"
+                let message: String
+                if stagedGeneration != nil {
+                    message = isUnsignedStandardWorkspace
+                        ? "当前为未签名的本地开发测试包，无法写入正式版钥匙串声纹库；请使用正式签名版本或独立测试状态目录。"
+                        : "本机加密声纹库写入未完成，请检查钥匙串与目录权限后重试。"
+                } else {
+                    message = "本机声纹提取未通过，请确认所选片段清晰且包含至少 2 秒语音后重试。"
+                }
                 if (try? await apiJSON(base + "/receipt", method: "POST", body: [
                     "sample_version": ver, "outcome": "failed", "error": message,
                 ])) != nil {
@@ -1217,6 +1246,13 @@ actor SpeakerLocalCoordinator {
             liveTemplatesCache = loaded.templates
             liveTemplatesComplete = loaded.complete
             liveMatchSnapshotDigest = loaded.complete ? digest : nil
+            if loaded.complete {
+                liveTemplateFailedDigest = nil
+                liveTemplateRetryAfter = nil
+            } else {
+                liveTemplateFailedDigest = digest
+                liveTemplateRetryAfter = ContinuousClock.now.advanced(by: .seconds(15))
+            }
         }
     }
 
@@ -1574,6 +1610,8 @@ actor SpeakerLocalCoordinator {
         liveTemplatesComplete = false
         liveMatchSnapshotDigest = nil
         liveSuggestionsAllowed = false
+        liveTemplateFailedDigest = nil
+        liveTemplateRetryAfter = nil
         pendingLiveSegments = []
         latestRequests = [:]
         inFlightLiveMeta = [:]

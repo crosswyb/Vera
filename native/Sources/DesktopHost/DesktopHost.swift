@@ -1631,13 +1631,15 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             let vaultRoot = stateDirectoryIsCustom
                 ? stateDirectory.appendingPathComponent("SpeakerVault", isDirectory: true)
                 : stateDirectory.deletingLastPathComponent().appendingPathComponent("SpeakerVault", isDirectory: true)
+            let hasTeamID = SpeakerLocalCoordinator.currentProcessHasTeamIdentifier()
             let coord = SpeakerLocalCoordinator(
                 vaultRoot: vaultRoot,
                 outputRoot: outputRoot,
                 port: port,
                 agentToken: agentToken,
                 localSpeakerToken: speakerLocalToken,
-                useLoginKeychainUnlock: !stateDirectoryIsCustom,
+                useLoginKeychainUnlock: !stateDirectoryIsCustom && hasTeamID,
+                isUnsignedStandardWorkspace: !stateDirectoryIsCustom && !hasTeamID,
                 onMeetingUpdated: { [weak self] mid in
                     Task { @MainActor [weak self] in
                         self?.notifyWorkbenchMeetingDirty(mid)

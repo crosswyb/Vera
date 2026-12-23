@@ -121,6 +121,180 @@ struct SpeakerLocalEngineSmoke {
             precondition(erasure == .removed, "expected .removed on erase")
         }
 
-        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault checks passed")
+        // 4. Verify lossless V1 -> V2 migration even after securityd atomically rewrites the legacy
+        // file keychain to a new inode (e.g. after clicking "Always Allow"), plus isolated->login
+        // promotion and fail-closed behavior when the login keychain is locked.
+        let v1Dir = realParent.appendingPathComponent("SpeakerVaultV1Migration", isDirectory: true)
+        try FileManager.default.createDirectory(at: v1Dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let v1KCPath = v1Dir.appendingPathComponent("vera-speaker-vault.keychain-db").path
+        var v1KC: SecKeychain?
+        precondition(SecKeychainCreate(v1KCPath, UInt32(pass.count), pass, false, nil, &v1KC) == errSecSuccess, "v1 SecKeychainCreate failed")
+        precondition(chmod(v1KCPath, 0o600) == 0, "v1 chmod failed")
+        let v1InitTarget = try SpeakerKeychainTarget(path: v1KCPath)
+        let v1InitKeys = FileKeychainSpeakerKeys(target: v1InitTarget, service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let v1Scope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        do {
+            _ = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .create, keys: v1InitKeys, ownerSessionActive: { true }) { _, _ in false }
+        }
+        precondition(chmod(v1KCPath, 0o600) == 0, "v1 post-create chmod failed")
+        var v1KCMutable = URL(fileURLWithPath: v1KCPath)
+        try v1KCMutable.setResourceValues(kcVals)
+        let v1SettledTarget = try SpeakerKeychainTarget(path: v1KCPath)
+        let v1SettledKeys = FileKeychainSpeakerKeys(target: v1SettledTarget, service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        let v1Ref = SpeakerSampleVersion(scope: v1Scope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        do {
+            let writer = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .use, keys: v1SettledKeys, ownerSessionActive: { true }) { r, op in r == v1Ref && op == .stage }
+            try writer.recordClaimIntent(v1Ref)
+            try writer.stage(payload, as: v1Ref)
+            try writer.verifyPublishedStage(v1Ref)
+        }
+        precondition(SpeakerVault.hasAnyLegacyKeychainReference(parent: v1Dir), "V1 receipt must report legacy reference")
+
+        // Simulate macOS securityd atomic rewrite changing vera-speaker-vault.keychain-db inode.
+        var oldSt = stat()
+        precondition(lstat(v1KCPath, &oldSt) == 0, "lstat old v1 kc failed")
+        let rewrittenPath = v1KCPath + ".rewritten"
+        let kcBytes = try Data(contentsOf: URL(fileURLWithPath: v1KCPath))
+        try kcBytes.write(to: URL(fileURLWithPath: rewrittenPath))
+        precondition(chmod(rewrittenPath, 0o600) == 0, "rewritten chmod failed")
+        precondition(rename(rewrittenPath, v1KCPath) == 0, "atomic rename over v1 kc failed")
+        var newSt = stat()
+        precondition(lstat(v1KCPath, &newSt) == 0 && newSt.st_ino != oldSt.st_ino, "expected mutated inode after atomic rewrite")
+
+        // Confirm legacy mode: .use fails with mutated inode (reproducing build 85 lockout).
+        let mutatedTarget = try SpeakerKeychainTarget(path: v1KCPath)
+        let mutatedOldKeys = FileKeychainSpeakerKeys(target: mutatedTarget, service: "com.zsjh.workbench.speaker-vault.v1") { kc in
+            guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                throw SpeakerVaultError.unavailable
+            }
+        }
+        var oldUseFailed = false
+        do {
+            _ = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .use, keys: mutatedOldKeys, ownerSessionActive: { true }) { _, _ in false }
+        } catch SpeakerVaultError.unavailable {
+            oldUseFailed = true
+        }
+        precondition(oldUseFailed, "legacy V1 reopen must reject mutated inode before migration")
+
+        // Create an isolated simulated login keychain so CI never touches the host login.keychain-db.
+        let simLoginPath = realParent.appendingPathComponent("sim-login.keychain-db").path
+        var simLoginKC: SecKeychain?
+        let simCreateStatus = SecKeychainCreate(simLoginPath, UInt32(pass.count), pass, false, nil, &simLoginKC)
+        precondition(simCreateStatus == errSecSuccess && simLoginKC != nil, "sim-login SecKeychainCreate failed: \(simCreateStatus)")
+        precondition(chmod(simLoginPath, 0o600) == 0, "sim-login chmod failed")
+        var simStatus: SecKeychainStatus = 0
+        precondition(SecKeychainGetStatus(simLoginKC!, &simStatus) == errSecSuccess
+                     && (simStatus & SecKeychainStatus(kSecUnlockStateStatus)) != 0,
+                     "sim-login must start unlocked")
+        let loginKeys = LoginKeychainSpeakerKeys(service: "com.zsjh.workbench.smoke.master.v2") {
+            var kc: SecKeychain?
+            guard SecKeychainOpen(simLoginPath, &kc) == errSecSuccess, let kc else {
+                throw SpeakerVaultError.unavailable
+            }
+            var status: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(kc, &status) == errSecSuccess,
+                  (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                throw SpeakerVaultError.unavailable
+            }
+            return kc
+        }
+
+        // Run V1 -> V2 migration despite mutated inode.
+        let migrationOutcome = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: v1Dir,
+            scope: v1Scope,
+            expectedLegacyKeychainPath: v1KCPath,
+            legacyService: "com.zsjh.workbench.speaker-vault.v1",
+            unlockLegacyKeychain: { kc in
+                guard SecKeychainUnlock(kc, UInt32(pass.count), pass, true) == errSecSuccess else {
+                    throw SpeakerVaultError.unavailable
+                }
+            },
+            importKey: { key in
+                try loginKeys.importKey(key, domain: v1Scope.domain)
+            },
+            destinationKeys: loginKeys,
+            ownerSessionActive: { true }
+        )
+        precondition(migrationOutcome == .migrated, "expected .migrated outcome")
+        precondition(!SpeakerVault.hasAnyLegacyKeychainReference(parent: v1Dir), "legacy reference must be cleared after migration")
+
+        // Idempotent second call returns .notNeeded even after deleting the old keychain file.
+        try FileManager.default.removeItem(atPath: v1KCPath)
+        let secondOutcome = try SpeakerVault.migrateLegacyKeychainIfNeeded(
+            parent: v1Dir,
+            scope: v1Scope,
+            expectedLegacyKeychainPath: v1KCPath,
+            unlockLegacyKeychain: { _ in fatalError("must not unlock after V2 migration") },
+            importKey: { _ in fatalError("must not re-import after V2 migration") },
+            destinationKeys: loginKeys,
+            ownerSessionActive: { true }
+        )
+        precondition(secondOutcome == .notNeeded, "second migration check must be .notNeeded")
+
+        // Verify original V1 .vsc template decrypts cleanly AND a new enrollment writes cleanly.
+        do {
+            let reader = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == v1Ref && op == .read }
+            let decrypted = try reader.read(v1Ref)
+            precondition(decrypted == payload, "migrated V1 sample decryption mismatch")
+        }
+        let v2Ref = SpeakerSampleVersion(scope: v1Scope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        let payload2 = unitB.withUnsafeBytes { Data($0) }
+        do {
+            let writer = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == v2Ref && op == .stage }
+            try writer.recordClaimIntent(v2Ref)
+            try writer.stage(payload2, as: v2Ref)
+            try writer.verifyPublishedStage(v2Ref)
+        }
+        do {
+            let reader = try SpeakerVault(parent: v1Dir, scope: v1Scope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == v2Ref && op == .read }
+            let decrypted2 = try reader.read(v2Ref)
+            precondition(decrypted2 == payload2, "post-migration new sample decryption mismatch")
+        }
+
+        // 5. Verify IsolatedFileSpeakerKeys round-trip, promotion into LoginKeychainSpeakerKeys,
+        // and fail-closed behavior when the login keychain is locked.
+        let isoDir = realParent.appendingPathComponent("SpeakerVaultIsolated", isDirectory: true)
+        try FileManager.default.createDirectory(at: isoDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let isoKeys = IsolatedFileSpeakerKeys(root: isoDir)
+        let isoScope = SpeakerVaultScope(project: UUID(), owner: UUID(), domain: UUID())
+        let isoRef = SpeakerSampleVersion(scope: isoScope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        do {
+            _ = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .create, keys: isoKeys, ownerSessionActive: { true }) { _, _ in false }
+            let writer = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .use, keys: isoKeys, ownerSessionActive: { true }) { r, op in r == isoRef && op == .stage }
+            try writer.recordClaimIntent(isoRef)
+            try writer.stage(payload, as: isoRef)
+            try writer.verifyPublishedStage(isoRef)
+        }
+        precondition(isoKeys.hasKey(domain: isoScope.domain), "isolated key file must exist")
+        let promotedKey = try isoKeys.read(domain: isoScope.domain)
+        try loginKeys.importKey(promotedKey, domain: isoScope.domain)
+        try isoKeys.delete(domain: isoScope.domain)
+        precondition(!isoKeys.hasKey(domain: isoScope.domain), "isolated key file must be removed after promotion")
+        do {
+            let reader = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == isoRef && op == .read }
+            let promotedRead = try reader.read(isoRef)
+            precondition(promotedRead == payload, "promoted isolated sample decryption mismatch")
+        }
+
+        // Lock simulated login keychain and confirm fail-closed without prompting UI.
+        precondition(SecKeychainLock(simLoginKC!) == errSecSuccess, "SecKeychainLock failed")
+        var lockedFailed = false
+        do {
+            _ = try loginKeys.read(domain: v1Scope.domain)
+        } catch SpeakerVaultError.unavailable {
+            lockedFailed = true
+        }
+        precondition(lockedFailed, "locked login keychain must fail closed with .unavailable")
+
+        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault + V1->V2 migration checks passed")
     }
 }
