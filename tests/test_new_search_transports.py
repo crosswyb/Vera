@@ -133,7 +133,7 @@ class ProviderTransportTests(unittest.TestCase):
         return [{"url":f"https://fixture.invalid/page{i}","title":str(i)} for i in range(count)]
 
     def miss(self, url):
-        return {"url":url,"status":"no_content","error":{"status":404,"code":"not_stored","type":"target_error"}}
+        return {"url":url,"status":"no_content","error":{"status":404,"code":"not_stored","type":"invalid_request_error"}}
 
     def page(self,url):
         return {"url":url,"status":"ok","content":BODY}
@@ -322,7 +322,7 @@ class ProviderTransportTests(unittest.TestCase):
                         with self.assertRaises(ModelRequestError):
                             search.fetch_pages([candidate])
                     self.assertEqual(calls.call_count,2)
-        with patch("requests.Session.post",return_value=Response({"type":"target_error","code":"not_stored"},404)) as calls:
+        with patch("requests.Session.post",return_value=Response({"type":"invalid_request_error","code":"not_stored"},404)) as calls:
             with self.assertRaises(ModelRequestError):
                 self.client("keenable").fetch_pages(self.candidates(1))
             self.assertEqual(calls.call_count,1)

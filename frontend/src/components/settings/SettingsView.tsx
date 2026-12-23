@@ -216,7 +216,7 @@ export function SettingsView(props: SettingsViewProps) {
                 {
                   tab: 'ai' as SettingsTabKey,
                   title: '为查证结果查找网页来源',
-                  desc: '配置 DeepSeek Search 或 Tavily，提供可核验原文的外部引用。',
+                  desc: '选择联网搜索服务商；找到可引用的网页原文或摘录时，查证结果会附上出处。',
                   status: searchStateText,
                   ready: searchConfigured,
                 },

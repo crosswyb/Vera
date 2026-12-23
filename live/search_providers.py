@@ -316,10 +316,10 @@ class KeenableSearch(SearchHTTP):
     # different from a failed provider request; never infer this from a
     # free-form message or just a matching code.
     _target_errors = frozenset({
-        (403, "target_blocked"), (404, "page_not_found"), (404, "not_stored"),
+        (403, "target_blocked"), (404, "page_not_found"), (422, "target_blocked"),
         (422, "target_paywalled"), (422, "content_not_extracted"),
         (422, "target_wrong_page"), (422, "target_http_error"),
-        (502, "target_unreachable"), (504, "target_timeout"),
+        (429, "target_rate_limited"), (502, "target_unreachable"), (504, "target_timeout"),
     })
 
     @classmethod
@@ -427,7 +427,7 @@ class KeenableSearch(SearchHTTP):
             # failure, not a successful lookup with zero originals.
             raise RuntimeError("search response contract rejected")
         results, retry_candidates = [], []
-        for (page, matched), candidate in zip(pages, candidates):
+        for index, ((page, matched), candidate) in enumerate(zip(pages, candidates)):
             error = page.get("error")
             if page.get("status") != "ok" or error:
                 if not isinstance(error, dict):
@@ -435,10 +435,28 @@ class KeenableSearch(SearchHTTP):
                 status, code = error.get("status"), error.get("code")
                 if type(status) is not int or not isinstance(code, str):
                     raise RuntimeError("search response contract rejected")
-                if self._known_target_error(error, status):
-                    if matched and max_age_hours == -1 and status == 404 and code == "not_stored":
+                # The Keenable error directory distinguishes these request
+                # validation failures from target_error. An invalid_url item
+                # must identify its exact URL slot; a whole-call HTTP error
+                # never reaches these per-item exceptions.
+                error_kind = error.get("type")
+                if (page["status"] == "no_content" and status == 404
+                        and code == "not_stored" and error_kind == "invalid_request_error"):
+                    if matched and max_age_hours == -1:
                         retry_candidates.append(candidate)
                     continue
+                if (matched and page["status"] == "invalid_url"
+                        and error.get("param") == f"urls[{index}]"
+                        and (status, code, error_kind) in (
+                            (400, "invalid_parameter", "invalid_request_error"),
+                            (403, "private_url_not_allowed", "permission_error"))):
+                    continue
+                # Fetch distinguishes an unreachable/slow/rate-limited target
+                # (failed) from a reached page without readable content.
+                if self._known_target_error(error, status):
+                    expected = "failed" if status in {429, 502, 504} else "no_content"
+                    if page["status"] == expected:
+                        continue
                 # Provider-level failures are terminal even if their item URL
                 # is mismatched. Do not hide lost/unknown request outcomes.
                 _check_provider_error(page)

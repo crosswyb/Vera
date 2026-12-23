@@ -48,6 +48,20 @@ function credentialAddress(provider: string, value?: string) {
 function searchRequestAddress(provider: string, value: string) {
   const address = compatibleAddress(value, provider)
   if (!address || !searchOption(provider)) return ''
+  // Validate without using a browser-rewritten path or host as the recipient.
+  const raw = value.trim()
+  if (raw.length > 1000 || /[\\\u0000-\u001f\u007f]/.test(raw)) return ''
+  try {
+    const parsed = new URL(address)
+    if (!parsed.hostname || parsed.port === '0') return ''
+    if (parsed.protocol === 'http:') {
+      const authority = address.slice('http://'.length).split('/')[0]
+      const host = authority.replace(/:\d+$/, '')
+      const ipv4 = /^127(?:\.(?:0|[1-9]\d{0,2})){3}$/.test(host) && host.split('.').every(n => Number(n) <= 255)
+      const ipv6 = host.startsWith('[') && parsed.hostname === '[::1]'
+      if (host !== 'localhost' && !ipv4 && !ipv6) return ''
+    }
+  } catch { return '' }
   const path = address.replace(/^https?:\/\/[^/]+/, '')
   if (provider === 'jina') return path ? address : address + '/'
   if (provider === 'deepseek') {
@@ -150,7 +164,7 @@ export function AiSettingsTab({
   // Search state
   const [searchEnabled, setSearchEnabled] = useState(Boolean(search?.enabled))
   const [searchProvider, setSearchProvider] = useState(search?.provider || 'deepseek')
-  const [searchUrl, setSearchUrl] = useState(search?.base_url || searchOption(search?.provider || 'deepseek')?.defaultUrl || '')
+  const [searchUrl, setSearchUrl] = useState(search?.base_url ?? searchOption(search?.provider || 'deepseek')?.defaultUrl ?? '')
   // Keep per-provider draft addresses for this form session, never draft keys.
   const [draftSearchAddresses, setDraftSearchAddresses] = useState<Record<string, string>>({})
   const selectedSearchOption = searchOption(searchProvider)
@@ -160,7 +174,7 @@ export function AiSettingsTab({
   const [searchSharedKey, setSearchSharedKey] = useState(
     search?.use_model_key ?? search?.shared_key ?? true,
   )
-  const searchAddress = credentialAddress(searchProvider, searchUrl)
+  const searchAddress = searchDestination ? credentialAddress(searchProvider, searchUrl) : ''
   const searchKeySaved = Boolean(search?.api_key_configured && searchProvider === search.provider &&
     searchAddress && searchAddress === credentialAddress(searchProvider, search.base_url))
   const canShareKey = modelProvider === 'deepseek' && searchProvider === 'deepseek' &&
@@ -168,6 +182,10 @@ export function AiSettingsTab({
   const useSharedKey = canShareKey && searchSharedKey
   const [searchKey, setSearchKey] = useState('')
   const [clearSearchKey, setClearSearchKey] = useState(false)
+  const searchCredentialReady = useSharedKey
+    ? Boolean(!clearModelKey && (modelKey.trim() || modelKeySaved))
+    : Boolean(!clearSearchKey && (searchKey.trim() || searchKeySaved))
+  const canTestSearch = Boolean(selectedSearchOption && searchDestination && searchCredentialReady)
 
   const [saving, setSaving] = useState(false)
   const [testingModel, setTestingModel] = useState(false)
@@ -205,7 +223,7 @@ export function AiSettingsTab({
 
     setSearchEnabled(Boolean(s?.enabled))
     setSearchProvider(s?.provider || 'deepseek')
-    setSearchUrl(s?.base_url || searchOption(s?.provider || 'deepseek')?.defaultUrl || '')
+    setSearchUrl(s?.base_url ?? searchOption(s?.provider || 'deepseek')?.defaultUrl ?? '')
     setDraftSearchAddresses({})
     resetSearchTest()
     setSearchSharedKey(s?.use_model_key ?? s?.shared_key ?? true)
@@ -233,11 +251,23 @@ export function AiSettingsTab({
     resetKeyDraft()
   }
 
+  const changeSearchAddress = (next: string) => {
+    const nextDestination = searchRequestAddress(searchProvider, next)
+    if (!nextDestination || credentialAddress(searchProvider, next) !== searchAddress ||
+        nextDestination !== searchDestination) {
+      setSearchKey('')
+      setClearSearchKey(false)
+      setSearchSharedKey(false)
+      resetSearchTest()
+    }
+    setSearchUrl(next)
+  }
+
   const changeSearchProvider = (provider: string) => {
     if (!searchOption(provider)) return
     const previousAddress = provider === search?.provider ? search.base_url : settings?.search_addresses?.[provider]
-    const restoredAddress = draftSearchAddresses[provider] || previousAddress
-    const nextUrl = restoredAddress || (isDefaultSearchAddress(searchUrl) ? searchOption(provider)?.defaultUrl : searchUrl)
+    const restoredAddress = draftSearchAddresses[provider] ?? previousAddress
+    const nextUrl = restoredAddress ?? (isDefaultSearchAddress(searchUrl) ? searchOption(provider)?.defaultUrl : searchUrl)
     setDraftSearchAddresses((addresses) => ({ ...addresses, [searchProvider]: searchUrl }))
     setSearchProvider(provider)
     setSearchUrl(nextUrl || '')
@@ -277,7 +307,7 @@ export function AiSettingsTab({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!settings || saving || !selectedSearchOption) return
+    if (!editable || !settings || saving || !selectedSearchOption || !searchDestination) return
     setSaving(true)
     setSaveMsg('')
     try {
@@ -295,6 +325,7 @@ export function AiSettingsTab({
   }
 
   const runTest = async (kind: 'model' | 'search') => {
+    if (kind === 'search' && (!editable || !canTestSearch || testingSearch)) return
     const generation = searchTestGeneration.current
     if (kind === 'model') {
       setTestingModel(true)
@@ -664,26 +695,36 @@ export function AiSettingsTab({
           </div>
           <div className="space-y-1">
             <label htmlFor="service-search-url" className="text-[12.5px] text-[var(--body-ink)]">
-              接口地址（Base URL）
+              搜索服务地址
             </label>
             <input
+              aria-describedby="service-search-destination" aria-invalid={!searchDestination}
               id="service-search-url"
               type="url"
               required
               disabled={!editable}
               value={searchUrl}
-              onChange={(e) => { setSearchUrl(e.target.value); setSearchKey(''); setClearSearchKey(false); resetSearchTest() }}
-              placeholder={selectedSearchOption?.defaultUrl || 'https://'}
+              onChange={(e) => changeSearchAddress(e.target.value)}
+              placeholder="填写服务商提供的地址"
               className="vera-field"
             />
           </div>
         </div>
 
         <p className="text-[12px] text-[var(--muted)]">{selectedSearchOption?.hint || '此版本不支持当前搜索服务，请选择受支持的服务。'}</p>
-        {searchDestination && <div className="space-y-1 break-words text-[12px] text-[var(--muted)]">
-          <p>检索词接收地址：{searchDestination}</p>
-          {searchFetchDestination && <p>网页 URL 接收地址：{searchFetchDestination}</p>}
-        </div>}
+        <div id="service-search-destination" className="space-y-1 break-words text-[12px] text-[var(--muted)]">
+          {searchDestination ? <>
+            {selectedSearchOption && credentialAddress(searchProvider, searchDestination) !== credentialAddress(searchProvider, searchRequestAddress(searchProvider, selectedSearchOption.defaultUrl)) &&
+              <p>此草稿正在使用自定义地址。请在测试或保存前核对接收地址。</p>}
+            <p>检索词接收地址：{searchDestination}</p>
+            {searchFetchDestination && <p>网页 URL 接收地址：{searchFetchDestination}</p>}
+          </> : <p>{searchUrl.trim() ? '地址无效。请使用 HTTPS 地址；本机服务也可以使用 HTTP。' : '尚未设置搜索服务地址。'}不会按此草稿发送搜索请求，已保存的设置不变。</p>}
+          {selectedSearchOption && searchUrl !== selectedSearchOption.defaultUrl && <p>默认地址：{selectedSearchOption.defaultUrl}。使用默认地址只会填写草稿，不会测试或保存。</p>}
+          {selectedSearchOption && <button type="button"
+            disabled={!editable || searchUrl === selectedSearchOption.defaultUrl}
+            onClick={() => changeSearchAddress(selectedSearchOption.defaultUrl)}
+            className="text-[var(--accent)] hover:underline disabled:opacity-50">使用该服务商默认地址</button>}
+        </div>
 
         {searchProvider === 'deepseek' && (
           <label className="flex items-center gap-2.5 text-[13px] text-[var(--body-ink)] cursor-pointer">
@@ -740,7 +781,7 @@ export function AiSettingsTab({
         <div className="flex flex-wrap items-center gap-3">
           <button
             type="button"
-            disabled={!editable || !selectedSearchOption || !searchDestination || testingSearch}
+            disabled={!editable || !canTestSearch || testingSearch}
             onClick={() => void runTest('search')}
             className="mac-btn-secondary !h-[32px] !px-3.5 text-[12.5px]"
           >
@@ -750,6 +791,7 @@ export function AiSettingsTab({
             {searchTestMsg}
           </span>
         </div>
+        {searchDestination && !searchCredentialReady && <p className="text-[12px] text-[var(--muted)]">请先为此地址配置密钥，再测试连接。</p>}
         <p className="text-[12px] text-[var(--muted)]">测试会发送固定公开检索词，不包含会议内容，可能产生服务费用。</p>
       </section>
 
@@ -767,7 +809,7 @@ export function AiSettingsTab({
           </button>
           <button
             type="submit"
-            disabled={!editable || saving || !selectedSearchOption}
+            disabled={!editable || saving || !selectedSearchOption || !searchDestination}
             className="mac-btn-primary"
           >
             {saving ? '保存中…' : '保存模型与搜索设置'}

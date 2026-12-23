@@ -373,6 +373,13 @@ describe('saved compatible profiles', () => {
     fireEvent.change(searchUrl, { target: { value: 'https://api.deepseek.com/v1' } })
     fireEvent.change(url(), { target: { value: 'https://api.deepseek.com/' } })
     expect(share).toBeEnabled()
+    expect(share).not.toBeChecked()
+    fireEvent.click(share)
+    expect(share).toBeChecked()
+    fireEvent.change(searchUrl, {target:{value:''}})
+    fireEvent.click(screen.getByRole('button', {name:'使用该服务商默认地址'}))
+    expect(share).not.toBeChecked()
+    expect(screen.getByRole('button',{name:'测试搜索连接'})).toBeDisabled()
     expect(key().placeholder).toBe('填写密钥')
   })
 
@@ -439,6 +446,82 @@ describe('seven search provider settings', () => {
   const key = () => document.getElementById('service-search-key') as HTMLInputElement
   const select = (value: string) => fireEvent.change(provider(), { target: { value } })
 
+  it('guides first-time users to their chosen service and distinguishes extracts from originals', () => {
+    const change = vi.fn()
+    render(<SettingsView api={vi.fn()} settings={baseSettings} activeTab="start" isOwner
+      nativeAvailable={false} nativeState={null} effectiveTheme="light" themePreference="system"
+      layoutPreference="a" densityPreference="comfortable" storageRefreshSeq={0}
+      onTabChange={change} onSettingsUpdated={vi.fn()} onReloadSettings={vi.fn()}
+      onThemePreferenceChange={vi.fn()} onLayoutPreferenceChange={vi.fn()} onDensityPreferenceChange={vi.fn()}
+      onOpenTranscriptSource={vi.fn()} onOpenSummaryRevision={vi.fn()} />)
+    const guide = screen.getByRole('button', {name: /为查证结果查找网页来源/})
+    expect(guide).toHaveTextContent('选择联网搜索服务商')
+    expect(guide).toHaveTextContent('原文或摘录')
+    expect(guide).not.toHaveTextContent('DeepSeek Search 或 Tavily')
+    fireEvent.click(guide)
+    expect(change).toHaveBeenCalledWith('ai')
+  })
+
+  it('blocks blank and invalid search drafts until explicit default restoration and does not transmit or save on restore', () => {
+    const api = vi.fn()
+    mount({...baseSettings, search: {provider:'keenable',base_url:'',enabled:true,use_model_key:false}}, api)
+    const probe = screen.getByRole('button',{name:'测试搜索连接'})
+    const save = screen.getByRole('button',{name:'保存模型与搜索设置'})
+    expect(screen.getByLabelText('搜索服务地址')).toHaveValue('')
+    expect(screen.getByText('默认地址：https://api.keenable.ai。使用默认地址只会填写草稿，不会测试或保存。')).toBeVisible()
+    for (const bad of ['', 'not a URL', 'http://gateway.invalid/private', 'https://gateway.invalid:70000', 'https://gateway.invalid?q=unused']) {
+      fireEvent.change(url(),{target:{value:bad}})
+      expect(screen.getByText(/不会按此草稿发送搜索请求/)).toBeVisible()
+      expect(screen.queryByText(/检索词接收地址：/)).toBeNull()
+      expect(probe).toBeDisabled()
+      expect(save).toBeDisabled()
+      fireEvent.click(probe)
+      fireEvent.submit(save.closest('form')!)
+    }
+    fireEvent.change(key(),{target:{value:'<fixture>'}})
+    fireEvent.click(screen.getByRole('button',{name:'使用该服务商默认地址'}))
+    expect(url()).toHaveValue('https://api.keenable.ai')
+    expect(key()).toHaveValue('')
+    expect(screen.getByText('检索词接收地址：https://api.keenable.ai/v1/search')).toBeVisible()
+    expect(screen.getByText('网页 URL 接收地址：https://api.keenable.ai/v1/fetch')).toBeVisible()
+    expect(probe).toBeDisabled()
+    expect(api).not.toHaveBeenCalled()
+    fireEvent.change(key(),{target:{value:'<explicit-fixture>'}})
+    expect(probe).toBeEnabled()
+  })
+
+  it('identifies a custom gateway, keeps it across provider switches without credentials, and preserves a deliberately blank draft on return', async () => {
+    const api = vi.fn().mockResolvedValue({ok:true,message:'仅旧自定义地址',source_count:1})
+    mount({...baseSettings, search:{provider:'exa',base_url:'https://gateway.invalid/Team',api_key_configured:true}},api)
+    const probe = screen.getByRole('button',{name:'测试搜索连接'})
+    fireEvent.change(key(),{target:{value:'<fixture>'}})
+    fireEvent.click(probe)
+    expect(await screen.findByText(/连接正常.*仅旧自定义地址/)).toBeVisible()
+    expect(api).toHaveBeenCalledOnce()
+    api.mockClear()
+    fireEvent.click(screen.getByRole('button',{name:'使用该服务商默认地址'}))
+    expect(key()).toHaveValue('')
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+    expect(screen.queryByText(/仅旧自定义地址/)).toBeNull()
+    expect(screen.getByText('检索词接收地址：https://api.exa.ai/search')).toBeVisible()
+    expect(probe).toBeDisabled()
+    expect(api).not.toHaveBeenCalled()
+    fireEvent.change(url(),{target:{value:'https://gateway.invalid/Team'}})
+    fireEvent.change(key(),{target:{value:'<fixture>'}})
+    select('jina')
+    expect(url()).toHaveValue('https://gateway.invalid/Team')
+    expect(screen.getByText('检索词接收地址：https://gateway.invalid/Team')).toBeVisible()
+    expect(screen.getByText(/正在使用自定义地址/)).toBeVisible()
+    expect(key()).toHaveValue('')
+    expect(key().placeholder).toBe('填写搜索服务密钥')
+    fireEvent.change(url(),{target:{value:''}})
+    select('exa')
+    expect(url()).toHaveValue('https://gateway.invalid/Team')
+    select('jina')
+    expect(url()).toHaveValue('')
+    expect(api).not.toHaveBeenCalled()
+  })
+
   it('shows seven choices and their exact POST targets, resets drafts between providers, and submits only the selected key', async () => {
     const api = vi.fn().mockResolvedValue(baseSettings)
     mount(baseSettings, api)
@@ -457,7 +540,7 @@ describe('seven search provider settings', () => {
     for (const [name, address, path] of choices) {
       select(name)
       expect(url()).toHaveValue(address)
-      expect(url()).toHaveAttribute('placeholder', address)
+      expect(url().placeholder).not.toBe(address)
       expect(key()).toHaveValue('')
       expect(screen.queryByLabelText('复用文字模型的 DeepSeek 密钥')).toBeNull()
       expect(screen.getByText(`检索词接收地址：${address}${path}`)).toBeVisible()
@@ -543,7 +626,7 @@ describe('seven search provider settings', () => {
       .mockResolvedValueOnce({ ok: true, source_count: 0, warning: '请检查额度' })
       .mockResolvedValueOnce({ ok: true, source_count: 2, message: '返回 2 份可引用正文' })
       .mockImplementationOnce(() => new Promise((resolve) => { resolveLate = resolve }))
-    mount({ ...baseSettings, search: { provider: 'exa', base_url: 'https://api.exa.ai' } }, api)
+    mount({ ...baseSettings, search: { provider: 'exa', base_url: 'https://api.exa.ai', api_key_configured: true } }, api)
     const test = screen.getByRole('button', { name: '测试搜索连接' })
     fireEvent.click(test)
     expect(await screen.findByText(/已连通，但没有可引用正文/)).toHaveClass('text-[var(--warning)]')
@@ -554,6 +637,8 @@ describe('seven search provider settings', () => {
     select('jina')
     await act(async () => resolveLate({ ok: true, source_count: 3, message: '过时结果' }))
     expect(screen.queryByText(/过时结果|连接正常|没有可引用正文/)).toBeNull()
+    expect(test).toBeDisabled()
+    fireEvent.change(key(),{target:{value:'<new-destination-fixture>'}})
     expect(test).toBeEnabled()
   })
 

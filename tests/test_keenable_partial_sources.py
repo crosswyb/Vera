@@ -13,7 +13,7 @@ def good(i, url=None):
 
 
 def failed(i, status, code, kind="target_error"):
-    return {"status": "no_content", "url": CANDIDATES[i]["url"],
+    return {"status": "failed" if status in {429, 502, 504} else "no_content", "url": CANDIDATES[i]["url"],
             "error": {"status": status, "type": kind, "code": code}}
 
 
@@ -29,7 +29,7 @@ class KeenablePartialTests(TestCase):
         return result
 
     def test_exact_target_codes_isolate_page_only(self):
-        for status, code in [(502, "target_unreachable"), (504, "target_timeout")]:
+        for status, code in [(502, "target_unreachable"), (504, "target_timeout"), (429, "target_rate_limited")]:
             with self.subTest(status=status):
                 result = self.fetch([good(0), failed(1, status, code), good(2)])
                 self.assertEqual([r["url"] for r in result], [CANDIDATES[0]["url"], CANDIDATES[2]["url"]])
@@ -72,7 +72,7 @@ class KeenablePartialTests(TestCase):
             self.fetch([good(0),failed(1,400,"outcome_unknown","provider_error"),good(2)])
 
     def test_explicit_index_misses_only_fallback_no_more_than_four(self):
-        initial=[failed(i,404,"not_stored") for i in range(6)]
+        initial=[failed(i,404,"not_stored","invalid_request_error") for i in range(6)]
         initial[0]=failed(0,504,"target_timeout")
         initial[1]=failed(1,403,"target_blocked")
         with patch.object(self.search,"_post_json",side_effect=[
