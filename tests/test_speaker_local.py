@@ -1980,6 +1980,108 @@ class SpeakerLocalTest(unittest.TestCase):
         )
         self.assertEqual(r_ov_m2.status_code, 201, r_ov_m2.get_data(as_text=True))
 
+    def test_legacy_archived_m4a_and_predigest_import_enable_analysis_and_seal_identity(self):
+        self._enable_feature()
+
+        # Sub-case A: Pre-2026-12-22 single-track archived live .m4a (no identity/archive_identity/merged_audio).
+        mid_a = self._create_meeting_with_segments(input_kind="live", ended=True)
+        with self.wb.store.transaction() as db:
+            m_a = self.wb.store._get(db, "wb_meeting", mid_a)
+            track_a = m_a["recordings"][0]
+            path_a = self.output_root / track_a["path"]
+            payload_a = b"synthetic-legacy-single-track-m4a-bytes"
+            path_a.write_bytes(payload_a)
+            st_a = path_a.lstat()
+            track_a.pop("identity", None)
+            track_a.pop("archive_identity", None)
+            track_a.pop("verified_track_archive", None)
+            track_a["archive_state"] = "saved"
+            track_a["bytes"] = len(payload_a)
+            track_a["closed_identity"] = [st_a.st_dev ^ 3, 777777, len(payload_a) * 20, 12345]
+            m_a.pop("merged_audio", None)
+            self.wb.store._put(db, "wb_meeting", mid_a, m_a)
+
+        view_a = self._speaker_view(mid_a)
+        self.assertTrue(view_a["can_analyze"])
+        self.assertTrue(view_a["segments"]["seg-1"]["can_enroll"])
+
+        res_a = self._request_analysis(mid_a)
+        self.assertEqual(res_a.status_code, 200, res_a.get_data(as_text=True))
+        job_a = res_a.get_json()["analysis"]["job_id"]
+        claim_a = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_a}/claim",
+            headers=self._native_headers(),
+            json={},
+        )
+        self.assertEqual(claim_a.status_code, 200, claim_a.get_data(as_text=True))
+        self.assertEqual(claim_a.get_json()["tracks"][0]["audio_identity"], identity(path_a))
+
+        # Sealed legacy_verified_identity must persist in DB yet remain redacted from /snapshot.
+        with self.wb.store.read_transaction() as db:
+            stored_a = self.wb.store._get(db, "wb_meeting", mid_a)["recordings"][0]
+        self.assertEqual(stored_a.get("legacy_verified_identity"), identity(path_a))
+        snap_a = self.client.get(f"/live/v2/meetings/{mid_a}/snapshot", headers=self._owner_headers()).get_json()
+        self.assertNotIn("legacy_verified_identity", snap_a["meeting"]["recordings"][0])
+
+        # Even a same-byte-length replacement (new inode via atomic rename) must now fail closed!
+        swap_a = path_a.with_suffix(".swap")
+        swap_a.write_bytes(b"X" * len(payload_a))
+        swap_a.replace(path_a)
+        view_a_after = self._speaker_view(mid_a)
+        self.assertFalse(view_a_after["can_analyze"])
+        self.assertFalse(view_a_after["segments"]["seg-1"]["can_enroll"])
+
+        # Sub-case B: Pre-2026-12-10 audio_file import without audio_digest/closed_identity/identity.
+        mid_b = self._create_meeting_with_segments(input_kind="audio_file", ended=True)
+        with self.wb.store.transaction() as db:
+            m_b = self.wb.store._get(db, "wb_meeting", mid_b)
+            track_b = m_b["recordings"][0]
+            path_b = self.output_root / track_b["path"]
+            payload_b = b"synthetic-predigest-import-audio-bytes!"
+            path_b.write_bytes(payload_b)
+            track_b.pop("identity", None)
+            track_b.pop("closed_identity", None)
+            track_b["bytes"] = len(payload_b)
+            m_b["audio_import"].pop("audio_digest", None)
+            m_b["audio_import"]["bytes"] = len(payload_b)
+            self.wb.store._put(db, "wb_meeting", mid_b, m_b)
+
+        view_b = self._speaker_view(mid_b)
+        self.assertTrue(view_b["can_analyze"])
+        self.assertTrue(view_b["segments"]["seg-1"]["can_enroll"])
+        res_b = self._request_analysis(mid_b)
+        self.assertEqual(res_b.status_code, 200, res_b.get_data(as_text=True))
+        # Same-byte-length replacement after sealing must fail closed.
+        swap_b = path_b.with_suffix(".swap")
+        swap_b.write_bytes(b"Y" * len(payload_b))
+        swap_b.replace(path_b)
+        view_b_after = self._speaker_view(mid_b)
+        self.assertFalse(view_b_after["can_analyze"])
+        self.assertFalse(view_b_after["segments"]["seg-1"]["can_enroll"])
+
+        # Sub-case C: Reboot st_dev shift on modern sealed recording stays valid and claims live identity.
+        mid_c = self._create_meeting_with_segments(input_kind="live", ended=True)
+        with self.wb.store.transaction() as db:
+            m_c = self.wb.store._get(db, "wb_meeting", mid_c)
+            track_c = m_c["recordings"][0]
+            path_c = self.output_root / track_c["path"]
+            cur_c = identity(path_c)
+            track_c["identity"] = [cur_c[0] ^ 7, cur_c[1], cur_c[2], cur_c[3]]
+            self.wb.store._put(db, "wb_meeting", mid_c, m_c)
+
+        view_c = self._speaker_view(mid_c)
+        self.assertTrue(view_c["can_analyze"])
+        res_c = self._request_analysis(mid_c)
+        self.assertEqual(res_c.status_code, 200, res_c.get_data(as_text=True))
+        job_c = res_c.get_json()["analysis"]["job_id"]
+        claim_c = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_c}/claim",
+            headers=self._native_headers(),
+            json={},
+        )
+        self.assertEqual(claim_c.status_code, 200, claim_c.get_data(as_text=True))
+        self.assertEqual(claim_c.get_json()["tracks"][0]["audio_identity"], identity(path_c))
+
 
 if __name__ == "__main__":
     unittest.main()

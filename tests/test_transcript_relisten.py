@@ -174,3 +174,56 @@ class TranscriptRelistenTests(unittest.TestCase):
         self.assertEqual(claim_relisten(self.wb, self.agent), {})
         with self.assertRaises(LiveError):
             finish_relisten(self.wb, self.agent, self.mid, job["lease"], self.revised)
+
+    def test_legacy_archived_m4a_and_reboot_dev_drift_stay_playable_until_tampered(self):
+        original = self.audio.saved_recording(self.old)
+        sid = original["segments"][0]["segment_id"]
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["input_kind"] = "live"
+            meeting.pop("merged_audio", None)
+            seg = self.wb.store._get(db, "wb_segment", self.mid + ":" + sid)
+            seg.update(capture_epoch="ep-legacy", source="microphone")
+            self.wb.store._put(db, "wb_segment", self.mid + ":" + sid, seg)
+            rel = meeting["directory"]
+            m4a_rel = rel + "/01-原始音频-microphone-ep-legacy.m4a"
+            m4a_path = self.wb.writer.path(m4a_rel)
+            payload = b"synthetic-legacy-archived-m4a-payload"
+            m4a_path.write_bytes(payload)
+            st = m4a_path.lstat()
+            meeting["recordings"] = [{
+                "id": "ep-legacy:microphone",
+                "epoch": "ep-legacy",
+                "source": "microphone",
+                "state": "saved",
+                "archive_state": "saved",
+                "path": m4a_rel,
+                "bytes": len(payload),
+                "duration_ms": 5000,
+                # Pre-2026-12-22 closed_identity belonged to the deleted raw .caf on an earlier boot st_dev.
+                "closed_identity": [st.st_dev ^ 3, 999999, len(payload) * 20, 12345],
+            }]
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+
+        source = lambda: self.wb.transcript_source(self.owner, self.mid, sid)
+        res = source()
+        self.assertEqual(res["recording_id"], "ep-legacy:microphone")
+        self.assertTrue(res.get("playback_identity"))
+
+        # Replacing the legacy .m4a with different byte length fails closed.
+        m4a_path.write_bytes(payload + b"-tampered")
+        self.assertIsNone(source()["recording_id"])
+
+        # Modern identity with shifted st_dev (APFS reboot) remains playable, while inode/mtime change rejects.
+        m4a_path.write_bytes(payload)
+        cur = identity(m4a_path)
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["recordings"][0]["identity"] = [cur[0] ^ 2, cur[1], cur[2], cur[3]]
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        self.assertEqual(source()["recording_id"], "ep-legacy:microphone")
+        with self.wb.store.transaction() as db:
+            meeting = self.wb.store._get(db, "wb_meeting", self.mid)
+            meeting["recordings"][0]["identity"] = [cur[0], cur[1] + 1, cur[2], cur[3]]
+            self.wb.store._put(db, "wb_meeting", self.mid, meeting)
+        self.assertIsNone(source()["recording_id"])

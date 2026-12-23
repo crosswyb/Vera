@@ -22,6 +22,35 @@ def identity(path):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
 
 
+def same_persisted_identity(expected, current) -> bool:
+    """Compare persisted [st_dev, st_ino, st_size, st_mtime_ns] across macOS APFS reboots.
+
+    Callers must independently verify the live path resides on the trusted root mount.
+    """
+    return (
+        isinstance(expected, (list, tuple))
+        and isinstance(current, (list, tuple))
+        and len(expected) == 4
+        and len(current) == 4
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in expected)
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in current)
+        and list(expected[1:4]) == list(current[1:4])
+    )
+
+
+def same_persisted_dir_inode(expected, current) -> bool:
+    """Compare persisted [st_dev, st_ino] directory tokens inside an already-confined root."""
+    return (
+        isinstance(expected, (list, tuple))
+        and isinstance(current, (list, tuple))
+        and len(expected) == 2
+        and len(current) == 2
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in expected)
+        and all(isinstance(v, int) and not isinstance(v, bool) for v in current)
+        and expected[1] == current[1]
+    )
+
+
 def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
     """Return the current identity only for a usable file belonging to this meeting."""
     relative = record.get("path")
@@ -30,30 +59,79 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
         return None
     try:
         path = root / relative
+        root_resolved = root.resolve()
         folder = (root / directory).resolve()
-        if (folder == root.resolve() or not folder.is_relative_to(root.resolve()) or path.parent.resolve() != folder
+        if (folder == root_resolved or not folder.is_relative_to(root_resolved) or path.parent.resolve() != folder
                 or path.is_symlink() or not path.is_file()):
             return None
+        root_dev = root_resolved.lstat().st_dev
+        folder_dev = folder.lstat().st_dev
         current = identity(path)
+        if current[0] != folder_dev or folder_dev != root_dev:
+            return None
         stage = record.get("archive_stage")
-        if stage and (not record.get("closed_identity") or stage.get("source") != record["closed_identity"]):
+        if stage and (not record.get("closed_identity")
+                      or not same_persisted_identity(stage.get("source"), record["closed_identity"])):
             return None
         representation = (record.get("verified_track_archive") or {}).get("representation") or {}
-        expected = record.get("identity") or record.get("archive_identity") or representation.get("identity")
+        expected = (
+            record.get("identity")
+            or record.get("archive_identity")
+            or representation.get("identity")
+            or record.get("legacy_verified_identity")
+        )
         if not expected and (path.suffix.lower() == ".caf" or record.get("source") == "file"):
             expected = record.get("closed_identity")
         if current[2] <= 0 or record.get("unverified_source"):
             return None
-        # Legacy imports have a content receipt but no closing stat. Only the
-        # explicit playback and speaker readers may hash a whole file, never a writer.
-        if expected is None and verify_legacy_import and record.get("source") == "file":
+        has_explicit_receipt_key = (
+            "identity" in record
+            or "archive_identity" in record
+            or "verified_track_archive" in record
+            or "legacy_verified_identity" in record
+        )
+        # Pre-2026-12-22 archived live single/dual-track .m4a recordings persisted
+        # archive_state='saved' and exact byte size before archive_identity/identity existed.
+        if (
+            expected is None
+            and not has_explicit_receipt_key
+            and record.get("source") in {"microphone", "system"}
+            and record.get("state") == "saved"
+            and record.get("archive_state") == "saved"
+            and not stage
+            and not record.get("raw_path")
+            and path.suffix.lower() == ".m4a"
+            and isinstance(record.get("bytes"), int)
+            and not isinstance(record.get("bytes"), bool)
+            and record["bytes"] > 0
+            and record["bytes"] == current[2]
+        ):
+            expected = current
+        # Legacy imports have a content receipt (or pre-digest completed import bytes)
+        # but no closing stat. Only explicit playback and speaker readers may hash a whole file.
+        if expected is None and record.get("source") == "file":
             original = meeting.get("audio_import") or {}
-            if (original.get("original_path") == relative and original.get("audio_digest")
-                    and original.get("import_id") == record.get("epoch")):
-                with path.open("rb") as stream:
-                    if hashlib.file_digest(stream, "sha256").hexdigest() == original["audio_digest"]:
-                        expected = identity(path)
-        if expected != current:
+            if original.get("original_path") == relative and original.get("import_id") == record.get("epoch"):
+                if original.get("audio_digest"):
+                    if verify_legacy_import:
+                        with path.open("rb") as stream:
+                            if hashlib.file_digest(stream, "sha256").hexdigest() == original["audio_digest"]:
+                                expected = identity(path)
+                elif (
+                    not has_explicit_receipt_key
+                    and "closed_identity" not in record
+                    and "audio_digest" not in original
+                    and meeting.get("input_kind") == "audio_file"
+                    and record.get("state") == "saved"
+                    and original.get("state") == "completed"
+                    and original.get("original_state") == "saved"
+                    and isinstance(record.get("bytes"), int)
+                    and not isinstance(record.get("bytes"), bool)
+                    and record["bytes"] > 0
+                    and original.get("bytes") == record["bytes"] == current[2]
+                ):
+                    expected = current
+        if not same_persisted_identity(expected, current):
             return None
         return current
     except (OSError, ValueError, RuntimeError):
@@ -107,7 +185,7 @@ def clean_audio_stage(writer, recording, key='archive_stage'):
     stage = recording.get(key)
     if stage:
         directory = writer.path(stage['path'])
-        if directory.is_dir() and identity(directory)[:2] == stage['inode']:
+        if directory.is_dir() and same_persisted_dir_inode(stage['inode'], identity(directory)[:2]):
             shutil.rmtree(directory)
 
 
@@ -216,7 +294,7 @@ class RecordingArchive:
                     dst = self.writer_for(m).path(str(Path(r['path']).with_suffix('.m4a')))
                     require(src.suffix == '.caf' and src.parent == self.writer_for(m).path(m['directory']), '录音路径无效', 409)
                     original = identity(src)
-                    require(not src.is_symlink() and r.get('closed_identity', original) == original,
+                    require(not src.is_symlink() and same_persisted_identity(r.get('closed_identity', original), original),
                             '录音在关闭后已变化，已保留原文件', 409)
                     if not r.get('archive_stage'):
                         directory = Path(tempfile.mkdtemp(prefix='.zsjh-aac-', dir=src.parent))
@@ -224,7 +302,8 @@ class RecordingArchive:
                                               'inode': identity(directory)[:2], 'source': original}
                     stage = r['archive_stage']
                     directory = self.writer_for(m).path(stage['path'])
-                    require(directory.is_dir() and identity(directory)[:2] == stage['inode'] and identity(src) == stage['source'],
+                    require(directory.is_dir() and same_persisted_dir_inode(stage['inode'], identity(directory)[:2])
+                            and same_persisted_identity(stage['source'], identity(src)),
                             '录音或暂存目录已变化', 409)
                     staged = directory / 'verified.m4a'
                     r['archive_state'] = 'converting'
@@ -238,13 +317,13 @@ class RecordingArchive:
                     verified = verify_caf_archive(src, staged)
                 with self.store.transaction() as db:
                     m, r = self._archive_track(db, mid, rid)
-                    require(r.get('archive_stage') == stage and identity(src) == stage['source']
-                            and not staged.is_symlink() and identity(staged) == staged_id,
+                    require(r.get('archive_stage') == stage and same_persisted_identity(stage['source'], identity(src))
+                            and not staged.is_symlink() and same_persisted_identity(staged_id, identity(staged)),
                             '录音在归档期间已变化', 409)
                     # A crash between the link and commit can leave our own inode at dst.
                     if not (dst.exists() and dst.samefile(staged)):
                         os.link(staged, dst)
-                    require(identity(dst) == staged_id, '归档录音已变化', 409)
+                    require(same_persisted_identity(staged_id, identity(dst)), '归档录音已变化', 409)
                     r.update(raw_path=r['path'], path=str(dst.relative_to(self.writer_for(m).root)), bytes=dst.stat().st_size,
                              archive_state='cleanup', archive_identity=staged_id)
                     if not r.get('closed_identity'):
@@ -263,11 +342,11 @@ class RecordingArchive:
             with self.store.transaction() as db:
                 m, r = self._archive_track(db, mid, rid)
                 primary = self.writer_for(m).path(r['path'])
-                require(identity(primary) == r['archive_identity'], 'M4A 文件在归档期间已变化', 409)
+                require(same_persisted_identity(r['archive_identity'], identity(primary)), 'M4A 文件在归档期间已变化', 409)
                 raw = self.writer_for(m).path(r['raw_path'])
                 # A pre-upgrade crash may have published an unsealed conversion.
                 # Keep its original and never turn it into a trusted playback source.
-                if not r.get('closed_identity') or r['closed_identity'] != r['archive_stage'].get('source'):
+                if not r.get('closed_identity') or not same_persisted_identity(r['closed_identity'], r['archive_stage'].get('source')):
                     r['unverified_source'] = True
                     r['keep_original_caf'] = True
                 defer_for_merge = (
@@ -275,10 +354,10 @@ class RecordingArchive:
                     and (m.get('merged_audio') or {}).get('state') in {'pending', 'merging'}
                 )
                 if not r['keep_original_caf']:
-                    if defer_for_merge and raw.exists() and identity(raw) == r['archive_stage']['source']:
+                    if defer_for_merge and raw.exists() and same_persisted_identity(r['archive_stage']['source'], identity(raw)):
                         r['deferred_caf'] = {'path': r['raw_path'], 'source': r['archive_stage']['source']}
                     elif raw.exists():
-                        require(identity(raw) == r['archive_stage']['source'], 'CAF 文件在归档期间已变化', 409)
+                        require(same_persisted_identity(r['archive_stage']['source'], identity(raw)), 'CAF 文件在归档期间已变化', 409)
                         raw.unlink()
                     r.pop('raw_path')
                 clean_audio_stage(self.writer_for(m), r)
@@ -325,18 +404,18 @@ class RecordingArchive:
                 or type(checked.frames) is not int or checked.frames <= 0
                 or row.get('frames_received') != checked.frames
                 or row.get('duration_ms') != checked.frames * 1000 // rate
-                or row.get('closed_identity') != stage['source']
+                or not same_persisted_identity(row.get('closed_identity'), stage['source'])
                 or dst.name != f'01-原始音频-{source}-{epoch}.m4a'):
             return None
         try:
             directory = self._deletion_directory(db, meeting)
             if (directory != dst.parent or not stat.S_ISREG(dst.lstat().st_mode)
-                    or identity(dst) != staged_id):
+                    or not same_persisted_identity(staged_id, identity(dst))):
                 return None
         except (OSError, LiveError):
             # A missing speaker receipt must not change ordinary playback/archival.
             return None
-        return {'original_identity': stage['source'], 'representation': {
+        return {'original_identity': row['closed_identity'], 'representation': {
             'kind': VERIFIED_TRACK_AAC, 'recording_id': rid, 'source': source, 'epoch': epoch,
             'identity': staged_id, 'sample_rate': rate, 'channels': checked.channels,
             'frames': checked.frames}}
@@ -348,7 +427,7 @@ class RecordingArchive:
             if isinstance(deferred, dict) and not rec.get('keep_original_caf'):
                 try:
                     caf_path = writer.path(deferred['path'])
-                    if caf_path.is_file() and identity(caf_path) == deferred.get('source'):
+                    if caf_path.is_file() and same_persisted_identity(deferred.get('source'), identity(caf_path)):
                         caf_path.unlink()
                 except (LiveError, OSError):
                     pass
@@ -376,19 +455,19 @@ class RecordingArchive:
                 expected = rec.get('identity') or rec.get('archive_identity')
                 if path.suffix.lower() == '.caf':
                     expected = rec.get('closed_identity') or expected
-                require(not path.is_symlink() and (not expected or identity(path) == expected),
+                require(not path.is_symlink() and (not expected or same_persisted_identity(expected, identity(path))),
                         '分轨录音已变化，不能合成', 409)
                 mix_path = path
                 if rec.get('raw_path'):
                     raw_candidate = writer.path(rec['raw_path'])
                     if (raw_candidate.parent == meeting_dir and raw_candidate.is_file()
-                            and identity(raw_candidate) == rec.get('closed_identity')):
+                            and same_persisted_identity(rec.get('closed_identity'), identity(raw_candidate))):
                         mix_path = raw_candidate
                 elif isinstance(rec.get('deferred_caf'), dict):
                     deferred = rec['deferred_caf']
                     raw_candidate = writer.path(deferred['path'])
                     if (raw_candidate.parent == meeting_dir and raw_candidate.is_file()
-                            and identity(raw_candidate) == deferred.get('source')):
+                            and same_persisted_identity(deferred.get('source'), identity(raw_candidate))):
                         mix_path = raw_candidate
                 tracks[rec['source']] = mix_path
                 if rec.get('duration_ms'):
@@ -410,7 +489,7 @@ class RecordingArchive:
         merged = m['merged_audio']
         writer = self.writer_for(m)
         # Cleaning after committing playback makes this step safe to repeat.
-        require(identity(writer.path(merged['path'])) == merged['identity'],
+        require(same_persisted_identity(merged['identity'], identity(writer.path(merged['path']))),
                 '登记的完整音频已变化，保留分轨与暂存文件', 409)
         clean_audio_stage(writer, merged, key='stage')
         self._cleanup_deferred_cafs(writer, m)
@@ -466,10 +545,10 @@ class RecordingArchive:
                     prior_stage = writer.path(merged['stage']['path'])
                     prior_file = writer.path(str(prior_stage.relative_to(writer.root) / 'verified.m4a'))
                     stale = (prepared['inputs'] != inputs or not prior_stage.is_dir()
-                             or identity(prior_stage)[:2] != merged['stage']['inode']
-                             or not prior_file.is_file() or identity(prior_file) != prepared['identity'])
+                             or not same_persisted_dir_inode(merged['stage']['inode'], identity(prior_stage)[:2])
+                             or not prior_file.is_file() or not same_persisted_identity(prepared['identity'], identity(prior_file)))
                     target = writer.path(str((meeting_dir / self.MERGED_FILENAME).relative_to(writer.root)))
-                    if stale and (not target.exists() or identity(target) == merged.get('identity')):
+                    if stale and (not target.exists() or same_persisted_identity(merged.get('identity'), identity(target))):
                         prepared = None
                         merged.pop('prepared')
                 if prepared:
@@ -480,7 +559,7 @@ class RecordingArchive:
                     stage_dir = Path(tempfile.mkdtemp(prefix='.zsjh-merge-', dir=meeting_dir))
                     stage = {'path': str(stage_dir.relative_to(writer.root)), 'inode': identity(stage_dir)[:2]}
                 require(stage_dir.parent == meeting_dir and stage_dir.is_dir()
-                        and identity(stage_dir)[:2] == stage['inode'], '完整音频暂存目录已变化', 409)
+                        and same_persisted_dir_inode(stage['inode'], identity(stage_dir)[:2]), '完整音频暂存目录已变化', 409)
                 merged.update(state='merging', stage=stage)
                 merged.pop('error', None)
                 m['merged_audio'] = merged
@@ -522,27 +601,28 @@ class RecordingArchive:
                 current_groups, _ = self._merge_groups(writer, m, current)
                 require(prepared['inputs'] == self._merge_inputs(current_groups, [r['id'] for r in current]),
                         '分轨录音已变化，无法确认上次合成；原始文件已保留，可将同名文件另存后重试', 409)
-                require(writer.path(stage['path']) == stage_dir and identity(stage_dir)[:2] == stage['inode']
+                require(writer.path(stage['path']) == stage_dir
+                        and same_persisted_dir_inode(stage['inode'], identity(stage_dir)[:2])
                         and staged_m4a.is_file() and not staged_m4a.is_symlink()
-                        and identity(staged_m4a) == prepared['identity'],
+                        and same_persisted_identity(prepared['identity'], identity(staged_m4a)),
                         '暂存的完整音频无法核实；原始文件已保留', 409)
                 rel_path = f"{m['directory']}/{self.MERGED_FILENAME}"
                 dst = writer.path(rel_path)
                 if not dst.exists():
                     os.link(staged_m4a, dst)
-                elif identity(dst) == prepared['identity']:
+                elif same_persisted_identity(prepared['identity'], identity(dst)):
                     pass  # This exact verified inode was linked by the previous run.
-                elif merged.get('identity') and identity(dst) == merged['identity']:
+                elif merged.get('identity') and same_persisted_identity(merged['identity'], identity(dst)):
                     # Replacing a prior registered version must not consume verified.m4a.
                     replacement = writer.path(str(stage_dir.relative_to(writer.root) / 'replacement.m4a'))
                     if replacement.exists():
-                        require(identity(replacement) == prepared['identity'], '暂存的完整音频已变化', 409)
+                        require(same_persisted_identity(prepared['identity'], identity(replacement)), '暂存的完整音频已变化', 409)
                     else:
                         os.link(staged_m4a, replacement)
                     os.replace(replacement, dst)
                 else:
                     raise FileExistsError(dst)
-                require(identity(dst) == prepared['identity'], '完整音频已变化；原始文件已保留', 409)
+                require(same_persisted_identity(prepared['identity'], identity(dst)), '完整音频已变化；原始文件已保留', 409)
                 m['merged_audio'] = {key: value for key, value in prepared.items() if key != 'inputs'}
                 if any(not audio_file_identity(m, record, writer.root) for record in current):
                     m['merged_audio']['unverified_source'] = True

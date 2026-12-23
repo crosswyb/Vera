@@ -447,7 +447,7 @@ final class SpeakerVault {
         let domain = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         let location = parent.appendingPathComponent(domain, isDirectory: true)
         do {
-            _ = try Self.directoryIdentity(parentFD)
+            let parentIdentity = try Self.directoryIdentity(parentFD)
             if mode == .create {
                 guard keys != nil else { throw SpeakerVaultError.unavailable }
                 guard mkdirat(parentFD, domain, 0o700) == 0 else { throw SpeakerVaultError.conflict }
@@ -455,6 +455,7 @@ final class SpeakerVault {
             fd = openat(parentFD, domain, flags)
             guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
             let identity = try Self.directoryIdentity(fd)
+            guard identity.device == parentIdentity.device else { throw SpeakerVaultError.unsafeDirectory }
             let target = (keys as? FileKeychainSpeakerKeys)?.target
             if mode == .create {
                 var mutableLocation = location
@@ -479,10 +480,21 @@ final class SpeakerVault {
                 guard fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
             } else {
                 let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
-                guard receipt.scope == scope, receipt.identity == identity else { throw SpeakerVaultError.unsafeDirectory }
+                guard receipt.scope == scope, receipt.identity.inode == identity.inode else { throw SpeakerVaultError.unsafeDirectory }
                 if mode == .use {
                     try Self.assertExcludedFromBackup(location)
-                    guard let keys, receipt.keychain == target else { throw SpeakerVaultError.unavailable }
+                    let keychainMatches: Bool
+                    switch (receipt.keychain, target) {
+                    case (nil, nil):
+                        keychainMatches = true
+                    case let (rk?, tk?):
+                        keychainMatches = rk.path == tk.path
+                            && rk.identity.inode == tk.identity.inode
+                            && tk.identity.device == parentIdentity.device
+                    default:
+                        keychainMatches = false
+                    }
+                    guard let keys, keychainMatches else { throw SpeakerVaultError.unavailable }
                     _ = try keys.read(domain: scope.domain)
                 }
             }
@@ -608,7 +620,7 @@ final class SpeakerVault {
             try Self.putReceipt(intent,ref.intent,directory)
         } else {
             let previous: IntentReceipt = try Self.getReceipt(ref.intent,directory)
-            guard previous == intent, synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.corrupt }
+            guard previous.ref == ref, previous.directory.inode == identity.inode, synchronizeDirectory(directory) == 0 else { throw SpeakerVaultError.corrupt }
         }
     }
 
@@ -620,7 +632,7 @@ final class SpeakerVault {
             return false
         }
         let intent: IntentReceipt = try Self.getReceipt(ref.intent,directory)
-        guard intent == IntentReceipt(ref:ref,directory:identity) else { throw SpeakerVaultError.corrupt }
+        guard intent.ref == ref, intent.directory.inode == identity.inode else { throw SpeakerVaultError.corrupt }
         return true
     }
 
@@ -660,7 +672,8 @@ final class SpeakerVault {
         guard fd >= 0 else { throw SpeakerVaultError.unavailable }
         defer { close(fd) }
         var info = stat()
-        guard fstat(fd, &info) == 0, Self.regularInfo(info), SpeakerFileIdentity(info) == receipt.file,
+        guard fstat(fd, &info) == 0, Self.regularInfo(info),
+              info.st_dev == identity.device, info.st_ino == receipt.file.inode,
               info.st_size > 28, info.st_size <= Self.maxSample + 28 else { throw SpeakerVaultError.corrupt }
         let file = FileHandle(fileDescriptor:fd, closeOnDealloc:false)
         guard let blob = try file.read(upToCount:Int(info.st_size) + 1), blob.count == Int(info.st_size) else {
@@ -702,7 +715,8 @@ final class SpeakerVault {
                 if errno == ENOENT { continue }
                 throw SpeakerVaultError.unavailable
             }
-            guard Self.regularInfo(info), SpeakerFileIdentity(info) == receipt.file,
+            guard Self.regularInfo(info),
+                  info.st_dev == identity.device, info.st_ino == receipt.file.inode,
                   unlinkat(directory, name, 0) == 0 else { throw SpeakerVaultError.unavailable }
         }
         // Even if unlink succeeded on an earlier attempt and synchronization
@@ -747,7 +761,7 @@ final class SpeakerVault {
                 throw SpeakerVaultError.unavailable
             }
             defer { close(parentFD) }
-            _ = try Self.directoryIdentity(parentFD)
+            let parentIdentity = try Self.directoryIdentity(parentFD)
             let fd = openat(parentFD, domainName, flags)
             if fd < 0 {
                 if errno == ENOENT { return .notNeeded }
@@ -756,13 +770,14 @@ final class SpeakerVault {
             defer { close(fd) }
             guard flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
             let identity = try Self.directoryIdentity(fd)
+            guard identity.device == parentIdentity.device else { throw SpeakerVaultError.unsafeDirectory }
             var dotStat = stat()
             if fstatat(fd, ".domain", &dotStat, AT_SYMLINK_NOFOLLOW) != 0 {
                 if errno == ENOENT { return .notNeeded }
                 throw SpeakerVaultError.unavailable
             }
             let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
-            guard receipt.scope == scope, receipt.identity == identity else {
+            guard receipt.scope == scope, receipt.identity.inode == identity.inode else {
                 throw SpeakerVaultError.unsafeDirectory
             }
             guard let legacyTarget = receipt.keychain else {
@@ -777,7 +792,7 @@ final class SpeakerVault {
                 var kcInfo = stat()
                 guard lstat(expectedLegacyKeychainPath, &kcInfo) == 0,
                       Self.regularInfo(kcInfo),
-                      kcInfo.st_dev == legacyTarget.identity.device else {
+                      kcInfo.st_dev == parentIdentity.device else {
                     throw SpeakerVaultError.unavailable
                 }
                 let currentTarget = try SpeakerKeychainTarget(path: expectedLegacyKeychainPath)

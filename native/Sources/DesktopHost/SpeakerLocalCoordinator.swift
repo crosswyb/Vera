@@ -587,16 +587,15 @@ actor SpeakerLocalCoordinator {
             guard customPath.hasPrefix("/"), !customPath.contains(".."), !customPath.utf8.contains(0) else {
                 throw SpeakerVaultError.unsafeDirectory
             }
-            let rawRoot = URL(fileURLWithPath: customPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
-            var rootStat = stat()
-            guard lstat(rawRoot.path, &rootStat) == 0,
-                  rootStat.st_mode & S_IFMT == S_IFDIR,
-                  rootStat.st_uid == geteuid() else {
-                throw SpeakerVaultError.unsafeDirectory
-            }
-            baseRoot = rawRoot
+            baseRoot = URL(fileURLWithPath: customPath, isDirectory: true).resolvingSymlinksInPath().standardizedFileURL
         } else {
             baseRoot = outputRoot.resolvingSymlinksInPath().standardizedFileURL
+        }
+        var rootStat = stat()
+        guard lstat(baseRoot.path, &rootStat) == 0,
+              rootStat.st_mode & S_IFMT == S_IFDIR,
+              rootStat.st_uid == geteuid() else {
+            throw SpeakerVaultError.unsafeDirectory
         }
         let candidate = baseRoot.appendingPathComponent(relativePath).standardizedFileURL
         let resolved = candidate.resolvingSymlinksInPath().standardizedFileURL
@@ -605,8 +604,9 @@ actor SpeakerLocalCoordinator {
         }
         var st = stat()
         guard lstat(resolved.path, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == geteuid(),
+              st.st_dev == rootStat.st_dev,
               let expected = identity as? [NSNumber], expected.count == 4,
-              expected[0].int64Value == Int64(st.st_dev), expected[1].uint64Value == st.st_ino,
+              expected[1].uint64Value == st.st_ino,
               expected[2].int64Value == st.st_size, st.st_size > 0,
               expected[3].int64Value == Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec) else {
             throw SpeakerVaultError.unavailable

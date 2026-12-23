@@ -934,11 +934,41 @@ class SpeakerLocalService:
     def _retain_import_receipt(self, db, meeting):
         # Persist only as part of a successful user action, so queued work
         # remains verifiable when a different process claims it.
+        changed = False
         original = meeting.get("audio_import") or {}
         digest = original.get("audio_digest")
         verified = self._verified_imports.get((meeting["id"], digest))
         if verified and not original.get("verified_speaker_source"):
             original["verified_speaker_source"] = {"digest": digest, "identity": verified}
+            changed = True
+        root = Path(self.wb.writer_for(meeting).root)
+        for rec in meeting.get("recordings") or ():
+            if (
+                rec.get("state") not in {"saved", "partial"}
+                or not rec.get("path")
+                or "identity" in rec
+                or "archive_identity" in rec
+                or "verified_track_archive" in rec
+                or "legacy_verified_identity" in rec
+            ):
+                continue
+            is_legacy_live_m4a = (
+                rec.get("source") in {"microphone", "system"}
+                and rec.get("state") == "saved"
+                and rec.get("archive_state") == "saved"
+            )
+            is_predigest_import = (
+                rec.get("source") == "file"
+                and "closed_identity" not in rec
+                and "audio_digest" not in original
+            )
+            if not (is_legacy_live_m4a or is_predigest_import):
+                continue
+            verified_rec = audio_file_identity(meeting, rec, root, verify_legacy_import=True)
+            if verified_rec:
+                rec["legacy_verified_identity"] = verified_rec
+                changed = True
+        if changed:
             self.wb.store._put(db, "wb_meeting", meeting["id"], meeting)
 
     def _resolve_track_for_segment(self, meeting: dict, seg: dict, tracks: list[dict], output_root: Path) -> dict | None:
@@ -958,7 +988,8 @@ class SpeakerLocalService:
                     verified = receipt.get("identity")
                 else:
                     verified = self._verified_imports.get((meeting["id"], digest))
-                chosen = {**chosen, "closed_identity": verified}
+                if verified:
+                    chosen = {**chosen, "closed_identity": verified}
         if chosen and (identity := audio_file_identity(meeting, chosen, output_root)):
             return {**chosen, "identity": identity}
         merged = merged_audio_fallback_track(meeting, seg_epoch, seg_source, output_root)
@@ -2026,7 +2057,6 @@ class SpeakerLocalService:
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             _require_enabled(settings, mstate)
             _, expected, _ = self._build_analysis_manifest(db, meeting)
-            self._retain_import_receipt(db, meeting)
             history, consent = self._analysis_scope(meeting, mstate, settings, self._meeting_segments(db, meeting))
             if history or req.include_history:
                 require(req.include_history, "请先确认允许处理整场历史录音，包括曾关闭识别的时段", 409,
@@ -2034,6 +2064,7 @@ class SpeakerLocalService:
                 _require_token(consent, req.expected_consent_token)
                 mstate["history_grant_gen"] = int(mstate.get("history_grant_gen", 0)) + 1
                 _, consent = self._analysis_scope(meeting, mstate, settings, self._meeting_segments(db, meeting))
+            self._retain_import_receipt(db, meeting)
             cur_job = mstate.get("analysis_job") or {}
             require(cur_job.get("state") not in {"queued", "running"}, "本场发言人分析正在进行中，请稍候", 409)
             now = self.now()

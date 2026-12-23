@@ -285,6 +285,61 @@ struct SpeakerLocalEngineSmoke {
             precondition(promotedRead == payload, "promoted isolated sample decryption mismatch")
         }
 
+        // 6. Verify APFS reboot st_dev shift resilience on persisted .domain and .receipt files
+        // while keeping live same-mount checks and inode tamper detection strict.
+        let rebootDomainName = [isoScope.owner, isoScope.project, isoScope.domain].map(\.uuidString).joined(separator: ".")
+        let rebootDomainURL = isoDir.appendingPathComponent(rebootDomainName, isDirectory: true)
+        let dotDomainURL = rebootDomainURL.appendingPathComponent(".domain")
+        let receiptName = [isoRef.profile.uuidString, isoRef.source.uuidString, isoRef.modelGeneration.uuidString, String(isoRef.version)].joined(separator: ".") + ".receipt"
+        let receiptURL = rebootDomainURL.appendingPathComponent(receiptName)
+        func rewriteJSONDeviceField(at url: URL, keyPath: [String], xorMask: Int64) throws {
+            var obj = try JSONSerialization.jsonObject(with: Data(contentsOf: url)) as! [String: Any]
+            func mutate(_ dict: [String: Any], keys: ArraySlice<String>) -> [String: Any] {
+                var out = dict
+                guard let head = keys.first else { return out }
+                if keys.count == 1 {
+                    let prev = (out[head] as! NSNumber).int64Value
+                    out[head] = prev ^ xorMask
+                } else {
+                    out[head] = mutate(out[head] as! [String: Any], keys: keys.dropFirst())
+                }
+                return out
+            }
+            obj = mutate(obj, keys: keyPath[...])
+            let encoded = try JSONSerialization.data(withJSONObject: obj)
+            try encoded.write(to: url)
+            precondition(chmod(url.path, 0o600) == 0, "chmod rewritten receipt failed")
+        }
+        try rewriteJSONDeviceField(at: dotDomainURL, keyPath: ["identity", "device"], xorMask: 1)
+        try rewriteJSONDeviceField(at: receiptURL, keyPath: ["file", "device"], xorMask: 1)
+        do {
+            let reader = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == isoRef && op == .read }
+            let decrypted = try reader.read(isoRef)
+            precondition(decrypted == payload, "reboot st_dev shift must still decrypt existing .vsc")
+        }
+        let isoRef2 = SpeakerSampleVersion(scope: isoScope, profile: UUID(), source: UUID(), modelGeneration: SpeakerModelManifest.productionEmbeddingGeneration, version: 1)
+        do {
+            let writer = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == isoRef2 && op == .stage }
+            try writer.recordClaimIntent(isoRef2)
+            try writer.stage(payload2, as: isoRef2)
+            try writer.verifyPublishedStage(isoRef2)
+        }
+        do {
+            let cleaner = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .cleanup, ownerSessionActive: { true }) { r, op in r == isoRef2 && op == .erase }
+            let erased = try cleaner.erase(isoRef2, attestUnallocated: true)
+            precondition(erased == .removed, "erase after reboot st_dev shift must succeed")
+        }
+        // Mutating inode in .receipt MUST still fail closed with .corrupt.
+        try rewriteJSONDeviceField(at: receiptURL, keyPath: ["file", "inode"], xorMask: 1)
+        var tamperedInodeRejected = false
+        do {
+            let reader = try SpeakerVault(parent: isoDir, scope: isoScope, mode: .use, keys: loginKeys, ownerSessionActive: { true }) { r, op in r == isoRef && op == .read }
+            _ = try reader.read(isoRef)
+        } catch SpeakerVaultError.corrupt {
+            tamperedInodeRejected = true
+        }
+        precondition(tamperedInodeRejected, "mutated inode in .receipt must fail closed with .corrupt")
+
         // Lock simulated login keychain and confirm fail-closed without prompting UI.
         precondition(SecKeychainLock(simLoginKC!) == errSecSuccess, "SecKeychainLock failed")
         var lockedFailed = false
@@ -295,6 +350,6 @@ struct SpeakerLocalEngineSmoke {
         }
         precondition(lockedFailed, "locked login keychain must fail closed with .unavailable")
 
-        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault + V1->V2 migration checks passed")
+        print("SpeakerLocalEngineSmoke: manifest + matcher + realpath-keychain-vault + V1->V2 migration + reboot st_dev checks passed")
     }
 }
