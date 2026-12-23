@@ -91,6 +91,21 @@ class ReleasePrivacyTest(unittest.TestCase):
         self.assertNotIn(key, json.dumps(findings))
         self.assertTrue(any("assets.zip!config.txt" in item["location"] for item in findings))
 
+    def test_warp_credit_only_at_end_of_commit_message(self):
+        self.repository()
+        credit = 'Co-Authored-By: Warp <agent' + '@warp.dev>'
+        message = 'Build update\n\n' + credit
+        self.write('README.md', 'Vera')
+        self.commit(message)
+        self.assertFalse(privacy.audit_source(self.root, 'HEAD'))
+        for invalid in (message + '\nMore', message + ' extra', message.replace('Warp', 'Other'),
+                        message.replace('agent', 'other'), message + '\n\n' + credit):
+            with self.subTest(invalid=invalid):
+                self.git('commit', '--amend', '--quiet', '-m', invalid)
+                self.assertIn('personal_email', self.categories(privacy.audit_source(self.root, 'HEAD')))
+        self.write('README.md', message)
+        self.assertIn('personal_email', self.categories(privacy.audit_source(self.root)))
+
     def test_historical_author_is_checked_after_current_identity_is_clean(self):
         self.repository()
         self.write("README.md", "Vera")

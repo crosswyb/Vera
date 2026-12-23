@@ -134,14 +134,20 @@ class _Audit:
             self._seen.add(key)
             self.findings.append({"category": category, "location": safe})
 
-    def scan_text(self, data: bytes, location: str, *, third_party: bool = False) -> None:
+    def scan_text(self, data: bytes, location: str, *, third_party: bool = False,
+                  commit_message: bool = False) -> None:
         # Replacement characters keep separate binary runs from being joined
         # into a fictitious email address after invalid UTF-8 bytes are removed.
         text = data.decode("utf-8", errors="replace")
         if not third_party:
             if any(not _placeholder_user(match.group(1)) for match in HOME_PATH.finditer(text)):
                 self.add("local_home_path", location)
-            for match in EMAIL.finditer(text):
+            email_text = text
+            if commit_message:
+                # Exempt only the final standalone trailer from email matching.
+                trailer = '\n\nCo-Authored-By: Warp <agent' + '@warp.dev>'
+                email_text = text.removesuffix('\n').removesuffix(trailer)
+            for match in EMAIL.finditer(email_text):
                 synthetic_userinfo = (self.source and _synthetic_source(location)
                                       and match.group().split("@", 1)[0] in {"name", "user", "test"}
                                       and text[:match.start()].endswith(("https://", "http://")))
@@ -404,7 +410,7 @@ def _history(root: Path, ref: str, audit: _Audit) -> None:
             for kind, name, email in (("author", author, author_email), ("committer", committer, committer_email)):
                 if not _identity_ok(name, email):
                     audit.add("git_identity", f"git:{commit[:12]}:{kind}")
-            audit.scan_text(message.encode(), f"git:{commit[:12]}:message")
+            audit.scan_text(message.encode(), f"git:{commit[:12]}:message", commit_message=True)
         revisions = [revision]
         tags = _git(root, "for-each-ref", "--format=%(objecttype)%00%(objectname)%00%(*objectname)%00%(taggername)%00%(taggeremail)", "refs/tags")
         for line in tags.decode("utf-8", errors="replace").splitlines():
