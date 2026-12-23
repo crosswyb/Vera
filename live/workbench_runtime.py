@@ -39,7 +39,7 @@ from live.memory_learning_quality import (
 from live.memory_preferences import MemoryPreferences, folded, mentions
 from live.provider_settings import from_environment, search_request_endpoint
 from live.transcript_refiner import REFINE_SYSTEM, TranscriptRefinementBatch
-from live.source_reader import SEARCH_CLIENT_CLASSES, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, build_search_client, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, validate_result
+from live.source_reader import PERPLEXITY_EXTRACT, SEARCH_CLIENT_CLASSES, DemoResearcher, PublicQueryRequired, Researcher, SearchOutcomeUnknown, SearchHTTP, build_search_client, is_grounded_explanation, needs_internal_records, quote_catalog, relevance_terms, select_relevant_quotes, source_contains_quote, validate_result
 from live.store import LiveError, require
 from live.claim_audit import (
     LISTEN_DELEGATION_ONLY_INSTRUCTION,
@@ -1044,7 +1044,7 @@ class TextModel:
             if not raw_quote:
                 return None
             src = sources_by_id.get(claim.get("source_id"))
-            if src and raw_quote in (src.get("text") or ""):
+            if src and source_contains_quote(src, raw_quote):
                 return claim["source_id"], raw_quote
             norm_quote = re.sub(r"\s+", "", raw_quote)
             if len(norm_quote) >= 8:
@@ -1055,7 +1055,7 @@ class TextModel:
                 if len(same_source_hits) == 1:
                     return same_source_hits[0]["source_id"], same_source_hits[0]["quote"]
             for s in sources:
-                if raw_quote in (s.get("text") or ""):
+                if source_contains_quote(s, raw_quote):
                     return s["id"], raw_quote
             return None
 
@@ -1109,6 +1109,15 @@ class TextModel:
             claim_issues, bad_indices = [], set()
             for index, claim in enumerate(answer["claims"]):
                 quote_id = claim.pop("quote_id")
+                claimed = sources_by_id.get(claim.get("source_id"))
+                raw = (claim.get("quote") or "").strip()
+                if (claimed and claimed.get("read_method") == PERPLEXITY_EXTRACT and raw
+                        and not source_contains_quote(claimed, raw)):
+                    # Do not "repair" a cross-span quote by silently replacing
+                    # it with a neighboring span or a different webpage.
+                    claim_issues.append({"field": f"claims.{index}.quote", "code": "quote_not_in_source"})
+                    bad_indices.add(index + 1)
+                    continue
                 if not quote_id:
                     if not (claim.get("quote") or "").strip():
                         claim_issues.append({"field": f"claims.{index}.quote_id", "code": "quote_id_not_found"})
@@ -1158,7 +1167,7 @@ class TextModel:
                     i + 1 for i, c in enumerate(answer["claims"])
                     if (c["source_id"] not in sources_by_id
                         or sources_by_id[c["source_id"]].get("read_status") != "read"
-                        or c["quote"] not in sources_by_id[c["source_id"]].get("text", ""))
+                        or not source_contains_quote(sources_by_id[c["source_id"]], c["quote"]))
                 }
                 if not bad or (len(answer["claims"]) - len(bad)) < 1:
                     raise

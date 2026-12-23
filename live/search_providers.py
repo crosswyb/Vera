@@ -174,7 +174,7 @@ class SearchHTTP:
                         error = self._http_error(response, endpoint)
                         if isinstance(error, _TargetPageUnavailable):
                             self.budget.record(reservation, {"http_status": response.status_code, "state": "target_unavailable"})
-                            return {"status": "failed", "target_unavailable": True}
+                            return _TARGET_UNAVAILABLE
                         error.diagnostic = {**describe_failure(error, "searching", "search"), "request_id": reservation,
                                             "elapsed_ms": round((time.monotonic() - started) * 1000)}
                         self.budget.record(reservation, {"http_status": response.status_code, "diagnostic": error.diagnostic})
@@ -239,6 +239,9 @@ class TavilySearch(SearchHTTP):
         return [{"url": item.get("url"), "title": item.get("title"), "date": item.get("published_date"),
                  "content": item.get("raw_content"), "read_method": "tavily_search_returned_raw_content"}
                 for item in _result_list(result)[:4] if _usable_item(item)]
+
+
+_TARGET_UNAVAILABLE = object()
 
 
 class _TargetPageUnavailable(ModelRequestError):
@@ -309,8 +312,21 @@ class KeenableSearch(SearchHTTP):
 
     # Only explicit index absence permits a live read. Do not retry target
     # restrictions, paywalls, unknown failures, or timeouts.
-    _target_codes = frozenset(("target_blocked", "target_paywalled", "content_not_extracted",
-                               "page_not_found", "target_unreachable", "target_wrong_page", "target_http_error"))
+    # Exact documented (HTTP status, code) pairs. A page's failure is
+    # different from a failed provider request; never infer this from a
+    # free-form message or just a matching code.
+    _target_errors = frozenset({
+        (403, "target_blocked"), (404, "page_not_found"), (404, "not_stored"),
+        (422, "target_paywalled"), (422, "content_not_extracted"),
+        (422, "target_wrong_page"), (422, "target_http_error"),
+        (502, "target_unreachable"), (504, "target_timeout"),
+    })
+
+    @classmethod
+    def _known_target_error(cls, error, status):
+        return (error.get("type") == "target_error" and type(status) is int
+                and isinstance(error.get("code"), str)
+                and (status, error["code"]) in cls._target_errors)
 
     def __init__(self, key, budget, endpoint="https://api.keenable.ai"):
         self._bind("keenable", key, budget, endpoint)
@@ -334,7 +350,8 @@ class KeenableSearch(SearchHTTP):
             return ModelRequestError(response.status_code)
         detail = body["error"] if isinstance(body.get("error"), dict) else body
         code = detail.get("code")
-        if detail.get("type") == "target_error" and isinstance(code, str) and code in self._target_codes:
+        embedded_status = detail.get("status", response.status_code)
+        if embedded_status == response.status_code and self._known_target_error(detail, response.status_code):
             return _TargetPageUnavailable(response.status_code)
         return ModelRequestError(response.status_code, code)
 
@@ -344,7 +361,8 @@ class KeenableSearch(SearchHTTP):
         # Do not cache malformed, partial, failed or unusable pages.
         pages = self._validated_pages(data, payload["urls"])
         return (isinstance(data, dict) and data.get("status") == "ok" and
-                len(pages) == len(payload["urls"]) and all(self._readable(item) for item in pages))
+                len(pages) == len(payload["urls"]) and
+                all(matched and self._readable(item) for item, matched in pages))
 
     @staticmethod
     def _readable(item):
@@ -379,49 +397,53 @@ class KeenableSearch(SearchHTTP):
         pages = data.get("results")
         if not isinstance(pages, list) or len(pages) != len(urls):
             return []
-        # The documented HTTP response is one result per URL, in input order.
-        # Reject unprovable redirects and mismatched ordering instead of applying
-        # title/date metadata or a body to the wrong source.
+        # The response envelope must account for every requested URL in order.
+        # A single changed or reordered URL must not ruin other, independently
+        # verified positions. Never repair ordering by looking for another URL.
+        slots = []
         for url, page in zip(urls, pages):
-            if not isinstance(page, dict) or not isinstance(page.get("url"), str) or page.get("status") not in ("ok", "invalid_url", "no_content", "failed"):
+            if not isinstance(page, dict) or page.get("status") not in ("ok", "invalid_url", "no_content", "failed"):
                 return []
             try:
-                if source_url(page["url"].split("#")[0]) != url:
-                    return []
+                matched = source_url(page.get("url")) == url
             except (ValueError, TypeError):
-                return []
+                matched = False
+            slots.append((page, matched))
         success_count = sum(page["status"] == "ok" and not page.get("error") for page in pages)
         status = "failed" if success_count == 0 else "ok" if success_count == len(pages) else "partial"
-        return pages if data["status"] == status else []
+        return slots if data["status"] == status and not data.get("error") else []
 
     def _fetch(self, candidates, max_age_hours, before_dispatch):
         urls = [item["url"] for item in candidates]
         data = self._post_json(self.fetch_endpoint, {"urls": urls,
             "content": {"max_chars": 20000}, "retrieval": {"max_age_hours": max_age_hours}},
             before_dispatch=before_dispatch)
-        if isinstance(data, dict) and data.get("target_unavailable") is True:
+        if data is _TARGET_UNAVAILABLE:
             return [], []
         _check_provider_error(data)
         pages = self._validated_pages(data, urls)
         if not pages:
-            return [], []
+            # No trustworthy per-URL accounting. This is a response contract
+            # failure, not a successful lookup with zero originals.
+            raise RuntimeError("search response contract rejected")
         results, retry_candidates = [], []
-        for page, candidate in zip(pages, candidates):
+        for (page, matched), candidate in zip(pages, candidates):
             error = page.get("error")
             if page.get("status") != "ok" or error:
-                if isinstance(error, dict):
-                    code, status = error.get("code"), error.get("status")
-                    if not isinstance(status, int) or not isinstance(code, str):
-                        raise RuntimeError("search response contract rejected")
-                    if status == 403 and code in self._target_codes and error.get("type") == "target_error":
-                        continue
-                    _check_provider_error(page)
-                    if max_age_hours == -1 and status == 404 and code == "not_stored":
-                        retry_candidates.append(candidate)
-                else:
+                if not isinstance(error, dict):
                     raise RuntimeError("search response contract rejected")
-                continue
-            if self._readable(page):
+                status, code = error.get("status"), error.get("code")
+                if type(status) is not int or not isinstance(code, str):
+                    raise RuntimeError("search response contract rejected")
+                if self._known_target_error(error, status):
+                    if matched and max_age_hours == -1 and status == 404 and code == "not_stored":
+                        retry_candidates.append(candidate)
+                    continue
+                # Provider-level failures are terminal even if their item URL
+                # is mismatched. Do not hide lost/unknown request outcomes.
+                _check_provider_error(page)
+                raise ModelRequestError(status, code)
+            if matched and self._readable(page):
                 results.append(_source_record(page, "keenable_search_fetched_content",
                     content=page["content"][:20000], date=page.get("published_at") or candidate.get("date"),
                     title=page.get("title") or candidate.get("title"), url=candidate["url"]))

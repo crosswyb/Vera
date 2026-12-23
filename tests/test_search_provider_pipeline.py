@@ -63,10 +63,10 @@ class ProviderResearchTest(unittest.TestCase):
             self.assertFalse(read_sources([{**base, "read_method": method}], include_metadata=True))
         method = "perplexity_search_returned_extract"
         for gap in (" ... ", "…", "\n"):
-            self.assertFalse(read_sources([{**base, "read_method": method, "content": "a" * 59 + gap + "b" * 60}]))
+            self.assertFalse(read_sources([{**base, "read_method": method, "content": "a" * 35 + gap + "b" * 35}]))
             text = "a" * 90 + gap + "b" * 81
             src = read_sources([{**base, "read_method": method, "content": text}])[0]
-            self.assertEqual(src["text"], "a" * 90)
+            self.assertEqual(src["text"], text)
             target = target_for({"title": "请核实 GB/T 12345-2000 原文"})
             self.assertEqual(official_source(target, src)[1], "unverified")
         def signature(m):

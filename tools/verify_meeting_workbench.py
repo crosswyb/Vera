@@ -83,7 +83,11 @@ def main():
     not_covered = ["100-case frozen semantic evaluation", "20-question / 40-claim evidence evaluation",
                    "60-minute audio and sleep/device recovery", "human meeting value acceptance",
                    "clean second-machine installation and distribution", "Tencent bidirectional voice",
-                   "speaker-memory human accuracy, minimum hardware and signed Keychain migration"]
+                   "speaker-memory human accuracy, minimum hardware and signed Keychain migration",
+                   "production web search (DeepSeek, Tavily, Keenable, Exa, Firecrawl, Jina Search, Perplexity Search): "
+                   "live commercial authentication, billing, returned content, Chinese coverage and latency",
+                   "production search gateway errors including HTTP 402 / HTTP 429 payloads; real self-hosted Firecrawl deployment",
+                   "manual native UI acceptance of all seven search providers, consent, probes and cited results"]
     if args.native and not args.speaker_model_dir:
         not_covered.append("real CoreML speaker inference (pass --speaker-model-dir and --require-speaker-models)")
     report = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "python": sys.version.split()[0],

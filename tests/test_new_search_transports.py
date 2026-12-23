@@ -187,7 +187,9 @@ class ProviderTransportTests(unittest.TestCase):
         with patch("requests.Session.post",side_effect=responses) as calls:
             self.assertEqual(len(search.fetch_pages(candidates)),1)
             self.assertEqual(search.fetch_pages(candidates),[])
-            self.assertEqual(search.fetch_pages(candidates),[])
+            # Carbon B1: an unrequested URL cannot borrow another identity,
+            # but the unchanged exact-position page remains valid evidence.
+            self.assertEqual([item["url"] for item in search.fetch_pages(candidates)],[first])
         self.assertEqual(calls.call_count,3)
 
     def test_known_upstream_restriction_is_not_auth_error_or_retry(self):

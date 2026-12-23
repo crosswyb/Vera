@@ -38,6 +38,25 @@ VALID_READ_METHODS = frozenset({
 })
 
 
+# A provider may put unrelated extracts next to each other or wrap a list.
+# Preserve separators in the bounded source copy and hash, but treat them as
+# hard boundaries for quotations. Never infer that neighboring lines join.
+_EXTRACT_GAP = re.compile(r"\[\s*(?:\.{3,}|…+)\s*\]|\.{3,}|…+|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]+")
+
+
+def _extract_spans(text):
+    return (span.strip() for span in _EXTRACT_GAP.split(text) if len(span.strip()) >= 8)
+
+
+def source_contains_quote(source, quote):
+    text = source.get("text") or ""
+    if not quote or quote not in text:
+        return False
+    if source.get("read_method") != PERPLEXITY_EXTRACT:
+        return True
+    return any(quote in span for span in _extract_spans(text))
+
+
 def read_sources(results, *, include_metadata=False):
     sources, seen, hashes = [], set(), {}
     for item in results:
@@ -54,21 +73,22 @@ def read_sources(results, *, include_metadata=False):
         if not isinstance(method, str) or method not in VALID_READ_METHODS:
             continue
         body = item.get("content")
+        text = ""
         if isinstance(body, str):
-            if len(body) > 96_000:
-                body = body[:96_000]
             if method == PERPLEXITY_EXTRACT:
-                # The vendor returns an extract, not a webpage. Choose one
-                # literal span; never join separate paragraphs/omitted text.
-                spans = re.split(r"(?:\.{3,}|…+|\r?\n)", body)
-                body = max((span.strip() for span in spans), key=len, default="")
+                text = body.strip()[:14000]
+                # A list can be useful without any one line being 80 chars.
+                # Count only independently quotable spans, not gap markers.
+                if sum(len(span) for span in _extract_spans(text)) < 80:
+                    text = ""
             else:
-                body = clean_source_text(body)
-        has_body = isinstance(body, str) and len(body.strip()) >= 80
+                body = clean_source_text(body[:96000]).strip()
+                if len(body) >= 80:
+                    text = body[:14000]
+        has_body = bool(text)
         if url in seen or not (has_body or include_metadata):
             continue
         seen.add(url)
-        text = body.strip()[:14000] if has_body else ""
         content_hash = hashlib.sha256(text.encode()).hexdigest() if has_body else None
         source = {"id": "source-" + str(len(sources) + 1), "title": str(item.get("title") or urlsplit(url).hostname)[:300],
                   "url": url, "text": text, "content_hash": content_hash,
@@ -88,18 +108,25 @@ def quote_catalog(sources):
     """Number bounded, continuous original spans; never reconstruct a quote."""
     options = []
     for source in sources:
-        text, start, number = source["text"], 0, 0
-        while start < len(text):
-            end = min(start + 400, len(text))
-            if end < len(text):
-                boundary = max(text.rfind(separator, start + 100, end) for separator in "\n。！？.!?；;")
-                if boundary >= start + 100:
-                    end = boundary + 1
-            quote = text[start:end].strip()
-            if len(quote) >= 8:
-                number += 1
-                options.append({"id": f"{source['id']}-quote-{number}", "source_id": source["id"], "quote": quote})
-            start = end
+        number = 0
+        is_extract = source.get("read_method") == PERPLEXITY_EXTRACT
+        spans = _extract_spans(source["text"]) if is_extract else (source["text"],)
+        for text in spans:
+            start = 0
+            while start < len(text):
+                end = min(start + 400, len(text))
+                if end < len(text):
+                    boundary = max(text.rfind(separator, start + 100, end) for separator in "\n。！？.!?；;")
+                    if boundary >= start + 100:
+                        end = boundary + 1
+                    if is_extract and 0 < len(text) - end < 8:
+                        # Leave a quotable tail without exceeding the 400-char ceiling.
+                        end = len(text) - 8
+                quote = text[start:end].strip()
+                if len(quote) >= 8:
+                    number += 1
+                    options.append({"id": f"{source['id']}-quote-{number}", "source_id": source["id"], "quote": quote})
+                start = end
     return options
 
 
@@ -388,7 +415,7 @@ def validate_result(result):
     issues = []
     for index, claim in enumerate(answer["claims"]):
         source = by_id.get(claim["source_id"])
-        code = "source_not_found" if not source else "source_not_read" if source.get("read_status") != "read" else "quote_not_in_source" if claim["quote"] not in source.get("text", "") else ""
+        code = "source_not_found" if not source else "source_not_read" if source.get("read_status") != "read" else "quote_not_in_source" if not source_contains_quote(source, claim["quote"]) else ""
         if code:
             issues.append({"field": f"claims.{index}.quote", "code": code})
     if issues:
