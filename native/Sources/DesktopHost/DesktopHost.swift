@@ -3402,8 +3402,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 guard let registered = try JSONSerialization.jsonObject(with: registration) as? [String: Any],
                       let directory = registered["recording_directory"] as? String,
                       let savedMeeting = snapshot["meeting"] as? [String: Any],
-                      let relative = savedMeeting["directory"] as? String,
-                      directory == (try meetingFileURL(relative, meeting: savedMeeting)).path else {
+                      let relative = savedMeeting["directory"] as? String else {
+                    throw DesktopError(message: "录音保存位置不可用，未开始收听。")
+                }
+                let expectedDirectory = try meetingFileURL(relative, meeting: savedMeeting)
+                let registeredURL = URL(fileURLWithPath: directory, isDirectory: true)
+                guard registeredURL.standardizedFileURL.path == expectedDirectory.standardizedFileURL.path,
+                      registeredURL.resolvingSymlinksInPath().path == expectedDirectory.resolvingSymlinksInPath().path else {
                     throw DesktopError(message: "录音保存位置不可用，未开始收听。")
                 }
                 var command: [String: Any] = ["command": "start", "meeting_id": meeting, "sources": sources.map(\.rawValue),
