@@ -100,7 +100,12 @@ class Fixture(BaseHTTPRequestHandler):
         elif url.path.endswith("/live-config"):
             state["config_started"] = True
             if state.get("mode") == "poll_resilience":
-                sid = "ls_9_0123456789ab" if state["phase"] == "transient" else "ls_10_0123456789ab"
+                sid = {
+                    "transient": "ls_9_0123456789ab",
+                    "normal_disable": "ls_10_0123456789ab",
+                    "auth_401": "ls_11_0123456789ab",
+                    "auth_403": "ls_12_0123456789ab",
+                }[state["phase"]]
                 reply = dict(enabled=True, live_session_id=sid, match_enabled=True,
                              project_id="project", owner_id="owner", active_samples=[], match_snapshot_digest="fixture")
             else:
@@ -138,6 +143,14 @@ class Fixture(BaseHTTPRequestHandler):
                         analyses=[],
                         removals=[],
                     )
+                elif state["phase"] == "auth_401":
+                    state["auth_401_polls"] = state.get("auth_401_polls", 0) + 1
+                    self.send_error(401)
+                    return
+                elif state["phase"] == "auth_403":
+                    state["auth_403_polls"] = state.get("auth_403_polls", 0) + 1
+                    self.send_error(403)
+                    return
                 else:
                     reply = dict(
                         feature_enabled=False,
@@ -345,7 +358,25 @@ def check_poll_resilience(folder):
                        8, f"Did not close on normal feature disable: closed={state['closed']} revoked={read_revoked()}")
             second_ev = read_revoked()[1]
             assert second_ev["session_id"] == "ls_10_0123456789ab" and second_ev["unexpected"] is False, second_ev
-            print("Poll resilience (2x503 survival, 3x503 unexpected revoke, normal disable revoke) PASS", flush=True)
+
+            # Explicit 401 and 403 rejections must revoke on the VERY FIRST tick (not tolerated for 3 ticks).
+            state["phase"] = "auth_401"
+            (root / "adopt_third").touch()
+            wait_until(lambda: len(read_revoked()) >= 3 and "ls_11_0123456789ab" in state["closed"],
+                       5, f"Did not immediately revoke on 401: closed={state['closed']} revoked={read_revoked()}")
+            third_ev = read_revoked()[2]
+            assert third_ev["session_id"] == "ls_11_0123456789ab" and third_ev["unexpected"] is False, third_ev
+            assert state.get("auth_401_polls", 0) == 1, f"401 should stop after 1 poll, saw {state.get('auth_401_polls')}"
+
+            state["phase"] = "auth_403"
+            (root / "adopt_fourth").touch()
+            wait_until(lambda: len(read_revoked()) >= 4 and "ls_12_0123456789ab" in state["closed"],
+                       5, f"Did not immediately revoke on 403: closed={state['closed']} revoked={read_revoked()}")
+            fourth_ev = read_revoked()[3]
+            assert fourth_ev["session_id"] == "ls_12_0123456789ab" and fourth_ev["unexpected"] is False, fourth_ev
+            assert state.get("auth_403_polls", 0) == 1, f"403 should stop after 1 poll, saw {state.get('auth_403_polls')}"
+
+            print("Poll resilience (2x503 survival, 3x503 unexpected revoke, normal disable, immediate 401/403 revoke) PASS", flush=True)
         finally:
             (root / "finish").touch()
             try:

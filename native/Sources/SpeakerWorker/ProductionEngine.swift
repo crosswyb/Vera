@@ -1450,7 +1450,6 @@ private final class LiveAudioState: @unchecked Sendable {
     private var masksStartStep: Int = 0
     private var masksFeedEndFrame: UInt64 = 0
     private var masksInitialized = false
-    private var maskEpoch: UInt64 = 0
     private let lseend: ProductionLSEEND
     private var residual16k: [Float] = []
     private var stopped = false
@@ -1481,7 +1480,12 @@ private final class LiveAudioState: @unchecked Sendable {
     func waitForWatermark(targetEndFrame16k: UInt64, timeoutSeconds: TimeInterval = 0.40) {
         let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
         cond.lock()
-        while !stopped && (maxIngestedFrame < targetEndFrame16k || maskWorkerBusy || residual16k.count >= 1600) {
+        while !stopped {
+            let targetMaskEndStep = Int(min(targetEndFrame16k, masksFeedEndFrame) / 1600)
+            let masksBehind = masksInitialized && (masksStartStep + rawMasks.count) < targetMaskEndStep
+            if maxIngestedFrame >= targetEndFrame16k && !maskWorkerBusy && residual16k.count < 1600 && !masksBehind {
+                break
+            }
             if !cond.wait(until: deadline) {
                 break
             }
@@ -1640,6 +1644,11 @@ private final class LiveAudioState: @unchecked Sendable {
         let absHi = max(absLo + 1, (endMS + 99) / 100)
         let relLo = absLo - masksStartStep
         let relHi = absHi - masksStartStep
+        let neededSteps = max(1, absHi - absLo)
+        let coveredSteps = max(0, min(absHi, masksStartStep + rawMasks.count) - max(absLo, masksStartStep))
+        guard !rawMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
+            return (nil, 0, nil, currentEpoch)
+        }
         var overlap = 0.0
         var slot: Int? = nil
         if !rawMasks.isEmpty && relHi > 0 && relLo < rawMasks.count {

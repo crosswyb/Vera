@@ -707,7 +707,7 @@ actor SpeakerLocalCoordinator {
         guard let http = resp as? HTTPURLResponse else {
             throw CoordinatorHTTPFailure.unavailable
         }
-        if http.statusCode == 404 || http.statusCode == 409 {
+        if [401, 403, 404, 409].contains(http.statusCode) {
             throw CoordinatorHTTPFailure.conflictOrNotFound(http.statusCode)
         }
         guard (200...299).contains(http.statusCode) else {

@@ -142,7 +142,11 @@ private extension SpeakerLocalCoordinator {
         acknowledgeLiveTracks(sessionID: first, sources: [.microphone])
         let loop = Task { await serve() }
         let adoptSecondFlag = root.appendingPathComponent("adopt_second")
+        let adoptThirdFlag = root.appendingPathComponent("adopt_third")
+        let adoptFourthFlag = root.appendingPathComponent("adopt_fourth")
         var adoptedSecond = false
+        var adoptedThird = false
+        var adoptedFourth = false
         while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
             if !adoptedSecond && FileManager.default.fileExists(atPath: adoptSecondFlag.path) {
                 adoptedSecond = true
@@ -151,6 +155,22 @@ private extension SpeakerLocalCoordinator {
                 _ = await attachLiveSession(meetingID: "m", epoch: "e2", sessionID: second,
                                             sources: [.microphone], helperPID: getpid())
                 acknowledgeLiveTracks(sessionID: second, sources: [.microphone])
+            }
+            if !adoptedThird && FileManager.default.fileExists(atPath: adoptThirdFlag.path) {
+                adoptedThird = true
+                let third = "ls_11_0123456789ab"
+                adoptLiveSession(meetingID: "m", epoch: "e3", sessionID: third)
+                _ = await attachLiveSession(meetingID: "m", epoch: "e3", sessionID: third,
+                                            sources: [.microphone], helperPID: getpid())
+                acknowledgeLiveTracks(sessionID: third, sources: [.microphone])
+            }
+            if !adoptedFourth && FileManager.default.fileExists(atPath: adoptFourthFlag.path) {
+                adoptedFourth = true
+                let fourth = "ls_12_0123456789ab"
+                adoptLiveSession(meetingID: "m", epoch: "e4", sessionID: fourth)
+                _ = await attachLiveSession(meetingID: "m", epoch: "e4", sessionID: fourth,
+                                            sources: [.microphone], helperPID: getpid())
+                acknowledgeLiveTracks(sessionID: fourth, sources: [.microphone])
             }
             try await Task.sleep(for: .milliseconds(30))
         }

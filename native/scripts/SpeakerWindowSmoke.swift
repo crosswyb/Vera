@@ -14,7 +14,23 @@ private extension LiveAudioState {
         let short = extractWindow(startMS: 0, endMS: 1_499)
         precondition(short.samples == nil && short.overlapFraction == 0 && short.dominantSlot == nil)
         precondition(extractWindow(startMS: 0, endMS: 1_500).samples?.count == 24_000)
-        print("live window: 70%/80% coverage, 100% overlap, 1499/1500 ms PASS")
+
+        // Incomplete LS-EEND mask coverage (<80% of window) must return unresolved instead of overlap=0!
+        gapRanges = []
+        rawMasks = Array(repeating: 3, count: 50) // only 5s of masks for a 10s window -> 50% < 80%
+        let partialMask = extractWindow(startMS: 0, endMS: 10_000)
+        precondition(partialMask.samples == nil, "incomplete mask coverage must fail closed as unresolved")
+        rawMasks = []
+        let noMask = extractWindow(startMS: 0, endMS: 3_000)
+        precondition(noMask.samples == nil, "empty masks must fail closed as unresolved")
+
+        // Epoch advances on >45s gap reset so callers isolate slotToGroupVotes across LS-EEND resets
+        let epochBefore = noMask.maskEpoch
+        maskEpoch &+= 1
+        rawMasks = Array(repeating: 1, count: 100)
+        let afterReset = extractWindow(startMS: 0, endMS: 3_000)
+        precondition(afterReset.samples != nil && afterReset.maskEpoch == epochBefore &+ 1, "maskEpoch must propagate")
+        print("live window: 70%/80% coverage, 100% overlap, partial-mask gate, maskEpoch reset PASS")
     }
 }
 

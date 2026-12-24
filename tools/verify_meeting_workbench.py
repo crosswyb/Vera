@@ -74,7 +74,7 @@ def main():
     for name, command in commands:
         try:
             # The first native smoke compiles the Swift package on a cold runner.
-            timeout = 240 if name in {"native_framework_free_smoke", "native_speaker_local_engine", "native_speaker_real_coreml_required"} else 60
+            timeout = 240 if name in {"native_framework_free_smoke", "native_speaker_local_engine", "native_speaker_real_coreml_required", "native_capture_finish_recovery"} else 60
             value = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=timeout)
             (output / (name + ".log")).write_text(value.stdout + value.stderr, encoding="utf-8")
             checks.append({"name": name, "status": "passed" if value.returncode == 0 else "failed", "evidence": name + ".log"})
