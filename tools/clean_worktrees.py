@@ -1,0 +1,657 @@
+#!/usr/bin/env python3
+"""Inspect and safely clean merged Git worktrees and temporary build leftovers.
+
+Defaults to read-only dry-run mode. Pass --apply to actually remove items.
+Never removes the main worktree, dirty worktrees (staged/unstaged/untracked),
+or branches with unmerged commits.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+
+@dataclass
+class WorktreeItem:
+    path: str
+    branch: str
+    head: str
+    size_kb: int
+    status: str
+    reason: str
+    dirty_tracked: int = 0
+    untracked: int = 0
+    ahead: int = 0
+
+
+@dataclass
+class DirItem:
+    path: str
+    size_kb: int
+    status: str
+    reason: str
+
+
+def _run_git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def _dir_size_kb(path: Path) -> int:
+    if not path.exists():
+        return 0
+    result = subprocess.run(
+        ["du", "-sk", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode != 0 or not result.stdout.strip():
+        return 0
+    try:
+        return int(result.stdout.split()[0])
+    except ValueError:
+        return 0
+
+
+def _format_size(size_kb: int) -> str:
+    if size_kb >= 1024 * 1024:
+        return f"{size_kb / (1024 * 1024):.2f} GB"
+    if size_kb >= 1024:
+        return f"{size_kb / 1024:.1f} MB"
+    return f"{size_kb} KB"
+
+
+def resolve_main_repo(repo_arg: str | None) -> Path:
+    probe = Path(repo_arg).resolve() if repo_arg else Path(__file__).resolve().parent
+    result = _run_git(probe, "rev-parse", "--git-common-dir")
+    if result.returncode != 0:
+        raise RuntimeError(f"Not inside a Git repository: {probe}")
+    common_dir = Path(result.stdout.strip())
+    if not common_dir.is_absolute():
+        common_dir = (probe / common_dir).resolve()
+    else:
+        common_dir = common_dir.resolve()
+    return common_dir.parent
+
+
+def resolve_base_ref(main_dir: Path, base_arg: str | None) -> str:
+    candidates = [base_arg] if base_arg else ["origin/main", "main"]
+    for ref in candidates:
+        if ref and _run_git(main_dir, "rev-parse", "--verify", f"{ref}^{{commit}}").returncode == 0:
+            return ref
+    raise RuntimeError(f"Unable to resolve base ref from: {candidates}")
+
+
+def parse_worktree_list(main_dir: Path) -> list[dict[str, str | bool]]:
+    result = _run_git(main_dir, "worktree", "list", "--porcelain")
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or "git worktree list failed")
+    entries: list[dict[str, str | bool]] = []
+    current: dict[str, str | bool] = {}
+    for line in result.stdout.splitlines():
+        if not line.strip():
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        parts = line.split(" ", 1)
+        key = parts[0]
+        current[key] = parts[1] if len(parts) > 1 else True
+    if current:
+        entries.append(current)
+    return entries
+
+
+def _git_status_counts(worktree_path: Path) -> tuple[int, int] | None:
+    result = _run_git(worktree_path, "status", "--porcelain", "--untracked-files=normal")
+    if result.returncode != 0:
+        return None
+    dirty_tracked = 0
+    untracked = 0
+    for line in result.stdout.splitlines():
+        if line.startswith("??"):
+            untracked += 1
+        elif line.strip():
+            dirty_tracked += 1
+    return dirty_tracked, untracked
+
+
+def _is_path_inside(child: Path, parent: Path) -> bool:
+    try:
+        child.resolve().relative_to(parent.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def inspect_worktrees(
+    main_dir: Path,
+    base_ref: str,
+    cwd: Path | None = None,
+) -> tuple[list[WorktreeItem], set[Path]]:
+    entries = parse_worktree_list(main_dir)
+    main_real = main_dir.resolve()
+    cwd_real = (cwd or Path.cwd()).resolve()
+    registered_paths: set[Path] = set()
+    items: list[WorktreeItem] = []
+
+    for entry in entries:
+        raw_path = str(entry["worktree"])
+        wt_path = Path(raw_path)
+        wt_real = wt_path.resolve() if wt_path.exists() else wt_path
+        registered_paths.add(wt_real)
+
+        raw_branch = str(entry.get("branch", ""))
+        branch = raw_branch.removeprefix("refs/heads/") if raw_branch else "(detached)"
+        head = str(entry.get("HEAD", ""))
+
+        if wt_real == main_real:
+            items.append(WorktreeItem(str(wt_real), branch, head, 0, "protected_main", "main repository"))
+            continue
+
+        if not wt_path.exists():
+            items.append(WorktreeItem(raw_path, branch, head, 0, "prunable", "directory missing on disk"))
+            continue
+
+        size_kb = _dir_size_kb(wt_real)
+
+        if _is_path_inside(cwd_real, wt_real):
+            items.append(WorktreeItem(str(wt_real), branch, head, size_kb, "protected_cwd", "current working directory"))
+            continue
+
+        counts = _git_status_counts(wt_real)
+        if counts is None:
+            items.append(WorktreeItem(str(wt_real), branch, head, size_kb, "keep_error", "git status failed"))
+            continue
+
+        dirty_tracked, untracked = counts
+        if dirty_tracked > 0 or untracked > 0:
+            items.append(
+                WorktreeItem(
+                    str(wt_real),
+                    branch,
+                    head,
+                    size_kb,
+                    "keep_dirty",
+                    f"{dirty_tracked} modified, {untracked} untracked",
+                    dirty_tracked=dirty_tracked,
+                    untracked=untracked,
+                )
+            )
+            continue
+
+        is_ancestor = _run_git(main_dir, "merge-base", "--is-ancestor", head, base_ref).returncode == 0
+        if is_ancestor:
+            items.append(
+                WorktreeItem(str(wt_real), branch, head, size_kb, "removable_merged", f"merged into {base_ref}")
+            )
+            continue
+
+        ahead_res = _run_git(main_dir, "rev-list", "--count", f"{base_ref}..{head}")
+        ahead = int(ahead_res.stdout.strip()) if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit() else 1
+
+        cherry_res = _run_git(main_dir, "cherry", base_ref, head)
+        cherry_lines = [line for line in cherry_res.stdout.splitlines() if line.strip()]
+        if cherry_res.returncode == 0 and cherry_lines and all(line.startswith("-") for line in cherry_lines):
+            items.append(
+                WorktreeItem(
+                    str(wt_real),
+                    branch,
+                    head,
+                    size_kb,
+                    "review_rebased",
+                    f"{ahead} commit(s) appear cherry-picked/rebased into {base_ref}",
+                    ahead=ahead,
+                )
+            )
+        else:
+            items.append(
+                WorktreeItem(
+                    str(wt_real),
+                    branch,
+                    head,
+                    size_kb,
+                    "keep_unmerged",
+                    f"{ahead} unmerged commit(s) ahead of {base_ref}",
+                    ahead=ahead,
+                )
+            )
+
+    return items, registered_paths
+
+
+def _repository_guard(root: Path, *, registered: bool = False) -> tuple[str, str] | None:
+    """A clean status does not establish that local refs or stashes are backed up."""
+    def fail_scan(error: OSError) -> None:
+        raise error
+
+    try:
+        for dirpath, dirs, files in os.walk(root, followlinks=False, onerror=fail_scan):
+            current = Path(dirpath)
+            if "HEAD" in files and "objects" in dirs and "refs" in dirs:
+                return "protected_git", f"contains bare repository: {current}"
+            if ".git" in dirs or ".git" in files:
+                if registered and current == root:
+                    if ".git" in dirs:
+                        return "keep_error", "registered worktree metadata replaced"
+                    continue
+                if ".git" in files and _run_git(current, "rev-parse", "--git-dir").returncode:
+                    return "keep_error", f"unresolved git metadata: {current}"
+                return "protected_git", f"contains independent git metadata: {current}"
+    except OSError as exc:
+        return "keep_error", f"unable to inspect directory: {exc}"
+    return None
+
+
+def _abandoned_build(path: Path) -> bool:
+    """Only the disposable Swift build from test-speaker-worker-lab.sh opts in."""
+    if not re.fullmatch(r"vera-speaker-worker-lab\.[a-zA-Z0-9]{8}", path.name):
+        return False
+    try:
+        root = path.lstat()
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.geteuid() or root.st_mode & 0o077:
+            return False
+        marker = path / ".vera-speaker-worker-build-v1"
+        if any(child.name not in {marker.name, "spm", "host"} for child in path.iterdir()):
+            return False
+        fd = os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_nlink != 1:
+                return False
+            data = stream.read(16)
+        if not re.fullmatch(rb"[1-9][0-9]{0,8}\n", data):
+            return False
+        try:
+            os.kill(int(data), 0)
+        except ProcessLookupError:
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def inspect_orphans(wt_root: Path, registered_paths: set[Path], cwd: Path | None = None) -> list[DirItem]:
+    if not wt_root.is_dir():
+        return []
+    cwd_real = (cwd or Path.cwd()).resolve()
+    items: list[DirItem] = []
+    for child in sorted(wt_root.iterdir()):
+        if child.is_symlink():
+            items.append(DirItem(str(child), 0, "skipped_symlink", "symbolic link skipped under wt/"))
+            continue
+        if not child.is_dir():
+            continue
+        child_real = child.resolve()
+        if child_real in registered_paths:
+            continue
+        size_kb = _dir_size_kb(child_real)
+        if _is_path_inside(cwd_real, child_real):
+            items.append(DirItem(str(child_real), size_kb, "protected_cwd", "current working directory"))
+            continue
+        nested_registered = [reg for reg in sorted(registered_paths) if _is_path_inside(reg, child_real)]
+        if nested_registered:
+            items.append(
+                DirItem(
+                    str(child_real),
+                    size_kb,
+                    "protected_ancestor",
+                    f"contains registered worktree: {nested_registered[0]}",
+                )
+            )
+            continue
+        guard = _repository_guard(child_real)
+        if guard:
+            items.append(DirItem(str(child_real), size_kb, *guard))
+            continue
+        items.append(DirItem(str(child_real), size_kb, "orphan", "unregistered directory under wt/"))
+    return items
+
+
+def inspect_tmp_dirs(
+    tmp_root: Path,
+    prefix: str,
+    protected_wt_paths: list[Path],
+    cwd: Path | None = None,
+    *,
+    main_dir: Path | None = None,
+    registered_paths: set[Path] | None = None,
+) -> list[DirItem]:
+    if not tmp_root.is_dir() or not prefix:
+        return []
+    cwd_real = (cwd or Path.cwd()).resolve()
+    protected_all: list[Path] = [p.resolve() for p in protected_wt_paths]
+    if main_dir is not None:
+        protected_all.append(main_dir.resolve())
+    if registered_paths:
+        protected_all.extend(p.resolve() for p in registered_paths)
+    items: list[DirItem] = []
+    for entry in sorted(p for p in tmp_root.iterdir() if p.name.startswith(prefix)):
+        if entry.is_symlink():
+            items.append(DirItem(str(entry), 0, "skipped_symlink", f"symbolic link skipped in {tmp_root}"))
+            continue
+        entry_real = entry.resolve() if entry.exists() else entry
+        size_kb = _dir_size_kb(entry_real)
+        if entry.is_dir():
+            if _is_path_inside(cwd_real, entry_real):
+                items.append(DirItem(str(entry_real), size_kb, "protected_cwd", "contains current working directory"))
+                continue
+            blocked = [
+                p for p in protected_all
+                if _is_path_inside(p, entry_real) or _is_path_inside(entry_real, p)
+            ]
+            if blocked:
+                items.append(
+                    DirItem(
+                        str(entry_real),
+                        size_kb,
+                        "protected_tmp",
+                        f"overlaps protected path: {blocked[0]}",
+                    )
+                )
+                continue
+        if not _abandoned_build(entry_real):
+            items.append(DirItem(str(entry_real), size_kb, "protected_tmp", "no verified abandoned build"))
+            continue
+        guard = _repository_guard(entry_real)
+        if guard:
+            items.append(DirItem(str(entry_real), size_kb, *guard))
+            continue
+        items.append(DirItem(str(entry_real), size_kb, "tmp_removable", "abandoned Vera worker build"))
+    return items
+
+
+def _remove_worktree_safe(main_dir: Path, wt_path: Path) -> tuple[bool, str]:
+    guard = _repository_guard(wt_path, registered=True)
+    if guard:
+        return False, guard[1]
+    counts = _git_status_counts(wt_path)
+    if counts is None:
+        return False, "git status check failed before removal"
+    if counts[0] > 0 or counts[1] > 0:
+        return False, f"refused: worktree became dirty ({counts[0]} modified, {counts[1]} untracked)"
+
+    res = _run_git(main_dir, "worktree", "remove", str(wt_path))
+    if res.returncode == 0:
+        return True, "removed"
+
+    return False, res.stderr.strip() or "git worktree remove failed"
+
+
+def _delete_merged_branches(main_dir: Path, base_ref: str) -> tuple[list[str], list[str]]:
+    merged_res = _run_git(main_dir, "branch", "--merged", base_ref, "--format=%(refname:short)")
+    if merged_res.returncode != 0:
+        return [], []
+
+    checked_out: set[str] = set()
+    for entry in parse_worktree_list(main_dir):
+        raw_branch = str(entry.get("branch", ""))
+        if raw_branch.startswith("refs/heads/"):
+            checked_out.add(raw_branch.removeprefix("refs/heads/"))
+
+    deleted: list[str] = []
+    skipped: list[str] = []
+    for branch in merged_res.stdout.splitlines():
+        branch = branch.strip()
+        if not branch or branch == "main" or branch in checked_out:
+            continue
+        res = _run_git(main_dir, "branch", "-d", branch)
+        if res.returncode == 0:
+            deleted.append(branch)
+        else:
+            skipped.append(branch)
+    return deleted, skipped
+
+
+def run_cleanup(
+    main_dir: Path,
+    base_ref: str,
+    wt_root: Path,
+    *,
+    apply: bool = False,
+    include_rebased: bool = False,
+    include_orphans: bool = False,
+    include_tmp: bool = False,
+    tmp_root: Path = Path("/private/tmp"),
+    tmp_prefix: str = "vera-",
+    cwd: Path | None = None,
+) -> dict[str, object]:
+    wt_items, registered_paths = inspect_worktrees(main_dir, base_ref, cwd=cwd)
+    orphan_items = inspect_orphans(wt_root, registered_paths, cwd=cwd)
+
+    removable_statuses = {"removable_merged"}
+    if include_rebased:
+        removable_statuses.add("review_rebased")
+
+    protected_wt_paths = [
+        Path(item.path)
+        for item in wt_items
+        if item.status not in removable_statuses and item.status != "prunable"
+    ]
+    tmp_items = inspect_tmp_dirs(
+        tmp_root,
+        tmp_prefix,
+        protected_wt_paths,
+        cwd=cwd,
+        main_dir=main_dir,
+        registered_paths=registered_paths,
+    )
+
+    planned_wt = [item for item in wt_items if item.status in removable_statuses]
+    planned_orphans = [item for item in orphan_items if item.status == "orphan"] if include_orphans else []
+    planned_tmp = [item for item in tmp_items if item.status == "tmp_removable"] if include_tmp else []
+
+    reclaimable_kb = (
+        sum(i.size_kb for i in planned_wt)
+        + sum(i.size_kb for i in planned_orphans)
+        + sum(i.size_kb for i in planned_tmp)
+    )
+
+    actions: dict[str, object] = {
+        "removed_worktrees": [],
+        "removed_orphans": [],
+        "removed_tmp": [],
+        "deleted_branches": [],
+        "errors": [],
+    }
+
+    if apply:
+        cwd_real = (cwd or Path.cwd()).resolve()
+        main_real = main_dir.resolve()
+        wt_root_real = wt_root.resolve() if wt_root.exists() else wt_root
+        tmp_root_real = tmp_root.resolve() if tmp_root.exists() else tmp_root
+
+        for item in planned_wt:
+            ok, msg = _remove_worktree_safe(main_dir, Path(item.path))
+            if ok:
+                actions["removed_worktrees"].append({"path": item.path, "branch": item.branch, "note": msg})
+            else:
+                actions["errors"].append({"path": item.path, "error": msg})
+
+        # Re-read live worktree registration before deleting orphans or tmp paths.
+        _, fresh_registered = inspect_worktrees(main_dir, base_ref, cwd=cwd)
+        guard_paths = [main_real, *(p.resolve() for p in fresh_registered)]
+
+        def _guard_delete_target(target: Path, expected_parent: Path) -> str | None:
+            if target.is_symlink():
+                return "refused: target is a symbolic link"
+            if target.parent.resolve() != expected_parent:
+                return f"refused: target escaped expected root {expected_parent}"
+            target_real = target.resolve()
+            if _is_path_inside(cwd_real, target_real):
+                return f"refused: target contains current working directory {cwd_real}"
+            for protected in guard_paths:
+                if _is_path_inside(protected, target_real) or _is_path_inside(target_real, protected):
+                    return f"refused: target overlaps protected path {protected}"
+            guard = _repository_guard(target)
+            return guard[1] if guard else None
+
+        for item in planned_orphans:
+            target = Path(item.path)
+            err = _guard_delete_target(target, wt_root_real)
+            if err:
+                actions["errors"].append({"path": item.path, "error": err})
+                continue
+            try:
+                shutil.rmtree(target)
+                actions["removed_orphans"].append(item.path)
+            except OSError as exc:
+                actions["errors"].append({"path": item.path, "error": str(exc)})
+
+        for item in planned_tmp:
+            target = Path(item.path)
+            err = _guard_delete_target(target, tmp_root_real)
+            if not err and not _abandoned_build(target):
+                err = "refused: abandoned build could not be verified"
+            if err:
+                actions["errors"].append({"path": item.path, "error": err})
+                continue
+            try:
+                shutil.rmtree(target)
+                actions["removed_tmp"].append(item.path)
+            except OSError as exc:
+                actions["errors"].append({"path": item.path, "error": str(exc)})
+
+        _run_git(main_dir, "worktree", "prune")
+        deleted_branches, _ = _delete_merged_branches(main_dir, base_ref)
+        actions["deleted_branches"] = deleted_branches
+
+    return {
+        "mode": "apply" if apply else "dry-run",
+        "main_repo": str(main_dir),
+        "base_ref": base_ref,
+        "wt_root": str(wt_root),
+        "reclaimable_kb": reclaimable_kb,
+        "worktrees": [asdict(i) for i in wt_items],
+        "orphans": [asdict(i) for i in orphan_items],
+        "tmp_entries": [asdict(i) for i in tmp_items],
+        "actions": actions,
+    }
+
+
+def _print_report(report: dict[str, object], args: argparse.Namespace) -> None:
+    mode_label = "APPLY" if report["mode"] == "apply" else "DRY-RUN (no files deleted)"
+    print(f"=== Vera Worktree Cleanup [{mode_label}] ===")
+    print(f"Main repo : {report['main_repo']}")
+    print(f"Base ref  : {report['base_ref']}")
+    print(f"WT root   : {report['wt_root']}")
+
+    worktrees: list[dict[str, object]] = report["worktrees"]  # type: ignore[assignment]
+    non_main = [w for w in worktrees if w["status"] != "protected_main"]
+    print(f"\nRegistered worktrees (excluding main): {len(non_main)}")
+    for item in non_main:
+        size = _format_size(int(item["size_kb"]))
+        print(f"  [{item['status']:16}] {size:>9}  {item['branch']:36}  {item['path']} ({item['reason']})")
+
+    orphans: list[dict[str, object]] = report["orphans"]  # type: ignore[assignment]
+    if orphans:
+        print(f"\nUnregistered directories under wt/: {len(orphans)}")
+        for item in orphans:
+            size = _format_size(int(item["size_kb"]))
+            print(f"  [{item['status']:16}] {size:>9}  {item['path']} ({item['reason']})")
+
+    tmp_entries: list[dict[str, object]] = report["tmp_entries"]  # type: ignore[assignment]
+    if tmp_entries:
+        tot_tmp_kb = sum(int(i["size_kb"]) for i in tmp_entries)
+        removable_tmp = [i for i in tmp_entries if i["status"] == "tmp_removable"]
+        protected_tmp = [i for i in tmp_entries if i["status"] != "tmp_removable"]
+        print(
+            f"\nTemporary entries ({args.tmp_root}/{args.tmp_prefix}*): "
+            f"{len(removable_tmp)} removable, {len(protected_tmp)} protected, total {_format_size(tot_tmp_kb)}"
+        )
+
+    reclaimable = _format_size(int(report["reclaimable_kb"]))
+    if report["mode"] == "dry-run":
+        print(f"\nSelected to reclaim under current flags: {reclaimable}")
+        print("Re-run with --apply to remove merged clean worktrees (add --include-orphans / --include-tmp as needed).")
+    else:
+        actions: dict[str, object] = report["actions"]  # type: ignore[assignment]
+        print(
+            f"\nDone: removed {len(actions['removed_worktrees'])} worktree(s), "
+            f"{len(actions['removed_orphans'])} orphan(s), "
+            f"{len(actions['removed_tmp'])} tmp entry(ies), "
+            f"{len(actions['deleted_branches'])} merged branch(es)."
+        )
+        if actions["errors"]:
+            print("Errors:")
+            for err in actions["errors"]:
+                print(f"  - {err['path']}: {err['error']}")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Safely inspect and remove merged, clean Git worktrees and temporary leftovers."
+    )
+    parser.add_argument("--repo", help="Path inside the Vera repository (default: auto-detect)")
+    parser.add_argument("--wt-root", help="Sibling worktree directory to scan for orphans (default: <main>/../wt)")
+    parser.add_argument("--base", help="Base ref to check merge status against (default: origin/main, fallback main)")
+    parser.add_argument("--apply", action="store_true", help="Actually delete selected targets (default: dry-run)")
+    parser.add_argument(
+        "--include-rebased",
+        action="store_true",
+        help="Also remove clean worktrees whose commits appear cherry-picked/rebased into base via git cherry",
+    )
+    parser.add_argument(
+        "--include-orphans",
+        action="store_true",
+        help="Also remove unregistered directories inside wt/ that contain no Git repositories",
+    )
+    parser.add_argument(
+        "--include-tmp",
+        action="store_true",
+        help="Also remove verified abandoned Vera worker builds matching --tmp-prefix in --tmp-root",
+    )
+    parser.add_argument("--tmp-root", default="/private/tmp", help="Temp directory to scan (default: /private/tmp)")
+    parser.add_argument("--tmp-prefix", default="vera-", help="Temp entry prefix to scan (default: vera-)")
+    parser.add_argument("--json", action="store_true", help="Output machine-readable JSON")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        main_dir = resolve_main_repo(args.repo)
+        base_ref = resolve_base_ref(main_dir, args.base)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    wt_root = Path(args.wt_root).resolve() if args.wt_root else (main_dir.parent / "wt")
+    report = run_cleanup(
+        main_dir,
+        base_ref,
+        wt_root,
+        apply=args.apply,
+        include_rebased=args.include_rebased,
+        include_orphans=args.include_orphans,
+        include_tmp=args.include_tmp,
+        tmp_root=Path(args.tmp_root),
+        tmp_prefix=args.tmp_prefix,
+    )
+
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+    else:
+        _print_report(report, args)
+
+    actions: dict[str, object] = report["actions"]  # type: ignore[assignment]
+    return 1 if actions["errors"] else 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

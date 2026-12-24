@@ -1,0 +1,302 @@
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from tools import clean_worktrees
+
+
+def _git(cwd: Path, *args: str) -> str:
+    result = subprocess.run(
+        ["git", "-C", str(cwd), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+class CleanWorktreesTests(unittest.TestCase):
+    def _init_workspace(self, root: Path) -> tuple[Path, Path, Path]:
+        origin = root / "origin.git"
+        main_dir = root / "main"
+        wt_root = root / "wt"
+        tmp_root = root / "tmp"
+        wt_root.mkdir()
+        tmp_root.mkdir()
+
+        subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+        subprocess.run(["git", "init", "-b", "main", str(main_dir)], check=True, capture_output=True)
+        _git(main_dir, "config", "user.name", "Vera Contributors")
+        _git(main_dir, "config", "user.email", "dev@vera.invalid")
+        _git(main_dir, "remote", "add", "origin", str(origin))
+
+        (main_dir / ".gitignore").write_text(".build/\n", encoding="utf-8")
+        (main_dir / "README.md").write_text("base\n", encoding="utf-8")
+        _git(main_dir, "add", ".gitignore", "README.md")
+        _git(main_dir, "commit", "-m", "initial commit")
+        _git(main_dir, "push", "-u", "origin", "main")
+        return main_dir, wt_root, tmp_root
+
+    def _add_worktree(self, main_dir: Path, target: Path, branch: str) -> Path:
+        _git(main_dir, "worktree", "add", "-b", branch, str(target), "origin/main")
+        _git(target, "config", "user.name", "Vera Contributors")
+        _git(target, "config", "user.email", "dev@vera.invalid")
+        return target
+
+    def test_scans_preserve_local_only_git_history_drafts_and_unproven_tmp(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main_dir, wt_root, tmp_root = self._init_workspace(root)
+            local = wt_root / "standalone"
+            _git(root, "init", str(local))
+            (local / "history.txt").write_text("only copy")
+            _git(local, "add", "history.txt")
+            _git(local, "-c", "user.name=Vera Contributors", "-c", "user.email=dev@vera.invalid",
+                 "commit", "-m", "unpublished")
+            self.assertEqual(_git(local, "status", "--porcelain"), "")
+            self.assertEqual(_git(local, "remote"), "")
+            bare = wt_root / "nested" / "repo.git"
+            _git(root, "init", "--bare", str(bare))
+            draft = tmp_root / "vera-draft"
+            _git(root, "init", str(draft))
+            (draft / "draft.txt").write_text("unsaved")
+            (tmp_root / "vera-unrelated").mkdir()
+            (tmp_root / "vera-data.txt").write_text("personal")
+            report = clean_worktrees.run_cleanup(
+                main_dir, "origin/main", wt_root, include_orphans=True,
+                include_tmp=True, tmp_root=tmp_root, cwd=root,
+            )
+            for entry in report["orphans"] + report["tmp_entries"]:
+                with self.subTest(path=entry["path"]):
+                    self.assertNotIn(entry["status"], ("orphan", "tmp_removable"))
+            self.assertEqual(report["reclaimable_kb"], 0)
+
+    def test_only_abandoned_owned_builds_are_eligible_and_git_is_rechecked(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            build = root / "vera-speaker-worker-lab.abcdefgh"
+            build.mkdir(mode=0o700)
+            (build / "spm").mkdir()
+            marker = build / ".vera-speaker-worker-build-v1"
+
+            def status():
+                return clean_worktrees.inspect_tmp_dirs(root, "vera-", [], cwd=root)[0].status
+
+            self.assertNotEqual(status(), "tmp_removable")
+            marker.write_text(f"{os.getpid()}\n")
+            self.assertNotEqual(status(), "tmp_removable")
+            dead = subprocess.Popen(["true"])
+            dead.wait()
+            marker.write_text(f"{dead.pid}\n")
+            self.assertEqual(status(), "tmp_removable")
+            _git(build, "init", "spm/precious")
+            self.assertNotEqual(status(), "tmp_removable")
+
+    def test_dry_run_and_apply_protect_dirty_unmerged_and_rebased(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main_dir, wt_root, tmp_root = self._init_workspace(root)
+
+            # 1. Merged & clean worktree (with ignored .build artifacts)
+            wt_merged = self._add_worktree(main_dir, wt_root / "merged-clean", "fix/merged-clean")
+            (wt_merged / "merged.txt").write_text("ok\n", encoding="utf-8")
+            _git(wt_merged, "add", "merged.txt")
+            _git(wt_merged, "commit", "-m", "merged clean change")
+            _git(main_dir, "merge", "--ff-only", "fix/merged-clean")
+            _git(main_dir, "push", "origin", "main")
+            ignored_build = wt_merged / ".build"
+            ignored_build.mkdir()
+            (ignored_build / "cache.bin").write_bytes(b"0" * 1024)
+
+            # 2. Merged but tracked dirty worktree
+            wt_dirty = self._add_worktree(main_dir, wt_root / "merged-dirty", "fix/merged-dirty")
+            (wt_dirty / "README.md").write_text("unsaved edit\n", encoding="utf-8")
+
+            # 3. Merged but untracked file worktree
+            wt_untracked = self._add_worktree(main_dir, wt_root / "merged-untracked", "fix/merged-untracked")
+            (wt_untracked / "notes.txt").write_text("draft\n", encoding="utf-8")
+
+            # 4. Unmerged clean worktree
+            wt_unmerged = self._add_worktree(main_dir, wt_root / "unmerged-clean", "feat/unmerged-clean")
+            (wt_unmerged / "wip.txt").write_text("wip\n", encoding="utf-8")
+            _git(wt_unmerged, "add", "wip.txt")
+            _git(wt_unmerged, "commit", "-m", "unmerged feature")
+
+            # 5. Rebased/cherry-picked clean worktree (diverged main + cherry-pick -> different SHA, same patch)
+            wt_rebased = self._add_worktree(main_dir, wt_root / "rebased-clean", "fix/rebased-clean")
+            (wt_rebased / "cherry.txt").write_text("cherry\n", encoding="utf-8")
+            _git(wt_rebased, "add", "cherry.txt")
+            _git(wt_rebased, "commit", "-m", "cherry picked fix")
+            cherry_sha = _git(wt_rebased, "rev-parse", "HEAD")
+            (main_dir / "main_advance.txt").write_text("advance\n", encoding="utf-8")
+            _git(main_dir, "add", "main_advance.txt")
+            _git(main_dir, "commit", "-m", "advance main before cherry-pick")
+            _git(main_dir, "cherry-pick", cherry_sha)
+            _git(main_dir, "push", "origin", "main")
+
+            # 6. Orphan directory under wt/ (clean) + dirty orphan git repo
+            orphan_clean = wt_root / "orphan-qa"
+            orphan_clean.mkdir()
+            (orphan_clean / "log.txt").write_text("old log\n", encoding="utf-8")
+
+            orphan_dirty = wt_root / "orphan-dirty-repo"
+            subprocess.run(["git", "init", str(orphan_dirty)], check=True, capture_output=True)
+            (orphan_dirty / "draft.py").write_text("print(1)\n", encoding="utf-8")
+
+            # 7. Prefix alone proves neither temporary ownership nor safe removal.
+            tmp_plain = tmp_root / "vera-old-qa"
+            tmp_plain.mkdir()
+            (tmp_plain / "out.bin").write_bytes(b"1" * 512)
+
+            tmp_with_dirty_wt = tmp_root / "vera-active-sandbox"
+            tmp_with_dirty_wt.mkdir()
+            wt_in_tmp = self._add_worktree(main_dir, tmp_with_dirty_wt / "tree", "fix/tmp-dirty")
+            (wt_in_tmp / "README.md").write_text("dirty inside tmp\n", encoding="utf-8")
+
+            # Dry-run must leave everything intact
+            dry = clean_worktrees.run_cleanup(
+                main_dir,
+                "origin/main",
+                wt_root,
+                apply=False,
+                include_orphans=True,
+                include_tmp=True,
+                tmp_root=tmp_root,
+                tmp_prefix="vera-",
+                cwd=root,
+            )
+            self.assertEqual(dry["mode"], "dry-run")
+            self.assertTrue(wt_merged.exists())
+            self.assertTrue(orphan_clean.exists())
+            self.assertTrue(tmp_plain.exists())
+
+            by_path = {Path(item["path"]).resolve(): item["status"] for item in dry["worktrees"]}
+            self.assertEqual(by_path[wt_merged.resolve()], "removable_merged")
+            self.assertEqual(by_path[wt_dirty.resolve()], "keep_dirty")
+            self.assertEqual(by_path[wt_untracked.resolve()], "keep_dirty")
+            self.assertEqual(by_path[wt_unmerged.resolve()], "keep_unmerged")
+            self.assertEqual(by_path[wt_rebased.resolve()], "review_rebased")
+
+            # Apply (without --include-rebased): removes merged clean wt and clean orphan.
+            applied = clean_worktrees.run_cleanup(
+                main_dir,
+                "origin/main",
+                wt_root,
+                apply=True,
+                include_rebased=False,
+                include_orphans=True,
+                include_tmp=True,
+                tmp_root=tmp_root,
+                tmp_prefix="vera-",
+                cwd=root,
+            )
+            self.assertEqual(applied["actions"]["errors"], [])
+            self.assertFalse(wt_merged.exists())
+            self.assertFalse(orphan_clean.exists())
+            self.assertTrue(tmp_plain.exists())
+            self.assertIn("fix/merged-clean", applied["actions"]["deleted_branches"])
+
+            # Protected items must survive intact
+            self.assertTrue(main_dir.exists())
+            self.assertTrue(wt_dirty.exists())
+            self.assertTrue(wt_untracked.exists())
+            self.assertTrue(wt_unmerged.exists())
+            self.assertTrue(wt_rebased.exists())
+            self.assertTrue(orphan_dirty.exists())
+            self.assertTrue(tmp_with_dirty_wt.exists())
+            self.assertTrue(wt_in_tmp.exists())
+
+            # With --include-rebased, wt_rebased is removed cleanly
+            applied_rebased = clean_worktrees.run_cleanup(
+                main_dir,
+                "origin/main",
+                wt_root,
+                apply=True,
+                include_rebased=True,
+                tmp_root=tmp_root,
+                tmp_prefix="vera-",
+                cwd=root,
+            )
+            self.assertEqual(applied_rebased["actions"]["errors"], [])
+            self.assertFalse(wt_rebased.exists())
+
+    def test_current_working_directory_is_protected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main_dir, wt_root, tmp_root = self._init_workspace(root)
+            wt_cwd = self._add_worktree(main_dir, wt_root / "merged-cwd", "fix/merged-cwd")
+
+            report = clean_worktrees.run_cleanup(
+                main_dir,
+                "origin/main",
+                wt_root,
+                apply=True,
+                tmp_root=tmp_root,
+                cwd=wt_cwd,
+            )
+            self.assertTrue(wt_cwd.exists())
+            by_path = {Path(item["path"]).resolve(): item["status"] for item in report["worktrees"]}
+            self.assertEqual(by_path[wt_cwd.resolve()], "protected_cwd")
+
+    def test_tmp_symlink_never_deletes_target_and_nested_worktree_parent_is_protected(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main_dir, wt_root, tmp_root = self._init_workspace(root)
+
+            # 1. Symlink in tmp_root pointing to a protected unmerged worktree AND to cwd
+            wt_unmerged = self._add_worktree(main_dir, wt_root / "unmerged-target", "feat/unmerged-target")
+            (wt_unmerged / "keep.txt").write_text("precious\n", encoding="utf-8")
+            _git(wt_unmerged, "add", "keep.txt")
+            _git(wt_unmerged, "commit", "-m", "precious unmerged work")
+
+            sym_to_wt = tmp_root / "vera-link-wt"
+            sym_to_wt.symlink_to(wt_unmerged)
+            cwd_dir = root / "active-cwd"
+            cwd_dir.mkdir()
+            (cwd_dir / "cwd.txt").write_text("cwd\n", encoding="utf-8")
+            sym_to_cwd = tmp_root / "vera-link-cwd"
+            sym_to_cwd.symlink_to(cwd_dir)
+
+            # 2. Nested registered worktree wt/feature/task -> wt/feature MUST NOT be treated as orphan!
+            nested_parent = wt_root / "feature"
+            nested_parent.mkdir()
+            nested_wt = self._add_worktree(main_dir, nested_parent / "task", "feat/nested-task")
+            (nested_wt / "nested.txt").write_text("nested work\n", encoding="utf-8")
+            _git(nested_wt, "add", "nested.txt")
+            _git(nested_wt, "commit", "-m", "nested commit")
+
+            # 3. Unregistered directory with broken .git (git status fails) -> MUST fail closed (keep_error)!
+            broken_git = wt_root / "broken-git-dir"
+            broken_git.mkdir()
+            (broken_git / ".git").write_text("gitdir: /nonexistent/path/to/gitdir\n", encoding="utf-8")
+            (broken_git / "important.txt").write_text("keep\n", encoding="utf-8")
+
+            report = clean_worktrees.run_cleanup(
+                main_dir,
+                "origin/main",
+                wt_root,
+                apply=True,
+                include_orphans=True,
+                include_tmp=True,
+                tmp_root=tmp_root,
+                tmp_prefix="vera-",
+                cwd=cwd_dir,
+            )
+
+            tmp_by_path = {item["path"]: item["status"] for item in report["tmp_entries"]}
+            self.assertEqual(tmp_by_path[str(sym_to_wt)], "skipped_symlink")
+            self.assertEqual(tmp_by_path[str(sym_to_cwd)], "skipped_symlink")
+            self.assertTrue(wt_unmerged.exists() and (wt_unmerged / "keep.txt").read_text() == "precious\n")
+            self.assertTrue(cwd_dir.exists() and (cwd_dir / "cwd.txt").read_text() == "cwd\n")
+
+            orphans_by_path = {Path(item["path"]).resolve(): item["status"] for item in report["orphans"]}
+            self.assertEqual(orphans_by_path[nested_parent.resolve()], "protected_ancestor")
+            self.assertEqual(orphans_by_path[broken_git.resolve()], "keep_error")
+            self.assertTrue(nested_wt.exists() and (nested_wt / "nested.txt").read_text() == "nested work\n")
+            self.assertTrue(broken_git.exists() and (broken_git / "important.txt").read_text() == "keep\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,6 +7,7 @@ if [[ $# != 1 ]]; then
 fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-worker-lab.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
+print -r -- "$$" > "$tmp/.vera-speaker-worker-build-v1"
 swift build --product SpeakerWorker --package-path "$root" --scratch-path "$tmp/spm" -Xswiftc -DVERA_SPEAKER_WORKER_LAB
 bin="$(swift build --show-bin-path --product SpeakerWorker --package-path "$root" --scratch-path "$tmp/spm" -Xswiftc -DVERA_SPEAKER_WORKER_LAB)"
 swiftc -parse-as-library -swift-version 5 -DVERA_SPEAKER_WORKER_LAB -target arm64-apple-macos26.0 \
