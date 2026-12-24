@@ -105,3 +105,37 @@ class KeenableOfficialContractTests(TestCase):
                 exc=self.search._http_error(Response({"type":kind,"code":code,"param":"urls[0]"},status), self.search.fetch_endpoint)
                 self.assertEqual(type(exc),ModelRequestError)
                 self.assertEqual(exc.status,status)
+
+    def test_keenable_prefetch_dedup_preserves_document_query_ids_and_strips_tracking(self):
+        from live.source_reader import Researcher, _canonical_source_key
+
+        url1 = "https://fixture.invalid/document?id=1"
+        url2 = "https://fixture.invalid/document?id=2"
+        url1_tracked = "https://fixture.invalid/document?id=1&utm_source=digest&fbclid=abc123"
+        self.assertNotEqual(_canonical_source_key({"url": url1}), _canonical_source_key({"url": url2}))
+        self.assertEqual(_canonical_source_key({"url": url1}), _canonical_source_key({"url": url1_tracked}))
+
+        fetched = []
+
+        def fake_fetch_pages(candidates, **options):
+            fetched.extend(c["url"] for c in candidates)
+            return []
+
+        engine = Researcher(self.search, object())
+        self.addCleanup(engine.close)
+        with patch.object(
+            self.search,
+            "search_candidates",
+            return_value=[
+                {"url": url1, "title": "Doc 1", "_rank_snippet": "doc 1"},
+                {"url": url1_tracked, "title": "Doc 1 tracked", "_rank_snippet": "doc 1 tracked"},
+                {"url": url2, "title": "Doc 2", "_rank_snippet": "doc 2"},
+            ],
+        ), patch.object(self.search, "fetch_pages", side_effect=fake_fetch_pages):
+            engine.run(
+                {"data_scope": "real", "state": "active"},
+                {"title": "Compare doc 1 and doc 2", "public_query": "doc 1 doc 2"},
+                lambda _stage: None,
+                search_dispatch=lambda: None,
+            )
+        self.assertEqual(fetched, [url1, url2])
