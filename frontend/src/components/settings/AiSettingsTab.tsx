@@ -19,6 +19,7 @@ function searchOption(provider: string) {
 
 function compatibleAddress(value?: string, searchProvider?: string): string {
   const address = value?.trim() || ''
+  if (/[^\x21-\x7e]/.test(address)) return ''
   const parts = /^(https?:\/\/[^/?#@\s]+)(\/[^?#\s]*)?$/i.exec(address)
   if (!parts) return ''
   // Mirror normalize_base_url without resolving path segments, removing

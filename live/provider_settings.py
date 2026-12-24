@@ -38,15 +38,23 @@ def normalize_base_url(value, *, strip_completion=True, preserve_path=False):
     except ValueError:
         raise ValueError("服务地址无效") from None
     if (len(value) > 1000 or not parsed.hostname or parsed.username or parsed.password
-            or parsed.query or parsed.fragment or any(c.isspace() or ord(c) < 32 for c in value)
+            or parsed.query or parsed.fragment or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in value)
             or parsed.scheme not in {"https", "http"} or port == 0
             or (parsed.scheme == "http" and not loopback_url(value))):
         raise ValueError("请使用 HTTPS BaseURL；本机服务可使用 http://localhost")
+    if any(ord(c) >= 127 for c in value):
+        raise ValueError("接口地址不能直接包含中文或非 ASCII 字符，请使用标准域名或百分号编码路径")
     path = parsed.path if preserve_path and parsed.path != "/" else parsed.path.rstrip("/")
     # Accept copied completion URLs for model and legacy search settings only.
     if strip_completion and path.endswith("/chat/completions"):
         path = path[:-len("/chat/completions")]
-    return urlunsplit((parsed.scheme, parsed.netloc.lower(), path, "", ""))
+    normalized = urlunsplit((parsed.scheme, parsed.netloc.lower(), path, "", ""))
+    import requests
+    prepared_url = requests.Request("POST", normalized).prepare().url
+    expected_prepared = normalized if path else normalized + "/"
+    if prepared_url != expected_prepared:
+        raise ValueError("接口地址会被 HTTP 客户端改写，请使用百分号编码后的标准地址")
+    return normalized
 
 
 def origin(value):

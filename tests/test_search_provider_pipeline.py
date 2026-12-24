@@ -74,6 +74,25 @@ class ProviderResearchTest(unittest.TestCase):
         self.assertNotEqual(signature(method), signature("exa_search_returned_text"))
         self.assertEqual(signature(None), signature("deepseek_search_returned_content"))
 
+    def test_metadata_only_source_upgrades_when_full_body_arrives_later(self):
+        url = "https://fixture.invalid/standard-doc"
+        sources = read_sources([
+            {"url": url, "title": "Metadata Only", "content": "", "read_method": "deepseek_search_returned_content"},
+            {"url": url, "title": "Full Body", "content": BODY, "read_method": "exa_search_returned_text"},
+        ], include_metadata=True)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]["read_status"], "read")
+        self.assertEqual(sources[0]["read_method"], "exa_search_returned_text")
+        self.assertTrue(sources[0]["content_hash"])
+        self.assertIn(BODY[:40], sources[0]["text"])
+        # Later metadata-only item must never downgrade an already-read source.
+        again = read_sources([
+            {"url": url, "title": "Full Body", "content": BODY, "read_method": "exa_search_returned_text"},
+            {"url": url, "title": "Metadata Only", "content": "", "read_method": "deepseek_search_returned_content"},
+        ], include_metadata=True)
+        self.assertEqual(again[0]["read_status"], "read")
+        self.assertEqual(again[0]["read_method"], "exa_search_returned_text")
+
     def test_only_owner_query_is_sent_without_private_title_or_fallback(self):
         class Search:
             supports_multi_query = True

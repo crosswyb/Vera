@@ -58,7 +58,7 @@ def source_contains_quote(source, quote):
 
 
 def read_sources(results, *, include_metadata=False):
-    sources, seen, hashes = [], set(), {}
+    sources, index_by_url, hashes = [], {}, {}
     for item in results:
         if not isinstance(item, dict) or not isinstance(item.get("url"), str):
             continue
@@ -86,9 +86,28 @@ def read_sources(results, *, include_metadata=False):
                 if len(body) >= 80:
                     text = body[:14000]
         has_body = bool(text)
-        if url in seen or not (has_body or include_metadata):
+        if not (has_body or include_metadata):
             continue
-        seen.add(url)
+        if url in index_by_url:
+            existing = sources[index_by_url[url]]
+            if existing.get("read_status") == "metadata_only" and has_body:
+                content_hash = hashlib.sha256(text.encode()).hexdigest()
+                existing["text"] = text
+                existing["content_hash"] = content_hash
+                existing["read_status"] = "read"
+                existing["read_method"] = method
+                existing["retrieved_at"] = datetime.now(timezone.utc).isoformat()
+                if item.get("title"):
+                    existing["title"] = str(item["title"])[:300]
+                if not existing.get("published_at") and item.get("date"):
+                    existing["published_at"] = str(item["date"])[:100]
+                if content_hash in hashes:
+                    existing["same_content_as"] = hashes[content_hash]
+                else:
+                    existing.pop("same_content_as", None)
+                hashes[content_hash] = existing["id"]
+            continue
+        index_by_url[url] = len(sources)
         content_hash = hashlib.sha256(text.encode()).hexdigest() if has_body else None
         source = {"id": "source-" + str(len(sources) + 1), "title": str(item.get("title") or urlsplit(url).hostname)[:300],
                   "url": url, "text": text, "content_hash": content_hash,
@@ -247,13 +266,14 @@ def _strip_locale_segments(path):
 _TRACKING_QUERY_PREFIXES = ("utm_", "mtm_", "pk_", "hsa_", "spm", "scm")
 _TRACKING_QUERY_KEYS = frozenset({
     "fbclid", "gclid", "dclid", "msclkid", "twclid", "igshid",
-    "mc_cid", "mc_eid", "ref", "ref_src", "ref_url", "source", "from",
+    "mc_cid", "mc_eid", "ref_src", "ref_url",
     "vd_source", "mkt_tok", "_hsenc", "_hsmi", "oly_anon_id", "oly_enc_id",
-    "vero_id", "wickedid", "yclid", "srsltid", "hl", "lang", "locale",
+    "vero_id", "wickedid", "yclid", "srsltid",
 })
+_DISPLAY_LOCALE_QUERY_KEYS = frozenset({"hl", "lang", "locale"})
 
 
-def _canonical_query_suffix(query: str) -> str:
+def _canonical_query_suffix(query: str, *, strip_locale: bool = False) -> str:
     if not query:
         return ""
     kept = []
@@ -261,11 +281,25 @@ def _canonical_query_suffix(query: str) -> str:
         lower = key.lower()
         if lower in _TRACKING_QUERY_KEYS or lower.startswith(_TRACKING_QUERY_PREFIXES):
             continue
+        if strip_locale and lower in _DISPLAY_LOCALE_QUERY_KEYS:
+            continue
         kept.append((lower, value))
     if not kept:
         return ""
     kept.sort()
     return "?" + urlencode(kept, doseq=True)
+
+
+def _prefetch_candidate_key(source):
+    """Exact pre-fetch URL deduplication key: strips fragments and strict ad-tracking params only."""
+    url = (source.get("url") or "").strip()
+    parsed = urlsplit(url)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return ""
+    port = f":{parsed.port}" if parsed.port else ""
+    path = re.sub(r"/+", "/", parsed.path or "/").rstrip("/") or "/"
+    return f"{(parsed.scheme or 'https').lower()}://{host}{port}{path}{_canonical_query_suffix(parsed.query, strip_locale=False)}"
 
 
 def _canonical_source_key(source):
@@ -299,7 +333,7 @@ def _canonical_source_key(source):
             host = ".".join(parts[1:])
     path = _DOC_SUFFIX_RE.sub("", path).rstrip("/")
     path = _HYPHEN_DIGIT_SLUG_RE.sub(r"\1\2", path)
-    return f"url:{host}{path}{_canonical_query_suffix(parsed.query)}"
+    return f"url:{host}{path}{_canonical_query_suffix(parsed.query, strip_locale=True)}"
 
 
 def authority_score(source, question=None, target=None):
@@ -720,7 +754,7 @@ class Researcher:
             ranked.sort(key=lambda pair: pair[0], reverse=True)
             candidates, seen = [], set()
             for _, item in ranked:
-                key = _canonical_source_key(item)
+                key = _prefetch_candidate_key(item)
                 if key and key not in seen:
                     seen.add(key)
                     candidates.append({field: item.get(field) for field in ("url", "title", "date")})

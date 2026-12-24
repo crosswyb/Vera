@@ -107,21 +107,35 @@ class KeenableOfficialContractTests(TestCase):
                 self.assertEqual(exc.status,status)
 
     def test_keenable_prefetch_dedup_preserves_document_query_ids_and_strips_tracking(self):
-        from live.source_reader import Researcher, _canonical_source_key
+        from live.source_reader import Researcher, _canonical_source_key, _prefetch_candidate_key
 
         url1 = "https://fixture.invalid/document?id=1"
         url2 = "https://fixture.invalid/document?id=2"
         url1_tracked = "https://fixture.invalid/document?id=1&utm_source=digest&fbclid=abc123"
+        url_ref1 = "https://fixture.invalid/doc?ref=v1"
+        url_ref2 = "https://fixture.invalid/doc?ref=v2"
+        url_src1 = "https://fixture.invalid/doc?source=alpha"
+        url_src2 = "https://fixture.invalid/doc?source=beta"
         self.assertNotEqual(_canonical_source_key({"url": url1}), _canonical_source_key({"url": url2}))
         self.assertEqual(_canonical_source_key({"url": url1}), _canonical_source_key({"url": url1_tracked}))
+        self.assertNotEqual(_prefetch_candidate_key({"url": url_ref1}), _prefetch_candidate_key({"url": url_ref2}))
+        self.assertNotEqual(_prefetch_candidate_key({"url": url_src1}), _prefetch_candidate_key({"url": url_src2}))
 
         fetched = []
 
         def fake_fetch_pages(candidates, **options):
             fetched.extend(c["url"] for c in candidates)
-            return []
+            return [
+                {"url": c["url"], "title": c["title"], "read_method": "keenable_search_fetched_content",
+                 "content": f"独立正文内容用于回归测试不同业务参数文档不被折叠，文档链接标识为 {c['url']}。" * 3}
+                for c in candidates
+            ]
 
-        engine = Researcher(self.search, object())
+        class StubModel:
+            def answer(self, *_args, **_kwargs):
+                return {"answer": "已核对不同业务参数文档。", "claims": [], "evidence_status": "insufficient"}
+
+        engine = Researcher(self.search, StubModel())
         self.addCleanup(engine.close)
         with patch.object(
             self.search,
@@ -130,12 +144,17 @@ class KeenableOfficialContractTests(TestCase):
                 {"url": url1, "title": "Doc 1", "_rank_snippet": "doc 1"},
                 {"url": url1_tracked, "title": "Doc 1 tracked", "_rank_snippet": "doc 1 tracked"},
                 {"url": url2, "title": "Doc 2", "_rank_snippet": "doc 2"},
+                {"url": url_ref1, "title": "Doc ref v1", "_rank_snippet": "ref v1"},
+                {"url": url_ref2, "title": "Doc ref v2", "_rank_snippet": "ref v2"},
+                {"url": url_src1, "title": "Doc source alpha", "_rank_snippet": "source alpha"},
             ],
         ), patch.object(self.search, "fetch_pages", side_effect=fake_fetch_pages):
-            engine.run(
+            result = engine.run(
                 {"data_scope": "real", "state": "active"},
-                {"title": "Compare doc 1 and doc 2", "public_query": "doc 1 doc 2"},
+                {"title": "Compare docs across id, ref, and source parameters", "public_query": "doc ref source"},
                 lambda _stage: None,
                 search_dispatch=lambda: None,
             )
-        self.assertEqual(fetched, [url1, url2])
+        self.assertEqual(len(fetched), 5)
+        self.assertEqual(set(fetched), {url1, url2, url_ref1, url_ref2, url_src1})
+        self.assertEqual({s["url"] for s in result["sources"]}, {url1, url2, url_ref1, url_ref2, url_src1})

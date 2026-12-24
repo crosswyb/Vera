@@ -186,6 +186,16 @@ class SearchProviderSettingsV2(unittest.TestCase):
         self.assertNotIn("synthetic-fixture-key", error.public_message())
         self.assertEqual(error.code, "insufficient_credits")
 
+    def test_non_ascii_gateway_url_rejected_before_save_while_percent_encoded_passes(self):
+        from live.provider_settings import normalize_search_base_url
+        with self.assertRaises(ValueError) as ctx:
+            normalize_search_base_url("tavily", "https://gateway.invalid/研发")
+        self.assertIn("百分号编码", str(ctx.exception))
+        bad = self.save(self.select("tavily", "https://gateway.invalid/研发", "synthetic-key"))
+        self.assertEqual(bad.status_code, 400)
+        good = self.save(self.select("tavily", "https://gateway.invalid/%E7%A0%94%E5%8F%91", "synthetic-key"))
+        self.assertEqual(good.status_code, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

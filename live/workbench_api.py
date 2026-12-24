@@ -298,6 +298,8 @@ def register_workbench(app, store):
                 message = exc.public_message()
             elif status:
                 message = f"服务返回 HTTP {status}，请检查地址、密钥和模型权限。"
+            elif isinstance(exc, ValueError) and ("接口地址" in str(exc) or "搜索凭据" in str(exc)):
+                message = str(exc)
             else:
                 message = ("请求结果未知，请检查网络后手动重试。" if isinstance(exc, (OutcomeUnknown, SearchOutcomeUnknown)) else
                     "调用次数已达当前配置上限。" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else
