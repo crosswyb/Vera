@@ -28,7 +28,7 @@ from flask import g, jsonify, request
 from pydantic import Field, model_validator
 
 from live.contracts import Contract
-from live.recording_archive import audio_file_identity, merged_audio_fallback_track
+from live.recording_archive import audio_file_identity, merged_audio_fallback_track, same_persisted_identity
 from live.speaker_attribution import LOCAL_CLIENTS, _get
 from live.store import LiveError, require
 
@@ -1066,7 +1066,8 @@ class SpeakerLocalService:
         root = Path(self.wb.writer_for(meeting).root)
         chosen = self._resolve_track_for_segment(meeting, segment, self._saved_tracks(meeting), root)
         if (not chosen or sample.get("output_root") != str(root) or sample.get("audio_path") != chosen["path"]
-                or sample.get("audio_identity") != chosen["identity"] or sample.get("source") != chosen["source"]):
+                or not same_persisted_identity(sample.get("audio_identity"), chosen["identity"])
+                or sample.get("source") != chosen["source"]):
             return False
         info = mstate.get("segments", {}).get(sid)
         if info and (info.get("basis") != basis or info.get("acoustic_revision", 0) != segment.get("acoustic_revision", 0)):
@@ -2508,15 +2509,28 @@ class SpeakerLocalService:
         return {"sample_id": sid, "state": sample["state"]}
 
     @staticmethod
-    def _manifest_digest(expected):
+    def _manifest_digest_v1(expected):
         return _sha256_json({sid: [row["basis"], row["acoustic_revision"], row["source"], row["audio_identity"]]
                              for sid, row in expected.items()})
+
+    @staticmethod
+    def _manifest_digest(expected):
+        return "v2:" + _sha256_json({
+            sid: [row["basis"], row["acoustic_revision"], row["source"], list(row["audio_identity"][1:4])]
+            for sid, row in expected.items()
+        })
 
     def _verify_analysis_scope(self, db, meeting, state, settings, expected):
         job = state["analysis_job"]
         history, token = self._analysis_scope(meeting, state, settings, self._meeting_segments(db, meeting))
+        saved_manifest = job.get("audio_manifest")
+        expected_manifest = (
+            self._manifest_digest(expected)
+            if isinstance(saved_manifest, str) and saved_manifest.startswith("v2:")
+            else self._manifest_digest_v1(expected)
+        )
         require(job.get("consent_token") == token and (not history or job.get("include_history"))
-                and job.get("audio_manifest") == self._manifest_digest(expected),
+                and saved_manifest == expected_manifest,
                 "录音或识别范围已变化，请重新核对后再分析", 409, code="speaker_scope_changed")
 
     def _stale_analysis_in(self, db, state):

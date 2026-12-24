@@ -14,7 +14,7 @@ import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 import requests
 
@@ -374,6 +374,30 @@ def _strip_locale_segments(path):
         path = updated
 
 
+_TRACKING_QUERY_PREFIXES = ("utm_", "mtm_", "pk_", "hsa_", "spm", "scm")
+_TRACKING_QUERY_KEYS = frozenset({
+    "fbclid", "gclid", "dclid", "msclkid", "twclid", "igshid",
+    "mc_cid", "mc_eid", "ref", "ref_src", "ref_url", "source", "from",
+    "vd_source", "mkt_tok", "_hsenc", "_hsmi", "oly_anon_id", "oly_enc_id",
+    "vero_id", "wickedid", "yclid", "srsltid", "hl", "lang", "locale",
+})
+
+
+def _canonical_query_suffix(query: str) -> str:
+    if not query:
+        return ""
+    kept = []
+    for key, value in parse_qsl(query, keep_blank_values=False):
+        lower = key.lower()
+        if lower in _TRACKING_QUERY_KEYS or lower.startswith(_TRACKING_QUERY_PREFIXES):
+            continue
+        kept.append((lower, value))
+    if not kept:
+        return ""
+    kept.sort()
+    return "?" + urlencode(kept, doseq=True)
+
+
 def _canonical_source_key(source):
     """Build a canonical deduplication key across paper mirrors, locales, mobile/channel prefixes, and doc suffixes."""
     paper_key = _canonical_paper_key(source)
@@ -405,7 +429,7 @@ def _canonical_source_key(source):
             host = ".".join(parts[1:])
     path = _DOC_SUFFIX_RE.sub("", path).rstrip("/")
     path = _HYPHEN_DIGIT_SLUG_RE.sub(r"\1\2", path)
-    return f"url:{host}{path}"
+    return f"url:{host}{path}{_canonical_query_suffix(parsed.query)}"
 
 
 def authority_score(source, question=None, target=None):

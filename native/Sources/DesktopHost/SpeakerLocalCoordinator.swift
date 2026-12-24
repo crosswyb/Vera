@@ -158,40 +158,112 @@ private actor SpeakerTemplateStore {
         return Array(data)
     }
 
+    private enum LeafDirectoryState {
+        case missing
+        case emptyDir
+        case nonEmptyDir
+        case invalid
+    }
+
+    private static func inspectLeafDirectory(_ url: URL) -> LeafDirectoryState {
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            return errno == ENOENT ? .missing : .invalid
+        }
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              st.st_uid == geteuid(),
+              (st.st_mode & S_IFMT) == S_IFDIR else {
+            close(fd)
+            return .invalid
+        }
+        guard let dir = fdopendir(fd) else {
+            close(fd)
+            return .invalid
+        }
+        defer { closedir(dir) }
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name != "." && name != ".." {
+                return .nonEmptyDir
+            }
+        }
+        return .emptyDir
+    }
+
+    private final class CreatedKeyFlag: @unchecked Sendable {
+        var didCreateNewKey = false
+    }
+
+    private struct TrackingSpeakerKeys: SpeakerMasterKeyProvider {
+        let base: any SpeakerMasterKeyProvider
+        let flag: CreatedKeyFlag
+
+        func create(domain: UUID) throws -> SymmetricKey {
+            let key = try base.create(domain: domain)
+            flag.didCreateNewKey = true
+            return key
+        }
+
+        func read(domain: UUID) throws -> SymmetricKey {
+            try base.read(domain: domain)
+        }
+
+        func delete(domain: UUID) throws {
+            try base.delete(domain: domain)
+        }
+    }
+
     private func resolveVaultKeys(scope: SpeakerVaultScope, createIfMissing: Bool) throws -> any SpeakerMasterKeyProvider {
         try validateRoot(create: createIfMissing)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         let leafURL = vaultRoot.appendingPathComponent(leaf, isDirectory: true)
         let domainReceiptURL = leafURL.appendingPathComponent(".domain")
         var info = stat()
-        let noDomain = lstat(domainReceiptURL.path, &info) != 0 && errno == ENOENT
+        let receiptStat = lstat(domainReceiptURL.path, &info)
+        if receiptStat != 0 && errno != ENOENT {
+            throw SpeakerVaultError.unavailable
+        }
+        let noDomain = receiptStat != 0
 
         let loginKeys = useLoginKeychainUnlock ? LoginKeychainSpeakerKeys(service: Self.masterKeychainService) : nil
         let isolatedKeys = IsolatedFileSpeakerKeys(root: vaultRoot)
         let destinationKeys: any SpeakerMasterKeyProvider = loginKeys ?? isolatedKeys
 
         if noDomain {
-            guard createIfMissing else { throw SpeakerVaultError.unavailable }
-            // Roll back any empty half-created directory left behind by a prior aborted initialization.
-            var leafStat = stat()
-            if lstat(leafURL.path, &leafStat) == 0,
-               let contents = try? FileManager.default.contentsOfDirectory(atPath: leafURL.path),
-               contents.isEmpty {
-                try? FileManager.default.removeItem(at: leafURL)
+            switch Self.inspectLeafDirectory(leafURL) {
+            case .nonEmptyDir:
+                // Existing domain directory has files (e.g. .vsc ciphertexts) but is missing .domain.
+                // Stop immediately without touching the directory or pre-existing master key.
+                throw SpeakerVaultError.conflict
+            case .invalid:
+                throw SpeakerVaultError.unsafeDirectory
+            case .emptyDir:
+                guard createIfMissing else { throw SpeakerVaultError.unavailable }
+                _ = Darwin.rmdir(leafURL.path)
+            case .missing:
+                guard createIfMissing else { throw SpeakerVaultError.unavailable }
             }
+            let keyFlag = CreatedKeyFlag()
+            let trackedKeys = TrackingSpeakerKeys(base: destinationKeys, flag: keyFlag)
             do {
-                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: destinationKeys,
+                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: trackedKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
                 _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
                 return destinationKeys
             } catch {
-                // Clean up half-created empty domain directory and newly created key so retries never wedge.
+                // Roll back only an empty half-created directory and a key proven to be newly created
+                // during this initialization attempt. Never delete a pre-existing domain master key.
                 if lstat(domainReceiptURL.path, &info) != 0 {
-                    if let contents = try? FileManager.default.contentsOfDirectory(atPath: leafURL.path), contents.isEmpty {
-                        try? FileManager.default.removeItem(at: leafURL)
+                    _ = Darwin.rmdir(leafURL.path)
+                    if keyFlag.didCreateNewKey {
+                        try? destinationKeys.delete(domain: scope.domain)
                     }
-                    try? destinationKeys.delete(domain: scope.domain)
                 }
                 throw error
             }

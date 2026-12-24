@@ -1450,6 +1450,7 @@ private final class LiveAudioState: @unchecked Sendable {
     private var masksStartStep: Int = 0
     private var masksFeedEndFrame: UInt64 = 0
     private var masksInitialized = false
+    private var maskEpoch: UInt64 = 0
     private let lseend: ProductionLSEEND
     private var residual16k: [Float] = []
     private var stopped = false
@@ -1552,6 +1553,8 @@ private final class LiveAudioState: @unchecked Sendable {
                 residual16k.removeAll(keepingCapacity: true)
                 rawMasks.removeAll(keepingCapacity: true)
                 masksStartStep = Int(effStart / 1600)
+                maskEpoch &+= 1
+                try? lseend.reset()
             } else {
                 residual16k.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
             }
@@ -1574,9 +1577,10 @@ private final class LiveAudioState: @unchecked Sendable {
         }
     }
 
-    func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?) {
+    func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?, maskEpoch: UInt64) {
         cond.lock()
         defer { cond.unlock() }
+        let currentEpoch = maskEpoch
         let absLo = max(0, startMS / 100)
         let absHi = max(absLo + 1, (endMS + 99) / 100)
         let relLo = absLo - masksStartStep
@@ -1613,13 +1617,13 @@ private final class LiveAudioState: @unchecked Sendable {
         let wantStart = UInt64(max(0, startMS)) * 16
         let wantEnd = UInt64(max(0, endMS)) * 16
         let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
-        guard wantCount > 0 else { return (nil, 0, nil) }
+        guard wantCount > 0 else { return (nil, 0, nil, currentEpoch) }
 
         let floorFrame = max(ringStartFrame, authorizedStartFrame)
         let ringEnd = ringStartFrame + UInt64(ring.count)
         let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
-        guard hi > lo else { return (nil, 0, nil) }
+        guard hi > lo else { return (nil, 0, nil, currentEpoch) }
 
         // Subtract all dropped-frame gap ranges inside [lo, hi) so dropped packets never inflate coverage (G3).
         var droppedFrames: UInt64 = 0
@@ -1636,11 +1640,11 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
         guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
-            return (nil, 0, nil)
+            return (nil, 0, nil, currentEpoch)
         }
         let iLo = Int(lo - ringStartFrame)
         let iHi = Int(hi - ringStartFrame)
-        return (Array(ring[iLo..<iHi]), overlap, slot)
+        return (Array(ring[iLo..<iHi]), overlap, slot, currentEpoch)
     }
 }
 
@@ -1668,6 +1672,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
     let state = LiveAudioState(lseend: lseend, authorizedStartFrame: cfg.authorized_start_frame)
     let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.56)
     var slotToGroupVotes: [Int: [String: Int]] = [:]
+    var activeVoteEpoch: UInt64 = 0
 
     let listenFD = try SpeakerLiveSocket.listen(path: cfg.capture_socket)
     defer {
@@ -1739,7 +1744,11 @@ private func handleLiveSession(_ firstLine: Data) throws {
             if eMS > sMS {
                 state.waitForWatermark(targetEndFrame16k: UInt64(eMS) * 16, timeoutSeconds: 0.40)
             }
-            let (samples, overlapFrac, dominantSlot) = state.extractWindow(startMS: sMS, endMS: eMS)
+            let (samples, overlapFrac, dominantSlot, winEpoch) = state.extractWindow(startMS: sMS, endMS: eMS)
+            if winEpoch != activeVoteEpoch {
+                slotToGroupVotes.removeAll()
+                activeVoteEpoch = winEpoch
+            }
             var out: SegmentResultOutput
             if samples == nil {
                 out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)

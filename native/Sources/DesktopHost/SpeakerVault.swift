@@ -202,9 +202,24 @@ struct LoginKeychainSpeakerKeys: SpeakerMasterKeyProvider {
     }
 
     func create(domain: UUID) throws -> SymmetricKey {
-        let key = SymmetricKey(size: .bits256)
-        try importKey(key, domain: domain)
-        return key
+        try SpeakerKeychainInteractionGuard.withoutUI {
+            let key = SymmetricKey(size: .bits256)
+            let raw = key.withUnsafeBytes { Data($0) }
+            let kc = try resolveKeychain()
+            var addQuery = baseQuery(domain)
+            addQuery[kSecUseKeychain] = kc
+            addQuery[kSecValueData] = raw
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
+            if status == errSecDuplicateItem {
+                throw SpeakerVaultError.conflict
+            }
+            guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
+            let verified = try read(domain: domain)
+            guard verified.withUnsafeBytes({ Data($0) }) == raw else {
+                throw SpeakerVaultError.unavailable
+            }
+            return key
+        }
     }
 
     func importKey(_ key: SymmetricKey, domain: UUID) throws {
@@ -291,7 +306,50 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
 
     func create(domain: UUID) throws -> SymmetricKey {
         let key = SymmetricKey(size: .bits256)
-        try importKey(key, domain: domain)
+        let raw = key.withUnsafeBytes { Data($0) }
+        guard raw.count == 32 else { throw SpeakerVaultError.corrupt }
+        let dirFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard dirFD >= 0 else { throw SpeakerVaultError.unavailable }
+        defer { close(dirFD) }
+        var dirStat = stat()
+        guard fstat(dirFD, &dirStat) == 0, dirStat.st_uid == geteuid(),
+              (dirStat.st_mode & S_IFMT) == S_IFDIR, (dirStat.st_mode & 0o077) == 0 else {
+            throw SpeakerVaultError.unsafeDirectory
+        }
+        let finalName = keyFileName(domain: domain)
+        var existing = stat()
+        if fstatat(dirFD, finalName, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw SpeakerVaultError.conflict
+        }
+        let tmpName = "\(finalName).create.\(UUID().uuidString).tmp"
+        let fd = openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw SpeakerVaultError.unavailable }
+        var tmpLinked = true
+        defer {
+            if tmpLinked { _ = unlinkat(dirFD, tmpName, 0) }
+        }
+        do {
+            try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
+            guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
+        } catch {
+            close(fd)
+            throw error
+        }
+        close(fd)
+        var tmpURL = root.appendingPathComponent(tmpName)
+        var vals = URLResourceValues()
+        vals.isExcludedFromBackup = true
+        try tmpURL.setResourceValues(vals)
+        if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
+            throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
+        }
+        _ = unlinkat(dirFD, tmpName, 0)
+        tmpLinked = false
+        guard fsync(dirFD) == 0 else { throw SpeakerVaultError.unavailable }
+        let verified = try read(domain: domain)
+        guard verified.withUnsafeBytes({ Data($0) }) == raw else {
+            throw SpeakerVaultError.unavailable
+        }
         return key
     }
 
@@ -808,7 +866,9 @@ final class SpeakerVault {
                 guard allowEmptyDomainRekey, Self.domainHasNoCiphertextBlobs(dirPath: location.path) else {
                     throw error
                 }
-                migratedMasterKey = try destinationKeys.create(domain: scope.domain)
+                let freshKey = SymmetricKey(size: .bits256)
+                try importKey(freshKey)
+                migratedMasterKey = freshKey
             }
             let verifiedKey = try destinationKeys.read(domain: scope.domain)
             guard verifiedKey.withUnsafeBytes({ Data($0) }) == migratedMasterKey.withUnsafeBytes({ Data($0) }) else {

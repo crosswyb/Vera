@@ -433,7 +433,9 @@ class RecordingArchive:
                     pass
 
     def _merge_groups(self, writer, meeting, playable):
+        root_dev = writer.root.resolve().lstat().st_dev
         meeting_dir = writer.path(meeting['directory'])
+        require(meeting_dir.lstat().st_dev == root_dev, '会议目录所在卷异常，不能合成', 409)
         grouped = {}
         order = []
         for idx, rec in enumerate(playable):
@@ -469,6 +471,8 @@ class RecordingArchive:
                     if (raw_candidate.parent == meeting_dir and raw_candidate.is_file()
                             and same_persisted_identity(deferred.get('source'), identity(raw_candidate))):
                         mix_path = raw_candidate
+                require(not mix_path.is_symlink() and mix_path.lstat().st_dev == root_dev,
+                        '分轨录音所在卷异常，不能合成', 409)
                 tracks[rec['source']] = mix_path
                 if rec.get('duration_ms'):
                     durations.append(rec['duration_ms'])
@@ -478,12 +482,49 @@ class RecordingArchive:
         return epoch_groups, alignment_warning
 
     @staticmethod
-    def _merge_inputs(epoch_groups, source_ids):
-        # Ordered identities describe the exact local inputs used by the mixer.
-        # Persist a fingerprint, not new file paths in the meeting snapshot.
+    def _merge_input_identities(epoch_groups):
+        return [
+            [[source, identity(path)] for source, path in sorted(group['tracks'].items())]
+            for group in epoch_groups
+        ]
+
+    @staticmethod
+    def _merge_inputs_v1(epoch_groups, source_ids):
         selected = [sorted((source, identity(path)) for source, path in group['tracks'].items())
                     for group in epoch_groups]
         return hashlib.sha256(json.dumps([source_ids, selected]).encode()).hexdigest()
+
+    @classmethod
+    def _merge_inputs(cls, epoch_groups, source_ids):
+        # Stable volume-independent fingerprint (same-volume verified by _merge_groups).
+        selected = [
+            [[source, ident[1:4]] for source, ident in group]
+            for group in cls._merge_input_identities(epoch_groups)
+        ]
+        return 'v2:' + hashlib.sha256(json.dumps([source_ids, selected]).encode()).hexdigest()
+
+    @classmethod
+    def _same_merge_inputs(cls, prepared, epoch_groups, source_ids):
+        if not isinstance(prepared, dict) or prepared.get('source_ids') != source_ids:
+            return False
+        saved_records = prepared.get('input_identities')
+        if isinstance(saved_records, list):
+            current_records = cls._merge_input_identities(epoch_groups)
+            if len(saved_records) != len(current_records):
+                return False
+            for saved_group, cur_group in zip(saved_records, current_records):
+                if not isinstance(saved_group, list) or len(saved_group) != len(cur_group):
+                    return False
+                for saved_pair, cur_pair in zip(saved_group, cur_group):
+                    if (not isinstance(saved_pair, list) or len(saved_pair) != 2
+                            or saved_pair[0] != cur_pair[0]
+                            or not same_persisted_identity(saved_pair[1], cur_pair[1])):
+                        return False
+            return True
+        saved_digest = prepared.get('inputs')
+        if isinstance(saved_digest, str) and saved_digest.startswith('v2:'):
+            return saved_digest == cls._merge_inputs(epoch_groups, source_ids)
+        return saved_digest == cls._merge_inputs_v1(epoch_groups, source_ids)
 
     def _finish_merged_audio_cleanup(self, m):
         merged = m['merged_audio']
@@ -537,18 +578,38 @@ class RecordingArchive:
                 source_ids = [r['id'] for r in playable]
                 epoch_groups, alignment_warning = self._merge_groups(writer, m, playable)
                 inputs = self._merge_inputs(epoch_groups, source_ids)
+                input_identities = self._merge_input_identities(epoch_groups)
                 prepared = merged.get('prepared')
                 if prepared and merged['state'] == 'pending':
                     # A failed job is only requeued by the owner's explicit
                     # retry. A stale receipt can be discarded if there are no
-                    # unregistered files at the intended name.
+                    # foreign unregistered files at the intended name; if target
+                    # is provably our own prior staged hard-link, record its
+                    # identity so commit can atomically replace it without
+                    # ever touching an external same-name file.
                     prior_stage = writer.path(merged['stage']['path'])
                     prior_file = writer.path(str(prior_stage.relative_to(writer.root) / 'verified.m4a'))
-                    stale = (prepared['inputs'] != inputs or not prior_stage.is_dir()
-                             or not same_persisted_dir_inode(merged['stage']['inode'], identity(prior_stage)[:2])
-                             or not prior_file.is_file() or not same_persisted_identity(prepared['identity'], identity(prior_file)))
+                    prior_file_valid = (
+                        prior_stage.is_dir()
+                        and same_persisted_dir_inode(merged['stage']['inode'], identity(prior_stage)[:2])
+                        and prior_file.is_file()
+                        and not prior_file.is_symlink()
+                        and same_persisted_identity(prepared['identity'], identity(prior_file))
+                    )
+                    stale = (not self._same_merge_inputs(prepared, epoch_groups, source_ids) or not prior_file_valid)
                     target = writer.path(str((meeting_dir / self.MERGED_FILENAME).relative_to(writer.root)))
-                    if stale and (not target.exists() or same_persisted_identity(merged.get('identity'), identity(target))):
+                    target_exists = target.exists() or target.is_symlink()
+                    registered_target = (
+                        target_exists and not target.is_symlink()
+                        and same_persisted_identity(merged.get('identity'), identity(target))
+                    )
+                    own_unregistered_link = (
+                        target_exists and not target.is_symlink() and prior_file_valid
+                        and identity(prior_file) == identity(target)
+                    )
+                    if stale and (not target_exists or registered_target or own_unregistered_link):
+                        if own_unregistered_link and not registered_target:
+                            merged['replaceable_unregistered_identity'] = identity(target)
                         prepared = None
                         merged.pop('prepared')
                 if prepared:
@@ -570,6 +631,7 @@ class RecordingArchive:
                 stats = merge_audio_tracks(epoch_groups, staged_m4a)
                 prepared = {
                     'inputs': inputs,
+                    'input_identities': input_identities,
                     'identity': identity(staged_m4a),
                     'bytes': stats['bytes'],
                     'duration_ms': stats['duration_ms'],
@@ -599,7 +661,7 @@ class RecordingArchive:
                 writer = self.writer_for(m)
                 current = self._playable_live_recordings(m)
                 current_groups, _ = self._merge_groups(writer, m, current)
-                require(prepared['inputs'] == self._merge_inputs(current_groups, [r['id'] for r in current]),
+                require(self._same_merge_inputs(prepared, current_groups, [r['id'] for r in current]),
                         '分轨录音已变化，无法确认上次合成；原始文件已保留，可将同名文件另存后重试', 409)
                 require(writer.path(stage['path']) == stage_dir
                         and same_persisted_dir_inode(stage['inode'], identity(stage_dir)[:2])
@@ -608,12 +670,13 @@ class RecordingArchive:
                         '暂存的完整音频无法核实；原始文件已保留', 409)
                 rel_path = f"{m['directory']}/{self.MERGED_FILENAME}"
                 dst = writer.path(rel_path)
-                if not dst.exists():
+                replaceable_id = merged.get('identity') or merged.get('replaceable_unregistered_identity')
+                if not dst.exists() and not dst.is_symlink():
                     os.link(staged_m4a, dst)
-                elif same_persisted_identity(prepared['identity'], identity(dst)):
+                elif not dst.is_symlink() and same_persisted_identity(prepared['identity'], identity(dst)):
                     pass  # This exact verified inode was linked by the previous run.
-                elif merged.get('identity') and same_persisted_identity(merged['identity'], identity(dst)):
-                    # Replacing a prior registered version must not consume verified.m4a.
+                elif not dst.is_symlink() and replaceable_id and same_persisted_identity(replaceable_id, identity(dst)):
+                    # Replacing a prior registered version or our own uncommitted staged link must not consume verified.m4a.
                     replacement = writer.path(str(stage_dir.relative_to(writer.root) / 'replacement.m4a'))
                     if replacement.exists():
                         require(same_persisted_identity(prepared['identity'], identity(replacement)), '暂存的完整音频已变化', 409)
@@ -623,7 +686,10 @@ class RecordingArchive:
                 else:
                     raise FileExistsError(dst)
                 require(same_persisted_identity(prepared['identity'], identity(dst)), '完整音频已变化；原始文件已保留', 409)
-                m['merged_audio'] = {key: value for key, value in prepared.items() if key != 'inputs'}
+                m['merged_audio'] = {
+                    key: value for key, value in prepared.items()
+                    if key not in {'inputs', 'input_identities'}
+                }
                 if any(not audio_file_identity(m, record, writer.root) for record in current):
                     m['merged_audio']['unverified_source'] = True
                 m['merged_audio'].update(state='saved', path=rel_path, stage=stage, updated_at=time.time())

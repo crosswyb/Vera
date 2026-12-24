@@ -345,6 +345,144 @@ class MergedMeetingAudioTest(unittest.TestCase):
         self.assertTrue(_decode_m4a_samples(result_path))
 
     @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
+    def test_recovery_across_st_dev_shift_pre_and_post_link_and_legacy_retry(self):
+        import hashlib
+        import json
+
+        self._write_and_save_dual_epoch("e1", sys_dur=0.5, mic_dur=0.5)
+        while (job := self.wb.next_audio_archive()) is not None:
+            self.wb.archive_recording(*job)
+
+        # Case 1: New receipt (with input_identities) survives st_dev shift even after os.link(staged, dst)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            writer = self.wb.writer_for(m)
+            source_ids = [r["id"] for r in self.wb._playable_live_recordings(m)]
+            groups, warning = self.wb._merge_groups(writer, m, self.wb._playable_live_recordings(m))
+            stage_dir = writer.path(m["directory"]) / ".zsjh-merge-stdev-postlink"
+            stage_dir.mkdir()
+            staged = stage_dir / "verified.m4a"
+            stats = merge_audio_tracks(groups, staged)
+            staged_id = identity(staged)
+            input_ids = self.wb._merge_input_identities(groups)
+            shifted_input_ids = [
+                [[src, [ident[0] + 17, ident[1], ident[2], ident[3]]] for src, ident in grp]
+                for grp in input_ids
+            ]
+            prepared = {
+                "inputs": self.wb._merge_inputs(groups, source_ids),
+                "input_identities": shifted_input_ids,
+                "identity": [staged_id[0] + 17, staged_id[1], staged_id[2], staged_id[3]],
+                "bytes": stats["bytes"],
+                "duration_ms": stats["duration_ms"],
+                "sample_rate": stats["sample_rate"],
+                "source_ids": source_ids,
+                "epoch_count": len(groups),
+                "alignment_warning": warning,
+            }
+            dir_id = identity(stage_dir)[:2]
+            stage = {"path": str(stage_dir.relative_to(writer.root)), "inode": [dir_id[0] + 17, dir_id[1]]}
+            result_path = writer.path(m["directory"]) / self.wb.MERGED_FILENAME
+            os.link(staged, result_path)
+            m["merged_audio"] = {"state": "merging", "stage": stage, "prepared": prepared}
+            self.wb._save(db, m)
+
+        self.wb.recover(publish=False)
+        with patch("live.recording_archive.merge_audio_tracks", side_effect=AssertionError("must reuse verified link")):
+            self.wb.merge_meeting_audio(self.mid)
+        merged = self._meeting()["merged_audio"]
+        self.assertEqual(merged["state"], "saved")
+        self.assertNotIn("input_identities", merged)
+        self.assertFalse(stage_dir.exists())
+        self.assertTrue(_decode_m4a_samples(result_path))
+
+        # Case 2: Legacy v1 receipt (no input_identities) after st_dev shift + linked dst:
+        # auto-recovery fails closed preserving files, and explicit owner retry safely replaces
+        # Vera's own uncommitted staged hard-link without wedging.
+        result_path.unlink()
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            writer = self.wb.writer_for(m)
+            source_ids = [r["id"] for r in self.wb._playable_live_recordings(m)]
+            groups, warning = self.wb._merge_groups(writer, m, self.wb._playable_live_recordings(m))
+            stage_dir2 = writer.path(m["directory"]) / ".zsjh-merge-legacy-v1"
+            stage_dir2.mkdir()
+            staged2 = stage_dir2 / "verified.m4a"
+            stats2 = merge_audio_tracks(groups, staged2)
+            staged2_id = identity(staged2)
+            fake_v1_selected = [
+                sorted((src, [identity(p)[0] + 31, *identity(p)[1:4]]) for src, p in grp["tracks"].items())
+                for grp in groups
+            ]
+            legacy_inputs = hashlib.sha256(json.dumps([source_ids, fake_v1_selected]).encode()).hexdigest()
+            legacy_prepared = {
+                "inputs": legacy_inputs,
+                "identity": [staged2_id[0] + 31, staged2_id[1], staged2_id[2], staged2_id[3]],
+                "bytes": stats2["bytes"],
+                "duration_ms": stats2["duration_ms"],
+                "sample_rate": stats2["sample_rate"],
+                "source_ids": source_ids,
+                "epoch_count": len(groups),
+                "alignment_warning": warning,
+            }
+            dir2_id = identity(stage_dir2)[:2]
+            stage2 = {"path": str(stage_dir2.relative_to(writer.root)), "inode": [dir2_id[0] + 31, dir2_id[1]]}
+            os.link(staged2, result_path)
+            m["merged_audio"] = {"state": "merging", "stage": stage2, "prepared": legacy_prepared}
+            self.wb._save(db, m)
+
+        # Startup recovery must fail closed (cannot prove legacy v1 digest) while keeping files
+        self.wb.merge_meeting_audio(self.mid)
+        failed = self._meeting()["merged_audio"]
+        self.assertEqual(failed["state"], "failed")
+        self.assertTrue(result_path.is_file())
+        self.assertTrue(stage_dir2.is_dir())
+
+        # Explicit owner retry transitions state -> pending and atomically replaces our own uncommitted link
+        retry_res = self.app.test_client().post(
+            f"/live/v2/meetings/{self.mid}/files/merge-audio",
+            headers=self.owner_headers,
+            json={},
+        )
+        self.assertEqual(retry_res.status_code, 200)
+        self.wb.merge_meeting_audio(self.mid)
+        recovered = self._meeting()["merged_audio"]
+        self.assertEqual(recovered["state"], "saved")
+        self.assertNotIn("replaceable_unregistered_identity", recovered)
+        self.assertTrue(_decode_m4a_samples(result_path))
+
+        # Case 3: External same-name file MUST NEVER be overwritten on retry!
+        external_bytes = b"external-user-audio-must-stay-intact"
+        result_path.unlink()
+        result_path.write_bytes(external_bytes)
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            m["merged_audio"] = {"state": "pending"}
+            self.wb._save(db, m)
+        self.wb.merge_meeting_audio(self.mid)
+        blocked = self._meeting()["merged_audio"]
+        self.assertEqual(blocked["state"], "failed")
+        self.assertEqual(result_path.read_bytes(), external_bytes)
+
+        # Case 4: Real track replacement (mutated inode) MUST be rejected by _same_merge_inputs
+        with self.wb.store.read_transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            writer = self.wb.writer_for(m)
+            cur_playable = self.wb._playable_live_recordings(m)
+            cur_ids = [r["id"] for r in cur_playable]
+            cur_groups, _ = self.wb._merge_groups(writer, m, cur_playable)
+            real_identities = self.wb._merge_input_identities(cur_groups)
+            tampered_identities = [
+                [[src, [ident[0], ident[1] + 1, ident[2], ident[3]]] for src, ident in grp]
+                for grp in real_identities
+            ]
+            self.assertFalse(self.wb._same_merge_inputs(
+                {"source_ids": cur_ids, "input_identities": tampered_identities},
+                cur_groups,
+                cur_ids,
+            ))
+
+    @unittest.skipUnless(Path("/usr/bin/afconvert").is_file(), "requires macOS Core Audio")
     def test_restart_can_finish_index_and_cleanup_without_touching_verified_playback(self):
         self._write_and_save_dual_epoch("e1", sys_dur=0.4, mic_dur=0.4)
         while (job := self.wb.next_audio_archive()) is not None:

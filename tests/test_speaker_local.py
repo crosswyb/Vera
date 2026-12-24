@@ -2082,6 +2082,131 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(claim_c.status_code, 200, claim_c.get_data(as_text=True))
         self.assertEqual(claim_c.get_json()["tracks"][0]["audio_identity"], identity(path_c))
 
+    def test_st_dev_change_preserves_pending_enrollment_and_analysis_manifest(self):
+        from live.recording_archive import identity
+        from live.speaker_local import SAMPLE_KIND, MEETING_KIND
+
+        self._enable_feature()
+        mid = self._create_meeting_with_segments(input_kind="live", ended=True)
+        seg_view = self._speaker_view(mid)["segments"]
+        seg1_id, seg2_id = sorted(seg_view.keys())[:2]
+        # 1. Enroll a sample -> waiting_vault
+        res = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": seg1_id,
+                "expected_segment_token": seg_view[seg1_id]["segment_state_token"],
+                "display_name": "合成发言人甲",
+                "consent_confirmed": True,
+                "expiry_days": 30,
+            },
+        )
+        self.assertEqual(res.status_code, 201, res.get_data(as_text=True))
+        sample_id = res.get_json()["sample_id"]
+
+        # Simulate APFS reboot st_dev shift on the persisted sample audio_identity
+        with self.wb.store.transaction() as db:
+            sample = self.wb.store._get(db, SAMPLE_KIND, sample_id)
+            old_id = list(sample["audio_identity"])
+            sample["audio_identity"] = [old_id[0] + 1, old_id[1], old_id[2], old_id[3]]
+            self.wb.store._put(db, SAMPLE_KIND, sample_id, sample)
+
+        # Pending poll must still dispatch the sample (not freeze it into cleanup_pending!)
+        pending = self.client.get(
+            "/internal/live/v2/speaker-local/pending",
+            headers=self._native_headers(),
+        )
+        self.assertEqual(pending.status_code, 200, pending.get_data(as_text=True))
+        body = pending.get_json()
+        self.assertEqual([e["sample_id"] for e in body["enrollments"]], [sample_id])
+        self.assertEqual(body["removals"], [])
+
+        # Activation receipt must succeed across st_dev shift
+        act = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{sample_id}/receipt",
+            headers=self._native_headers(),
+            json={
+                "sample_version": 1,
+                "outcome": "active",
+                "model_generation": "C01E0001-7EAB-44F3-B082-000000008201",
+                "voiced_ms": 3200,
+            },
+        )
+        self.assertEqual(act.status_code, 200, act.get_data(as_text=True))
+        self.assertEqual(act.get_json()["state"], "active")
+
+        # 2. Mutating st_ino on a waiting_vault sample MUST still fail closed into cleanup_pending
+        res2 = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": seg2_id,
+                "expected_segment_token": self._speaker_view(mid)["segments"][seg2_id]["segment_state_token"],
+                "display_name": "合成发言人乙",
+                "consent_confirmed": True,
+                "expiry_days": 30,
+            },
+        )
+        self.assertEqual(res2.status_code, 201, res2.get_data(as_text=True))
+        sample2_id = res2.get_json()["sample_id"]
+        with self.wb.store.transaction() as db:
+            sample2 = self.wb.store._get(db, SAMPLE_KIND, sample2_id)
+            bad_id = list(sample2["audio_identity"])
+            sample2["audio_identity"] = [bad_id[0], bad_id[1] + 1, bad_id[2], bad_id[3]]
+            self.wb.store._put(db, SAMPLE_KIND, sample2_id, sample2)
+        pending2 = self.client.get(
+            "/internal/live/v2/speaker-local/pending",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertEqual(pending2["enrollments"], [])
+        self.assertEqual([r["sample_id"] for r in pending2["removals"]], [sample2_id])
+
+        # 3. Queued analysis job v2 audio_manifest survives st_dev shift, rejects inode change,
+        # and legacy v1 manifest remains valid when st_dev is unchanged.
+        ana = self._request_analysis(mid)
+        self.assertEqual(ana.status_code, 200, ana.get_data(as_text=True))
+        job_id = ana.get_json()["analysis"]["job_id"]
+        with self.wb.store.read_transaction() as db:
+            mstate = self.wb.store._get(db, MEETING_KIND, mid)
+            manifest = mstate["analysis_job"]["audio_manifest"]
+        self.assertTrue(manifest.startswith("v2:"), manifest)
+
+        with self.wb.store.read_transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            _, expected_now, _ = self.wb.speaker_local._build_analysis_manifest(db, m)
+        shifted = {
+            sid: {**row, "audio_identity": [row["audio_identity"][0] + 9, *row["audio_identity"][1:4]]}
+            for sid, row in expected_now.items()
+        }
+        self.assertEqual(
+            self.wb.speaker_local._manifest_digest(expected_now),
+            self.wb.speaker_local._manifest_digest(shifted),
+        )
+        tampered = {
+            sid: {**row, "audio_identity": [row["audio_identity"][0], row["audio_identity"][1] + 1, *row["audio_identity"][2:4]]}
+            for sid, row in expected_now.items()
+        }
+        self.assertNotEqual(
+            self.wb.speaker_local._manifest_digest(expected_now),
+            self.wb.speaker_local._manifest_digest(tampered),
+        )
+
+        # Legacy v1 digest compatibility check on claim_analysis
+        with self.wb.store.transaction() as db:
+            mstate = self.wb.store._get(db, MEETING_KIND, mid)
+            mstate["analysis_job"]["audio_manifest"] = self.wb.speaker_local._manifest_digest_v1(expected_now)
+            self.wb.store._put(db, MEETING_KIND, mid, mstate)
+        claim = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_id}/claim",
+            headers=self._native_headers(),
+            json={},
+        )
+        self.assertEqual(claim.status_code, 200, claim.get_data(as_text=True))
+        self.assertEqual(claim.get_json()["tracks"][0]["audio_identity"], identity(self.output_root / m["recordings"][0]["path"]))
+
 
 if __name__ == "__main__":
     unittest.main()

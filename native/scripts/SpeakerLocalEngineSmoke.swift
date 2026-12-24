@@ -340,6 +340,33 @@ struct SpeakerLocalEngineSmoke {
         }
         precondition(tamperedInodeRejected, "mutated inode in .receipt must fail closed with .corrupt")
 
+        // Verify LoginKeychainSpeakerKeys.create and IsolatedFileSpeakerKeys.create NEVER overwrite existing keys.
+        var dupLoginBlocked = false
+        do {
+            _ = try loginKeys.create(domain: v1Scope.domain)
+        } catch SpeakerVaultError.conflict {
+            dupLoginBlocked = true
+        }
+        precondition(dupLoginBlocked, "LoginKeychainSpeakerKeys.create must throw .conflict on existing domain key")
+
+        let noOverwriteDir = realParent.appendingPathComponent("SpeakerVaultNoOverwrite", isDirectory: true)
+        try FileManager.default.createDirectory(at: noOverwriteDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let noOverwriteKeys = IsolatedFileSpeakerKeys(root: noOverwriteDir)
+        let dupDomain = UUID()
+        let firstIsoKey = try noOverwriteKeys.create(domain: dupDomain)
+        var dupIsoBlocked = false
+        do {
+            _ = try noOverwriteKeys.create(domain: dupDomain)
+        } catch SpeakerVaultError.conflict {
+            dupIsoBlocked = true
+        }
+        precondition(dupIsoBlocked, "IsolatedFileSpeakerKeys.create must throw .conflict on existing domain key")
+        let stillFirstIsoKey = try noOverwriteKeys.read(domain: dupDomain)
+        precondition(
+            stillFirstIsoKey.withUnsafeBytes({ Data($0) }) == firstIsoKey.withUnsafeBytes({ Data($0) }),
+            "existing isolated key bytes must remain unchanged after duplicate create"
+        )
+
         // Lock simulated login keychain and confirm fail-closed without prompting UI.
         precondition(SecKeychainLock(simLoginKC!) == errSecSuccess, "SecKeychainLock failed")
         var lockedFailed = false

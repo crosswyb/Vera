@@ -1273,6 +1273,15 @@ class Build70EvalFixesTest(unittest.TestCase):
         # Do not strip technical path prefixes such as /ai/ or /go/.
         self.assertEqual(_canonical_source_key({"url": "https://example.com/ai/docs"}), "url:example.com/ai/docs")
         self.assertEqual(_canonical_source_key({"url": "https://example.com/go/sdk"}), "url:example.com/go/sdk")
+        # Preserve document-identifying query parameters while stripping tracking/locale parameters.
+        self.assertNotEqual(
+            _canonical_source_key({"url": "https://example.com/document?id=1"}),
+            _canonical_source_key({"url": "https://example.com/document?id=2"}),
+        )
+        self.assertEqual(
+            _canonical_source_key({"url": "https://example.com/document?id=1&utm_source=feed&fbclid=xyz&hl=zh"}),
+            _canonical_source_key({"url": "https://example.com/document?id=1"}),
+        )
 
     def test_v16_recent_duplicate_merge_and_internal_eval_downgrade(self):
         self.assertTrue(is_internal_team_evaluation({

@@ -210,6 +210,96 @@ codesign --force --sign - --identifier com.zsjh.smoke.migrator "$tmp/foreign-mig
 "$tmp/foreign-writer" "$tmp/untrusted-v1"
 "$tmp/foreign-migrator" "$tmp/untrusted-v1"
 
+# 1c. SpeakerTemplateStore missing-.domain rollback & key-preservation probe (real production coordinator)
+cat "$root/Sources/DesktopHost/SpeakerLocalCoordinator.swift" > "$tmp/TemplateStoreProbe.swift"
+cat >> "$tmp/TemplateStoreProbe.swift" <<'EOF'
+
+@main
+struct TemplateStoreRollbackProbe {
+    static func main() async throws {
+        let dirPath = CommandLine.arguments[1]
+        let realC = Darwin.realpath(dirPath, nil)!
+        let baseDir = URL(fileURLWithPath: String(cString: realC), isDirectory: true)
+        free(realC)
+
+        let vaultRoot = baseDir.appendingPathComponent("vault", isDirectory: true)
+        let store = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: false)
+        let proj = "proj-synthetic-01"
+        let owner = "owner-synthetic-01"
+        let prof = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let sample = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        let gen = SpeakerModelManifest.productionEmbeddingGeneration
+        var vec = [Float](repeating: 0, count: 256)
+        for i in 0..<256 { vec[i] = Float((i % 13) + 1) / 13.0 }
+
+        // 1. Normal fresh creation + write + decrypt roundtrip
+        try await store.storeEmbedding(vec, projectID: proj, ownerID: owner, profileID: prof, sampleID: sample, version: 1, modelGeneration: gen)
+        let initialLoaded = await store.loadActiveTemplates(
+            projectID: proj, ownerID: owner,
+            activeSamples: [["profile_id": prof, "sample_id": sample, "physical_version": 1, "model_generation": gen.uuidString]]
+        )
+        precondition(initialLoaded.complete && initialLoaded.templates[prof]?.count == 1 && initialLoaded.templates[prof]?[0] == vec, "initial roundtrip failed")
+
+        // Locate the leaf directory, .domain receipt, and isolated key file
+        let entries = try FileManager.default.contentsOfDirectory(atPath: vaultRoot.path)
+        let keyFilesBefore = entries.filter { $0.hasPrefix(".isolated-vault-key.") }
+        precondition(keyFilesBefore.count == 1, "expected 1 isolated key file, got \(keyFilesBefore)")
+        let keyURL = vaultRoot.appendingPathComponent(keyFilesBefore[0])
+        let keyBytesBefore = try Data(contentsOf: keyURL)
+        let domainDirs = entries.filter { !$0.hasPrefix(".") }
+        precondition(domainDirs.count == 1, "expected 1 domain dir, got \(domainDirs)")
+        let leafURL = vaultRoot.appendingPathComponent(domainDirs[0], isDirectory: true)
+        let receiptURL = leafURL.appendingPathComponent(".domain")
+        let backupReceiptURL = baseDir.appendingPathComponent("saved.domain")
+
+        // 2. Remove .domain from non-empty domain, attempt version-2 enrollment -> MUST fail without deleting key!
+        try FileManager.default.moveItem(at: receiptURL, to: backupReceiptURL)
+        var failedOnMissingReceipt = false
+        do {
+            try await store.storeEmbedding(vec, projectID: proj, ownerID: owner, profileID: prof, sampleID: sample, version: 2, modelGeneration: gen)
+        } catch SpeakerVaultError.conflict {
+            failedOnMissingReceipt = true
+        }
+        precondition(failedOnMissingReceipt, "missing .domain on non-empty domain must fail with .conflict")
+        precondition(FileManager.default.fileExists(atPath: keyURL.path), "existing master key MUST NOT be deleted on failed enroll")
+        let keyBytesAfter = try Data(contentsOf: keyURL)
+        precondition(keyBytesAfter == keyBytesBefore, "existing master key bytes MUST stay unchanged")
+
+        // 3. Restore .domain -> original v1 ciphertext MUST decrypt identically!
+        try FileManager.default.moveItem(at: backupReceiptURL, to: receiptURL)
+        let restoredStore = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: false)
+        let restoredLoaded = await restoredStore.loadActiveTemplates(
+            projectID: proj, ownerID: owner,
+            activeSamples: [["profile_id": prof, "sample_id": sample, "physical_version": 1, "model_generation": gen.uuidString]]
+        )
+        precondition(restoredLoaded.complete && restoredLoaded.templates[prof]?.count == 1 && restoredLoaded.templates[prof]?[0] == vec, "original sample must decrypt after restoring .domain")
+
+        // 4. Empty half-created directory left behind by an aborted init still recovers cleanly for a brand-new project
+        let freshProj = "proj-synthetic-02"
+        let emptyRoot = baseDir.appendingPathComponent("vault-empty-retry", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let emptyStore = SpeakerTemplateStore(root: emptyRoot, useLoginKeychainUnlock: false)
+        try await emptyStore.storeEmbedding(vec, projectID: freshProj, ownerID: owner, profileID: prof, sampleID: sample, version: 1, modelGeneration: gen)
+        let loaded2 = await emptyStore.loadActiveTemplates(
+            projectID: freshProj, ownerID: owner,
+            activeSamples: [["profile_id": prof, "sample_id": sample, "physical_version": 1, "model_generation": gen.uuidString]]
+        )
+        precondition(loaded2.complete && loaded2.templates[prof]?.count == 1 && loaded2.templates[prof]?[0] == vec, "fresh vault create failed")
+
+        print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + fresh create PASS")
+    }
+}
+EOF
+mkdir -p "$tmp/rollback-probe"
+chmod 0700 "$tmp/rollback-probe"
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
+  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "$root/Sources/DesktopHost/SpeakerVault.swift" \
+  "$root/Sources/DesktopHost/SpeakerMatcher.swift" \
+  "$tmp/TemplateStoreProbe.swift" \
+  -o "$tmp/template-store-probe"
+"$tmp/template-store-probe" "$tmp/rollback-probe"
+
 model_cache="${1:-}"
 require_models="${2:-}"
 if [[ -z "$model_cache" ]]; then
