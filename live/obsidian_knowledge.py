@@ -1,0 +1,589 @@
+"""Derive bounded, evidenced knowledge candidates; never promote a note to independent fact."""
+
+from urllib.parse import urlsplit
+import json
+import time
+
+from live.obsidian_render import opaque
+from live.obsidian_vault import KNOW, scoped, tags
+from live.store import require, LiveError
+
+
+TYPES = {
+    "verification": "查证知识",
+    "method": "工作方法",
+    "definition": "概念",
+    "principle": "原则",
+}
+MODES = {"off", "confirm", "auto"}
+
+
+def safe_source(url):
+    if not isinstance(url, str):
+        return False
+    try:
+        u = urlsplit(url)
+        return (
+            u.scheme in {"http", "https"}
+            and bool(u.hostname)
+            and not u.username
+            and not u.password
+        )
+    except ValueError:
+        return False
+
+
+def derive(proj):
+    result = {}
+    for lst in proj.get("sections", {}).values():
+        for f in lst:
+            kind = f.get("kind")
+            if kind not in TYPES or not f.get("id") or f["id"] in result:
+                continue
+            refs = [
+                s
+                for s in f.get("source_refs", [])
+                if s.get("segment_id") and s.get("revision") and not s.get("disputed")
+            ]
+            fields = f.get("fields", {})
+            scope = (
+                fields.get("scope")
+                or (
+                    ("仅对应问题：" + fields["question"])
+                    if kind == "verification" and fields.get("question")
+                    else ""
+                )
+                or ""
+            )
+            title = f.get("topic") or fields.get("subject") or f.get("text", "")[:54]
+            reasons = []
+            if not refs:
+                reasons.append("缺少可定位原话")
+            if f.get("status") in ("proposed", "superseded", "cancelled", "disputed"):
+                reasons.append("尚未确定或已变更")
+            if not scope:
+                reasons.append("适用范围不明")
+            if kind == "method" and not (
+                fields.get("sequence") and fields.get("condition")
+            ):
+                reasons.append("步骤或前提不全")
+            if kind == "principle" and not (
+                fields.get("condition") or fields.get("exclusion")
+            ):
+                reasons.append("缺少适用约束")
+            urls = [
+                {
+                    "url": x["url"],
+                    "accessed_at": x.get("retrieved_at") or x.get("accessed_at"),
+                }
+                for x in (f.get("verified_sources") or f.get("external_sources") or [])
+                if isinstance(x, dict)
+                and safe_source(x.get("url"))
+                and (x.get("retrieved_at") or x.get("accessed_at"))
+            ]
+            if kind == "verification" and not urls:
+                reasons.append("缺少有日期的独立外部来源")
+            gist = f.get("text", "").strip()
+            if not gist:
+                reasons.append("缺少结论")
+            payload = {
+                "id": f["id"],
+                "type": kind,
+                "title": title,
+                "body": gist,
+                "scope": scope,
+                "limitation": fields.get("limitation"),
+                "reason": fields.get("reason") or "会上未说明。",
+                "steps": fields.get("sequence"),
+                "condition": fields.get("condition"),
+                "exclusion": fields.get("exclusion"),
+                "evidence_count": len(refs),
+                "eligible": not reasons,
+                "reason_label": "；".join(reasons),
+                "source_refs": refs,
+                "external_sources": urls,
+            }
+            payload["source_hash"] = opaque(payload)
+            result[f["id"]] = payload
+    return result
+
+
+def canonical(x):
+    import unicodedata
+
+    if isinstance(x, str):
+        return " ".join(unicodedata.normalize("NFKC", x).casefold().split())
+    if isinstance(x, dict):
+        return {k: canonical(v) for k, v in sorted(x.items())}
+    if isinstance(x, list):
+        return [canonical(v) for v in x]
+    return x
+
+
+def semantics(item):
+    # Source IDs, links, authors and lookalike titles are not knowledge equality.
+    return opaque(
+        item["type"],
+        *[
+            canonical(item.get(k))
+            for k in (
+                "title",
+                "body",
+                "reason",
+                "steps",
+                "condition",
+                "exclusion",
+                "limitation",
+            )
+        ],
+    )
+
+
+def group_id(vid, it, scope):
+    return opaque(
+        "kb-v1",
+        vid,
+        it["type"],
+        canonical(it["title"]),
+        canonical(scope),
+        semantics(it),
+    )
+
+
+class Knowledge:
+    def __init__(self, service):
+        self.service = service
+        self.store = service.store
+
+    def active(self, db, p, v, existing=None):
+        from live.obsidian_relations import accessible
+        from live.store import LiveError
+
+        if v["paused"] or not v["enabled"] or "knowledge" not in v["outputs"]:
+            return []
+        out = []
+        snapshots = {}
+        for r in existing if existing is not None else scoped(db, KNOW, p, v["id"]):
+            if (
+                r.get("state") != "accepted"
+                or v.get("knowledge_modes", {}).get(r["type"], "confirm") == "off"
+            ):
+                continue
+            mid = r["meeting_id"]
+            try:
+                meeting = accessible(self.service, db, p, mid, v)
+                if mid not in snapshots:
+                    proj = self.service._project_minutes(p, mid, v)
+                    snapshots[mid] = derive(proj) if proj.get("complete") else {}
+                f = snapshots[mid].get(r["fact_id"])
+                if not f or f["source_hash"] != r["source_hash"] or not f["eligible"]:
+                    continue
+            except LiveError:
+                continue
+            out.append((r, f, meeting["title"]))
+        return out
+
+    def groups(self, vid, active):
+        groups = {}
+        members = {}
+        references = {}
+        for r, f, title in active:
+            gid = group_id(vid, f, r["scope"])
+            mid = r["meeting_id"]
+            g = groups.setdefault(
+                gid,
+                {
+                    "id": gid,
+                    "title": r["topic"],
+                    "type": r["type"],
+                    "scope": r["scope"],
+                    "body": r["body"],
+                    "sources": [],
+                },
+            )
+            if (gid, mid) not in members:
+                members[gid, mid] = {
+                    "meeting_id": mid,
+                    "title": title,
+                    "id": r["id"],
+                    "count": 0,
+                }
+                g["sources"].append(members[gid, mid])
+            unique = references.setdefault((gid, mid), set())
+            unique.update((s["segment_id"], s["revision"]) for s in f["source_refs"])
+            members[gid, mid]["count"] = len(unique)
+        return list(groups.values())
+
+    def compare(self, p, v, mid, item, existing, active):
+        def display(x):
+            if isinstance(x, (tuple, list)):
+                return "\n".join(display(e) for e in x)
+            if x is None:
+                return ""
+            return (
+                x
+                if isinstance(x, str)
+                else json.dumps(x, ensure_ascii=False, sort_keys=True)
+            )
+
+        matching = next(
+            (
+                r
+                for r in existing
+                if r["meeting_id"] == mid
+                and r["fact_id"] == item["id"]
+                and r["source_hash"] == item["source_hash"]
+            ),
+            None,
+        )
+        actual_scope = (matching or {}).get("scope", item["scope"])
+        previous = []
+        for r, f, title in active:
+            if matching and r["id"] == matching["id"]:
+                continue
+            if r["type"] != item["type"] or canonical(r["topic"]) != canonical(
+                item["title"]
+            ):
+                continue
+            same_scope = canonical(r["scope"]) == canonical(actual_scope)
+            rel = (
+                "different_scope"
+                if not same_scope
+                else "same"
+                if semantics(f) == semantics(item)
+                else "conflict"
+            )
+            changes = []
+            for key in (
+                "scope",
+                "body",
+                "reason",
+                "steps",
+                "condition",
+                "exclusion",
+                "limitation",
+            ):
+                before = r["scope"] if key == "scope" else f.get(key)
+                after = actual_scope if key == "scope" else item.get(key)
+                if canonical(before) != canonical(after):
+                    changes.append(
+                        {"field": key, "old": display(before), "new": display(after)}
+                    )
+            previous.append(
+                {
+                    "differences": changes,
+                    "id": r["id"],
+                    "meeting_id": r["meeting_id"],
+                    "source_title": title,
+                    "title": r["topic"],
+                    "scope": r["scope"],
+                    "body": r["body"],
+                    "relation": rel,
+                }
+            )
+        # A revised stable fact can invalidate its old source snapshot. It is no
+        # longer available as evidence; do not re-display removed material.
+        # Its existence still prevents automatic replacement or double publishing.
+        if not matching:
+            active_ids = {r["id"] for r, _, _ in active}
+            for prior in existing:
+                if (
+                    prior["id"] in active_ids
+                    or prior["meeting_id"] != mid
+                    or prior["fact_id"] != item["id"]
+                    or prior.get("state") != "accepted"
+                ):
+                    continue
+                same = prior.get("meaning") == semantics(item)
+                previous.append(
+                    {
+                        "id": prior["id"],
+                        "meeting_id": mid,
+                        "source_title": "本场先前核对记录",
+                        "title": "旧证据已变化",
+                        "scope": "旧版未重新核实",
+                        "body": "不展示失效原文",
+                        "relation": "different_scope"
+                        if canonical(prior["scope"]) != canonical(actual_scope)
+                        else "same"
+                        if same
+                        else "conflict",
+                        "differences": [],
+                        "source_changed": True,
+                    }
+                )
+        previous.sort(key=lambda r: r["id"])
+        conflict = any(r["relation"] != "same" for r in previous)
+        return {
+            **item,
+            "scope": actual_scope,
+            "state": matching["state"]
+            if matching
+            else ("conflict" if conflict else "proposed"),
+            "previous": previous,
+            "decision_token": opaque(
+                v["id"],
+                v["epoch"],
+                mid,
+                item["source_hash"],
+                (matching or {}).get("state"),
+                previous,
+            ),
+            "mode": v.get("knowledge_modes", {}).get(item["type"], "confirm"),
+        }
+
+    def list(self, p, mid, vid):
+        from live.obsidian_relations import accessible
+
+        with self.store.read_transaction() as db:
+            v = self.service.grant(db, p, vid)
+            accessible(self.service, db, p, mid, v)
+            require(not v["paused"], "连接已暂停", 409)
+            current = self.service._project_minutes(p, mid, v)
+            existing = scoped(db, KNOW, p, vid)
+            active = self.active(db, p, v, existing)
+            return {
+                "items": [
+                    self.compare(p, v, mid, i, existing, active)
+                    for i in derive(current).values()
+                ],
+                "revision": current.get("revision"),
+                "groups": self.groups(vid, active),
+            }
+
+    def projection(self, p, mid, vid, rid, group):
+        with self.store.read_transaction() as db:
+            _, v = self.service._scope(db, p, mid, vid, "knowledge", False)
+            return self._projection(db, p, mid, v, rid, group)
+
+    def _projection(self, db, p, mid, v, rid, group):
+        srcs = [
+            (r, f, t)
+            for r, f, t in self.active(db, p, v)
+            if group_id(v["id"], f, r["scope"]) == group
+        ]
+        active = next(
+            ((r, f) for r, f, _ in srcs if r["id"] == rid and r["meeting_id"] == mid),
+            None,
+        )
+        require(active, "该会议证据、范围或授权已变化，知识未发布", 409)
+        srcs.sort(key=lambda a: a[0]["id"])
+        r, base = active
+        refs = []
+        urls = {}
+        mids = []
+        distinct = set()
+        for row, f, title in srcs:
+            src_mid = row["meeting_id"]
+            if src_mid not in mids:
+                mids.append(src_mid)
+            for ref in f["source_refs"]:
+                key = (src_mid, ref["segment_id"], ref["revision"])
+                if key not in distinct:
+                    distinct.add(key)
+                    refs.append({**ref, "source_mid": src_mid, "source_title": title})
+            for link in f["external_sources"]:
+                urls[(link["url"], link["accessed_at"])] = link
+        signature = opaque(
+            group, [(row["id"], f["source_hash"], row["scope"]) for row, f, _ in srcs]
+        )
+        return {
+            **base,
+            "scope": r["scope"],
+            "source_refs": refs,
+            "external_sources": list(urls.values()),
+            "source_hash": signature,
+            "source_mids": mids,
+        }
+
+    def assert_live(self, db, p, mid, v, note):
+        k = self._projection(db, p, mid, v, note["decision_id"], note["group_id"])
+        require(
+            k["source_hash"] == note["knowledge"]["source_hash"],
+            "知识来源刚发生变化，未写出",
+            409,
+        )
+
+    def decide(self, p, mid, vid, kid, value, *, automatic=False):
+        allowed = {
+            "action",
+            "expected_revision",
+            "decision_token",
+            "scope",
+            "target_ids",
+        }
+        require(
+            set(value) <= allowed
+            and set(value) >= {"action", "expected_revision"}
+            and type(value["expected_revision"]) is int
+            and value["action"]
+            in ("accept", "reject", "keep", "replace", "restrict", "parallel"),
+            "知识决策无效",
+            400,
+        )
+        action = value["action"]
+        requested = value.get("target_ids", [])
+        require(
+            isinstance(requested, list)
+            and len(requested) <= 100
+            and all(isinstance(x, str) for x in requested)
+            and len(set(requested)) == len(requested),
+            "请选择旧口径",
+            400,
+        )
+        with self.store.transaction() as db:
+            _, v = self.service._scope(db, p, mid, vid, "knowledge", automatic)
+            current = self.service._project_minutes(p, mid, v)
+            require(
+                current.get("complete")
+                and current["revision"] == value["expected_revision"],
+                "会议事实已变化，请重读",
+                409,
+            )
+            f = derive(current).get(kid)
+            require(f, "候选不存在", 404)
+            existing = scoped(db, KNOW, p, vid)
+            old = self.active(db, p, v, existing)
+            item = self.compare(p, v, mid, f, existing, old)
+            require(item["mode"] != "off", "这类知识已关闭", 403)
+            rid = opaque(vid, mid, kid, f["source_hash"])
+            previous = next((r for r in existing if r["id"] == rid), None)
+            retry = bool(
+                previous
+                and previous.get("decision") == action
+                and set(previous.get("target_ids", [])) == set(requested)
+                and (
+                    action != "restrict" or previous.get("scope") == value.get("scope")
+                )
+                and (
+                    not value.get("decision_token")
+                    or value["decision_token"]
+                    in (previous.get("review_token"), item["decision_token"])
+                )
+            )
+            if not retry:
+                require(
+                    not previous
+                    or value.get("decision_token") == item["decision_token"],
+                    "请重新读取当前决定和差异",
+                    409,
+                )
+                conflicts = {
+                    c["id"] for c in item["previous"] if c["relation"] != "same"
+                }
+                require(
+                    not value.get("decision_token")
+                    or value["decision_token"] == item["decision_token"],
+                    "核对后旧口径已变化，请重新比较",
+                    409,
+                )
+                if conflicts and action != "reject":
+                    require(
+                        value.get("decision_token") == item["decision_token"]
+                        and set(requested) == conflicts
+                        and action in ("keep", "replace", "restrict", "parallel"),
+                        "逐项确认现有口径及差异，不得直接替代",
+                        409,
+                    )
+                else:
+                    require(
+                        not requested and action not in ("keep", "replace"),
+                        "未确认当前比较对象",
+                        409,
+                    )
+                if automatic:
+                    require(
+                        item["mode"] == "auto"
+                        and not item["previous"]
+                        and item["state"] == "proposed"
+                        and action == "accept",
+                        "此建议需要人工确认",
+                        409,
+                    )
+                if action not in ("reject", "keep"):
+                    require(f["eligible"], "证据或范围不完整，不能发布", 409)
+                if action == "replace":
+                    require(
+                        all(
+                            r["relation"] == "conflict"
+                            for r in item["previous"]
+                            if r["id"] in requested
+                        ),
+                        "不同适用范围应并存，不能取代",
+                        409,
+                    )
+                scope = f["scope"]
+                if action == "restrict":
+                    chosen = value.get("scope")
+                    require(
+                        isinstance(chosen, str)
+                        and 0 < len(chosen.strip()) <= 160
+                        and not any(ord(x) < 32 for x in chosen)
+                        and canonical(chosen) != canonical(f["scope"])
+                        and all(
+                            canonical(chosen) != canonical(r["scope"])
+                            for r in item["previous"]
+                            if r["relation"] == "conflict"
+                        ),
+                        "请给出不同的具体适用范围",
+                        400,
+                    )
+                    scope = chosen.strip()
+                elif "scope" in value:
+                    raise LiveError("仅限定范围时可修改范围", 400)
+                if action == "replace":
+                    for oldrow in existing:
+                        if oldrow["id"] in requested:
+                            oldrow.update(state="superseded", superseded_by=rid)
+                            self.store._put(db, KNOW, oldrow["id"], oldrow)
+                if previous and previous.get("state") == "superseded":
+                    raise LiveError("旧条目已被替代，不得自动复活", 409)
+                state = (
+                    "kept"
+                    if action == "keep"
+                    else "rejected"
+                    if action == "reject"
+                    else "accepted"
+                )
+                rec = {
+                    **tags(p),
+                    "id": rid,
+                    "vault_id": vid,
+                    "meeting_id": mid,
+                    "source_hash": f["source_hash"],
+                    "meaning": semantics(f),
+                    "type": f["type"],
+                    "fact_id": kid,
+                    "scope": scope,
+                    "topic": f["title"],
+                    "body": f["body"],
+                    "decision": action,
+                    "state": state,
+                    "decided_at": time.time(),
+                    "review_token": item["decision_token"],
+                    "target_ids": sorted(requested),
+                }
+                self.store._put(db, KNOW, rid, rec)
+            else:
+                rec = previous
+        if rec["state"] != "accepted":
+            return {"id": kid, "state": rec["state"]}
+        group = group_id(vid, f, rec["scope"])
+        k = self.projection(p, mid, vid, rid, group)
+        prepared = {
+            **current,
+            "title": k["title"],
+            "knowledge": k,
+            "decision_id": rid,
+            "group_id": group,
+        }
+        output = self.service._export_one(
+            p, mid, vid, "knowledge", prepared, kid, "publish", automatic
+        )
+        output.pop("_seal", None)
+        return {
+            "state": "accepted",
+            "group_id": group,
+            "source_count": len(k["source_mids"]),
+            "artifact": output,
+        }

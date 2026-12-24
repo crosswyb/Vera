@@ -47,6 +47,7 @@ import { QuestionsPane, type QueueFilterKind } from './QuestionsPane'
 import { DossierPane } from './DossierPane'
 import { MeetingLearning } from './MeetingLearning'
 import { SummaryAction } from './SummaryAction'
+import { MinutesWorkspace,LivePersonalNotes } from './MinutesWorkspace'
 import { ClaimAuditPane } from './ClaimAuditPane'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
@@ -300,6 +301,7 @@ export interface MeetingViewProps {
   onOverrideSceneGate?: () => Promise<void>
   onRunClaimAudit?: (confirmReplace: boolean) => Promise<void>
   onClaimAuditItemAction?: (item: ClaimAuditItem, action: 'ack' | 'dismiss') => Promise<void>
+  onInspectMinuteSource?: (segmentId: string, revision?: number) => void
   onInspectAuditSource?: (segmentId: string) => void
   onRetryClaimAuditLoad?: () => void
   onNotify?: (message: string) => void
@@ -1720,7 +1722,7 @@ export function MeetingView(props: MeetingViewProps) {
                         </div>
                       )}
                     </div>
-                    {activeSummarySubTab === 'summary' && (
+                    {activeSummarySubTab === 'summary' && !(meeting.summary?.minutes_v2_revision && !snapshot.capabilities?.minutes_v2) && (
                       <div className="flex items-center gap-2">
                         {isOwner && (
                           <>
@@ -1792,6 +1794,11 @@ export function MeetingView(props: MeetingViewProps) {
                     />
                   ) : (
                     <>
+                      {snapshot.capabilities?.minutes_v2 && !isEnded && isOwner && props.localApi && !props.snapshotFailed && <LivePersonalNotes key={meeting.id} api={props.localApi} meetingId={meeting.id}/>}
+                      {(snapshot.capabilities?.minutes_v2 || (meeting.summary?.minutes_v2_revision??0)>0) && isEnded && isOwner && props.localApi && !props.snapshotFailed && (
+                        <MinutesWorkspace forceReadOnly={!snapshot.capabilities?.minutes_v2} key={meeting.id + ':' + props.authGeneration} api={props.localApi}
+                          meetingId={meeting.id} onLocate={props.onInspectMinuteSource??props.onLocateSegment} native={nativeAvailable}/>
+                      )}
                       {summary.message && (
                         <div className="rounded-xl border border-[var(--danger-line)] bg-[var(--danger-bg)] px-3.5 py-2.5 text-[12.5px] text-[var(--danger)]">
                           {summary.message}
@@ -1864,6 +1871,7 @@ export function MeetingView(props: MeetingViewProps) {
             })()
           ) : effectiveTab === 'questions' ? (
             <QuestionsPane
+              vaultApi={nativeAvailable && isOwner && !props.snapshotFailed && snapshot.capabilities?.minutes_v2 ? props.localApi:undefined}
               questions={currentQuestions}
               meetingId={meeting.id}
               evidenceContext={evidenceContext}
@@ -1925,6 +1933,7 @@ export function MeetingView(props: MeetingViewProps) {
         {layout === 'b' && (
           <div className="w-[26%] min-w-[296px] min-h-0 border-r border-[var(--line)]">
             <QuestionsPane
+              vaultApi={nativeAvailable && isOwner && !props.snapshotFailed && snapshot.capabilities?.minutes_v2 ? props.localApi:undefined}
               questions={currentQuestions}
               meetingId={meeting.id}
               evidenceContext={evidenceContext}

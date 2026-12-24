@@ -17,6 +17,10 @@ def has_local_material(value):
         return any(has_local_material(item) for item in value)
     if not isinstance(value, dict):
         return False
+    if ("vault_lineage" in value or "vault_id" in value or "vault_context" in value or
+            value.get("kind") in ("vault_passage", "vault_context", "vault_derived") or
+            value.get("evidence_kind") in ("vault_passage", "vault_context", "vault_derived")):
+        return True  # Only the isolated, freshly authorized vault sender can use these sources.
     if (value.get("kind") == "reference_doc" or value.get("evidence_kind") == "reference_doc"
             or value.get("anchor_kind") == "document"
             or str(value.get("doc_id", "")).startswith(("local-", "ref-"))

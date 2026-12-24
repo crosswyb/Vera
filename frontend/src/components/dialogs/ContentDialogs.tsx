@@ -594,6 +594,7 @@ export function TranscriptSourceDialog({
   onOpenChange,
   meetingId,
   segmentId,
+  expectedRevision,
   isOwner,
   nativeAvailable,
   api,
@@ -605,9 +606,10 @@ export function TranscriptSourceDialog({
   onOpenChange: (open: boolean) => void
   meetingId: string
   segmentId: string
+  expectedRevision?: number
   isOwner: boolean
   nativeAvailable: boolean
-  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
+  api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown; fresh?: boolean }) => Promise<T>
   onLocate: (segmentId: string) => void
   onCorrected: () => void
 }) {
@@ -631,8 +633,10 @@ export function TranscriptSourceDialog({
       try {
         const res = await api<TranscriptSourceDetail>(
           `/live/v2/meetings/${encodeURIComponent(meetingId)}/transcript/${encodeURIComponent(segmentId)}`,
+          ...(expectedRevision !== undefined ? [{ fresh:true }] : []),
         )
         if (!active) return
+        if (expectedRevision !== undefined && res.revision !== expectedRevision) { setStatus("原话已更正；当前版本与纪要所引版本不同，不能当作同一条依据。"); return }
         setDetail(res)
         setDraft(res.text || '')
       } catch (err) {
@@ -642,11 +646,11 @@ export function TranscriptSourceDialog({
       }
     })()
     return () => { active = false }
-  }, [open, meetingId, segmentId])
+  }, [open, meetingId, segmentId, expectedRevision, api])
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault()
-    if (!detail || !draft.trim() || busy) return
+    if (expectedRevision !== undefined || !isOwner || !detail || !draft.trim() || busy) return
     setBusy(true)
     setStatus('')
     try {
@@ -711,10 +715,10 @@ export function TranscriptSourceDialog({
             {status && <p role="status" className="text-[12.5px] text-[var(--body-ink)]">{status}</p>}
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-3 border-t border-[var(--line)]">
-              {nativeAvailable && !detail?.recording_id && detail?.audio_unavailable_reason && (
-                <span role="status" className="mr-auto text-xs text-[var(--muted)]">{detail.audio_unavailable_reason}</span>
+              {nativeAvailable && detail && (!detail.recording_id || detail.audio_unavailable_reason) && (
+                <span role="status" className="mr-auto text-xs text-[var(--muted)]">{detail.audio_unavailable_reason||'此条原话没有可核对的本机音轨，不能回听。'}</span>
               )}
-              {nativeAvailable && detail?.recording_id && (
+              {nativeAvailable && detail?.recording_id && !detail.audio_unavailable_reason && (
                 <button
                   type="button"
                   title={detail.playback_via === 'merged_audio' ? '从完整会议录音播放此片段' : undefined}
@@ -734,7 +738,9 @@ export function TranscriptSourceDialog({
               )}
               <button
                 type="button"
+                disabled={!detail}
                 onClick={() => {
+                  if(!detail)return
                   onOpenChange(false)
                   onLocate(segmentId)
                 }}
@@ -743,7 +749,7 @@ export function TranscriptSourceDialog({
                 <MapPin className="w-3.5 h-3.5" />
                 定位转写
               </button>
-              {isOwner && detail?.can_correct !== false && !editing && (
+              {isOwner && expectedRevision === undefined && detail && detail.can_correct !== false && !editing && (
                 <button
                   type="button"
                   onClick={() => setEditing(true)}

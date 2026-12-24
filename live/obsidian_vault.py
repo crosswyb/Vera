@@ -1,0 +1,1559 @@
+"""Owner-scoped, opt-in vault grants and immutable local artifacts. No cloud client."""
+
+from datetime import datetime, timezone
+import errno
+import json
+import os
+from pathlib import Path
+import secrets
+import time
+
+from live.obsidian_files import (
+    VaultFS,
+    components,
+    exclusive_move,
+    fingerprint,
+    frontmatter_all_scalars,
+    frontmatter_all_vera_ids,
+    frontmatter_vera_id,
+    safe_label,
+)
+from live.obsidian_render import (
+    LABELS,
+    REQUIRED,
+    TEMPLATES,
+    OUTPUT_NAMES,
+    opaque,
+    options,
+    render,
+    taskid,
+)
+from live.store import LiveError, require
+
+
+GRANT = "wb_obsidian_grant"
+ART = "wb_obsidian_artifact"
+REL = "wb_obsidian_binding"
+KNOW = "wb_obsidian_knowledge"
+EXCLUDE = "wb_obsidian_exclusion"
+PREVIEW = "wb_obsidian_preview"
+USE = ("ask", "understand", "verify", "organize")
+OUTPUTS = (
+    "minutes",
+    "personal",
+    "verification",
+    "note",
+    "knowledge",
+    "transcript",
+    "audio",
+)
+AUTO_OUTPUTS = ("minutes", "personal", "verification", "transcript", "note", "audio")
+
+
+def scoped(db, kind, principal, vault=None):
+    query = "SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
+    args = [kind, principal["project_id"], principal["id"]]
+    if vault is not None:
+        query += " AND json_extract(data,'$.vault_id')=?"
+        args.append(vault)
+    return [json.loads(row[0]) for row in db.execute(query, args)]
+
+
+def tags(principal):
+    return {"project_id": principal["project_id"], "owner": principal["id"]}
+
+
+def subset(values, allowed):
+    require(
+        isinstance(values, list)
+        and len(values) <= len(allowed)
+        and all(isinstance(v, str) and v in allowed for v in values)
+        and len(set(values)) == len(values),
+        "配置的类别或用途无效",
+        400,
+    )
+    return list(values)
+
+
+def directory_list(values):
+    require(isinstance(values, list) and len(values) <= 24, "请选择有效的目录列表", 400)
+    for value in values:
+        components(value)
+    return list(dict.fromkeys(values))
+
+
+def public(vault):
+    keys = (
+        "id",
+        "name",
+        "epoch",
+        "enabled",
+        "auto",
+        "outputs",
+        "template",
+        "folder",
+        "quotes",
+        "shared",
+        "read_folders",
+        "match_folders",
+        "purposes",
+        "template_sections",
+        "folders",
+        "paused",
+        "knowledge_modes",
+        "verified_vault_id",
+    )
+    return {
+        **{k: vault[k] for k in keys if k in vault},
+        "template_layout": vault.get("template_layout", {}),
+        "saved_templates": [
+            {"id": key, "name": t["name"]}
+            for key, t in vault.get("template_library", {}).items()
+        ],
+    }
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+class VaultService:
+    def __init__(self, wb, project_minutes):
+        self.wb, self.store, self.minutes = wb, wb.store, project_minutes
+        from live.obsidian_index import IndexPool
+        from live.obsidian_share import Shares
+
+        self.shares = Shares(self)
+        from live.obsidian_audio import AudioOutput
+
+        self.audio = AudioOutput(self)
+        self.indexes = IndexPool()
+        from live.obsidian_monitor import IndexMonitor
+
+        self.index_monitor = IndexMonitor(self)
+
+    def close(self):
+        self.index_monitor.close()
+        self.indexes.close()
+
+    def owner(self, db, principal):
+        from live.minutes_restore import check_current
+
+        check_current(self.store, db)
+        return self.store._acl(db, principal, principal["project_id"], {"owner"})
+
+    def grant(self, db, principal, vid):
+        self.owner(db, principal)
+        v = self.store._get(db, GRANT, vid)
+        require(
+            v["owner"] == principal["id"]
+            and v["project_id"] == principal["project_id"],
+            "库不存在",
+            404,
+        )
+        return v
+
+    def list(self, principal):
+        with self.store.read_transaction() as db:
+            self.owner(db, principal)
+            return {
+                "vaults": [public(v) for v in scoped(db, GRANT, principal)],
+                "templates": options(),
+            }
+
+    def select(self, principal, root, *, reconnect=None):
+        result = self._select(principal, root, reconnect)
+        if reconnect is not None:
+            self.indexes.drop(result["id"])
+            self.shares.forget(result["id"])
+            self.index_monitor.refresh_registrations()
+        return result
+
+    def _select(self, principal, root, reconnect):
+        require(
+            isinstance(root, str) and len(root) <= 4096 and "\x00" not in root,
+            "库位置无效",
+            400,
+        )
+        p = Path(root)
+        require(
+            p.is_absolute()
+            and p != Path.home()
+            and not any(s.startswith(".") for s in p.parts)
+            and p != Path("/")
+            and len(p.parts) >= 3,
+            "请选择独立库，不得选系统或隐藏目录",
+            400,
+        )
+        with self.store.transaction() as db:
+            self.owner(db, principal)
+            storage = self.store._get(db, "wb_storage", "default")
+            excluded = [
+                self.store.path.parent,
+                storage["default_output_root"],
+                storage["output_root"],
+            ]
+            excluded.extend(
+                m["output_root"]
+                for m in self.store._all(db, "wb_meeting")
+                if m.get("output_root")
+            )
+            for e in excluded:
+                q = Path(e).resolve()
+                require(
+                    not (p.is_relative_to(q) or q.is_relative_to(p)),
+                    "库不能与 Vera 状态或会议归档重叠",
+                    400,
+                )
+            identity = VaultFS.identify(p)
+            matches = [v for v in scoped(db, GRANT, principal) if v["root"] == str(p)]
+            require(len(matches) <= 1, "此位置已有多条库授权，请先核对并断开重复项", 409)
+            if matches:
+                v = matches[0]
+                old = v["identity"]
+                require(
+                    old[1] == identity[1] and (len(old) == 2 or old[2:] == identity[2:]),
+                    "所选目录或磁盘与原库不符，请核对位置。原库授权已保留。",
+                    409,
+                )
+                if old[0] == identity[0]:
+                    require(reconnect is None, "重连确认已失效，请重新选择", 409)
+                    if old != identity:
+                        v["identity"] = identity
+                        self.store._put(db, GRANT, v["id"], v)
+                    return public(v)
+                # Bind native confirmation to both the selected directory and the
+                # exact permissions it would restore. Do not read notes before it.
+                token = opaque("reconnect", v["id"], v["epoch"], old, identity)
+                if reconnect is None:
+                    return {"reconnect": token}
+                require(reconnect == token, "重连确认已失效，请重新选择", 409)
+                self._reconnect(db, principal, v, identity)
+                return public(v)
+            require(reconnect is None, "原库授权已断开，请重新选择", 409)
+            v = {
+                **tags(principal),
+                "id": secrets.token_hex(16),
+                "writer": secrets.token_hex(12),
+                "root": str(p),
+                "identity": identity,
+                "name": p.name,
+                "epoch": 1,
+                "enabled": False,
+                "auto": False,
+                "paused": False,
+                "shared": False,
+                "outputs": [],
+                "folder": "Vera",
+                "folders": {},
+                "template": "project",
+                "template_sections": [],
+                "quotes": False,
+                "read_folders": [],
+                "match_folders": [],
+                "purposes": [],
+                "auto_since": None,
+                "knowledge_modes": {
+                    k: "confirm"
+                    for k in ("verification", "definition", "principle", "method")
+                },
+            }
+            self.store._put(db, GRANT, v["id"], v)
+            return public(v)
+
+    def _reconnect(self, db, principal, v, identity):
+        old = v["identity"]
+        fs = VaultFS(v["root"], identity)
+        # A legacy grant has no volume UUID. The same path and inode alone
+        # cannot establish continuity across volumes. Require a saved export.
+        verified = len(old) > 2
+        for record in scoped(db, ART, principal, v["id"]):
+            key = record.get("file_id")
+            if record["state"] != "written" or not key or key[0] != old[0]:
+                continue
+            try:
+                current = fs.entity_identity(record["path"])[:2]
+                if current[1] != key[1]:
+                    continue
+                if not verified and record["kind"] != "audio":
+                    data, _ = fs.read(record["path"], expected=current)
+                    verified = fingerprint(data) == record["hash"]
+            except (LiveError, OSError):
+                continue
+            record["file_id"] = current
+            self.store._put(db, ART, record["id"], record)
+        require(
+            verified,
+            "旧授权缺少磁盘标识，无法核对原库导出页。请恢复原页后重试，或断开后重新授权。",
+            409,
+        )
+        for binding in scoped(db, REL, principal, v["id"]):
+            key = binding.get("identity")
+            if not key or key[0] != old[0]:
+                continue
+            try:
+                current = fs.entity_identity(binding["path"])
+            except (LiveError, OSError):
+                continue
+            obj = binding.get("object_key")
+            if current[1] != key[1] or (obj and obj[1:] != current[1:]):
+                continue
+            binding["identity"] = current[:2]
+            if obj:
+                binding["object_key"] = current
+            self.store._put(db, REL, binding["id"], binding)
+        require(VaultFS.identify(v["root"]) == identity, "库位置有变化，请重新选择", 409)
+        v["identity"] = identity
+        v["epoch"] += 1
+        self.store._put(db, GRANT, v["id"], v)
+
+    def configure(self, principal, vid, value, *, disconnect=False):
+        result = self._configure(principal, vid, value, disconnect=disconnect)
+        self.indexes.drop(vid)
+        self.shares.forget(vid)
+        self.index_monitor.refresh_registrations()
+        return result
+
+    def _configure(self, principal, vid, value, *, disconnect=False):
+        allowed = {
+            "expected_epoch",
+            "enabled",
+            "auto",
+            "paused",
+            "shared",
+            "outputs",
+            "folder",
+            "folders",
+            "template",
+            "quotes",
+            "match_folders",
+            "read_folders",
+            "purposes",
+            "ack_local_visibility",
+            "template_sections",
+            "knowledge_modes",
+            "template_layout",
+        }
+        require(
+            isinstance(value, dict) and not value.keys() - allowed,
+            "库配置字段无效",
+            400,
+        )
+        with self.store.transaction() as db:
+            v = self.grant(db, principal, vid)
+            require(
+                type(value.get("expected_epoch")) is int
+                and value.get("expected_epoch") == v["epoch"],
+                "设置已变，请刷新后重试",
+                409,
+            )
+            if disconnect:
+                from live.obsidian_suppression import archive_on_disconnect
+
+                # Preserve legacy vault salt and opaque exported origin hashes
+                # so disconnect -> delete_meeting -> reconnect cannot resurrect content.
+                archive_on_disconnect(db, v)
+                # Keep files on disk and remove the private connection/locators and derived grants.
+                # Retain owner-scoped wb_obsidian_suppression tombstones so reconnecting
+                # the same vault cannot resurrect deleted meeting content.
+                for k in (
+                    ART,
+                    REL,
+                    KNOW,
+                    EXCLUDE,
+                    PREVIEW,
+                    "wb_obsidian_counter",
+                ):
+                    db.execute(
+                        "DELETE FROM records WHERE kind=? AND json_extract(data,'$.vault_id')=?",
+                        (k, vid),
+                    )
+                db.execute("DELETE FROM records WHERE kind=? AND id=?", (GRANT, vid))
+                return {
+                    "disconnected": True,
+                    "message": "已断开，库内现有文件与第三方副本不受影响。",
+                }
+            old = dict(v)
+            for key in ("enabled", "auto", "paused", "shared", "quotes"):
+                if key in value:
+                    require(type(value[key]) is bool, "开关格式无效", 400)
+                    v[key] = value[key]
+            if value.get("enabled") is False:
+                v["auto"] = False
+            if "outputs" in value:
+                v["outputs"] = subset(value["outputs"], OUTPUTS)
+            if "purposes" in value:
+                v["purposes"] = subset(value["purposes"], USE)
+            if "folder" in value:
+                components(value["folder"])
+                v["folder"] = value["folder"]
+            if "folders" in value:
+                require(
+                    isinstance(value["folders"], dict)
+                    and not value["folders"].keys() - set(OUTPUTS),
+                    "类别目录无效",
+                    400,
+                )
+                for s in value["folders"].values():
+                    components(s)
+                v["folders"] = dict(value["folders"])
+            if "knowledge_modes" in value:
+                modes = value["knowledge_modes"]
+                require(
+                    isinstance(modes, dict)
+                    and set(modes)
+                    <= {"verification", "method", "definition", "principle"}
+                    and all(
+                        isinstance(m, str) and m in ("off", "confirm", "auto")
+                        for m in modes.values()
+                    ),
+                    "知识授权无效",
+                    400,
+                )
+                v["knowledge_modes"] = {**v.get("knowledge_modes", {}), **modes}
+            if "template" in value:
+                require(
+                    isinstance(value["template"], str)
+                    and value["template"] in TEMPLATES,
+                    "模板不存在",
+                    400,
+                )
+                v["template"] = value["template"]
+                v["template_sections"] = []
+            if "template_layout" in value:
+                from live.obsidian_templates import layout
+
+                v["template_layout"] = layout(value["template_layout"])
+            if "template_sections" in value:
+                order = subset(value["template_sections"], LABELS)
+                require(
+                    not order or set(REQUIRED).issubset(order), "不能删除必需分区", 400
+                )
+                v["template_sections"] = order
+            fs = VaultFS(v["root"], v["identity"])
+            for which in ("match_folders", "read_folders"):
+                if which in value:
+                    v[which] = directory_list(value[which])
+                    for rel in v[which]:
+                        with fs.folder(rel):
+                            pass
+            changed = {k for k in v if old.get(k) != v[k]}
+            if not changed:
+                return public(v)
+            if v["enabled"] and changed & {
+                "enabled",
+                "auto",
+                "outputs",
+                "quotes",
+                "folder",
+                "folders",
+                "shared",
+                "knowledge_modes",
+            }:
+                require(
+                    value.get("ack_local_visibility") is True,
+                    "请先确认目标与库内可见性（第三方可能同步）",
+                    400,
+                )
+            if v["auto"]:
+                require(
+                    v["enabled"] and bool(v["outputs"]) and not v["shared"],
+                    "共享库未验证多设备写入，仅支持手动发布；自动写需启用指定输出。",
+                    409,
+                )
+            if not old["auto"] and v["auto"]:
+                v["auto_since"] = time.time()
+            if "match_folders" in changed:
+                db.execute(
+                    "DELETE FROM records WHERE kind=? AND json_extract(data,'$.vault_id')=?",
+                    (REL, vid),
+                )
+            v["epoch"] += 1
+            self.store._put(db, GRANT, vid, v)
+            return public(v)
+
+    def after_minutes(self, principal, mid):
+        with self.store.read_transaction() as db:
+            self.owner(db, principal)
+            m = self.wb._meeting(db, principal, mid)
+            vs = [
+                v
+                for v in scoped(db, GRANT, principal)
+                if v["auto"]
+                and v["enabled"]
+                and not v["paused"]
+                and not v["shared"]
+                and v["auto_since"] is not None
+                and m["created_at"] >= v["auto_since"]
+            ]
+        results = []
+        for v in vs:
+            try:
+                kinds = [k for k in AUTO_OUTPUTS if k in v["outputs"]]
+                if kinds:
+                    results.append(
+                        self.export(
+                            principal,
+                            mid,
+                            {"vault_id": v["id"], "mode": "publish", "kinds": kinds},
+                            automatic=True,
+                        )
+                    )
+                if (
+                    "knowledge" in v["outputs"]
+                    and "auto" in v.get("knowledge_modes", {}).values()
+                ):
+                    from live.obsidian_knowledge import Knowledge
+
+                    engine = Knowledge(self)
+                    view = engine.list(principal, mid, v["id"])
+                    for it in view["items"]:
+                        if (
+                            it["mode"] == "auto"
+                            and it["eligible"]
+                            and it["state"] == "proposed"
+                            and not it["previous"]
+                        ):
+                            results.append(
+                                engine.decide(
+                                    principal,
+                                    mid,
+                                    v["id"],
+                                    it["id"],
+                                    {
+                                        "action": "accept",
+                                        "expected_revision": view["revision"],
+                                        "decision_token": it["decision_token"],
+                                    },
+                                    automatic=True,
+                                )
+                            )
+            except (LiveError, OSError):
+                results.append({"state": "blocked", "vault_id": v["id"]})
+        return results
+
+    @staticmethod
+    def forget_meeting(db, mid, project_id):
+        from live.obsidian_retry import KIND as RETRY
+        from live.obsidian_suppression import preserve
+
+        preserve(db, mid, project_id)
+        for kind in (ART, KNOW, REL, EXCLUDE, PREVIEW, RETRY):
+            db.execute(
+                "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? "
+                "AND json_extract(data,'$.meeting_id')=?",
+                (kind, project_id, mid),
+            )
+        db.execute(
+            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.source_mid')=?",
+            (REL, project_id, mid),
+        )
+        # Invalidate composite receipts containing this origin, without writing to the user vault.
+        # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
+        db.execute(
+            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND EXISTS "
+            "(SELECT 1 FROM json_each(records.data,'$.knowledge_sources') WHERE value=?)",
+            (ART, project_id, mid),
+        )
+        # No reading, changing or deleting the user's vault files here.
+
+    def exclude(self, principal, mid, vid, value):
+        with self.store.transaction() as db:
+            self.wb._meeting(db, principal, mid)
+            v = self.grant(db, principal, vid)
+            require(type(value) is bool, "请明确是否排除此场", 400)
+            previous = db.execute(
+                "SELECT data FROM records WHERE kind=? AND id=?",
+                (EXCLUDE, opaque(vid, mid)),
+            ).fetchone()
+            if bool(previous and json.loads(previous[0]).get("excluded")) != value:
+                v["epoch"] += 1
+                self.store._put(db, GRANT, vid, v)
+            self.store._put(
+                db,
+                EXCLUDE,
+                opaque(vid, mid),
+                {
+                    **tags(principal),
+                    "vault_id": vid,
+                    "meeting_id": mid,
+                    "excluded": value,
+                },
+            )
+        self.indexes.drop(vid)
+        self.shares.forget(vid)
+        self.index_monitor.refresh_registrations()
+        return {"excluded": value}
+
+    def _scope(self, db, principal, mid, vid, kind, automatic):
+        m = self.wb._meeting(db, principal, mid)
+        v = self.grant(db, principal, vid)
+        require(
+            m["state"] == "ended"
+            and v["enabled"]
+            and not v["paused"]
+            and kind in v["outputs"],
+            "未结束、已暂停或尚未授权这类输出",
+            403,
+        )
+        row = db.execute(
+            "SELECT data FROM records WHERE kind=? AND id=?",
+            (EXCLUDE, opaque(vid, mid)),
+        ).fetchone()
+        require(not row or not json.loads(row[0])["excluded"], "本场已排除", 403)
+        if automatic:
+            require(
+                v["auto"]
+                and not v["shared"]
+                and v["auto_since"] is not None
+                and m["created_at"] >= v["auto_since"],
+                "本场不在自动写入范围内",
+                403,
+            )
+        return m, v
+
+    def _special(self, p, mid, kind, item=None):
+        with self.store.read_transaction() as db:
+            m = self.wb._meeting(db, p, mid)
+            self.owner(db, p)
+            if kind == "transcript":
+                from live.meeting_archive import final_segments, transcript_fingerprint
+
+                rows = final_segments(self.wb, db, m, include_disputed=True)
+                require(bool(rows), "没有可导出的定稿原话", 409)
+                return {
+                    "complete": True,
+                    "title": m["title"],
+                    "transcript": rows,
+                    "revision": int(transcript_fingerprint(rows)[:13], 16),
+                    "sections": {},
+                }
+            if kind == "note":
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_note'"
+                ).fetchone():
+                    return [] if item is None else None
+                allnotes = db.execute(
+                    "SELECT id,rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? ORDER BY id",
+                    (p["project_id"], mid, p["id"]),
+                ).fetchall()
+                if item is None:
+                    return [
+                        r[0]
+                        for r in allnotes
+                        if json.loads(r[2]).get("text", "").strip()
+                    ]
+                for nid, revision, raw in allnotes:
+                    d = json.loads(raw)
+                    if nid == item and d.get("text", "").strip():
+                        return {
+                            "complete": True,
+                            "title": m["title"],
+                            "body": d["text"],
+                            "offset_ms": d.get("offset_ms"),
+                            "sections": {},
+                            "revision": revision,
+                        }
+                raise LiveError("手记不存在或没有内容", 404)
+        raise LiveError("不支持的内容类别", 400)
+
+    def _project_minutes(self, principal, mid, v=None):
+        if v and v.get("shared"):
+            try:
+                return self.minutes(principal, mid, include_local_speakers=False)
+            except TypeError:
+                pass
+        return self.minutes(principal, mid)
+
+    def _current(self, p, mid, kind, item, v=None):
+        return (
+            self._special(p, mid, kind, item)
+            if kind in ("note", "transcript")
+            else self._project_minutes(p, mid, v)
+        )
+
+    def after_note(self, p, mid):
+        with self.store.read_transaction() as db:
+            self.owner(db, p)
+            m = self.wb._meeting(db, p, mid)
+            vs = [
+                v
+                for v in scoped(db, GRANT, p)
+                if "note" in v["outputs"]
+                and v["auto"]
+                and v["enabled"]
+                and not v["paused"]
+                and not v["shared"]
+                and v["auto_since"] is not None
+                and m["created_at"] >= v["auto_since"]
+            ]
+        for v in vs:
+            try:
+                self.export(
+                    p,
+                    mid,
+                    {"vault_id": v["id"], "mode": "publish", "kinds": ["note"]},
+                    automatic=True,
+                )
+            except (LiveError, OSError):
+                pass
+
+    def export_request(self, p, mid, value):
+        require(isinstance(value, dict), "操作参数无效", 400)
+        req = {k: v for k, v in value.items() if k != "receipt"}
+        vid = req.get("vault_id")
+        mode = req.get("mode")
+        if mode == "preview":
+            now = timestamp()
+            result = self.export(p, mid, req, clock=now)
+            frozen = result.pop("_frozen")
+            with self.store.transaction() as db:
+                self.grant(db, p, vid)
+                rid = secrets.token_hex(20)
+                db.execute(
+                    "DELETE FROM records WHERE kind=? AND json_extract(data,'$.until')<=?",
+                    (PREVIEW, time.time()),
+                )
+                self.store._put(
+                    db,
+                    PREVIEW,
+                    rid,
+                    {
+                        **tags(p),
+                        "meeting_id": mid,
+                        "vault_id": vid,
+                        "epoch": result.pop("_epoch"),
+                        "kinds": req.get("kinds"),
+                        "frozen": frozen,
+                        "clock": now,
+                        "until": time.time() + 300,
+                        "id": rid,
+                    },
+                )
+            result.update(receipt=rid)
+            return result
+        require(
+            mode == "publish"
+            and isinstance(value.get("receipt"), str)
+            and bool(value["receipt"]),
+            "请先预览并确认同一组内容",
+            409,
+        )
+        with self.store.read_transaction() as db:
+            grant = self.grant(db, p, vid)
+            prev = self.store._get(db, PREVIEW, value["receipt"])
+            require(
+                (
+                    prev["owner"],
+                    prev["project_id"],
+                    prev["meeting_id"],
+                    prev["vault_id"],
+                    prev["epoch"],
+                    prev["kinds"],
+                )
+                == (
+                    p["id"],
+                    p["project_id"],
+                    mid,
+                    vid,
+                    grant["epoch"],
+                    req.get("kinds"),
+                )
+                and time.time() < prev["until"],
+                "预览已过期或授权范围已改变",
+                409,
+            )
+        check = self.export(p, mid, {**req, "mode": "preview"}, clock=prev["clock"])
+        require(
+            check["_frozen"] == prev["frozen"], "内容或文件范围已改变，请重新预览", 409
+        )
+        return self.export(
+            p,
+            mid,
+            req,
+            clock=prev["clock"],
+            required=prev["frozen"],
+            epoch=prev["epoch"],
+        )
+
+    def export(
+        self,
+        principal,
+        mid,
+        value,
+        automatic=False,
+        *,
+        clock=None,
+        required=None,
+        epoch=None,
+    ):
+        require(
+            isinstance(value, dict)
+            and not value.keys() - {"vault_id", "mode", "kinds"},
+            "导出请求无效",
+            400,
+        )
+        vid, mode = value.get("vault_id"), value.get("mode")
+        require(
+            isinstance(vid, str) and mode in ("preview", "publish"),
+            "请选择库及操作",
+            400,
+        )
+        with self.store.read_transaction() as db:
+            self.wb._meeting(db, principal, mid)
+            v = self.grant(db, principal, vid)
+        kinds = subset(
+            value.get("kinds", [k for k in AUTO_OUTPUTS if k in v["outputs"]]),
+            AUTO_OUTPUTS,
+        )
+        require(bool(kinds), "未选择导出类别", 400)
+        # A saved private note or finalized transcript needs no model output. Resolve only selected classes.
+        projection = None
+        if set(kinds) - {"note", "transcript", "audio"}:
+            projection = self._project_minutes(principal, mid, v)
+            require(
+                projection.get("complete") is True
+                and type(projection.get("revision")) is int,
+                "本场会后事实未生成或不完整，没有写出文件",
+                409,
+            )
+        from live import obsidian_retry as retry
+
+        def deferred(kind,item):
+            return automatic and mode=="publish" and retry.pending(self,principal,mid,vid,kind,item,v["epoch"])
+
+        def defer_if_busy(kind,item,exc):
+            if automatic and mode=="publish":
+                retry.schedule(self,principal,mid,vid,kind,item,v["epoch"],exc)
+
+        def finished(kind,item):
+            if mode=="publish" and retry.pending(self,principal,mid,vid,kind,item,v["epoch"]):
+                retry.clear(self,principal,mid,vid,kind,item,v["epoch"])
+        items = []
+        frozen = {}
+        temporary_anchors = {}
+        for kind in [k for k in AUTO_OUTPUTS if k in kinds]:
+            try:
+                with self.store.read_transaction() as db:
+                    self._scope(db, principal, mid, vid, kind, automatic)
+            except (LiveError, OSError) as exc:
+                if automatic and mode == "publish":
+                    message = str(exc) if isinstance(exc, LiveError) else "授权范围不可用"
+                    items.append({"kind": kind, "state": "blocked", "message": message})
+                    continue
+                raise
+            if kind == "audio":
+                tracks = self.audio.tracks(principal, mid)
+                if required is not None:
+                    actual_audio_keys = {"audio:" + t for t in tracks}
+                    expected_audio_keys = {k for k in required if k.startswith("audio:")}
+                    require(
+                        actual_audio_keys == expected_audio_keys,
+                        "内容或文件范围已改变，请重新预览",
+                        409,
+                    )
+                if not tracks:
+                    items.append(
+                        {
+                            "kind": "audio",
+                            "state": "empty",
+                            "message": "本场没有可核对的原音轨。",
+                        }
+                    )
+                for track in tracks:
+                    key = "audio:" + track
+                    if required is not None:
+                        require(key in required, "内容或文件范围已改变，请重新预览", 409)
+                        expected_audio_seal = required[key]
+                    else:
+                        expected_audio_seal = None
+                    if deferred(kind,track):
+                        items.append({"kind":kind,"state":"blocked","message":"此轨在等待有界重试或人工核对。"})
+                        continue
+                    try:
+                        one = self.audio.write(
+                            principal,
+                            mid,
+                            vid,
+                            track,
+                            mode,
+                            automatic,
+                            expected_audio_seal,
+                        )
+                        frozen[key] = one.pop("_seal")
+                        finished(kind,track)
+                    except (LiveError, OSError) as exc:
+                        defer_if_busy(kind,track,exc)
+                        message = (
+                            str(exc)
+                            if isinstance(exc, LiveError)
+                            else "音轨位置或磁盘不可用，未确认写入"
+                        )
+                        one = {"kind": "audio", "state": "blocked", "message": message}
+                        frozen[key] = opaque("blocked", message)
+                    items.append(one)
+                continue
+            ids = self._special(principal, mid, "note") if kind == "note" else [None]
+            if kind == "note" and not ids:
+                items.append(
+                    {
+                        "kind": kind,
+                        "state": "empty",
+                        "message": "本场没有已保存的本人手记。",
+                    }
+                )
+            if kind == "verification":
+                ids = [
+                    str(f["id"])
+                    for f in projection.get("sections", {}).get("verification", [])
+                    if f.get("id")
+                ]
+                if not ids:
+                    items.append(
+                        {
+                            "kind": kind,
+                            "state": "empty",
+                            "message": "本场没有可发布的问题查证。",
+                        }
+                    )
+            if required is not None:
+                actual_kind_keys = {kind + ":" + str(it or "") for it in ids}
+                expected_kind_keys = {k for k in required if k.startswith(kind + ":")}
+                require(
+                    actual_kind_keys == expected_kind_keys,
+                    "内容或文件范围已改变，请重新预览",
+                    409,
+                )
+            for item in ids:
+                doc = (
+                    self._special(principal, mid, kind, item)
+                    if kind in ("note", "transcript")
+                    else projection
+                )
+                key = kind + ":" + str(item or "")
+                if required is not None:
+                    require(key in required, "内容或文件范围已改变，请重新预览", 409)
+                    expected_seal = required[key]
+                else:
+                    expected_seal = None
+                if deferred(kind,item):
+                    items.append({"kind":kind,"state":"blocked","message":"此文件在等待有界重试或人工核对。"})
+                    continue
+                try:
+                    one = self._export_one(
+                        principal,
+                        mid,
+                        vid,
+                        kind,
+                        doc,
+                        item,
+                        mode,
+                        automatic,
+                        clock_override=clock,
+                        overlay=temporary_anchors if mode == "preview" else None,
+                        expected=expected_seal,
+                        expected_epoch=epoch,
+                    )
+                except (LiveError, OSError) as exc:
+                    defer_if_busy(kind,item,exc)
+                    if automatic and mode == "publish":
+                        message = str(exc) if isinstance(exc, LiveError) else "文件未核验"
+                        items.append({"kind": kind, "state": "blocked", "message": message})
+                        frozen[key] = opaque("blocked", message)
+                        continue
+                    if required is None or not items:
+                        raise
+                    items.append(
+                        {
+                            "kind": kind,
+                            "state": "blocked",
+                            "message": str(exc)
+                            if isinstance(exc, LiveError)
+                            else "文件未核验",
+                        }
+                    )
+                    return {
+                        "items": items,
+                        "complete": False,
+                        "local_only": True,
+                        "message": "部分文件已处理，其余未完成，请重新预览。",
+                    }
+                finished(kind,item)
+                frozen[key] = one.pop("_seal")
+                items.append(one)
+        out = {
+            "items": items,
+            "local_only": True,
+            "complete": all(x["state"] != "blocked" for x in items),
+        }
+        if required is not None and out["complete"]:
+            require(
+                set(frozen.keys()) == set(required.keys()),
+                "内容或文件范围已改变，请重新预览",
+                409,
+            )
+        if mode == "preview":
+            out.update(_frozen=frozen, _epoch=v["epoch"])
+        return out
+
+    def _file_state(self, v, receipt):
+        fs = VaultFS(v["root"], v["identity"])
+        try:
+            content, identity = fs.read(receipt["path"], expected=None)
+        except FileNotFoundError as exc:
+            raise LiveError("旧文件已移走或删除；本次不会重建，请先重连", 409) from exc
+        if identity == receipt["file_id"]:
+            return fingerprint(content) != receipt["hash"], content
+        # Tolerate normal in-place atomic saves (write tmp + rename) on Markdown
+        # notes when the file remains a regular single-link file owned by the user
+        # in the same vault and its YAML frontmatter unambiguously matches vera_id.
+        # Stranger replacements, audio files, or duplicate vera_id copies still block.
+        require(receipt.get("kind") != "audio", "库文件标识变更，请手动重连", 409)
+        header_id = frontmatter_vera_id(content)
+        header_series_vals = frontmatter_all_scalars(
+            content, "vera_series", allow_unclosed=False
+        )
+        require(
+            header_id == receipt["id"]
+            and (
+                len(header_series_vals) == 0
+                or (
+                    len(header_series_vals) == 1
+                    and (
+                        not receipt.get("series")
+                        or header_series_vals[0] == receipt["series"]
+                    )
+                )
+            ),
+            "库文件标识变更，请手动重连",
+            409,
+        )
+        parts = components(receipt["path"])
+        parent_rel = "/".join(parts[:-1]) or None
+        category_root = v.get("folders", {}).get(receipt.get("kind"), v.get("folder"))
+        scan_roots = []
+        for root in (category_root, parent_rel, *(v.get("match_folders") or ())):
+            if root and root not in scan_roots:
+                scan_roots.append(root)
+        # Walk every authorized root (export folder + subfolders + match_folders) so
+        # a duplicate vera_id copy placed in a subfolder cannot bypass detection.
+        existing_roots = []
+        for root in scan_roots:
+            try:
+                with fs.folder(root):
+                    existing_roots.append(root)
+            except (OSError, LiveError):
+                continue
+        for other_path in fs.walk_md(existing_roots):
+            if other_path == receipt["path"]:
+                continue
+            try:
+                hdr = fs.read_header(other_path)
+            except (OSError, LiveError):
+                continue
+            require(
+                receipt["id"] not in frontmatter_all_vera_ids(hdr),
+                "检测到重复页标识，请先清理副本后手动重连",
+                409,
+            )
+        return True, content
+
+    def _export_one(
+        self,
+        p,
+        mid,
+        vid,
+        kind,
+        note,
+        item,
+        mode,
+        automatic,
+        *,
+        clock_override=None,
+        overlay=None,
+        expected=None,
+        expected_epoch=None,
+    ):
+        operation = (
+            self.store.transaction if mode == "publish" else self.store.read_transaction
+        )
+        series = (
+            opaque(vid, "knowledge", note["group_id"])
+            if kind == "knowledge" and "group_id" in note
+            else opaque(vid, mid, kind, item)
+        )
+        with operation() as db:
+            m, v = self._scope(db, p, mid, vid, kind, automatic)
+            require(
+                expected_epoch is None or expected_epoch == v["epoch"],
+                "库配置已改变，请重新预览",
+                409,
+            )
+            if not v.get("enabled"):
+                raise LiveError("写入未授权", 403)
+            current = self._current(p, mid, kind, item, v)
+            require(
+                current.get("revision") == note.get("revision")
+                and current.get("complete") is True,
+                "会议投影已变，请重新预览",
+                409,
+            )
+            rows = [
+                r
+                for r in scoped(db, ART, p, vid)
+                if r["meeting_id"] == mid
+                or (kind == "knowledge" and r["series"] == series)
+            ]
+            same = sorted(
+                (r for r in rows if r["series"] == series), key=lambda r: r["rev"]
+            )
+            latest = next((r for r in reversed(same) if r["state"] == "written"), None)
+            pending = next(
+                (r for r in reversed(same) if r["state"] in ("intent", "blocked")), None
+            )
+            edited = False
+            if latest and kind == "knowledge" and "group_id" in note:
+                from live.obsidian_relations import accessible
+
+                try:
+                    for origin in set(
+                        latest.get("knowledge_sources", [latest["meeting_id"]])
+                    ):
+                        accessible(self, db, p, origin, v)
+                except LiveError:
+                    latest = None
+            if latest:
+                edited, _ = self._file_state(v, latest)
+            wanted = {
+                taskid(vid, mid, str(fid))
+                for entries in (note.get("sections") or {}).values()
+                for row in entries
+                if isinstance(row, dict)
+                for fid in (row.get("id"), row.get("task_anchor_fid"))
+                if fid
+            }
+            anchors = {}
+            for old in rows:
+                if old["state"] != "written" or not wanted.intersection(
+                    old.get("anchors", {})
+                ):
+                    continue
+                allowed = old["kind"] in v["outputs"] and old["meeting_id"] == mid
+                try:
+                    old_bytes = self._file_state(v, old)[1] if allowed else b""
+                except (OSError, LiveError):
+                    old_bytes = b""
+                lines = old_bytes.splitlines()
+                for tid, target in old.get("anchors", {}).items():
+                    if tid in wanted:
+                        suffix = b" ^" + tid.encode()
+                        # A checkbox may have been completed in the vault. Its unique block is
+                        # sufficient. Never infer meeting completion or recreate a missing block.
+                        usable = (
+                            sum(1 for line in lines if line.rstrip().endswith(suffix))
+                            == 1
+                        )
+                        anchors[tid] = {**target, "missing": not usable}
+            if overlay is not None:
+                anchors.update(overlay)
+            rev = latest["rev"] + 1 if latest else 1
+            if kind == "knowledge" and "group_id" in note:
+                floor = db.execute(
+                    "SELECT data FROM records WHERE kind='wb_obsidian_counter' AND id=?",
+                    (series,),
+                ).fetchone()
+                rev = (
+                    pending["rev"]
+                    if pending
+                    else max(rev, (json.loads(floor[0])["last"] + 1) if floor else 1)
+                )
+            # If a pending same-series intent exists, never skip its revision or automatically create another file.
+            if pending:
+                require(
+                    pending["state"] == "intent",
+                    "上次发布未确认，需要核对后再继续",
+                    409,
+                )
+                require(
+                    pending["rev"] == rev
+                    and pending["epoch"] == v["epoch"]
+                    and pending["source_revision"] == note["revision"],
+                    "有未确认的旧发布；不会向新目标补写",
+                    409,
+                )
+            path_prefix = v["folders"].get(kind, v["folder"])
+            clock = pending["clock"] if pending else (clock_override or timestamp())
+            day = (
+                datetime.fromtimestamp(m["created_at"]).astimezone().date().isoformat()
+            )
+            style = v.get("template_layout", {})
+            date_style = style.get("date_style", "iso")
+            stamp = (
+                day
+                if date_style == "iso"
+                else day[:4] + "年" + day[5:7] + "月" + day[8:] + "日"
+                if date_style == "cn"
+                else ""
+            )
+            prefix = style.get("title_prefix", "")
+            name = " ".join(
+                x
+                for x in (
+                    stamp,
+                    safe_label(prefix + " " + note["title"]),
+                    OUTPUT_NAMES[kind],
+                    series[:9],
+                    "r" + str(rev) + ".md",
+                )
+                if x
+            )
+            path = path_prefix + "/" + name
+            from live.obsidian_relations import projected
+
+            bindings = projected(self, db, p, mid, v)
+            # Hash the semantic payload independently of timestamps, rev, previous file or anchor ownership.
+            secs = note.get("sections") or {}
+            targetsecs = (
+                {
+                    "verification": [
+                        i
+                        for i in secs.get("verification", [])
+                        if str(i.get("id")) == item
+                    ]
+                }
+                if kind == "verification"
+                else {
+                    k: rows_
+                    for k, rows_ in secs.items()
+                    if kind == "personal" or k != "personal"
+                }
+            )
+            if kind == "note":
+                targetsecs = [note["body"], note.get("offset_ms")]
+            if kind == "transcript":
+                targetsecs = note["revision"]
+            if kind == "knowledge":
+                if "group_id" in note:
+                    from live.obsidian_knowledge import Knowledge
+
+                    Knowledge(self).assert_live(db, p, mid, v, note)
+                targetsecs = note["knowledge"]["source_hash"]
+                require(
+                    self.store._get(db, KNOW, note["decision_id"])["state"]
+                    == "accepted",
+                    "未获知识发布许可",
+                    403,
+                )
+            semantic = fingerprint(
+                json.dumps(
+                    [
+                        note["title"],
+                        targetsecs,
+                        kind,
+                        bindings,
+                        v["quotes"],
+                        v["template"],
+                        v["template_sections"],
+                        v.get("template_layout", {}),
+                        path_prefix,
+                    ],
+                    ensure_ascii=False,
+                    sort_keys=True,
+                    default=str,
+                ).encode()
+            )
+            if latest and not pending and latest["semantic"] == semantic:
+                seal = opaque(
+                    "unchanged", latest["id"], semantic, latest["hash"], edited
+                )
+                require(
+                    expected is None or expected == seal, "原页已变化，请重新预览", 409
+                )
+                return {
+                    "_seal": seal,
+                    "kind": kind,
+                    "state": "unchanged",
+                    "id": latest["id"],
+                    "path": latest["path"],
+                    "rev": latest["rev"],
+                    "edited": edited,
+                }
+            content, newanchors, links = render(
+                note,
+                mid=mid,
+                vault=v,
+                series=series,
+                rev=rev,
+                kind=kind,
+                source=note["revision"],
+                path=path,
+                clock=clock,
+                previous=latest["path"] if latest else None,
+                edited=edited,
+                task_anchors=anchors,
+                allow_new_tasks=kind in ("minutes", "personal"),
+                sections_order=v["template_sections"],
+                only_fact=item,
+                bindings=bindings,
+            )
+            data = content.encode()
+            seal = opaque(
+                "publish",
+                v["epoch"],
+                note["revision"],
+                path,
+                fingerprint(data),
+                semantic,
+            )
+            require(
+                expected is None or seal == expected,
+                "导出字节或目标已变化，请重新预览",
+                409,
+            )
+            if mode == "preview":
+                if overlay is not None:
+                    overlay.update(newanchors)
+                return {
+                    "_seal": seal,
+                    "kind": kind,
+                    "state": "preview",
+                    "path": path,
+                    "content": content,
+                    "rev": rev,
+                    "bytes": len(data),
+                }
+            rec = pending or {
+                **tags(p),
+                "id": opaque(series, rev),
+                "meeting_id": mid,
+                "vault_id": vid,
+                "series": series,
+                "kind": kind,
+                "epoch": v["epoch"],
+                "clock": clock,
+                "rev": rev,
+                "state": "intent",
+                "source_revision": note["revision"],
+                "path": path,
+                "hash": fingerprint(data),
+                "semantic": semantic,
+                "anchors": newanchors,
+                "sources": links,
+                "meeting_token": opaque(vid, mid, "meeting"),
+                "stage": ".vera-" + secrets.token_hex(12) + ".tmp",
+            }
+            require(
+                rec["hash"] == fingerprint(data) and rec["path"] == path,
+                "待发布文件已改变，需先处理旧记录",
+                409,
+            )
+            if not pending and newanchors:
+                from live import obsidian_retry as retry
+
+                conflicting = [
+                    other
+                    for other in scoped(db, ART, p, vid)
+                    if other["id"] != rec["id"]
+                    and other["meeting_id"] == mid
+                    and (
+                        other["state"] in ("written", "intent")
+                        or other.get("phase") == "publishing"
+                    )
+                    and set(other.get("anchors", {})).intersection(newanchors)
+                ]
+                if conflicting:
+                    if automatic and mode == "publish" and any(
+                        other["state"] == "intent"
+                        and db.execute(
+                            "SELECT 1 FROM records WHERE kind=? AND id=?",
+                            (
+                                retry.KIND,
+                                retry.identity(
+                                    p, mid, vid, other["kind"], None, v["epoch"]
+                                ),
+                            ),
+                        ).fetchone()
+                        is not None
+                        for other in conflicting
+                    ):
+                        raise OSError(
+                            errno.EAGAIN, "waiting for primary task anchor retry"
+                        )
+                    raise LiveError("另一文件已预约同一任务，需核对首次位置", 409)
+            if not pending:
+                if kind == "knowledge" and "group_id" in note:
+                    rec.update(
+                        knowledge_sources=note["knowledge"]["source_mids"],
+                        knowledge_group=note["group_id"],
+                    )
+                    self.store._put(
+                        db,
+                        "wb_obsidian_counter",
+                        series,
+                        {**tags(p), "vault_id": vid, "last": rev},
+                    )
+                self.store._put(db, ART, rec["id"], rec)
+
+        # Persist an empty stage's identity BEFORE any private bytes are written to it.
+        # The same ACL + generation is revalidated under a write transaction at every handoff.
+        def owned(db):
+            _, v = self._scope(db, p, mid, vid, kind, automatic)
+            require(
+                projected(self, db, p, mid, v) == bindings,
+                "实体或历史页授权已变化，停止写出并重新预览",
+                409,
+            )
+            r = self.store._get(db, ART, rec["id"])
+            current = self._current(p, mid, kind, item, v)
+            require(
+                v["epoch"] == r["epoch"]
+                and current.get("complete") is True
+                and r["source_revision"] == current.get("revision"),
+                "授权或来源已变化，停止写入",
+                409,
+            )
+            if kind == "knowledge":
+                if "group_id" in note:
+                    from live.obsidian_knowledge import Knowledge
+
+                    Knowledge(self).assert_live(db, p, mid, v, note)
+                require(
+                    self.store._get(db, KNOW, note["decision_id"])["state"]
+                    == "accepted",
+                    "知识发布授权已变更",
+                    403,
+                )
+            return r, VaultFS(v["root"], v["identity"])
+
+        def saved(r):
+            return {
+                "_seal": seal,
+                "kind": kind,
+                "state": "unchanged",
+                "id": r["id"],
+                "path": r["path"],
+                "rev": r["rev"],
+                "local_only": True,
+            }
+
+        with self.store.transaction() as db:
+            r, fs = owned(db)
+            if r["state"] == "written":
+                self._file_state(v, r)
+                return saved(r)
+            if r.get("phase", "reserved") == "reserved":
+                with fs.folder(path_prefix, create=True) as fd:
+                    fs.same_folder(path_prefix, fd)
+                    try:
+                        r["stage_id"] = fs.allocate_stage(fd, r["stage"])
+                    except FileExistsError as exc:
+                        raise LiveError(
+                            "有未确认的暂存文件，不读取也不覆盖，请人工核对", 409
+                        ) from exc
+                r["phase"] = "allocated"
+                self.store._put(db, ART, r["id"], r)
+        with self.store.transaction() as db:
+            r, fs = owned(db)
+            if r["state"] == "written":
+                return saved(r)
+            if r["phase"] == "allocated":
+                with fs.folder(path_prefix) as fd:
+                    fs.fill_stage(fd, r["stage"], r["stage_id"], data)
+                    fs.same_folder(path_prefix, fd)
+                r["phase"] = "prepared"
+                self.store._put(db, ART, r["id"], r)
+        this_call_will_publish = False
+        with self.store.transaction() as db:
+            r, fs = owned(db)
+            if r["state"] == "written":
+                return saved(r)
+            if r["phase"] == "prepared":
+                # Include prior durable publication intents, not only confirmed receipts.
+                existing = {
+                    a
+                    for other in scoped(db, ART, p, vid)
+                    if other["id"] != r["id"]
+                    and other["meeting_id"] == mid
+                    and (
+                        other["state"] == "written"
+                        or other.get("phase") == "publishing"
+                    )
+                    for a in other.get("anchors", {})
+                }
+                require(
+                    not existing.intersection(r["anchors"]),
+                    "另一文件已预约同一任务，需核对首次位置",
+                    409,
+                )
+                r["phase"] = "publishing"
+                self.store._put(db, ART, r["id"], r)
+                this_call_will_publish = True
+        with self.store.transaction() as db:
+            r, fs = owned(db)
+            if r["state"] == "written":
+                return saved(r)
+            require(r["phase"] == "publishing", "发布状态需要人工核对", 409)
+            with fs.folder(path_prefix) as fd:
+                try:
+                    destination = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    destination = None
+                if destination is None:
+                    try:
+                        st = os.stat(r["stage"], dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError as exc:
+                        raise LiveError(
+                            "发布结果未知或原页已移走，请手动核对；没有补写", 409
+                        ) from exc
+                    require(
+                        [st.st_dev, st.st_ino] == r["stage_id"] and st.st_nlink == 1,
+                        "暂存标识改变，未发布",
+                        409,
+                    )
+                    # After a restart, resume only from the journalled file with its exact prepared bytes.
+                    if not this_call_will_publish:
+                        require(st.st_size == len(data), "暂存不完整，未补写", 409)
+                        fs.fill_stage(fd, r["stage"], r["stage_id"], data)
+                    fs.same_folder(path_prefix, fd)
+                    try:
+                        exclusive_move(fd, r["stage"], name)
+                    except FileExistsError as exc:
+                        raise LiveError("同名文件已存在，不会打开或覆盖", 409) from exc
+                    os.fsync(fd)
+                elif [destination.st_dev, destination.st_ino] != r["stage_id"]:
+                    raise LiveError("同名文件已存在，不会打开或覆盖", 409)
+            try:
+                found, ident = fs.read(path, expected=r["stage_id"])
+            except FileNotFoundError as exc:
+                raise LiveError(
+                    "发布结果未知或原页已移走，请手动核对；没有补写", 409
+                ) from exc
+            require(
+                fingerprint(found) == r["hash"],
+                "未核实唯一且同文的原页，不能补回执",
+                409,
+            )
+            from live.obsidian_query import body_lines
+
+            from live.obsidian_suppression import line_hashes as denied_hashes
+
+            r.update(
+                state="written",
+                phase="verified",
+                file_id=ident,
+                verified_at=timestamp(),
+                line_hashes=sorted(
+                    {h for _, line in body_lines(found) for h in denied_hashes(line)}
+                ),
+            )
+            self.store._put(db, ART, r["id"], r)
+        return {
+            "_seal": seal,
+            "kind": kind,
+            "state": "written",
+            "id": r["id"],
+            "path": r["path"],
+            "rev": r["rev"],
+            "bytes": len(data),
+            "local_only": True,
+        }

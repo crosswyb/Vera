@@ -624,6 +624,24 @@ class TextModel:
     def call(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
              before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None,
              on_response=None, audit=False):
+        # The public entry rejects private material before calling any optional
+        # cost hook or overridable transport implementation.
+        if has_local_material(content):
+            raise ValueError("本机资料不可用于模型请求")
+        from live.minutes_budget import ACTIVE, before_send_retry
+        kwargs=dict(conversation_id=conversation_id,progress=progress,detection=detection,routing=routing,
+                    before_request=before_request,before_dispatch=before_dispatch,realtime=realtime,observe_dispatch=observe_dispatch,
+                    memory_phase=memory_phase,on_response=on_response,audit=audit)
+        if ACTIVE.get() is None:
+            return self._call_once(system,content,**kwargs)
+        # Waiting outside both model-slot pools preserves real-time priority.
+        return before_send_retry(lambda:self._call_once(system,content,**kwargs))
+
+    def _call_once(self, system, content, *, conversation_id=None, progress=None, detection=False, routing=False,
+             before_request=None, before_dispatch=None, realtime=False, observe_dispatch=None, memory_phase=None,
+             on_response=None, audit=False):
+        from live.minutes_budget import ACTIVE, local_preflight
+        preflight=local_preflight if ACTIVE.get() is not None else lambda fn,*args:fn(*args)
         if has_local_material(content):
             raise ValueError("本机资料不可用于模型请求")
         endpoint = self.config.base_url
@@ -631,7 +649,7 @@ class TextModel:
             progress("model_queued", {})
         with (nullcontext() if realtime else BACKGROUND_MODEL_SLOTS), MODEL_SLOTS:
             if before_request:
-                before_request()
+                preflight(before_request)
             is_summary = system.startswith(SUMMARY_ROLE)
             payload = self.config.payload(system, content, summary=is_summary,
                                           detection=detection, routing=routing, memory_phase=memory_phase,
@@ -646,13 +664,15 @@ class TextModel:
                     payload["stream"] = True
             elif (is_summary or audit) and not routing:
                 payload["stream"] = True
-            reservation = self.budget.reserve()
+            reservation = preflight(self.budget.reserve)
             if progress:
                 try:
                     progress("model_request", {"timeout_seconds": timeout, "request_id": reservation})
                 except Exception:
                     self.budget.release_unused(reservation)
                     raise
+            from live.minutes_budget import ACTIVE as minutes_meter
+            meter, cost_ticket = minutes_meter.get(), None
             response_received, size = False, 0
             with self.sessions.acquire() as session:
                 endpoint += "/chat/completions"
@@ -663,12 +683,19 @@ class TextModel:
                         prepared = session.prepare_request(requests.Request("POST", endpoint, headers=headers, json=payload))
                         # Linearize disclosure after encoding and queueing, at
                         # handoff to the HTTP adapter. No lock spans network I/O.
-                        before_dispatch()
+                        if meter:
+                            cost_ticket = preflight(meter.reserve,self.config, payload)
+                        preflight(before_dispatch)
                         if observe_dispatch:
                             observe_dispatch(len(prepared.body))
                     except Exception:
                         self.budget.release_unused(reservation)
+                        if cost_ticket: meter.unused(cost_ticket)
                         raise
+                if meter and not cost_ticket:
+                    # V2 never sends outside its exact pre-dispatch permission gate.
+                    self.budget.release_unused(reservation)
+                    raise LiveError("纪要缺少发送前核对，未发送",409)
                 try:
                     response = (session.send(prepared, **transport) if prepared is not None else
                                 session.post(endpoint, headers=headers, json=payload, **transport))
@@ -734,6 +761,7 @@ class TextModel:
             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
                                           routing=routing, memory_phase=memory_phase, audit=audit)
             self.budget.record(reservation, {**usage, **usage_meta})
+            if cost_ticket: meter.settle(cost_ticket,usage)
             try:
                 choice = result["choices"][0]
                 answer = choice["message"]["content"]
@@ -1359,6 +1387,13 @@ class TextModel:
         )
 
     def summarize(self, work):
+        if work.get("minutes_v2_requested"):
+            from live.minutes_pipeline import generate
+            def structured(system, content, contract, validate, **kwargs):
+                return self._structured(SUMMARY_ROLE + system, content, contract, validate, **kwargs)
+            from live.minutes_budget import use as use_minutes_meter
+            with use_minutes_meter(work.get("minutes_cost_guard")):
+                return generate(structured, work)
         guard = work.get("before_request")
         on_phase = work.get("on_phase")
         callbacks = {"before_request": guard, "before_dispatch": work.get("before_dispatch", guard)}
@@ -1610,6 +1645,8 @@ class WorkbenchRuntime:
 
             maintain_reference_index_at_startup(self.wb.store.path, self.lock)
         self.wb.recover()
+        from live.obsidian_retry import start_if_enabled
+        self._local_vault_worker=start_if_enabled(self)
         self.thread = threading.Thread(target=self._run, daemon=True, name="wb-runtime")
         self.thread.start()
         return self
@@ -1619,6 +1656,8 @@ class WorkbenchRuntime:
         self.wake_event.set()
         if self.thread:
             self.thread.join(timeout=2)
+        if local_worker:=getattr(self,"_local_vault_worker",None):
+            local_worker.join(timeout=2)
         self.wb.recover(publish=False)
         self.research_pool.shutdown(wait=False, cancel_futures=True)
         self.coordinator_pool.shutdown(wait=False, cancel_futures=True)
@@ -2343,14 +2382,28 @@ class WorkbenchRuntime:
             # not prove that this request or an earlier batch was never processed.
             # Without a resumable checkpoint, only an owner may start a new run.
             authorize()
+            if work.get("minutes_v2_requested"):
+                from live.minutes_service import page_callbacks
+                guarded.update(page_callbacks(self.wb, actor, work))
+                from live.minutes_budget import Meter
+                guarded["minutes_cost_guard"] = Meter(self.wb, actor, work)
             result = service.summarize(guarded)
             if not self.stop_event.is_set():
                 with self.wb.provider_settings.lock:
                     self._check_meeting_client(service, work)
-                    self.wb.finish_summary(actor, work, result=result)
+                    minutes_owner = self.wb.finish_summary(actor, work, result=result)
+                if work.get("minutes_v2_requested") and minutes_owner:
+                    from live.minutes_service import notify_vault
+                    notify_vault(self.wb, minutes_owner, work["meeting"]["id"], "after_minutes")
         except Exception as exc:
             code = "outcome_unknown" if isinstance(exc, OutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = describe_failure(exc, "summarizing")
+            from live.minutes_pipeline import IncompleteSlice
+            if isinstance(exc,IncompleteSlice):
+                details.update(code="minutes_incomplete_slice",message=str(exc),phase=exc.phase,first_span=exc.spans[0],last_span=exc.spans[-1])
+            if isinstance(exc, LiveError) and exc.details.get("code") == "minutes_cost_paused":
+                code = "budget_exhausted"
+                details.update(code="minutes_cost_paused",message=str(exc))
             if isinstance(exc, LiveError) and exc.details.get("code") == "summary_reference_changed":
                 code = "context_changed"
                 details.update(code="summary_reference_changed", message=str(exc))

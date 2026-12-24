@@ -7,6 +7,7 @@ import { AudioSettingsTab, MAX_CUSTOM_HOTWORDS, parseCustomHotwordInput } from '
 import { AiSettingsTab } from './AiSettingsTab'
 import { MemorySettingsTab } from './MemorySettingsTab'
 import { OutputSettingsTab } from './OutputSettingsTab'
+import { VaultSettings } from './VaultSettings'
 import { FeishuSettingsTab } from './FeishuSettingsTab'
 import { GeneralSettingsTab } from './GeneralSettingsTab'
 import { SpeakerLocalSettingsTab } from './SpeakerLocalSettingsTab'
@@ -27,6 +28,7 @@ export interface SettingsViewProps {
   speakerCleanup?: {scope:number; current:()=>boolean}
   speakerLocalAvailable?: boolean
   speakerLocalEnabled?: boolean
+  minutesV2Enabled?: boolean
   onSpeakerLocalSettingsChanged?: () => void
   activeTab: SettingsTabKey
   isOwner: boolean
@@ -312,6 +314,7 @@ export function SettingsView(props: SettingsViewProps) {
 
         {activeTab === 'output' && isOwner && <OutputSettingsTab api={api} isOwner={isOwner} />}
 
+        {activeTab === 'output' && isOwner && nativeAvailable && (props.minutesV2Enabled === true || settings?.capabilities?.minutes_v2 === true) && <VaultSettings api={api}/>}
         {activeTab === 'feishu' && isOwner && (
           <FeishuSettingsTab api={api} onSettingsSaved={props.onFeishuSettingsSaved} />
         )}

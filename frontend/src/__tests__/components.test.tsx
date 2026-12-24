@@ -2715,6 +2715,14 @@ describe('MemorySettingsTab in-place entry editing', () => {
 })
 
 describe('本机片段回放', () => {
+  it('从纪要到有版本的原话只读；过期引用和缺失音轨都不播放',async()=>{
+    const api=vi.fn().mockResolvedValueOnce({text:'第一条',revision:1,recording_id:'r-1',can_correct:true}).mockResolvedValueOnce({text:'已变化',revision:2,recording_id:'r-2'}).mockResolvedValueOnce({text:'第三条',revision:1,recording_id:'r-3',audio_unavailable_reason:'原轨尚未封存。'})
+    const props={open:true,onOpenChange:vi.fn(),meetingId:'m',expectedRevision:1,isOwner:true,nativeAvailable:true,api,onLocate:vi.fn(),onCorrected:vi.fn()}
+    const screenView=render(<TranscriptSourceDialog {...props} segmentId="s1"/>);expect(await screen.findByRole('button',{name:'听这一段'})).toBeTruthy()
+    expect(screen.queryByRole('button',{name:'更正原话'})).toBeNull();expect(api).toHaveBeenCalledWith('/live/v2/meetings/m/transcript/s1',{fresh:true})
+    screenView.rerender(<TranscriptSourceDialog {...props} segmentId="s2"/>);await screen.findByText(/原话已更正/);expect(screen.queryByRole('button',{name:'听这一段'})).toBeNull()
+    screenView.rerender(<TranscriptSourceDialog {...props} segmentId="s3"/>);await screen.findByText('原轨尚未封存。');expect(screen.queryByRole('button',{name:'听这一段'})).toBeNull()
+  })
   it('仅为可定位的合轨显示播放按钮，切换后显示缺失原因', async () => {
     const api = vi.fn().mockResolvedValueOnce({
       text: '甲', revision: 1, recording_id: 'merged', playback_via: 'merged_audio',

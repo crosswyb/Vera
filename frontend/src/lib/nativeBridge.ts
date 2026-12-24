@@ -52,6 +52,8 @@ export type NativeAction =
   | 'syncLiveSpeakerSession'
   | 'saveMarkdown'
   | 'openConfiguration'
+  | 'chooseObsidianVault'
+  | 'openObsidianArtifact'
   | 'chooseOutputDirectory'
   | 'openOutput'
   | 'openMeetingAudio'
@@ -59,6 +61,8 @@ export type NativeAction =
 export interface NativeCommandPayload {
   action: NativeAction
   meetingId?: string
+  vaultId?: string
+  blockId?: string
   fileId?: string
   audioSource?: AudioSourceKind
   themePreference?: ThemePreference
@@ -115,7 +119,9 @@ export function isNativeAvailable(): boolean {
 }
 
 export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
-  const allowed = payload.action === 'playTranscriptSource' ? PLAY_SOURCE_KEYS
+  const allowed = payload.action === 'chooseObsidianVault' ? new Set(['action'])
+    : payload.action === 'openObsidianArtifact' ? new Set(['action', 'vaultId', 'fileId', 'blockId'])
+    : payload.action === 'playTranscriptSource'  ? PLAY_SOURCE_KEYS
     : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS
       : payload.action === 'saveMarkdown' ? SAVE_MARKDOWN_KEYS
         : payload.action === 'syncLiveSpeakerSession' ? SYNC_SPEAKER_KEYS : STANDARD_KEYS

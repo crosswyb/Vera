@@ -814,6 +814,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             remove_materials(db, mid)
             self.memory_preferences.forget_meeting(db, mid, m["project_id"])
             self.business_memory.forget_meeting(db, mid, m["project_id"])
+            from live.minutes_service import forget as forget_minutes
+            forget_minutes(db, mid, m["project_id"])
+            from live.obsidian_vault import VaultService
+            VaultService.forget_meeting(db, mid, m["project_id"])
             if ask := getattr(self, "meeting_ask", None):
                 ask.purge_meeting(db, mid, m["project_id"])
             db.execute("DELETE FROM records WHERE kind='wb_history_grant' AND json_extract(data,'$.meeting_id')=?", (mid,))
@@ -1769,6 +1773,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     return m
                 m["permissions"]["model_granted_at"] = previous.get("model_granted_at", previous.get("updated_at"))
             if changed or (previous.get("model") and not value.model):
+                if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_page'").fetchone():
+                    db.execute("DELETE FROM wb_minutes_page WHERE project=? AND mid=?",(m["project_id"],mid))
                 self._stop_pending_summary(db, m)
                 self._stop_pending_claim_audit(db, m)
             if changed:

@@ -631,6 +631,12 @@ export function App() {
   const [permissionTarget, setPermissionTarget] = useState<string | null>(null)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
   const [switchPendingId, setSwitchPendingId] = useState<string | null>(null)
+  const [switchPendingVaultSource, setSwitchPendingVaultSource] = useState<{
+    meetingId: string
+    meetingTab: MeetingTabKey
+    segmentId?: string
+    expectedRevision?: number
+  } | null>(null)
   const [renameTarget, setRenameTarget] = useState<MeetingRecord | null>(null)
   const [deleteTarget, setDeleteTarget] = useState<MeetingRecord | null>(null)
   const [meetingInfoOpen, setMeetingInfoOpen] = useState(false)
@@ -644,6 +650,7 @@ export function App() {
     open: boolean
     meetingId: string
     segmentId: string
+    expectedRevision?: number
   }>({ open: false, meetingId: '', segmentId: '' })
   const [questionDialogState, setQuestionDialogState] = useState<{
     open: boolean
@@ -716,6 +723,31 @@ export function App() {
   const pendingResumeRef = useRef<{ meetingId: string; requestedAt: number } | null>(null)
 
   const { nativeState } = useNativeState({
+    onVaultRoute: (mid, sid, rev) => {
+      if (!nativeAvailable || !isOwner) return
+      const targetTab: MeetingTabKey = sid ? 'transcript' : 'summary'
+      setSwitchPendingVaultSource(null)
+      navigateTo('meeting', mid, { meetingTab: targetTab })
+      if (routeRef.current === 'meeting' && activeMeetingIdRef.current === mid) {
+        if (sid) {
+          setSourceDialogState({ open: true, meetingId: mid, segmentId: sid, expectedRevision: rev })
+        }
+      } else if (
+        shouldPromptSwitchMeeting({
+          nextRoute: 'meeting',
+          targetMeetingId: mid,
+          nativeState: nativeStateRef.current,
+          meetings: homeMeetingsRef.current,
+        })
+      ) {
+        setSwitchPendingVaultSource({
+          meetingId: mid,
+          meetingTab: targetTab,
+          segmentId: sid,
+          expectedRevision: rev,
+        })
+      }
+    },
     onShowRecording: (mid) => {
       navigateTo('meeting', mid)
     },
@@ -800,6 +832,7 @@ export function App() {
           meetings: homeMeetingsRef.current,
         })
       ) {
+        setSwitchPendingVaultSource(null)
         setSwitchPendingId(idOrSub)
         return
       }
@@ -2693,6 +2726,7 @@ export function App() {
                   notify(err instanceof Error ? err.message : '更新审校状态失败')
                 }
               }}
+              onInspectMinuteSource={(sid,rev) => { if(sid&&activeMeetingId)setSourceDialogState({open:true,meetingId:activeMeetingId,segmentId:sid,expectedRevision:rev}) }}
               onInspectAuditSource={(sid) => {
                 if (!activeMeetingId) return
                 const inLoadedSegments = visibleSegments.some((s) => (s.segment_id || s.id) === sid)
@@ -2965,6 +2999,7 @@ export function App() {
 
           {route === 'vera' && isOwner && (
             <VeraChatView
+              allowLocalVault={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.minutes_v2===true}
               api={api}
               meetings={knownMeetings}
               initialSessionId={veraSessionId || null}
@@ -3007,6 +3042,7 @@ export function App() {
               speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
               speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
               speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
+              minutesV2Enabled={home?.capabilities?.minutes_v2 === true && !homeRefreshFailed}
               onSpeakerLocalSettingsChanged={() => {
                 void loadHome().catch(() => setHomeRefreshFailed(true))
               }}
@@ -3129,14 +3165,35 @@ export function App() {
       <SwitchMeetingDialog
         open={switchPendingId !== null}
         effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => !o && setSwitchPendingId(null)}
+        onOpenChange={(o) => {
+          if (!o) {
+            setSwitchPendingId(null)
+            setSwitchPendingVaultSource(null)
+          }
+        }}
         onConfirmSwitch={async () => {
           const targetId = switchPendingId
+          const pendingVault = switchPendingVaultSource
           setSwitchPendingId(null)
+          setSwitchPendingVaultSource(null)
           if (nativeState?.meetingId) {
             await stopNativeCaptureAndWait(nativeState.meetingId)
           }
-          if (targetId) navigateTo('meeting', targetId, { skipSwitchCheck: true })
+          if (targetId) {
+            const matchedVault = pendingVault?.meetingId === targetId ? pendingVault : null
+            navigateTo('meeting', targetId, {
+              skipSwitchCheck: true,
+              meetingTab: matchedVault?.meetingTab,
+            })
+            if (matchedVault?.segmentId) {
+              setSourceDialogState({
+                open: true,
+                meetingId: targetId,
+                segmentId: matchedVault.segmentId,
+                expectedRevision: matchedVault.expectedRevision,
+              })
+            }
+          }
         }}
       />
 
@@ -3239,6 +3296,7 @@ export function App() {
         onOpenChange={(open) => setSourceDialogState((s) => ({ ...s, open }))}
         meetingId={sourceDialogState.meetingId}
         segmentId={sourceDialogState.segmentId}
+        expectedRevision={sourceDialogState.expectedRevision}
         isOwner={isOwner}
         nativeAvailable={nativeAvailable}
         api={api}

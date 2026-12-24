@@ -406,6 +406,10 @@ class LiveStore:
             self._member_acl_cache.clear()
 
     def close(self):
+        # End any owner-authorized local vault watch before recycling DB handles.
+        cleanup = getattr(self, "_obsidian_shutdown", None)
+        if cleanup is not None and (stop := cleanup()) is not None:
+            stop()
         with self._pool_lock:
             conns = [*self._write_pool, *self._read_pool]
             self._write_pool.clear()
@@ -460,18 +464,27 @@ class LiveStore:
         db, poolable = self._acquire_conn(write=True)
         reusable = poolable
         speaker_fence = getattr(self, "_speaker_restore_fence", None)
+        minutes_fence = getattr(self, "_minutes_restore_fence", None)
         try:
             before_changes = db.total_changes
             db.execute("BEGIN IMMEDIATE")
             if speaker_fence is not None:
                 speaker_fence.begin(db)
+            if minutes_fence is not None:
+                minutes_fence.begin(db)
             yield db
             if speaker_fence is not None:
                 speaker_fence.seal(db)
             changes = db.total_changes - before_changes
-            db.execute("COMMIT")
-            if changes > 0:
-                self.bump_write_version()
+            if minutes_fence is None:
+                db.execute("COMMIT")
+                if changes > 0:
+                    self.bump_write_version()
+            else:
+                with minutes_fence.committing(db):
+                    db.execute("COMMIT")
+                    if changes > 0:
+                        self.bump_write_version()
         except BaseException:
             try:
                 if db.in_transaction:
@@ -482,6 +495,8 @@ class LiveStore:
         finally:
             if speaker_fence is not None:
                 speaker_fence.end(db)
+            if minutes_fence is not None:
+                minutes_fence.end(db)
             if reusable and db.in_transaction:
                 try:
                     db.execute("ROLLBACK")
@@ -493,10 +508,15 @@ class LiveStore:
     def read_transaction(self):
         db, poolable = self._acquire_conn(write=False)
         reusable = poolable
+        minutes_fence = getattr(self, "_minutes_restore_fence", None)
         try:
             db.execute("BEGIN DEFERRED")
+            if minutes_fence is not None:
+                minutes_fence.begin_read(db)
             yield db
         finally:
+            if minutes_fence is not None:
+                minutes_fence.end_read(db)
             try:
                 if db.in_transaction:
                     db.execute("END")

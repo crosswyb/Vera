@@ -1,3 +1,4 @@
+import {LocalVaultLookup} from '../meeting/LocalVaultLookup'
 import {useSpeakerLease,validStamp} from '../../lib/speakerViewLease'
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
@@ -87,6 +88,7 @@ function formatCoverageLabel(turn: AskTurn): string {
 }
 
 export interface VeraChatViewProps {
+  allowLocalVault?:boolean
   api: <T = unknown>(path: string, opts?: { method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'; body?: unknown }) => Promise<T>
   meetings: MeetingRecord[]
   initialSessionId?: string | null
@@ -106,6 +108,7 @@ export interface VeraChatViewProps {
 }
 
 export function VeraChatView({
+  allowLocalVault,
   api,
   meetings,
   initialSessionId,
@@ -134,6 +137,7 @@ export function VeraChatView({
   const [selectedEffort, setSelectedEffort] = useState<string>('')
   const [modelPickerOpen, setModelPickerOpen] = useState(false)
 
+  const [vaultTurn,setVaultTurn]=useState(0)
   const [draft, setDraft] = useState('')
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
   const [recoveredAnswer, setRecoveredAnswer] = useState<(AskPendingAnswer & { sessionId: string }) | null>(null)
@@ -496,6 +500,7 @@ export function VeraChatView({
       clearPrivate()
       // Starting a new question supersedes any unresolved choose/approve turn on the backend.
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
+      setVaultTurn(n=>n+1)
       setPendingQuestion(opts.questionText)
       setDraft('')
     }
@@ -719,6 +724,7 @@ export function VeraChatView({
             )}
           </div>
         </header>
+        {allowLocalVault&&<LocalVaultLookup key={(currentSessionId??"new")+":"+scopeMeetingId+":"+vaultTurn} api={api} purpose="ask" meetingId={scopeMeetingId||undefined} initialQuery={draft}/>}
 
         {/* Conversation stream */}
         <div

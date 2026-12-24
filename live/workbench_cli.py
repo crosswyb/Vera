@@ -5,6 +5,7 @@ import atexit
 import json
 import os
 import re
+import resource
 import secrets
 import shutil
 import signal
@@ -296,7 +297,37 @@ def _existing_speaker_cleanup_config(args, database):
                                        "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
 
 
+def _raise_nofile_limit(target=4096):
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        hard_cap = 10240 if hard == resource.RLIM_INFINITY else min(hard, 10240)
+        desired = min(max(soft, target), hard_cap)
+        if desired > soft:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (desired, hard))
+            return desired
+        return soft
+    except (OSError, ValueError):
+        return None
+
+
+def _minutes_authority_config(database):
+    from live.minutes_restore import default_authority_roots, default_backup_root
+
+    env_authority = (os.getenv("VERA_MINUTES_AUTHORITY_ROOT") or "").strip()
+    if env_authority:
+        # Keep raw path so SpeakerRestoreFence._location_is_independent rejects symlinks.
+        authority = Path(env_authority).expanduser()
+        backup = default_backup_root(database)
+    else:
+        authority, backup = default_authority_roots(database)
+    return {
+        "WORKBENCH_MINUTES_AUTHORITY_ROOT": authority,
+        "WORKBENCH_MINUTES_BACKUP_ROOT": backup,
+    }
+
+
 def _main():
+    _raise_nofile_limit()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=["init", "serve", "doctor", "compact", "maintain-local-materials"])
     parser.add_argument(
@@ -382,7 +413,9 @@ def _main():
     app = create_app(database, {"WORKBENCH_ROOT": args.output_root,
                               "WORKBENCH_SETTINGS_PATH": args.state_dir / "providers.json",
                               "WORKBENCH_SPEECH_TOKEN": speech_token,
-                              "WORKBENCH_SPEAKER_LOCAL_TOKEN": speaker_local_token, **local_cleanup})
+                              "WORKBENCH_SPEAKER_LOCAL_TOKEN": speaker_local_token,
+                              **_minutes_authority_config(database),
+                              **local_cleanup})
     wb = app.extensions["workbench"]
     if args.command == "doctor":
         import certifi

@@ -87,7 +87,11 @@ def main():
                    "production web search (DeepSeek, Tavily, Keenable, Exa, Firecrawl, Jina Search, Perplexity Search): "
                    "live commercial authentication, billing, returned content, Chinese coverage and latency",
                    "production search gateway errors including HTTP 402 / HTTP 429 payloads; real self-hosted Firecrawl deployment",
-                   "manual native UI acceptance of all seven search providers, consent, probes and cited results"]
+                   "manual native UI acceptance of all seven search providers, consent, probes and cited results",
+                   "minutes-v2 24-meeting real blinded historical evaluation (B-layer)",
+                   "minutes-v2 & Obsidian real desktop app cold/warm deep links, third-party sync and cloud billing (C-layer)",
+                   "minutes-v2 & Obsidian 6-meeting real owner usage acceptance (D-layer)",
+                   "minutes-v2 & Obsidian signed Developer ID upgrade, Application Support production migration and full Xcode XCTest (E-layer)"]
     if args.native and not args.speaker_model_dir:
         not_covered.append("real CoreML speaker inference (pass --speaker-model-dir and --require-speaker-models)")
     report = {"generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "python": sys.version.split()[0],

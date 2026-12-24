@@ -21,6 +21,7 @@ export interface ModelConsent {
 }
 
 export interface CapabilitiesInfo {
+  minutes_v2?: boolean
   model_consent?: ModelConsent
   search_consent?: ModelConsent
   reasoning?: boolean
@@ -107,6 +108,7 @@ export interface SummaryTermCorrectionRecord {
 }
 
 export interface SummaryStatusInfo {
+  minutes_v2_revision?: number
   state?: string
   generation?: number
   path?: string

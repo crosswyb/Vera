@@ -114,7 +114,7 @@ def register_workbench(app, store):
             "model_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT") or os.getenv("ZSJH_LIVE_MODEL_REQUEST_LIMIT", "6")),
             "search_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10")),
             "research_slots": 2, "native_audio_status": "development_build", "tencent_voice_status": "not_verified",
-            "topics_enabled": False, "topic_ask_enabled": False}
+            "topics_enabled": False, "topic_ask_enabled": False, "minutes_v2": enabled("VERA_MINUTES_V2")}
     caps.update(app.config.get("WORKBENCH_CAPABILITIES", {}))
     root = app.config.get("WORKBENCH_ROOT") or os.getenv("ZSJH_WB_OUTPUT_ROOT") or store.path.parent / "workbench-meetings"
     wb = Workbench(store, root, caps)
@@ -125,6 +125,11 @@ def register_workbench(app, store):
     app.extensions["meeting_ask"] = ask
     from live.feishu_api import register_feishu
     register_feishu(app, wb)
+    from live.minutes_service import register_minutes
+    project_minutes = register_minutes(app, wb)
+    if caps.get("minutes_v2"):
+        from live.obsidian_api import register_obsidian
+        register_obsidian(app, wb, project_minutes)
     app.extensions["workbench"] = wb
     app.extensions["workbench_settings"] = settings
     probe_slot = threading.BoundedSemaphore(1)

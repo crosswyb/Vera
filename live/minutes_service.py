@@ -1,0 +1,1712 @@
+"""Transactional local state for structured minutes. No model or filesystem traversal."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+import unicodedata
+from uuid import uuid4
+
+from flask import g, jsonify, request
+from live.meeting_archive import final_segments
+from live.minutes_pipeline import (
+    SECTIONS,
+    SECTION_KIND,
+    ROLE_KEYS,
+    active_status,
+    priority,
+    stable,
+    width,
+)
+from live.store import LiveError, encode, require
+from live.minutes_restore import check_current
+from live import minutes_budget as fees
+
+TABLES = {
+    **fees.TABLES,
+    "run": """project TEXT, mid TEXT, run TEXT, input TEXT NOT NULL, coverage TEXT NOT NULL, created REAL,
+          PRIMARY KEY(project,mid,run)""",
+    "head": """project TEXT, mid TEXT, run TEXT, rev INTEGER NOT NULL, PRIMARY KEY(project,mid)""",
+    "fact": """project TEXT, mid TEXT, run TEXT, id TEXT, ord INTEGER NOT NULL, data TEXT NOT NULL,
+          PRIMARY KEY(project,mid,run,id)""",
+    "page": """project TEXT, mid TEXT, scope TEXT, pass TEXT, ix INTEGER, data TEXT NOT NULL,
+          PRIMARY KEY(project,mid,scope,pass,ix)""",
+    "edit": """project TEXT, mid TEXT, id TEXT, owner TEXT NOT NULL, run TEXT NOT NULL, event TEXT NOT NULL,
+          rev INTEGER NOT NULL, data TEXT NOT NULL, created REAL NOT NULL, PRIMARY KEY(project,mid,id)""",
+    "note": """project TEXT, mid TEXT, owner TEXT, id TEXT, rev INTEGER NOT NULL, data TEXT NOT NULL,
+          PRIMARY KEY(project,mid,owner,id)""",
+}
+LABELS = {
+    "focus": "全场重点",
+    "overview": "概述",
+    "discussion": "讨论",
+    "positions": "各方观点",
+    "needs": "需求与回应",
+    "decisions": "明确决定",
+    "actions": "全部工作",
+    "questions": "未决问题",
+    "verification": "查证",
+    "materials": "相关资料",
+    "definition": "定义",
+    "principle": "原则",
+    "method": "方法",
+    "sources": "原话索引",
+    "personal": "与我相关",
+}
+FIELD_LABELS = {
+    "due": "期限",
+    "condition": "前提",
+    "scope": "范围",
+    "reason": "理由",
+    "sequence": "顺序",
+    "exclusion": "排除",
+    "lead": "牵头",
+    "assigned": "被指派",
+    "accepted": "认领",
+    "assist": "协助",
+    "initiated": "发起",
+    "team": "团队",
+    "recipient": "接收",
+    "previous": "原值",
+    "prior": "原值",
+    "deliverable": "交付物",
+    "response": "回应",
+    "subject": "主体",
+    "quantity": "数值",
+    "polarity": "肯定与否定",
+    "question": "查证问题",
+    "limitation": "局限",
+    "evidence": "公开依据（读取日期）",
+}
+STATUSES = {
+    "stated": "陈述",
+    "proposed": "提议待定",
+    "assigned": "已指派",
+    "accepted": "已认领",
+    "conditional": "有条件",
+    "done": "已完成",
+    "cancelled": "已取消",
+    "superseded": "已替代",
+    "disputed": "待核实",
+}
+EDIT_FIELDS = {
+    "lead",
+    "assigned",
+    "accepted",
+    "assist",
+    "team",
+    "initiated",
+    "recipient",
+    "condition",
+    "scope",
+    "due",
+    "text",
+    "status",
+    "speaker",
+    "quantity",
+    "polarity",
+}
+KEY = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+
+
+def init(db):
+    # Separate module epoch, since the shared database already owns user_version.
+    # DDL and version marker are one transaction; never downgrade unfamiliar state.
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS wb_minutes_schema(id INTEGER PRIMARY KEY CHECK(id=1),version INTEGER NOT NULL)"
+    )
+    row = db.execute("SELECT version FROM wb_minutes_schema WHERE id=1").fetchone()
+    require(
+        row is None or row[0] == 1, "本机纪要来自不兼容的更新版本，已停止写入。", 409
+    )
+    for table, definition in TABLES.items():
+        db.execute(f"CREATE TABLE IF NOT EXISTS wb_minutes_{table}({definition})")
+    db.execute("INSERT OR IGNORE INTO wb_minutes_schema(id,version) VALUES(1,1)")
+
+
+def forget(db, mid, project):
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_head'"
+    ).fetchone():
+        return
+    for table in TABLES:
+        db.execute(
+            f"DELETE FROM wb_minutes_{table} WHERE project=? AND mid=?", (project, mid)
+        )
+
+
+def select_meeting(wb, db, principal, mid, owner=False):
+    raw = wb.store._get(db, "wb_meeting", mid)
+    identity = wb.store._get(db, "member", principal["id"])
+    require(identity["project_id"] == raw["project_id"], "会议不存在", 404)
+    m = wb._meeting(db, principal, mid, owner)
+    if wb.capabilities.get("minutes_v2"):
+        check_current(wb.store, db)
+    if owner:
+        wb.store._acl(db, principal, m["project_id"], {"owner"})
+    require(m["state"] != "expired", "会议已过期", 409)
+    return m
+
+
+def head(db, m):
+    if not db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_head'"
+    ).fetchone():
+        return None
+    return db.execute(
+        "SELECT run,rev FROM wb_minutes_head WHERE project=? AND mid=?",
+        (m["project_id"], m["id"]),
+    ).fetchone()
+
+
+def verified_cards(wb, db, m, segments):
+    """Local join. A meeting statement is not proof provided by a public source.
+    Never put cards, history, private notes or external material in the model prompt.
+    """
+    from live.meeting_archive import _summary_refs_current
+    from live.meeting_references import has_local_material
+    from urllib.parse import urlsplit
+
+    current = {x["id"]: x for x in segments if not x.get("transcript_disputed")}
+    rows = []
+    for q in wb._items(db, "wb_question", m["id"]):
+        if (
+            q.get("project_id") != m["project_id"]
+            or q.get("meeting_id") != m["id"]
+            or q.get("state") != "completed"
+            or q.get("basis_stale")
+            or q.get("evidence_need") != "public"
+            or q.get("detection_context") != "meeting"
+            or q.get("answer_context") != "no_memory"
+            or q.get("memory_used")
+            or has_local_material(q)
+        ):
+            continue
+        basis = q.get("source_refs", [])
+        if not basis or not _summary_refs_current(
+            [*basis, *q.get("transcript_dependencies", [])], current
+        ):
+            continue
+        result = q.get("result") or {}
+        if result.get("meeting_evidence"):
+            continue
+        refs = []
+        for r in basis:
+            x = current[r["segment_id"]]
+            quote = r.get("quote") or x["text"]
+            if not quote or x["text"].count(quote) != 1:
+                continue
+            start = x["text"].index(quote)
+            refs.append(
+                dict(
+                    segment_id=x["id"],
+                    revision=x["revision"],
+                    start=start,
+                    end=start + len(quote),
+                    quote=quote,
+                    source=x.get("source"),
+                    start_ms=x.get("audio_start_ms"),
+                    end_ms=x.get("audio_end_ms"),
+                    relation="direct",
+                    epoch=x.get("capture_epoch"),
+                    disputed=False,
+                )
+            )
+        if not refs:
+            continue
+        links = []
+        for a in result.get("sources", []):
+            if a.get("read_status") != "read" or not a.get("content_hash"):
+                continue
+            url = a.get("url") or ""
+            try:
+                parts = urlsplit(url)
+                if (
+                    parts.scheme != "https"
+                    or not parts.hostname
+                    or parts.username
+                    or parts.password
+                    or parts.query
+                    or parts.fragment
+                    or not re.fullmatch(r"[a-zA-Z0-9.-]+", parts.hostname)
+                    or "." not in parts.hostname
+                    or parts.hostname.endswith((".local", ".internal", ".localhost"))
+                    or any(c.isspace() for c in url)
+                ):
+                    continue
+            except (UnicodeError, ValueError):
+                continue
+            date = str(a.get("retrieved_at") or "")
+            if not re.fullmatch(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+", date):
+                continue
+            links.append(
+                {
+                    "title": a.get("title") or parts.hostname,
+                    "url": url,
+                    "retrieved_at": date,
+                }
+            )
+        brief = result.get("brief") or {}
+        supported = bool(links and result.get("evidence_status") == "supported")
+        fields = {
+            "question": q.get("title", ""),
+            "limitation": brief.get("caveat")
+            or (
+                "仅代表所列公开来源在核验时的结果"
+                if supported
+                else "缺少能独立核实的公开来源；不能定案"
+            ),
+        }
+        if links:
+            fields["evidence"] = "；".join(
+                x["retrieved_at"] + " " + x["url"] for x in links
+            )
+        rows.append(
+            dict(
+                id="q-" + stable([m["id"], q["id"]])[:24],
+                kind="verification",
+                topic=q.get("title", ""),
+                text=(brief.get("short_answer") if supported else None)
+                or q.get("title", "待查证"),
+                roles={},
+                fields=fields,
+                status="stated" if supported else "disputed",
+                source_refs=refs,
+                verified_sources=links,
+                question_version=[q.get("version"), q.get("generation")],
+                emphasized=False,
+                mentions=1,
+            )
+        )
+    return sorted(rows, key=lambda x: x["id"])
+
+
+def snapshot(wb, db, m):
+    check_current(wb.store, db)
+    source = final_segments(wb, db, m, include_disputed=True)
+
+    def identity(s):
+        return [
+            s.get(k)
+            for k in (
+                "id",
+                "revision",
+                "text",
+                "capture_epoch",
+                "source",
+                "audio_start_ms",
+                "audio_end_ms",
+                "transcript_disputed",
+            )
+        ]
+
+    cards = verified_cards(wb, db, m, source)
+    return source, cards, stable([[identity(s) for s in source], cards])
+
+
+def _source_signature(ref):
+    return [
+        ref.get(k)
+        for k in (
+            "segment_id",
+            "revision",
+            "start",
+            "end",
+            "quote",
+            "relation",
+            "disputed",
+        )
+    ]
+
+
+def carry_compatible(db, m, old_run, new_run, facts):
+    """Preserve an owner's correction only when source, target and scope still
+    have a one-to-one match. Changed, split, merged, revoked or ambiguous
+    facts never silently inherit a person's identity or deadline.
+    """
+    from collections import defaultdict
+
+    def key(f):
+        return stable(
+            [
+                f["kind"],
+                f.get("fields", {}).get("scope"),
+                f.get("fields", {}).get("deliverable"),
+                sorted(stable(_source_signature(r)) for r in f["source_refs"]),
+            ]
+        )
+
+    p, mid = m["project_id"], m["id"]
+    before = [
+        json.loads(r[0])
+        for r in db.execute(
+            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=?",
+            (p, mid, old_run),
+        )
+    ]
+    left, right = defaultdict(list), defaultdict(list)
+    by_id = {f["id"]: f for f in before}
+    from_segment = defaultdict(set)
+    for f in before:
+        left[key(f)].append(f)
+        for r in f["source_refs"]:
+            from_segment[(f["kind"], r.get("segment_id"))].add(f["id"])
+    for f in facts:
+        right[key(f)].append(f)
+    by_old = {}
+    updates = {}
+    taken = {f["id"] for f in facts}
+    for evidence, items in right.items():
+        prior = left.get(evidence, [])
+        if len(items) == len(prior) == 1:
+            f, old = items[0], prior[0]
+            if f["id"] == old["id"] or old["id"] not in taken:
+                for prop in (
+                    "requires_rebind",
+                    "possible_ancestors",
+                    "ancestor_options",
+                ):
+                    if prop in old:
+                        f[prop] = old[prop]
+                by_old[old["id"]] = (old, f)
+                updates[f["id"]] = old["id"]
+                taken.add(old["id"])
+                f["id"] = old["id"]
+        for f in items:
+            if f["id"] in by_old:
+                continue
+            candidates = {r["id"] for r in prior}
+            if f["id"] in by_id:
+                candidates.add(f["id"])
+            # A changed deliverable or divided utterance can have a different ID.
+            # Flag, never automatically equate, shared source and plausible scope.
+            for ref in f["source_refs"]:
+                for oid in from_segment[(f["kind"], ref.get("segment_id"))]:
+                    old = by_id[oid]
+                    if len(f["source_refs"]) == 1 or any(
+                        v and v == old.get("fields", {}).get(k)
+                        for k, v in f.get("fields", {}).items()
+                        if k in ("scope", "deliverable")
+                    ):
+                        candidates.add(oid)
+            if not candidates:
+                continue
+            f["possible_ancestors"] = sorted(candidates)
+            f["ancestor_options"] = [
+                {
+                    "id": oid,
+                    "text": by_id[oid].get("text", ""),
+                    **{
+                        k: by_id[oid].get("fields", {}).get(k)
+                        for k in ("deliverable", "scope")
+                    },
+                }
+                for oid in sorted(candidates)
+            ]
+            f["requires_rebind"] = f["kind"] == "action"
+            if f["id"] in by_id:
+                prior_id = f["id"]
+                f["id"] = (
+                    "f-"
+                    + stable(
+                        [
+                            m["id"],
+                            prior_id,
+                            evidence,
+                            old_run,
+                            f.get("text"),
+                            f.get("status"),
+                        ]
+                    )[:24]
+                )
+                updates[prior_id] = f["id"]
+    for f in facts:
+        for k in ("replaces", "related"):
+            if f.get(k) in updates:
+                f[k] = updates[f[k]]
+        for k in ("action_ids", "possible_predecessors"):
+            if k in f:
+                f[k] = [updates.get(x, x) for x in f[k]]
+    events = [
+        (r[0], r[1], r[2], json.loads(r[3]))
+        for r in db.execute(
+            "SELECT id,event,owner,data FROM wb_minutes_edit WHERE project=? AND mid=? AND run=? ORDER BY rev,rowid",
+            (p, mid, old_run),
+        )
+    ]
+    undone = {d.get("target_event") for _, ev, _, d in events if ev == "undo"}
+    for i, (eid, ev, owner, data) in enumerate(events):
+        if ev == "undo" or eid in undone or data.get("fact_id") not in by_old:
+            continue
+        old, f = by_old[data["fact_id"]]
+        field = data.get("field")
+        if field == "speaker":
+            src = old["source_refs"][data["source_index"]]
+            ids = [
+                j
+                for j, r in enumerate(f["source_refs"])
+                if _source_signature(r) == _source_signature(src)
+            ]
+            if len(ids) != 1:
+                continue
+            data["source_index"] = ids[0]
+        if ev in ("choose_variant", "keep_variants") and old.get("variants", {}).get(
+            field
+        ) != f.get("variants", {}).get(field):
+            continue
+        cid = "c-" + stable([new_run, eid])[:32]
+        data.update(key=cid, fact_id=f["id"])
+        db.execute(
+            "INSERT INTO wb_minutes_edit VALUES(?,?,?,?,?,?,?,?,?)",
+            (
+                p,
+                mid,
+                cid,
+                owner,
+                new_run,
+                ev,
+                -len(events) + i,
+                encode(data),
+                time.time(),
+            ),
+        )
+
+
+def write_run(db, m, work, result):
+    from live.minutes_pipeline import catalog
+
+    data = result["coverage"]
+    expected = len(catalog(work["segments"]))
+    require(
+        data["expected"] == expected
+        and expected > 0
+        and data["extract"] == expected == data["review"],
+        "纪要没有覆盖全部原话",
+        409,
+    )
+    old = head(db, m)
+    run = uuid4().hex
+    rev = (old[1] if old else 0) + 1
+    keys = (m["project_id"], m["id"], run)
+    if old:
+        carry_compatible(db, m, old[0], run, result["facts"])
+    db.execute(
+        "INSERT INTO wb_minutes_run VALUES(?,?,?,?,?,?)",
+        (*keys, work["minutes_input"], encode(data), time.time()),
+    )
+    db.executemany(
+        "INSERT INTO wb_minutes_fact VALUES(?,?,?,?,?,?)",
+        [(*keys, f["id"], i, encode(f)) for i, f in enumerate(result["facts"])],
+    )
+    db.execute(
+        "INSERT INTO wb_minutes_head VALUES(?,?,?,?) ON CONFLICT(project,mid) DO UPDATE SET run=excluded.run,rev=excluded.rev",
+        (*keys, rev),
+    )
+    return rev
+
+
+_SELF_ACCEPT_RE = re.compile(
+    r"(?:^|[，,；;\s])(?:[^。；;！？!?「」“”\n]{0,40}?)"
+    r"我(?:(?:来|会)?(?:负责|牵头|认领|跟进)|(?:来|会)(?:安排|约|组织|联系|准备|提交|交付|完成|整理|汇总|编写|给|写|处理|做|交))"
+    r"[^。；;！？!?「」“”\n]{0,70}[。！!]?$"
+)
+_SELF_EXCLUDE_RE = re.compile(
+    r"不(?:是|要|应|能|再|用|会|行|赞成|同意|负责|来)|"
+    r"没(?:有|被|同意|定|法|办法|空|时间)|"
+    r"别(?:让|交|给|找|再)|"
+    r"有人|你(?:们|来|牵头|负责|约|去|写|做)?|他们|她们|"
+    r"(?:让|叫|要|说|安排|通知|指派)我|(?:他|她)说|"
+    r"如果|假如|要是|可能|或许|也许|能否|是否|建议|提议|据说|听说|待定|取消|撤销|吗|？|\?"
+)
+
+
+def _confirmed_segment_speakers(db, m, viewer, facts, *, wb=None):
+    """Read-only projection of explicitly confirmed segment speakers for this meeting.
+
+    Strictly enforces:
+    - segment is live transcript.final (never transcript.retracted, retracted, disputed, or stale revision)
+    - wb_speaker_local_* requires SpeakerRestoreFence + enabled grant + full acoustic basis check
+      and never falls through on revoked attribution grants
+    - wb_voice_local_meeting requires enabled global settings + enabled meeting state +
+      SpeakerLocalService._reconcile_segment_basis(basis + acoustic_revision) + non-forgotten profile
+    """
+    if not viewer:
+        return {}
+    needed = {
+        (r["segment_id"], r["revision"])
+        for f in facts
+        for r in f.get("source_refs", [])
+        if r.get("segment_id") and r.get("revision") is not None and not r.get("disputed")
+    }
+    if not needed:
+        return {}
+    mid, project = m["id"], m["project_id"]
+    has_records = db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+    ).fetchone()
+    if not has_records:
+        return {}
+    keys = sorted({mid + ":" + sid for sid, _ in needed})
+    placeholders = ",".join("?" for _ in keys)
+    live_segments = {}
+    for key, raw in db.execute(
+        f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+        keys,
+    ):
+        seg = json.loads(raw)
+        if (
+            seg.get("meeting_id") == mid
+            and seg.get("type") == "transcript.final"
+            and not seg.get("retracted")
+            and not seg.get("transcript_disputed")
+        ):
+            live_segments[seg.get("segment_id") or key.split(":", 1)[1]] = seg
+    valid = {
+        (sid, rev)
+        for sid, rev in needed
+        if (seg := live_segments.get(sid)) is not None
+        and seg.get("revision") == rev
+    }
+    if not valid:
+        return {}
+
+    resolved = {}
+    # Source 1: speaker_attribution (wb_speaker_local_grant + wb_speaker_local_label)
+    grant_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_speaker_local_grant' AND id=?",
+        (mid,),
+    ).fetchone()
+    if grant_row:
+        from live.speaker_restore_fence import speaker_state_current
+
+        grant = json.loads(grant_row[0])
+        fence_ok = wb is not None and speaker_state_current(wb.store, db)
+        grant_ok = (
+            fence_ok
+            and bool(grant.get("enabled"))
+            and grant.get("project_id") == project
+            and grant.get("owner_id") == viewer
+        )
+        if grant_ok:
+            attribution = getattr(wb, "speaker_attribution", None)
+            if attribution is not None:
+                from live.speaker_attribution import AttributionReference
+
+                refs = [
+                    AttributionReference(segment_id=sid, revision=rev)
+                    for sid, rev in sorted(valid)
+                ]
+                reviewed = attribution._review_in(
+                    db, {"id": viewer, "project_id": project}, m, grant, refs
+                )
+                for item in reviewed.get("items", []):
+                    name = item.get("display_name")
+                    if (
+                        item.get("state") == "confirmed"
+                        and isinstance(name, str)
+                        and name.strip()
+                    ):
+                        resolved[(item["segment_id"], item["revision"])] = name.strip()
+        # A meeting governed by speaker_attribution must never fall through to
+        # wb_voice_local_meeting when its attribution grant/fence is revoked.
+        return resolved
+
+    # Source 2: SpeakerLocal (wb_voice_local_settings + wb_voice_local_meeting)
+    settings_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_voice_local_settings' AND id='default'"
+    ).fetchone()
+    if not settings_row or not bool(json.loads(settings_row[0]).get("enabled", False)):
+        return resolved
+    mstate_row = db.execute(
+        "SELECT data FROM records WHERE kind='wb_voice_local_meeting' AND id=?",
+        (mid,),
+    ).fetchone()
+    if not mstate_row:
+        return resolved
+    mstate = json.loads(mstate_row[0])
+    if (
+        mstate.get("project_id") != project
+        or mstate.get("owner_id") != viewer
+        or not bool(mstate.get("enabled", False))
+    ):
+        return resolved
+
+    from live.speaker_local import SpeakerLocalService
+
+    reconciled = {
+        "segments": dict(mstate.get("segments") or {}),
+        "confirmed_segments": dict(mstate.get("confirmed_segments") or {}),
+        "segment_overrides": dict(mstate.get("segment_overrides") or {}),
+        "legacy_review_segments": dict(mstate.get("legacy_review_segments") or {}),
+        "legacy_review_groups": dict(mstate.get("legacy_review_groups") or {}),
+        "group_suggestions": dict(mstate.get("group_suggestions") or {}),
+        "group_labels": dict(mstate.get("group_labels") or {}),
+        "history": [],
+    }
+    SpeakerLocalService._reconcile_segment_basis(reconciled, live_segments)
+    overrides = reconciled["segment_overrides"]
+    confirmed = reconciled["confirmed_segments"]
+
+    profiles = {}
+    for pid, raw in db.execute(
+        "SELECT id,data FROM records WHERE kind='wb_voice_local_profile' "
+        "AND json_extract(data,'$.project_id')=?",
+        (project,),
+    ):
+        prof = json.loads(raw)
+        if prof.get("owner_id") == viewer and prof.get("state") != "forgotten":
+            profiles[pid] = prof
+
+    for sid, rev in valid:
+        ov = overrides.get(sid) or {}
+        if ov.get("cleared"):
+            continue
+        entry = ov if ov.get("display_name") else (confirmed.get(sid) or {})
+        raw_name = entry.get("display_name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            continue
+        pid = entry.get("profile_id")
+        if pid:
+            prof = profiles.get(pid)
+            if not prof or not isinstance(prof.get("display_name"), str) or not prof["display_name"].strip():
+                # Forgotten or unavailable profile must not project stale display names.
+                continue
+            resolved[(sid, rev)] = prof["display_name"].strip()
+        else:
+            resolved[(sid, rev)] = raw_name.strip()
+    return resolved
+
+
+def _self_acceptance_matches(fact, ref):
+    if (
+        not ref.get("confirmed_speaker")
+        or ref.get("disputed")
+        or ref.get("relation") != "direct"
+    ):
+        return False
+    quote = ref.get("quote") or ""
+    if not _SELF_ACCEPT_RE.search(quote) or _SELF_EXCLUDE_RE.search(quote):
+        return False
+    fields = fact.get("fields") or {}
+    deliverable = fields.get("deliverable")
+    if not deliverable:
+        return True
+    anchors = [
+        v
+        for k in ("deliverable", "subject", "scope")
+        if isinstance(v := fields.get(k), str) and v
+    ]
+    if any(anchor in quote for anchor in anchors):
+        return True
+    stripped = re.sub(r"[\s，,。！!；;]", "", quote)
+    return len(stripped) <= 12
+
+
+def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=True):
+    by_id = {f["id"]: f for f in facts}
+    history = []
+    for row in db.execute(
+        "SELECT id,event,owner,data FROM wb_minutes_edit WHERE project=? AND mid=? AND run=? ORDER BY rev",
+        (m["project_id"], m["id"], run),
+    ):
+        history.append((row[0], row[1], row[2], json.loads(row[3])))
+    undone = {
+        data.get("target_event") for _, action, _, data in history if action == "undo"
+    }
+    explicit_speaker_edits = set()
+    for key, action, owner, data in history:
+        if key in undone or action == "undo":
+            continue
+        f = by_id.get(data["fact_id"])
+        if not f:
+            continue
+        field, value = data["field"], data.get("value")
+        if action == "rebind_task":
+            if f.get("requires_rebind") and (
+                value == "new" or value in f.get("possible_ancestors", [])
+            ):
+                f["requires_rebind"] = False
+                if value != "new":
+                    f["task_anchor_fid"] = value
+                f.setdefault("revisions", []).append(
+                    {"id": key, "field": field, "source": "会后确认"}
+                )
+            continue
+        if action in ("choose_variant", "keep_variants"):
+            choices = f.get("variants", {}).get(field) or []
+            if not choices:
+                continue
+            if action == "choose_variant":
+                ci = data.get("variant_index")
+                if type(ci) is not int or ci not in range(len(choices)):
+                    continue
+                f["fields"][field] = choices[ci]["value"]
+                f["field_sources"][field] = choices[ci]["source_refs"]
+            else:
+                f["fields"].pop(field, None)
+                f["field_sources"].pop(field, None)
+            f.setdefault("variant_decisions", {})[field] = action
+            f.setdefault("revisions", []).append(
+                {"id": key, "field": field, "source": "会后确认"}
+            )
+            continue
+        if field == "speaker":
+            # Scope the correction to the original attributed span. Do not
+            # rename a person globally, or turn “你牵头” into my own assignment.
+            idx = data.get("source_index")
+            if type(idx) is not int or not 0 <= idx < len(f["source_refs"]):
+                continue
+            ref = f["source_refs"][idx]
+            if value == "本人" and owner != viewer:
+                continue
+            ref["confirmed_speaker"] = value
+            explicit_speaker_edits.add((f["id"], idx))
+        elif field in ROLE_KEYS:
+            if value == "本人":
+                if owner == viewer:
+                    f["roles"][field] = "本人"
+                else:
+                    f["roles"].pop(field, None)
+            else:
+                f["roles"][field] = value
+        elif field in ("text", "status"):
+            f[field] = value
+        else:
+            f["fields"][field] = value
+        f.setdefault("revisions", []).append(
+            {"id": key, "field": field, "source": "会后确认"}
+        )
+    # Project confirmed per-segment speaker identities from transcript attribution
+    # into owner-local views without explicit minutes overrides (never into shared 03).
+    confirmed_speakers = (
+        _confirmed_segment_speakers(db, m, viewer, facts, wb=wb)
+        if include_local_speakers
+        else {}
+    )
+    if confirmed_speakers:
+        for f in facts:
+            for idx, ref in enumerate(f.get("source_refs", [])):
+                if (f["id"], idx) in explicit_speaker_edits or ref.get(
+                    "confirmed_speaker"
+                ):
+                    continue
+                key = (ref.get("segment_id"), ref.get("revision"))
+                if key in confirmed_speakers:
+                    ref["confirmed_speaker"] = confirmed_speakers[key]
+                    ref["speaker_source"] = "transcript_confirmed"
+    # Recompute from the final non-undone speaker confirmations, rather than
+    # inheriting an earlier identity after the same source was corrected.
+    for f in facts:
+        if f["kind"] != "action" or "accepted" in f["roles"]:
+            continue
+        qualified = [
+            r for r in f["source_refs"] if _self_acceptance_matches(f, r)
+        ]
+        speakers = {r["confirmed_speaker"] for r in qualified}
+        if len(speakers) == 1:
+            f["roles"]["accepted"] = speakers.pop()
+            f.setdefault("field_sources", {})["accepted"] = qualified
+    return facts
+
+
+def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True):
+    from live.transcript_reading_archive import _coverage_incomplete
+
+    state = m.get("summary", {}).get("state", "local_only")
+    result = {
+        "enabled": True,
+        "complete": False,
+        "state": state,
+        "transcript_gaps": bool(_coverage_incomplete(m)),
+        "generation_issue": {
+            k: v
+            for k, v in (m.get("summary", {}).get("error_details") or {}).items()
+            if k in ("code", "phase", "first_span", "last_span", "message")
+            and (m.get("summary", {}).get("error_details") or {}).get("code")
+            in ("minutes_incomplete_slice", "minutes_cost_paused")
+        },
+        "file_state": (m.get("base_files", {}).get("minutes_v2") or {}).get(
+            "state", "not_written"
+        ),
+        "title": m["title"],
+        "run": None,
+        "revision": 0,
+        "coverage": {},
+        "sections": {s: [] for s in SECTIONS},
+        "meeting_id": m["id"],
+    }
+    check_current(wb.store, db)
+    h = head(db, m)
+    if not h:
+        from live.minutes_pipeline import catalog, batches
+
+        if m["state"] == "ended":
+            raw = final_segments(wb, db, m, include_disputed=True)
+            spans = catalog(raw)
+            minimum = 2 * len(list(batches(spans)))
+            result["coverage"] = {
+                "segments": len(raw),
+                "expected": len(spans),
+                "minimum_scan_calls": minimum,
+                "model_call_limit": wb.capabilities.get("model_request_limit"),
+                # Commercial terms belong to the owner's /minutes/budget
+                # endpoint, never to shared minutes or vault projections.
+                "estimate_basis": "per_meeting_budget",
+                "complete": False,
+            }
+        return result
+    run, rev = h
+    p = m["project_id"]
+    mid = m["id"]
+    item = db.execute(
+        "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
+        (p, mid, run),
+    ).fetchone()
+    if not item:
+        return result
+    result.update(run=run, revision=rev, coverage=json.loads(item[1]))
+    if snapshot(wb, db, m)[2] != item[0]:
+        result.update(state="stale")
+        return result
+    fs = [
+        json.loads(r[0])
+        for r in db.execute(
+            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
+            (p, mid, run),
+        )
+    ]
+    if allow_edits:
+        apply_events(
+            db,
+            m,
+            run,
+            fs,
+            viewer,
+            wb=wb,
+            include_local_speakers=include_local_speakers,
+        )
+    for fact in fs:
+        # An uncertain conclusion must not turn into a confident short title.
+        status = fact["status"]
+        pieces = [fact["text"]]
+        for k in ("polarity", "scope", "quantity", "condition", "due", "exclusion"):
+            val = fact.get("fields", {}).get(k)
+            if val and val not in "".join(pieces):
+                pieces.append(FIELD_LABELS[k] + "：" + val)
+        if status not in ("stated",) and STATUSES.get(status):
+            pieces.append(STATUSES[status])
+        if fact.get("variants") and not all(
+            fact.get("variant_decisions", {}).get(k) == "choose_variant"
+            for k in fact["variants"]
+        ):
+            pieces.append("存在待核分歧")
+        candidate = "；".join(pieces)
+        if width(candidate) <= 90:
+            fact["display_text"] = candidate
+    sections = result["sections"]
+    for f in fs:
+        sections[SECTION_KIND[f["kind"]]].append(f)
+    ranked = sorted(
+        (f for f in fs if f["status"] not in {"superseded", "cancelled"}), key=priority
+    )
+    sections["focus"] = [f for f in ranked if f["emphasized"]]
+    sections["overview"] = sections["focus"] or [
+        f for f in ranked if f["kind"] in {"decision", "discussion", "need"}
+    ]
+    sections["personal"] = [
+        f for f in sections["actions"] if matches_filter(f, "mine", None)
+    ]
+    unique = {}
+    for f in fs:
+        for r in f["source_refs"]:
+            key = stable([r["segment_id"], r["revision"], r["start"], r["end"]])
+            unique.setdefault(
+                key,
+                {
+                    "id": "s-" + key[:24],
+                    "kind": "source",
+                    "text": r["quote"],
+                    "fields": {},
+                    "source_refs": [r],
+                    "roles": {},
+                    "status": "stated",
+                },
+            )
+    sections["sources"] = list(unique.values())
+    result.update(complete=True)
+    return result
+
+
+def matches_filter(f, which, role):
+    roles = f["roles"]
+    if role and (not roles.get(role) or (which == "mine" and roles[role] != "本人")):
+        return False
+    if which == "all":
+        return True
+    if which == "history":
+        return not active_status(f)
+    if not active_status(f):
+        return False
+    if which == "mine":
+        if f["status"] == "disputed":
+            return False
+        return any(
+            roles.get(k) == "本人" for k in ("assigned", "accepted", "lead", "assist")
+        )
+    if which == "initiated":
+        return roles.get("initiated") == "本人"
+    if which == "team":
+        return bool(roles.get("team"))
+    if which == "pending_review":
+        return not any(roles.get(k) for k in ("assigned", "accepted", "lead", "team"))
+    return False
+
+
+def notify_vault(wb, principal, mid, event):
+    if not principal or not hasattr(wb, "obsidian"):
+        return
+    try:
+        getattr(wb.obsidian, event)(principal, mid)
+    except Exception:
+        # Primary commit succeeded. Never schedule another paid model request
+        # because an optional local archive could not be refreshed.
+        logging.getLogger(__name__).warning(
+            "Optional local vault update unavailable (%s)", event
+        )
+
+
+def render(projection):
+    from live.obsidian_render import text as literal
+
+    text = [
+        f"# {literal(projection['title'])} · 会议纪要",
+        "",
+        f"> 事实修订 {projection['revision']}。不含私人手记。",
+        *(
+            ["> 转写或录音存在缺口；本文件仅涵盖已保存的原话。"]
+            if projection.get("transcript_gaps")
+            else []
+        ),
+        "",
+    ]
+    for sec, label in LABELS.items():
+        if sec == "personal":
+            continue
+        rows = projection["sections"].get(sec, [])
+        text.extend(["## " + label, ""])
+        if not rows:
+            text.append("暂无可核实内容。")
+        for row in rows:
+            text.append("- " + literal(row["text"]))
+            extra = {**row.get("fields", {}), **row.get("roles", {})}
+            if sec == "actions":
+                text.append("  - 状态：" + STATUSES.get(row["status"], "待核实"))
+                if not any(
+                    k in extra for k in ("lead", "assigned", "accepted", "team")
+                ):
+                    text.append("  - 负责人待确认")
+            for k, v in extra.items():
+                if k in ROLE_KEYS and v == "本人":
+                    continue  # A shareable file is not the owner's private role view.
+                text.append(
+                    "  - " + FIELD_LABELS.get(k, "核对信息") + "：" + literal(v)
+                )
+            for field, choices in row.get("variants", {}).items():
+                if row.get("variant_decisions", {}).get(field) != "choose_variant":
+                    text.append(
+                        "  - "
+                        + FIELD_LABELS.get(field, "字段")
+                        + "存在分歧："
+                        + " / ".join(literal(v["value"]) for v in choices)
+                    )
+            if sec != "sources":
+                for ref in row["source_refs"]:
+                    seconds = (ref.get("start_ms") or 0) // 1000
+                    text.append(
+                        f"  - 原话 {seconds // 3600:02d}:{seconds // 60 % 60:02d}:{seconds % 60:02d}：{literal(ref['quote'])}"
+                    )
+        text.append("")
+    return "\n".join(text)
+
+
+def register_minutes(app, wb):
+    def local_only():
+        require(
+            request.remote_addr in {"127.0.0.1", "::1"},
+            "纪要工作区与个人手记仅允许在本机访问",
+            403,
+        )
+
+    def gate():
+        require(wb.capabilities.get("minutes_v2"), "新版纪要尚未启用", 404)
+
+    with wb.store.read_transaction() as db:
+        has_history = bool(
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_witness'"
+            ).fetchone()
+        )
+    if wb.capabilities.get("minutes_v2") or has_history:
+        from live.minutes_restore import install
+
+        install(app, wb, init)
+
+    def project(principal, mid, *, include_local_speakers=True):
+        gate()
+        with wb.store.read_transaction() as db:
+            m = select_meeting(wb, db, principal, mid, True)
+            return make_projection(
+                wb,
+                db,
+                m,
+                principal["id"],
+                include_local_speakers=include_local_speakers,
+            )
+
+    def updates(principal, mid):
+        notify_vault(wb, principal, mid, "after_minutes")
+
+    @app.route("/live/v2/meetings/<mid>/minutes/budget", methods=["GET", "PUT"])
+    def minutes_budget(mid):
+        local_only()
+        if request.method == "PUT":
+            gate()
+        with wb.provider_settings.lock:
+            model = wb.provider_settings.current.model
+            with (
+                wb.store.transaction()
+                if request.method == "PUT"
+                else wb.store.read_transaction()
+            ) as db:
+                m = select_meeting(wb, db, g.member, mid, True)
+                require(
+                    wb.capabilities.get("minutes_v2") or head(db, m),
+                    "新版纪要未启用",
+                    404,
+                )
+                check_current(wb.store, db)
+                if request.method == "PUT":
+                    fees.configure(db, m, model, request.get_json(silent=True))
+                return jsonify(
+                    fees.status(
+                        db, m, model, final_segments(wb, db, m, include_disputed=True)
+                    )
+                )
+
+    @app.get("/live/v2/meetings/<mid>/minutes")
+    def minutes_section(mid):
+        local_only()
+        with wb.store.read_transaction() as db:
+            m = select_meeting(wb, db, g.member, mid)
+            if not wb.capabilities.get("minutes_v2") and not head(db, m):
+                return jsonify(enabled=False)
+            s = request.args.get("section", "focus")
+            flt = request.args.get("filter", "all")
+            role = request.args.get("role")
+            require(
+                s in SECTIONS
+                and flt
+                in {"all", "mine", "initiated", "team", "pending_review", "history"}
+                and role in (None, "assigned", "accepted", "lead", "assist"),
+                "未知的分类或筛选",
+                400,
+            )
+            principal = wb.store._acl(db, g.member, m["project_id"])
+            if s == "personal" or flt in ("mine", "initiated") or role:
+                require(principal["role"] == "owner", "私人视图仅本人可见", 403)
+            obj = make_projection(
+                wb, db, m, principal["id"], allow_edits=principal["role"] == "owner"
+            )
+            if desired := request.args.get("run"):
+                require(desired == obj["run"], "纪要已有新版，请重新查看", 409)
+            arr = obj.pop("sections")[s]
+            locator_keys = []
+            if s == "materials" and principal["role"] == "owner":
+                # Display only to the owner in the local reader. Never feed
+                # titles/passages to the minutes model, shared 03, vault export,
+                # cross-meeting evidence or even the generic search endpoint.
+                for doc in db.execute(
+                    """SELECT m.doc_id,m.file_name,
+                      (SELECT p.chunk_id FROM wb_local_passage p WHERE p.meeting_id=m.meeting_id
+                       AND p.doc_id=m.doc_id ORDER BY p.ordinal LIMIT 1)
+                      FROM wb_local_material m WHERE m.meeting_id=? ORDER BY m.created_at,m.doc_id""",
+                    (mid,),
+                ):
+                    did, name, chunk = doc
+                    if not chunk:
+                        continue
+                    locator_keys.append((did, chunk))
+                    arr.append(
+                        {
+                            "id": "d-" + stable([did, chunk])[:24],
+                            "kind": "material",
+                            "text": name,
+                            "fields": {},
+                            "roles": {},
+                            "status": "stated",
+                            "source_refs": [],
+                            "local_material_only": True,
+                            "document_locator": {"doc_id": did, "chunk_id": chunk},
+                        }
+                    )
+            if s == "actions":
+                arr = [f for f in arr if matches_filter(f, flt, role)]
+            binding = stable(
+                [
+                    m["project_id"],
+                    mid,
+                    principal["id"],
+                    obj["revision"],
+                    s,
+                    flt,
+                    role,
+                    locator_keys,
+                ]
+            )[:24]
+            offset = 0
+            if cursor := request.args.get("cursor"):
+                parts = cursor.split(":")
+                require(
+                    len(parts) == 2
+                    and parts[0] == binding
+                    and bool(re.fullmatch(r"[0-9]{1,9}", parts[1])),
+                    "页面已发生变化，请从头查看",
+                    409,
+                )
+                offset = int(parts[1])
+            size = 50
+            return jsonify(
+                **obj,
+                section=s,
+                read_only=not wb.capabilities.get("minutes_v2"),
+                total=len(arr),
+                items=arr[offset : offset + size],
+                next_cursor=f"{binding}:{offset + size}"
+                if offset + size < len(arr)
+                else None,
+            )
+
+    @app.get("/live/v2/meetings/<mid>/minutes/search")
+    def search_minutes(mid):
+        local_only()
+        term = request.args.get("q", "").strip()
+        require(1 <= len(term) <= 200, "请输入1到200字查询", 400)
+        norm = lambda x: unicodedata.normalize("NFKC", x).casefold()
+        with wb.store.read_transaction() as db:
+            m = select_meeting(wb, db, g.member, mid)
+            require(
+                wb.capabilities.get("minutes_v2") or head(db, m), "新版纪要未启用", 404
+            )
+            principal = wb.store._acl(db, g.member, m["project_id"])
+            obj = make_projection(
+                wb, db, m, principal["id"], allow_edits=principal["role"] == "owner"
+            )
+            results = []
+            seen = set()
+            for section, rows in obj.pop("sections").items():
+                if section in ("focus", "overview", "personal", "sources"):
+                    continue
+                for f in rows:
+                    if f["id"] in seen:
+                        continue
+                    values = [
+                        f["text"],
+                        *f["fields"].values(),
+                        *f["roles"].values(),
+                        *(r["quote"] for r in f["source_refs"]),
+                    ]
+                    if any(norm(term) in norm(v) for v in values if isinstance(v, str)):
+                        results.append(f)
+                        seen.add(f["id"])
+            binding = stable(
+                [
+                    m["project_id"],
+                    mid,
+                    principal["id"],
+                    obj["revision"],
+                    "search",
+                    norm(term),
+                ]
+            )[:24]
+            offset = 0
+            if cursor := request.args.get("cursor"):
+                parts = cursor.split(":")
+                require(
+                    len(parts) == 2
+                    and parts[0] == binding
+                    and re.fullmatch(r"[0-9]{1,9}", parts[1]),
+                    "页面已发生变化",
+                    409,
+                )
+                offset = int(parts[1])
+            return jsonify(
+                **obj,
+                section="search",
+                read_only=not wb.capabilities.get("minutes_v2"),
+                total=len(results),
+                items=results[offset : offset + 50],
+                next_cursor=f"{binding}:{offset + 50}"
+                if offset + 50 < len(results)
+                else None,
+            )
+
+    @app.get("/live/v2/meetings/<mid>/personal-brief")
+    def minute_personal(mid):
+        local_only()
+        return jsonify(project(g.member, mid))
+
+    @app.post("/live/v2/meetings/<mid>/minutes/runs")
+    def minutes_run(mid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True)
+        require(
+            isinstance(body, dict)
+            and set(body) <= {"confirm_resend"}
+            and type(body.get("confirm_resend", False)) is bool,
+            "生成选项无效",
+            400,
+        )
+        with wb.store.read_transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            if m.get("summary", {}).get("state") == "outcome_unknown":
+                require(
+                    body.get("confirm_resend") is True,
+                    "上一次结果未知，再次发送可能重复计费。请确认。",
+                    409,
+                )
+        wb.retry_summary(g.member, mid, regenerate=True, v2=True)
+        return jsonify(state="pending"), 202
+
+    @app.post("/live/v2/meetings/<mid>/minutes/events")
+    def minutes_edit(mid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True) or {}
+        require(
+            isinstance(body, dict)
+            and not set(body)
+            - {
+                "key",
+                "expected_revision",
+                "fact_id",
+                "field",
+                "value",
+                "action",
+                "target_event",
+                "source_index",
+                "variant_index",
+            }
+            and isinstance(body.get("key"), str)
+            and KEY.fullmatch(body["key"]),
+            "修改参数无效",
+            400,
+        )
+        with wb.store.transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            p = m["project_id"]
+            owner = g.member["id"]
+            obj = make_projection(wb, db, m, owner)
+            h = head(db, m)
+            prior = db.execute(
+                "SELECT owner,data,rev FROM wb_minutes_edit WHERE project=? AND mid=? AND id=?",
+                (p, mid, body["key"]),
+            ).fetchone()
+            if prior:
+                require(
+                    prior[0] == owner and json.loads(prior[1]) == body,
+                    "修改标识已使用",
+                    409,
+                )
+                return jsonify(revision=prior[2], event_id=body["key"])
+            require(
+                obj["complete"]
+                and h
+                and type(body.get("expected_revision")) is int
+                and body["expected_revision"] == h[1],
+                "会议原文或纪要已更改，请重新核对",
+                409,
+            )
+            action = body.get("action")
+            field = body.get("field")
+            value = body.get("value")
+            if action == "confirm":
+                require(
+                    field in EDIT_FIELDS
+                    and isinstance(value, str)
+                    and len(value.strip()) in range(1, 801)
+                    and isinstance(body.get("fact_id"), str),
+                    "修改字段无效",
+                    400,
+                )
+                require(
+                    any(
+                        f["id"] == body["fact_id"]
+                        for a in obj["sections"].values()
+                        for f in a
+                    ),
+                    "事项不存在",
+                    404,
+                )
+                matched = next(
+                    (
+                        f
+                        for section in obj["sections"].values()
+                        for f in section
+                        if f["id"] == body["fact_id"] and f.get("kind") != "source"
+                    ),
+                    None,
+                )
+                require(matched is not None, "请选择可修订的事实", 400)
+                if field == "speaker":
+                    idx = body.get("source_index")
+                    require(
+                        type(idx) is int and 0 <= idx < len(matched["source_refs"]),
+                        "须选择具体原话",
+                        400,
+                    )
+                else:
+                    require("source_index" not in body, "仅说话人确认接受原话位置", 400)
+                if field == "status":
+                    require(value in STATUSES, "事项状态无效", 400)
+            elif action in ("choose_variant", "keep_variants"):
+                require(
+                    field in ("quantity", "due", "polarity")
+                    and isinstance(body.get("fact_id"), str),
+                    "候选字段无效",
+                    400,
+                )
+                f = next(
+                    (
+                        row
+                        for part in obj["sections"].values()
+                        for row in part
+                        if row["id"] == body["fact_id"]
+                    ),
+                    {},
+                )
+                choices = f.get("variants", {}).get(field) or []
+                require(len(choices) > 1, "该字段没有待核的分歧值", 409)
+                require(
+                    (action == "keep_variants" and "variant_index" not in body)
+                    or (
+                        action == "choose_variant"
+                        and type(body.get("variant_index")) is int
+                        and body["variant_index"] in range(len(choices))
+                    ),
+                    "候选值无效",
+                    400,
+                )
+            elif action == "rebind_task":
+                current = next(
+                    (
+                        f
+                        for f in obj["sections"]["actions"]
+                        if f["id"] == body.get("fact_id")
+                    ),
+                    {},
+                )
+                require(
+                    field == "task_lineage"
+                    and current.get("requires_rebind")
+                    and isinstance(value, str)
+                    and (
+                        value == "new" or value in current.get("possible_ancestors", [])
+                    ),
+                    "须核对当前任务及对应上版原件",
+                    409,
+                )
+                if value != "new":
+                    require(
+                        not any(
+                            f.get("task_anchor_fid") == value
+                            for f in obj["sections"]["actions"]
+                        ),
+                        "这个上版任务已被关联，请先核对或撤回",
+                        409,
+                    )
+            elif action == "undo":
+                target = body.get("target_event")
+                require(
+                    isinstance(target, str) and KEY.fullmatch(target),
+                    "请选择要撤回的修订",
+                    400,
+                )
+                row = db.execute(
+                    "SELECT id FROM wb_minutes_edit WHERE project=? AND mid=? AND run=? AND owner=? AND id=? AND event IN ('confirm','choose_variant','keep_variants','rebind_task')",
+                    (p, mid, h[0], owner, target),
+                ).fetchone()
+                require(row, "找不到此修订", 404)
+                require(
+                    not db.execute(
+                        "SELECT 1 FROM wb_minutes_edit WHERE project=? AND mid=? AND event='undo' AND json_extract(data,'$.target_event')=?",
+                        (p, mid, target),
+                    ).fetchone(),
+                    "修订已经撤回",
+                    409,
+                )
+            else:
+                raise LiveError("未知操作", 400)
+            rev = h[1] + 1
+            db.execute(
+                "INSERT INTO wb_minutes_edit VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    p,
+                    mid,
+                    body["key"],
+                    owner,
+                    h[0],
+                    action,
+                    rev,
+                    encode(body),
+                    time.time(),
+                ),
+            )
+            db.execute(
+                "UPDATE wb_minutes_head SET rev=? WHERE project=? AND mid=?",
+                (rev, p, mid),
+            )
+            obj = make_projection(wb, db, m, owner, include_local_speakers=False)
+            file_content = render(obj)
+            record = wb._archive_file(
+                db, m, "minutes_v2", file_content, "03-会议纪要-阅读版"
+            )
+            wb._save(db, m)
+        updates(g.member, mid)
+        return jsonify(
+            revision=rev,
+            event_id=body["key"],
+            file_state=record.get("state", "save_failed"),
+        )
+
+    @app.get("/live/v2/meetings/<mid>/personal-notes")
+    def personal_notes(mid):
+        local_only()
+        gate()
+        with wb.store.read_transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            rows = db.execute(
+                "SELECT id,rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND NOT COALESCE(json_extract(data,'$.deleted'),0) ORDER BY id",
+                (m["project_id"], mid, g.member["id"]),
+            )
+            return jsonify(
+                notes=[{"id": r[0], "revision": r[1], **json.loads(r[2])} for r in rows]
+            )
+
+    @app.delete("/live/v2/meetings/<mid>/personal-notes/<nid>")
+    def delete_personal_note(mid, nid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True)
+        require(
+            KEY.fullmatch(nid)
+            and isinstance(body, dict)
+            and set(body) == {"expected_revision"}
+            and type(body["expected_revision"]) is int,
+            "删除参数无效",
+            400,
+        )
+        with wb.store.transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            keys = (m["project_id"], mid, g.member["id"], nid)
+            row = db.execute(
+                "SELECT rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND id=?",
+                keys,
+            ).fetchone()
+            require(row and not json.loads(row[1]).get("deleted"), "手记不存在", 404)
+            require(row[0] == body["expected_revision"], "手记已更新", 409)
+            db.execute(
+                "UPDATE wb_minutes_note SET rev=?,data=? WHERE project=? AND mid=? AND owner=? AND id=?",
+                (row[0] + 1, encode({"deleted": True}), *keys),
+            )
+        return jsonify(
+            deleted=True, revision=row[0] + 1, residual="已另存的库文件不会被删除"
+        )
+
+    @app.put("/live/v2/meetings/<mid>/personal-notes/<nid>")
+    def personal_note_edit(mid, nid):
+        local_only()
+        gate()
+        body = request.get_json(silent=True)
+        require(
+            KEY.fullmatch(nid)
+            and isinstance(body, dict)
+            and not set(body) - {"expected_revision", "offset_ms", "text"}
+            and isinstance(body.get("text"), str)
+            and type(body.get("expected_revision")) is int
+            and (
+                body.get("offset_ms") is None
+                or type(body["offset_ms"]) is int
+                and 0 <= body["offset_ms"] < 2**53
+            ),
+            "手记字段无效",
+            400,
+        )
+        require(
+            len(body["text"]) <= 200000,
+            "手记内容超过 200,000 字上限，请精简后重试。",
+            400,
+        )
+        with wb.store.transaction() as db:
+            m = select_meeting(wb, db, g.member, mid, True)
+            keys = (m["project_id"], mid, g.member["id"], nid)
+            row = db.execute(
+                "SELECT rev,data FROM wb_minutes_note WHERE project=? AND mid=? AND owner=? AND id=?",
+                keys,
+            ).fetchone()
+            rev = row[0] if row else 0
+            require(
+                not row or not json.loads(row[1]).get("deleted"),
+                "原手记已删除，请用新手记保存",
+                409,
+            )
+            require(body["expected_revision"] == rev, "手记已有新版本，原文已保留", 409)
+            data = {"text": body["text"], "offset_ms": body.get("offset_ms")}
+            db.execute(
+                "INSERT INTO wb_minutes_note VALUES(?,?,?,?,?,?) ON CONFLICT(project,mid,owner,id) DO UPDATE SET rev=excluded.rev,data=excluded.data",
+                (*keys, rev + 1, encode(data)),
+            )
+        notify_vault(wb, g.member, mid, "after_note")
+        return jsonify(id=nid, revision=rev + 1, **data)
+
+    return project
+
+
+def page_callbacks(wb, actor, work):
+    from live.minutes_pipeline import PROMPT_VERSION
+
+    m = work["meeting"]
+    p, mid = m["project_id"], m["id"]
+    # Reuse only authorized source, model and prompt. Regenerating from a
+    # different transcript, recipient or permission epoch cannot hit the cache.
+    scope = stable(
+        [
+            PROMPT_VERSION,
+            work["minutes_input"],
+            m.get("permissions"),
+            m.get("title"),
+            wb.capabilities.get("settings_revision"),
+            work.get("minutes_owner"),
+        ]
+    )
+
+    def operation(db, phase, ix):
+        now = wb._meeting(db, actor, mid, True)
+        wb.store._acl(db, actor, p, {"agent"})
+        summary = now.get("summary", {})
+        require(
+            wb.capabilities.get("minutes_v2")
+            and wb._grant_current(db, now, m)
+            and now["state"] == "ended"
+            and summary.get("lease_id") == work["lease_id"]
+            and summary.get("state") == "running"
+            and snapshot(wb, db, now)[2] == work["minutes_input"],
+            "纪要输入或授权已变更",
+            409,
+        )
+        return (p, mid, scope, phase, ix)
+
+    def load(phase, ix):
+        with wb.store.read_transaction() as db:
+            row = db.execute(
+                "SELECT data FROM wb_minutes_page WHERE project=? AND mid=? AND scope=? AND pass=? AND ix=?",
+                operation(db, phase, ix),
+            ).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def save(phase, ix, data):
+        with wb.store.transaction() as db:
+            keys = operation(db, phase, ix)
+            db.execute(
+                "INSERT INTO wb_minutes_page VALUES(?,?,?,?,?,?) ON CONFLICT(project,mid,scope,pass,ix) DO UPDATE SET data=excluded.data",
+                (*keys, encode(data)),
+            )
+
+    return {"load_page": load, "save_page": save}
+
+
+def finish(wb, actor, work, result):
+    owner = None
+    with wb.store.transaction() as db:
+        m = wb._hydrate_meeting_summary(
+            db, wb._meeting(db, actor, work["meeting"]["id"], True)
+        )
+        wb.store._acl(db, actor, m["project_id"], {"agent"})
+        summary = m["summary"]
+        require(
+            summary.get("state") == "running"
+            and summary.get("lease_id") == work["lease_id"]
+            and m["state"] == "ended"
+            and wb.capabilities.get("minutes_v2")
+            and wb._grant_current(db, m, work["meeting"])
+            and snapshot(wb, db, m)[2] == work["minutes_input"],
+            "会议或授权已变化，忽略旧结果",
+            409,
+        )
+        require(result.get("minutes_v2") is True, "不能将旧版结果写为新版事实", 409)
+        owner_id = work.get("minutes_owner")
+        if owner_id:
+            owner = wb.store._acl(db, {"id": owner_id}, m["project_id"], {"owner"})
+        result = {
+            **result,
+            "facts": [*result["facts"], *verified_cards(wb, db, m, work["segments"])],
+        }
+        rev = write_run(db, m, work, result)
+        obj = make_projection(wb, db, m, owner_id, include_local_speakers=False)
+        current = wb._archive_file(
+            db, m, "minutes_v2", render(obj), "03-会议纪要-阅读版"
+        )
+        summary.setdefault("attempt", {}).update(
+            file_state=current["state"], accepted=True
+        )
+        summary["minutes_v2_revision"] = rev
+        summary["minutes_v2_requested"] = True
+        wb._end_attempt(db, m, "completed")
+        wb._save(db, m)
+        db.execute(
+            "DELETE FROM wb_minutes_page WHERE project=? AND mid=?",
+            (m["project_id"], m["id"]),
+        )
+    wb.publish_index(m["id"])
+    return owner  # Caller releases the provider lock before optional local archive I/O.
+
+
+def original_hints(wb, db, meeting):
+    """Read-only navigation hints for callers with existing model permissions.
+
+    A template, note, owner edit, generated summary or vault passage is never a
+    new model source. Retain the same transcript-only contracts as V1. Return
+    None for a historical V1-only meeting; return empty for a stale V2 head.
+    """
+    if not head(db, meeting):
+        return None
+    proj = make_projection(wb, db, meeting, None, allow_edits=False)
+    result = {"topics": [], "decisions": [], "actions": [], "open_questions": []}
+    for target, secs in {
+        "topics": ("focus", "discussion"),
+        "decisions": ("decisions",),
+        "actions": ("actions",),
+        "open_questions": ("questions",),
+    }.items():
+        seen = set()
+        for sec in secs:
+            for f in proj["sections"][sec]:
+                if f["id"] in seen or not active_status(f) or not f["source_refs"]:
+                    continue
+                refs = [
+                    {
+                        "segment_id": r["segment_id"],
+                        "revision": r["revision"],
+                        "quote": r["quote"],
+                    }
+                    for r in f["source_refs"]
+                    if not r["disputed"]
+                ]
+                if refs:
+                    result[target].append(
+                        {"text": refs[0]["quote"], "source_refs": refs}
+                    )
+                    seen.add(f["id"])
+    return result

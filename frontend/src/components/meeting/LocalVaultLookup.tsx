@@ -1,0 +1,63 @@
+import {VaultModelConsent,type VaultSnippet} from './VaultModelConsent'
+import {useEffect,useRef,useState} from 'react'
+import {btn,input,message,purposeNames,type Vault,type VaultApi,type VaultIndex} from '../../lib/vaultTypes'
+
+type Purpose='ask'|'verify'|'understand'|'organize'
+type Hit=VaultSnippet
+interface Result {source:string;results:Hit[];next_cursor:number|null;ignored?:number;total?:number}
+/** A user-initiated, purpose-bound read. No result is fed to a model or persisted by the UI. */
+export function LocalVaultLookup({api,purpose,meetingId,initialQuery,fixedVault}:{api:VaultApi;purpose:Purpose;meetingId?:string;initialQuery?:string;fixedVault?:string}){
+  const [open,setOpen]=useState(false),[vaults,setVaults]=useState<Vault[]>([]),[vid,setVid]=useState('')
+  const [q,setQ]=useState(''),[result,setResult]=useState<Result|null>(null),[busy,setBusy]=useState(false),[msg,setMsg]=useState('')
+  const seq=useRef(0)
+  useEffect(()=>{
+    function clear(){++seq.current;setOpen(false);setResult(null);setVaults([]);setVid('');setQ('');setBusy(false);setMsg('')}
+    const hidden=()=>{if(document.hidden)clear()}
+    window.addEventListener('vera-vaults-changed',clear);window.addEventListener('blur',clear);document.addEventListener('visibilitychange',hidden)
+    return()=>{++seq.current;window.removeEventListener('vera-vaults-changed',clear);window.removeEventListener('blur',clear);document.removeEventListener('visibilitychange',hidden)}
+  },[purpose])
+  // Local scope can also be revoked from another client. Recheck metadata only while results
+  // are visible. Removing the result unmounts any derived answer or unsent ticket.
+  const viewedEpoch=vaults.find(x=>x.id===vid)?.epoch
+  useEffect(()=>{
+    if(!result||!vid||viewedEpoch===undefined)return
+    const ctrl=new AbortController(), guard=seq.current;let working=false
+    const invalidateView=()=>{if(ctrl.signal.aborted||seq.current!==guard)return;++seq.current;setResult(null);setVaults([]);setVid('');setBusy(false);setMsg('当前正文授权已变更或无法核对。请重新选择库，不会沿用旧结果。')}
+    const timer=setInterval(async()=>{
+      if(working||document.hidden)return;working=true
+      try{const r=await api<VaultIndex>('/live/v2/vaults',{fresh:true,signal:ctrl.signal})
+        const found=r.vaults.find(x=>x.id===vid)
+        if(!found||found.epoch!==viewedEpoch||found.paused||!found.purposes.includes(purpose)||!found.read_folders.length)invalidateView()
+      }catch{invalidateView()}finally{working=false}
+    },1500)
+    return()=>{ctrl.abort();clearInterval(timer)}
+  },[api,purpose,result,vid,viewedEpoch])
+  async function show(){
+    const n=++seq.current;setMsg('');setResult(null);setQ((initialQuery??'').slice(0,128))
+    if(open){setOpen(false);setBusy(false);return}
+    setBusy(true);setOpen(true)
+    try{const r=await api<VaultIndex>('/live/v2/vaults',{fresh:true})
+      if(n!==seq.current)return
+      const allowed=r.vaults.filter(v=>(!fixedVault||fixedVault===v.id)&&!v.paused&&v.read_folders.length&&v.purposes.includes(purpose))
+      setVaults(allowed);setVid(allowed[0]?.id??'')
+      if(!allowed.length)setMsg('没有为这项用途授权正文读取的库。仅有写入权限不会读取。')
+    }catch(e){if(n===seq.current)setMsg(message(e))}finally{if(n===seq.current)setBusy(false)}
+  }
+  async function search(more=false){
+    if(!vid||!q.trim()||busy||more&&!result?.next_cursor)return
+    const n=++seq.current;setBusy(true);setMsg('')
+    if(!more)setResult(null)
+    try{const d=await api<Result>('/live/v2/vaults/'+encodeURIComponent(vid)+'/search',{method:'POST',body:{query:q.trim(),purpose,explicit:true,...(more?{cursor:result?.next_cursor}:{})}})
+      if(n===seq.current)setResult(prev=>more&&prev?{...d,results:[...prev.results,...d.results]}:d)
+    }catch(e){if(n===seq.current){setResult(null);setMsg(message(e))}}finally{if(n===seq.current)setBusy(false)}
+  }
+  function invalidate(){++seq.current;setResult(null);setBusy(false);setMsg('')}
+  return <section className="text-sm px-3 py-1.5 space-y-2"><button className="underline text-[var(--accent)]" type="button" aria-expanded={open} onClick={()=>void show()}>{open?'收起本机笔记':'查我的笔记'} · {purposeNames[purpose]}</button>
+    {open&&<div className="space-y-2 max-h-56 overflow-auto"><p className="text-xs text-[var(--muted)]">只查你为此用途授权的本机目录。本次检索不会发送给模型。笔记不等于本场原话或独立查证。</p>
+      {!!vaults.length&&<><label>笔记库 <select className={input} value={vid} onChange={e=>{invalidate();setVid(e.target.value)}}>{vaults.map(v=><option key={v.id} value={v.id}>{v.name} · {v.id.slice(-6)}</option>)}</select></label>{' '}
+      <label>笔记关键词 <input className={input} maxLength={128} value={q} onChange={e=>{invalidate();setQ(e.target.value)}}/></label>{' '}
+      <button className={btn} disabled={busy||!q.trim()} onClick={()=>void search()}>仅本次检索</button></>}
+      {result&&<div><p>{result.source} · {typeof result.total==='number'?'去重后匹配 '+result.total+' 项':'已取得 '+result.results.length+' 个匹配片段'}{result.ignored?' · 跳过 '+result.ignored+' 份无法读取的资料':''}</p>{result.results.map((r,i)=><blockquote key={i} className="my-2 pl-2 border-l-2 border-[var(--line)]"><small>{r.source} · {r.path} · 第 {r.line} 行</small><p className="whitespace-pre-wrap">{r.text}</p></blockquote>)}
+      {result.next_cursor!=null&&<button className={btn} disabled={busy} onClick={()=>void search(true)}>继续查看匹配</button>}{meetingId&&<VaultModelConsent key={vid+':'+q+':'+result.results.length} api={api} mid={meetingId} vid={vid} purpose={purpose} rows={result.results} lookup={q}/>}</div>}{msg&&<p role="status">{msg}</p>}
+    </div>}</section>
+}

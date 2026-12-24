@@ -56,9 +56,13 @@ export function createApiClient(config: ApiClientConfig) {
     if ((localMaterial || speakerReview) && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
       throw new ApiError('资料只能在本机应用中使用', 403)
     }
+    const privateMinutes = /^\/live\/v2\/(?:vaults(?:\/|$)|meetings\/[^/]+\/(?:minutes|personal-brief|personal-notes|exports|vaults)(?:[/?]|$))/.test(path)
+    if (privateMinutes && !['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)) {
+      throw new ApiError('纪要工作区与笔记库只能在本机使用', 403)
+    }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
-    const skipCache = localMaterial || speakerReview || opts.fresh === true
+    const skipCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()

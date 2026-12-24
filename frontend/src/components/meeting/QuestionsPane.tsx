@@ -1,3 +1,5 @@
+import {LocalVaultLookup} from './LocalVaultLookup'
+import type {VaultApi} from '../../lib/vaultTypes'
 import { useEffect, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import {
@@ -19,6 +21,7 @@ import { formatShortClock } from '../../lib/format'
 export type QueueFilterKind = QuestionTabKey
 
 export interface QuestionsPaneProps {
+  vaultApi?:VaultApi
   questions: QuestionRecord[]
   meetingId?: string
   evidenceContext?: EvidenceContext
@@ -114,6 +117,7 @@ function emptyQueueStatusCopy(opts: {
 }
 
 export function QuestionsPane({
+  vaultApi,
   questions,
   meetingId,
   evidenceContext,
@@ -337,6 +341,7 @@ export function QuestionsPane({
         </button>
       </div>
 
+      {vaultApi&&<LocalVaultLookup key={meetingScopeKey} api={vaultApi} purpose="verify" meetingId={meetingId} initialQuery={questions.find(q=>q.id===selectedQuestionId)?.title}/>}
       <div className="px-3 py-2 border-b border-[var(--line)] shrink-0">
         <GlassTabs
           key={`queue-filter-${effectiveTheme}`}

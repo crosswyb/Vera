@@ -170,6 +170,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var statusItem: NSStatusItem?
     private let statusShowItem = NSMenuItem(title: "打开 Vera", action: nil, keyEquivalent: "")
     private let statusStopItem = NSMenuItem(title: "停止并保存", action: nil, keyEquivalent: "")
+    private var pendingVaultRoute: VaultNavigation?
+    private var pendingVaultRouteGeneration = UUID()
+    private var choosingVault = false
     private var pendingRecordingRoute: String?
     private let modelItem = NSMenuItem(title: "检查中文模型", action: nil, keyEquivalent: "")
     private let installItem = NSMenuItem(title: "安装中文模型…", action: nil, keyEquivalent: "")
@@ -433,6 +436,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             where hostEnvironment[key] == "1" {
             backendEnvironment[key] = "1"
         }
+        if hostEnvironment["VERA_MINUTES_V2"] == "1" {
+            backendEnvironment["VERA_MINUTES_V2"] = "1"
+        }
         if let raw = hostEnvironment[finishedMemoryAskOptOutKey] {
             guard raw == "0" || raw == "1" else {
                 throw DesktopError(message: invalidFinishedMemoryAskOptOutMessage)
@@ -449,7 +455,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         Self.makeChildEnvironment()
     }
 
+    private static func raiseFileDescriptorLimit(target: rlim_t = 4096) {
+        var lim = rlimit()
+        guard Darwin.getrlimit(RLIMIT_NOFILE, &lim) == 0 else { return }
+        let hardCap: rlim_t = min(lim.rlim_max, 10240)
+        let desired = min(max(lim.rlim_cur, target), hardCap)
+        guard desired > lim.rlim_cur else { return }
+        lim.rlim_cur = desired
+        _ = Darwin.setrlimit(RLIMIT_NOFILE, &lim)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        Self.raiseFileDescriptorLimit()
         buildWindow()
         Task {
             do {
@@ -1607,6 +1624,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         publishNativeState()
         dispatchRecordingRoute()
+        dispatchVaultRoute()
         if workbenchConnected {
             finishWorkbenchStartup()
         } else {
@@ -1719,6 +1737,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard body.count <= 5 else { return }
         let allowedKeys: Set<String>
         switch action {
+        case "chooseObsidianVault":
+            allowedKeys = ["action"]
+        case "openObsidianArtifact":
+            allowedKeys = ["action", "vaultId", "fileId", "blockId"]
         case "playTranscriptSource":
             allowedKeys = ["action", "meetingId", "segmentId", "revision"]
         case "syncLiveSpeakerSession":
@@ -1745,6 +1767,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "workbenchConnected":
             workbenchConnected = true
             finishWorkbenchStartup()
+            dispatchVaultRoute()
         case "workbenchConnectionFailed":
             workbenchConnected = false
             showStartupFailure("应用未能连接本机工作区。")
@@ -1855,6 +1878,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                   let enabled = body["enabled"] as? Bool else { return }
             syncLiveSpeakerSession(meetingID: mid, enabled: enabled)
         case "openConfiguration": openConfiguration()
+        case "chooseObsidianVault": chooseObsidianVault()
+        case "openObsidianArtifact":
+            guard let vault = body["vaultId"] as? String, VaultNavigation.isHandle(vault),
+                  let artifact = body["fileId"] as? String, VaultNavigation.isHandle(artifact) else { return }
+            let block = body["blockId"] as? String
+            guard block.map(VaultNavigation.isHandle) != false else { return }
+            openObsidianArtifact(vault: vault, artifact: artifact, block: block)
         case "chooseOutputDirectory": chooseOutputDirectory()
         case "openOutput":
             if let value = body["meetingId"] {
@@ -2053,6 +2083,123 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             throw DesktopError(message: "无法读取会议文件保存位置。")
         }
         return URL(fileURLWithPath: path, isDirectory: true)
+    }
+
+    private var vaultNavigationReady: Bool {
+        ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] == "1" && speakerQA == nil &&
+            hostReady && !privateStateRejected && !updates.installing && pageLoaded && workbenchConnected && isWorkbench(webView.url)
+    }
+
+    private func chooseObsidianVault() {
+        guard vaultNavigationReady, !choosingVault, let window else { return }
+        choosingVault = true
+        let panel = NSOpenPanel()
+        panel.title = "选择已有 Obsidian 库"
+        panel.message = "仅登记此库。不会自动查看笔记或写入文件，请在设置中分别授权。"
+        panel.prompt = "选择此库"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard let self else { return }
+            guard response == .OK, let selection = panel.url, self.vaultNavigationReady else {
+                self.choosingVault = false
+                return
+            }
+            Task { @MainActor in
+                defer { self.choosingVault = false }
+                do {
+                    let endpoint = "/live/v2/vaults/native-select"
+                    let body = try JSONEncoder().encode(["path": selection.path])
+                    let data = try await self.request(endpoint, body: body, owner: true, speech: true)
+                    guard self.vaultNavigationReady else { return }
+                    let result = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+                    if let token = result?["reconnect"] as? String {
+                        let alert = NSAlert()
+                        alert.messageText = "重新连接原来的 Obsidian 库？"
+                        alert.informativeText = """
+                        所选位置的磁盘标识已变化。请确认这里仍是原来的库。
+                        \(selection.path)
+
+                        确认后，Vera 将核对已导出的文件，恢复原来的读取、写入和自动发布设置。库内文件可能由第三方同步。
+                        """
+                        alert.addButton(withTitle: "取消")
+                        alert.addButton(withTitle: "确认重连")
+                        guard await alert.beginSheetModal(for: window) == .alertSecondButtonReturn,
+                              self.vaultNavigationReady else { return }
+                        let confirm = try JSONEncoder().encode(["path": selection.path, "reconnect": token])
+                        _ = try await self.request(endpoint, body: confirm, owner: true, speech: true)
+                    }
+                    guard self.vaultNavigationReady else { return }
+                    _ = try await self.webView.evaluateJavaScript("window.dispatchEvent(new Event('vera-vaults-changed'))")
+                } catch {
+                    if self.vaultNavigationReady { self.showNativeError(error.localizedDescription) }
+                }
+            }
+        }
+    }
+
+    private func openObsidianArtifact(vault: String, artifact: String, block: String?) {
+        guard vaultNavigationReady else { return }
+        Task { @MainActor in
+            do {
+                var body = ["artifact_id":artifact]
+                if let block { body["block_id"] = block }
+                let data = try await request("/live/v2/vaults/" + vault + "/open-target",
+                    body:try JSONEncoder().encode(body), owner:true, speech:true)
+                guard vaultNavigationReady, let target = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+                      let path = target["path"] as? String else { throw DesktopError(message:"无法确认笔记位置。") }
+                let destination: URL?
+                if let block {
+                    destination = VaultNavigation.obsidianBlock(vault:target["vault"] as? String ?? "",
+                        fileWithAnchor:target["file"] as? String ?? "", expectedBlock:block)
+                } else {
+                    destination = VaultNavigation.obsidianFile(path)
+                }
+                guard let uri = destination else { throw DesktopError(message:"无法确认唯一的笔记或原文块，未打开其他位置。") }
+                guard let app = NSWorkspace.shared.urlForApplication(withBundleIdentifier:"md.obsidian") else {
+                    throw DesktopError(message:"未找到 Obsidian，请按同步记录中的相对位置打开笔记。")
+                }
+                _ = try await NSWorkspace.shared.open([uri], withApplicationAt:app, configuration:NSWorkspace.OpenConfiguration())
+            } catch {
+                if vaultNavigationReady { showNativeError(error.localizedDescription) }
+            }
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        guard ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] == "1", urls.count == 1,
+              let url = urls.first, let route = VaultNavigation(url) else { return }
+        pendingVaultRouteGeneration = UUID()
+        pendingVaultRoute = route
+        dispatchVaultRoute()
+    }
+
+    private func dispatchVaultRoute() {
+        guard hostReady, let route = pendingVaultRoute, vaultNavigationReady else { return }
+        let generation = pendingVaultRouteGeneration
+        pendingVaultRoute = nil
+        Task { @MainActor in
+            do {
+                let body = try JSONEncoder().encode(["meeting":route.meeting, "anchor":route.anchor])
+                let data = try await request("/live/v2/vaults/resolve-link", body:body, owner:true, speech:true)
+                guard generation == pendingVaultRouteGeneration else { return }
+                guard vaultNavigationReady, let result = try JSONSerialization.jsonObject(with:data) as? [String:Any],
+                      let mid = result["meeting_id"] as? String, validMeetingID(mid) else { throw DesktopError(message:"会议链接已失效。") }
+                var destination: [String:Any] = ["meetingId":mid]
+                if route.anchor != "current" {
+                    guard let sid = result["segment_id"] as? String, VaultNavigation.isHandle(sid) else { throw DesktopError(message:"原话版本不可用，未转至其他段落。") }
+                    guard let revision = result["revision"] as? Int, revision > 0 else { throw DesktopError(message:"缺少可核对的原话版本，未打开。") }
+                    destination["segmentId"] = sid
+                    destination["revision"] = revision
+                }
+                let payload = String(decoding:try JSONSerialization.data(withJSONObject:destination), as:UTF8.self)
+                _ = try await webView.evaluateJavaScript("window.dispatchEvent(new CustomEvent('vera-vault-route',{detail:\(payload)}))")
+            } catch {
+                if generation == pendingVaultRouteGeneration && vaultNavigationReady { showNativeError(error.localizedDescription) }
+            }
+        }
     }
 
     private var choosingOutputDirectory = false

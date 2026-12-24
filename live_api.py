@@ -63,6 +63,8 @@ def create_app(database=None, config=None):
             else:
                 if request.endpoint == "speaker_local_internal_analyze_complete":
                     request.max_content_length = 4 * 1024 * 1024
+                elif request.endpoint == "personal_note_edit":
+                    request.max_content_length = 1536 * 1024
                 require(request.is_json, "修改请求必须使用 JSON", 415, **rejected)
         if request.endpoint in {"workbench_attach_reference", "workbench_list_references",
                                 "workbench_search_references", "workbench_locate_reference",
@@ -87,6 +89,8 @@ def create_app(database=None, config=None):
         if isinstance(exc, ValidationError):
             return jsonify(error="字段或动作不符合实时契约"), 400
         if isinstance(exc, HTTPException):
+            if exc.code == 413:
+                return jsonify(error="请求内容超过本机允许上限，请精简后重试。"), 413
             return jsonify(error=exc.description), exc.code
         if isinstance(exc, (ValueError, TypeError)):
             return jsonify(error="请求格式无效"), 400

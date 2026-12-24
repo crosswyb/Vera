@@ -737,6 +737,15 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         points = [point for point in self._summary_points(result, current)
                   if point["anchor"] not in revised_anchors and point["section"] in {"topics", "decisions"}]
         hints = [{k: point[k] for k in ("text", "source_refs", "section")} for point in points]
+        if self.capabilities.get("minutes_v2"):
+            from live.minutes_service import original_hints
+            v2 = original_hints(self, db, meeting)
+            if v2 is not None:
+                # Matching legacy anchors cannot authorize new V2 owner edits.
+                # Only raw transcript quotes (also used by the ask reader) are hints.
+                revisions = []
+                hints = [{**point,"section":section} for section in ("topics","decisions")
+                         for point in v2[section]]
         verification = []
         rows = db.execute("""SELECT data FROM records WHERE kind='wb_question'
             AND json_extract(data,'$.meeting_id')=? AND json_extract(data,'$.state')='completed'
@@ -796,6 +805,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             meeting = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             owner = self.store._acl(db, principal, meeting["project_id"], {"owner"})
             require(meeting["state"] == "ended", "请先结束会议", 409)
+            if self.capabilities.get("minutes_v2"):
+                from live.minutes_service import head
+                require(not head(db, meeting), "新版纪要已启用，请从新版入口修订", 409)
             require(re.fullmatch(r"minutes-[a-f0-9]{24}", anchor), "纪要段落无效", 400)
             require(not rev_export.read_receipt(db, mid),
                     "上次修订已保存，请先在会议文件中重试本地归档", 409)
@@ -1192,12 +1204,24 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     self._stop_pending_summary(db, m)
                     self._save(db, m)
                     continue
+                from live.minutes_service import head as minutes_head
+                if not self.capabilities.get("minutes_v2") and (summary.get("minutes_v2_requested") or minutes_head(db,m)):
+                    self._end_attempt(db,m,"failed","generation_paused")
+                    self._save(db,m)
+                    continue
                 segments = final_segments(self, db, m)
                 target = summary.get("target", summary.get("fingerprint"))
                 if target != transcript_fingerprint(segments):
                     self._invalidate_summary(db, m)
                     self._save(db, m)
                     continue
+                if self.capabilities.get("minutes_v2") and (summary.get("minutes_v2_requested") or summary.get("attempt",{}).get("trigger")=="automatic"):
+                    from live.minutes_budget import status as cost_status
+                    cost = cost_status(db,m,self.provider_settings.current.model,segments)
+                    if cost["paused_reason"]:
+                        self._end_attempt(db,m,"failed","budget_exhausted",{"category":"request","stage":"summarizing","code":"minutes_cost_paused","message":cost["paused_reason"]})
+                        self._save(db,m)
+                        continue
                 summary.update(state="running", lease_id=uid("summary"))
                 attempt = summary.setdefault("attempt", {})
                 attempt["sources"] = sorted({s["source"] for s in segments if s.get("source") in SOURCE_LABELS})
@@ -1209,7 +1233,14 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         # and speech-only hotwords are not a summary grant.
                         "preference_rules": [rule for rule in rules if rule["kind"] == "style"],
                         "summary_presentation": presentation}
-                if summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
+                if self.capabilities.get("minutes_v2") and (
+                    summary.get("minutes_v2_requested") or summary.get("attempt", {}).get("trigger") == "automatic"
+                ):
+                    from live.minutes_service import snapshot
+                    work["segments"], _, work["minutes_input"] = snapshot(self, db, m)
+                    work["minutes_v2_requested"] = True
+                    work["minutes_owner"] = summary.get("requested_by") or m.get("permissions", {}).get("actor_id")
+                elif summary.get("overview_needs_review") and summary.get("result") and not summary.get("regenerate"):
                     current_terms = self._summary_term_corrections(db, m, segments)
                     prior_terms = summary.get("term_corrections") or []
                     if current_terms != prior_terms:
@@ -1246,6 +1277,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     and transcript_fingerprint(segments) == work["fingerprint"],
                     "纪要上下文已变化，已停止后续总结请求", 409)
 
+            if work.get("minutes_v2_requested"):
+                from live.minutes_service import snapshot
+                require(snapshot(self, db, m)[2] == work["minutes_input"], "会议原始依据已变更", 409)
             if dispatch != "dispatched":
                 require(self._summary_card_hints_current(db, m, work, segments),
                         "纪要辅助依据已变更，未采用旧结果。请重试生成。", 409, code="summary_reference_changed")
@@ -1268,6 +1302,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 self._save(db, m)
 
     def finish_summary(self, principal, work, result=None, error=None, error_details=None):
+        if work.get("minutes_v2_requested") and result is not None:
+            from live.minutes_service import finish
+            return finish(self, principal, work, result)
         if result is not None:
             result = validate_summary(result, work["segments"])
         with self.store.transaction() as db:
@@ -1322,11 +1359,13 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 self.business_memory.refresh_learning_sources(db, m)
         self.publish_index(m["id"])
 
-    def retry_summary(self, principal, mid, *, regenerate=False):
+    def retry_summary(self, principal, mid, *, regenerate=False, v2=False):
         with self.store.transaction() as db:
             m = self._hydrate_meeting_summary(db, self._meeting(db, principal, mid, True))
             self.store._acl(db, principal, m["project_id"], {"owner"})
             require(m["state"] == "ended", "请先结束会议", 409)
+            from live.minutes_service import head as minutes_head
+            require(self.capabilities.get("minutes_v2") or not minutes_head(db,m),"已有新版事实，只读保留，不从旧版重新派单",409)
             require(not rev_export.read_receipt(db, mid),
                     "上次修订已保存，请先重试本地归档", 409)
             require(self._summary_allowed(db, m), "本场未启用模型总结", 409)
@@ -1356,6 +1395,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 self._archive_file(db, m, "summary", render_summary(m, segments, status="pending"), "03-会议纪要-状态")
             old["generation"] = old.get("generation", 0) + 1
             old["latest_fingerprint"] = fingerprint
+            old["minutes_v2_requested"] = bool(v2)
+            if not v2 and self.capabilities.get("minutes_v2"):
+                from live.minutes_service import head
+                require(not head(db, m), "新版纪要已启用，请从新版入口继续", 409)
             m["summary"] = old
             self._queue_summary(db, m, fingerprint, principal["id"])
             self._event(db, m, "summary.requested", {})
@@ -1481,6 +1524,15 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议文件已清理", 409)
             record = m.get("base_files", {}).get(kind)
+            if kind == "summary" and getattr(self.store,"_minutes_restore_fence",None):
+                from live.minutes_service import head, make_projection, render
+                if head(db, m):
+                    owner = self.store._acl(db, principal, m["project_id"])["role"] == "owner"
+                    projection = make_projection(self, db, m, principal["id"], allow_edits=owner, include_local_speakers=False)
+                    require(projection["complete"], "新版纪要依据已变化，请重新核对", 409)
+                    current = m.get("base_files", {}).get("minutes_v2") or {}
+                    return {"content": render(projection), "state": current.get("state", "unavailable") if owner else "model_only",
+                            "filename": Path(current.get("path", "03-会议纪要-阅读版.md")).name}
             require(record is not None, "结束会议后自动生成会议文件", 404)
             require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
             member = self.store._acl(db, principal, m["project_id"])

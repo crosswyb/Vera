@@ -811,6 +811,13 @@ class MeetingAskEvidence:
             pos_by_id.setdefault(segment["segment_id"], _segment_position(segment, recordings))
         if overview:
             self.workbench._hydrate_meeting_summary(db, meeting)
+            # V2 references select original transcript excerpts only. Do not pass
+            # private notes, derived Vault prose or after-meeting reassignment to a model.
+            if self.workbench.capabilities.get("minutes_v2"):
+                from live.minutes_service import original_hints
+                hints = original_hints(self.workbench, db, meeting)
+                if hints is not None:
+                    meeting = {**meeting,"summary":{"result":hints}}
             chosen = self._select_overview(
                 meeting, ordered_segments, index_by_id, pos_by_id, mem_by_anchor, limit
             )

@@ -593,6 +593,7 @@ def register_speaker_attribution(app, wb, body):
         authority_root=app.config.get("WORKBENCH_SPEAKER_AUTHORITY_ROOT"),
         backup_root=app.config.get("WORKBENCH_SPEAKER_BACKUP_ROOT"))
     app.extensions["speaker_attribution_synthetic"] = service
+    wb.speaker_attribution = service
     from live.speaker_confirmed_evidence import register_speaker_confirmed_evidence
     from live.speaker_named_reading import NamedReadingRequest, NamedReadingView, SpeakerNamedReading
     from live.speaker_profiles import register_speaker_profiles
