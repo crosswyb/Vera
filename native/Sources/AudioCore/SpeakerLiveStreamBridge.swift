@@ -342,6 +342,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     }
     private var requestedTarget: Endpoint?
     private var attachedTarget: Endpoint?
+    private var onDisconnectHandler: (@Sendable (String) -> Void)?
     private var closed = false
     private var pendingCount = 0
     private let maxPending = 16
@@ -362,6 +363,10 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
 
     init(clock: @escaping () -> UInt64) {
         self.clock = clock
+    }
+
+    public func setOnDisconnect(_ handler: (@Sendable (String) -> Void)?) {
+        lock.withLock { onDisconnectHandler = handler }
     }
 
     public var isArmed: Bool { currentSessionID != nil }
@@ -658,7 +663,15 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
             if !sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current, target: target) {
                 Darwin.close(fd)
                 fd = -1
-                lock.withLock { if grant == current { attachedTarget = nil } }
+                let notifyHandler: (@Sendable (String) -> Void)? = lock.withLock {
+                    guard grant == current else { return nil }
+                    attachedTarget = nil
+                    return onDisconnectHandler
+                }
+                if let notifyHandler {
+                    let sid = current.sessionID
+                    DispatchQueue.global(qos: .utility).async { notifyHandler(sid) }
+                }
             }
         } else if isCurrent(current) {
             bufferedChunks.append(BufferedChunk(startFrame: lower, samples: samples))

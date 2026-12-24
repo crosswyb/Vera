@@ -286,7 +286,43 @@ struct TemplateStoreRollbackProbe {
         )
         precondition(loaded2.complete && loaded2.templates[prof]?.count == 1 && loaded2.templates[prof]?[0] == vec, "fresh vault create failed")
 
-        print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + fresh create PASS")
+        // 5. Interrupted first-time creation (.creating + key already written, .domain missing) resumes cleanly without deleting key!
+        let interruptRoot = baseDir.appendingPathComponent("vault-interrupted-create", isDirectory: true)
+        try FileManager.default.createDirectory(at: interruptRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let intProj = "proj-synthetic-03"
+        let intStore = SpeakerTemplateStore(root: interruptRoot, useLoginKeychainUnlock: false)
+        try await intStore.storeEmbedding(vec, projectID: intProj, ownerID: owner, profileID: prof, sampleID: sample, version: 1, modelGeneration: gen)
+        let intEntries = try FileManager.default.contentsOfDirectory(atPath: interruptRoot.path)
+        let intLeafName = intEntries.first(where: { !$0.hasPrefix(".") })!
+        let intLeafURL = interruptRoot.appendingPathComponent(intLeafName, isDirectory: true)
+        let intKeyName = intEntries.first(where: { $0.hasPrefix(".isolated-vault-key.") })!
+        let intKeyBytes = try Data(contentsOf: interruptRoot.appendingPathComponent(intKeyName))
+        // Simulate interruption right after .creating + keys.create, before .domain and before any .vsc files:
+        for item in try FileManager.default.contentsOfDirectory(atPath: intLeafURL.path) {
+            try FileManager.default.removeItem(at: intLeafURL.appendingPathComponent(item))
+        }
+        var leafStat = stat()
+        precondition(stat(intLeafURL.path, &leafStat) == 0)
+        let parts = intLeafName.split(separator: ".").map(String.init)
+        let intentPayload: [String: Any] = [
+            "version": 1,
+            "scope": ["project": parts[1], "owner": parts[0], "domain": parts[2]],
+            "inode": NSNumber(value: UInt64(leafStat.st_ino)),
+        ]
+        let intentData = try JSONSerialization.data(withJSONObject: intentPayload)
+        let creatingURL = intLeafURL.appendingPathComponent(".creating")
+        try intentData.write(to: creatingURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: creatingURL.path)
+        for ver in UInt64(1)...UInt64(3) {
+            let retryStore = SpeakerTemplateStore(root: interruptRoot, useLoginKeychainUnlock: false)
+            try await retryStore.storeEmbedding(vec, projectID: intProj, ownerID: owner, profileID: prof, sampleID: sample, version: ver, modelGeneration: gen)
+        }
+        let intKeyAfter = try Data(contentsOf: interruptRoot.appendingPathComponent(intKeyName))
+        precondition(intKeyAfter == intKeyBytes, "resumed init must reuse existing master key")
+        precondition(!FileManager.default.fileExists(atPath: creatingURL.path), ".creating must be unlinked once .domain is committed")
+        precondition(FileManager.default.fileExists(atPath: intLeafURL.appendingPathComponent(".domain").path), ".domain must be committed")
+
+        print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + interrupted-create resume + fresh create PASS")
     }
 }
 EOF

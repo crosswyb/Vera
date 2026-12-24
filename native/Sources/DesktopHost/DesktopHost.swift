@@ -192,7 +192,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speakerLocalTask: Task<Void, Never>?
     private var activeSpeakerSessionID: String?
     private var activeSpeakerSources: [AudioSourceKind] = []
+    private var activeSpeakerTargets: [SpeakerLiveTrackTarget] = []
     private var attachedSpeakerSources: Set<AudioSourceKind> = []
+    private var speakerReconnectCount = 0
+    private var speakerReconnectTask: Task<Void, Never>?
     private var speakerLiveWarning: String?
     private var pendingSpeakerIntent: (meeting: String, enabled: Bool)?
     private var speakerAttachTask: Task<Void, Never>?
@@ -3962,6 +3965,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func cancelSpeakerAttachment() {
         speakerAttachTask?.cancel()
         speakerAttachTask = nil
+        speakerReconnectTask?.cancel()
+        speakerReconnectTask = nil
+        activeSpeakerTargets = []
+        speakerReconnectCount = 0
         attachedSpeakerSources = []
         if let pending = pendingSpeakerArm {
             pendingSpeakerArm = nil
@@ -4032,6 +4039,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             return
         }
         if await attachSpeakerTargets(targets, meetingID: meetingID, epoch: epoch, sessionID: sessionID) {
+            activeSpeakerTargets = targets
+            speakerReconnectCount = 0
             await coord.acknowledgeLiveTracks(sessionID: sessionID, sources: expected)
         }
     }
@@ -4106,6 +4115,24 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 let sources = Set(names.compactMap(AudioSourceKind.init(rawValue:)))
                 guard sources.count == names.count, sources.isSubset(of: Set(activeSpeakerSources)) else { return }
                 attachedSpeakerSources = sources
+                if !activeSpeakerTargets.isEmpty, captureState == "listening",
+                   speakerAttachTask == nil, speakerReconnectTask == nil,
+                   sources.count < activeSpeakerTargets.count {
+                    let targets = activeSpeakerTargets
+                    if speakerReconnectCount >= 3 {
+                        disconnectSpeaker(sessionID: sid, epoch: epoch, warn: true)
+                    } else {
+                        speakerReconnectCount += 1
+                        speakerReconnectTask = Task { @MainActor [weak self] in
+                            defer { self?.speakerReconnectTask = nil }
+                            try? await Task.sleep(for: .milliseconds(200))
+                            guard let self, !Task.isCancelled, self.activeMeeting == mid,
+                                  self.activeEpoch == epoch, self.activeSpeakerSessionID == sid,
+                                  self.captureState == "listening" else { return }
+                            _ = await self.attachSpeakerTargets(targets, meetingID: mid, epoch: epoch, sessionID: sid)
+                        }
+                    }
+                }
             } else if let pending = pendingSpeakerArm, pending.sessionID == sid {
                 pendingSpeakerArm = nil
                 guard let raw = event["authorized_start_frames"] as? [String: NSNumber],

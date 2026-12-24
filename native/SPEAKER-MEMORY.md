@@ -1,6 +1,6 @@
-# Native speaker-memory boundary (V1.2)
+# Native speaker-memory boundary (V1.2 / 0.3.1)
 
-**Shipping state: unavailable.** There is no production acoustic grant factory, downloadable model, enabled worker, or voice-profile database in this change. Ordinary local/cloud transcription uses its existing controls. A recording consent, a text-model grant, and a speaker grant are not interchangeable. The trusted workbench can read the constant `speakerMemory` status (protocol version 1; diarization and voice profiles unavailable); no script message opens a vault or enables matching.
+**Shipping state: default-off opt-in.** On-device speaker diarization (`SpeakerWorker` with pinned CoreML LS-EEND + Community-1 models) and AES-GCM encrypted voiceprint storage (`SpeakerVault`) are bundled into `DesktopHost` behind an explicit default-off user setting and per-meeting consent. Developer-ID signed standard builds store domain master keys in macOS `login.keychain-db`; isolated custom `VERA_WORKBENCH_STATE_DIR` workspaces and unsigned local `ad-hoc` builds automatically isolate keys to workspace-scoped `0600` files without touching `login.keychain-db`. Ordinary local/cloud transcription uses its existing controls; a recording consent, a text-model grant, and a speaker grant are not interchangeable. Signed multi-machine / second-account `login.keychain-db` upgrades and real-meeting diarization accuracy remain explicit release-verification items outside offline unit tests.
 
 ## Reproducible engineering checks
 

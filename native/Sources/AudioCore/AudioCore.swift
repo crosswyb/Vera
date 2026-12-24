@@ -94,6 +94,7 @@ public final class AudioCore {
             let epochStartNs = DispatchTime.now().uptimeNanoseconds
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
+                let capturedEpoch = epoch
                 let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
                                            source: makeSource(kind, requested),
                                            echoTracker: echoTracker,
@@ -101,6 +102,13 @@ public final class AudioCore {
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
                                            onFailure: { [weak self] code, detail in
                     self?.failCapture(code: code, detail: detail)
+                }, onSpeakerDisconnect: { [weak self] sid in
+                    guard let self, self.epoch == capturedEpoch, self.state == "running",
+                          self.speakerSession?.id == sid,
+                          let meeting = self.config?.meetingID else { return }
+                    let sources = self.streams.filter { $0.isSpeakerAttached(sessionID: sid) }
+                        .map { $0.kind.rawValue }.sorted()
+                    self.onSpeakerAttached?(meeting, capturedEpoch, sid, sources)
                 })
                 streams.append(stream)
                 // Permission may have taken seconds. Apply the latest grant
@@ -340,12 +348,16 @@ private final class CaptureStream {
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
          echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
-         onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
+         onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void,
+         onSpeakerDisconnect: @escaping @MainActor (String) -> Void = { _ in }) throws {
         self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind; self.source = source
         self.speakerFeed = speakerFeed
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
+        self.liveSpeakerRelay.setOnDisconnect { sessionID in
+            Task { @MainActor in onSpeakerDisconnect(sessionID) }
+        }
     }
 
     func start() throws {

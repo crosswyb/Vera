@@ -161,6 +161,7 @@ private actor SpeakerTemplateStore {
     private enum LeafDirectoryState {
         case missing
         case emptyDir
+        case interruptedCreate
         case nonEmptyDir
         case invalid
     }
@@ -182,17 +183,21 @@ private actor SpeakerTemplateStore {
             return .invalid
         }
         defer { closedir(dir) }
+        var sawCreating = false
         while let entry = readdir(dir) {
             let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
                     String(cString: $0)
                 }
             }
-            if name != "." && name != ".." {
+            if name == "." || name == ".." { continue }
+            if name == ".creating" {
+                sawCreating = true
+            } else {
                 return .nonEmptyDir
             }
         }
-        return .emptyDir
+        return sawCreating ? .interruptedCreate : .emptyDir
     }
 
     private final class CreatedKeyFlag: @unchecked Sendable {
@@ -235,6 +240,7 @@ private actor SpeakerTemplateStore {
         let destinationKeys: any SpeakerMasterKeyProvider = loginKeys ?? isolatedKeys
 
         if noDomain {
+            let createMode: SpeakerVault.OpenMode
             switch Self.inspectLeafDirectory(leafURL) {
             case .nonEmptyDir:
                 // Existing domain directory has files (e.g. .vsc ciphertexts) but is missing .domain.
@@ -242,16 +248,21 @@ private actor SpeakerTemplateStore {
                 throw SpeakerVaultError.conflict
             case .invalid:
                 throw SpeakerVaultError.unsafeDirectory
+            case .interruptedCreate:
+                guard createIfMissing else { throw SpeakerVaultError.unavailable }
+                createMode = .resumeCreate
             case .emptyDir:
                 guard createIfMissing else { throw SpeakerVaultError.unavailable }
                 _ = Darwin.rmdir(leafURL.path)
+                createMode = .create
             case .missing:
                 guard createIfMissing else { throw SpeakerVaultError.unavailable }
+                createMode = .create
             }
             let keyFlag = CreatedKeyFlag()
             let trackedKeys = TrackingSpeakerKeys(base: destinationKeys, flag: keyFlag)
             do {
-                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .create, keys: trackedKeys,
+                _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: createMode, keys: trackedKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
                 _ = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: destinationKeys,
                                      ownerSessionActive: { !Task.isCancelled }) { _, _ in false }
@@ -259,7 +270,8 @@ private actor SpeakerTemplateStore {
             } catch {
                 // Roll back only an empty half-created directory and a key proven to be newly created
                 // during this initialization attempt. Never delete a pre-existing domain master key.
-                if lstat(domainReceiptURL.path, &info) != 0 {
+                if createMode == .create, lstat(domainReceiptURL.path, &info) != 0 {
+                    _ = Darwin.unlink(leafURL.appendingPathComponent(".creating").path)
                     _ = Darwin.rmdir(leafURL.path)
                     if keyFlag.didCreateNewKey {
                         try? destinationKeys.delete(domain: scope.domain)
@@ -540,7 +552,22 @@ actor SpeakerLocalCoordinator {
         let endMS: Int
         let revision: Int
         let acousticRevision: Int
+        let retryCount: Int
         let requestID = UUID().uuidString
+
+        init(meetingID: String, epoch: String, sessionID: String, source: AudioSourceKind,
+             segmentID: String, startMS: Int, endMS: Int, revision: Int, acousticRevision: Int, retryCount: Int = 0) {
+            self.meetingID = meetingID
+            self.epoch = epoch
+            self.sessionID = sessionID
+            self.source = source
+            self.segmentID = segmentID
+            self.startMS = startMS
+            self.endMS = endMS
+            self.revision = revision
+            self.acousticRevision = acousticRevision
+            self.retryCount = retryCount
+        }
     }
 
     private struct LiveEvidence {
@@ -591,6 +618,7 @@ actor SpeakerLocalCoordinator {
     private var latestRequests: [String: PendingLiveSegment] = [:]
     private var inFlightLiveMeta: [String: PendingLiveSegment] = [:]
     private var liveDeliveries: [String: Task<Void, Never>] = [:]
+    private var liveRetryTasks: [String: Task<Void, Never>] = [:]
 
     nonisolated static func currentProcessHasTeamIdentifier() -> Bool {
         var code: SecCode?
@@ -1556,6 +1584,7 @@ actor SpeakerLocalCoordinator {
             if last.source == source, last.startMS == startMS, last.endMS == endMS,
                last.acousticRevision == acousticRevision { return }
             inFlightLiveMeta[last.requestID] = nil
+            liveRetryTasks.removeValue(forKey: last.requestID)?.cancel()
             pendingLiveSegments.removeAll { $0.requestID == last.requestID }
             if let worker = liveWorkers[last.source] {
                 for group in worker.embeddingsByGroup.keys {
@@ -1616,6 +1645,25 @@ actor SpeakerLocalCoordinator {
               latestRequests[item.segmentID]?.requestID == id,
               let quality = result["quality"] as? String, ["speech", "overlap", "unresolved"].contains(quality) else { return }
         inFlightLiveMeta[id] = nil
+        if quality == "unresolved", result["retryable"] as? Bool == true,
+           item.retryCount < 2, liveSessionState == .running {
+            let nextItem = PendingLiveSegment(
+                meetingID: item.meetingID, epoch: item.epoch, sessionID: item.sessionID,
+                source: item.source, segmentID: item.segmentID, startMS: item.startMS,
+                endMS: item.endMS, revision: item.revision, acousticRevision: item.acousticRevision,
+                retryCount: item.retryCount + 1
+            )
+            latestRequests[item.segmentID] = nextItem
+            liveRetryTasks[nextItem.requestID] = Task {
+                defer { liveRetryTasks[nextItem.requestID] = nil }
+                try? await Task.sleep(for: .milliseconds(450))
+                guard !Task.isCancelled, liveSessionID == nextItem.sessionID,
+                      liveSessionState == .running,
+                      latestRequests[nextItem.segmentID]?.requestID == nextItem.requestID else { return }
+                dispatchClassifyToWorker(nextItem)
+            }
+            return
+        }
         liveDeliveries[id] = Task {
             defer { liveDeliveries[id] = nil }
             await deliverLiveResult(item, quality: quality, result: result)
@@ -1671,9 +1719,16 @@ actor SpeakerLocalCoordinator {
     /// Called after capture/finish. Main recording completion never waits on this task.
     func finishLiveSession(sessionID: String) async {
         guard liveSessionID == sessionID, let mid = liveMeetingID, let epoch = liveEpoch else { return }
+        // Flush LS-EEND right-context tails on normal stop only (never on consent revocation).
+        for worker in liveWorkers.values where worker.process.isRunning {
+            let handle = worker.stdinHandle
+            worker.writes.async {
+                try? handle.write(contentsOf: Data("{\"cmd\":\"flush\"}\n".utf8))
+            }
+        }
         let deadline = ContinuousClock.now.advanced(by: .milliseconds(2450))
         while liveSessionID == sessionID, !Task.isCancelled, ContinuousClock.now < deadline,
-              !pendingLiveSegments.isEmpty || !inFlightLiveMeta.isEmpty || !liveDeliveries.isEmpty {
+              !pendingLiveSegments.isEmpty || !inFlightLiveMeta.isEmpty || !liveDeliveries.isEmpty || !liveRetryTasks.isEmpty {
             try? await Task.sleep(for: .milliseconds(20))
         }
         guard liveSessionID == sessionID else { return }
@@ -1714,6 +1769,8 @@ actor SpeakerLocalCoordinator {
         expectedSources = []
         for task in liveDeliveries.values { task.cancel() }
         liveDeliveries.removeAll()
+        for task in liveRetryTasks.values { task.cancel() }
+        liveRetryTasks.removeAll()
         for process in startingWorkers.values where process.isRunning { process.terminate() }
         startingWorkers.removeAll()
         for worker in liveWorkers.values {

@@ -809,6 +809,10 @@ private final class FixtureSpeakerSocket {
 
     func start() throws { listener = try SpeakerLiveSocket.listen(path: target.socketPath) }
 
+    func closeClient() {
+        if client >= 0 { Darwin.close(client); client = -1 }
+    }
+
     private func readable(_ fd: Int32, wait: Int32) -> Bool {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         return poll(&pfd, 1, wait) > 0 && pfd.revents & Int16(POLLIN) != 0
@@ -1143,8 +1147,26 @@ private func verifyConsentGatedSpeakerRelay() throws {
     let liveTail = receivedPackets[chunkCount]
     precondition(liveTail.start == UInt64(chunkCount * chunkFrames) && liveTail.count == 1_600 && abs(liveTail.first - 0.95) < 0.001,
                  "Post-attach live packet mismatch: \(liveTail)")
+
+    // 5. Steady-state peer disconnect must invoke onDisconnect so host can retry or degrade (NEW-03).
+    let disconnectSem = DispatchSemaphore(value: 0)
+    final class DisconnectedBox: @unchecked Sendable { var sessionID: String? }
+    let disconnected = DisconnectedBox()
+    relay.setOnDisconnect { sid in
+        disconnected.sessionID = sid
+        disconnectSem.signal()
+    }
+    slowSocket.closeClient()
+    for extra in 1...4 {
+        relay.enqueue(speakerPCM(0.75, frames: 1_600),
+                      startFrameSourceRate: UInt64(chunkCount * chunkFrames + extra * 1_600),
+                      sourceSampleRate: 16_000)
+    }
+    precondition(disconnectSem.wait(timeout: .now() + .seconds(2)) == .success && disconnected.sessionID == burstSession,
+                 "Steady-state disconnect must trigger onDisconnect for active session")
+    precondition(!relay.isAttached(sessionID: burstSession), "Relay must clear attached state after steady-state disconnect")
     relay.close()
-    print("ConsentGatedSpeakerRelay passed: default-off zero-buffer, arm at 20s drops 12-20s look-behind, session-scoped revoke zeroes buffer, 320 KB delayed-reader prebuffer flush.")
+    print("ConsentGatedSpeakerRelay passed: default-off zero-buffer, arm at 20s drops 12-20s look-behind, session-scoped revoke zeroes buffer, 320 KB delayed-reader prebuffer flush, steady-state onDisconnect.")
 }
 
 @MainActor

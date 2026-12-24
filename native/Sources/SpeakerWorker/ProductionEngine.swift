@@ -693,6 +693,73 @@ private final class ProductionLSEEND {
         return try push([Float](repeating: 0, count: 8000))
     }
 
+    private enum SavedTensor {
+        case bytes(Data)
+        case numbers([NSNumber])
+    }
+
+    private static func snapshotTensor(_ arr: MLMultiArray) -> SavedTensor {
+        if MultiArrayFastIO.isContiguous(arr) {
+            let elemSize: Int
+            switch arr.dataType {
+            case .float16: elemSize = 2
+            case .double: elemSize = 8
+            default: elemSize = 4
+            }
+            return .bytes(Data(bytes: arr.dataPointer, count: arr.count * elemSize))
+        }
+        return .numbers((0..<arr.count).map { arr[$0] })
+    }
+
+    private static func restoreTensor(_ saved: SavedTensor, into arr: MLMultiArray) {
+        switch saved {
+        case let .bytes(data):
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress {
+                    memcpy(arr.dataPointer, base, data.count)
+                }
+            }
+        case let .numbers(nums):
+            for (idx, num) in nums.enumerated() where idx < arr.count {
+                arr[idx] = num
+            }
+        }
+    }
+
+    /// Non-destructively flushes up to `maxSteps` right-context masks already buffered inside
+    /// LS-EEND's 9-step causal delay line, then restores exact recurrent & DSP state for live streaming.
+    func peekBufferedMasks(maxSteps: Int) -> [UInt16] {
+        guard maxSteps > 0 else { return [] }
+        let savedPCM = Array(pcm[pcmHead..<pcm.count])
+        let savedMels = Array(mels[(melHeadFrames * 23)..<mels.count])
+        let savedMean = mean
+        let savedProcessedMels = processedMels
+        let savedModelSteps = modelSteps
+        let savedParity = parity
+        var savedA: [String: SavedTensor] = [:]
+        var savedB: [String: SavedTensor] = [:]
+        for name in stateNames {
+            if let a = bankA[name] { savedA[name] = Self.snapshotTensor(a) }
+            if let b = bankB[name] { savedB[name] = Self.snapshotTensor(b) }
+        }
+        defer {
+            pcm = savedPCM
+            pcmHead = 0
+            mels = savedMels
+            melHeadFrames = 0
+            mean = savedMean
+            processedMels = savedProcessedMels
+            modelSteps = savedModelSteps
+            parity = savedParity
+            for name in stateNames {
+                if let s = savedA[name], let a = bankA[name] { Self.restoreTensor(s, into: a) }
+                if let s = savedB[name], let b = bankB[name] { Self.restoreTensor(s, into: b) }
+            }
+        }
+        let flushed = (try? push([Float](repeating: 0, count: 8000))) ?? []
+        return Array(flushed.prefix(maxSteps))
+    }
+
     private func stepAvailable() throws -> [UInt16] {
         var masks: [UInt16] = []
         guard let flat = frameArr, let ingest = ingestArr, let decode = decodeArr, let logits = logitsOut else {
@@ -1128,6 +1195,7 @@ private struct SegmentResultOutput: Encodable {
     var start_ms: Int? = nil
     var end_ms: Int? = nil
     var revision: Int? = nil
+    var retryable: Bool? = nil
     let segment_id: String
     let quality: String // "speech" | "overlap" | "unresolved"
     let group: String?
@@ -1451,8 +1519,10 @@ private final class LiveAudioState: @unchecked Sendable {
     private var masksFeedEndFrame: UInt64 = 0
     private var masksInitialized = false
     private let lseend: ProductionLSEEND
+    private let lseendLock = NSLock()
     private var residual16k: [Float] = []
     private var stopped = false
+    private var inputFlushed = false
     private var maskWorkerStarted = false
     private var maskWorkerBusy = false
     private var maskEpoch: UInt64 = 0
@@ -1481,15 +1551,66 @@ private final class LiveAudioState: @unchecked Sendable {
         let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
         cond.lock()
         while !stopped {
-            let targetMaskEndStep = Int(min(targetEndFrame16k, masksFeedEndFrame) / 1600)
-            let masksBehind = masksInitialized && (masksStartStep + rawMasks.count) < targetMaskEndStep
-            if maxIngestedFrame >= targetEndFrame16k && !maskWorkerBusy && residual16k.count < 1600 && !masksBehind {
+            let audioReady = maxIngestedFrame >= targetEndFrame16k || inputFlushed
+            let workerIdle = !maskWorkerBusy && residual16k.count < 1600
+            if audioReady && workerIdle {
                 break
             }
             if !cond.wait(until: deadline) {
                 break
             }
         }
+        cond.unlock()
+    }
+
+    /// Normal-close tail flush: pushes remaining buffered samples and 1.0 s of right-context zeros
+    /// strictly into LS-EEND (never into `ring` or saved audio) so final utterances keep full masks.
+    func flushTail() {
+        cond.lock()
+        inputFlushed = true
+        let waitDeadline = Date(timeIntervalSinceNow: 1.0)
+        while !stopped && maskWorkerBusy {
+            if !cond.wait(until: waitDeadline) { break }
+        }
+        guard !stopped, masksInitialized else {
+            cond.broadcast()
+            cond.unlock()
+            return
+        }
+        let tail16 = residual16k
+        residual16k.removeAll(keepingCapacity: true)
+        let epochSnap = maskEpoch
+        let shouldReset = pendingLSEENDReset
+        pendingLSEENDReset = false
+        let maxAllowedSteps = Int((masksFeedEndFrame + 1599) / 1600)
+        maskWorkerBusy = true
+        cond.unlock()
+
+        var flushedMasks: [UInt16] = []
+        lseendLock.lock()
+        if shouldReset {
+            try? lseend.reset()
+        }
+        if !tail16.isEmpty {
+            let chunk8 = decimate16kTo8k(tail16)
+            if let m = try? lseend.push(chunk8) {
+                flushedMasks.append(contentsOf: m)
+            }
+        }
+        if let fin = try? lseend.finish() {
+            flushedMasks.append(contentsOf: fin)
+        }
+        lseendLock.unlock()
+
+        cond.lock()
+        if maskEpoch == epochSnap {
+            let room = max(0, maxAllowedSteps - (masksStartStep + rawMasks.count))
+            if room > 0 && !flushedMasks.isEmpty {
+                rawMasks.append(contentsOf: flushedMasks.prefix(room))
+            }
+        }
+        maskWorkerBusy = false
+        cond.broadcast()
         cond.unlock()
     }
 
@@ -1521,11 +1642,13 @@ private final class LiveAudioState: @unchecked Sendable {
             maskWorkerBusy = true
             cond.unlock()
 
+            lseendLock.lock()
             if shouldReset {
                 try? lseend.reset()
             }
             let chunk8 = decimate16kTo8k(chunk16)
             let masks = try? lseend.push(chunk8)
+            lseendLock.unlock()
 
             cond.lock()
             if maskEpoch == epochSnap, let masks {
@@ -1629,6 +1752,15 @@ private final class LiveAudioState: @unchecked Sendable {
         if !maskSamples.isEmpty {
             residual16k.append(contentsOf: maskSamples)
             masksFeedEndFrame = max(masksFeedEndFrame, maskStart + UInt64(maskSamples.count))
+            if residual16k.count > maxSamples {
+                let dropSteps = (residual16k.count - maxSamples + 1599) / 1600
+                let dropSamples = min(residual16k.count, dropSteps * 1600)
+                residual16k.removeFirst(dropSamples)
+                rawMasks.removeAll(keepingCapacity: true)
+                masksStartStep = Int((masksFeedEndFrame - UInt64(residual16k.count)) / 1600)
+                maskEpoch &+= 1
+                pendingLSEENDReset = true
+            }
         }
         if !maskWorkerStarted && residual16k.count >= 1600 {
             maskWorkerStarted = true
@@ -1637,24 +1769,48 @@ private final class LiveAudioState: @unchecked Sendable {
     }
 
     func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?, maskEpoch: UInt64) {
+        let res = extractWindowWithStatus(startMS: startMS, endMS: endMS)
+        return (res.samples, res.overlapFraction, res.dominantSlot, res.maskEpoch)
+    }
+
+    func extractWindowWithStatus(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?, maskEpoch: UInt64, audioIncomplete: Bool) {
         cond.lock()
         defer { cond.unlock() }
         let currentEpoch = maskEpoch
+        let wantStart = UInt64(max(0, startMS)) * 16
+        let wantEnd = UInt64(max(0, endMS)) * 16
+        let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
+        let audioIncomplete = !inputFlushed && maxIngestedFrame < wantEnd
+        guard wantCount > 0 else { return (nil, 0, nil, currentEpoch, audioIncomplete) }
+
         let absLo = max(0, startMS / 100)
         let absHi = max(absLo + 1, (endMS + 99) / 100)
         let relLo = absLo - masksStartStep
         let relHi = absHi - masksStartStep
         let neededSteps = max(1, absHi - absLo)
-        let coveredSteps = max(0, min(absHi, masksStartStep + rawMasks.count) - max(absLo, masksStartStep))
-        guard !rawMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
-            return (nil, 0, nil, currentEpoch)
+        var effectiveMasks = rawMasks
+        let coveredRaw = max(0, min(absHi, masksStartStep + effectiveMasks.count) - max(absLo, masksStartStep))
+        if (effectiveMasks.isEmpty || Double(coveredRaw) / Double(neededSteps) < 0.80),
+           masksInitialized, !pendingLSEENDReset, !maskWorkerBusy, residual16k.count < 1600 {
+            let feedSteps = Int(masksFeedEndFrame / 1600)
+            let buffered = feedSteps - (masksStartStep + effectiveMasks.count)
+            if buffered > 0 {
+                lseendLock.lock()
+                let peeked = lseend.peekBufferedMasks(maxSteps: min(buffered, 12))
+                lseendLock.unlock()
+                effectiveMasks.append(contentsOf: peeked)
+            }
+        }
+        let coveredSteps = max(0, min(absHi, masksStartStep + effectiveMasks.count) - max(absLo, masksStartStep))
+        guard !effectiveMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
+            return (nil, 0, nil, currentEpoch, audioIncomplete)
         }
         var overlap = 0.0
         var slot: Int? = nil
-        if !rawMasks.isEmpty && relHi > 0 && relLo < rawMasks.count {
+        if !effectiveMasks.isEmpty && relHi > 0 && relLo < effectiveMasks.count {
             let padLo = max(0, relLo - 2)
-            let padHi = min(rawMasks.count, relHi + 2)
-            let localSmoothed = ProductionLSEEND.medianSmooth(Array(rawMasks[padLo..<padHi]))
+            let padHi = min(effectiveMasks.count, relHi + 2)
+            let localSmoothed = ProductionLSEEND.medianSmooth(Array(effectiveMasks[padLo..<padHi]))
             let winLo = max(0, relLo - padLo)
             let winHi = min(localSmoothed.count, relHi - padLo)
             if winHi > winLo {
@@ -1678,16 +1834,11 @@ private final class LiveAudioState: @unchecked Sendable {
             }
         }
 
-        let wantStart = UInt64(max(0, startMS)) * 16
-        let wantEnd = UInt64(max(0, endMS)) * 16
-        let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
-        guard wantCount > 0 else { return (nil, 0, nil, currentEpoch) }
-
         let floorFrame = max(ringStartFrame, authorizedStartFrame)
         let ringEnd = ringStartFrame + UInt64(ring.count)
         let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
-        guard hi > lo else { return (nil, 0, nil, currentEpoch) }
+        guard hi > lo else { return (nil, 0, nil, currentEpoch, audioIncomplete) }
 
         // Subtract all dropped-frame gap ranges inside [lo, hi) so dropped packets never inflate coverage (G3).
         var droppedFrames: UInt64 = 0
@@ -1704,11 +1855,11 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
         guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
-            return (nil, 0, nil, currentEpoch)
+            return (nil, 0, nil, currentEpoch, audioIncomplete)
         }
         let iLo = Int(lo - ringStartFrame)
         let iHi = Int(hi - ringStartFrame)
-        return (Array(ring[iLo..<iHi]), overlap, slot, currentEpoch)
+        return (Array(ring[iLo..<iHi]), overlap, slot, currentEpoch, false)
     }
 }
 
@@ -1823,6 +1974,10 @@ private func handleLiveSession(_ firstLine: Data) throws {
             markStop()
             break
         }
+        if cmd.cmd == "flush" {
+            state.flushTail()
+            continue
+        }
         if cmd.cmd == "classify_segment",
            let requestID = cmd.request_id, !requestID.isEmpty,
            let segID = cmd.segment_id, let sMS = cmd.start_ms, let eMS = cmd.end_ms,
@@ -1831,14 +1986,14 @@ private func handleLiveSession(_ firstLine: Data) throws {
             if eMS > sMS {
                 state.waitForWatermark(targetEndFrame16k: UInt64(eMS) * 16, timeoutSeconds: 0.40)
             }
-            let (samples, overlapFrac, dominantSlot, winEpoch) = state.extractWindow(startMS: sMS, endMS: eMS)
+            let (samples, overlapFrac, dominantSlot, winEpoch, audioIncomplete) = state.extractWindowWithStatus(startMS: sMS, endMS: eMS)
             if winEpoch != activeVoteEpoch {
                 slotToGroupVotes.removeAll()
                 activeVoteEpoch = winEpoch
             }
             var out: SegmentResultOutput
             if samples == nil {
-                out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
+                out = SegmentResultOutput(retryable: audioIncomplete ? true : nil, segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
             } else if overlapFrac >= 0.35 {
                 out = SegmentResultOutput(segment_id: segID, quality: "overlap", group: nil, voiced_ms: 0, embedding: nil)
             } else if let samples, !samples.isEmpty {

@@ -457,13 +457,19 @@ enum SpeakerVaultUse { case stage, read, erase }
 /// authorization and activation; these receipts pin which local files it may
 /// use. Neither receipt nor ciphertext can restore revoked ledger authority.
 final class SpeakerVault {
-    enum OpenMode { case create, use, cleanup }
+    enum OpenMode { case create, resumeCreate, use, cleanup }
     enum Erasure { case removed, unallocated }
     enum LegacyMigrationOutcome { case notNeeded, migrated }
     private struct DirectoryReceipt: Codable, Equatable {
         let scope: SpeakerVaultScope
         let identity: SpeakerFileIdentity
         let keychain: SpeakerKeychainTarget?
+    }
+    private struct CreationIntentReceipt: Codable, Equatable {
+        let version: Int
+        let scope: SpeakerVaultScope
+        let inode: UInt64
+        let keychainPath: String?
     }
     private struct WriteReceipt: Codable, Equatable {
         let ref: SpeakerSampleVersion
@@ -509,19 +515,36 @@ final class SpeakerVault {
             if mode == .create {
                 guard keys != nil else { throw SpeakerVaultError.unavailable }
                 guard mkdirat(parentFD, domain, 0o700) == 0 else { throw SpeakerVaultError.conflict }
+            } else if mode == .resumeCreate {
+                guard keys != nil else { throw SpeakerVaultError.unavailable }
             }
             fd = openat(parentFD, domain, flags)
             guard fd >= 0, flock(fd, LOCK_EX | LOCK_NB) == 0 else { throw SpeakerVaultError.unavailable }
             let identity = try Self.directoryIdentity(fd)
             guard identity.device == parentIdentity.device else { throw SpeakerVaultError.unsafeDirectory }
             let target = (keys as? FileKeychainSpeakerKeys)?.target
-            if mode == .create {
+            if mode == .create || mode == .resumeCreate {
                 var mutableLocation = location
                 var values = URLResourceValues()
                 values.isExcludedFromBackup = true
                 try mutableLocation.setResourceValues(values)
                 try Self.assertExcludedFromBackup(location)
-                _ = try keys?.create(domain: scope.domain)
+                if mode == .create {
+                    let intent = CreationIntentReceipt(version: 1, scope: scope, inode: identity.inode, keychainPath: target?.path)
+                    try Self.putReceipt(intent, ".creating", fd)
+                    guard synchronizeDirectory(fd) == 0, fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
+                    _ = try keys?.create(domain: scope.domain)
+                } else {
+                    guard Self.containsOnlyCreationIntent(fd) else { throw SpeakerVaultError.conflict }
+                    let intent: CreationIntentReceipt = try Self.getReceipt(".creating", fd)
+                    guard intent.version == 1, intent.scope == scope, intent.inode == identity.inode,
+                          intent.keychainPath == target?.path else {
+                        throw SpeakerVaultError.conflict
+                    }
+                    if (try? keys?.read(domain: scope.domain)) == nil {
+                        _ = try keys?.create(domain: scope.domain)
+                    }
+                }
                 // Pin the post-SecItemAdd committed file-keychain inode so
                 // read-only reopens detect any external replacement of the file.
                 let pinnedTarget: SpeakerKeychainTarget?
@@ -535,7 +558,8 @@ final class SpeakerVault {
                     pinnedTarget = nil
                 }
                 try Self.putReceipt(DirectoryReceipt(scope:scope, identity:identity, keychain:pinnedTarget), ".domain", fd)
-                guard fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
+                _ = unlinkat(fd, ".creating", 0)
+                guard synchronizeDirectory(fd) == 0, fsync(parentFD) == 0 else { throw SpeakerVaultError.unavailable }
             } else {
                 let receipt: DirectoryReceipt = try Self.getReceipt(".domain", fd)
                 guard receipt.scope == scope, receipt.identity.inode == identity.inode else { throw SpeakerVaultError.unsafeDirectory }
@@ -569,6 +593,31 @@ final class SpeakerVault {
 
     deinit { close(directory); close(parent) }
     func invalidate() { invalidated = true }
+
+    private static func containsOnlyCreationIntent(_ dirFD: Int32) -> Bool {
+        let dupFD = dup(dirFD)
+        guard dupFD >= 0 else { return false }
+        guard let dir = fdopendir(dupFD) else {
+            close(dupFD)
+            return false
+        }
+        defer { closedir(dir) }
+        var sawIntent = false
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            if name == ".creating" {
+                sawIntent = true
+            } else {
+                return false
+            }
+        }
+        return sawIntent
+    }
 
     private static func assertExcludedFromBackup(_ url: URL) throws {
         guard try url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == true else {
