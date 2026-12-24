@@ -89,3 +89,16 @@ it('opens the local finished-card basis, never treating it as a quote or rich te
   expect(screen.getByText(/合成试点.*2026-08-01.*版本 3/)).toBeVisible()
   expect(screen.queryByRole('link', { name: '复核单' })).toBeNull()
 })
+
+it('decodes numeric ASCII punctuation entities from minutes_v2 Markdown literally without enabling links', () => {
+  const md = [
+    '# Suite03&#45;07&#45;08 验收测试 · 会议纪要',
+    '',
+    '- 核对 &#91;链接文本&#93;&#40;https&#58;//example.invalid&#41; 与 `&#45;` 原文',
+  ].join('\n')
+  render(<MarkdownView content={md} />)
+  expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Suite03-07-08 验收测试 · 会议纪要')
+  expect(screen.getByText(/核对 \[链接文本\]\(https:\/\/example\.invalid\)/)).toBeVisible()
+  expect(screen.queryByRole('link')).toBeNull()
+  expect(screen.getByText('&#45;').tagName).toBe('CODE')
+})

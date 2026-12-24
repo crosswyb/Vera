@@ -79,7 +79,26 @@ function protectLiterals(
   return { source, text: (value: string) => value.replace(token, (_, index) => values[Number(index)] ?? '') }
 }
 
+const ASCII_PUNCTUATION = new Set('!"#$%&\'()*+,-./:;<=>?@[\\]^_`{|}~')
+
+// Minutes v2 / Obsidian Markdown escapes ASCII punctuation in literal text as
+// numeric entities (e.g. `&#45;` for `-`) to neutralize Markdown syntax.
+// Decode those entities only at the JSX text-node leaf, after Markdown parsing,
+// so headings and facts stay readable without re-enabling links or formatting.
+function decodePunctuationEntities(value: string): string {
+  if (!value.includes('&#')) return value
+  return value.replace(/&#(\d{2,3});/g, (raw, digits) => {
+    const code = Number(digits)
+    if (code >= 33 && code <= 126) {
+      const ch = String.fromCharCode(code)
+      if (ASCII_PUNCTUATION.has(ch)) return ch
+    }
+    return raw
+  })
+}
+
 function renderInline(text: string, literal: (value: string) => string): React.ReactNode[] {
+  const leaf = (value: string) => decodePunctuationEntities(literal(value))
   const nodes: React.ReactNode[] = []
   const pattern = /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))/g
   let lastIndex = 0
@@ -88,11 +107,11 @@ function renderInline(text: string, literal: (value: string) => string): React.R
 
   while ((match = pattern.exec(text)) !== null) {
     if (match.index > lastIndex) {
-      nodes.push(literal(text.slice(lastIndex, match.index)))
+      nodes.push(leaf(text.slice(lastIndex, match.index)))
     }
     const token = match[0]
     if (token.startsWith('**') && token.endsWith('**')) {
-      nodes.push(<strong key={key++}>{literal(token.slice(2, -2))}</strong>)
+      nodes.push(<strong key={key++}>{leaf(token.slice(2, -2))}</strong>)
     } else if (token.startsWith('`') && token.endsWith('`')) {
       nodes.push(<code key={key++}>{literal(token.slice(1, -1))}</code>)
     } else if (token.startsWith('[')) {
@@ -103,20 +122,20 @@ function renderInline(text: string, literal: (value: string) => string): React.R
         if (parsed) {
           nodes.push(
             <a key={key++} href={parsed.href} target="_blank" rel="noopener noreferrer">
-              {literal(m[1])}
+              {leaf(m[1])}
             </a>,
           )
         } else {
-          nodes.push(destination === m[2] ? literal(m[1]) : literal(token))
+          nodes.push(destination === m[2] ? leaf(m[1]) : leaf(token))
         }
       } else {
-        nodes.push(literal(token))
+        nodes.push(leaf(token))
       }
     }
     lastIndex = match.index + token.length
   }
   if (lastIndex < text.length) {
-    nodes.push(literal(text.slice(lastIndex)))
+    nodes.push(leaf(text.slice(lastIndex)))
   }
   return nodes
 }
