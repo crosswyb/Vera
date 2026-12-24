@@ -372,11 +372,8 @@ struct SpeakerMatcher {
                 let dot = zip(query, vals).reduce(0.0) { $0 + $1.0 * ($1.1 / norm) }
                 if dot.isFinite { scores.append(dot) }
             }
-            guard !scores.isEmpty else { continue }
-            let sorted = scores.sorted()
-            let mid = sorted.count / 2
-            let med = sorted.count.isMultiple(of: 2) ? (sorted[mid - 1] + sorted[mid]) / 2.0 : sorted[mid]
-            ranked.append((pid, med))
+            guard let bestTemplateScore = scores.max() else { continue }
+            ranked.append((pid, bestTemplateScore))
         }
         guard !ranked.isEmpty else { return nil }
         ranked.sort { $0.score > $1.score }

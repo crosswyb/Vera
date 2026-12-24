@@ -964,9 +964,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         speakerLocalToken = ""
     }
 
-    private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?) {
+    private func handleCoordinatorLiveRevoked(meetingID: String, epoch: String, sessionID: String?, unexpected: Bool = false) {
         guard activeMeeting == meetingID, let sessionID else { return }
-        disconnectSpeaker(sessionID: sessionID, epoch: epoch)
+        disconnectSpeaker(sessionID: sessionID, epoch: epoch, warn: unexpected)
     }
 
     private func reconnectHost() {
@@ -1645,9 +1645,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         self?.notifyWorkbenchMeetingDirty(mid)
                     }
                 },
-                onLiveSessionRevoked: { [weak self] mid, ep, sid in
+                onLiveSessionRevoked: { [weak self] mid, ep, sid, unexpected in
                     Task { @MainActor [weak self] in
-                        self?.handleCoordinatorLiveRevoked(meetingID: mid, epoch: ep, sessionID: sid)
+                        self?.handleCoordinatorLiveRevoked(meetingID: mid, epoch: ep, sessionID: sid, unexpected: unexpected)
                     }
                 }
             )

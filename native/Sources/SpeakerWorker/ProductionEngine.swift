@@ -1454,6 +1454,10 @@ private final class LiveAudioState: @unchecked Sendable {
     private let lseend: ProductionLSEEND
     private var residual16k: [Float] = []
     private var stopped = false
+    private var maskWorkerStarted = false
+    private var maskWorkerBusy = false
+    private var maskEpoch: UInt64 = 0
+    private var pendingLSEENDReset = false
 
     init(lseend: ProductionLSEEND, authorizedStartFrame: UInt64? = nil) {
         self.lseend = lseend
@@ -1477,12 +1481,61 @@ private final class LiveAudioState: @unchecked Sendable {
     func waitForWatermark(targetEndFrame16k: UInt64, timeoutSeconds: TimeInterval = 0.40) {
         let deadline = Date(timeIntervalSinceNow: timeoutSeconds)
         cond.lock()
-        while !stopped && maxIngestedFrame < targetEndFrame16k {
+        while !stopped && (maxIngestedFrame < targetEndFrame16k || maskWorkerBusy || residual16k.count >= 1600) {
             if !cond.wait(until: deadline) {
                 break
             }
         }
         cond.unlock()
+    }
+
+    private func startMaskWorkerLocked() {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.runMaskWorkerLoop()
+        }
+    }
+
+    private func runMaskWorkerLoop() {
+        while true {
+            cond.lock()
+            while !stopped && residual16k.count < 1600 {
+                cond.wait()
+            }
+            if stopped {
+                maskWorkerBusy = false
+                cond.broadcast()
+                cond.unlock()
+                return
+            }
+            // Drain aligned 100 ms steps (up to 1.0 s per batch) off the socket reader thread.
+            let take = min((residual16k.count / 1600) * 1600, 16_000)
+            let chunk16 = Array(residual16k.prefix(take))
+            residual16k.removeFirst(take)
+            let epochSnap = maskEpoch
+            let shouldReset = pendingLSEENDReset
+            pendingLSEENDReset = false
+            maskWorkerBusy = true
+            cond.unlock()
+
+            if shouldReset {
+                try? lseend.reset()
+            }
+            let chunk8 = decimate16kTo8k(chunk16)
+            let masks = try? lseend.push(chunk8)
+
+            cond.lock()
+            if maskEpoch == epochSnap, let masks {
+                rawMasks.append(contentsOf: masks)
+                if rawMasks.count > 216_000 {
+                    let dropCount = rawMasks.count - 216_000
+                    rawMasks.removeFirst(dropCount)
+                    masksStartStep += dropCount
+                }
+            }
+            maskWorkerBusy = false
+            cond.broadcast()
+            cond.unlock()
+        }
     }
 
     func ingest(startFrame: UInt64, samples: [Float]) {
@@ -1542,38 +1595,40 @@ private final class LiveAudioState: @unchecked Sendable {
         gapRanges.removeAll { $0.end <= ringStartFrame }
         maxIngestedFrame = max(maxIngestedFrame, ringStartFrame + UInt64(ring.count))
 
-        // 2. Maintain time-aligned 10 Hz LS-EEND masks (1600 samples at 16 kHz = 100 ms = 1 step).
+        // 2. Maintain time-aligned 10 Hz LS-EEND masks asynchronously off the socket read loop.
+        var maskStart = effStart
+        var maskSamples = effSamples
         if !masksInitialized {
             masksInitialized = true
-            masksStartStep = Int(effStart / 1600)
-            masksFeedEndFrame = effStart
-        } else if effStart > masksFeedEndFrame {
-            let gap = effStart - masksFeedEndFrame
+            masksStartStep = Int(maskStart / 1600)
+            masksFeedEndFrame = maskStart
+        } else if maskStart > masksFeedEndFrame {
+            let gap = maskStart - masksFeedEndFrame
             if gap >= UInt64(maxSamples) {
                 residual16k.removeAll(keepingCapacity: true)
                 rawMasks.removeAll(keepingCapacity: true)
-                masksStartStep = Int(effStart / 1600)
+                masksStartStep = Int(maskStart / 1600)
                 maskEpoch &+= 1
-                try? lseend.reset()
+                pendingLSEENDReset = true
             } else {
                 residual16k.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
             }
-        }
-        residual16k.append(contentsOf: effSamples)
-        masksFeedEndFrame = max(masksFeedEndFrame, effStart + UInt64(effSamples.count))
-        let even = (residual16k.count / 2) * 2
-        if even >= 1600 {
-            let chunk16 = Array(residual16k.prefix(even))
-            residual16k.removeFirst(even)
-            let chunk8 = decimate16kTo8k(chunk16)
-            if let masks = try? lseend.push(chunk8) {
-                rawMasks.append(contentsOf: masks)
-                if rawMasks.count > 216_000 {
-                    let dropCount = rawMasks.count - 216_000
-                    rawMasks.removeFirst(dropCount)
-                    masksStartStep += dropCount
-                }
+        } else if maskStart < masksFeedEndFrame {
+            let overlap = Int(masksFeedEndFrame - maskStart)
+            if overlap >= maskSamples.count {
+                maskSamples = []
+            } else {
+                maskStart = masksFeedEndFrame
+                maskSamples = Array(maskSamples.dropFirst(overlap))
             }
+        }
+        if !maskSamples.isEmpty {
+            residual16k.append(contentsOf: maskSamples)
+            masksFeedEndFrame = max(masksFeedEndFrame, maskStart + UInt64(maskSamples.count))
+        }
+        if !maskWorkerStarted && residual16k.count >= 1600 {
+            maskWorkerStarted = true
+            startMaskWorkerLocked()
         }
     }
 
@@ -1661,6 +1716,27 @@ private func readExact(fd: Int32, count: Int) -> Data? {
     return Data(buf)
 }
 
+private let liveSocketPathLock = NSLock()
+private var activeLiveCaptureSocketPath: String?
+private var workerSigtermSource: DispatchSourceSignal?
+
+private func setActiveLiveCaptureSocketPath(_ path: String?) {
+    liveSocketPathLock.withLock {
+        activeLiveCaptureSocketPath = path
+    }
+}
+
+private func cleanupLiveSocketIfPresent() {
+    let path: String? = liveSocketPathLock.withLock {
+        let p = activeLiveCaptureSocketPath
+        activeLiveCaptureSocketPath = nil
+        return p
+    }
+    if let path {
+        unlink(path)
+    }
+}
+
 private func handleLiveSession(_ firstLine: Data) throws {
     let cfg = try JSONDecoder().decode(LiveSessionInit.self, from: firstLine)
     guard getppid() == cfg.host_pid, cfg.host_pid > 1 else {
@@ -1675,8 +1751,10 @@ private func handleLiveSession(_ firstLine: Data) throws {
     var activeVoteEpoch: UInt64 = 0
 
     let listenFD = try SpeakerLiveSocket.listen(path: cfg.capture_socket)
+    setActiveLiveCaptureSocketPath(cfg.capture_socket)
     defer {
         Darwin.close(listenFD)
+        setActiveLiveCaptureSocketPath(nil)
         unlink(cfg.capture_socket)
     }
 
@@ -1695,8 +1773,8 @@ private func handleLiveSession(_ firstLine: Data) throws {
         state.signalStop()
     }
 
-    // Background audio ingest thread
-    DispatchQueue.global(qos: .utility).async {
+    // Background audio ingest thread: stays alive for reconnects from the same verified source_pid.
+    DispatchQueue.global(qos: .userInitiated).async {
         var pfd = pollfd(fd: listenFD, events: Int16(POLLIN), revents: 0)
         while !isStopped() {
             let pr = poll(&pfd, 1, 250)
@@ -1707,6 +1785,7 @@ private func handleLiveSession(_ firstLine: Data) throws {
                 Darwin.close(clientFD)
                 continue
             }
+            SpeakerLiveSocket.configureBuffers(fd: clientFD)
             while !isStopped() {
                 guard let header = readExact(fd: clientFD, count: 16) else { break }
                 let magic = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 0, as: UInt32.self).littleEndian }
@@ -1720,7 +1799,6 @@ private func handleLiveSession(_ firstLine: Data) throws {
                 state.ingest(startFrame: startFrame, samples: floats)
             }
             Darwin.close(clientFD)
-            break
         }
     }
 
@@ -1790,6 +1868,15 @@ private func handleLiveSession(_ firstLine: Data) throws {
 
 func runProductionSpeakerWorker() -> Never {
     signal(SIGPIPE, SIG_IGN)
+    signal(SIGTERM, SIG_IGN)
+    let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+    termSource.setEventHandler {
+        cleanupLiveSocketIfPresent()
+        SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
+        Darwin._exit(0)
+    }
+    workerSigtermSource = termSource
+    termSource.resume()
     do {
         if CommandLine.arguments.contains("--live-session") {
             guard let first = readLine(strippingNewline: true),
@@ -1797,6 +1884,7 @@ func runProductionSpeakerWorker() -> Never {
                 throw WorkerEngineError.invalidRequest("missing_init")
             }
             try handleLiveSession(data)
+            SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
             exit(0)
         }
         let raw = FileHandle.standardInput.readDataToEndOfFile()
@@ -1813,6 +1901,7 @@ func runProductionSpeakerWorker() -> Never {
         default:
             throw WorkerEngineError.invalidRequest("unknown_mode")
         }
+        SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
         exit(0)
     } catch {
         let code: String
@@ -1825,6 +1914,8 @@ func runProductionSpeakerWorker() -> Never {
         }
         let payload = "{\"ok\":false,\"error\":\"\(code)\"}\n"
         FileHandle.standardOutput.write(Data(payload.utf8))
+        cleanupLiveSocketIfPresent()
+        SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
         exit(69)
     }
 }

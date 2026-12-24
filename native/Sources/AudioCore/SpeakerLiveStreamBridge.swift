@@ -8,6 +8,14 @@ import Foundation
 public enum SpeakerLiveSocket {
     public static let magic: UInt32 = 0x5653_504B // "VSPK"
     public static let maxPacketSamples: Int = 16_000
+    public static let socketBufferBytes: Int32 = 262_144
+
+    public static func configureBuffers(fd: Int32) {
+        var size = socketBufferBytes
+        let len = socklen_t(MemoryLayout<Int32>.size)
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, len)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &size, len)
+    }
 
     public static func makeAddress(_ path: String) throws -> sockaddr_un {
         var addr = sockaddr_un()
@@ -42,12 +50,13 @@ public enum SpeakerLiveSocket {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else { throw NSError(domain: "SpeakerLiveSocket", code: 2) }
         _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+        configureBuffers(fd: fd)
         let rc = withUnsafePointer(to: &addr) { ptr in
             ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard rc == 0, Darwin.listen(fd, 1) == 0 else {
+        guard rc == 0, Darwin.listen(fd, 4) == 0 else {
             close(fd)
             throw NSError(domain: "SpeakerLiveSocket", code: 3)
         }
@@ -70,6 +79,7 @@ public enum SpeakerLiveSocket {
             }
             var nosig: Int32 = 1
             _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+            configureBuffers(fd: fd)
             let rc = withUnsafePointer(to: &addr) { ptr in
                 ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                     Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -248,7 +258,7 @@ public final class SpeakerLiveAudioSender: @unchecked Sendable {
                     retries = 0
                 } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     retries += 1
-                    if retries > 10 { return false }
+                    if retries > 25 { return false }
                     usleep(2000)
                 } else {
                     return false
@@ -473,7 +483,8 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
                 for chunk in bufferedChunks {
                     guard chunk.startFrame >= current.floor16k,
                           sendSamples(fd: connection, startFrame: chunk.startFrame,
-                                      samples: chunk.samples, grant: current, target: endpoint) else {
+                                      samples: chunk.samples, grant: current, target: endpoint,
+                                      maxRetries: 250) else {
                         Darwin.close(connection)
                         return false
                     }
@@ -663,21 +674,22 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     }
 
     private func sendSamples(fd: Int32, startFrame: UInt64, samples: [Float], grant current: Grant,
-                             target: Endpoint) -> Bool {
+                             target: Endpoint, maxRetries: Int = 25) -> Bool {
         var offset = 0
         while offset < samples.count {
             guard isCurrent(current) else { return false }
             let end = min(offset + SpeakerLiveSocket.maxPacketSamples, samples.count)
             let chunk = Array(samples[offset..<end])
             let packet = SpeakerLiveSocket.encodePacket(startFrame: startFrame + UInt64(offset), samples: chunk)
-            guard writeAllNonBlocking(fd: fd, data: packet, grant: current, target: target) else { return false }
+            guard writeAllNonBlocking(fd: fd, data: packet, grant: current, target: target,
+                                      maxRetries: maxRetries) else { return false }
             offset = end
         }
         return true
     }
 
     private func writeAllNonBlocking(fd: Int32, data: Data, grant current: Grant,
-                                     target: Endpoint) -> Bool {
+                                     target: Endpoint, maxRetries: Int = 25) -> Bool {
         data.withUnsafeBytes { raw -> Bool in
             guard let base = raw.baseAddress else { return true }
             var sent = 0
@@ -695,7 +707,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
                     retries = 0
                 } else if n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) {
                     retries += 1
-                    if retries > 10 { return false }
+                    if retries > maxRetries { return false }
                     usleep(2000)
                 } else {
                     return false

@@ -243,22 +243,42 @@ public enum SpeakerPinnedCoreML {
         guard seen == Set(allowed.keys) else { throw Rejection.unapproved }
     }
 
+    private static let scratchLock = NSLock()
+    private static var activeScratchPaths: Set<String> = []
+
+    public static func cleanupAllIsolatedScratchDirectories() {
+        let paths: [String] = scratchLock.withLock {
+            let current = Array(activeScratchPaths)
+            activeScratchPaths.removeAll()
+            return current
+        }
+        for path in paths {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
     public static func loadIsolated(_ sourceBundle: URL, files allowed: [String: (Int64, String)], computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws -> (model: MLModel, cleanup: () -> Void) {
         try verifyBundle(sourceBundle, files: allowed)
         var template = Array("/private/tmp/vera-spk-coreml-XXXXXX".utf8CString)
         guard mkdtemp(&template) != nil else { throw Rejection.unavailable }
         let scratch = URL(fileURLWithPath: String(cString: template), isDirectory: true)
+        let scratchPath = scratch.path
+        scratchLock.withLock { _ = activeScratchPaths.insert(scratchPath) }
         do {
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratch.path)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scratchPath)
             let dest = scratch.appendingPathComponent(sourceBundle.lastPathComponent, isDirectory: true)
             try FileManager.default.copyItem(at: sourceBundle, to: dest)
             try verifyBundle(dest, files: allowed)
             let config = MLModelConfiguration()
             config.computeUnits = computeUnits
             let model = try MLModel(contentsOf: dest, configuration: config)
-            return (model, { try? FileManager.default.removeItem(at: scratch) })
+            return (model, {
+                scratchLock.withLock { _ = activeScratchPaths.remove(scratchPath) }
+                try? FileManager.default.removeItem(atPath: scratchPath)
+            })
         } catch {
-            try? FileManager.default.removeItem(at: scratch)
+            scratchLock.withLock { _ = activeScratchPaths.remove(scratchPath) }
+            try? FileManager.default.removeItem(atPath: scratchPath)
             throw error
         }
     }

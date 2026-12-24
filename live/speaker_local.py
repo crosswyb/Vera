@@ -71,6 +71,20 @@ def _all_by_project(db, kind: str, project_id: str) -> list[tuple[str, dict]]:
     return [(k, json.loads(raw)) for k, raw in rows]
 
 
+def _active_meetings_by_project(db, project_id: str) -> list[tuple[str, dict]]:
+    rows = db.execute(
+        """SELECT id, data FROM records
+           WHERE kind=?
+             AND json_extract(data, '$.project_id')=?
+             AND (
+                 json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
+                 OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
+             )""",
+        (MEETING_KIND, project_id),
+    )
+    return [(k, json.loads(raw)) for k, raw in rows]
+
+
 def _sha256_json(payload) -> str:
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
@@ -768,7 +782,7 @@ class SpeakerLocalService:
     def _sweep_stale_analysis_jobs_in(self, db, project_id: str) -> bool:
         now = self.now()
         changed = False
-        for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
+        for mid, mstate in _active_meetings_by_project(db, project_id):
             job = mstate.get("analysis_job") or {}
             expired, msg = self._is_job_expired(job, now)
             if expired:
@@ -790,7 +804,7 @@ class SpeakerLocalService:
         now = self.now()
         needs_sweep = False
         with self.wb.store.read_transaction() as db:
-            for _, mstate in _all_by_project(db, MEETING_KIND, project_id):
+            for _, mstate in _active_meetings_by_project(db, project_id):
                 expired, _ = self._is_job_expired(mstate.get("analysis_job") or {}, now)
                 if expired:
                     needs_sweep = True
@@ -2323,6 +2337,99 @@ class SpeakerLocalService:
         heartbeat_job_id: str | None = None,
         heartbeat_claim_token: str | None = None,
     ) -> dict:
+        # Fast read-only path: avoid write-lock contention and skip ended historical meetings
+        # whenever no sample expiry/freeze, removal rotation, stale job sweep, or heartbeat write is due.
+        with self.wb.store.read_transaction() as db:
+            agent = self._agent_member(db, actor)
+            owner = self._project_owner(db, agent["project_id"])
+            require(owner is not None, UNAVAILABLE, 404)
+            project_id = agent["project_id"]
+            now = self.now()
+            settings = self._settings_in(db)
+            samples = _all_by_project(db, SAMPLE_KIND, project_id)
+            active_meetings = _active_meetings_by_project(db, project_id)
+
+            needs_write = False
+            enrollments = []
+            for sid, s in samples:
+                state = s.get("state")
+                if state in {"waiting_vault", "active"} and s.get("expires_at", 0) <= now:
+                    needs_write = True
+                    break
+                if s.get("owner_id") != owner["id"]:
+                    continue
+                if state == "cleanup_pending":
+                    needs_write = True
+                    break
+                if state == "waiting_vault":
+                    if not self._pending_enrollment_valid(db, s, settings, owner):
+                        needs_write = True
+                        break
+                    enrollments.append({
+                        "sample_id": sid,
+                        "profile_id": s["profile_id"],
+                        "sample_version": int(s.get("version", 1)),
+                        "output_root": s["output_root"],
+                        "audio_path": s["audio_path"],
+                        "audio_identity": s["audio_identity"],
+                        "start_ms": int(s.get("start_ms", 0)),
+                        "end_ms": int(s.get("end_ms", 0)),
+                    })
+
+            analyses = []
+            active_analysis_job_id = None
+            active_claim_token = None
+            active_live_sessions: dict[str, dict] = {}
+            if not needs_write:
+                for mid, mstate in active_meetings:
+                    job = mstate.get("analysis_job") or {}
+                    if self._is_job_expired(job, now)[0]:
+                        needs_write = True
+                        break
+                    if not settings["enabled"] or mstate.get("owner_id") != owner["id"]:
+                        continue
+                    mstate = self._ensure_schema_v3(db, mstate, persist=False)
+                    if not mstate.get("enabled"):
+                        continue
+                    if job.get("state") == "queued" and job.get("job_id"):
+                        analyses.append({"job_id": job["job_id"], "meeting_id": mid})
+                    elif job.get("state") == "running" and job.get("job_id"):
+                        if (
+                            heartbeat_job_id
+                            and heartbeat_claim_token
+                            and job.get("job_id") == heartbeat_job_id
+                            and hmac.compare_digest(str(job.get("claim_token") or ""), heartbeat_claim_token)
+                        ):
+                            needs_write = True
+                            break
+                        active_analysis_job_id = job["job_id"]
+                        active_claim_token = job.get("claim_token")
+                    session = mstate.get("active_live_session") or {}
+                    if session and self._valid_session(mstate, settings, session.get("capture_epoch")):
+                        mdigest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, mstate)
+                        active_live_sessions[mid] = {
+                            "session_id": mstate["active_live_session"].get("session_id"),
+                            "match_enabled": bool(settings["live_suggestions_enabled"] and mstate.get("match_enabled", True)),
+                            "match_snapshot_digest": mdigest,
+                        }
+
+            if not needs_write:
+                global_digest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, None)
+                return {
+                    "project_id": project_id,
+                    "owner_id": owner["id"],
+                    "feature_enabled": settings["enabled"],
+                    "live_suggestions_enabled": settings["live_suggestions_enabled"],
+                    "match_auth_generation": settings["match_auth_generation"],
+                    "match_snapshot_digest": global_digest,
+                    "active_analysis_job_id": active_analysis_job_id,
+                    "active_claim_token": active_claim_token,
+                    "active_live_sessions": active_live_sessions,
+                    "removals": [],
+                    "enrollments": enrollments[:10],
+                    "analyses": analyses[:5],
+                }
+
         with self.wb.store.transaction() as db:
             agent = self._agent_member(db, actor)
             owner = self._project_owner(db, agent["project_id"])
@@ -2375,7 +2482,7 @@ class SpeakerLocalService:
             active_claim_token = None
             active_live_sessions: dict[str, dict] = {}
             if settings["enabled"]:
-                for mid, mstate in _all_by_project(db, MEETING_KIND, project_id):
+                for mid, mstate in _active_meetings_by_project(db, project_id):
                     if mstate.get("owner_id") != owner["id"]:
                         continue
                     mstate = self._ensure_schema_v3(db, mstate, persist=False)
@@ -2430,7 +2537,7 @@ class SpeakerLocalService:
             require(settings["enabled"], "本机发言人识别已关闭", 409)
             now = self.now()
             self._sweep_stale_analysis_jobs_in(db, agent["project_id"])
-            for mid, mstate in _all_by_project(db, MEETING_KIND, agent["project_id"]):
+            for mid, mstate in _active_meetings_by_project(db, agent["project_id"]):
                 job = mstate.get("analysis_job") or {}
                 if job.get("job_id") == job_id and job.get("state") == "running":
                     require(mstate.get("enabled"), "本场发言人识别已关闭", 409)

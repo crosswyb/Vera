@@ -453,13 +453,14 @@ actor SpeakerLocalCoordinator {
     private let localSpeakerToken: String
     private let isUnsignedStandardWorkspace: Bool
     private let onMeetingUpdated: @Sendable (String) -> Void
-    private let onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)?
+    private let onLiveSessionRevoked: (@Sendable (String, String, String?, Bool) -> Void)?
     private let session: URLSession
 
     private var wakeContinuation: CheckedContinuation<Void, Never>?
     private var wakePending = false
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
+    private var consecutivePendingFailures = 0
     private var removalTask: Task<Void, Never>?
     private var enrollmentTask: Task<Void, Never>?
     private var enrollmentKey: String?
@@ -615,7 +616,7 @@ actor SpeakerLocalCoordinator {
         useLoginKeychainUnlock: Bool,
         isUnsignedStandardWorkspace: Bool = false,
         onMeetingUpdated: @escaping @Sendable (String) -> Void,
-        onLiveSessionRevoked: (@Sendable (String, String, String?) -> Void)? = nil
+        onLiveSessionRevoked: (@Sendable (String, String, String?, Bool) -> Void)? = nil
     ) {
         self.store = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: useLoginKeychainUnlock)
         self.outputRoot = outputRoot
@@ -846,11 +847,11 @@ actor SpeakerLocalCoordinator {
         enrollmentTask?.cancel()
     }
 
-    private func revokeLocalSession(_ sessionID: String?) {
+    private func revokeLocalSession(_ sessionID: String?, unexpected: Bool = false) {
         guard let sessionID, sessionID == liveSessionID,
               let mid = liveMeetingID, let ep = liveEpoch else { return }
         stopLiveSession()
-        onLiveSessionRevoked?(mid, ep, sessionID)
+        onLiveSessionRevoked?(mid, ep, sessionID, unexpected)
     }
 
     private func tick() async {
@@ -864,14 +865,36 @@ actor SpeakerLocalCoordinator {
         }
         // A delayed poll may describe an older recording or claim. Never revoke
         // a task launched after that request left the coordinator.
-        guard let queue = try? await apiJSON(path, timeout: 0.6),
-              let projectID = queue["project_id"] as? String, let ownerID = queue["owner_id"] as? String,
-              !stopped, !Task.isCancelled else {
-            if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
-            if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
-            revokeLocalSession(polledSession)
+        let queue: [String: Any]
+        do {
+            queue = try await apiJSON(path, timeout: 2.5)
+        } catch {
+            guard !stopped, !Task.isCancelled else { return }
+            let hardRejected: Bool
+            if case CoordinatorHTTPFailure.conflictOrNotFound = error {
+                hardRejected = true
+            } else {
+                hardRejected = false
+            }
+            consecutivePendingFailures += 1
+            if hardRejected || consecutivePendingFailures >= 3 {
+                if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
+                if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
+                revokeLocalSession(polledSession, unexpected: !hardRejected)
+            }
             return
         }
+        guard !stopped, !Task.isCancelled else { return }
+        guard let projectID = queue["project_id"] as? String, let ownerID = queue["owner_id"] as? String else {
+            consecutivePendingFailures += 1
+            if consecutivePendingFailures >= 3 {
+                if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
+                if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
+                revokeLocalSession(polledSession, unexpected: true)
+            }
+            return
+        }
+        consecutivePendingFailures = 0
         let enabled = queue["feature_enabled"] as? Bool == true
         if let polledAnalysis, polledAnalysis === activeWorkerBox {
             let staleClaim = polledClaim != nil && polledClaim == activeAnalysisClaimToken &&
@@ -1333,6 +1356,7 @@ actor SpeakerLocalCoordinator {
         guard !stopped, !Task.isCancelled, AudioCore.isValidSpeakerSessionID(sessionID),
               sessionID != liveSessionID else { return }
         stopLiveSession()
+        consecutivePendingFailures = 0
         liveMeetingID = meetingID
         liveEpoch = epoch
         liveSessionID = sessionID
@@ -1693,9 +1717,12 @@ actor SpeakerLocalCoordinator {
         for process in startingWorkers.values where process.isRunning { process.terminate() }
         startingWorkers.removeAll()
         for worker in liveWorkers.values {
-            if worker.process.isRunning { worker.process.terminate() }
             let handle = worker.stdinHandle
-            worker.writes.async { try? handle.close() }
+            worker.writes.async {
+                try? handle.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
+                try? handle.close()
+            }
+            if worker.process.isRunning { worker.process.terminate() }
             try? FileManager.default.removeItem(at: worker.socketDir)
         }
         liveWorkers.removeAll()

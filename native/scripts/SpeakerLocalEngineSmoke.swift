@@ -62,6 +62,35 @@ struct SpeakerLocalEngineSmoke {
         let weak = SpeakerMatcher.matchLocalEmbedding(queries: [weakA], templatesByProfile: templates)
         precondition(weak == nil, "below-floor similarity must stay anonymous")
 
+        // Multi-channel profile (e.g. one low-similarity cross-channel template + one matching same-channel
+        // template) must match via its best template rather than diluting below the 0.62 floor via median/mean.
+        let sameChannelA = vec256(0.78, 0.0, 0.62578)   // cos(unitA) = 0.78
+        let crossChannelA = vec256(0.44, 0.0, 0.897998) // cos(unitA) = 0.44 (old median = 0.61 < 0.62)
+        let otherB = vec256(0.40, 0.916515, 0.0)        // cos(unitA) = 0.40
+        let closeB = vec256(0.72, 0.693974, 0.0)        // cos(unitA) = 0.72
+        let multiChannelTemplates: [String: [[Float]]] = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [crossChannelA, sameChannelA],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [otherB],
+        ]
+        guard let crossChannelHit = SpeakerMatcher.matchLocalEmbedding(queries: [unitA], templatesByProfile: multiChannelTemplates) else {
+            fatalError("Expected multi-channel profile to match via best enrolled template")
+        }
+        precondition(crossChannelHit.profileID == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "wrong profile matched in multi-channel case")
+        precondition(crossChannelHit.confidenceBand == "high", "expected high band for 0.78 best-template match with 0.38 margin")
+
+        // Runner-up margin guardrail must also score runner-up by its best template (0.78 - 0.72 = 0.06 < 0.08 -> nil).
+        let tightRunnerUpTemplates: [String: [[Float]]] = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [crossChannelA, sameChannelA],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [otherB, closeB],
+        ]
+        precondition(
+            SpeakerMatcher.matchLocalEmbedding(queries: [unitA], templatesByProfile: tightRunnerUpTemplates) == nil,
+            "best-template runner-up within margin must stay anonymous"
+        )
+
+        // Verify scratch cleanup entrypoint links cleanly and is a safe no-op when empty.
+        SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
+
         // 3. Verify POSIX realpath canonicalization allows FileKeychainSpeakerKeys + SpeakerVault
         // to create, stage, and re-read AES-GCM templates even under macOS /tmp -> /private/tmp symlink paths.
         var tmpl = Array("/tmp/vera-vault-smoke-XXXXXX".utf8CString)

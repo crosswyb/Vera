@@ -1097,8 +1097,54 @@ private func verifyConsentGatedSpeakerRelay() throws {
     let revokedState = relay.syncBufferedSummaryForTesting()
     precondition(!revokedState.armed && revokedState.sampleCount == 0 && revokedState.minStartFrame == nil,
                  "Revoked relay did not zero/clear pre-buffer")
+
+    // 4. Large prebuffer (>256 KiB socket buffer) flushes cleanly even when peer delays draining 60 ms
+    // (> old 20 ms EAGAIN timeout), and stays attached for subsequent live packets.
+    let burstSession = "ls_11_0123456789ab"
+    relay.arm(sessionID: burstSession, authorizedStartFrameSourceRate: 0, sourceSampleRate: 16_000)
+    let chunkCount = 10
+    let chunkFrames = 8_000
+    for idx in 0..<chunkCount {
+        relay.enqueue(speakerPCM(Float(idx + 1) * 0.05, frames: chunkFrames),
+                      startFrameSourceRate: UInt64(idx * chunkFrames), sourceSampleRate: 16_000)
+    }
+    let preBurstState = relay.syncBufferedSummaryForTesting()
+    precondition(preBurstState.armed && preBurstState.sampleCount == chunkCount * chunkFrames,
+                 "Expected \(chunkCount * chunkFrames) buffered samples before attach, got \(preBurstState)")
+    let slowSocket = try FixtureSpeakerSocket(.system)
+    let readerDone = DispatchSemaphore(value: 0)
+    var readError: Error?
+    var receivedPackets: [(start: UInt64, count: Int, first: Float)] = []
+    DispatchQueue.global(qos: .userInitiated).async {
+        defer { readerDone.signal() }
+        // Delay accepting/draining by 60 ms to force EAGAIN backpressure beyond the legacy 20 ms cliff.
+        Thread.sleep(forTimeInterval: 0.06)
+        do {
+            for _ in 0..<(chunkCount + 1) {
+                let pkt = try slowSocket.packet()
+                receivedPackets.append((pkt.start, pkt.samples.count, pkt.samples.first ?? -1))
+            }
+        } catch {
+            readError = error
+        }
+    }
+    precondition(relay.attach(sessionID: burstSession, target: slowSocket.target),
+                 "Large prebuffer attach must survive 60 ms reader stall without dropping")
+    // Verify socket remained attached for post-attach live audio.
+    relay.enqueue(speakerPCM(0.95, frames: 1_600),
+                  startFrameSourceRate: UInt64(chunkCount * chunkFrames), sourceSampleRate: 16_000)
+    precondition(readerDone.wait(timeout: .now() + .seconds(3)) == .success, "Delayed reader timed out")
+    if let readError { throw readError }
+    precondition(receivedPackets.count == chunkCount + 1, "Expected \(chunkCount + 1) packets, got \(receivedPackets.count)")
+    for idx in 0..<chunkCount {
+        precondition(receivedPackets[idx].start == UInt64(idx * chunkFrames) && receivedPackets[idx].count == chunkFrames,
+                     "Prebuffer packet \(idx) mismatch: \(receivedPackets[idx])")
+    }
+    let liveTail = receivedPackets[chunkCount]
+    precondition(liveTail.start == UInt64(chunkCount * chunkFrames) && liveTail.count == 1_600 && abs(liveTail.first - 0.95) < 0.001,
+                 "Post-attach live packet mismatch: \(liveTail)")
     relay.close()
-    print("ConsentGatedSpeakerRelay passed: default-off zero-buffer, arm at 20s drops 12-20s look-behind, session-scoped revoke zeroes buffer.")
+    print("ConsentGatedSpeakerRelay passed: default-off zero-buffer, arm at 20s drops 12-20s look-behind, session-scoped revoke zeroes buffer, 320 KB delayed-reader prebuffer flush.")
 }
 
 @MainActor

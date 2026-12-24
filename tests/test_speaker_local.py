@@ -2207,6 +2207,102 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(claim.status_code, 200, claim.get_data(as_text=True))
         self.assertEqual(claim.get_json()["tracks"][0]["audio_identity"], identity(self.output_root / m["recordings"][0]["path"]))
 
+    def test_pending_jobs_skips_inactive_historical_meetings_and_preserves_sweeps(self):
+        """Idle /pending polls take the read-only fast path without deserializing historical ended meetings,
+        while queued/running analysis expiry, heartbeat renewal, sample expiry, and removal rotation still run."""
+        self._enable_feature(auto_enable=True)
+
+        # Seed multiple ended historical meetings with sizable speaker-local payloads.
+        historical_ids = []
+        for idx in range(3):
+            mid_h = self._create_meeting_with_segments(
+                title=f"合成历史会议-{idx + 1}",
+                input_kind="live",
+                ended=True,
+                segments=[
+                    (f"hseg-{idx}-{j}", j * 4000, j * 4000 + 3500, f"历史句{j}")
+                    for j in range(40)
+                ],
+            )
+            historical_ids.append(mid_h)
+            with self.wb.store.read_transaction() as db:
+                st = self.wb.store._get(db, "wb_voice_local_meeting", mid_h)
+            if st is None:
+                self.client.post(f"/live/v2/meetings/{mid_h}/speaker-local/consent", headers=self._owner_headers(), json={"enabled": True})
+        hist_versions_before = {}
+        with self.wb.store.read_transaction() as db:
+            for mid_h in historical_ids:
+                st = self.wb.store._get(db, "wb_voice_local_meeting", mid_h)
+                hist_versions_before[mid_h] = int((st or {}).get("version", 0))
+
+        # Seed one active live meeting with an active live session.
+        mid_live = self._create_meeting_with_segments(title="合成实时会议", input_kind="live", ended=False)
+        session_id = self._live_session(mid_live)
+
+        # Idle /pending poll must take the read-only fast path (zero write transactions) and report active live session.
+        write_tx_count = 0
+        orig_tx = self.wb.store.transaction
+
+        def counted_tx():
+            nonlocal write_tx_count
+            write_tx_count += 1
+            return orig_tx()
+
+        self.wb.store.transaction = counted_tx
+        try:
+            r_idle = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers())
+        finally:
+            self.wb.store.transaction = orig_tx
+        self.assertEqual(r_idle.status_code, 200)
+        body_idle = r_idle.get_json()
+        self.assertEqual(write_tx_count, 0, "Idle /pending must not open a write transaction")
+        self.assertIn(mid_live, body_idle["active_live_sessions"])
+        self.assertEqual(body_idle["active_live_sessions"][mid_live]["session_id"], session_id)
+        for mid_h in historical_ids:
+            self.assertNotIn(mid_h, body_idle["active_live_sessions"])
+
+        with self.wb.store.read_transaction() as db:
+            for mid_h in historical_ids:
+                st = self.wb.store._get(db, "wb_voice_local_meeting", mid_h)
+                self.assertEqual(int((st or {}).get("version", 0)), hist_versions_before[mid_h])
+
+        # Ended meeting with a queued analysis job is still discovered and expired by /pending after TTL.
+        mid_q = historical_ids[0]
+        r_req = self._request_analysis(mid_q)
+        self.assertEqual(r_req.status_code, 200, r_req.get_data(as_text=True))
+        p_queued = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertEqual([a["meeting_id"] for a in p_queued["analyses"]], [mid_q])
+        self.clock += 65.0
+        p_expired = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertEqual(p_expired["analyses"], [])
+        self.assertEqual(self._speaker_view(mid_q)["analysis"]["state"], "failed")
+
+        # Running analysis heartbeat via /pending still extends the 45s lease.
+        job_run = self._request_analysis(mid_q).get_json()["analysis"]["job_id"]
+        tok_run = self.client.post(
+            f"/internal/live/v2/speaker-local/analyze/{job_run}/claim",
+            headers=self._native_headers(),
+            json={},
+        ).get_json()["claim_token"]
+        self.clock += 30.0
+        p_hb = self.client.get(
+            f"/internal/live/v2/speaker-local/pending?heartbeat_job_id={job_run}&claim_token={tok_run}",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertEqual(p_hb["active_analysis_job_id"], job_run)
+        self.clock += 30.0
+        self.assertEqual(self._speaker_view(mid_q)["analysis"]["state"], "running")
+
+        # Expired active sample still transitions to cleanup_pending and is surfaced in removals.
+        pid, sid = self._enroll_and_activate(mid_q, "hseg-0-0", "合成过期测试人")
+        self.assertTrue(pid and sid)
+        with self.wb.store.transaction() as db:
+            sample_row = self.wb.store._get(db, "wb_voice_local_sample", sid)
+            sample_row["expires_at"] = self.clock - 1.0
+            self.wb.store._put(db, "wb_voice_local_sample", sid, sample_row)
+        p_rem = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertTrue(any(r["sample_id"] == sid for r in p_rem["removals"]), p_rem["removals"])
+
 
 if __name__ == "__main__":
     unittest.main()

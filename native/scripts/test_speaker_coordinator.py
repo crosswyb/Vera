@@ -99,28 +99,66 @@ class Fixture(BaseHTTPRequestHandler):
             reply = dict(accepted=data["segment_id"] != "rejected")
         elif url.path.endswith("/live-config"):
             state["config_started"] = True
-            if "allocate_session=1" in url.query:
-                (state["root"] / "allocation-started").touch()
-            time.sleep(.5)
-            reply = dict(enabled=True, live_session_id="ls_1_0123456789ab", match_enabled=True,
-                         project_id="p", owner_id="o", active_samples=[], match_snapshot_digest="fixture")
-            if "allocate_session=1" in url.query:
-                reply["live_session_id"] = "provisional" if "invalid" in url.query else "ls_5_0123456789ab"
+            if state.get("mode") == "poll_resilience":
+                sid = "ls_9_0123456789ab" if state["phase"] == "transient" else "ls_10_0123456789ab"
+                reply = dict(enabled=True, live_session_id=sid, match_enabled=True,
+                             project_id="project", owner_id="owner", active_samples=[], match_snapshot_digest="fixture")
+            else:
+                if "allocate_session=1" in url.query:
+                    (state["root"] / "allocation-started").touch()
+                time.sleep(.5)
+                reply = dict(enabled=True, live_session_id="ls_1_0123456789ab", match_enabled=True,
+                             project_id="p", owner_id="o", active_samples=[], match_snapshot_digest="fixture")
+                if "allocate_session=1" in url.query:
+                    reply["live_session_id"] = "provisional" if "invalid" in url.query else "ls_5_0123456789ab"
         elif url.path.endswith("/live-boundary"):
             state["closed"].append(data["live_session_id"])
             reply = dict(accepted=True)
         elif url.path.endswith("/pending"):
             state["polls"].append(time.monotonic())
-            if "heartbeat_job_id=offline" in url.query and "claim_token=lease" in url.query:
-                state["heartbeats"].append(time.monotonic())
-            job = dict(job_id="offline", meeting_id="m")
-            active = not state["disabled"]
-            reply = dict(feature_enabled=active, project_id="project", owner_id="owner",
-                         enrollments=[sample] if active and not state["receipt"] else [],
-                         active_analysis_job_id="offline" if active and state["claimed"] else None,
-                         active_claim_token="lease" if active and state["claimed"] else None,
-                         analyses=[job] if active and state["offline"] and not state["claimed"] else [],
-                         removals=[])
+            if state.get("mode") == "poll_resilience":
+                idx = state["poll_count"]
+                state["poll_count"] = idx + 1
+                if state["phase"] == "transient":
+                    if idx in (1, 2, 4, 5, 6):
+                        self.send_error(503)
+                        return
+                    reply = dict(
+                        feature_enabled=True,
+                        project_id="project",
+                        owner_id="owner",
+                        active_live_sessions={
+                            "m": {
+                                "session_id": "ls_9_0123456789ab",
+                                "match_enabled": True,
+                                "match_snapshot_digest": "fixture",
+                            }
+                        },
+                        enrollments=[],
+                        analyses=[],
+                        removals=[],
+                    )
+                else:
+                    reply = dict(
+                        feature_enabled=False,
+                        project_id="project",
+                        owner_id="owner",
+                        active_live_sessions={},
+                        enrollments=[],
+                        analyses=[],
+                        removals=[],
+                    )
+            else:
+                if "heartbeat_job_id=offline" in url.query and "claim_token=lease" in url.query:
+                    state["heartbeats"].append(time.monotonic())
+                job = dict(job_id="offline", meeting_id="m")
+                active = not state["disabled"]
+                reply = dict(feature_enabled=active, project_id="project", owner_id="owner",
+                             enrollments=[sample] if active and not state["receipt"] else [],
+                             active_analysis_job_id="offline" if active and state["claimed"] else None,
+                             active_claim_token="lease" if active and state["claimed"] else None,
+                             analyses=[job] if active and state["offline"] and not state["claimed"] else [],
+                             removals=[])
         elif url.path.endswith("/claim"):
             state["claimed"] = True
             reply = dict(claim_token="lease", match_enabled=False, tracks=[
@@ -268,6 +306,62 @@ def check_live(folder):
             process.wait(timeout=4)
 
 
+def check_poll_resilience(folder):
+    root = folder / "poll_resilience"
+    root.mkdir()
+    with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
+        state = service.state = dict(
+            root=root, calls=[], closed=[], identity=[], polls=[], heartbeats=[],
+            disabled=False, receipt=None, claimed=False, offline=False,
+            mode="poll_resilience", poll_count=0, phase="transient",
+        )
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root))
+        process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--poll-resilience"],
+                                   env=env, start_new_session=True)
+        revoked_file = root / "revoked.jsonl"
+
+        def read_revoked():
+            if not revoked_file.exists():
+                return []
+            return [json.loads(line) for line in revoked_file.read_text().splitlines() if line.strip()]
+
+        try:
+            # Wait through poll #0 (200), #1 (503), #2 (503), #3 (200 recovery).
+            wait_until(lambda: state["poll_count"] >= 4, 8, "did not reach 4th poll")
+            assert not state["closed"], f"Session must survive 2 transient 503 polls: {state['closed']}"
+            assert read_revoked() == [], f"Unexpected early revoke after 2 transient 503 polls: {read_revoked()}"
+
+            # Polls #4, #5, #6 return 3 consecutive 503s -> must fail closed with unexpected=True.
+            wait_until(lambda: len(read_revoked()) >= 1 and "ls_9_0123456789ab" in state["closed"],
+                       8, f"Did not fail closed after 3 consecutive 503 polls: polls={state['poll_count']} closed={state['closed']} revoked={read_revoked()}")
+            first_ev = read_revoked()[0]
+            assert first_ev["session_id"] == "ls_9_0123456789ab" and first_ev["unexpected"] is True, first_ev
+
+            # Normal consent disable (200 OK feature_enabled=false) must fail closed with unexpected=False.
+            state["phase"] = "normal_disable"
+            (root / "adopt_second").touch()
+            wait_until(lambda: len(read_revoked()) >= 2 and "ls_10_0123456789ab" in state["closed"],
+                       8, f"Did not close on normal feature disable: closed={state['closed']} revoked={read_revoked()}")
+            second_ev = read_revoked()[1]
+            assert second_ev["session_id"] == "ls_10_0123456789ab" and second_ev["unexpected"] is False, second_ev
+            print("Poll resilience (2x503 survival, 3x503 unexpected revoke, normal disable revoke) PASS", flush=True)
+        finally:
+            (root / "finish").touch()
+            try:
+                assert process.wait(timeout=5) == 0
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, 15)
+                process.wait(timeout=4)
+                raise
+            finally:
+                service.shutdown()
+                try:
+                    os.killpg(process.pid, 15)
+                except ProcessLookupError:
+                    pass
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="vera-coordinator-") as tmp:
         folder = Path(tmp)
@@ -275,3 +369,4 @@ if __name__ == "__main__":
         if "--live-only" not in sys.argv:
             check_control(folder, "--long" in sys.argv)
         check_live(folder)
+        check_poll_resilience(folder)

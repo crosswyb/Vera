@@ -431,3 +431,119 @@ print(f"Real CoreML E2E OK: seg-1={g_s1}, seg-2={g_s2}, seg-3={by_id['seg-3']['g
 assert same_cos >= 0.70, f"Cross-codec same-speaker cosine too low: {same_cos}"
 assert diff_cos < 0.50, f"Different-speaker cosine too high: {diff_cos}"
 PY
+
+# 4. Live-session E2E: socket reconnect from same source_pid, large non-blocking prebuffer burst
+# (decoupled from LS-EEND), speech classification, and SIGTERM CoreML scratch cleanup.
+python3 - "$worker" "$tmp/models" "$tmp/s1a.wav" <<'PY'
+import array, errno, glob, json, os, socket, struct, subprocess, sys, time, wave
+
+worker, models_dir, wav_path = sys.argv[1], sys.argv[2], sys.argv[3]
+sock_path = f"/tmp/vera-live-e2e-{os.getpid()}.sock"
+if os.path.exists(sock_path):
+    os.unlink(sock_path)
+
+with wave.open(wav_path, "rb") as wf:
+    assert wf.getframerate() == 16000 and wf.getnchannels() == 1 and wf.getsampwidth() == 2
+    raw = wf.readframes(wf.getnframes())
+pcm = array.array("h")
+pcm.frombytes(raw)
+samples = [max(-1.0, min(1.0, s / 32768.0)) for s in pcm]
+# Ensure at least 2.5s (40,000 samples = 160 KB float32) for burst & voiced_ms checks.
+if len(samples) < 40_000:
+    samples.extend([0.0] * (40_000 - len(samples)))
+samples = samples[:48_000]
+dur_ms = int(len(samples) * 1000 // 16000)
+
+before_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*"))
+proc = subprocess.Popen(
+    [worker, "--production-mode", "--live-session"],
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+try:
+    init_cfg = {
+        "mode": "live_session",
+        "model_dir": models_dir,
+        "capture_socket": sock_path,
+        "host_pid": os.getpid(),
+        "source_pid": os.getpid(),
+        "authorized_start_frame": 0,
+    }
+    proc.stdin.write(json.dumps(init_cfg) + "\n")
+    proc.stdin.flush()
+    ready_line = proc.stdout.readline()
+    assert ready_line, f"SpeakerWorker exited early: {proc.stderr.read()}"
+    ready = json.loads(ready_line)
+    assert ready.get("type") == "ready", f"Expected ready event, got: {ready}"
+
+    during_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
+    assert len(during_dirs) >= 1, "Expected isolated CoreML scratch dirs while live worker is running"
+
+    def encode_packet(start_frame, chunk):
+        header = struct.pack("<IQI", 0x5653504B, start_frame, len(chunk))
+        return header + struct.pack(f"<{len(chunk)}f", *chunk)
+
+    # Attempt 1: send partial packet and disconnect immediately (simulating aborted initial handshake).
+    c1 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c1.connect(sock_path)
+    c1.sendall(encode_packet(0, samples[:2000]))
+    c1.close()
+    time.sleep(0.05)
+
+    # Attempt 2: reconnect from the same source_pid and blast >=160 KB non-blocking in 200-sample frames.
+    c2 = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    c2.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 262_144)
+    c2.connect(sock_path)
+    c2.setblocking(False)
+    eagain_retries = 0
+    step = 200
+    for offset in range(0, len(samples), step):
+        pkt = encode_packet(offset, samples[offset:offset + step])
+        sent = 0
+        while sent < len(pkt):
+            try:
+                n = c2.send(pkt[sent:])
+                assert n > 0
+                sent += n
+            except BlockingIOError:
+                eagain_retries += 1
+                assert eagain_retries <= 25, f"Too many EAGAIN stalls during burst: {eagain_retries}"
+                time.sleep(0.002)
+
+    cmd = {
+        "cmd": "classify_segment",
+        "request_id": "req-live-e2e-1",
+        "revision": 1,
+        "segment_id": "live-seg-1",
+        "start_ms": 0,
+        "end_ms": dur_ms,
+    }
+    proc.stdin.write(json.dumps(cmd) + "\n")
+    proc.stdin.flush()
+    res_line = proc.stdout.readline()
+    assert res_line, f"Missing segment_result from live worker: {proc.stderr.read()}"
+    res = json.loads(res_line)
+    assert res.get("type") == "segment_result", res
+    payload = res["result"]
+    assert payload["quality"] == "speech", payload
+    assert payload["voiced_ms"] >= 1500, payload
+    assert len(payload["embedding"]) == 256, len(payload["embedding"])
+    c2.close()
+
+    # Terminate via SIGTERM (same path as coordinator teardown) and assert zero leaked scratch dirs.
+    proc.terminate()
+    rc = proc.wait(timeout=5)
+    assert rc == 0, f"Expected clean SIGTERM exit 0, got {rc}"
+    leaked_dirs = set(glob.glob("/private/tmp/vera-spk-coreml-*")) - before_dirs
+    assert not leaked_dirs, f"Leaked CoreML scratch directories after SIGTERM: {leaked_dirs}"
+    assert not os.path.exists(sock_path), f"Live capture socket leaked after SIGTERM: {sock_path}"
+    print(f"Real CoreML Live E2E OK: reconnected, burst={len(samples)} samples (eagain={eagain_retries}), voiced={payload['voiced_ms']}ms, cleaned {len(during_dirs)} scratch dirs on SIGTERM")
+finally:
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait(timeout=5)
+    if os.path.exists(sock_path):
+        os.unlink(sock_path)
+PY

@@ -4,14 +4,41 @@ private struct SpeakerCoordinatorSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let port = Int(CommandLine.arguments[2])!
+        let revokedLog = root.appendingPathComponent("revoked.jsonl")
+        let revokedLock = NSLock()
         let coordinator = SpeakerLocalCoordinator(
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
-            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in }
+            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in },
+            onLiveSessionRevoked: { mid, ep, sid, unexpected in
+                let obj: [String: Any] = [
+                    "meeting_id": mid,
+                    "epoch": ep,
+                    "session_id": sid ?? "",
+                    "unexpected": unexpected,
+                ]
+                guard let data = try? JSONSerialization.data(withJSONObject: obj),
+                      let line = String(data: data, encoding: .utf8) else { return }
+                revokedLock.lock()
+                defer { revokedLock.unlock() }
+                let entry = Data((line + "\n").utf8)
+                if FileManager.default.fileExists(atPath: revokedLog.path),
+                   let fh = try? FileHandle(forWritingTo: revokedLog) {
+                    defer { try? fh.close() }
+                    _ = try? fh.seekToEnd()
+                    try? fh.write(contentsOf: entry)
+                } else {
+                    try? entry.write(to: revokedLog)
+                }
+            }
         )
         signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.contains("--live") {
             try await coordinator.exerciseLive()
+            return
+        }
+        if CommandLine.arguments.contains("--poll-resilience") {
+            try await coordinator.exercisePollResilience(root: root)
             return
         }
         let loop = Task { await coordinator.serve() }
@@ -105,5 +132,30 @@ private extension SpeakerLocalCoordinator {
         stopLiveSession(sessionID: newer)
         stopLiveSession(sessionID: next)
         print("New-session preemption, partial tracks and stale-stop rejection PASS")
+    }
+
+    func exercisePollResilience(root: URL) async throws {
+        let first = "ls_9_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e", sessionID: first)
+        _ = await attachLiveSession(meetingID: "m", epoch: "e", sessionID: first,
+                                    sources: [.microphone], helperPID: getpid())
+        acknowledgeLiveTracks(sessionID: first, sources: [.microphone])
+        let loop = Task { await serve() }
+        let adoptSecondFlag = root.appendingPathComponent("adopt_second")
+        var adoptedSecond = false
+        while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
+            if !adoptedSecond && FileManager.default.fileExists(atPath: adoptSecondFlag.path) {
+                adoptedSecond = true
+                let second = "ls_10_0123456789ab"
+                adoptLiveSession(meetingID: "m", epoch: "e2", sessionID: second)
+                _ = await attachLiveSession(meetingID: "m", epoch: "e2", sessionID: second,
+                                            sources: [.microphone], helperPID: getpid())
+                acknowledgeLiveTracks(sessionID: second, sources: [.microphone])
+            }
+            try await Task.sleep(for: .milliseconds(30))
+        }
+        loop.cancel()
+        await shutdown()
+        await loop.value
     }
 }
