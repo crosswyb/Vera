@@ -82,6 +82,7 @@ import type {
   DetailTabKey,
   HomeResponse,
   LayoutPreference,
+  MeetingPermissions,
   MeetingRecord,
   TranscriptReading,
   MeetingSearchResult,
@@ -622,7 +623,11 @@ export function App() {
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
   const [importOpen, setImportOpen] = useState(false)
   const [retranscribeTarget, setRetranscribeTarget] = useState<{ meetingId: string; title: string } | null>(null)
-  const [bindImportTarget, setBindImportTarget] = useState<{ meetingId: string; title: string } | null>(null)
+  const [bindImportTarget, setBindImportTarget] = useState<{
+    meetingId: string
+    title: string
+    permissions?: MeetingPermissions
+  } | null>(null)
   const [speechConsentState, setSpeechConsentState] = useState<{
     open: boolean
     scope: SpeechUploadScope | null
@@ -1376,8 +1381,12 @@ export function App() {
 
   scheduleFastRefreshRef.current = scheduleFastSnapshotRefresh
   reloadAllSettingsRef.current = () => {
-    void loadSettings().catch(() => {})
-    void loadHome().catch(() => {})
+    void loadSettings().catch(() => {
+      setHomeRefreshFailed(true)
+    })
+    void loadHome().catch(() => {
+      setHomeRefreshFailed(true)
+    })
   }
 
   // Surface native capture/import errors once per transition, fast-refresh on finish, and complete pending cloud resumes
@@ -1405,7 +1414,9 @@ export function App() {
       if (finishSig !== lastCaptureFinishSigRef.current) {
         lastCaptureFinishSigRef.current = finishSig
         if (authed) {
-          void loadHome().catch(() => {})
+          void loadHome().catch(() => {
+            setHomeRefreshFailed(true)
+          })
           if (
             routeRef.current === 'meeting' &&
             activeMeetingIdRef.current &&
@@ -1463,7 +1474,9 @@ export function App() {
         if (cancelled || generation !== authGenRef.current) return
         setAuthed(true)
         if (homeData.member?.role === 'owner') {
-          void loadSettings().catch(() => {})
+          void loadSettings().catch(() => {
+            setHomeRefreshFailed(true)
+          })
         }
         if (nativeAvailable) {
           postNative({ action: 'workbenchConnected' })
@@ -1936,6 +1949,12 @@ export function App() {
 
     if (bindImportTarget && bindImportTarget.meetingId) {
       const targetId = bindImportTarget.meetingId
+      const existingPerms =
+        activeSnapshot?.meeting.id === targetId
+          ? activeSnapshot.meeting.permissions
+          : bindImportTarget.permissions
+      const preserveManualOnlySearch =
+        existingPerms?.search === true && existingPerms.auto_search === false
       const trimmedTitle = opts.title.trim()
       if (trimmedTitle && trimmedTitle !== bindImportTarget.title) {
         await api(`/live/v2/meetings/${encodeURIComponent(targetId)}`, {
@@ -1950,7 +1969,7 @@ export function App() {
           search_recipient: opts.searchRecipient,
           model: opts.allowModel,
           search: opts.allowSearch,
-          auto_search: opts.allowSearch,
+          auto_search: opts.allowSearch && !preserveManualOnlySearch,
         },
       })
       if (opts.speechScope) {
@@ -2149,7 +2168,11 @@ export function App() {
       activeSnapshot.meeting.input_kind === 'audio_file' &&
       !activeSnapshot.meeting.audio_import
     ) {
-      setBindImportTarget({ meetingId: activeSnapshot.meeting.id, title: activeSnapshot.meeting.title })
+      setBindImportTarget({
+        meetingId: activeSnapshot.meeting.id,
+        title: activeSnapshot.meeting.title,
+        permissions: activeSnapshot.meeting.permissions,
+      })
     } else {
       setBindImportTarget(null)
     }
@@ -3097,6 +3120,13 @@ export function App() {
         open={importOpen}
         recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
         searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
+        initialPermissions={
+          bindImportTarget
+            ? activeSnapshot?.meeting.id === bindImportTarget.meetingId
+              ? activeSnapshot.meeting.permissions
+              : bindImportTarget.permissions
+            : null
+        }
         effectiveTheme={effectiveTheme}
         onOpenChange={(open) => {
           setImportOpen(open)

@@ -1180,10 +1180,12 @@ export function MemoryFeedbackDialog({
 
   useEffect(() => {
     if (!open) return
+    let cancelled = false
     setError('')
     void (async () => {
       try {
         const res = await api<MemoryPreferencesResponse>('/live/v2/settings/memory')
+        if (cancelled) return
         const list = (res.styles ?? []).flatMap((group) =>
           group.options && group.options.length > 0
             ? group.options.map((opt) => ({
@@ -1202,9 +1204,13 @@ export function MemoryFeedbackDialog({
         setStyles(list)
         if (list[0]) setChoice(`${list[0].key}::${list[0].value}`)
       } catch (err) {
+        if (cancelled) return
         setError(err instanceof Error ? err.message : '加载写法选项失败')
       }
     })()
+    return () => {
+      cancelled = true
+    }
   }, [open])
 
   const handleSubmit = async (e: React.FormEvent) => {

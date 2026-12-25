@@ -14,13 +14,130 @@ import {
 } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
 import { SummaryAction } from './SummaryAction'
-import type { CapabilitiesInfo, MeetingRecord } from '../../lib/types'
+import type { CapabilitiesInfo, MeetingRecord, MergedAudioInfo, RecordingInfo } from '../../lib/types'
 import {
   formatBytes,
   meetingDurationText,
   SPEECH_SOURCE_LABELS,
   summaryPresentation,
 } from '../../lib/format'
+
+const RAW_ENUM_RE = /^[a-z0-9_:-]+$/i
+
+const MERGED_AUDIO_STATE_LABELS: Record<string, string> = {
+  pending: '等待合成…',
+  merging: '正在合成…',
+  saved: '已合成',
+  failed: '合成未完成',
+}
+
+const RECORDING_STATE_LABELS: Record<string, string> = {
+  recording: '正在录音…',
+  copying: '正在导入…',
+  saved: '已保存',
+  partial: '部分保存',
+  missing: '未录到有效音频',
+  failed: '录音保存未完成',
+}
+
+const RECORDING_ARCHIVE_STATE_LABELS: Record<string, string> = {
+  pending: '等待归档转码…',
+  converting: '正在转码 M4A…',
+  cleanup: '正在整理归档…',
+  saved: '已归档 M4A',
+  failed: '归档转码未完成',
+  cleanup_failed: '原始音频清理未完成',
+}
+
+function localizedMessage(text: string | undefined, fallback: string): string {
+  const trimmed = text?.trim()
+  if (!trimmed || RAW_ENUM_RE.test(trimmed)) return fallback
+  return trimmed
+}
+
+function mergedAudioStatusText(merged: MergedAudioInfo): string {
+  if (merged.state === 'saved') return '已合成'
+  if (merged.state === 'merging') return '正在合成…'
+  if (merged.state === 'pending') return '等待合成…'
+  if (merged.error) return localizedMessage(merged.error, '合成未完成')
+  if (merged.state && MERGED_AUDIO_STATE_LABELS[merged.state]) {
+    return MERGED_AUDIO_STATE_LABELS[merged.state]
+  }
+  return '待合成'
+}
+
+function recordingStatusText(rec: RecordingInfo, meetingEnded: boolean): string {
+  if (rec.state === 'recording' || rec.state === 'copying' || rec.state === 'missing') {
+    return RECORDING_STATE_LABELS[rec.state]
+  }
+  if (rec.state === 'failed') {
+    return localizedMessage(rec.error, RECORDING_STATE_LABELS.failed)
+  }
+  if (rec.archive_state === 'failed' || rec.archive_state === 'cleanup_failed') {
+    return localizedMessage(
+      rec.archive_error,
+      RECORDING_ARCHIVE_STATE_LABELS[rec.archive_state],
+    )
+  }
+  if (rec.archive_state === 'converting' || rec.archive_state === 'cleanup') {
+    return RECORDING_ARCHIVE_STATE_LABELS[rec.archive_state]
+  }
+  if (meetingEnded && rec.archive_state === 'pending' && (rec.state === 'saved' || rec.state === 'partial')) {
+    return RECORDING_ARCHIVE_STATE_LABELS.pending
+  }
+  if (rec.state === 'saved') return RECORDING_STATE_LABELS.saved
+  if (rec.state === 'partial') return RECORDING_STATE_LABELS.partial
+  if (rec.error) return localizedMessage(rec.error, '处理未完成')
+  if (rec.state && RECORDING_STATE_LABELS[rec.state]) {
+    return RECORDING_STATE_LABELS[rec.state]
+  }
+  return '处理中'
+}
+
+function resolveArchiveError(
+  meeting: MeetingRecord,
+  recordings: RecordingInfo[],
+  merged: MergedAudioInfo | undefined,
+  isOwner: boolean,
+): string {
+  if (meeting.archive_error?.trim() && !RAW_ENUM_RE.test(meeting.archive_error.trim())) {
+    return meeting.archive_error.trim()
+  }
+  if (!isOwner || meeting.state !== 'ended') return ''
+  const failedTrack = recordings.find(
+    (r) =>
+      r.archive_state === 'failed' ||
+      r.archive_state === 'cleanup_failed' ||
+      Boolean(r.archive_error?.trim()),
+  )
+  if (failedTrack) {
+    return localizedMessage(
+      failedTrack.archive_error,
+      failedTrack.archive_state === 'cleanup_failed'
+        ? '录音已转码保存，但原始音频清理未完成，请重试保存。'
+        : '录音归档转码未完成，请检查文件夹权限和可用空间后重试。',
+    )
+  }
+  if (merged?.state === 'failed') {
+    return localizedMessage(
+      merged.error,
+      '完整会议音频合成未完成，请检查文件夹权限和可用空间后重试。',
+    )
+  }
+  if (meeting.base_files?.summary?.state === 'save_failed') {
+    return '纪要文件未写入，请检查文件夹权限和可用空间。'
+  }
+  if (meeting.base_files?.minutes_v2?.state === 'save_failed') {
+    return '新版纪要文件未写入，请检查文件夹权限和可用空间。'
+  }
+  if (meeting.base_files?.transcript?.state === 'save_failed') {
+    return '转写文件未写入，请检查文件夹权限和可用空间。'
+  }
+  if (meeting.index_state === 'save_failed') {
+    return '会议索引未写入，请检查文件夹权限和可用空间。'
+  }
+  return ''
+}
 
 export interface MeetingFilesPaneProps {
   namedReading?: React.ReactNode
@@ -83,18 +200,26 @@ export function MeetingFilesPane({
   const [retryingArchive, setRetryingArchive] = useState(false)
 
   const recordings = meeting.recordings ?? []
-  const savedRecordings = recordings.filter((r) => ['saved', 'partial'].includes(r.state || ''))
+  const playableLiveRecordings = recordings.filter(
+    (r) =>
+      ['saved', 'partial'].includes(r.state || '') &&
+      (!r.source || r.source === 'system' || r.source === 'microphone'),
+  )
+  const hasActiveTrackCapture = recordings.some(
+    (r) => r.state === 'recording' || r.state === 'copying',
+  )
   const merged = meeting.merged_audio
   const canTriggerMerge =
     isOwner &&
+    meeting.state === 'ended' &&
+    meeting.input_kind !== 'audio_file' &&
+    !hasActiveTrackCapture &&
     merged?.state !== 'saved' &&
     merged?.state !== 'merging' &&
-    (merged?.can_merge || savedRecordings.length >= 2)
+    merged?.state !== 'pending' &&
+    playableLiveRecordings.length >= 2
   const summary = summaryPresentation(meeting, capabilities)
-  const archiveError = meeting.archive_error || (isOwner && meeting.state === 'ended' && (
-    meeting.base_files?.summary?.state === 'save_failed' ? '纪要文件未写入，请检查文件夹权限和可用空间。'
-      : meeting.index_state === 'save_failed' ? '会议索引未写入，请检查文件夹权限和可用空间。' : ''
-  ))
+  const archiveError = resolveArchiveError(meeting, recordings, merged, isOwner)
 
   const handleMerge = async () => {
     setMerging(true)
@@ -131,7 +256,10 @@ export function MeetingFilesPane({
             会议文件与纪要
           </h2>
           <p className="text-[12.5px] text-[var(--muted)] mt-0.5">
-            {meeting.archive_state || '转写、纪要、录音与查证文档会自动归档到本场会议文件夹。'}
+            {localizedMessage(
+              meeting.archive_state,
+              '转写、纪要、录音与查证文档会自动归档到本场会议文件夹。',
+            )}
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -298,11 +426,7 @@ export function MeetingFilesPane({
                 <div className="text-[13px] font-medium text-[var(--text)]">完整会议音频（M4A）</div>
                 <div className="text-[12px] text-[var(--muted)] mono-num">
                   {[
-                    merged.state === 'saved'
-                      ? '已合成'
-                      : merged.state === 'merging'
-                        ? '正在合成…'
-                        : merged.error || merged.state || '待合成',
+                    mergedAudioStatusText(merged),
                     merged.duration_ms ? meetingDurationText(Math.round(merged.duration_ms / 1000)) : '',
                     merged.bytes ? formatBytes(merged.bytes) : '',
                   ]
@@ -349,11 +473,7 @@ export function MeetingFilesPane({
                         </div>
                         <div className="text-[11.5px] text-[var(--muted)] mono-num">
                           {[
-                            rec.state === 'saved'
-                              ? '已保存'
-                              : rec.state === 'partial'
-                                ? '部分保存'
-                                : rec.error || rec.state || '处理中',
+                            recordingStatusText(rec, meeting.state === 'ended'),
                             rec.duration_ms
                               ? meetingDurationText(Math.round(rec.duration_ms / 1000))
                               : '',

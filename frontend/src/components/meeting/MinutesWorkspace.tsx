@@ -14,7 +14,7 @@ const labels: Record<string,string> = {...roleNames,question:'问题',limitation
 const states: Record<string,string> = {ready:'已就绪',complete:'已完成',completed:'已完成',visible:'可查看',budget_paused:'预算已暂停',cost_paused:'预算已暂停',paused_budget:'预算已暂停',local_only:'仅有本机资料',stated:'已陈述',conditional:'附条件',superseded:'已被修订',disputed:'有分歧',outcome_unknown:'送达未确认',processing:'处理中',done:'已完成',pending:'待处理',idle:'待生成',none:'未生成',missing:'未生成',disabled:'未启用',queued:'已排队',running:'整理中',building:'整理中',failed:'整理未完成',partial:'部分完成',unknown:'结果待核',waiting_response:'送达未确认',decided:'已决定',assigned:'已指派',accepted:'已认领',cancelled:'已撤销',canceled:'已撤销',proposed:'提议待定',needs_review:'待核',open:'未决',active:'当前有效',confirmed:'已确认',historical:'历史状态',draft:'草稿',stale:'原文已变更'}
 export interface MinuteSource {segment_id:string;revision?:number;quote?:string;start_ms?:number;relation?:string;confirmed_speaker?:string;disputed?:boolean}
 export interface MinuteItem {requires_rebind?:boolean;ancestor_options?:{id:string;text:string;scope?:string;deliverable?:string}[];local_material_only?:boolean;document_locator?:{doc_id:string;chunk_id:string};display_text?:string;id:string;kind:string;text:string;status?:string;mentions?:number;mention_sources?:MinuteSource[];related?:string;replaces?:string;possible_predecessors?:string[];verified_sources?:{title?:string;url:string;retrieved_at:string}[];field_sources?:Record<string,MinuteSource[]>;variants?:Record<string,{value:string;source_refs:MinuteSource[]}[]>;variant_decisions?:Record<string,unknown>;revisions?:{id:string;field:string}[];source_refs?:MinuteSource[];fields?:Record<string, unknown>;roles?:Record<string,unknown>}
-interface Page {generation_issue?:{code?:'minutes_incomplete_slice'|'minutes_cost_paused';message?:string;phase?:string;first_span?:number;last_span?:number};read_only?:boolean;transcript_gaps?:boolean;file_state?:string;enabled:boolean;complete?:boolean;revision:number;run?:string;total:number;items:MinuteItem[];next_cursor?:string|null;state?:string;coverage?:Record<string,unknown>}
+interface Page {basis_stale?:boolean;generation_issue?:{code?:'minutes_incomplete_slice'|'minutes_cost_paused';message?:string;phase?:string;first_span?:number;last_span?:number};read_only?:boolean;transcript_gaps?:boolean;file_state?:string;enabled:boolean;complete?:boolean;revision:number;run?:string;total:number;items:MinuteItem[];next_cursor?:string|null;state?:string;coverage?:Record<string,unknown>}
 interface Note {id:string;text:string;revision:number;offset_ms?:number|null}
 const cn = 'rounded-md border border-[var(--line)] px-2.5 py-1.5 text-[13px] disabled:opacity-50 hover:border-[var(--accent)]'
 const inp = 'min-w-0 rounded-md border border-[var(--line)] bg-[var(--surface)] px-2 py-1.5 text-[13px]'
@@ -49,12 +49,15 @@ export function MinutesWorkspace({api,meetingId,onLocate,native,forceReadOnly=fa
     }).catch(e=>{if(!ctrl.signal.aborted && id===seq.current){setPage(null);setError(errorMessage(e))}})
     return()=>{ctrl.abort();++seq.current}
   },[api,path,reload])
+  const pageEnabled=page?.enabled
+  const pageReadOnly=page?.read_only
+  const pageState=page?.state??''
   // A pending run is visible progress, not an empty or successful summary.
   useEffect(()=>{
-    if(forceReadOnly || page?.read_only || !page?.enabled || !['queued','running','building','pending'].includes(page.state??''))return
+    if(forceReadOnly || pageReadOnly || !pageEnabled || !['queued','running','building','pending'].includes(pageState))return
     const timer=setTimeout(()=>setReload(x=>x+1),3000)
     return()=>clearTimeout(timer)
-  },[page,forceReadOnly])
+  },[pageEnabled,pageReadOnly,pageState,forceReadOnly])
   if(page?.enabled===false)return null
   if(!page&&!error)return <p role="status" className="text-xs text-[var(--muted)]">正在读取本机纪要…</p>
   async function run(work:()=>Promise<unknown>, refresh=true){
@@ -76,12 +79,13 @@ export function MinutesWorkspace({api,meetingId,onLocate,native,forceReadOnly=fa
   }
   const readOnly=forceReadOnly||page?.read_only===true
   const items=page?.items??[], clipped=section==='focus'&&!expanded
-  const submitting=['running','building','queued','pending'].includes(page?.state??'')
+  const basisStale=Boolean(page?.basis_stale||pageState==='stale')
+  const submitting=['running','building','queued','pending'].includes(pageState)
   const issue=page?.generation_issue?.code?page.generation_issue:undefined
-  const priorFailed=page?.complete===true && ['failed','partial'].includes(page.state??'')
+  const priorFailed=(page?.complete===true||items.length>0) && ['failed','partial'].includes(pageState)
   const paused=issue?.code==='minutes_cost_paused'
   const span=issue&&Number.isSafeInteger(issue.first_span)&&Number.isSafeInteger(issue.last_span)?'未完成的核对单元：'+issue.first_span+'–'+issue.last_span+'。':''
-  const hasUnknown=page?.state==='waiting_response'||page?.state==='unknown'||page?.state==='outcome_unknown'
+  const hasUnknown=pageState==='waiting_response'||pageState==='unknown'||pageState==='outcome_unknown'
   async function generate(){
     if(dispatch.current||busy||checking||readOnly||submitting)return
     dispatch.current=true;setBusy(true);setError('')
@@ -95,15 +99,15 @@ export function MinutesWorkspace({api,meetingId,onLocate,native,forceReadOnly=fa
   }
   return <section aria-label="纪要工作区" className="space-y-3 rounded-xl border border-[var(--line)] p-4">
     <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className="text-base font-semibold">会议重点与工作</h3>
-      <span role="status" className="text-xs text-[var(--muted)]">{hasUnknown?'本次送达未确认':(issue||priorFailed)?(paused?'本次整理因预算暂停':'本次整理未完成'):submitting&&page?.complete?'本轮正在整理，展示上一版':page?.complete?'本版完整':states[page?.state??'']??'覆盖待核'}{page&&page.revision>0?' · 第 '+page.revision+' 版':''}</span></div>
+      <span role="status" className="text-xs text-[var(--muted)]">{hasUnknown?'本次送达未确认':(issue||priorFailed)?(paused?'本次整理因预算暂停':'本次整理未完成'):submitting&&(page?.complete||items.length>0)?'本轮正在整理，展示上一版':submitting?states[pageState]??'整理中':basisStale?'原文已变更':page?.complete?'本版完整':states[pageState]??'覆盖待核'}{page&&page.revision>0?' · 第 '+page.revision+' 版':''}</span></div>
     {error&&<div role="alert" className="text-sm">{error} <button className={cn} onClick={()=>{setReload(n=>n+1)}}>刷新纪要</button></div>}
     {page && <>
       {readOnly&&<p role="status" className="text-sm">整理功能已关闭。仍可查看本机保存的事实和原话，不会发起新的生成或修改。</p>}
       {page.transcript_gaps&&<p role="status" className="text-sm text-[var(--warning)]">转写有缺失区间。以下结论仅覆盖已取得的定稿原话。</p>}
       {page.complete&&page.file_state&&!['saved','written','ready'].includes(page.file_state)&&<p role="status" className="text-sm">纪要可在本机查看，但 03 纪要文件尚未确认保存。</p>}
-      {(issue||priorFailed||!page.complete||hasUnknown) && <div className="space-y-2 text-sm">
+      {(issue||priorFailed||!page.complete||hasUnknown||basisStale) && <div className="space-y-2 text-sm">
         {issue&&<p role="status"><strong>{page.complete?'这一轮没有生成新纪要，下面保留上次完整版本。':'这一轮没有生成完整纪要。'}</strong>{' '}{span}{issue.message|| (paused?'本场费用门槛暂未满足。':'部分原话尚未核对完。')}{paused&&!readOnly?' 可在「本场生成预算与用量」核对上限、费率及预留；保存不会自行重跑。':''}</p>}
-        {hasUnknown?<p>上次请求是否已计费无法确认，再次生成可能重复计费。{page.complete?' 下面仍是上次完整版本。':''}</p>:!issue&&<p>{priorFailed?'这一轮没有生成新纪要，下面保留上次完整版本。':submitting?'正在整理本场发言，完成前不作为完整纪要。':'本场尚无已核对的完整新纪要；原有纪要仍可在下方查看。'}</p>}
+        {hasUnknown?<p>上次请求是否已计费无法确认，再次生成可能重复计费。{(page.complete||items.length>0)?' 下面仍是上次完整版本。':''}</p>:!issue&&<p>{priorFailed?'这一轮没有生成新纪要，下面保留上次完整版本。':submitting?'正在整理本场发言，完成前不作为完整纪要。':basisStale?'转写或查证依据已更新；原有纪要仍可在下方查看。':'本场尚无已核对的完整新纪要；原有纪要仍可在下方查看。'}</p>}
         {!readOnly&&<button className={cn} disabled={busy||submitting||checking} onClick={()=>void generate()}>{hasUnknown?'确认可能重复计费，重新生成':(issue||priorFailed)?'核对后继续生成':'生成新版纪要'}</button>}</div>}
       {typeof page.coverage?.expected==='number'&&<details className="text-xs text-[var(--muted)]"><summary>原文覆盖情况</summary><p>共 {readable(page.coverage.segments)} 个定稿段，拆为 {readable(page.coverage.expected)} 个核对单元。已提取 {readable(page.coverage.extract)}，独立查漏已覆盖 {readable(page.coverage.review)}。覆盖统计不等同于事实准确率。</p></details>}
       {section==='actions'&&<div className="flex flex-wrap gap-2">
@@ -152,15 +156,34 @@ function FactSearch({api,base,onLocate}:{api:LocalApi;base:string;onLocate:(sid:
     </>}</div>
 }
 
+const editableRoleFields = new Set(['assigned','accepted','lead','assist','team','initiated','recipient'])
+function getFactFieldValue(f:MinuteItem, targetField:string, targetSourceIndex=''):string {
+  if(targetField==='text') return typeof f.text==='string' ? f.text : ''
+  if(targetField==='status') return typeof f.status==='string' ? f.status : ''
+  if(targetField==='speaker') {
+    if(targetSourceIndex==='') return ''
+    const ref=f.source_refs?.[Number(targetSourceIndex)]
+    return typeof ref?.confirmed_speaker==='string' ? ref.confirmed_speaker : ''
+  }
+  const raw = editableRoleFields.has(targetField) ? f.roles?.[targetField] : f.fields?.[targetField]
+  if(typeof raw==='string') return raw
+  if(typeof raw==='number' || typeof raw==='boolean') return String(raw)
+  if(Array.isArray(raw)) return raw.map(v=>typeof v==='string'?v.trim():typeof v==='number'?String(v):'').filter(Boolean).join('、')
+  return ''
+}
+
 function MinuteCard({fact:f,readOnly,compact=false,revision,api,base,onLocate,onChange}:{fact:MinuteItem;compact?:boolean;readOnly:boolean;revision:number;api:LocalApi;base:string;onLocate:(id:string,revision?:number)=>void;onChange:()=>void}){
   const [edit,setEdit]=useState(false), [field,setField]=useState('condition'), [sourceIndex,setSourceIndex]=useState(''), [value,setValue]=useState(''), [message,setMessage]=useState(''),[busy,setBusy]=useState(false)
   const [lineage,setLineage]=useState('')
   const refs=f.source_refs??[]
   const event=f.revisions?.at(-1)?.id??''
+  const baseline=getFactFieldValue(f,field,sourceIndex).trim()
+  const trimmedValue=value.trim()
+  const hasFieldChange=trimmedValue.length>0 && trimmedValue!==baseline
   async function apply(undo=false){
-    if(readOnly||busy||(!undo&&(!value.trim()||field==='speaker'&&sourceIndex==='')))return
+    if(readOnly||busy||(!undo&&(!trimmedValue||!hasFieldChange||field==='speaker'&&sourceIndex==='')))return
     setBusy(true);setMessage('')
-    try{const result=await api<{event_id?:string}>(base+'/minutes/events',{method:'POST',body:{key:crypto.randomUUID(),expected_revision:revision,fact_id:f.id,action:undo?'undo':'confirm',field,value:value.trim(),...(!undo&&field==='speaker'?{source_index:Number(sourceIndex)}:{}),...(undo?{target_event:event}:{})}})
+    try{const result=await api<{event_id?:string}>(base+'/minutes/events',{method:'POST',body:{key:crypto.randomUUID(),expected_revision:revision,fact_id:f.id,action:undo?'undo':'confirm',field,value:trimmedValue,...(!undo&&field==='speaker'?{source_index:Number(sourceIndex)}:{}),...(undo?{target_event:event}:{})}})
       if(result.event_id){setEdit(false);onChange()}else{setMessage('修改尚未取得回执，请刷新核对。')}
     }catch(e){setMessage(errorMessage(e))}finally{setBusy(false)}
   }
@@ -199,12 +222,13 @@ function MinuteCard({fact:f,readOnly,compact=false,revision,api,base,onLocate,on
     {!!f.mention_sources?.length&&<details><summary className="text-xs cursor-pointer">查看计数依据</summary>{f.mention_sources.map((r,i)=><p key={i} className="text-sm">{r.quote} <button className="text-xs underline" onClick={()=>onLocate(r.segment_id,r.revision)}>定位</button></p>)}</details>}
     {!!refs.length&&<details><summary className="cursor-pointer text-xs text-[var(--accent)]">出处 · {refs.length} 条</summary>
       <ul className="space-y-2 pl-3">{refs.map((r,i)=><li key={r.segment_id+'-'+i}><blockquote className="text-sm whitespace-pre-wrap">{r.quote}</blockquote>{r.confirmed_speaker&&<small>本条已确认的发言人：{r.confirmed_speaker} · </small>}{r.disputed&&<small>有转录分歧 · </small>}{r.relation&&labels[r.relation]&&<small>{labels[r.relation]} · </small>}<button className="text-xs text-[var(--accent)]" onClick={()=>onLocate(r.segment_id,r.revision)}>定位原话{typeof r.start_ms==='number'?' · '+time(r.start_ms):''}</button></li>)}</ul></details>}
-    {!readOnly&&f.kind!=='source'&&<button className="text-xs underline" onClick={()=>setEdit(!edit)}>{edit?'跳过确认':'会后确认或更正'}</button>}
+    {!readOnly&&f.kind!=='source'&&<button className="text-xs underline" onClick={()=>{const next=!edit;setEdit(next);setMessage('');if(next)setValue(getFactFieldValue(f,field,sourceIndex))}}>{edit?'跳过确认':'会后确认或更正'}</button>}
     {!readOnly&&edit&&<div className="space-y-2 text-sm"><p>只更正这项事实，不改录音或全场身份。发言人不等于被指派人；没有把握可跳过。</p>
-      <label>仅修改此项 <select className={inp} value={field} onChange={e=>{setField(e.target.value);setSourceIndex('');setValue('')}}>{Object.entries({condition:'条件',scope:'范围',text:'事实表述',status:'状态',quantity:'数量',polarity:'肯定或否定',due:'期限',speaker:'某条原话的发言人',assigned:'被指派人',accepted:'认领人',lead:'牵头人',assist:'协助人',team:'团队',initiated:'发起人',recipient:'接收方'}).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>{' '}
-      {field==='speaker'&&<label>依据的原话 <select value={sourceIndex} className={inp} onChange={e=>setSourceIndex(e.target.value)}><option value="">请明确选择一条原话</option>{f.source_refs?.map((r,i)=>!r.disputed&&['direct','qualified','changes','repeat'].includes(r.relation??'direct')&&r.quote?<option key={i} value={String(i)}>{r.quote}</option>:null)}</select></label>}{' '}
+      <label>仅修改此项 <select className={inp} value={field} onChange={e=>{const nextField=e.target.value;setField(nextField);setSourceIndex('');setValue(getFactFieldValue(f,nextField,''))}}>{Object.entries({condition:'条件',scope:'范围',text:'事实表述',status:'状态',quantity:'数量',polarity:'肯定或否定',due:'期限',speaker:'某条原话的发言人',assigned:'被指派人',accepted:'认领人',lead:'牵头人',assist:'协助人',team:'团队',initiated:'发起人',recipient:'接收方'}).map(([k,v])=><option key={k} value={k}>{v}</option>)}</select></label>{' '}
+      {field==='speaker'&&<label>依据的原话 <select value={sourceIndex} className={inp} onChange={e=>{const nextIdx=e.target.value;const prevDefault=getFactFieldValue(f,'speaker',sourceIndex);setSourceIndex(nextIdx);if(!value.trim()||value===prevDefault)setValue(getFactFieldValue(f,'speaker',nextIdx))}}><option value="">请明确选择一条原话</option>{f.source_refs?.map((r,i)=>!r.disputed&&['direct','qualified','changes','repeat'].includes(r.relation??'direct')&&r.quote?<option key={i} value={String(i)}>{r.quote}</option>:null)}</select></label>}{' '}
       {field==='status'?<select aria-label="确认内容" className={inp} value={value} onChange={e=>setValue(e.target.value)}><option value="">选择状态</option>{['stated','proposed','assigned','accepted','conditional','done','cancelled','superseded','disputed'].map(x=><option key={x} value={x}>{states[x]}</option>)}</select>:<input className={inp} aria-label="确认内容" value={value} onChange={e=>setValue(e.target.value)} placeholder={field==='speaker'?'本人或有依据的发言人':'填写有依据的值'}/>}
-      <button className={cn} disabled={busy||!value.trim()||(field==='speaker'&&sourceIndex==='')} onClick={()=>void apply()}>确认本项</button></div>}
+      <span role="status" className="text-xs text-[var(--muted)]">{hasFieldChange?'已修改':'未修改'}</span>{' '}
+      <button className={cn} disabled={busy||!trimmedValue||!hasFieldChange||(field==='speaker'&&sourceIndex==='')} onClick={()=>void apply()}>确认本项</button></div>}
     {!readOnly&&event&&<button className={cn} disabled={busy} onClick={()=>void apply(true)}>撤回本次确认</button>}
     {message&&<p role="alert">{message}</p>}
   </article>

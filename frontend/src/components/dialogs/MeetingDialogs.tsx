@@ -229,6 +229,10 @@ export function StartMeetingDialog({
     setApprovedSearch(undefined)
   }, [recipient?.recipient_id])
 
+  useEffect(() => {
+    setApprovedSearch(undefined)
+  }, [searchRecipient?.recipient_id])
+
   // Clear consent whenever speech destination or source changes
   useEffect(() => {
     if (hasSpeechScopeChanged(prevScopeRef.current, speechScope)) {
@@ -433,6 +437,7 @@ export function ImportAudioDialog({
   settings,
   recipient,
   searchRecipient,
+  initialPermissions,
   nativeAvailable,
   nativeState,
   retranscribeMeetingId,
@@ -445,6 +450,7 @@ export function ImportAudioDialog({
   settings: ServiceSettingsResponse | null
   recipient?: ModelConsent
   searchRecipient?: ModelConsent
+  initialPermissions?: MeetingPermissions | null
   nativeAvailable: boolean
   nativeState: NativeState | null
   retranscribeMeetingId?: string | null
@@ -462,10 +468,25 @@ export function ImportAudioDialog({
   }) => Promise<void>
 }) {
   const isRetranscribe = Boolean(retranscribeMeetingId)
+  const priorApproved =
+    !isRetranscribe &&
+    initialPermissions?.model &&
+    !initialPermissions.model_recipient_changed &&
+    recipient?.recipient_id &&
+    initialPermissions.model_recipient === recipient.recipient_id
+      ? recipient.recipient_id
+      : undefined
+  const priorApprovedSearch =
+    priorApproved &&
+    initialPermissions?.search &&
+    searchRecipient?.recipient_id &&
+    initialPermissions.search_recipient === searchRecipient.recipient_id
+      ? searchRecipient.recipient_id
+      : undefined
   const [title, setTitle] = useState('')
-  const [approved, setApproved] = useState<string>()
+  const [approved, setApproved] = useState<string | undefined>(priorApproved)
   const allowModel = Boolean(approved && approved === recipient?.recipient_id)
-  const [approvedSearch, setApprovedSearch] = useState<string>()
+  const [approvedSearch, setApprovedSearch] = useState<string | undefined>(priorApprovedSearch)
   const allowSearch = Boolean(approvedSearch && approvedSearch === searchRecipient?.recipient_id)
   const [approvedUpload, setApprovedUpload] = useState<string>()
   const [error, setError] = useState('')
@@ -527,9 +548,13 @@ export function ImportAudioDialog({
   }, [uploadKey])
 
   useEffect(() => {
-    setApproved(undefined)
-    setApprovedSearch(undefined)
-  }, [open, audioFile?.id, recipient?.recipient_id, retranscribeMeetingId])
+    setApproved(priorApproved)
+    setApprovedSearch(priorApprovedSearch)
+  }, [open, audioFile?.id, priorApproved, recipient?.recipient_id, retranscribeMeetingId])
+
+  useEffect(() => {
+    setApprovedSearch(priorApprovedSearch)
+  }, [priorApprovedSearch, searchRecipient?.recipient_id])
 
   useEffect(() => {
     if (!open) {

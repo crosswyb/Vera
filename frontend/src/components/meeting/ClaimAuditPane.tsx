@@ -11,8 +11,8 @@ import {
   EyeOff,
   FileSearch,
   RefreshCw,
+  Search,
   ShieldAlert,
-  Sparkles,
 } from 'lucide-react'
 import type {
   CapabilitiesInfo,
@@ -301,7 +301,7 @@ export function ClaimAuditPane({
             <span
               className={`inline-flex items-center rounded-full px-2 py-0.5 border ${
                 isPromoted
-                  ? 'bg-[var(--accent-bg)] text-[var(--accent-ink)] border-[var(--accent-line)]'
+                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] border-[var(--accent-ring)]'
                   : isAck
                     ? 'bg-[var(--success-bg)] text-[var(--success)] border-[var(--success-line)]'
                     : 'bg-[var(--panel)] text-[var(--body-ink)] border-[var(--line)]'
@@ -329,7 +329,7 @@ export function ClaimAuditPane({
                   onClick={() => onPromoteItem(item)}
                   className="mac-btn-primary !h-[26px] !px-2.5 text-[11.5px]"
                 >
-                  <Sparkles className="w-3 h-3" />
+                  <Search className="w-3 h-3" />
                   <span>转为查证</span>
                 </button>
                 {!isAck && (
@@ -476,7 +476,7 @@ export function ClaimAuditPane({
           ref={confirmReplaceRef}
           role="alertdialog"
           aria-label="确认替换已有风险审校"
-          className="rounded-xl border border-[var(--accent-line,var(--line))] bg-[var(--surface)] shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
+          className="rounded-xl border border-[var(--accent-ring)] bg-[var(--surface)] shadow-sm px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-[12.5px]"
         >
           <div className="flex items-start gap-2 min-w-0 flex-1 text-[var(--text)]">
             <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-[var(--warning)]" />

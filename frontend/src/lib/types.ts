@@ -54,6 +54,9 @@ export interface RecordingInfo {
   id: string
   path?: string
   state?: string
+  archive_state?: string
+  archive_error?: string
+  archive_error_code?: string
   source?: string
   sources?: string[]
   capture_epoch?: string
@@ -65,6 +68,8 @@ export interface RecordingInfo {
   error?: string
   [key: string]: unknown
 }
+
+export type MeetingRecording = RecordingInfo
 
 export interface MergedAudioInfo {
   state?: string

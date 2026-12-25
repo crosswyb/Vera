@@ -144,6 +144,8 @@ export function AudioSettingsTab({
   const [resultMsg, setResultMsg] = useState('')
   const [highlightHotwords, setHighlightHotwords] = useState(false)
   const pollRef = useRef<number | null>(null)
+  const probeRunSeqRef = useRef(0)
+  const activeTestIdRef = useRef<string | null>(null)
   const hotwordsSectionRef = useRef<HTMLElement | null>(null)
   const hotwordInputRef = useRef<HTMLInputElement | null>(null)
 
@@ -185,6 +187,21 @@ export function AudioSettingsTab({
     )
   }
   const discardDrafts = () => {
+    probeRunSeqRef.current += 1
+    if (pollRef.current !== null) {
+      window.clearTimeout(pollRef.current)
+      pollRef.current = null
+    }
+    if (activeTestIdRef.current) {
+      const staleId = activeTestIdRef.current
+      activeTestIdRef.current = null
+      setActiveTestId(null)
+      postNative({ action: 'cancelSpeechTest', testId: staleId })
+      void api(`/live/v2/settings/speech/tests/${encodeURIComponent(staleId)}`, {
+        method: 'DELETE',
+        body: {},
+      }).catch(() => {})
+    }
     setRoutingDraft(null)
     setHotwordsDraft(null)
     setHotwordInput('')
@@ -201,7 +218,12 @@ export function AudioSettingsTab({
 
   useEffect(() => {
     return () => {
-      if (pollRef.current) window.clearTimeout(pollRef.current)
+      probeRunSeqRef.current += 1
+      activeTestIdRef.current = null
+      if (pollRef.current !== null) {
+        window.clearTimeout(pollRef.current)
+        pollRef.current = null
+      }
     }
   }, [])
 
@@ -347,6 +369,7 @@ export function AudioSettingsTab({
 
   const runProbeTest = async (kind: 'live' | 'file') => {
     if (!settings || !editable || draftConflict || activeTestId || startingProbe || saving || savingHotwords) return
+    const probeSeq = ++probeRunSeqRef.current
     const binding = { settingsRevision: settings.revision, draftVersion: draftVersions.current[cloudProvider] }
     const isCurrent = () => currentSettings.current.editable &&
       currentSettings.current.revision === binding.settingsRevision &&
@@ -376,10 +399,14 @@ export function AudioSettingsTab({
           config,
         },
       })
-      if (!isCurrent()) {
-        await api(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`, { method: 'DELETE' })
+      if (probeRunSeqRef.current !== probeSeq || !isCurrent()) {
+        await api(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`, {
+          method: 'DELETE',
+          body: {},
+        }).catch(() => {})
         return
       }
+      activeTestIdRef.current = created.test_id
       setActiveTestId(created.test_id)
       const key = `${cloudProvider}:${kind}`
       setTestResults((prev) => ({
@@ -388,7 +415,26 @@ export function AudioSettingsTab({
       }))
       postNative({ action: 'speechTest', testId: created.test_id })
 
+      const retireIfStale = () => {
+        if (probeRunSeqRef.current !== probeSeq || activeTestIdRef.current !== created.test_id) {
+          return true
+        }
+        if (!isCurrent()) {
+          activeTestIdRef.current = null
+          setActiveTestId(null)
+          postNative({ action: 'cancelSpeechTest', testId: created.test_id })
+          void api(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`, {
+            method: 'DELETE',
+            body: {},
+          }).catch(() => {})
+          return true
+        }
+        return false
+      }
+
       const poll = async () => {
+        pollRef.current = null
+        if (retireIfStale()) return
         try {
           const status = await api<{
             status?: string
@@ -397,6 +443,7 @@ export function AudioSettingsTab({
             duration_ms?: number
             tested_at?: number
           }>(`/live/v2/settings/speech/tests/${encodeURIComponent(created.test_id)}`)
+          if (retireIfStale()) return
           setTestResults((prev) => ({
             ...prev,
             [key]: { ...binding, ...status, test_id: created.test_id },
@@ -404,9 +451,12 @@ export function AudioSettingsTab({
           if (status.status === 'pending' || status.status === 'running') {
             pollRef.current = window.setTimeout(() => void poll(), 450)
           } else {
+            activeTestIdRef.current = null
             setActiveTestId(null)
           }
         } catch (err) {
+          if (retireIfStale()) return
+          activeTestIdRef.current = null
           setActiveTestId(null)
           setTestResults((prev) => ({
             ...prev,
@@ -420,17 +470,24 @@ export function AudioSettingsTab({
       }
       pollRef.current = window.setTimeout(() => void poll(), 450)
     } catch (err) {
-      setResultMsg(err instanceof Error ? err.message : '启动语音测试失败')
+      if (probeRunSeqRef.current === probeSeq) {
+        setResultMsg(err instanceof Error ? err.message : '启动语音测试失败')
+      }
     } finally {
       setStartingProbe(false)
     }
   }
 
   const cancelProbe = async () => {
-    if (!activeTestId) return
-    const id = activeTestId
+    const id = activeTestIdRef.current ?? activeTestId
+    if (!id) return
+    probeRunSeqRef.current += 1
+    activeTestIdRef.current = null
     setActiveTestId(null)
-    if (pollRef.current) window.clearTimeout(pollRef.current)
+    if (pollRef.current !== null) {
+      window.clearTimeout(pollRef.current)
+      pollRef.current = null
+    }
     postNative({ action: 'cancelSpeechTest', testId: id })
     try {
       await api(`/live/v2/settings/speech/tests/${encodeURIComponent(id)}`, {

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { ArrowUpRight, Code2, FileText, RefreshCw } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
 import type { MaterialItem, MeetingRecord } from '../../lib/types'
@@ -28,6 +28,10 @@ export function MaterialsView({
   const [contentCache, setContentCache] = useState<Record<string, string>>({})
   const [loadingArtifact, setLoadingArtifact] = useState(false)
   const [artifactError, setArtifactError] = useState('')
+  const requestSeqRef = useRef(0)
+  const abortRef = useRef<AbortController | null>(null)
+  const cacheRef = useRef<Record<string, string>>({})
+  cacheRef.current = contentCache
 
   const q = searchQuery.trim().toLowerCase()
 
@@ -58,22 +62,46 @@ export function MaterialsView({
     filteredMaterials.find((m) => m.id === selectedMaterialId) ?? filteredMaterials[0] ?? null
 
   const loadMaterialContent = async (mat: MaterialItem, force = false) => {
-    if (!force && contentCache[mat.id] !== undefined) return
+    abortRef.current?.abort()
+    abortRef.current = null
+    const seq = ++requestSeqRef.current
+    if (!force && cacheRef.current[mat.id] !== undefined) {
+      setLoadingArtifact(false)
+      setArtifactError('')
+      return
+    }
+    const ctrl = new AbortController()
+    abortRef.current = ctrl
     setLoadingArtifact(true)
     setArtifactError('')
     try {
       const data = await fetchArtifact(mat.id)
+      if (seq !== requestSeqRef.current || ctrl.signal.aborted) return
       setContentCache((prev) => ({ ...prev, [mat.id]: data.content || '' }))
     } catch (err) {
+      if (seq !== requestSeqRef.current || ctrl.signal.aborted) return
       setArtifactError(err instanceof Error ? err.message : '读取资料失败')
     } finally {
-      setLoadingArtifact(false)
+      if (seq === requestSeqRef.current && !ctrl.signal.aborted) {
+        setLoadingArtifact(false)
+      }
     }
   }
 
   useEffect(() => {
     if (selectedMaterial) {
       void loadMaterialContent(selectedMaterial)
+    } else {
+      abortRef.current?.abort()
+      abortRef.current = null
+      requestSeqRef.current += 1
+      setLoadingArtifact(false)
+      setArtifactError('')
+    }
+    return () => {
+      abortRef.current?.abort()
+      abortRef.current = null
+      requestSeqRef.current += 1
     }
   }, [selectedMaterial?.id])
 

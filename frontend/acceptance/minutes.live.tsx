@@ -1,7 +1,10 @@
 import {it,expect} from 'vitest'
 import {render,fireEvent,screen,waitFor,cleanup} from '@testing-library/react'
-import {spawn} from 'node:child_process'
+import {execFileSync,spawn} from 'node:child_process'
+import {existsSync} from 'node:fs'
+import {dirname,resolve} from 'node:path'
 import {createInterface} from 'node:readline'
+import {fileURLToPath} from 'node:url'
 import type {VaultApi,Vault} from '../src/lib/vaultTypes'
 import {VaultKnowledge} from '../src/components/meeting/VaultKnowledge'
 import {VaultRelations} from '../src/components/meeting/VaultRelations'
@@ -9,8 +12,24 @@ import {MinutesWorkspace} from '../src/components/meeting/MinutesWorkspace'
 import type {LocalApi} from '../src/components/meeting/LocalMeetingMaterials'
 import {ApiError} from '../src/lib/api'
 
+const frontendRoot=resolve(dirname(fileURLToPath(import.meta.url)),'..')
+const repoRoot=resolve(frontendRoot,'..')
+function resolveTestPython():string{
+  if(process.env.VERA_TEST_PYTHON)return process.env.VERA_TEST_PYTHON
+  const localVenv=resolve(repoRoot,'.venv-live','bin','python')
+  if(existsSync(localVenv))return localVenv
+  try{
+    const commonGit=execFileSync('git',['rev-parse','--path-format=absolute','--git-common-dir'],{cwd:repoRoot,encoding:'utf8'}).trim()
+    if(commonGit){
+      const sharedVenv=resolve(dirname(commonGit),'.venv-live','bin','python')
+      if(existsSync(sharedVenv))return sharedVenv
+    }
+  }catch{/* fall back to python3 when git metadata is unavailable */}
+  return 'python3'
+}
+
 function fixture(args:string[]=[]){
-  const child=spawn(process.env.VERA_TEST_PYTHON||'python3',['-u','acceptance/minutes_fixture.py',...args],{stdio:['pipe','pipe','pipe']})
+  const child=spawn(resolveTestPython(),['-u',resolve(frontendRoot,'acceptance','minutes_fixture.py'),...args],{cwd:frontendRoot,stdio:['pipe','pipe','pipe']})
   const iter=createInterface({input:child.stdout})[Symbol.asyncIterator]()
   let err='',ended=false;child.stderr.on('data',b=>{err+=String(b)})
   child.stdin.on('error',e=>{err+='; input: '+e.message})
