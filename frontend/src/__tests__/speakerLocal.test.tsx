@@ -6,11 +6,13 @@ import { SpeakerLocalSettingsTab } from '../components/settings/SpeakerLocalSett
 import { SpeakerLocalBar } from '../components/meeting/SpeakerLocalBar'
 import { deriveSpeakerLiveFollowMode } from '../components/meeting/SpeakerEditScope'
 import { SpeakerSegmentBadge, SpeakerSegmentPopover } from '../components/meeting/SpeakerSegmentControl'
+import { TranscriptPane } from '../components/meeting/TranscriptPane'
 import { useSpeakerLocalMeeting } from '../components/meeting/useSpeakerLocalMeeting'
 import type {
   NativeState,
   SpeakerLocalMeetingView,
   SpeakerLocalProfile,
+  TranscriptSegment,
 } from '../lib/types'
 
 afterEach(() => {
@@ -206,6 +208,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
         onNamedExport={async () => ({ filename: 'out.md', content: '# test' })}
       />,
     )
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
     fireEvent.click(screen.getByRole('button', { name: '重新分析发言人' }))
     await waitFor(() => expect(onAnalyze).toHaveBeenCalledTimes(1))
     const undoBtn = screen.getByRole('button', { name: '撤销' })
@@ -922,7 +925,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     const { rerender } = render(<SpeakerLocalBar {...commonProps} view={baseView} />)
     const bar = screen.getByTestId('speaker-post-meeting-confirm-bar')
     expect(bar).toHaveTextContent('合成第十人 3 句')
-    expect(bar).toHaveTextContent('建议先点上方「重新分析发言人」校准分组')
+    expect(bar).toHaveTextContent('建议先点「重新分析发言人」校准分组')
     const batchBtn = screen.getByRole('button', { name: '一键确认全部 3 句' })
     expect(batchBtn.className).toContain('mac-btn-secondary')
     fireEvent.click(screen.getByRole('button', { name: '展开全部声音组' }))
@@ -1053,6 +1056,7 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
       onNamedExport,
     }
     const { rerender } = render(<SpeakerLocalBar {...baseProps} view={view} />)
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
     fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
     const guard = screen.getByRole('group', { name: '实名阅读稿导出范围确认' })
     expect(guard).toHaveTextContent('1 组共 3 句同组跟随发言尚未锁定实名')
@@ -1067,10 +1071,298 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
 
     // Re-open and proceed with read-only export (never calls onApplyLabel).
     rerender(<SpeakerLocalBar {...baseProps} view={view} />)
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
     fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
     fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
     await waitFor(() => expect(onNamedExport).toHaveBeenCalledTimes(1))
     expect(onApplyLabel).not.toHaveBeenCalled()
     expect(screen.queryByRole('group', { name: '实名阅读稿导出范围确认' })).toBeNull()
+  })
+
+  it('distills live bar into a single quiet row with neutral unselected follow chips and floating segment popover', () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 5,
+      can_analyze: true,
+      tentative_state_token: 'tok-distill-01',
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 6,
+          confirmed_count: 2,
+          tentative_count: 4,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        s1: {
+          quality: 'speech',
+          group: 'L1_s_g1',
+          group_number: 1,
+          state: 'tentative_group',
+          tentative_display_name: '合成张工',
+          voiced_ms: 3500,
+          can_enroll: true,
+          segment_state_token: 'tok-s1',
+          group_state_token: 'tok-g1',
+        },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const segs = [
+      {
+        segment_id: 's1',
+        revision: 1,
+        meeting_id: 'm-distill',
+        type: 'transcript.final',
+        source: 'system',
+        text: '合成张工：单行顶栏与锚定浮层不推挤转写流。',
+      },
+    ]
+
+    render(
+      <>
+        <SpeakerLocalBar
+          meetingId="m-distill"
+          view={view}
+          segments={segs}
+          loading={false}
+          modelsInstalled
+          isListening={false}
+          liveFollowMode
+          isImporting={false}
+          selectedFilter="all"
+          onFilterChange={() => {}}
+          onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+          onAnalyze={vi.fn().mockResolvedValue(undefined)}
+          onUndo={vi.fn().mockResolvedValue(undefined)}
+          onApplyLabel={vi.fn().mockResolvedValue(undefined)}
+          onOpenSpeakerSettings={() => {}}
+          onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+        />
+        <TranscriptPane
+          meeting={{ id: 'm-distill', title: '合成会议', state: 'active' }}
+          effectiveTheme="light"
+          segments={segs}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest={false}
+          focusedSegmentId={null}
+          selectedQuestionId={null}
+          isListening={false}
+          onFollowLatestChange={() => {}}
+          onLoadOlder={() => {}}
+          onReturnToLatest={() => {}}
+          onInspectSegment={() => {}}
+          onSelectQuestion={() => {}}
+          onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+          onOpenQuestionFromComposer={() => {}}
+          speakerLocalView={view}
+          speakerModelsInstalled
+          speakerLiveFollowMode
+          onApplySpeakerLabel={vi.fn().mockResolvedValue(undefined)}
+          onEnrollVoiceprint={vi.fn().mockResolvedValue(undefined)}
+        />
+      </>,
+    )
+
+    // No loud primary analyze button directly on the live bar; tucked inside 操作 menu.
+    expect(screen.queryByRole('button', { name: '重新分析发言人' })).toBeNull()
+    const chipsContainer = screen.getByTestId('speaker-filter-chips')
+    expect(chipsContainer.className).toContain('flex-nowrap')
+    expect(chipsContainer.className).toContain('overflow-x-auto')
+    expect(chipsContainer.className).toContain('overflow-y-hidden')
+    expect(chipsContainer.parentElement?.className).toContain('flex-nowrap')
+    expect(chipsContainer.parentElement?.className).not.toContain('flex-wrap')
+
+    const zhangChip = screen.getByRole('button', { name: /合成张工\s*6/ })
+    expect(zhangChip.className).toContain('bg-[var(--raised)]')
+    expect(zhangChip.className).not.toContain('bg-[var(--accent-soft)]')
+
+    // Export scope guard anchors directly below the primary bar row (top-full, never hardcoded top-[40px]).
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
+    fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
+    const exportGuard = screen.getByRole('group', { name: '实名阅读稿导出范围确认' })
+    expect(exportGuard.className).toContain('top-full')
+    expect(exportGuard.className).not.toContain('top-[40px]')
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+
+    // Clicking the transcript badge opens a portal-anchored floating dialog without injecting into the row.
+    const row = document.querySelector('[data-segment-id="s1"]')!
+    const badge = row.querySelector('[data-speaker-badge-seg="s1"]')!
+    fireEvent.click(badge)
+    const dialog = screen.getByRole('dialog', { name: '发言人标注与声纹登记' })
+    expect(dialog).toHaveAttribute('data-anchored', 'true')
+    expect(row.contains(dialog)).toBe(false)
+    expect(screen.queryByText(/原话 ·/)).toBeNull()
+    expect(screen.getByRole('radio', { name: '仅此句' })).toBeChecked()
+
+    // Pressing Escape dismisses the floating popover cleanly.
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: '发言人标注与声纹登记' })).toBeNull()
+  })
+
+  it('scrolls off-screen badge into view and clamps floating popover top within viewport bounds', () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 8,
+      can_analyze: false,
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 6,
+          confirmed_count: 1,
+          tentative_count: 5,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        s1: {
+          quality: 'speech',
+          group: 'L1_s_g1',
+          group_number: 1,
+          state: 'tentative_group',
+          tentative_display_name: '合成张工',
+          voiced_ms: 3000,
+          can_enroll: true,
+          segment_state_token: 'tok-s1',
+        },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const segs: TranscriptSegment[] = [
+      {
+        id: 's1',
+        segment_id: 's1',
+        meeting_id: 'm-clamp',
+        type: 'transcript.final',
+        source: 'system',
+        text: '合成张工：这条消息位于当前可视区域上方。',
+        ts_ms: 1700000000000,
+        revision: 1,
+      },
+    ]
+    const scrollSpy = vi.fn()
+    const origScrollIntoView = HTMLElement.prototype.scrollIntoView
+    const origGetRect = HTMLElement.prototype.getBoundingClientRect
+    HTMLElement.prototype.scrollIntoView = scrollSpy
+    HTMLElement.prototype.getBoundingClientRect = function (this: HTMLElement) {
+      if (this.getAttribute('data-speaker-badge-seg') === 's1') {
+        return { x: 180, y: -400, top: -400, bottom: -376, left: 180, right: 260, width: 80, height: 24, toJSON: () => ({}) } as DOMRect
+      }
+      if (this.getAttribute('data-transcript-scroller') === 'true') {
+        return { x: 0, y: 200, top: 200, bottom: 700, left: 0, right: 800, width: 800, height: 500, toJSON: () => ({}) } as DOMRect
+      }
+      return origGetRect.call(this)
+    }
+    try {
+      render(
+        <TranscriptPane
+          meeting={{ id: 'm-clamp', title: '合成会议', state: 'active' }}
+          effectiveTheme="light"
+          segments={segs}
+          questions={[]}
+          hasMoreOlder={false}
+          showingOlderPage={false}
+          loadingOlder={false}
+          followLatest
+          focusedSegmentId={null}
+          selectedQuestionId={null}
+          isListening={false}
+          onFollowLatestChange={() => {}}
+          onLoadOlder={() => {}}
+          onReturnToLatest={() => {}}
+          onInspectSegment={() => {}}
+          onSelectQuestion={() => {}}
+          onAddUtterance={vi.fn().mockResolvedValue(undefined)}
+          onOpenQuestionFromComposer={() => {}}
+          speakerLocalView={view}
+          speakerModelsInstalled
+          speakerLiveFollowMode
+          onApplySpeakerLabel={vi.fn().mockResolvedValue(undefined)}
+          onEnrollVoiceprint={vi.fn().mockResolvedValue(undefined)}
+        />,
+      )
+      fireEvent.click(document.querySelector('[data-speaker-badge-seg="s1"]')!)
+      expect(scrollSpy).toHaveBeenCalledWith({ block: 'center' })
+      const dialog = screen.getByRole('dialog', { name: '发言人标注与声纹登记' })
+      expect(parseFloat(dialog.style.top)).toBeGreaterThanOrEqual(16)
+    } finally {
+      HTMLElement.prototype.scrollIntoView = origScrollIntoView
+      HTMLElement.prototype.getBoundingClientRect = origGetRect
+    }
+  })
+
+  it('inline group rename strip omits duplicate 组内原话 box when group has not changed', () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 6,
+      can_analyze: false,
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: true,
+          segment_count: 3,
+          confirmed_count: 3,
+          tentative_count: 0,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        s1: { quality: 'speech', group: 'L1_s_g1', group_number: 1, state: 'confirmed', display_name: '合成张工', voiced_ms: 3000, can_enroll: true },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    render(
+      <SpeakerLocalBar
+        meetingId="m-inline-rename"
+        view={view}
+        segments={[{ segment_id: 's1', source: 'system', text: '合成原话不应重复出现' }]}
+        loading={false}
+        modelsInstalled
+        isListening={false}
+        liveFollowMode
+        isImporting={false}
+        selectedFilter="group:L1_s_g1"
+        onFilterChange={() => {}}
+        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+        onAnalyze={vi.fn().mockResolvedValue(undefined)}
+        onUndo={vi.fn().mockResolvedValue(undefined)}
+        onApplyLabel={vi.fn().mockResolvedValue(undefined)}
+        onOpenSpeakerSettings={() => {}}
+        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+      />,
+    )
+    fireEvent.click(screen.getByRole('button', { name: '修改名称' }))
+    expect(screen.queryByText(/组内原话/)).toBeNull()
+    expect(screen.getByLabelText('输入发言人称呼')).toHaveValue('合成张工')
   })
 })

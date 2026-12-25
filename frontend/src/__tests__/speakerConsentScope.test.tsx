@@ -316,14 +316,17 @@ describe('整场历史授权', () => {
     await waitFor(() => expect(result.current.view).toBeTruthy())
     const props = { ...bar, onAnalyze: result.current.triggerAnalyze }
     const { rerender } = render(<SpeakerLocalBar {...props} view={{ ...historical, enabled: false }} />)
+    expect(screen.queryByRole('button', { name: '发言人操作菜单' })).toBeNull()
     expect(screen.queryByRole('button', { name: '重新分析发言人' })).toBeNull()
     rerender(<SpeakerLocalBar {...props} view={historical} />)
+    click('发言人操作菜单')
     click('重新分析发言人')
     expect(screen.getByText(/整场录音.*关闭/)).toBeVisible()
     expect(screen.getByRole('checkbox')).not.toBeChecked()
     expect(screen.getByRole('button', { name: '确认分析整场录音' })).toBeDisabled()
     click('取消')
     expect(api.mock.calls.filter(([path]) => path.endsWith('/analyze'))).toHaveLength(0)
+    click('发言人操作菜单')
     click('重新分析发言人')
     fireEvent.click(screen.getByRole('checkbox'))
     click('确认分析整场录音')
@@ -335,6 +338,7 @@ describe('整场历史授权', () => {
     const { bar, view } = fixture()
     const initial = { ...view, history_consent_required: true, consent_token: 'first-generation' }
     const { rerender } = render(<SpeakerLocalBar {...bar} view={initial} />)
+    click('发言人操作菜单')
     click('重新分析发言人')
     fireEvent.click(screen.getByRole('checkbox'))
     rerender(<SpeakerLocalBar {...bar} view={{ ...initial, consent_token: 'next-generation' }} />)
@@ -358,7 +362,8 @@ describe('整场历史授权', () => {
         groups={[{ ...group, label_display: '合成张工', has_group_label: true, tentative_count: 2 }, view.groups[1]]}
       />,
     )
-    expect(screen.getByText(/本句当前按同组自动跟随为「合成张工」/)).toBeVisible()
+    expect(screen.queryByText(/本句当前按同组自动跟随/)).toBeNull()
+    expect(screen.getByRole('radio', { name: '仅此句' })).toBeChecked()
     const input = screen.getByLabelText('发言人称呼')
     fireEvent.change(input, { target: { value: '合成赵工' } })
 

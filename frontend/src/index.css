@@ -233,6 +233,14 @@ body {
   background: rgba(110, 117, 130, 0.42);
 }
 
+.vera-no-scrollbar {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+.vera-no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
 /* Tier M (40px) Native macOS Pop-up Select */
 .mac-select,
 .vera-select {

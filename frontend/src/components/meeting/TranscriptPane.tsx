@@ -121,6 +121,8 @@ export function TranscriptPane({
   >({})
   const scrollerRef = useRef<HTMLDivElement | null>(null)
   const lastScrolledFocusRef = useRef<string | null>(null)
+  const openSpeakerSegIdRef = useRef<string | null>(null)
+  openSpeakerSegIdRef.current = openSpeakerSegId
   const isEnded = meeting.state === 'ended'
   const trimmedSearch = searchQuery.trim()
 
@@ -185,7 +187,7 @@ export function TranscriptPane({
 
   // Auto-scroll when following latest
   useEffect(() => {
-    if (!followLatest || showingOlderPage || focusedSegmentId || speakerFilterKey !== 'all') return
+    if (!followLatest || showingOlderPage || focusedSegmentId || openSpeakerSegIdRef.current || speakerFilterKey !== 'all') return
     const el = scrollerRef.current
     if (el) {
       el.scrollTop = el.scrollHeight
@@ -371,6 +373,7 @@ export function TranscriptPane({
       <div
         ref={scrollerRef}
         id="transcript-list"
+        data-transcript-scroller="true"
         tabIndex={0}
         aria-label="会议发言与查证便签"
         onWheel={(e) => {
@@ -482,7 +485,9 @@ export function TranscriptPane({
                 className={`group data-[evidence-focus=true]:ring-2 data-[evidence-focus=true]:ring-[var(--accent)] rounded-[14px] px-4 py-3 transition-colors duration-150 ${
                   isFocused
                     ? 'bg-[var(--accent-soft)] ring-1 ring-[var(--accent)]'
-                    : 'hover:bg-[var(--panel)]'
+                    : openSpeakerSegId === seg.segment_id
+                      ? 'bg-[var(--accent-soft)]/45 ring-1 ring-[var(--accent)]/30'
+                      : 'hover:bg-[var(--panel)]'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2 mb-1.5">
@@ -500,6 +505,7 @@ export function TranscriptPane({
                       onApplySpeakerLabel &&
                       onEnrollVoiceprint && (
                         <SpeakerSegmentBadge
+                          segmentId={seg.segment_id}
                           info={speaker}
                           isOpen={openSpeakerSegId === seg.segment_id}
                           busy={busySpeakerSegId !== null}
@@ -542,27 +548,6 @@ export function TranscriptPane({
                     </button>
                   )}
                 </div>
-
-                {!seg.interim &&
-                  seg.segment_id &&
-                  openSpeakerSegId === seg.segment_id &&
-                  speakerLocalView?.feature_enabled &&
-                  speakerLocalView?.enabled &&
-                  onApplySpeakerLabel &&
-                  onEnrollVoiceprint && (
-                    <SpeakerSegmentPopover
-                      meetingId={meeting.id}
-                      segmentId={seg.segment_id}
-                      segment={seg}
-                      info={speaker}
-                      groups={speakerLocalView.groups}
-                      profiles={speakerProfiles}
-                      modelsInstalled={speakerModelsInstalled}
-                      onClose={() => setOpenSpeakerSegId(null)}
-                      onApplyLabel={onApplySpeakerLabel}
-                      onEnrollVoiceprint={onEnrollVoiceprint}
-                    />
-                  )}
 
                 <p
                   onClick={() => !seg.interim && seg.segment_id && onInspectSegment(seg)}
@@ -747,6 +732,33 @@ export function TranscriptPane({
           </button>
         </form>
       </div>
+
+      {openSpeakerSegId &&
+        speakerLocalView?.feature_enabled &&
+        speakerLocalView?.enabled &&
+        onApplySpeakerLabel &&
+        onEnrollVoiceprint && (() => {
+          const activeSeg = segments.find(
+            (s) => s.segment_id === openSpeakerSegId && !s.interim && !s.retracted,
+          )
+          if (!activeSeg?.segment_id) return null
+          return (
+            <SpeakerSegmentPopover
+              key={`${meeting.id}:${activeSeg.segment_id}`}
+              anchored
+              meetingId={meeting.id}
+              segmentId={activeSeg.segment_id}
+              segment={activeSeg}
+              info={speakerLocalView.segments[activeSeg.segment_id]}
+              groups={speakerLocalView.groups}
+              profiles={speakerProfiles}
+              modelsInstalled={speakerModelsInstalled}
+              onClose={() => setOpenSpeakerSegId(null)}
+              onApplyLabel={onApplySpeakerLabel}
+              onEnrollVoiceprint={onEnrollVoiceprint}
+            />
+          )
+        })()}
     </section>
   )
 }
