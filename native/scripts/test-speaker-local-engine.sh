@@ -322,7 +322,37 @@ struct TemplateStoreRollbackProbe {
         precondition(!FileManager.default.fileExists(atPath: creatingURL.path), ".creating must be unlinked once .domain is committed")
         precondition(FileManager.default.fileExists(atPath: intLeafURL.appendingPathComponent(".domain").path), ".domain must be committed")
 
-        print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + interrupted-create resume + fresh create PASS")
+        // 6. Verify inspectActiveTemplates status classification & cohort-signature backoff invalidation!
+        let missingRoot = baseDir.appendingPathComponent("vault-nonexistent", isDirectory: true)
+        let missingStore = SpeakerTemplateStore(root: missingRoot, useLoginKeychainUnlock: false)
+        let sampleA: [String: Any] = ["profile_id": prof, "sample_id": sample, "physical_version": 1, "model_generation": gen.uuidString]
+        let sampleB: [String: Any] = ["profile_id": prof, "sample_id": "cccccccccccccccccccccccccccccccc", "physical_version": 1, "model_generation": gen.uuidString]
+        let missingRes = await missingStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA])
+        precondition(!missingRes.complete && missingRes.status == .vaultMissing, "expected .vaultMissing, got \(missingRes.status)")
+
+        // Same-instance cohort-signature backoff invalidation: [sampleA, sampleB] fails with .sampleUnreadable (sampleB missing),
+        // then dropping sampleB -> [sampleA] MUST immediately succeed (.ready) without waiting 15 seconds!
+        let cohortStore = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: false)
+        let brokenCohort = await cohortStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA, sampleB])
+        precondition(!brokenCohort.complete && brokenCohort.status == .sampleUnreadable, "missing .vsc must report .sampleUnreadable, got \(brokenCohort.status)")
+        let healedCohort = await cohortStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA])
+        precondition(healedCohort.complete && healedCohort.status == .ready && healedCohort.templates[prof]?.count == 1,
+                     "removing broken sample from cohort must bypass 15s backoff immediately!")
+
+        // Missing .domain on non-empty domain must also classify as .sampleUnreadable (not .vaultMissing).
+        try FileManager.default.moveItem(at: receiptURL, to: backupReceiptURL)
+        let noDomainStore = SpeakerTemplateStore(root: vaultRoot, useLoginKeychainUnlock: false)
+        let noDomRes = await noDomainStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA])
+        precondition(!noDomRes.complete && noDomRes.status == .sampleUnreadable, "missing .domain on non-empty dir must classify as .sampleUnreadable, got \(noDomRes.status)")
+        try FileManager.default.moveItem(at: backupReceiptURL, to: receiptURL)
+        // Default background poll hits 15s backoff cache, while active enrollment (bypassBackoff: true) re-checks live and heals backoff!
+        let stillBackedOff = await noDomainStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA])
+        precondition(!stillBackedOff.complete && stillBackedOff.status == .sampleUnreadable, "default poll must honor 15s backoff cache")
+        let bypassedHeal = await noDomainStore.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: [sampleA], bypassBackoff: true)
+        precondition(bypassedHeal.complete && bypassedHeal.status == .ready && bypassedHeal.templates[prof]?.count == 1,
+                     "bypassBackoff:true must re-verify live state immediately and clear backoff!")
+
+        print("TemplateStoreRollbackProbe: missing-.domain key preservation + restore decryption + interrupted-create resume + cohort backoff & bypassBackoff heal PASS")
     }
 }
 EOF
@@ -335,6 +365,13 @@ swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
   "$tmp/TemplateStoreProbe.swift" \
   -o "$tmp/template-store-probe"
 "$tmp/template-store-probe" "$tmp/rollback-probe"
+
+# 1d. Model-free online clusterer, single-cluster guard, 64-slot compaction, & seam-taper unit smoke
+cat "$root/Sources/SpeakerWorker/ProductionEngine.swift" "$root/scripts/SpeakerWindowSmoke.swift" > "$tmp/WindowSmokeUnit.swift"
+swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
+  -I "$tmp" -L "$tmp" -lAudioCore -Xlinker -rpath -Xlinker "$tmp" \
+  "$tmp/WindowSmokeUnit.swift" -o "$tmp/window-smoke-unit"
+"$tmp/window-smoke-unit"
 
 model_cache="${1:-}"
 require_models="${2:-}"
@@ -466,6 +503,78 @@ diff_cos = cos(e_s2, e_aac)
 print(f"Real CoreML E2E OK: seg-1={g_s1}, seg-2={g_s2}, seg-3={by_id['seg-3']['group']}, cos(same PCM-AAC)={same_cos:.4f}, cos(diff)={diff_cos:.4f}")
 assert same_cos >= 0.70, f"Cross-codec same-speaker cosine too low: {same_cos}"
 assert diff_cos < 0.50, f"Different-speaker cosine too high: {diff_cos}"
+PY
+
+# 3B. Verify far-field (-46 dBFS / ~0.005 RMS) tight-VAD speech recovers embedding (cos >= 0.70 vs -20 dBFS AAC),
+# stationary 0.002 RMS noise stays unresolved (voiced_ms == 0), and 2-speaker embed_cut rejects as multi_speaker_segment.
+python3 - "$tmp" "$worker" "$embed_out" <<'PY'
+import json, math, os, random, struct, subprocess, sys, wave
+
+tmp, worker = sys.argv[1], sys.argv[2]
+e_aac = json.loads(sys.argv[3])["embedding"]
+
+def cos(a, b):
+    dot = sum(x * y for x, y in zip(a, b))
+    return dot / (math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(x * x for x in b)))
+
+with wave.open(os.path.join(tmp, "s1a.wav"), "rb") as wf:
+    raw = wf.readframes(wf.getnframes())
+floats = [x / 32768.0 for x in struct.unpack(f"<{len(raw)//2}h", raw)]
+orig_rms = math.sqrt(sum(x * x for x in floats) / len(floats))
+scale = 0.005 / max(orig_rms, 1e-6)  # ~ -46 dBFS far-field speech
+
+rng = random.Random(20261225)
+# Build WAV: 1.5s quiet room floor (0.0005 RMS) -> tight-VAD far-field s1a -> 1.0s quiet -> 3.0s stationary 0.002 RMS noise
+lead_quiet = [rng.gauss(0.0, 0.0005) for _ in range(24_000)]
+far_s1 = [max(-0.99, min(0.99, x * scale + rng.gauss(0.0, 0.0003))) for x in floats]
+mid_quiet = [rng.gauss(0.0, 0.0005) for _ in range(16_000)]
+stat_noise = [max(-0.99, min(0.99, rng.gauss(0.0, 0.002))) for _ in range(48_000)]
+
+full_far = lead_quiet + far_s1 + mid_quiet + stat_noise
+far_wav = os.path.join(tmp, "far_and_noise.wav")
+with wave.open(far_wav, "wb") as out:
+    out.setnchannels(1)
+    out.setsampwidth(2)
+    out.setframerate(16000)
+    out.writeframes(struct.pack(f"<{len(full_far)}h", *(int(round(x * 32767.0)) for x in full_far)))
+
+far_start_ms = 1500
+far_end_ms = 1500 + len(far_s1) * 1000 // 16000
+noise_start_ms = far_end_ms + 1000
+noise_end_ms = noise_start_ms + 3000
+
+req = json.dumps({
+    "mode": "analyze_file",
+    "model_dir": os.path.join(tmp, "models"),
+    "audio_path": far_wav,
+    "segments": [
+        {"segment_id": "far-speech", "start_ms": far_start_ms, "end_ms": far_end_ms},
+        {"segment_id": "stat-noise", "start_ms": noise_start_ms, "end_ms": noise_end_ms},
+    ],
+}).encode()
+res = json.loads(subprocess.run([worker, "--production-mode"], input=req, capture_output=True, check=True).stdout.decode())
+by_id = {s["segment_id"]: s for s in res["segments"]}
+assert by_id["far-speech"]["quality"] == "speech" and by_id["far-speech"]["voiced_ms"] >= 1500, by_id["far-speech"]
+far_cos = cos(by_id["far-speech"]["embedding"], e_aac)
+assert far_cos >= 0.70, f"Far-field -46 dBFS speech cosine vs AAC template too low: {far_cos}"
+assert by_id["stat-noise"]["quality"] == "unresolved" and by_id["stat-noise"]["voiced_ms"] == 0, by_id["stat-noise"]
+
+# Verify 2-speaker mixed window in meeting.wav fails embed_cut with multi_speaker_segment (exit 69).
+analyze_req = json.load(open(os.path.join(tmp, "analyze_req.json")))
+s1_seg, s2_seg = analyze_req["segments"][0], analyze_req["segments"][1]
+mix_start = (s1_seg["start_ms"] + s1_seg["end_ms"]) // 2
+mix_end = (s2_seg["start_ms"] + s2_seg["end_ms"]) // 2
+mix_req = json.dumps({
+    "mode": "embed_cut",
+    "model_dir": os.path.join(tmp, "models"),
+    "audio_path": os.path.join(tmp, "meeting.wav"),
+    "start_ms": mix_start,
+    "end_ms": mix_end,
+}).encode()
+mix_proc = subprocess.run([worker, "--production-mode"], input=mix_req, capture_output=True, check=False)
+mix_out = json.loads(mix_proc.stdout.decode())
+assert mix_proc.returncode == 69 and mix_out.get("ok") is False and mix_out.get("error") == "multi_speaker_segment", (mix_proc.returncode, mix_out)
+print(f"Real CoreML Far-Field & Purity Gate OK: far_voiced={by_id['far-speech']['voiced_ms']}ms, cos(-46dBFS vs AAC)={far_cos:.4f}, stationary_noise=0ms, 2-speaker embed_cut rejected={mix_out['error']}")
 PY
 
 # 4. Live-session E2E: socket reconnect from same source_pid, large non-blocking prebuffer burst

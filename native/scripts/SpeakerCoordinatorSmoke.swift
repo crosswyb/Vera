@@ -9,7 +9,9 @@ private struct SpeakerCoordinatorSmoke {
         let coordinator = SpeakerLocalCoordinator(
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
-            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in },
+            useLoginKeychainUnlock: false,
+            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file"],
+            onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
                 let obj: [String: Any] = [
                     "meeting_id": mid,

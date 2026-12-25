@@ -19,6 +19,7 @@ PROFILE = "b" * 32
 WORKER = r"""
 import json, os, sys, time
 from pathlib import Path
+assert "SECRET_API_KEY_LEAK_PROBE" not in os.environ, "host secret leaked into SpeakerWorker environment"
 root = Path(os.environ["FIXTURE_DIR"])
 if "--live-session" in sys.argv:
     first = json.loads(sys.stdin.readline())
@@ -37,9 +38,13 @@ if "--live-session" in sys.argv:
         cmd = json.loads(line)
         if cmd["cmd"] == "stop":
             break
+        if cmd["cmd"] in ("flush", "update_anchored_groups"):
+            with (root / "control_commands").open("a") as f:
+                f.write(json.dumps(cmd) + "\n")
+            continue
         with (root / "commands").open("a") as f:
             f.write(json.dumps(cmd) + "\n")
-        if cmd["segment_id"] == "aba":
+        if cmd.get("segment_id") == "aba":
             buffered.append(cmd)
             if len(buffered) == 3:
                 reply(cmd, request_id=None)
@@ -96,7 +101,13 @@ class Fixture(BaseHTTPRequestHandler):
             if data["segment_id"] == "delayed":
                 time.sleep(.35)
                 state["http_ok"] = True
-            reply = dict(accepted=data["segment_id"] != "rejected")
+            reply = dict(
+                accepted=data["segment_id"] != "rejected",
+                anchored_groups=["g9"] if data["segment_id"] == "delayed" else [],
+            )
+        elif url.path.endswith("/vault-health"):
+            state.setdefault("vault_health", []).append(data)
+            reply = dict(ok=True)
         elif url.path.endswith("/live-config"):
             state["config_started"] = True
             if state.get("mode") == "poll_resilience":
@@ -230,7 +241,8 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
         service.state = state
         threading.Thread(target=service.serve_forever, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
-                   DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds))
+                   DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds),
+                   SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port)], env=env,
                                    start_new_session=True)
         try:
@@ -297,7 +309,8 @@ def check_live(folder):
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
         threading.Thread(target=service.serve_forever, daemon=True).start()
-        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root))
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
+                   SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--live"],
                                    env=env, start_new_session=True)
         try:
@@ -308,6 +321,8 @@ def check_live(folder):
             assert [c["revision"] for c in commands if c["segment_id"] == "aba"] == [1, 2, 3]
             assert sorted((d["segment_id"], d["revision"]) for d in state["calls"]) == [
                 ("aba", 3), ("delayed", 1), ("rejected", 1)], state
+            control = [json.loads(line) for line in (root / "control_commands").read_text().splitlines()] if (root / "control_commands").exists() else []
+            assert any(c.get("cmd") == "update_anchored_groups" and c.get("groups") == ["g9"] for c in control), control
             assert set(state["closed"]) >= {"ls_1_0123456789ab", "ls_2_0123456789ab", "ls_5_0123456789ab"}, state
             print("Reordered, malformed, duplicate, missing and old requests, ABA and HTTP drain PASS", flush=True)
         finally:
@@ -329,7 +344,8 @@ def check_poll_resilience(folder):
             mode="poll_resilience", poll_count=0, phase="transient",
         )
         threading.Thread(target=service.serve_forever, daemon=True).start()
-        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root))
+        env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
+                   SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--poll-resilience"],
                                    env=env, start_new_session=True)
         revoked_file = root / "revoked.jsonl"

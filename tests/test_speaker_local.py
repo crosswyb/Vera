@@ -2599,6 +2599,520 @@ class SpeakerLocalTest(unittest.TestCase):
         self.assertEqual(r_ok.get_json()["segments"]["c2"]["state"], "confirmed")
         self.assertEqual(r_ok.get_json()["segments"]["c3"]["state"], "confirmed")
 
+    def test_live_group_merge_anchors_undo_evaporation_and_suggestion_withdrawal(self):
+        self._enable_feature(auto_enable=True)
+        mid_src = self._create_meeting_with_segments(title="合成建档源会议", input_kind="live", ended=True)
+        pid_a, _ = self._enroll_and_activate(mid_src, "seg-1", "合成甲工")
+        pid_b, _ = self._enroll_and_activate(mid_src, "seg-2", "合成乙工")
+
+        mid = self._create_meeting_with_segments(
+            title="合成实时聚类合并测试",
+            input_kind="live",
+            ended=False,
+            segments=[
+                ("s1", 0, 3500, "第一句匿名发言"),
+                ("s2", 4000, 7500, "第二句分裂组发言"),
+                ("s3", 8000, 11500, "第三句触发合并发言"),
+                ("s4", 12000, 15500, "第四句用户锚定组发言"),
+                ("s5", 16000, 19500, "第五句拒绝后合并复检"),
+                ("s6", 20000, 23500, "第六句双峰撤回建议"),
+                ("s7", 24000, 27500, "第七句手动合组撤销保护"),
+            ],
+        )
+        session = self._live_session(mid)
+        cfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        digest = cfg["match_snapshot_digest"]
+        self.assertEqual(cfg["anchored_groups"], {"microphone": [], "system": []})
+
+        # 1. Anonymous live merge (m_g1 -> m_g2) + evaporated 0-member m_g99 no-op preserving valid suggestion!
+        self.assertTrue(self._classify(mid, session, "s1", group="m_g1"))
+        self.assertTrue(self._classify(mid, session, "s2", group="m_g2"))
+        r_merge = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "segment_id": "s3",
+                "capture_epoch": "ep1",
+                "source": "microphone",
+                "revision": 1,
+                "audio_start_ms": 8000,
+                "audio_end_ms": 11500,
+                "live_session_id": session,
+                "quality": "speech",
+                "group": "m_g2",
+                "merged_groups": ["m_g1", "m_g99"],
+                "suggested_profile_id": pid_a,
+                "confidence_band": "high",
+                "used_match_snapshot_digest": digest,
+            },
+        ).get_json()
+        self.assertTrue(r_merge["accepted"])
+        self.assertEqual(r_merge["applied_merged_groups"], ["m_g1", "m_g99"])
+        view = self._speaker_view(mid)
+        self.assertEqual(view["segments"]["s1"]["group"], "L1_m_g2")
+        self.assertEqual(view["segments"]["s2"]["group"], "L1_m_g2")
+        self.assertEqual(view["segments"]["s3"]["group"], "L1_m_g2")
+        self.assertEqual(view["segments"]["s1"]["suggested_profile_id"], pid_a)
+
+        # 2. Bimodal clear_group_suggestion purges suggestion from both live state and undo history!
+        self.assertTrue(self._classify(mid, session, "s4", group="m_g4"))
+        self._label(mid, "name_group", group="L1_m_g4", display_name="合成丁工")
+        # Naming L1_m_g4 recorded a history snapshot while L1_m_g2 had suggestion pid_a; L1_m_g2 MUST NOT be anchored!
+        cfg_after_name = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertEqual(cfg_after_name["anchored_groups"]["microphone"], ["g4"])
+
+        r_clear = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "segment_id": "s6",
+                "capture_epoch": "ep1",
+                "source": "microphone",
+                "revision": 1,
+                "audio_start_ms": 20000,
+                "audio_end_ms": 23500,
+                "live_session_id": session,
+                "quality": "speech",
+                "group": "m_g2",
+                "clear_group_suggestion": True,
+                "used_match_snapshot_digest": digest,
+            },
+        ).get_json()
+        self.assertTrue(r_clear["accepted"])
+        self.assertNotIn("L1_m_g2", self._record(mid)["group_suggestions"])
+        for snap in self._record(mid)["history"]:
+            self.assertNotIn("L1_m_g2", snap.get("group_suggestions", {}))
+
+        # 3. Anchored merge refusal (m_g4 is user-labeled) & cross-track refusal (s_g1) suppress tainted suggestion!
+        r_refuse = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "segment_id": "s5",
+                "capture_epoch": "ep1",
+                "source": "microphone",
+                "revision": 1,
+                "audio_start_ms": 16000,
+                "audio_end_ms": 19500,
+                "live_session_id": session,
+                "quality": "speech",
+                "group": "m_g5",
+                "merged_groups": ["m_g4", "s_g1"],
+                "suggested_profile_id": pid_b,
+                "confidence_band": "high",
+                "used_match_snapshot_digest": digest,
+            },
+        ).get_json()
+        self.assertTrue(r_refuse["accepted"])
+        self.assertEqual(r_refuse["applied_merged_groups"], [])
+        self.assertIn("g4", r_refuse["anchored_groups"])
+        self.assertEqual(self._speaker_view(mid)["segments"]["s4"]["group"], "L1_m_g4")
+        self.assertNotIn("L1_m_g5", self._record(mid)["group_suggestions"])
+
+        # 4. G5 rejection re-check: reject pid_b on L1_m_g5, give L1_m_g2 suggestion pid_b, then merge L1_m_g5 -> L1_m_g2!
+        self._classify(
+            mid,
+            session,
+            "s5",
+            group="m_g5",
+            suggested_profile_id=pid_b,
+            confidence_band="medium",
+            used_match_snapshot_digest=digest,
+        )
+        self._label(mid, "reject_suggestion", group="L1_m_g5")
+        # Even though reject_suggestion pushed a history snapshot, anonymous L1_m_g5 is NOT locked as anchored!
+        self._classify(
+            mid,
+            session,
+            "s6",
+            group="m_g2",
+            suggested_profile_id=pid_b,
+            confidence_band="high",
+            used_match_snapshot_digest=digest,
+        )
+        self.assertEqual(self._speaker_view(mid)["segments"]["s6"]["suggested_profile_id"], pid_b)
+        r_g5 = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "segment_id": "s6",
+                "capture_epoch": "ep1",
+                "source": "microphone",
+                "revision": 1,
+                "audio_start_ms": 20000,
+                "audio_end_ms": 23500,
+                "live_session_id": session,
+                "quality": "speech",
+                "group": "m_g2",
+                "merged_groups": ["m_g5"],
+            },
+        ).get_json()
+        self.assertEqual(r_g5["applied_merged_groups"], ["m_g5"])
+        self.assertNotIn("L1_m_g2", self._record(mid)["group_suggestions"])
+
+        # 5. Manual merge_groups + Undo protection: underlying segments[sid].group AND manual_group are BOTH anchored!
+        self._classify(mid, session, "s7", group="m_g7")
+        v_before_manual = self._speaker_view(mid)
+        tok_g7 = next(g for g in v_before_manual["groups"] if g["group_id"] == "L1_m_g7")["group_state_token"]
+        tok_g2 = next(g for g in v_before_manual["groups"] if g["group_id"] == "L1_m_g2")["group_state_token"]
+        res_manual = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={
+                "action": "merge_groups",
+                "group_id": "L1_m_g7",
+                "target_group_id": "L1_m_g2",
+                "expected_group_token": tok_g7,
+                "expected_target_group_token": tok_g2,
+            },
+        )
+        self.assertEqual(res_manual.status_code, 200, res_manual.get_data(as_text=True))
+        cfg_manual = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertTrue({"g2", "g4", "g7"}.issubset(set(cfg_manual["anchored_groups"]["microphone"])))
+
+    def test_enroll_eligible_prefix_gate_nfkc_unique_names_shell_reuse_and_collision_receipt(self):
+        from live.speaker_local import MAX_PROFILES
+
+        self._enable_feature(auto_enable=True)
+        mid = self._create_meeting_with_segments(
+            title="合成声纹纯度与重名测试",
+            input_kind="live",
+            ended=False,
+            segments=[
+                ("seg-mixed", 0, 15000, "前十秒甲后五秒乙的交替发言"),
+                ("seg-clean", 16000, 21000, "单人连续清晰发言样本一"),
+                ("seg-clean-2", 22000, 27000, "单人连续清晰发言样本二"),
+                ("seg-clean-3", 28000, 33000, "单人连续清晰发言样本三"),
+            ],
+        )
+        session = self._live_session(mid)
+
+        # 1. enroll_eligible=False disables can_enroll and rejects enroll_profile with 409.
+        self._classify(mid, session, "seg-mixed", group="m_g1", enroll_eligible=False)
+        self._classify(mid, session, "seg-clean", group="m_g2", enroll_eligible=True)
+        view = self._speaker_view(mid)
+        self.assertFalse(view["segments"]["seg-mixed"]["can_enroll"])
+        self.assertTrue(view["segments"]["seg-clean"]["can_enroll"])
+        r_inelig = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": "seg-mixed",
+                "expected_segment_token": view["segments"]["seg-mixed"]["segment_state_token"],
+                "display_name": "合成混音人",
+                "consent_confirmed": True,
+            },
+        )
+        self.assertEqual(r_inelig.status_code, 409)
+
+        # 2. Failed 0-sample shell profile + collision receipt resolution + reuse at MAX_PROFILES boundary!
+        pid_existing, _ = self._enroll_and_activate(mid, "seg-clean", "合成林工 A")
+
+        # Duplicate NFKC whitespace-collapsed name against active profile -> HTTP 409!
+        r_dup = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": "seg-clean-2",
+                "expected_segment_token": self._speaker_view(mid)["segments"]["seg-clean-2"]["segment_state_token"],
+                "display_name": " 合成林工　ａ ",
+                "consent_confirmed": True,
+            },
+        )
+        self.assertEqual(r_dup.status_code, 409)
+        self.assertEqual(r_dup.get_json()["code"], "speaker_duplicate_profile_name")
+
+        # Enroll a brand-new profile whose first sample fails with conflict_profile_id -> leaves 0-sample shell!
+        r_shell = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": "seg-clean-2",
+                "expected_segment_token": self._speaker_view(mid)["segments"]["seg-clean-2"]["segment_state_token"],
+                "display_name": "合成陈工",
+                "consent_confirmed": True,
+            },
+        )
+        self.assertEqual(r_shell.status_code, 201)
+        shell_pid = r_shell.get_json()["profile_id"]
+        shell_sid = r_shell.get_json()["sample_id"]
+        rec_fail = self.client.post(
+            f"/internal/live/v2/speaker-local/samples/{shell_sid}/receipt",
+            headers=self._native_headers(),
+            json={
+                "sample_version": 1,
+                "outcome": "failed",
+                "conflict_profile_id": pid_existing,
+                "error": "fallback",
+            },
+        )
+        self.assertEqual(rec_fail.status_code, 200)
+        profs = {p["profile_id"]: p for p in self.client.get("/live/v2/speaker-local/profiles", headers=self._owner_headers()).get_json()["profiles"]}
+        self.assertIn("合成林工 A", profs[shell_pid]["samples"][0]["error"])
+
+        # Rename another profile to an existing NFKC name -> HTTP 409!
+        r_ren_dup = self.client.patch(
+            f"/live/v2/speaker-local/profiles/{shell_pid}",
+            headers=self._owner_headers(),
+            json={"action": "rename", "display_name": "合成林工  a"},
+        )
+        self.assertEqual(r_ren_dup.status_code, 409)
+        self.assertEqual(r_ren_dup.get_json()["code"], "speaker_duplicate_profile_name")
+
+        # Fill profile table up to MAX_PROFILES (30) and prove retrying "合成陈工" reuses shell_pid in place!
+        with self.wb.store.transaction() as db:
+            owner_id = next(
+                parsed["id"]
+                for _, raw in db.execute("SELECT id, data FROM records WHERE kind='member'")
+                if (parsed := json.loads(raw)) and parsed.get("role") == "owner"
+            )
+            project_id = self._record(mid)["project_id"]
+            for idx in range(MAX_PROFILES - 2):
+                filler_pid = f"{idx + 100:032x}"
+                self.wb.store._put(db, "wb_voice_local_profile", filler_pid, {
+                    "project_id": project_id,
+                    "owner_id": owner_id,
+                    "display_name": f"合成填充档案-{idx}",
+                    "state": "active",
+                    "version": 1,
+                    "created_at": self.clock + idx,
+                    "updated_at": self.clock + idx,
+                })
+        r_reuse = self.client.post(
+            "/live/v2/speaker-local/profiles/enroll",
+            headers=self._owner_headers(),
+            json={
+                "meeting_id": mid,
+                "segment_id": "seg-clean-3",
+                "expected_segment_token": self._speaker_view(mid)["segments"]["seg-clean-3"]["segment_state_token"],
+                "display_name": "合成陈工",
+                "consent_confirmed": True,
+            },
+        )
+        self.assertEqual(r_reuse.status_code, 201, r_reuse.get_data(as_text=True))
+        self.assertEqual(r_reuse.get_json()["profile_id"], shell_pid)
+
+    def test_vault_cohort_digest_health_sync_and_warning_precedence(self):
+        self._enable_feature(auto_enable=True)
+        mid = self._create_meeting_with_segments(title="合成声纹库健康告警会议", input_kind="live", ended=True)
+        pid1, _ = self._enroll_and_activate(mid, "seg-1", "合成赵工")
+        self.clock += 1
+        pid2, _ = self._enroll_and_activate(mid, "seg-2", "合成钱工")
+
+        # 1. Before /vault-health is reported, /pending includes active_samples and vault_cohort_digest.
+        p1 = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        v_digest = p1["vault_cohort_digest"]
+        self.assertTrue(v_digest)
+        self.assertIsNone(p1["reported_vault_cohort_digest"])
+        self.assertEqual(len(p1["active_samples"]), 2)
+
+        # 2. Precedence 1: key_unavailable (signed vs unsigned_standard_workspace) overrides collisions & dup names.
+        h_key = self.client.post(
+            "/internal/live/v2/speaker-local/vault-health",
+            headers=self._native_headers(),
+            json={
+                "vault_cohort_digest": v_digest,
+                "status": "key_unavailable",
+                "unsigned_standard_workspace": False,
+                "colliding_profiles": [[pid2, pid1]],
+            },
+        )
+        self.assertEqual(h_key.status_code, 200)
+        self.assertIn("钥匙串声纹密钥暂不可读", self._speaker_view(mid)["vault_warning"])
+        self.assertIn(
+            "钥匙串声纹密钥暂不可读",
+            self.client.get("/live/v2/speaker-local/profiles", headers=self._owner_headers()).get_json()["vault_warning"],
+        )
+        # While status != "ready", /pending continues supplying active_samples for 15s auto-recovery probes.
+        p_unready = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertIn("active_samples", p_unready)
+
+        # 3. Precedence 2: status == "ready" with colliding_profiles -> omits active_samples on idle /pending & shows pair warning!
+        self.client.post(
+            "/internal/live/v2/speaker-local/vault-health",
+            headers=self._native_headers(),
+            json={
+                "vault_cohort_digest": v_digest,
+                "status": "ready",
+                "unsigned_standard_workspace": False,
+                "colliding_profiles": [[pid2, pid1]],
+            },
+        )
+        p_ready = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.assertNotIn("active_samples", p_ready)
+        warn_col = self._speaker_view(mid)["vault_warning"]
+        self.assertIn("「合成赵工」与「合成钱工」", warn_col)
+
+        # Disabling live_suggestions_enabled hides meeting_view vault_warning while keeping Settings list_profiles warning!
+        self._enable_feature(auto_enable=True, live_suggestions=False)
+        p_after_toggle = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
+        self.client.post(
+            "/internal/live/v2/speaker-local/vault-health",
+            headers=self._native_headers(),
+            json={
+                "vault_cohort_digest": p_after_toggle["vault_cohort_digest"],
+                "status": "ready",
+                "colliding_profiles": [[pid1, pid2]],
+            },
+        )
+        self.assertIsNone(self._speaker_view(mid)["vault_warning"])
+        self.assertIn(
+            "高度重合",
+            self.client.get("/live/v2/speaker-local/profiles", headers=self._owner_headers()).get_json()["vault_warning"],
+        )
+
+        # Pausing pid2 rotates vault_cohort_digest and clears collision warning immediately!
+        self._enable_feature(auto_enable=True, live_suggestions=True)
+        self.client.patch(
+            f"/live/v2/speaker-local/profiles/{pid2}",
+            headers=self._owner_headers(),
+            json={"action": "pause"},
+        )
+        self.assertIsNone(self._speaker_view(mid)["vault_warning"])
+        self.assertIsNone(
+            self.client.get("/live/v2/speaker-local/profiles", headers=self._owner_headers()).get_json()["vault_warning"]
+        )
+
+    def test_live_subcluster_merge_respects_g5_rejection_records_and_batch_confirm(self):
+        """G5 rejection_records block merging an excluded anonymous group into a same-profile named group and protect confirm_all_tentative."""
+        self._enable_feature(auto_enable=True)
+        mid_src = self._create_meeting_with_segments(title="合成声纹基准会议", input_kind="live", ended=True)
+        pid_zhang, _ = self._enroll_and_activate(mid_src, "seg-1", "合成张工")
+
+        mid = self._create_meeting_with_segments(
+            title="合成G5拒绝防穿透测试",
+            input_kind="live",
+            ended=False,
+            segments=[
+                ("s1", 0, 3500, "合成张工确认首句"),
+                ("s2", 4000, 7500, "合成相近异人被排除句"),
+                ("s3", 8000, 11500, "合成张工同组跟随新句"),
+            ],
+        )
+        session = self._live_session(mid)
+        digest = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()["match_snapshot_digest"]
+
+        # 1. Confirm L1_m_g1 as 合成张工 (pid_zhang).
+        self._classify(
+            mid,
+            session,
+            "s1",
+            group="m_g1",
+            suggested_profile_id=pid_zhang,
+            confidence_band="high",
+            used_match_snapshot_digest=digest,
+        )
+        self._label(mid, "confirm_suggestion", group="L1_m_g1", profile_id=pid_zhang)
+
+        # 2. s2 arrives in m_g2 with suggestion pid_zhang; user clicks 「不是此人」 (reject_suggestion).
+        self._classify(
+            mid,
+            session,
+            "s2",
+            group="m_g2",
+            suggested_profile_id=pid_zhang,
+            confidence_band="medium",
+            used_match_snapshot_digest=digest,
+        )
+        self._label(mid, "reject_suggestion", group="L1_m_g2")
+
+        # Both g1 (named) and g2 (explicitly rejected against active named profile pid_zhang) MUST be anchored!
+        cfg_anchored = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        self.assertEqual(cfg_anchored["anchored_groups"]["microphone"], ["g1", "g2"])
+
+        # 3. Even if an in-flight worker race emits group="m_g1", merged_groups=["m_g2"] on s3,
+        # ingest_live_segment MUST refuse merging m_g2 into L1_m_g1!
+        r_race = self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "segment_id": "s3",
+                "capture_epoch": "ep1",
+                "source": "microphone",
+                "revision": 1,
+                "audio_start_ms": 8000,
+                "audio_end_ms": 11500,
+                "live_session_id": session,
+                "quality": "speech",
+                "group": "m_g1",
+                "merged_groups": ["m_g2"],
+                "voiced_ms": 3000,
+            },
+        ).get_json()
+        self.assertTrue(r_race["accepted"])
+        self.assertEqual(r_race["applied_merged_groups"], [])
+        self.assertEqual(r_race["anchored_groups"], ["g1", "g2"])
+
+        v_mid = self._speaker_view(mid)
+        self.assertEqual(v_mid["segments"]["s2"]["group"], "L1_m_g2")
+        self.assertEqual(v_mid["segments"]["s2"]["state"], "anonymous")
+        self.assertEqual(v_mid["segments"]["s3"]["group"], "L1_m_g1")
+        self.assertEqual(v_mid["segments"]["s3"]["state"], "tentative_group")
+
+        # 4. Post-meeting confirm_all_tentative locks s3 into 合成张工 while keeping rejected s2 strictly anonymous!
+        v_after = self._label(mid, "confirm_all_tentative", expected_tentative_token=v_mid["tentative_state_token"])
+        self.assertEqual(v_after["segments"]["s1"]["state"], "confirmed")
+        self.assertEqual(v_after["segments"]["s3"]["state"], "confirmed")
+        self.assertEqual(v_after["segments"]["s3"]["display_name"], "合成张工")
+        self.assertEqual(v_after["segments"]["s2"]["group"], "L1_m_g2")
+        self.assertEqual(v_after["segments"]["s2"]["state"], "anonymous")
+
+    def test_meeting_deletion_fenced_states_return_409(self):
+        """deleting and delete_failed meetings return HTTP 409 meeting_deletion_fenced across speaker-local endpoints."""
+        self._enable_feature(auto_enable=True)
+        mid = self._create_meeting_with_segments(title="合成删除围栏测试会议", input_kind="live", ended=True)
+        tok_seg = self._speaker_view(mid)["segments"]["seg-1"]["segment_state_token"]
+
+        for fenced_state in ("deleting", "delete_failed"):
+            with self.wb.store.transaction() as db:
+                m = self.wb.store._get(db, "wb_meeting", mid)
+                m["state"] = fenced_state
+                self.wb.store._put(db, "wb_meeting", mid, m)
+
+            for method, path, payload in [
+                ("GET", f"/live/v2/meetings/{mid}/speaker-local", None),
+                ("POST", f"/live/v2/meetings/{mid}/speaker-local/consent", {"enabled": True}),
+                ("POST", f"/live/v2/meetings/{mid}/speaker-local/analyze", {}),
+                ("POST", f"/live/v2/meetings/{mid}/speaker-local/label", {"action": "undo"}),
+                ("POST", f"/live/v2/meetings/{mid}/speaker-local/named-export", {}),
+                (
+                    "POST",
+                    "/live/v2/speaker-local/profiles/enroll",
+                    {
+                        "meeting_id": mid,
+                        "segment_id": "seg-1",
+                        "expected_segment_token": tok_seg,
+                        "display_name": "合成围栏测试人",
+                        "consent_confirmed": True,
+                    },
+                ),
+            ]:
+                resp = (
+                    self.client.get(path, headers=self._owner_headers())
+                    if method == "GET"
+                    else self.client.post(path, headers=self._owner_headers(), json=payload)
+                )
+                self.assertEqual(resp.status_code, 409, (fenced_state, method, path, resp.get_data(as_text=True)))
+                self.assertEqual(resp.get_json().get("code"), "meeting_deletion_fenced", (fenced_state, path))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1481,4 +1481,298 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     fireEvent.keyDown(document, { key: 'Escape' })
     expect(screen.queryByTestId('speaker-bar-enroll-preview')).toBeNull()
   })
+
+  it('surfaces vault_warning, wakes coordinator on applyLabel, debounces wildcard dirty refresh, and guards NFKC duplicate enrollment names', async () => {
+    const postMessage = mockNativePost()
+    const existingProfile: SpeakerLocalProfile = {
+      profile_id: 'c'.repeat(32),
+      display_name: '合成周工 A',
+      state: 'active',
+      version: 1,
+      active_samples: 1,
+      pending_samples: 0,
+      failed_samples: 0,
+      cleanup_pending_samples: 0,
+      source_meeting_count: 1,
+      samples: [],
+    }
+
+    // 1. useSpeakerLocalMeeting.applyLabel wakes native SpeakerLocalCoordinator immediately
+    const labelApi = vi.fn(async (path: string, opts?: { method?: string }) => {
+      if (path.endsWith('/speaker-local') && !opts?.method) {
+        return {
+          feature_enabled: true,
+          enabled: true,
+          match_enabled: true,
+          version: 1,
+          can_analyze: false,
+          analysis: { state: 'idle' },
+          groups: [
+            {
+              group_id: 'L1_m_g1',
+              group_number: 1,
+              label_display: '声音 1',
+              confirmed: false,
+              segment_count: 1,
+              group_state_token: 'tok-g1',
+            },
+          ],
+          segments: {},
+          can_undo: false,
+          active_profile_count: 1,
+          vault_warning: '检测到声纹档案「合成甲」与「合成乙」的已存样本高度重合，可能导致实时识别因歧义自动隐去；建议在「设置 → 发言人识别」移除混入他人声音的样本。',
+        } satisfies SpeakerLocalMeetingView
+      }
+      if (path.endsWith('/speaker-local/profiles')) {
+        return { profiles: [existingProfile] }
+      }
+      if (path.endsWith('/speaker-local/label') && opts?.method === 'POST') {
+        return {
+          feature_enabled: true,
+          enabled: true,
+          match_enabled: true,
+          version: 2,
+          can_analyze: false,
+          analysis: { state: 'idle' },
+          groups: [
+            {
+              group_id: 'L1_m_g1',
+              group_number: 1,
+              label_display: '合成周工',
+              confirmed: true,
+              segment_count: 1,
+              group_state_token: 'tok-g1-2',
+            },
+          ],
+          segments: {},
+          can_undo: true,
+          active_profile_count: 1,
+        } satisfies SpeakerLocalMeetingView
+      }
+      throw new Error(`unexpected ${path}`)
+    })
+
+    const { result, unmount: unmountHook } = renderHook(() =>
+      useSpeakerLocalMeeting({
+        meetingId: 'm-wake',
+        api: labelApi as never,
+        enabledByContext: true,
+        featureEnabledHint: true,
+        meetingState: 'active',
+        isListening: true,
+        isImporting: false,
+        lastFinalSegmentKey: 'seg-1:1',
+      }),
+    )
+    await waitFor(() => expect(result.current.view?.enabled).toBe(true))
+    postMessage.mockClear()
+    await result.current.applyLabel({
+      action: 'name_group',
+      group_id: 'L1_m_g1',
+      display_name: '合成周工',
+      expected_group_token: 'tok-g1',
+    })
+    expect(postMessage).toHaveBeenCalledWith({ action: 'wakeSpeakerLocal' })
+    unmountHook()
+
+    // 2. SpeakerLocalBar renders vault_warning & SpeakerVoiceprintForm guards NFKC duplicate names with 1-click append switch
+    const onEnroll = vi.fn().mockResolvedValue({ profile_id: 'c'.repeat(32), display_name: '合成周工' })
+    const onApplyLabel = vi.fn().mockRejectedValueOnce(new ApiError('令牌已更新', 409)).mockResolvedValue(undefined)
+    const barView: SpeakerLocalMeetingView = {
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 1,
+      can_analyze: false,
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_m_g1',
+          group_number: 1,
+          label_display: '声音 1',
+          confirmed: false,
+          segment_count: 1,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        'seg-1': {
+          quality: 'speech',
+          group: 'L1_m_g1',
+          group_number: 1,
+          state: 'anonymous',
+          voiced_ms: 4200,
+          can_enroll: true,
+          segment_state_token: 'tok-seg-1',
+        },
+      },
+      can_undo: false,
+      active_profile_count: 1,
+      vault_warning: '本机钥匙串声纹密钥暂不可读（可能处于锁定或未授权状态），声纹建议已暂停；解锁钥匙串后将自动恢复。',
+    }
+    const { unmount: unmountBar } = render(
+      <SpeakerLocalBar
+        meetingId="m-dup"
+        view={barView}
+        profiles={[existingProfile]}
+        segments={[
+          {
+            segment_id: 'seg-1',
+            source: 'microphone',
+            text: '这是单人清晰采样原话',
+            occurred_at: '10:05:00',
+          },
+        ]}
+        loading={false}
+        modelsInstalled
+        isListening
+        isImporting={false}
+        selectedFilter="group:L1_m_g1"
+        onFilterChange={vi.fn()}
+        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+        onAnalyze={vi.fn().mockResolvedValue(undefined)}
+        onUndo={vi.fn().mockResolvedValue(undefined)}
+        onApplyLabel={onApplyLabel}
+        onEnrollVoiceprint={onEnroll}
+        onOpenSpeakerSettings={vi.fn()}
+        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+      />,
+    )
+    expect(screen.getByTestId('speaker-vault-warning')).toHaveTextContent('本机钥匙串声纹密钥暂不可读')
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    fireEvent.change(screen.getByPlaceholderText(/声纹档案称呼/), { target: { value: ' 合成周工　ａ ' } })
+    const boxes = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    fireEvent.click(boxes[0])
+    fireEvent.click(boxes[1])
+    expect(screen.getByTestId('speaker-duplicate-profile-warning')).toHaveTextContent('已存在同名声纹档案「合成周工 A」')
+    const saveBtn = screen.getByRole('button', { name: '保存本机声纹' })
+    expect(saveBtn).toBeDisabled()
+
+    // One-click switch to append mode re-selects existing profile; consent resets per safety rule, re-check and submit!
+    fireEvent.click(screen.getByRole('button', { name: '改为补充到该档案' }))
+    expect(screen.queryByTestId('speaker-duplicate-profile-warning')).toBeNull()
+    const boxesAfter = screen.getAllByRole('checkbox') as HTMLInputElement[]
+    fireEvent.click(boxesAfter[0])
+    fireEvent.click(boxesAfter[1])
+    fireEvent.click(screen.getByRole('button', { name: '保存本机声纹' }))
+
+    // Enters retry mode when onApplyLabel returns 409; retry button MUST remain enabled despite profile existing!
+    const retryBtn = await screen.findByRole('button', { name: '重试标注本场' })
+    expect(retryBtn).toBeEnabled()
+    expect(onEnroll).toHaveBeenCalledWith(expect.objectContaining({ profile_id: 'c'.repeat(32) }))
+    unmountBar()
+
+    // 3. SpeakerLocalSettingsTab renders vault_warning, ignores per-meeting dirty events, and refreshes on wildcard ""
+    let profilesCalls = 0
+    const settingsApi = vi.fn(async (path: string) => {
+      if (path === '/live/v2/speaker-local/settings') {
+        return { enabled: true, auto_enable_new_meetings: true, live_suggestions_enabled: true, version: 1 }
+      }
+      if (path === '/live/v2/speaker-local/profiles') {
+        profilesCalls += 1
+        return {
+          profiles: [existingProfile],
+          vault_warning:
+            profilesCalls === 1
+              ? '部分已存声纹加密样本缺失或校验未通过，为防止误匹配已暂停声纹建议；请在「设置 → 发言人识别」移除异常样本后重录。'
+              : null,
+        }
+      }
+      throw new Error(`unexpected ${path}`)
+    })
+    render(
+      <SpeakerLocalSettingsTab
+        api={settingsApi as never}
+        effectiveTheme="dark"
+        nativeAvailable
+        nativeState={{ ready: true, speakerModels: { status: 'installed', supportedArchitecture: true, downloadedBytes: 59_872_965, totalBytes: 59_872_965 } }}
+        onOpenTranscriptSource={vi.fn()}
+      />,
+    )
+    expect(await screen.findByTestId('settings-speaker-vault-warning')).toHaveTextContent('部分已存声纹加密样本缺失或校验未通过')
+    expect(profilesCalls).toBe(1)
+
+    // Non-wildcard live ASR dirty notification MUST be ignored!
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-live-asr' } }))
+    await new Promise((r) => setTimeout(r, 380))
+    expect(profilesCalls).toBe(1)
+
+    // Global wildcard "" notification triggers debounced reload and clears warning!
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+    await waitFor(() => expect(profilesCalls).toBe(2), { timeout: 1500 })
+    await waitFor(() => expect(screen.queryByTestId('settings-speaker-vault-warning')).toBeNull())
+  })
+
+  it('useSpeakerLocalMeeting refreshes profiles only on global wildcard dirty events, not per-meeting ASR events', async () => {
+    let hookProfileCalls = 0
+    const hookApi = vi.fn(async (path: string) => {
+      if (path.endsWith('/speaker-local')) {
+        return {
+          schema_version: 2,
+          feature_enabled: true,
+          enabled: true,
+          match_enabled: true,
+          version: 1 + hookProfileCalls,
+          can_analyze: true,
+          suggestions_stale: false,
+          analysis: { state: 'idle' as const },
+          groups: [],
+          segments: {},
+          can_undo: false,
+          active_profile_count: hookProfileCalls,
+          vault_warning: null,
+        }
+      }
+      if (path === '/live/v2/speaker-local/profiles') {
+        hookProfileCalls += 1
+        return {
+          profiles: [
+            {
+              profile_id: 'a'.repeat(32),
+              display_name: '合成林工',
+              state: 'active' as const,
+              active_samples: hookProfileCalls >= 2 ? 1 : 0,
+              pending_samples: hookProfileCalls >= 2 ? 0 : 1,
+              cleanup_pending_samples: 0,
+              failed_samples: 0,
+              source_meeting_count: 1,
+              next_expiry: null,
+              samples: [],
+            },
+          ],
+          vault_warning: null,
+        }
+      }
+      throw new Error(`unexpected ${path}`)
+    })
+
+    function HookProbe() {
+      const state = useSpeakerLocalMeeting({
+        api: hookApi as never,
+        meetingId: 'm-dirty-probe',
+        enabledByContext: true,
+        featureEnabledHint: true,
+        meetingState: 'ended',
+        isListening: false,
+        isImporting: false,
+        lastFinalSegmentKey: '',
+      })
+      const p = state.profiles[0]
+      return <div data-testid="probe-samples">{p ? `${p.active_samples}/${p.pending_samples}` : 'none'}</div>
+    }
+
+    render(<HookProbe />)
+    await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('0/1'))
+    expect(hookProfileCalls).toBe(1)
+
+    // Per-meeting live ASR dirty notification refreshes meeting view ONLY (zero extra /profiles requests).
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty-probe' } }))
+    await new Promise((r) => setTimeout(r, 280))
+    expect(hookProfileCalls).toBe(1)
+
+    // Global wildcard "" dirty notification (enrollment activation / sample failure) refreshes profiles live!
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+    await waitFor(() => expect(hookProfileCalls).toBe(2), { timeout: 1200 })
+    await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('1/0'))
+  })
 })

@@ -7,6 +7,19 @@ import Foundation
 import LocalAuthentication
 import Security
 
+private enum VaultLoadStatus: String, Sendable {
+    case ready = "ready"
+    case vaultMissing = "vault_missing"
+    case keyUnavailable = "key_unavailable"
+    case sampleUnreadable = "sample_unreadable"
+}
+
+private struct VaultTemplateInspection {
+    let templates: [String: [[Float]]]
+    let complete: Bool
+    let status: VaultLoadStatus
+}
+
 /// Serializes file and keychain operations without blocking consent checks or lease renewals.
 private actor SpeakerTemplateStore {
     private static let legacyVaultKeychainService = "com.zsjh.workbench.speaker-vault.v1"
@@ -20,6 +33,8 @@ private actor SpeakerTemplateStore {
     private var rootIdentity: SpeakerFileIdentity?
     private var boundScope: SpeakerVaultScope?
     private var readBackoffUntil: ContinuousClock.Instant?
+    private var lastFailureStatus: VaultLoadStatus?
+    private var backoffSamplesSignature: String?
 
     init(root: URL, useLoginKeychainUnlock: Bool) {
         self.vaultRoot = Self.canonicalRealPath(root)
@@ -129,6 +144,11 @@ private actor SpeakerTemplateStore {
         SpeakerKeychainInteractionGuard.withoutUI {
             var defaultKC: SecKeychain?
             guard SecKeychainCopyDefault(&defaultKC) == errSecSuccess, let defaultKC else { return }
+            var status: SecKeychainStatus = 0
+            guard SecKeychainGetStatus(defaultKC, &status) == errSecSuccess,
+                  (status & SecKeychainStatus(kSecUnlockStateStatus)) != 0 else {
+                return
+            }
             let ctx = LAContext()
             ctx.interactionNotAllowed = true
             let query: [CFString: Any] = [
@@ -345,8 +365,31 @@ private actor SpeakerTemplateStore {
 
     // MARK: - Vault Template Read/Write/Erase
 
-    func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
+    private func clearReadBackoff() {
         readBackoffUntil = nil
+        lastFailureStatus = nil
+        backoffSamplesSignature = nil
+    }
+
+    private func recordReadFailure(_ status: VaultLoadStatus, signature: String) -> VaultTemplateInspection {
+        readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
+        lastFailureStatus = status
+        backoffSamplesSignature = signature
+        return VaultTemplateInspection(templates: [:], complete: false, status: status)
+    }
+
+    private static func samplesCohortSignature(_ activeSamples: [[String: Any]]) -> String {
+        activeSamples.compactMap { row -> String? in
+            guard let pid = row["profile_id"] as? String,
+                  let sid = row["sample_id"] as? String else { return nil }
+            let ver = (row["physical_version"] as? NSNumber)?.uint64Value ?? 0
+            let gen = (row["model_generation"] as? String) ?? ""
+            return "\(pid):\(sid):\(ver):\(gen)"
+        }.sorted().joined(separator: "|")
+    }
+
+    func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {
+        clearReadBackoff()
         let scope = try vaultScope(project: projectID, owner: ownerID)
         let keys = try resolveVaultKeys(scope: scope, createIfMissing: true)
         let ref = SpeakerSampleVersion(
@@ -369,6 +412,7 @@ private actor SpeakerTemplateStore {
     }
 
     func eraseEmbedding(projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws -> String {
+        clearReadBackoff()
         let scope = try vaultScope(project: projectID, owner: ownerID)
         let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
         var st = stat()
@@ -391,19 +435,57 @@ private actor SpeakerTemplateStore {
         return erasure == .removed ? "removed" : "unallocated"
     }
 
-    /// Full-vault integrity loader (G4): requires 100% of authorized activeSamples to decrypt cleanly
-    /// into 256 finite non-zero-norm floats. If ANY sample fails, returns complete=false so matching
-    /// pauses for this batch instead of running against a partial competitor set.
-    func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
-        guard !activeSamples.isEmpty else { return ([:], true) }
-        if let until = readBackoffUntil, ContinuousClock.now < until {
-            return ([:], false)
+    /// Full-vault integrity inspector (G4): classifies vault directory, Keychain/master-key, and .vsc sample
+    /// readability in deterministic filesystem-first order, scoping 15-second read backoff to the active cohort.
+    func inspectActiveTemplates(
+        projectID: String,
+        ownerID: String,
+        activeSamples: [[String: Any]],
+        bypassBackoff: Bool = false
+    ) -> VaultTemplateInspection {
+        guard !activeSamples.isEmpty else {
+            return VaultTemplateInspection(templates: [:], complete: true, status: .ready)
         }
-        guard let scope = try? vaultScope(project: projectID, owner: ownerID),
-              let keys = try? resolveVaultKeys(scope: scope, createIfMissing: false) else {
-            readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
-            return ([:], false)
+        let signature = Self.samplesCohortSignature(activeSamples)
+        if !bypassBackoff,
+           signature == backoffSamplesSignature,
+           let until = readBackoffUntil,
+           ContinuousClock.now < until,
+           let cached = lastFailureStatus {
+            return VaultTemplateInspection(templates: [:], complete: false, status: cached)
         }
+
+        guard let scope = try? vaultScope(project: projectID, owner: ownerID) else {
+            return recordReadFailure(.sampleUnreadable, signature: signature)
+        }
+        var rootStat = stat()
+        if lstat(vaultRoot.path, &rootStat) != 0 {
+            return recordReadFailure(errno == ENOENT ? .vaultMissing : .sampleUnreadable, signature: signature)
+        }
+        let leaf = [scope.owner, scope.project, scope.domain].map(\.uuidString).joined(separator: ".")
+        let leafURL = vaultRoot.appendingPathComponent(leaf, isDirectory: true)
+        switch Self.inspectLeafDirectory(leafURL) {
+        case .missing, .emptyDir, .interruptedCreate:
+            return recordReadFailure(.vaultMissing, signature: signature)
+        case .invalid:
+            return recordReadFailure(.sampleUnreadable, signature: signature)
+        case .nonEmptyDir:
+            break
+        }
+        var domStat = stat()
+        if lstat(leafURL.appendingPathComponent(".domain").path, &domStat) != 0 {
+            return recordReadFailure(errno == ENOENT ? .sampleUnreadable : .keyUnavailable, signature: signature)
+        }
+
+        let keys: any SpeakerMasterKeyProvider
+        do {
+            keys = try resolveVaultKeys(scope: scope, createIfMissing: false)
+        } catch SpeakerVaultError.corrupt, SpeakerVaultError.conflict, SpeakerVaultError.unsafeDirectory, SpeakerVaultError.unauthorized {
+            return recordReadFailure(.sampleUnreadable, signature: signature)
+        } catch {
+            return recordReadFailure(.keyUnavailable, signature: signature)
+        }
+
         var refs: [(profileID: String, ref: SpeakerSampleVersion)] = []
         refs.reserveCapacity(activeSamples.count)
         for row in activeSamples {
@@ -414,37 +496,55 @@ private actor SpeakerTemplateStore {
                   let gen = UUID(uuidString: genStr),
                   let pUUID = try? Self.opaqueUUID(pid),
                   let sUUID = try? Self.opaqueUUID(sid) else {
-                return ([:], false)
+                return recordReadFailure(.sampleUnreadable, signature: signature)
             }
             refs.append((pid, SpeakerSampleVersion(scope: scope, profile: pUUID, source: sUUID, modelGeneration: gen, version: ver)))
         }
         let allowedRefs = refs.map(\.ref)
-        guard allowedRefs.count == activeSamples.count,
-              let vault = try? SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
-                                            ownerSessionActive: { !Task.isCancelled },
-                                            mayUse: { ref, op in op == .read && allowedRefs.contains(ref) }) else {
-            readBackoffUntil = ContinuousClock.now.advanced(by: .seconds(15))
-            return ([:], false)
+        guard allowedRefs.count == activeSamples.count else {
+            return recordReadFailure(.sampleUnreadable, signature: signature)
         }
+        let vault: SpeakerVault
+        do {
+            vault = try SpeakerVault(parent: vaultRoot, scope: scope, mode: .use, keys: keys,
+                                     ownerSessionActive: { !Task.isCancelled },
+                                     mayUse: { ref, op in op == .read && allowedRefs.contains(ref) })
+        } catch SpeakerVaultError.unavailable {
+            return recordReadFailure(.keyUnavailable, signature: signature)
+        } catch {
+            return recordReadFailure(.sampleUnreadable, signature: signature)
+        }
+
         var result: [String: [[Float]]] = [:]
         var loadedCount = 0
         for entry in refs {
             guard let data = try? vault.read(entry.ref),
                   data.count == 256 * MemoryLayout<Float>.size else {
-                return ([:], false)
+                return recordReadFailure(.sampleUnreadable, signature: signature)
             }
             let vec = data.withUnsafeBytes { raw in
                 (0..<256).map { raw.loadUnaligned(fromByteOffset: $0 * MemoryLayout<Float>.size, as: Float.self) }
             }
-            guard vec.allSatisfy({ $0.isFinite }) else { return ([:], false) }
+            guard vec.allSatisfy({ $0.isFinite }) else {
+                return recordReadFailure(.sampleUnreadable, signature: signature)
+            }
             let norm = sqrt(vec.reduce(0.0) { $0 + Double($1) * Double($1) })
-            guard norm.isFinite && norm > 1e-6 else { return ([:], false) }
+            guard norm.isFinite && norm > 1e-6 else {
+                return recordReadFailure(.sampleUnreadable, signature: signature)
+            }
             result[entry.profileID, default: []].append(vec)
             loadedCount += 1
         }
-        guard loadedCount == activeSamples.count else { return ([:], false) }
-        readBackoffUntil = nil
-        return (result, true)
+        guard loadedCount == activeSamples.count else {
+            return recordReadFailure(.sampleUnreadable, signature: signature)
+        }
+        clearReadBackoff()
+        return VaultTemplateInspection(templates: result, complete: true, status: .ready)
+    }
+
+    func loadActiveTemplates(projectID: String, ownerID: String, activeSamples: [[String: Any]]) -> (templates: [String: [[Float]]], complete: Bool) {
+        let inspection = inspectActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+        return (inspection.templates, inspection.complete)
     }
 }
 
@@ -463,7 +563,9 @@ actor SpeakerLocalCoordinator {
     private let port: Int
     private let agentToken: String
     private let localSpeakerToken: String
+    private let useLoginKeychainUnlock: Bool
     private let isUnsignedStandardWorkspace: Bool
+    private let extraWorkerEnvironmentKeys: Set<String>
     private let onMeetingUpdated: @Sendable (String) -> Void
     private let onLiveSessionRevoked: (@Sendable (String, String, String?, Bool) -> Void)?
     private let session: URLSession
@@ -473,6 +575,8 @@ actor SpeakerLocalCoordinator {
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
     private var consecutivePendingFailures = 0
+    private var lastReportedVaultHealthKey: String?
+    private var lastVaultHealthStatus: VaultLoadStatus = .ready
     private var removalTask: Task<Void, Never>?
     private var enrollmentTask: Task<Void, Never>?
     private var enrollmentKey: String?
@@ -582,6 +686,10 @@ actor SpeakerLocalCoordinator {
         let socketDir: URL
         let socketPath: String
         var embeddingsByGroup: [String: [LiveEvidence]] = [:]
+        var pendingMergedGroups: [String: Set<String>] = [:]
+        var lastSentAnchors: Set<String> = []
+        var needsRescoreGroups: Set<String> = []
+        var deliveryTail: Task<Void, Never>? = nil
         let writes = DispatchQueue(label: "vera.speaker.classify", qos: .utility)
 
         init(source: AudioSourceKind, process: Process, stdinHandle: FileHandle, socketDir: URL, socketPath: String) {
@@ -606,9 +714,11 @@ actor SpeakerLocalCoordinator {
     private var allocationGeneration: UInt64 = 0
     private var liveSessionState: LiveSessionState = .inactive
     private var liveWorkers: [AudioSourceKind: LiveTrackWorker] = [:]
+    private var liveAnchoredGroupsBySource: [AudioSourceKind: [String]] = [:]
     private var liveTemplatesCache: [String: [[Float]]] = [:]
     private var liveTemplatesComplete = false
     private var liveMatchSnapshotDigest: String?
+    private var liveMatchEnabled = false
     private var liveSuggestionsAllowed = false
     private var liveTemplateFailedDigest: String?
     private var liveTemplateRetryAfter: ContinuousClock.Instant?
@@ -643,6 +753,7 @@ actor SpeakerLocalCoordinator {
         localSpeakerToken: String,
         useLoginKeychainUnlock: Bool,
         isUnsignedStandardWorkspace: Bool = false,
+        extraWorkerEnvironmentKeys: Set<String> = [],
         onMeetingUpdated: @escaping @Sendable (String) -> Void,
         onLiveSessionRevoked: (@Sendable (String, String, String?, Bool) -> Void)? = nil
     ) {
@@ -651,7 +762,9 @@ actor SpeakerLocalCoordinator {
         self.port = port
         self.agentToken = agentToken
         self.localSpeakerToken = localSpeakerToken
+        self.useLoginKeychainUnlock = useLoginKeychainUnlock
         self.isUnsignedStandardWorkspace = isUnsignedStandardWorkspace
+        self.extraWorkerEnvironmentKeys = extraWorkerEnvironmentKeys
         self.onMeetingUpdated = onMeetingUpdated
         self.onLiveSessionRevoked = onLiveSessionRevoked
         let cfg = URLSessionConfiguration.ephemeral
@@ -715,13 +828,58 @@ actor SpeakerLocalCoordinator {
         return resolved
     }
 
-    // MARK: - Internal HTTP Client
+    // MARK: - Internal HTTP Client & Sanitized Subprocess Environment
 
-    private func apiJSON(_ path: String, method: String = "GET", body: [String: Any]? = nil,
-                         timeout: TimeInterval = 15) async throws -> [String: Any] {
-        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else {
+    private static let baseWorkerEnvironmentKeys: Set<String> = [
+        "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
+        "VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR",
+        "VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT",
+        "VERA_SPEAKER_MODELS_DIR",
+    ]
+
+    nonisolated private static func makeWorkerEnvironment(
+        extraKeys: Set<String>,
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        let allowed = baseWorkerEnvironmentKeys.union(extraKeys)
+        var values = hostEnvironment.filter { allowed.contains($0.key) }
+        values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        return values
+    }
+
+    private static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/?;")
+        return set
+    }()
+
+    private static func encodePathSegment(_ raw: String) throws -> String {
+        guard !raw.isEmpty, raw != ".", raw != "..",
+              let encoded = raw.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
             throw CoordinatorHTTPFailure.unavailable
         }
+        return encoded
+    }
+
+    private func makeInternalURL(path: String, queryItems: [URLQueryItem] = []) throws -> URL {
+        guard path.hasPrefix("/") else { throw CoordinatorHTTPFailure.unavailable }
+        var components = URLComponents()
+        components.scheme = "http"
+        components.host = "127.0.0.1"
+        components.port = port
+        components.percentEncodedPath = path
+        if !queryItems.isEmpty {
+            components.queryItems = queryItems
+        }
+        guard let url = components.url else {
+            throw CoordinatorHTTPFailure.unavailable
+        }
+        return url
+    }
+
+    private func apiJSON(_ path: String, queryItems: [URLQueryItem] = [], method: String = "GET",
+                         body: [String: Any]? = nil, timeout: TimeInterval = 15) async throws -> [String: Any] {
+        let url = try makeInternalURL(path: path, queryItems: queryItems)
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         req.setValue("Bearer " + agentToken, forHTTPHeaderField: "Authorization")
@@ -755,6 +913,7 @@ actor SpeakerLocalCoordinator {
             throw WorkerInvocationError.unavailable
         }
         let inputBytes = try JSONSerialization.data(withJSONObject: payload)
+        let workerEnv = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
         return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .utility).async {
                 let proc = Process()
@@ -762,6 +921,7 @@ actor SpeakerLocalCoordinator {
                 let stdoutPipe = Pipe()
                 proc.executableURL = workerURL
                 proc.arguments = ["--production-mode"]
+                proc.environment = workerEnv
                 proc.standardInput = stdinPipe
                 proc.standardOutput = stdoutPipe
                 proc.standardError = FileHandle.nullDevice
@@ -882,20 +1042,86 @@ actor SpeakerLocalCoordinator {
         onLiveSessionRevoked?(mid, ep, sessionID, unexpected)
     }
 
+    private func pushAnchoredGroupsIfNeeded(worker: LiveTrackWorker, rawAnchors: [String]) {
+        let cleaned = Array(Set(rawAnchors.filter { !$0.isEmpty })).sorted()
+        let nextSet = Set(cleaned)
+        guard nextSet != worker.lastSentAnchors, worker.process.isRunning else { return }
+        let command: [String: Any] = [
+            "cmd": "update_anchored_groups",
+            "groups": cleaned,
+        ]
+        guard let bytes = try? JSONSerialization.data(withJSONObject: command) else { return }
+        worker.lastSentAnchors = nextSet
+        let handle = worker.stdinHandle
+        worker.writes.async {
+            try? handle.write(contentsOf: bytes + Data([10]))
+        }
+    }
+
+    private func syncAnchoredGroupsBySource(_ rawDict: Any?) {
+        guard let dict = rawDict as? [String: Any] else { return }
+        for source in [AudioSourceKind.microphone, AudioSourceKind.system] {
+            guard let list = dict[source.rawValue] as? [String] else { continue }
+            liveAnchoredGroupsBySource[source] = list
+            if let worker = liveWorkers[source] {
+                pushAnchoredGroupsIfNeeded(worker: worker, rawAnchors: list)
+            }
+        }
+    }
+
+    private func reportVaultHealthIfNeeded(
+        vaultCohortDigest: String,
+        inspection: VaultTemplateInspection,
+        forcePost: Bool = false
+    ) async {
+        let collisions: [[String]] = inspection.complete
+            ? SpeakerMatcher.detectTemplateCollisions(templatesByProfile: inspection.templates)
+            : []
+        let collisionsSig = collisions.map { $0.joined(separator: ":") }.joined(separator: ",")
+        let healthKey = "\(vaultCohortDigest)|\(inspection.status.rawValue)|\(isUnsignedStandardWorkspace)|\(collisionsSig)"
+        if inspection.status != .ready {
+            lastVaultHealthStatus = inspection.status
+        }
+        guard forcePost || lastReportedVaultHealthKey != healthKey else { return }
+        let body: [String: Any] = [
+            "vault_cohort_digest": vaultCohortDigest,
+            "status": inspection.status.rawValue,
+            "unsigned_standard_workspace": isUnsignedStandardWorkspace,
+            "colliding_profiles": collisions,
+        ]
+        do {
+            _ = try await apiJSON("/internal/live/v2/speaker-local/vault-health", method: "POST", body: body)
+            lastReportedVaultHealthKey = healthKey
+            lastVaultHealthStatus = inspection.status
+            onMeetingUpdated("")
+        } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
+            lastReportedVaultHealthKey = healthKey
+            lastVaultHealthStatus = inspection.status
+        } catch CoordinatorHTTPFailure.httpStatus(let code) where (400..<500).contains(code) {
+            lastReportedVaultHealthKey = healthKey
+            lastVaultHealthStatus = inspection.status
+        } catch {
+            // Transient timeout/5xx: keep lastVaultHealthStatus as-is so next tick retries automatically.
+        }
+    }
+
     private func tick() async {
         let polledSession = liveSessionID
         let polledAnalysis = activeWorkerBox
         let polledClaim = activeAnalysisClaimToken
         let polledEnrollment = enrollmentWorker
-        var path = "/internal/live/v2/speaker-local/pending"
+        var pendingQuery: [URLQueryItem] = []
         if let job = activeAnalysisJobID, let token = polledClaim, !activeAnalysisCancelled {
-            path += "?heartbeat_job_id=\(job)&claim_token=\(token)"
+            pendingQuery = [
+                URLQueryItem(name: "heartbeat_job_id", value: job),
+                URLQueryItem(name: "claim_token", value: token),
+            ]
         }
         // A delayed poll may describe an older recording or claim. Never revoke
         // a task launched after that request left the coordinator.
         let queue: [String: Any]
         do {
-            queue = try await apiJSON(path, timeout: 2.5)
+            queue = try await apiJSON("/internal/live/v2/speaker-local/pending", queryItems: pendingQuery, timeout: 2.5)
         } catch {
             guard !stopped, !Task.isCancelled else { return }
             let hardRejected: Bool
@@ -933,17 +1159,45 @@ actor SpeakerLocalCoordinator {
         if let polledSession, polledSession == liveSessionID, let mid = liveMeetingID, let ep = liveEpoch {
             let sessions = queue["active_live_sessions"] as? [String: [String: Any]]
             if enabled, let remote = sessions?[mid], remote["session_id"] as? String == polledSession {
+                syncAnchoredGroupsBySource(remote["anchored_groups"])
                 let digest = remote["match_snapshot_digest"] as? String
                 let match = remote["match_enabled"] as? Bool == true && digest != nil
                 let backedOff = match && !liveSuggestionsAllowed && liveTemplateFailedDigest == digest
                     && (liveTemplateRetryAfter.map { ContinuousClock.now < $0 } ?? false)
-                if !backedOff && (match != liveSuggestionsAllowed || (match && digest != liveMatchSnapshotDigest)) {
+                let needsReload = (!match && liveMatchEnabled)
+                    || (match && (!liveMatchEnabled || !liveSuggestionsAllowed))
+                    || (match && digest != liveMatchSnapshotDigest)
+                if !backedOff && needsReload {
                     scheduleTemplates(meetingID: mid, epoch: ep, sessionID: polledSession,
                                       expectedDigest: match ? digest : nil, enabled: match)
                 }
             } else {
                 revokeLocalSession(polledSession)
             }
+        }
+
+        // Sync global SpeakerVault health and template collision status BEFORE checking SpeakerModelManager.isInstalled()
+        // so Settings -> Speaker Recognition surfaces broken/colliding vaults even before starting a meeting.
+        let globalActiveSamples = queue["active_samples"] as? [[String: Any]] ?? []
+        if enabled, let vDigest = queue["vault_cohort_digest"] as? String {
+            let serverSyncNeeded = (queue["reported_vault_cohort_digest"] as? String != vDigest)
+            if (serverSyncNeeded || lastVaultHealthStatus != .ready), !globalActiveSamples.isEmpty {
+                let inspection = await store.inspectActiveTemplates(
+                    projectID: projectID,
+                    ownerID: ownerID,
+                    activeSamples: globalActiveSamples
+                )
+                if !stopped && !Task.isCancelled {
+                    await reportVaultHealthIfNeeded(
+                        vaultCohortDigest: vDigest,
+                        inspection: inspection,
+                        forcePost: serverSyncNeeded
+                    )
+                }
+            }
+        } else {
+            lastReportedVaultHealthKey = nil
+            lastVaultHealthStatus = .ready
         }
 
         let enrollments = queue["enrollments"] as? [[String: Any]] ?? []
@@ -967,7 +1221,8 @@ actor SpeakerLocalCoordinator {
                 enrollmentWorker = worker
                 enrollmentKey = key
                 enrollmentTask = Task {
-                    await enroll(item, key: key, worker: worker, projectID: projectID, ownerID: ownerID, modelDir: modelDir)
+                    await enroll(item, key: key, worker: worker, projectID: projectID, ownerID: ownerID,
+                                 modelDir: modelDir, activeSamples: globalActiveSamples)
                     if worker === enrollmentWorker {
                         enrollmentWorker = nil
                         enrollmentTask = nil
@@ -1010,7 +1265,8 @@ actor SpeakerLocalCoordinator {
             do {
                 let outcome = try await store.eraseEmbedding(projectID: projectID, ownerID: ownerID,
                     profileID: pid, sampleID: sid, version: phys, modelGeneration: gen)
-                _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(sid)/receipt",
+                let encSID = try Self.encodePathSegment(sid)
+                _ = try await apiJSON("/internal/live/v2/speaker-local/samples/\(encSID)/receipt",
                                       method: "POST", body: ["sample_version": ver, "outcome": outcome])
                 removalAttempts[key] = nil
                 removalNextRetryAt[key] = nil
@@ -1024,14 +1280,84 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private func sendEnrollmentFailureReceipt(
+        base: String,
+        key: String,
+        version: UInt64,
+        message: String,
+        conflictProfileID: String? = nil
+    ) async {
+        var body: [String: Any] = [
+            "sample_version": version,
+            "outcome": "failed",
+            "error": message,
+        ]
+        if let conflictProfileID {
+            body["conflict_profile_id"] = conflictProfileID
+        }
+        if (try? await apiJSON(base + "/receipt", method: "POST", body: body)) != nil {
+            sampleAttempts[key] = nil
+            sampleNextRetryAt[key] = nil
+            onMeetingUpdated("")
+        } else {
+            sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
+        }
+    }
+
     private func enroll(_ item: [String: Any], key: String, worker: ActiveWorkerBox,
-                        projectID: String, ownerID: String, modelDir: String) async {
+                        projectID: String, ownerID: String, modelDir: String,
+                        activeSamples: [[String: Any]]) async {
         guard let sid = item["sample_id"] as? String, let pid = item["profile_id"] as? String,
               let ver = (item["sample_version"] as? NSNumber)?.uint64Value,
               let relPath = item["audio_path"] as? String, let startMS = item["start_ms"] as? Int,
-              let endMS = item["end_ms"] as? Int, !worker.wasCancelled else { return }
+              let endMS = item["end_ms"] as? Int, !worker.wasCancelled,
+              let encSID = try? Self.encodePathSegment(sid) else { return }
         let root = item["output_root"] as? String
-        let base = "/internal/live/v2/speaker-local/samples/\(sid)"
+        let base = "/internal/live/v2/speaker-local/samples/\(encSID)"
+
+        // Pre-worker fast-fail: never run CoreML inference when unsigned Standard Workspace or broken Vault blocks write/cohort check!
+        if isUnsignedStandardWorkspace {
+            await sendEnrollmentFailureReceipt(
+                base: base,
+                key: key,
+                version: ver,
+                message: "当前为未签名的本地开发测试包，无法写入正式版钥匙串声纹库；请使用正式签名版本或独立测试状态目录。"
+            )
+            return
+        }
+        var preloadedTemplates: [String: [[Float]]] = [:]
+        if !activeSamples.isEmpty {
+            let check = await store.inspectActiveTemplates(
+                projectID: projectID,
+                ownerID: ownerID,
+                activeSamples: activeSamples,
+                bypassBackoff: true
+            )
+            if !check.complete {
+                if check.status == .keyUnavailable && useLoginKeychainUnlock {
+                    sampleAttempts[key, default: 0] += 1
+                    sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
+                    if sampleAttempts[key, default: 0] >= 3 {
+                        await sendEnrollmentFailureReceipt(
+                            base: base,
+                            key: key,
+                            version: ver,
+                            message: "本机钥匙串声纹密钥暂不可读（可能处于锁定或未授权状态），请解锁钥匙串后重试。"
+                        )
+                    }
+                } else {
+                    await sendEnrollmentFailureReceipt(
+                        base: base,
+                        key: key,
+                        version: ver,
+                        message: "本机加密声纹库缺失或部分已存样本不可读，请先在「设置 → 发言人识别」移除异常样本后重试。"
+                    )
+                }
+                return
+            }
+            preloadedTemplates = check.templates
+        }
+
         var stagedGeneration: UUID?
         var activating = false
         do {
@@ -1050,6 +1376,24 @@ actor SpeakerLocalCoordinator {
             guard vector.allSatisfy(\.isFinite), vector.contains(where: { $0 != 0 }) else {
                 throw SpeakerVaultError.corrupt
             }
+
+            // Pre-stage cross-profile acoustic collision block (>= 0.60 cosine against another active profile).
+            if !preloadedTemplates.isEmpty,
+               let conflictPID = SpeakerMatcher.findConflictingProfile(
+                   candidate: vector,
+                   targetProfileID: pid,
+                   templatesByProfile: preloadedTemplates
+               ) {
+                await sendEnrollmentFailureReceipt(
+                    base: base,
+                    key: key,
+                    version: ver,
+                    message: "该片段声纹与另一已存声纹档案高度重合，请核对档案列表后重试。",
+                    conflictProfileID: conflictPID
+                )
+                return
+            }
+
             stagedGeneration = gen
             try await store.storeEmbedding(vector, projectID: projectID, ownerID: ownerID, profileID: pid,
                                            sampleID: sid, version: ver, modelGeneration: gen)
@@ -1070,7 +1414,11 @@ actor SpeakerLocalCoordinator {
                 // A cancelled URLSession can hide an already committed activation. Resolve
                 // in a fresh task so cancellation cannot suppress verification or erasure.
                 let status = await Task {
-                    let response = try? await apiJSON(base + "/status?sample_version=\(ver)", timeout: 2)
+                    let response = try? await apiJSON(
+                        base + "/status",
+                        queryItems: [URLQueryItem(name: "sample_version", value: String(ver))],
+                        timeout: 2
+                    )
                     let state = response?["state"] as? String
                     if state == "inactive" || (state == "pending" && !activating) {
                         _ = try? await store.eraseEmbedding(projectID: projectID, ownerID: ownerID,
@@ -1091,23 +1439,45 @@ actor SpeakerLocalCoordinator {
                 }
             }
             guard !worker.wasCancelled, !Task.isCancelled else { return }
+
+            // Single-attempt fast-fail for deterministic acoustic purity rejections from SpeakerWorker.
+            if case WorkerInvocationError.workerFailed(_, let errCode) = error {
+                if errCode == "multi_speaker_segment" {
+                    await sendEnrollmentFailureReceipt(
+                        base: base,
+                        key: key,
+                        version: ver,
+                        message: "所选片段包含多人交替或同时发言，请选择单人连续清晰发言后重试。"
+                    )
+                    return
+                }
+                if errCode == "insufficient_speech" {
+                    await sendEnrollmentFailureReceipt(
+                        base: base,
+                        key: key,
+                        version: ver,
+                        message: "所选片段有效单人语音不足 2 秒，请选择更长且清晰的发言后重试。"
+                    )
+                    return
+                }
+            }
+
             sampleAttempts[key, default: 0] += 1
             sampleNextRetryAt[key] = ContinuousClock.now.advanced(by: .seconds(4))
             if sampleAttempts[key, default: 0] >= 3 {
                 let message: String
                 if stagedGeneration != nil {
-                    message = isUnsignedStandardWorkspace
-                        ? "当前为未签名的本地开发测试包，无法写入正式版钥匙串声纹库；请使用正式签名版本或独立测试状态目录。"
-                        : "本机加密声纹库写入未完成，请检查钥匙串与目录权限后重试。"
+                    if isUnsignedStandardWorkspace {
+                        message = "当前为未签名的本地开发测试包，无法写入正式版钥匙串声纹库；请使用正式签名版本或独立测试状态目录。"
+                    } else if useLoginKeychainUnlock, (error as? SpeakerVaultError) == .unavailable {
+                        message = "本机钥匙串声纹密钥暂不可读（可能处于锁定或未授权状态），请解锁钥匙串后重试。"
+                    } else {
+                        message = "本机加密声纹库写入未完成，请检查钥匙串与目录权限后重试。"
+                    }
                 } else {
                     message = "本机声纹提取未通过，请确认所选片段清晰且包含至少 2 秒语音后重试。"
                 }
-                if (try? await apiJSON(base + "/receipt", method: "POST", body: [
-                    "sample_version": ver, "outcome": "failed", "error": message,
-                ])) != nil {
-                    sampleAttempts[key] = nil
-                    sampleNextRetryAt[key] = nil
-                }
+                await sendEnrollmentFailureReceipt(base: base, key: key, version: ver, message: message)
             }
         }
     }
@@ -1152,9 +1522,11 @@ actor SpeakerLocalCoordinator {
         var claimToken: String? = nil
         var stage = "claim"
         let startedAt = DispatchTime.now().uptimeNanoseconds
+        guard let encJobID = try? Self.encodePathSegment(jobID) else { return }
+        let analyzeBase = "/internal/live/v2/speaker-local/analyze/\(encJobID)"
 
         do {
-            let claim = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/claim", method: "POST", body: [:])
+            let claim = try await apiJSON(analyzeBase + "/claim", method: "POST", body: [:])
             guard let tok = claim["claim_token"] as? String, !tok.isEmpty,
                   let tracks = claim["tracks"] as? [[String: Any]], !tracks.isEmpty else {
                 var failBody: [String: Any] = [
@@ -1163,7 +1535,7 @@ actor SpeakerLocalCoordinator {
                     "diagnostics": ["stage": "claim"],
                 ]
                 if let tok = claim["claim_token"] as? String { failBody["claim_token"] = tok }
-                _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: failBody)
+                _ = try? await apiJSON(analyzeBase + "/complete", method: "POST", body: failBody)
                 onMeetingUpdated(meetingID)
                 return
             }
@@ -1180,11 +1552,14 @@ actor SpeakerLocalCoordinator {
             let rawTimeout = Double(claim["timeout_seconds"] as? Int ?? 300)
             let timeoutSeconds = max(300.0, min(1800.0, rawTimeout))
 
-            let templateLoad = matchEnabled
-                ? await store.loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
-                : (templates: [:], complete: true)
-            let templates = templateLoad.templates
-            let templatesComplete = templateLoad.complete
+            let templateInspection = matchEnabled
+                ? await store.inspectActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: activeSamples)
+                : VaultTemplateInspection(templates: [:], complete: true, status: .ready)
+            if matchEnabled, !activeSamples.isEmpty, let vDigest = claim["vault_cohort_digest"] as? String {
+                await reportVaultHealthIfNeeded(vaultCohortDigest: vDigest, inspection: templateInspection)
+            }
+            let templates = templateInspection.templates
+            let templatesComplete = templateInspection.complete
 
             var allSegmentResults: [[String: Any]] = []
             var embeddingsByGroup: [String: [[Float]]] = [:]
@@ -1248,6 +1623,7 @@ actor SpeakerLocalCoordinator {
                         "voiced_ms": voicedMS,
                     ]
                     if let gid = globalGroup { item["group"] = gid }
+                    if let elig = row["enroll_eligible"] as? Bool { item["enroll_eligible"] = elig }
                     allSegmentResults.append(item)
                 }
             }
@@ -1301,14 +1677,14 @@ actor SpeakerLocalCoordinator {
             guard !worker.wasCancelled, !Task.isCancelled else { return }
             // Post completion with 1 idempotent retry on transient transport error (same claim_token).
             do {
-                _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
+                _ = try await apiJSON(analyzeBase + "/complete", method: "POST", body: completeBody)
             } catch CoordinatorHTTPFailure.conflictOrNotFound(_) {
                 // Job cancelled/expired/reclaimed concurrently.
             } catch {
                 if !activeAnalysisCancelled && !Task.isCancelled {
                     try await Task.sleep(for: .milliseconds(400))
                     guard !worker.wasCancelled else { return }
-                    _ = try await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: completeBody)
+                    _ = try await apiJSON(analyzeBase + "/complete", method: "POST", body: completeBody)
                 }
             }
             onMeetingUpdated(meetingID)
@@ -1331,7 +1707,7 @@ actor SpeakerLocalCoordinator {
                 "diagnostics": diag,
             ]
             if let claimToken { failBody["claim_token"] = claimToken }
-            _ = try? await apiJSON("/internal/live/v2/speaker-local/analyze/\(jobID)/complete", method: "POST", body: failBody)
+            _ = try? await apiJSON(analyzeBase + "/complete", method: "POST", body: failBody)
             onMeetingUpdated(meetingID)
         }
     }
@@ -1341,35 +1717,67 @@ actor SpeakerLocalCoordinator {
     private func scheduleTemplates(meetingID: String, epoch: String, sessionID: String,
                                    expectedDigest: String?, enabled: Bool) {
         templateTask?.cancel()
+        templateTask = nil
         templateGeneration &+= 1
         let generation = templateGeneration
         liveTemplatesCache = [:]
         liveTemplatesComplete = false
         liveMatchSnapshotDigest = expectedDigest
+        liveMatchEnabled = enabled
         liveSuggestionsAllowed = enabled
-        for worker in liveWorkers.values { worker.embeddingsByGroup.removeAll() }
-        guard enabled else { return }
+        if !enabled {
+            for worker in liveWorkers.values {
+                worker.embeddingsByGroup.removeAll()
+                worker.needsRescoreGroups.removeAll()
+            }
+            return
+        }
         templateTask = Task {
-            let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?capture_epoch=\(epoch)"
-            let config = try? await apiJSON(path)
+            defer {
+                if generation == templateGeneration {
+                    templateTask = nil
+                }
+            }
+            let resolvedConfig: [String: Any]?
+            if let encMid = try? Self.encodePathSegment(meetingID) {
+                resolvedConfig = try? await apiJSON(
+                    "/internal/live/v2/meetings/\(encMid)/speaker-local/live-config",
+                    queryItems: [URLQueryItem(name: "capture_epoch", value: epoch)]
+                )
+            } else {
+                resolvedConfig = nil
+            }
             guard generation == templateGeneration, sessionID == liveSessionID, !Task.isCancelled else { return }
-            guard let config, config["enabled"] as? Bool == true, config["live_session_id"] as? String == sessionID,
+            if let resolvedConfig {
+                syncAnchoredGroupsBySource(resolvedConfig["anchored_groups"])
+            }
+            guard let config = resolvedConfig, config["enabled"] as? Bool == true, config["live_session_id"] as? String == sessionID,
                   config["match_enabled"] as? Bool == true, let digest = config["match_snapshot_digest"] as? String,
                   expectedDigest == nil || expectedDigest == digest,
                   let projectID = config["project_id"] as? String, let ownerID = config["owner_id"] as? String,
                   let samples = config["active_samples"] as? [[String: Any]] else {
+                liveMatchEnabled = false
                 liveSuggestionsAllowed = false
                 liveMatchSnapshotDigest = nil
+                for worker in liveWorkers.values {
+                    worker.embeddingsByGroup.removeAll()
+                    worker.needsRescoreGroups.removeAll()
+                }
                 return
             }
+            liveMatchEnabled = true
             liveMatchSnapshotDigest = digest
-            let loaded = await store.loadActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: samples)
+            let inspection = await store.inspectActiveTemplates(projectID: projectID, ownerID: ownerID, activeSamples: samples)
             guard generation == templateGeneration, liveSessionID == sessionID, !Task.isCancelled else { return }
-            liveSuggestionsAllowed = loaded.complete
-            liveTemplatesCache = loaded.templates
-            liveTemplatesComplete = loaded.complete
-            liveMatchSnapshotDigest = loaded.complete ? digest : nil
-            if loaded.complete {
+            if !samples.isEmpty, let vDigest = config["vault_cohort_digest"] as? String {
+                await reportVaultHealthIfNeeded(vaultCohortDigest: vDigest, inspection: inspection)
+                guard generation == templateGeneration, liveSessionID == sessionID, !Task.isCancelled else { return }
+            }
+            liveSuggestionsAllowed = inspection.complete
+            liveTemplatesCache = inspection.templates
+            liveTemplatesComplete = inspection.complete
+            liveMatchSnapshotDigest = inspection.complete ? digest : nil
+            if inspection.complete {
                 liveTemplateFailedDigest = nil
                 liveTemplateRetryAfter = nil
             } else {
@@ -1402,8 +1810,15 @@ actor SpeakerLocalCoordinator {
               !stopped, generation == allocationGeneration else {
             return nil
         }
-        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-config?allocate_session=1&capture_epoch=\(epoch)"
-        guard let config = try? await apiJSON(path), config["enabled"] as? Bool == true,
+        guard let encMid = try? Self.encodePathSegment(meetingID),
+              let config = try? await apiJSON(
+                  "/internal/live/v2/meetings/\(encMid)/speaker-local/live-config",
+                  queryItems: [
+                      URLQueryItem(name: "allocate_session", value: "1"),
+                      URLQueryItem(name: "capture_epoch", value: epoch),
+                  ]
+              ),
+              config["enabled"] as? Bool == true,
               let sid = config["live_session_id"] as? String, AudioCore.isValidSpeakerSessionID(sid) else { return nil }
         guard !Task.isCancelled, !stopped, generation == allocationGeneration else {
             if sid != liveSessionID {
@@ -1416,8 +1831,9 @@ actor SpeakerLocalCoordinator {
     }
 
     func recordBoundary(meetingID: String, epoch: String, sessionID: String, frames: [String: UInt64]) async -> Bool {
-        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID, !frames.isEmpty else { return false }
-        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-boundary"
+        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID, !frames.isEmpty,
+              let encMid = try? Self.encodePathSegment(meetingID) else { return false }
+        let path = "/internal/live/v2/meetings/\(encMid)/speaker-local/live-boundary"
         let response = try? await apiJSON(path, method: "POST", body: [
             "capture_epoch": epoch, "live_session_id": sessionID, "authorized_start_frames": frames,
         ])
@@ -1425,7 +1841,8 @@ actor SpeakerLocalCoordinator {
     }
 
     private func closeGrant(meetingID: String, epoch: String, sessionID: String) async {
-        let path = "/internal/live/v2/meetings/\(meetingID)/speaker-local/live-boundary"
+        guard let encMid = try? Self.encodePathSegment(meetingID) else { return }
+        let path = "/internal/live/v2/meetings/\(encMid)/speaker-local/live-boundary"
         _ = try? await apiJSON(path, method: "POST",
                                body: ["capture_epoch": epoch, "live_session_id": sessionID], timeout: 2)
     }
@@ -1464,6 +1881,7 @@ actor SpeakerLocalCoordinator {
             let stdoutPipe = Pipe()
             proc.executableURL = workerURL
             proc.arguments = ["--production-mode", "--live-session"]
+            proc.environment = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
             proc.standardInput = stdinPipe
             proc.standardOutput = stdoutPipe
             proc.standardError = FileHandle.nullDevice
@@ -1520,6 +1938,9 @@ actor SpeakerLocalCoordinator {
 
                 let worker = LiveTrackWorker(source: source, process: proc, stdinHandle: stdinPipe.fileHandleForWriting, socketDir: sockDir, socketPath: sockPath)
                 liveWorkers[source] = worker
+                if let initialAnchors = liveAnchoredGroupsBySource[source], !initialAnchors.isEmpty {
+                    pushAnchoredGroupsIfNeeded(worker: worker, rawAnchors: initialAnchors)
+                }
                 targets.append(SpeakerLiveTrackTarget(source: source, socketPath: sockPath, workerPID: proc.processIdentifier))
 
                 let capturedMeeting = meetingID
@@ -1635,10 +2056,60 @@ actor SpeakerLocalCoordinator {
         }
     }
 
+    private static func combineGroupEvidence(
+        target: [LiveEvidence],
+        absorbed: [LiveEvidence],
+        current: LiveEvidence?
+    ) -> [LiveEvidence] {
+        var combined: [LiveEvidence] = []
+        var seen = Set<String>()
+        func appendUnique(_ list: ArraySlice<LiveEvidence>) {
+            for ev in list where seen.insert(ev.segmentID).inserted {
+                combined.append(ev)
+            }
+        }
+        if absorbed.isEmpty {
+            appendUnique(target.suffix(current == nil ? 12 : 11))
+        } else {
+            appendUnique(target.suffix(current == nil ? 8 : 7))
+            appendUnique(absorbed.suffix(4))
+        }
+        if let current {
+            combined.removeAll { $0.segmentID == current.segmentID }
+            combined.append(current)
+        }
+        if combined.count > 12 {
+            combined.removeFirst(combined.count - 12)
+        }
+        return combined
+    }
+
     private func handleLiveSegmentResult(meetingID: String, epoch: String, sessionID: String,
                                          source: AudioSourceKind, result: [String: Any]) {
         guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
-              let id = result["request_id"] as? String, let item = inFlightLiveMeta[id],
+              let worker = liveWorkers[source] else { return }
+
+        // Capture one-shot subcluster merge events BEFORE inFlightLiveMeta lookup so mid-flight
+        // acoustic-revision supersession in classifyLiveSegment never loses a worker merge!
+        let trackPrefix = (source == .microphone ? "m" : "s")
+        if let rawGroup = result["group"] as? String, !rawGroup.isEmpty,
+           let mergedRaw = result["merged_from"] as? [String], !mergedRaw.isEmpty {
+            let group = "\(trackPrefix)_\(rawGroup)"
+            var bucket = worker.pendingMergedGroups[group] ?? []
+            for rawOld in mergedRaw where !rawOld.isEmpty {
+                let old = "\(trackPrefix)_\(rawOld)"
+                guard old != group else { continue }
+                bucket.insert(old)
+                if let inherited = worker.pendingMergedGroups.removeValue(forKey: old) {
+                    bucket.formUnion(inherited.subtracting([group]))
+                }
+            }
+            if !bucket.isEmpty {
+                worker.pendingMergedGroups[group] = bucket
+            }
+        }
+
+        guard let id = result["request_id"] as? String, let item = inFlightLiveMeta[id],
               item.sessionID == sessionID, item.meetingID == meetingID, item.epoch == epoch, item.source == source,
               result["segment_id"] as? String == item.segmentID, result["start_ms"] as? Int == item.startMS,
               result["end_ms"] as? Int == item.endMS, result["revision"] as? Int == item.revision,
@@ -1664,10 +2135,14 @@ actor SpeakerLocalCoordinator {
             }
             return
         }
-        liveDeliveries[id] = Task {
+        let priorTail = worker.deliveryTail
+        let task = Task {
+            _ = await priorTail?.value
             defer { liveDeliveries[id] = nil }
             await deliverLiveResult(item, quality: quality, result: result)
         }
+        worker.deliveryTail = task
+        liveDeliveries[id] = task
     }
 
     private func deliverLiveResult(_ item: PendingLiveSegment, quality: String, result: [String: Any]) async {
@@ -1679,39 +2154,104 @@ actor SpeakerLocalCoordinator {
             "quality": quality, "voiced_ms": result["voiced_ms"] as? Int ?? 0,
             "revision": item.revision, "audio_start_ms": item.startMS, "audio_end_ms": item.endMS,
         ]
+        if let elig = result["enroll_eligible"] as? Bool {
+            body["enroll_eligible"] = elig
+        }
         let templateVersion = templateGeneration
         var evidence: (group: String, sample: LiveEvidence)?
-        if quality == "speech", let raw = result["group"] as? String {
+        var sentGroup: String?
+        var pendingOld: [String] = []
+        var didEvaluateCurrentTemplates = false
+
+        if quality == "speech", let raw = result["group"] as? String, !raw.isEmpty {
             let group = (item.source == .microphone ? "m_" : "s_") + raw
+            sentGroup = group
             body["group"] = group
-            if liveSuggestionsAllowed, liveTemplatesComplete, !liveTemplatesCache.isEmpty,
-               let digest = liveMatchSnapshotDigest, let nums = result["embedding"] as? [NSNumber], nums.count == 256 {
+            pendingOld = Array((worker.pendingMergedGroups[group] ?? []).subtracting([group])).sorted()
+            if !pendingOld.isEmpty {
+                body["merged_groups"] = pendingOld
+            }
+
+            var currentSample: LiveEvidence?
+            if liveMatchEnabled, let nums = result["embedding"] as? [NSNumber], nums.count == 256 {
                 let vector = nums.map(\.floatValue)
                 guard vector.allSatisfy(\.isFinite) else { return }
-                evidence = (group, LiveEvidence(segmentID: item.segmentID, vector: vector))
-                // The current observation is provisional until the backend accepts this exact window.
-                let previous = (worker.embeddingsByGroup[group] ?? []).suffix(11).map(\.vector)
-                if let match = SpeakerMatcher.matchLocalEmbedding(queries: previous + [vector],
-                                                                  templatesByProfile: liveTemplatesCache) {
-                    body["suggested_profile_id"] = match.profileID
-                    body["confidence_band"] = match.confidenceBand
-                    body["used_match_snapshot_digest"] = digest
+                let ev = LiveEvidence(segmentID: item.segmentID, vector: vector)
+                currentSample = ev
+                evidence = (group, ev)
+            }
+
+            if liveMatchEnabled && (!liveTemplatesComplete || templateTask != nil) && !pendingOld.isEmpty {
+                worker.needsRescoreGroups.insert(group)
+            }
+
+            if liveMatchEnabled, liveSuggestionsAllowed, liveTemplatesComplete, !liveTemplatesCache.isEmpty,
+               let digest = liveMatchSnapshotDigest {
+                let targetEv = worker.embeddingsByGroup[group] ?? []
+                let absorbedEv = pendingOld.flatMap { worker.embeddingsByGroup[$0] ?? [] }
+                let previewQueries = Self.combineGroupEvidence(
+                    target: targetEv,
+                    absorbed: absorbedEv,
+                    current: currentSample
+                ).map(\.vector)
+
+                if currentSample != nil || ((!pendingOld.isEmpty || worker.needsRescoreGroups.contains(group)) && !previewQueries.isEmpty) {
+                    didEvaluateCurrentTemplates = true
+                    if let match = SpeakerMatcher.matchLocalEmbedding(queries: previewQueries,
+                                                                      templatesByProfile: liveTemplatesCache) {
+                        body["suggested_profile_id"] = match.profileID
+                        body["confidence_band"] = match.confidenceBand
+                        body["used_match_snapshot_digest"] = digest
+                    } else {
+                        body["clear_group_suggestion"] = true
+                        body["used_match_snapshot_digest"] = digest
+                    }
                 }
             }
         }
-        let path = "/internal/live/v2/meetings/\(item.meetingID)/speaker-local/live-segment"
+        guard let encMid = try? Self.encodePathSegment(item.meetingID) else { return }
+        let path = "/internal/live/v2/meetings/\(encMid)/speaker-local/live-segment"
         let response = try? await apiJSON(path, method: "POST", body: body)
-        guard !Task.isCancelled, liveSessionID == item.sessionID,
-              latestRequests[item.segmentID]?.requestID == item.requestID else { return }
+        guard !Task.isCancelled, liveSessionID == item.sessionID else { return }
         guard response?["accepted"] as? Bool == true else {
-            latestRequests[item.segmentID] = nil
+            if latestRequests[item.segmentID]?.requestID == item.requestID {
+                latestRequests[item.segmentID] = nil
+            }
             return
         }
-        if let evidence, liveSuggestionsAllowed, templateGeneration == templateVersion {
-            worker.embeddingsByGroup[evidence.group, default: []].append(evidence.sample)
-            if (worker.embeddingsByGroup[evidence.group]?.count ?? 0) > 12 {
-                worker.embeddingsByGroup[evidence.group]?.removeFirst()
+        if let group = sentGroup {
+            if !pendingOld.isEmpty {
+                worker.pendingMergedGroups[group]?.subtract(pendingOld)
+                if worker.pendingMergedGroups[group]?.isEmpty == true {
+                    worker.pendingMergedGroups.removeValue(forKey: group)
+                }
             }
+            if didEvaluateCurrentTemplates && templateGeneration == templateVersion {
+                worker.needsRescoreGroups.remove(group)
+            }
+            if liveMatchEnabled {
+                let appliedOld = (response?["applied_merged_groups"] as? [String]) ?? []
+                var absorbedEv: [LiveEvidence] = []
+                for old in appliedOld where old != group {
+                    if let removed = worker.embeddingsByGroup.removeValue(forKey: old) {
+                        absorbedEv.append(contentsOf: removed)
+                    }
+                }
+                let latestMatch = (latestRequests[item.segmentID]?.requestID == item.requestID)
+                let newSample = latestMatch ? evidence?.sample : nil
+                if !absorbedEv.isEmpty || newSample != nil {
+                    let curTarget = worker.embeddingsByGroup[group] ?? []
+                    worker.embeddingsByGroup[group] = Self.combineGroupEvidence(
+                        target: curTarget,
+                        absorbed: absorbedEv,
+                        current: newSample
+                    )
+                }
+            }
+        }
+        if let rawAnchors = response?["anchored_groups"] as? [String] {
+            liveAnchoredGroupsBySource[item.source] = rawAnchors
+            pushAnchoredGroupsIfNeeded(worker: worker, rawAnchors: rawAnchors)
         }
         onMeetingUpdated(item.meetingID)
     }
@@ -1760,9 +2300,11 @@ actor SpeakerLocalCoordinator {
         liveTemplatesCache = [:]
         liveTemplatesComplete = false
         liveMatchSnapshotDigest = nil
+        liveMatchEnabled = false
         liveSuggestionsAllowed = false
         liveTemplateFailedDigest = nil
         liveTemplateRetryAfter = nil
+        liveAnchoredGroupsBySource = [:]
         pendingLiveSegments = []
         latestRequests = [:]
         inFlightLiveMeta = [:]
@@ -1774,6 +2316,8 @@ actor SpeakerLocalCoordinator {
         for process in startingWorkers.values where process.isRunning { process.terminate() }
         startingWorkers.removeAll()
         for worker in liveWorkers.values {
+            worker.deliveryTail?.cancel()
+            worker.deliveryTail = nil
             let handle = worker.stdinHandle
             worker.writes.async {
                 try? handle.write(contentsOf: Data("{\"cmd\":\"stop\"}\n".utf8))
@@ -1793,6 +2337,8 @@ actor SpeakerLocalCoordinator {
 
     func shutdown() {
         stopped = true
+        lastReportedVaultHealthKey = nil
+        lastVaultHealthStatus = .ready
         wake()
         stopLiveSession()
         cancelActiveAnalysis()

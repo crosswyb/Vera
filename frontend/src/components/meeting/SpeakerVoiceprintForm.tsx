@@ -76,10 +76,18 @@ export function SpeakerVoiceprintForm({
   const count = group?.segment_count ?? 1
   const selectedProfile = profiles.find(p => p.profile_id === profileId)
   const displayName = existing ? selectedProfile?.display_name ?? '' : name.trim()
+  const normName = (s: string) => s.normalize('NFKC').trim().replace(/\s+/g, ' ').toLowerCase()
+  const duplicateProfile = !retry && !existing && name.trim()
+    ? profiles.find(
+        p =>
+          (p.state === 'paused' || p.active_samples > 0 || p.pending_samples > 0) &&
+          normName(p.display_name) === normName(name),
+      )
+    : undefined
 
   async function save() {
     if (busy || unavailable || !scope.sample.token) return
-    if (!retry && (!consent || !displayName)) return
+    if (!retry && (!consent || !displayName || Boolean(duplicateProfile))) return
     setBusy(true)
     setError('')
     // Freeze the exact selection accepted on this click before waiting for the enrollment request.
@@ -119,7 +127,7 @@ export function SpeakerVoiceprintForm({
   }
 
   return (
-    <div className="space-y-2 text-[12px] text-[var(--body-ink)]">
+    <div className="space-y-1.5 text-[12px] text-[var(--body-ink)]">
       {original.group && group && <GroupChangeNotice original={original.group} current={group} />}
       {(sampleUpdated || audioUpdated) && (
         <div role="status" className="space-y-1 text-[var(--warning)]">
@@ -134,13 +142,13 @@ export function SpeakerVoiceprintForm({
       {retry ? (
         <p>仅重试将{group ? `本组（${count} 句）` : '这一句'}标注为「{retry.name}」，不会重复登记声纹。</p>
       ) : (
-        <fieldset disabled={busy} className="space-y-2 min-w-0">
+        <fieldset disabled={busy} className="space-y-1.5 min-w-0">
           {group && samples.length > 1 && (
-            <label className="flex items-center gap-2">
+            <label className="flex items-center gap-2 min-w-0">
               <span className="shrink-0">选择采样原话</span>
               <select
                 aria-label="选择采样原话"
-                className="mac-select !h-[30px] text-[12px] min-w-0 flex-1"
+                className="mac-select !h-[30px] !pr-8 truncate text-[12px] min-w-0 flex-1"
                 value={sample.id}
                 onChange={e => {
                   const chosen = samples.find(item => item.id === e.target.value)
@@ -148,24 +156,28 @@ export function SpeakerVoiceprintForm({
                   setError('')
                 }}
               >
-                {samples.map(item => (
-                  <option key={item.id} value={item.id}>
-                    {item.segment && excerptSource(item.segment)} · {(item.voicedMs / 1000).toFixed(1)} 秒 · {item.segment?.text.slice(0, 36)}
-                  </option>
-                ))}
+                {samples.map(item => {
+                  const rawText = item.segment?.text ?? ''
+                  const snippet = rawText.length > 20 ? `${rawText.slice(0, 20)}…` : rawText
+                  return (
+                    <option key={item.id} value={item.id}>
+                      {item.segment && excerptSource(item.segment)} · {(item.voicedMs / 1000).toFixed(1)} 秒 · {snippet}
+                    </option>
+                  )
+                })}
               </select>
             </label>
           )}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="inline-flex gap-2">
-              <label className="inline-flex items-center gap-1">
-                <input type="radio" name={modeName} checked={!existing} onChange={() => setExisting(false)} />
-                {group ? '新建档案' : '新建声纹档案'}
+            <div className="inline-flex gap-3">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                <input type="radio" className="mac-radio" name={modeName} checked={!existing} onChange={() => setExisting(false)} />
+                <span>{group ? '新建档案' : '新建声纹档案'}</span>
               </label>
               {(profiles.length > 0 || existing) && (
-                <label className="inline-flex items-center gap-1">
-                  <input type="radio" name={modeName} checked={existing} onChange={() => setExisting(true)} />
-                  补充到已有档案
+                <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input type="radio" className="mac-radio" name={modeName} checked={existing} onChange={() => setExisting(true)} />
+                  <span>补充到已有档案</span>
                 </label>
               )}
             </div>
@@ -203,6 +215,26 @@ export function SpeakerVoiceprintForm({
               {[30, 90, 180, 365].map(days => <option key={days} value={days}>{days} 天后过期</option>)}
             </select>
           </div>
+          {duplicateProfile && (
+            <div
+              role="status"
+              data-testid="speaker-duplicate-profile-warning"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--warning-line)] bg-[var(--warning-bg)]/60 px-2.5 py-1.5 text-[11.5px] text-[var(--warning)]"
+            >
+              <span>已存在同名声纹档案「{duplicateProfile.display_name}」，新建重复档案会导致匹配冲突。</span>
+              <button
+                type="button"
+                onClick={() => {
+                  setExisting(true)
+                  setProfileId(duplicateProfile.profile_id)
+                  setError('')
+                }}
+                className="mac-btn-secondary !h-[24px] !px-2 text-[11.5px]"
+              >
+                改为补充到该档案
+              </button>
+            </div>
+          )}
           <label className="flex items-start gap-2 cursor-pointer leading-relaxed">
             <input type="checkbox" className="mac-checkbox mt-0.5 shrink-0" checked={consent}
               disabled={Boolean(unavailable)} onChange={e => setConsent(e.target.checked)} />
@@ -222,7 +254,7 @@ export function SpeakerVoiceprintForm({
         <button type="button" disabled={busy} onClick={() => onClose()} className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]">
           {retry ? '稍后处理' : '取消'}
         </button>
-        <button type="button" disabled={busy || Boolean(unavailable) || (!retry && (!consent || !displayName))}
+        <button type="button" disabled={busy || Boolean(unavailable) || (!retry && (!consent || !displayName || Boolean(duplicateProfile)))}
           onClick={() => void save()} className="mac-btn-primary !h-[28px] !px-3 text-[12px]">
           {busy ? '提交中…' : retry
             ? changed ? `按最新 ${count} 句重试标注` : '重试标注本场'

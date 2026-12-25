@@ -207,12 +207,16 @@ struct SpeakerMatcher {
         state.leaseEnd > .now && state.grantEnd > Date()
     }
 
-    private func normalized(_ vector: [Float], dimension: Int) -> [Double]? {
+    private static func normalizeVector(_ vector: [Float], dimension: Int = 256) -> [Double]? {
         guard vector.count == dimension, vector.allSatisfy({ $0.isFinite }) else { return nil }
         let values = vector.map(Double.init)
         let norm = sqrt(values.reduce(0) { $0 + $1 * $1 })
-        guard norm.isFinite && norm > 0 else { return nil }
+        guard norm.isFinite && norm > 1e-8 else { return nil }
         return values.map { $0 / norm }
+    }
+
+    private func normalized(_ vector: [Float], dimension: Int) -> [Double]? {
+        Self.normalizeVector(vector, dimension: dimension)
     }
 
     private func median(_ values: [Double]) -> Double {
@@ -336,6 +340,7 @@ struct SpeakerMatcher {
 
     static let localSuggestionFloor: Double = 0.62
     static let localSuggestionMargin: Double = 0.08
+    static let templateCollisionThreshold: Double = 0.60
 
     static func matchLocalEmbedding(
         queries: [[Float]],
@@ -343,18 +348,38 @@ struct SpeakerMatcher {
         rejectedProfileIDs: Set<String> = []
     ) -> LocalSuggestionMatch? {
         guard !queries.isEmpty, !templatesByProfile.isEmpty else { return nil }
-        let normQueries = queries.compactMap { vec -> [Double]? in
-            guard vec.count == 256, vec.allSatisfy(\.isFinite) else { return nil }
-            let vals = vec.map(Double.init)
-            let norm = sqrt(vals.reduce(0.0) { $0 + $1 * $1 })
-            guard norm.isFinite && norm > 1e-8 else { return nil }
-            return vals.map { $0 / norm }
-        }
+        let normQueries = queries.compactMap { Self.normalizeVector($0, dimension: 256) }
         guard !normQueries.isEmpty else { return nil }
 
-        // Average normalized query vectors for multi-turn stability, then re-normalize.
+        // When >= 4 utterance embeddings are accumulated for a group, anchor outlier detection on the
+        // medoid query (maximizing non-negative pairwise cosine support) rather than the arithmetic mean
+        // (since dot(A, normalize(A + B)) = 0.707 >= 0.45 even when A and B are orthogonal!).
+        var activeQueries = normQueries
+        if normQueries.count >= 4 {
+            var bestMedoidIdx = 0
+            var bestSupport = -1.0
+            for i in 0..<normQueries.count {
+                var support = 0.0
+                for j in 0..<normQueries.count {
+                    let dot = zip(normQueries[i], normQueries[j]).reduce(0.0) { $0 + $1.0 * $1.1 }
+                    if dot > 0 { support += dot }
+                }
+                if support > bestSupport {
+                    bestSupport = support
+                    bestMedoidIdx = i
+                }
+            }
+            let medoid = normQueries[bestMedoidIdx]
+            let inliers = normQueries.filter { q in
+                zip(medoid, q).reduce(0.0) { $0 + $1.0 * $1.1 } >= 0.45
+            }
+            guard inliers.count * 4 >= normQueries.count * 3 else { return nil }
+            activeQueries = inliers
+        }
+
+        // Average normalized inlier query vectors for multi-turn stability, then re-normalize.
         var avg = [Double](repeating: 0.0, count: 256)
-        for q in normQueries {
+        for q in activeQueries {
             for i in 0..<256 { avg[i] += q[i] }
         }
         let avgNorm = sqrt(avg.reduce(0.0) { $0 + $1 * $1 })
@@ -365,18 +390,15 @@ struct SpeakerMatcher {
         for (pid, vectors) in templatesByProfile {
             var scores: [Double] = []
             for raw in vectors {
-                guard raw.count == 256, raw.allSatisfy(\.isFinite) else { continue }
-                let vals = raw.map(Double.init)
-                let norm = sqrt(vals.reduce(0.0) { $0 + $1 * $1 })
-                guard norm.isFinite && norm > 1e-8 else { continue }
-                let dot = zip(query, vals).reduce(0.0) { $0 + $1.0 * ($1.1 / norm) }
+                guard let normVec = Self.normalizeVector(raw, dimension: 256) else { continue }
+                let dot = zip(query, normVec).reduce(0.0) { $0 + $1.0 * $1.1 }
                 if dot.isFinite { scores.append(dot) }
             }
             guard let bestTemplateScore = scores.max() else { continue }
             ranked.append((pid, bestTemplateScore))
         }
         guard !ranked.isEmpty else { return nil }
-        ranked.sort { $0.score > $1.score }
+        ranked.sort { $0.score != $1.score ? $0.score > $1.score : $0.profileID < $1.profileID }
         let best = ranked[0]
         guard best.score >= localSuggestionFloor else { return nil }
         let margin: Double
@@ -389,5 +411,72 @@ struct SpeakerMatcher {
         guard !rejectedProfileIDs.contains(best.profileID) else { return nil }
         let band = (best.score >= 0.74 && margin >= 0.14) ? "high" : "medium"
         return LocalSuggestionMatch(profileID: best.profileID, score: best.score, margin: margin, confidenceBand: band)
+    }
+
+    static func findConflictingProfile(
+        candidate: [Float],
+        targetProfileID: String,
+        templatesByProfile: [String: [[Float]]],
+        threshold: Double = templateCollisionThreshold
+    ) -> String? {
+        guard let cand = Self.normalizeVector(candidate, dimension: 256) else { return nil }
+        var bestPID: String?
+        var bestScore = -2.0
+        for (pid, vectors) in templatesByProfile where pid != targetProfileID {
+            var maxDot = -2.0
+            for raw in vectors {
+                guard let vec = Self.normalizeVector(raw, dimension: 256) else { continue }
+                let dot = zip(cand, vec).reduce(0.0) { $0 + $1.0 * $1.1 }
+                if dot.isFinite && dot > maxDot {
+                    maxDot = dot
+                }
+            }
+            guard maxDot >= threshold else { continue }
+            if maxDot > bestScore || (maxDot == bestScore && (bestPID == nil || pid < bestPID!)) {
+                bestScore = maxDot
+                bestPID = pid
+            }
+        }
+        return bestPID
+    }
+
+    static func detectTemplateCollisions(
+        templatesByProfile: [String: [[Float]]],
+        threshold: Double = templateCollisionThreshold
+    ) -> [[String]] {
+        let sortedPIDs = templatesByProfile.keys.sorted()
+        guard sortedPIDs.count >= 2 else { return [] }
+        var normByPID: [String: [[Double]]] = [:]
+        for pid in sortedPIDs {
+            let valid = (templatesByProfile[pid] ?? []).compactMap { Self.normalizeVector($0, dimension: 256) }
+            if !valid.isEmpty {
+                normByPID[pid] = valid
+            }
+        }
+        let activePIDs = sortedPIDs.filter { normByPID[$0] != nil }
+        guard activePIDs.count >= 2 else { return [] }
+        var collisions: [[String]] = []
+        for i in 0..<(activePIDs.count - 1) {
+            let pidA = activePIDs[i]
+            guard let vecsA = normByPID[pidA] else { continue }
+            for j in (i + 1)..<activePIDs.count {
+                let pidB = activePIDs[j]
+                guard let vecsB = normByPID[pidB] else { continue }
+                var collided = false
+                outer: for a in vecsA {
+                    for b in vecsB {
+                        let dot = zip(a, b).reduce(0.0) { $0 + $1.0 * $1.1 }
+                        if dot.isFinite && dot >= threshold {
+                            collided = true
+                            break outer
+                        }
+                    }
+                }
+                if collided {
+                    collisions.append([pidA, pidB])
+                }
+            }
+        }
+        return collisions
     }
 }

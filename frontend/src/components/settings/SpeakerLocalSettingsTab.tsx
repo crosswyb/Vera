@@ -6,6 +6,7 @@ import {
   Download,
   ExternalLink,
   FolderInput,
+  Info,
   Pause,
   Pencil,
   Play,
@@ -69,6 +70,7 @@ export function SpeakerLocalSettingsTab({
 }: SpeakerLocalSettingsTabProps) {
   const [cfg, setCfg] = useState<SpeakerLocalSettings | null>(null)
   const [profiles, setProfiles] = useState<SpeakerLocalProfile[]>([])
+  const [vaultWarning, setVaultWarning] = useState('')
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
@@ -100,6 +102,7 @@ export function SpeakerLocalSettingsTab({
       if (!aliveRef.current) return
       setCfg(settingsRes)
       setProfiles(profilesRes.profiles ?? [])
+      setVaultWarning(profilesRes.vault_warning ?? '')
     } catch (err) {
       if (!aliveRef.current) return
       if (!quiet) {
@@ -130,6 +133,30 @@ export function SpeakerLocalSettingsTab({
     return () => window.clearInterval(timer)
   }, [hasPendingVaultWork, loadAll])
 
+  // Subscribe strictly to global wildcard (`meetingId === ''` / undefined) dirty notifications
+  // with a 300ms debounce so live ASR per-meeting events never trigger `/profiles` write transactions.
+  useEffect(() => {
+    let debounceTimer: number | null = null
+    const onDirty = (evt: Event) => {
+      const detail = (evt as CustomEvent<{ meetingId?: string } | undefined>).detail
+      if (detail?.meetingId) return
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer)
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null
+        void loadAll(true)
+      }, 300)
+    }
+    window.addEventListener('zsjh-meeting-dirty', onDirty as EventListener)
+    return () => {
+      window.removeEventListener('zsjh-meeting-dirty', onDirty as EventListener)
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer)
+      }
+    }
+  }, [loadAll])
+
   const updateSettings = async (patch: Partial<SpeakerLocalSettings>) => {
     if (!cfg || saving) return
     setSaving(true)
@@ -159,6 +186,7 @@ export function SpeakerLocalSettingsTab({
       if (nativeAvailable) {
         postNative({ action: 'wakeSpeakerLocal' })
       }
+      await loadAll(true)
     } catch (err) {
       if (!aliveRef.current) return
       setError(err instanceof Error ? err.message : '保存设置失败')
@@ -584,6 +612,17 @@ export function SpeakerLocalSettingsTab({
             <span>刷新</span>
           </button>
         </div>
+
+        {cfg?.enabled && Boolean(vaultWarning) && (
+          <div
+            role="status"
+            data-testid="settings-speaker-vault-warning"
+            className="px-5 py-2.5 border-b border-[var(--warning-line)] bg-[var(--warning-bg)]/60 flex items-start gap-2 text-[12px] text-[var(--warning)]"
+          >
+            <Info className="w-4 h-4 shrink-0 mt-0.5" strokeWidth={1.7} />
+            <span className="leading-relaxed">{vaultWarning}</span>
+          </div>
+        )}
 
         {loading ? (
           <div className="px-5 py-8 text-center text-[13px] text-[var(--muted)]">

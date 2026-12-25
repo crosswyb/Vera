@@ -854,6 +854,7 @@ export interface SpeakerLocalProfile {
 
 export interface SpeakerLocalProfilesResponse {
   profiles: SpeakerLocalProfile[]
+  vault_warning?: string | null
 }
 
 export interface SpeakerLocalGroup {
@@ -927,6 +928,7 @@ export interface SpeakerLocalMeetingView {
   can_undo: boolean
   active_profile_count: number
   suggestions_stale?: boolean
+  vault_warning?: string | null
 }
 
 export interface SpeakerLocalNamedExportResponse {

@@ -904,6 +904,25 @@ export function SpeakerLocalBar({
           <span>声纹库已更新，重新分析可刷新建议</span>
         </p>
       )}
+      {view.enabled && view.match_enabled && Boolean(view.vault_warning) && (
+        <div
+          role="status"
+          data-testid="speaker-vault-warning"
+          className="mx-5 mb-1.5 flex flex-wrap items-center justify-between gap-2 rounded-[8px] border border-[var(--warning-line)] bg-[var(--warning-bg)]/60 px-2.5 py-1.5 text-[11.5px] text-[var(--warning)]"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0 flex-1">
+            <Info className="w-3.5 h-3.5 shrink-0" strokeWidth={1.7} />
+            <span className="leading-snug">{view.vault_warning}</span>
+          </span>
+          <button
+            type="button"
+            onClick={onOpenSpeakerSettings}
+            className="mac-btn-secondary !h-[24px] !px-2 text-[11.5px] shrink-0"
+          >
+            前往设置
+          </button>
+        </div>
+      )}
       {analysisState === 'failed' && view.analysis?.error && (
         <p role="alert" className="px-5 pb-1.5 text-[12px] text-[var(--danger)]">
           发言人分析未能完成。{speakerError(view.analysis.error, '请核对本机录音后重试。')}

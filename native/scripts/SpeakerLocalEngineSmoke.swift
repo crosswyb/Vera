@@ -88,6 +88,39 @@ struct SpeakerLocalEngineSmoke {
             "best-template runner-up within margin must stay anonymous"
         )
 
+        // >= 4 query outlier trimming (1-of-5 outlier trimmed -> matches A; 2-of-4 bimodal < 75% inliers -> nil).
+        let trimmedHit = SpeakerMatcher.matchLocalEmbedding(
+            queries: [unitA, unitA, unitA, unitA, vec256(-1, 0)],
+            templatesByProfile: templates
+        )
+        precondition(trimmedHit?.profileID == "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1-of-5 outlier turn must be trimmed cleanly")
+        let bimodalVeto = SpeakerMatcher.matchLocalEmbedding(
+            queries: [unitA, unitA, unitB, unitB],
+            templatesByProfile: ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [unitA]]
+        )
+        precondition(bimodalVeto == nil, "2-of-4 bimodal group queries (<75% inliers) must abstain")
+
+        // Enrollment collision & existing template collision detection (>= 0.60, lexicographical tie-break).
+        let collidingGallery: [String: [[Float]]] = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": [unitA],
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": [vec256(0.65, 0.759934)],
+            "cccccccccccccccccccccccccccccccc": [vec256(0.65, -0.759934)],
+        ]
+        let conflictHit = SpeakerMatcher.findConflictingProfile(
+            candidate: unitA,
+            targetProfileID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            templatesByProfile: collidingGallery
+        )
+        precondition(conflictHit == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "expected lexicographical tie-break to b..b, got \(String(describing: conflictHit))")
+        let detectedPairs = SpeakerMatcher.detectTemplateCollisions(templatesByProfile: collidingGallery)
+        precondition(
+            detectedPairs == [
+                ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"],
+                ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "cccccccccccccccccccccccccccccccc"],
+            ],
+            "unexpected collision pairs: \(detectedPairs)"
+        )
+
         // Verify scratch cleanup entrypoint links cleanly and is a safe no-op when empty.
         SpeakerPinnedCoreML.cleanupAllIsolatedScratchDirectories()
 

@@ -233,6 +233,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var outboxWakePending = false
     private var lastMeetingDirtyPushAt: ContinuousClock.Instant?
     private var meetingDirtyFlushTask: Task<Void, Never>?
+    private var pendingDirtyMeetingID: String?
     private var replayTask: Task<Void, Never>?
     private var captureFinish: String?
     private var captureFinishMeetingId: String?
@@ -2887,16 +2888,24 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         let now = ContinuousClock.now
         let minInterval: Duration = .milliseconds(75)
         if let last = lastMeetingDirtyPushAt, now < last.advanced(by: minInterval) {
+            if pendingDirtyMeetingID == nil {
+                pendingDirtyMeetingID = meeting
+            } else if meeting.isEmpty || pendingDirtyMeetingID != meeting {
+                pendingDirtyMeetingID = ""
+            }
             guard meetingDirtyFlushTask == nil else { return }
             let wait = now.duration(to: last.advanced(by: minInterval))
             meetingDirtyFlushTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: wait)
                 guard let self else { return }
                 self.meetingDirtyFlushTask = nil
-                self.emitWorkbenchMeetingDirty(meeting)
+                let target = self.pendingDirtyMeetingID ?? meeting
+                self.pendingDirtyMeetingID = nil
+                self.emitWorkbenchMeetingDirty(target)
             }
             return
         }
+        pendingDirtyMeetingID = nil
         emitWorkbenchMeetingDirty(meeting)
     }
 

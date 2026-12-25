@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import re
 import secrets
 import time
 import unicodedata
@@ -61,6 +62,10 @@ def _clean_display_name(raw: str | None) -> str:
     if not text or len(text) > 40 or any(unicodedata.category(c).startswith("C") for c in text):
         raise ValueError("称呼需为 1–40 个有效字符")
     return text
+
+
+def _normalize_profile_name(raw: str | None) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", raw or "")).strip().casefold()
 
 
 def _all_by_project(db, kind: str, project_id: str) -> list[tuple[str, dict]]:
@@ -303,6 +308,7 @@ class NativeSampleReceipt(Contract):
     model_generation: str | None = Field(default=None, pattern=UUID_RE)
     voiced_ms: int | None = Field(default=None, ge=0, le=600_000)
     error: str | None = Field(default=None, max_length=300)
+    conflict_profile_id: str | None = Field(default=None, pattern=OPAQUE_ID)
 
 
 class NativeAnalyzedSegment(Contract):
@@ -312,6 +318,34 @@ class NativeAnalyzedSegment(Contract):
     quality: Literal["speech", "overlap", "unresolved"]
     group: str | None = Field(default=None, pattern=GROUP_ID)
     voiced_ms: int = Field(default=0, ge=0, le=7_200_000)
+    enroll_eligible: bool | None = None
+
+
+class NativeVaultHealthReport(Contract):
+    vault_cohort_digest: str = Field(pattern=OPAQUE_ID)
+    status: Literal["ready", "vault_missing", "key_unavailable", "sample_unreadable"]
+    unsigned_standard_workspace: bool = False
+    colliding_profiles: list[list[str]] = Field(default_factory=list, max_length=512)
+
+    @model_validator(mode="after")
+    def validate_pairs(self):
+        cleaned: list[list[str]] = []
+        seen: set[tuple[str, str]] = set()
+        for pair in self.colliding_profiles:
+            if (
+                not isinstance(pair, list)
+                or len(pair) != 2
+                or not all(isinstance(x, str) and len(x) == 32 and all(c in "0123456789abcdef" for c in x) for x in pair)
+                or pair[0] == pair[1]
+            ):
+                raise ValueError("colliding_profiles 必须为两个不同 32 位小写十六进制档案编号对")
+            ordered = (pair[0], pair[1]) if pair[0] < pair[1] else (pair[1], pair[0])
+            if ordered not in seen:
+                seen.add(ordered)
+                cleaned.append([ordered[0], ordered[1]])
+        cleaned.sort()
+        self.colliding_profiles = cleaned
+        return self
 
 
 class NativeGroupSuggestion(Contract):
@@ -352,6 +386,9 @@ class NativeLiveSegment(Contract):
     quality: Literal["speech", "overlap", "unresolved"]
     group: str | None = Field(default=None, pattern=GROUP_ID)
     voiced_ms: int = Field(default=0, ge=0, le=7_200_000)
+    enroll_eligible: bool | None = None
+    merged_groups: list[str] = Field(default_factory=list, max_length=64)
+    clear_group_suggestion: bool = False
     suggested_profile_id: str | None = Field(default=None, pattern=OPAQUE_ID)
     confidence_band: Literal["high", "medium"] | None = None
     used_match_snapshot_digest: str | None = Field(default=None, max_length=128)
@@ -362,6 +399,7 @@ class SpeakerLocalService:
         self.wb = wb
         self.now = now
         self._verified_imports: dict[tuple[str, str], list[int]] = {}
+        self._vault_health: dict[tuple[str, str], dict] = {}
 
     def _owner_member(self, db, actor: dict) -> dict:
         member = _get(db, "member", actor["id"])
@@ -435,6 +473,7 @@ class SpeakerLocalService:
 
             project_id = owner["project_id"]
             if not change.enabled:
+                self._vault_health.pop((project_id, owner["id"]), None)
                 # Turning off global switch stops all in-flight analysis/live sessions and cleans up
                 # waiting_vault samples via cleanup_pending, while leaving already-active encrypted
                 # samples untouched per their retention policy until forgotten/expired.
@@ -509,13 +548,19 @@ class SpeakerLocalService:
     def _meeting(self, db, project_id: str, mid: str) -> dict:
         meeting = _get(db, "wb_meeting", mid)
         require(
-            meeting
-            and meeting.get("project_id") == project_id
-            and meeting.get("state") in {"active", "ended"}
-            and meeting.get("mode") != "demo",
+            meeting and meeting.get("project_id") == project_id and meeting.get("mode") != "demo",
             "找不到可处理的会议",
             404,
         )
+        if meeting.get("state") in {"deleting", "delete_failed"}:
+            require(
+                False,
+                "会议正在删除或删除未完成，请在会议列表重试删除",
+                409,
+                code="meeting_deletion_fenced",
+                deletion_state=meeting["state"],
+            )
+        require(meeting.get("state") in {"active", "ended"}, "找不到可处理的会议", 404)
         return meeting
 
     @staticmethod
@@ -1063,7 +1108,7 @@ class SpeakerLocalService:
     ) -> bool:
         if not chosen:
             return False
-        if info and info.get("quality") == "overlap":
+        if info and (info.get("quality") == "overlap" or info.get("enroll_eligible") is False):
             return False
         if chosen.get("source") == "merged":
             # Merged audio mixes microphone + system. Unless LS-EEND already confirmed non-overlap
@@ -1164,6 +1209,262 @@ class SpeakerLocalService:
             "profiles": sorted([[pid, rows] for pid, rows in by_profile.items()]),
         }
         return _sha256_json(payload)[:32], samples
+
+    def _compute_vault_cohort_digest(
+        self,
+        db,
+        project_id: str,
+        owner_id: str,
+        settings: dict,
+    ) -> tuple[str | None, list[dict]]:
+        if not settings.get("enabled"):
+            return None, []
+        samples = self._active_samples_wire(db, project_id, owner_id)
+        if not samples:
+            return None, []
+        by_profile: dict[str, list[list]] = {}
+        for item in samples:
+            by_profile.setdefault(item["profile_id"], []).append([
+                item["sample_id"],
+                item["physical_version"],
+                item["model_generation"],
+            ])
+        payload = {
+            "model_generation": DEFAULT_MODEL_GENERATION,
+            "match_auth_generation": int(settings.get("match_auth_generation", 1)),
+            "profiles": sorted([[pid, rows] for pid, rows in by_profile.items()]),
+        }
+        return _sha256_json(payload)[:32], samples
+
+    def record_vault_health(self, actor: dict, req: NativeVaultHealthReport) -> dict:
+        with self.wb.store.read_transaction() as db:
+            agent = self._agent_member(db, actor)
+            owner = self._project_owner(db, agent["project_id"])
+            require(owner is not None, UNAVAILABLE, 404)
+            project_id = agent["project_id"]
+            owner_id = owner["id"]
+        self._vault_health[(project_id, owner_id)] = {
+            "vault_cohort_digest": req.vault_cohort_digest,
+            "status": req.status,
+            "unsigned_standard_workspace": bool(req.unsigned_standard_workspace),
+            "colliding_profiles": req.colliding_profiles,
+        }
+        return {"ok": True}
+
+    def _resolve_vault_warning(
+        self,
+        project_id: str,
+        owner_id: str,
+        settings: dict,
+        v_digest: str | None,
+        profiles_by_id: dict[str, dict],
+        active_sample_pids: set[str],
+        *,
+        for_meeting: bool,
+    ) -> str | None:
+        if not settings.get("enabled"):
+            return None
+        if for_meeting and not settings.get("live_suggestions_enabled", True):
+            return None
+        if not active_sample_pids:
+            return None
+
+        health = self._vault_health.get((project_id, owner_id))
+        if v_digest and health and health.get("vault_cohort_digest") == v_digest:
+            status = health.get("status")
+            if status == "vault_missing":
+                return "本机加密声纹库目录缺失（仅存在档案记录），声纹建议已暂停；请在「设置 → 发言人识别」移除失效样本并重新登记。"
+            if status == "key_unavailable":
+                if health.get("unsigned_standard_workspace"):
+                    return "当前为未签名开发测试包，无法读取正式钥匙串声纹库；实时声纹建议已暂停。"
+                return "本机钥匙串声纹密钥暂不可读（可能处于锁定或未授权状态），声纹建议已暂停；解锁钥匙串后将自动恢复。"
+            if status == "sample_unreadable":
+                return "部分已存声纹加密样本缺失或校验未通过，为防止误匹配已暂停声纹建议；请在「设置 → 发言人识别」移除异常样本后重录。"
+            if status == "ready":
+                raw_pairs = health.get("colliding_profiles") or []
+                ranked_pairs: list[tuple[tuple[float, str], tuple[float, str], str, str]] = []
+                for pair in raw_pairs:
+                    if len(pair) != 2:
+                        continue
+                    p_a, p_b = profiles_by_id.get(pair[0]), profiles_by_id.get(pair[1])
+                    if (
+                        not p_a or not p_b
+                        or p_a.get("state") != "active" or p_b.get("state") != "active"
+                        or pair[0] not in active_sample_pids or pair[1] not in active_sample_pids
+                    ):
+                        continue
+                    k_a = (float(p_a.get("created_at") or 0.0), pair[0])
+                    k_b = (float(p_b.get("created_at") or 0.0), pair[1])
+                    if k_a <= k_b:
+                        ranked_pairs.append((k_a, k_b, p_a["display_name"], p_b["display_name"]))
+                    else:
+                        ranked_pairs.append((k_b, k_a, p_b["display_name"], p_a["display_name"]))
+                if ranked_pairs:
+                    ranked_pairs.sort(key=lambda item: (item[0], item[1]))
+                    pairs_str = "、".join(f"「{a}」与「{b}」" for _, _, a, b in ranked_pairs[:3])
+                    if len(ranked_pairs) > 3:
+                        pairs_str += "等"
+                    return f"检测到声纹档案{pairs_str}的已存样本高度重合，可能导致实时识别因歧义自动隐去；建议在「设置 → 发言人识别」移除混入他人声音的样本。"
+
+        # Precedence 3: Legacy duplicate active profile names (evaluated even before native health arrives).
+        active_ordered = sorted(
+            (
+                (pid, prof)
+                for pid, prof in profiles_by_id.items()
+                if prof.get("state") == "active" and pid in active_sample_pids
+            ),
+            key=lambda kv: (float(kv[1].get("created_at") or 0.0), kv[0]),
+        )
+        seen_norm: dict[str, str] = {}
+        dup_names: list[str] = []
+        dup_norms: set[str] = set()
+        for _, prof in active_ordered:
+            norm = _normalize_profile_name(prof.get("display_name"))
+            if not norm:
+                continue
+            if norm in seen_norm:
+                if norm not in dup_norms:
+                    dup_norms.add(norm)
+                    dup_names.append(seen_norm[norm])
+            else:
+                seen_norm[norm] = prof["display_name"]
+        if dup_names:
+            names_str = "、".join(f"「{n}」" for n in dup_names[:3]) + ("等" if len(dup_names) > 3 else "")
+            return f"检测到重复同名的有效声纹档案（{names_str}），可能导致实时识别因歧义自动隐去；建议在「设置 → 发言人识别」合并或移除重复档案。"
+        return None
+
+    @classmethod
+    def _anchored_live_groups(
+        cls,
+        mstate: dict,
+        settings: dict,
+        live_gen: int,
+        track_prefix: str,
+    ) -> set[str]:
+        ns_prefix = f"L{live_gen}_{track_prefix}_"
+        anchored: set[str] = set()
+        named_pids: set[str] = set()
+        raw_segs = mstate.get("segments") or {}
+        cur_overrides = mstate.get("segment_overrides") or {}
+
+        def _collect_from_layer(
+            g_labels: dict,
+            l_groups: dict,
+            s_overrides: dict,
+            c_segs: dict,
+            l_segs: dict,
+        ) -> None:
+            for gid, lbl in g_labels.items():
+                if isinstance(gid, str) and gid.startswith(ns_prefix):
+                    anchored.add(gid)
+                pid = (lbl or {}).get("profile_id")
+                if isinstance(pid, str) and pid:
+                    named_pids.add(pid)
+            for gid, lbl in l_groups.items():
+                if isinstance(gid, str) and gid.startswith(ns_prefix):
+                    anchored.add(gid)
+                pid = (lbl or {}).get("profile_id")
+                if isinstance(pid, str) and pid:
+                    named_pids.add(pid)
+            for ov in s_overrides.values():
+                ov_d = ov or {}
+                mg = ov_d.get("manual_group")
+                if isinstance(mg, str) and mg.startswith(ns_prefix):
+                    anchored.add(mg)
+                if not ov_d.get("cleared"):
+                    pid = ov_d.get("profile_id")
+                    if isinstance(pid, str) and pid:
+                        named_pids.add(pid)
+            for entry in c_segs.values():
+                pid = (entry or {}).get("profile_id")
+                if isinstance(pid, str) and pid:
+                    named_pids.add(pid)
+            for entry in l_segs.values():
+                pid = (entry or {}).get("profile_id")
+                if isinstance(pid, str) and pid:
+                    named_pids.add(pid)
+            touched_sids = set(c_segs.keys()) | set(s_overrides.keys()) | set(l_segs.keys())
+            for sid in touched_sids:
+                # Include BOTH manual_group and underlying segments[sid].group (no `or` short-circuit!)
+                # so Undo of manual merge_groups preserves the underlying live group without merging it away.
+                mg = (s_overrides.get(sid) or {}).get("manual_group")
+                if isinstance(mg, str) and mg.startswith(ns_prefix):
+                    anchored.add(mg)
+                ug = (raw_segs.get(sid) or {}).get("group")
+                if isinstance(ug, str) and ug.startswith(ns_prefix):
+                    anchored.add(ug)
+
+        _collect_from_layer(
+            mstate.get("group_labels") or {},
+            mstate.get("legacy_review_groups") or {},
+            cur_overrides,
+            mstate.get("confirmed_segments") or {},
+            mstate.get("legacy_review_segments") or {},
+        )
+        rejection_layers = [mstate.get("rejection_records") or ()]
+        if _can_undo(settings, mstate):
+            for snap in mstate.get("history") or ():
+                # Strictly exclude unconfirmed snapshot["group_suggestions"]; only anchor rejection_records
+                # when they target an active named profile in this meeting (G5).
+                _collect_from_layer(
+                    snap.get("group_labels") or {},
+                    snap.get("legacy_review_groups") or {},
+                    snap.get("segment_overrides") or {},
+                    snap.get("confirmed_segments") or {},
+                    snap.get("legacy_review_segments") or {},
+                )
+                rejection_layers.append(snap.get("rejection_records") or ())
+
+        if named_pids:
+            relevant_recs = [
+                rec
+                for layer in rejection_layers
+                for rec in (layer or ())
+                if isinstance(rec, dict) and rec.get("profile_id") in named_pids
+            ]
+            if relevant_recs:
+                rej_sids: set[str] = set()
+                rej_spans: list[dict] = []
+                for rec in relevant_recs:
+                    rej_sids.update(s for s in (rec.get("segment_ids") or ()) if isinstance(s, str))
+                    rej_spans.extend(sp for sp in (rec.get("spans") or ()) if isinstance(sp, dict))
+                for sid, info in raw_segs.items():
+                    if not isinstance(info, dict):
+                        continue
+                    matched = sid in rej_sids
+                    if not matched and rej_spans:
+                        basis = info.get("basis")
+                        if isinstance(basis, list) and len(basis) == 4:
+                            seg_span = {"epoch": basis[0], "source": basis[1], "start_ms": basis[2], "end_ms": basis[3]}
+                        elif isinstance(info.get("audio_start_ms"), int) and isinstance(info.get("audio_end_ms"), int):
+                            seg_span = {
+                                "epoch": info.get("capture_epoch") or info.get("epoch") or "",
+                                "source": info.get("original_source") or info.get("source") or "",
+                                "start_ms": info["audio_start_ms"],
+                                "end_ms": info["audio_end_ms"],
+                            }
+                        else:
+                            seg_span = None
+                        if seg_span is not None and any(cls._spans_overlap(seg_span, rs) for rs in rej_spans):
+                            matched = True
+                    if matched:
+                        ug = info.get("group")
+                        if isinstance(ug, str) and ug.startswith(ns_prefix):
+                            anchored.add(ug)
+                        mg = (cur_overrides.get(sid) or {}).get("manual_group")
+                        if isinstance(mg, str) and mg.startswith(ns_prefix):
+                            anchored.add(mg)
+
+        return anchored
+
+    @classmethod
+    def _anchored_raw_by_source(cls, mstate: dict, settings: dict, live_gen: int) -> dict[str, list[str]]:
+        out: dict[str, list[str]] = {}
+        for source, track_prefix in (("microphone", "m"), ("system", "s")):
+            ns_prefix = f"L{live_gen}_{track_prefix}_"
+            anchored = cls._anchored_live_groups(mstate, settings, live_gen, track_prefix)
+            out[source] = sorted(gid[len(ns_prefix):] for gid in anchored if gid.startswith(ns_prefix))
+        return out
 
     def _meeting_segments(self, db, meeting: dict) -> list[dict]:
         """Authoritative multi-epoch ordering matching live/meeting_archive.final_segments."""
@@ -1340,7 +1641,20 @@ class SpeakerLocalService:
                     "next_expiry": min(expiries) if expiries else None,
                     "samples": visible_samples,
                 })
-            return {"profiles": out}
+            settings = self._settings_in(db)
+            v_digest, v_samples = self._compute_vault_cohort_digest(db, owner["project_id"], owner["id"], settings)
+            profiles_by_id = dict(profiles)
+            active_sample_pids = {item["profile_id"] for item in v_samples}
+            vault_warning = self._resolve_vault_warning(
+                owner["project_id"],
+                owner["id"],
+                settings,
+                v_digest,
+                profiles_by_id,
+                active_sample_pids,
+                for_meeting=False,
+            )
+            return {"profiles": out, "vault_warning": vault_warning}
 
     def enroll_profile(self, actor: dict, req: ProfileEnrollRequest) -> dict:
         """Pure voiceprint enrollment: creates/updates profile and queues waiting_vault sample ONLY.
@@ -1349,9 +1663,11 @@ class SpeakerLocalService:
         self._prepare_import(actor, req.meeting_id)
         with self.wb.store.transaction() as db:
             owner = self._owner_member(db, actor)
+            project_id = owner["project_id"]
+            self._sweep_expired_samples(db, project_id)
             settings = self._settings_in(db)
             require(settings["enabled"], "请先在「设置 → 发言人识别」开启本机发言人识别", 409)
-            meeting = self._meeting(db, owner["project_id"], req.meeting_id)
+            meeting = self._meeting(db, project_id, req.meeting_id)
             mstate = self._meeting_state_in(db, meeting, owner["id"], settings)
             _require_enabled(settings, mstate)
             all_segs = self._meeting_segments(db, meeting)
@@ -1371,7 +1687,11 @@ class SpeakerLocalService:
             start_ms = seg["audio_start_ms"]
             end_ms = min(seg["audio_end_ms"], start_ms + 10_000)
             now = self.now()
-            project_id = owner["project_id"]
+
+            existing_samples = [
+                s for _, s in _all_by_project(db, SAMPLE_KIND, project_id)
+                if s.get("owner_id") == owner["id"]
+            ]
 
             if req.profile_id:
                 pid = req.profile_id
@@ -1388,26 +1708,53 @@ class SpeakerLocalService:
                 require(not req.display_name or req.display_name == profile["display_name"],
                         "档案称呼已变化，请重新核对后登记", 409, code="speaker_state_conflict")
             else:
-                active_profiles = [
-                    p for _, p in _all_by_project(db, PROFILE_KIND, project_id)
+                active_profiles_with_ids = [
+                    (cand_pid, p) for cand_pid, p in _all_by_project(db, PROFILE_KIND, project_id)
                     if p.get("owner_id") == owner["id"] and p.get("state") != "forgotten"
                 ]
-                require(len(active_profiles) < MAX_PROFILES, f"本机声纹档案最多支持 {MAX_PROFILES} 位发言人", 409)
-                pid = secrets.token_hex(16)
-                profile = {
-                    "project_id": project_id,
-                    "owner_id": owner["id"],
-                    "display_name": req.display_name,
-                    "state": "active",
-                    "version": 1,
-                    "created_at": now,
-                    "updated_at": now,
-                }
+                norm_req = _normalize_profile_name(req.display_name)
+                same_name_matches = [
+                    (cand_pid, p) for cand_pid, p in active_profiles_with_ids
+                    if _normalize_profile_name(p.get("display_name")) == norm_req
+                ]
+                reusable_shell: tuple[str, dict] | None = None
+                for cand_pid, p in sorted(same_name_matches, key=lambda kv: (float(kv[1].get("created_at") or 0.0), kv[0])):
+                    live_cnt = sum(
+                        1 for s in existing_samples
+                        if s.get("profile_id") == cand_pid and s.get("state") in {"waiting_vault", "active"}
+                    )
+                    if p.get("state") == "paused" or live_cnt > 0:
+                        require(
+                            False,
+                            f"已存在同名声纹档案「{p['display_name']}」，请选择「补充到已有档案」或使用区分称呼",
+                            409,
+                            code="speaker_duplicate_profile_name",
+                        )
+                    if reusable_shell is None and p.get("state") == "active":
+                        reusable_shell = (cand_pid, p)
 
-            existing_samples = [
-                s for _, s in _all_by_project(db, SAMPLE_KIND, project_id)
-                if s.get("owner_id") == owner["id"]
-            ]
+                if reusable_shell is not None:
+                    pid, shell_prof = reusable_shell
+                    profile = dict(shell_prof)
+                    profile["display_name"] = req.display_name
+                    profile["version"] = int(profile.get("version", 1)) + 1
+                    profile["updated_at"] = now
+                else:
+                    require(
+                        len(active_profiles_with_ids) < MAX_PROFILES,
+                        f"本机声纹档案最多支持 {MAX_PROFILES} 位发言人",
+                        409,
+                    )
+                    pid = secrets.token_hex(16)
+                    profile = {
+                        "project_id": project_id,
+                        "owner_id": owner["id"],
+                        "display_name": req.display_name,
+                        "state": "active",
+                        "version": 1,
+                        "created_at": now,
+                        "updated_at": now,
+                    }
             profile_live = [
                 s for s in existing_samples
                 if s.get("profile_id") == pid and s.get("state") in {"waiting_vault", "active"}
@@ -1478,6 +1825,20 @@ class SpeakerLocalService:
             now = self.now()
             bump_auth = False
             if req.action == "rename":
+                norm_target = _normalize_profile_name(req.display_name)
+                for other_pid, other_p in _all_by_project(db, PROFILE_KIND, owner["project_id"]):
+                    if (
+                        other_pid != pid
+                        and other_p.get("owner_id") == owner["id"]
+                        and other_p.get("state") != "forgotten"
+                        and _normalize_profile_name(other_p.get("display_name")) == norm_target
+                    ):
+                        require(
+                            False,
+                            f"已存在同名声纹档案「{other_p['display_name']}」，请使用区分称呼",
+                            409,
+                            code="speaker_duplicate_profile_name",
+                        )
                 profile["display_name"] = req.display_name
             elif req.action == "pause":
                 if profile["state"] != "paused":
@@ -1770,19 +2131,30 @@ class SpeakerLocalService:
                 lgrp = legacy_groups.get(gid)
                 vsugg = valid_sugg_by_group.get(gid)
                 if glbl and glbl.get("display_name"):
-                    # Strict V1.2 L91: utterance was NOT in confirmed_segments -> tentative_group, never confirmed!
+                    # Strict V1.2 L91 & G5: utterance was NOT in confirmed_segments -> tentative_group, never confirmed;
+                    # never auto-project a profile identity onto a span the user explicitly rejected for that profile.
                     name, pid, _ = _resolve_name(glbl)
-                    entry = {
-                        "quality": quality,
-                        "group": gid,
-                        "group_number": group_index.get(gid),
-                        "state": "tentative_group",
-                        "tentative_display_name": name,
-                        "tentative_profile_id": pid,
-                        "voiced_ms": voiced_ms,
-                        "can_enroll": can_enroll,
-                    }
-                    group_tentative_counts[gid] += 1
+                    if pid and pid in self._rejected_profiles_for_members(mstate, [sid], segs_by_id):
+                        entry = {
+                            "quality": quality,
+                            "group": gid,
+                            "group_number": group_index.get(gid),
+                            "state": "anonymous",
+                            "voiced_ms": voiced_ms,
+                            "can_enroll": can_enroll,
+                        }
+                    else:
+                        entry = {
+                            "quality": quality,
+                            "group": gid,
+                            "group_number": group_index.get(gid),
+                            "state": "tentative_group",
+                            "tentative_display_name": name,
+                            "tentative_profile_id": pid,
+                            "voiced_ms": voiced_ms,
+                            "can_enroll": can_enroll,
+                        }
+                        group_tentative_counts[gid] += 1
                 elif lgrp and lgrp.get("display_name"):
                     name, pid, _ = _resolve_name(lgrp)
                     entry = {
@@ -1965,6 +2337,23 @@ class SpeakerLocalService:
             else None
         )
 
+        v_digest, v_samples = self._compute_vault_cohort_digest(
+            db, owner["project_id"], owner["id"], settings
+        )
+        vault_warning = (
+            self._resolve_vault_warning(
+                owner["project_id"],
+                owner["id"],
+                settings,
+                v_digest,
+                profiles_by_id,
+                {item["profile_id"] for item in v_samples},
+                for_meeting=True,
+            )
+            if enabled and mstate.get("match_enabled", True)
+            else None
+        )
+
         history_required, consent_token = self._analysis_scope(meeting, mstate, settings, all_segs)
         return {
             "schema_version": SCHEMA_VERSION,
@@ -1982,6 +2371,7 @@ class SpeakerLocalService:
             "can_undo": _can_undo(settings, mstate),
             "active_profile_count": len(eligible_profile_ids),
             "suggestions_stale": has_stale_raw_sugg,
+            "vault_warning": vault_warning,
         }
 
     def meeting_view(self, actor: dict, mid: str) -> dict:
@@ -2466,23 +2856,32 @@ class SpeakerLocalService:
                         active_analysis_job_id = job["job_id"]
                         active_claim_token = job.get("claim_token")
                     session = mstate.get("active_live_session") or {}
-                    if session and self._valid_session(mstate, settings, session.get("capture_epoch")):
+                    valid_sess = self._valid_session(mstate, settings, session.get("capture_epoch")) if session else None
+                    if valid_sess:
                         mdigest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, mstate)
+                        live_gen_val = int(valid_sess.get("live_gen") or mstate.get("live_gen") or 1)
                         active_live_sessions[mid] = {
                             "session_id": mstate["active_live_session"].get("session_id"),
                             "match_enabled": bool(settings["live_suggestions_enabled"] and mstate.get("match_enabled", True)),
                             "match_snapshot_digest": mdigest,
+                            "anchored_groups": self._anchored_raw_by_source(mstate, settings, live_gen_val),
                         }
 
             if not needs_write:
                 global_digest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, None)
-                return {
+                v_digest, v_samples = self._compute_vault_cohort_digest(db, project_id, owner["id"], settings)
+                cached_health = self._vault_health.get((project_id, owner["id"])) or {}
+                cached_v_digest = cached_health.get("vault_cohort_digest")
+                cached_status = cached_health.get("status")
+                payload_out = {
                     "project_id": project_id,
                     "owner_id": owner["id"],
                     "feature_enabled": settings["enabled"],
                     "live_suggestions_enabled": settings["live_suggestions_enabled"],
                     "match_auth_generation": settings["match_auth_generation"],
                     "match_snapshot_digest": global_digest,
+                    "vault_cohort_digest": v_digest,
+                    "reported_vault_cohort_digest": cached_v_digest,
                     "active_analysis_job_id": active_analysis_job_id,
                     "active_claim_token": active_claim_token,
                     "active_live_sessions": active_live_sessions,
@@ -2490,6 +2889,9 @@ class SpeakerLocalService:
                     "enrollments": enrollments[:10],
                     "analyses": analyses[:5],
                 }
+                if v_digest is not None and (bool(enrollments) or v_digest != cached_v_digest or cached_status != "ready"):
+                    payload_out["active_samples"] = v_samples
+                return payload_out
 
         with self.wb.store.transaction() as db:
             agent = self._agent_member(db, actor)
@@ -2567,22 +2969,31 @@ class SpeakerLocalService:
                         active_analysis_job_id = job["job_id"]
                         active_claim_token = job.get("claim_token")
                     session = mstate.get("active_live_session") or {}
-                    if session and self._valid_session(mstate, settings, session.get("capture_epoch")):
+                    valid_sess = self._valid_session(mstate, settings, session.get("capture_epoch")) if session else None
+                    if valid_sess:
                         mdigest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, mstate)
+                        live_gen_val = int(valid_sess.get("live_gen") or mstate.get("live_gen") or 1)
                         active_live_sessions[mid] = {
                             "session_id": mstate["active_live_session"].get("session_id"),
                             "match_enabled": bool(settings["live_suggestions_enabled"] and mstate.get("match_enabled", True)),
                             "match_snapshot_digest": mdigest,
+                            "anchored_groups": self._anchored_raw_by_source(mstate, settings, live_gen_val),
                         }
 
             global_digest, _ = self._compute_match_snapshot_digest(db, project_id, owner["id"], settings, None)
-            return {
+            v_digest, v_samples = self._compute_vault_cohort_digest(db, project_id, owner["id"], settings)
+            cached_health = self._vault_health.get((project_id, owner["id"])) or {}
+            cached_v_digest = cached_health.get("vault_cohort_digest")
+            cached_status = cached_health.get("status")
+            payload_out = {
                 "project_id": project_id,
                 "owner_id": owner["id"],
                 "feature_enabled": settings["enabled"],
                 "live_suggestions_enabled": settings["live_suggestions_enabled"],
                 "match_auth_generation": settings["match_auth_generation"],
                 "match_snapshot_digest": global_digest,
+                "vault_cohort_digest": v_digest,
+                "reported_vault_cohort_digest": cached_v_digest,
                 "active_analysis_job_id": active_analysis_job_id,
                 "active_claim_token": active_claim_token,
                 "active_live_sessions": active_live_sessions,
@@ -2590,6 +3001,9 @@ class SpeakerLocalService:
                 "enrollments": enrollments[:10],
                 "analyses": analyses[:5],
             }
+            if v_digest is not None and (bool(enrollments) or v_digest != cached_v_digest or cached_status != "ready"):
+                payload_out["active_samples"] = v_samples
+            return payload_out
 
     def heartbeat_analysis(self, actor: dict, job_id: str, req: NativeAnalyzeHeartbeat) -> dict:
         with self.wb.store.transaction() as db:
@@ -2665,7 +3079,22 @@ class SpeakerLocalService:
             elif req.outcome == "failed":
                 require(sample.get("state") == "waiting_vault", "样本状态不符", 409)
                 sample["state"] = "failed"
-                sample["error"] = req.error or "声纹提取失败"
+                err_msg = req.error or "声纹提取失败"
+                if req.conflict_profile_id:
+                    other = _get(db, PROFILE_KIND, req.conflict_profile_id)
+                    if (
+                        other
+                        and other.get("project_id") == agent["project_id"]
+                        and other.get("owner_id") == sample.get("owner_id")
+                        and other.get("state") != "forgotten"
+                    ):
+                        err_msg = (
+                            f"该片段声纹与已存档案「{other['display_name']}」高度重合，继续保存会导致实时识别因歧义隐去；"
+                            "请改用「补充到已有档案」或重选单人独立原话。"
+                        )
+                    else:
+                        err_msg = "该片段声纹与另一已存声纹档案高度重合，请核对档案列表后重试。"
+                sample["error"] = err_msg
                 sample["version"] = req.sample_version + 1
             if sample["state"] != "cleanup_pending":
                 self.wb.store._put(db, SAMPLE_KIND, sid, sample)
@@ -2744,6 +3173,9 @@ class SpeakerLocalService:
             match_digest, active_samples = self._compute_match_snapshot_digest(
                 db, agent["project_id"], owner["id"], settings, target_state
             )
+            v_digest, _ = self._compute_vault_cohort_digest(
+                db, agent["project_id"], owner["id"], settings
+            )
             effective_match_enabled = bool(
                 settings["live_suggestions_enabled"] and target_state.get("match_enabled", True) and match_digest is not None
             )
@@ -2775,6 +3207,7 @@ class SpeakerLocalService:
                 "meeting_id": target_mid,
                 "match_enabled": effective_match_enabled,
                 "match_snapshot_digest": match_digest,
+                "vault_cohort_digest": v_digest,
                 "timeout_seconds": timeout_hint_s,
                 "lease_seconds": int(RUNNING_LEASE_SECONDS),
                 "tracks": tracks_wire,
@@ -2922,6 +3355,7 @@ class SpeakerLocalService:
                     "basis": exp["basis"],
                     "acoustic_revision": exp["acoustic_revision"],
                     "audio_identity": exp["audio_identity"],
+                    **({"enroll_eligible": row.enroll_eligible} if row.enroll_eligible is not None else {}),
                 }
 
             target_state["segments"] = merged_seg_map
@@ -3185,9 +3619,13 @@ class SpeakerLocalService:
             match_digest, active_samples = self._compute_match_snapshot_digest(
                 db, agent["project_id"], owner["id"], settings, mstate
             )
+            v_digest, _ = self._compute_vault_cohort_digest(
+                db, agent["project_id"], owner["id"], settings
+            )
             effective_match = bool(
                 settings["live_suggestions_enabled"] and mstate.get("match_enabled", True) and match_digest is not None
             )
+            live_gen_int = int(live_gen or mstate.get("live_gen") or 1)
             return {
                 "enabled": True,
                 "project_id": agent["project_id"],
@@ -3196,6 +3634,8 @@ class SpeakerLocalService:
                 "live_gen": live_gen,
                 "match_enabled": effective_match,
                 "match_snapshot_digest": match_digest,
+                "vault_cohort_digest": v_digest,
+                "anchored_groups": self._anchored_raw_by_source(mstate, settings, live_gen_int),
                 "active_samples": active_samples if effective_match else [],
             }
 
@@ -3285,6 +3725,66 @@ class SpeakerLocalService:
                         clean_raw = clean_raw[2:]
                     ns_group = f"L{live_gen}_{track_prefix}_{clean_raw}"
 
+            def _pop_group_suggestion_everywhere(gid_to_pop: str) -> None:
+                mstate["group_suggestions"].pop(gid_to_pop, None)
+                for snap in mstate.get("history") or ():
+                    snap_suggs = snap.get("group_suggestions")
+                    if isinstance(snap_suggs, dict):
+                        snap_suggs.pop(gid_to_pop, None)
+
+            ns_prefix = f"L{live_gen}_{track_prefix}_"
+            anchored_set = self._anchored_live_groups(mstate, settings, live_gen, track_prefix)
+            applied_merged_groups: list[str] = []
+            skipped_anchored_merge = False
+            if ns_group and req.merged_groups:
+                seen_old: set[str] = set()
+                for raw_item in req.merged_groups:
+                    if not isinstance(raw_item, str) or not re.match(GROUP_ID, raw_item):
+                        skipped_anchored_merge = True
+                        continue
+                    if raw_item.startswith("L"):
+                        if not raw_item.startswith(ns_prefix):
+                            skipped_anchored_merge = True
+                            continue
+                        raw_old = raw_item[len(ns_prefix):]
+                        ns_old = raw_item
+                    elif raw_item.startswith(("m_", "s_")):
+                        if not raw_item.startswith(f"{track_prefix}_"):
+                            skipped_anchored_merge = True
+                            continue
+                        raw_old = raw_item[2:]
+                        ns_old = f"{ns_prefix}{raw_old}"
+                    else:
+                        raw_old = raw_item
+                        ns_old = f"{ns_prefix}{raw_old}"
+                    if not raw_old or ns_old == ns_group or ns_old in seen_old:
+                        continue
+                    seen_old.add(ns_old)
+                    if ns_old in anchored_set:
+                        skipped_anchored_merge = True
+                        continue
+                    old_members = [
+                        sid for sid, info in mstate["segments"].items()
+                        if info.get("group") == ns_old
+                    ]
+                    if any(mstate["segments"][sid].get("live_session_id") != req.live_session_id for sid in old_members):
+                        skipped_anchored_merge = True
+                        continue
+                    if not old_members:
+                        # Evaporated 0-member revision group: safe no-op without tainting skipped_anchored_merge!
+                        applied_merged_groups.append(f"{track_prefix}_{raw_old}")
+                        continue
+                    target_label_pid = ((mstate.get("group_labels") or {}).get(ns_group) or {}).get("profile_id")
+                    if target_label_pid and target_label_pid in self._rejected_profiles_for_members(
+                        mstate, old_members, segs_by_id
+                    ):
+                        skipped_anchored_merge = True
+                        continue
+                    for sid in old_members:
+                        mstate["segments"][sid]["group"] = ns_group
+                    _pop_group_suggestion_everywhere(ns_old)
+                    applied_merged_groups.append(f"{track_prefix}_{raw_old}")
+
             # Note: NEVER write confirmed_segments here (V1.2 L91 preview-only confirmation law)!
             mstate["segments"][req.segment_id] = {
                 "quality": req.quality,
@@ -3297,37 +3797,63 @@ class SpeakerLocalService:
                 "revision": req.revision,
                 "audio_start_ms": wb_seg.get("audio_start_ms"),
                 "audio_end_ms": wb_seg.get("audio_end_ms"),
+                **({"enroll_eligible": req.enroll_eligible} if req.enroll_eligible is not None else {}),
             }
 
-            # Suggestion digest & span-rejection gating: mismatch strips suggestion only, preserving anonymous group (G4).
-            if ns_group and req.suggested_profile_id:
-                current_digest, active_samples = self._compute_match_snapshot_digest(
-                    db, agent["project_id"], owner["id"], settings, mstate
-                )
-                eligible_pids = {s["profile_id"] for s in active_samples}
-                digest_ok = bool(
-                    current_digest is not None
-                    and req.used_match_snapshot_digest
-                    and hmac.compare_digest(current_digest, req.used_match_snapshot_digest)
-                    and req.suggested_profile_id in eligible_pids
-                )
-                if digest_ok and ns_group not in (mstate.get("group_labels") or {}):
-                    group_members = [
+            # Suggestion digest, bimodal withdrawal & span-rejection gating: mismatch strips suggestion only (G4 / G5).
+            if ns_group:
+                if not skipped_anchored_merge and (req.suggested_profile_id or req.clear_group_suggestion):
+                    current_digest, active_samples = self._compute_match_snapshot_digest(
+                        db, agent["project_id"], owner["id"], settings, mstate
+                    )
+                    eligible_pids = {s["profile_id"] for s in active_samples}
+                    digest_matches = bool(
+                        current_digest is not None
+                        and req.used_match_snapshot_digest
+                        and hmac.compare_digest(current_digest, req.used_match_snapshot_digest)
+                    )
+                    if req.suggested_profile_id:
+                        if (
+                            digest_matches
+                            and req.suggested_profile_id in eligible_pids
+                            and ns_group not in (mstate.get("group_labels") or {})
+                        ):
+                            group_members = [
+                                sid for sid, info in mstate["segments"].items()
+                                if (mstate["segment_overrides"].get(sid, {}).get("manual_group") or info.get("group")) == ns_group
+                            ]
+                            rej_pids = self._rejected_profiles_for_members(mstate, group_members, segs_by_id)
+                            if req.suggested_profile_id not in rej_pids:
+                                mstate["group_suggestions"][ns_group] = {
+                                    "profile_id": req.suggested_profile_id,
+                                    "confidence_band": req.confidence_band or "medium",
+                                    "match_snapshot_digest": current_digest,
+                                }
+                    elif req.clear_group_suggestion and digest_matches and ns_group not in (mstate.get("group_labels") or {}):
+                        _pop_group_suggestion_everywhere(ns_group)
+
+                # Always re-verify existing suggestion on ns_group against G5 rejections across combined members!
+                existing_sugg = (mstate.get("group_suggestions") or {}).get(ns_group)
+                if existing_sugg:
+                    combined_members = [
                         sid for sid, info in mstate["segments"].items()
                         if (mstate["segment_overrides"].get(sid, {}).get("manual_group") or info.get("group")) == ns_group
                     ]
-                    rej_pids = self._rejected_profiles_for_members(mstate, group_members, segs_by_id)
-                    if req.suggested_profile_id not in rej_pids:
-                        mstate["group_suggestions"][ns_group] = {
-                            "profile_id": req.suggested_profile_id,
-                            "confidence_band": req.confidence_band or "medium",
-                            "match_snapshot_digest": current_digest,
-                        }
+                    rej_pids = self._rejected_profiles_for_members(mstate, combined_members, segs_by_id)
+                    if existing_sugg.get("profile_id") in rej_pids:
+                        _pop_group_suggestion_everywhere(ns_group)
 
             self._prune_groups(mstate)
+            anchored_after = self._anchored_live_groups(mstate, settings, live_gen, track_prefix)
+            anchored_raw = sorted(gid[len(ns_prefix):] for gid in anchored_after if gid.startswith(ns_prefix))
             mstate["version"] = int(mstate.get("version", 0)) + 1
             self.wb.store._put(db, MEETING_KIND, mid, mstate)
-            return {"accepted": True, "group": ns_group}
+            return {
+                "accepted": True,
+                "group": ns_group,
+                "applied_merged_groups": applied_merged_groups,
+                "anchored_groups": anchored_raw,
+            }
 
 
 def register_speaker_local(app, wb, body):
@@ -3406,6 +3932,10 @@ def register_speaker_local(app, wb, body):
         hb_job = request.args.get("heartbeat_job_id")
         hb_tok = request.args.get("claim_token")
         return reply(service.pending_jobs(native(), heartbeat_job_id=hb_job, heartbeat_claim_token=hb_tok))
+
+    @app.post("/internal/live/v2/speaker-local/vault-health")
+    def speaker_local_internal_vault_health():
+        return reply(service.record_vault_health(native(), body(NativeVaultHealthReport)))
 
     @app.get("/internal/live/v2/speaker-local/samples/<sid>/status")
     def speaker_local_internal_sample_status(sid):

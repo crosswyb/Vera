@@ -333,10 +333,142 @@ private func decimate16kTo8k(_ samples16k: [Float]) -> [Float] {
     return out
 }
 
-private func activeVoicedMS(_ samples16k: ArraySlice<Float>) -> Int {
+private struct MaskWindowSummary {
+    let activeSteps: Int
+    let overlapSteps: Int
+    let singleSpeakerSteps: Int
+    let overlapFraction: Double
+    let dominantSlot: Int? // 0..<10
+    let dominantSlotSteps: Int
+    let dominantSlotShare: Double
+    let windowMasks: [UInt16]
+
+    static let empty = MaskWindowSummary(
+        activeSteps: 0,
+        overlapSteps: 0,
+        singleSpeakerSteps: 0,
+        overlapFraction: 0.0,
+        dominantSlot: nil,
+        dominantSlotSteps: 0,
+        dominantSlotShare: 1.0,
+        windowMasks: []
+    )
+}
+
+private func summarizeMaskWindow(smoothedMasks: [UInt16], loStep: Int, hiStep: Int) -> MaskWindowSummary {
+    guard hiStep > loStep else { return .empty }
+    var windowMasks: [UInt16] = []
+    windowMasks.reserveCapacity(hiStep - loStep)
+    var activeSteps = 0
+    var overlapSteps = 0
+    var slotCounts: [Int: Int] = [:]
+    for step in loStep..<hiStep {
+        let mask: UInt16 = (step >= 0 && step < smoothedMasks.count) ? smoothedMasks[step] : 0
+        windowMasks.append(mask)
+        let pop = mask.nonzeroBitCount
+        if pop == 0 { continue }
+        activeSteps += 1
+        if pop >= 2 {
+            overlapSteps += 1
+        } else {
+            let slot = mask.trailingZeroBitCount // 0-based (0..<10)
+            slotCounts[slot, default: 0] += 1
+        }
+    }
+    let singleSteps = activeSteps - overlapSteps
+    let overlapFrac = activeSteps > 0 ? Double(overlapSteps) / Double(activeSteps) : 0.0
+    let best = slotCounts.max { a, b in
+        a.value != b.value ? a.value < b.value : a.key > b.key
+    }
+    let domSlot = best?.key
+    let domSteps = best?.value ?? 0
+    let domShare = singleSteps > 0 ? Double(domSteps) / Double(singleSteps) : 1.0
+    return MaskWindowSummary(
+        activeSteps: activeSteps,
+        overlapSteps: overlapSteps,
+        singleSpeakerSteps: singleSteps,
+        overlapFraction: overlapFrac,
+        dominantSlot: domSlot,
+        dominantSlotSteps: domSteps,
+        dominantSlotShare: domShare,
+        windowMasks: windowMasks
+    )
+}
+
+private func computeSliceRMS(_ samples: ArraySlice<Float>) -> Double {
+    guard !samples.isEmpty else { return 0.0 }
+    var energy = 0.0
+    for x in samples {
+        let d = Double(x)
+        energy += d * d
+    }
+    let rms = sqrt(energy / Double(samples.count))
+    return rms.isFinite ? rms : 0.0
+}
+
+private func computeLockedSpeechThreshold(
+    _ samples16k: ArraySlice<Float>,
+    ambientNoiseRMS: Double?
+) -> (speechRMS: Double, rawVoicedMS: Int, frameRMS: [Double], isFlatEnvelope: Bool) {
+    guard !samples16k.isEmpty else { return (0.0090, 0, [], true) }
+    let base = samples16k.startIndex
+    let count = samples16k.count
+    let frameCount = (count + 159) / 160
+    var frameRMS = [Double](repeating: 0.0, count: frameCount)
+    var frameLengths = [Int](repeating: 0, count: frameCount)
+    var nonZeroRMS: [Double] = []
+    nonZeroRMS.reserveCapacity(frameCount)
+
+    var pos = 0
+    var fIdx = 0
+    while pos < count {
+        let end = min(pos + 160, count)
+        var energy = 0.0
+        for idx in (base + pos)..<(base + end) {
+            let v = Double(samples16k[idx])
+            energy += v * v
+        }
+        let len = end - pos
+        let rms = sqrt(energy / Double(len))
+        let safeRMS = rms.isFinite ? rms : 0.0
+        frameRMS[fIdx] = safeRMS
+        frameLengths[fIdx] = len
+        if safeRMS > 0.0 {
+            nonZeroRMS.append(safeRMS)
+        }
+        pos = end
+        fIdx += 1
+    }
+
+    let windowP15: Double
+    let windowP85: Double
+    if nonZeroRMS.isEmpty {
+        windowP15 = 0.0
+        windowP85 = 0.0
+    } else {
+        let sorted = nonZeroRMS.sorted()
+        let p15Idx = Int(Double(sorted.count - 1) * 0.15)
+        let p85Idx = Int(Double(sorted.count - 1) * 0.85)
+        windowP15 = sorted[p15Idx]
+        windowP85 = sorted[p85Idx]
+    }
+    let isFlatEnvelope = nonZeroRMS.isEmpty || windowP85 < max(windowP15, 0.00001) * 1.45
+    let effective = ambientNoiseRMS.map { min(windowP15, $0) } ?? windowP15
+    let noiseRMS = min(0.0040, max(0.00015, effective))
+    let speechRMS = max(0.0016, min(0.0090, noiseRMS * 3.0))
+
+    var voicedSamples = 0
+    for i in 0..<frameCount where frameRMS[i] >= speechRMS {
+        voicedSamples += frameLengths[i]
+    }
+    return (speechRMS, voicedSamples * 1000 / 16_000, frameRMS, isFlatEnvelope)
+}
+
+private func voicedDurationMS(_ samples16k: ArraySlice<Float>, speechRMS: Double) -> Int {
     guard !samples16k.isEmpty else { return 0 }
     let base = samples16k.startIndex
     let count = samples16k.count
+    let thresh2 = speechRMS * speechRMS
     var voicedFrames = 0
     var pos = 0
     while pos < count {
@@ -347,12 +479,159 @@ private func activeVoicedMS(_ samples16k: ArraySlice<Float>) -> Int {
             energy += v * v
         }
         let rms2 = energy / Double(end - pos)
-        if rms2.isFinite && rms2 >= 0.000081 { // rms >= 0.009
+        if rms2.isFinite && rms2 >= thresh2 {
             voicedFrames += (end - pos)
         }
         pos = end
     }
     return voicedFrames * 1000 / 16_000
+}
+
+private func selectAndTaperDominantSteps(
+    samples16k: ArraySlice<Float>,
+    summary: MaskWindowSummary,
+    speechRMS: Double,
+    frameRMS: [Double]
+) -> [Float] {
+    let totalSamples = samples16k.count
+    guard totalSamples > 0 else { return [] }
+    let base = samples16k.startIndex
+    let stepCount = min(summary.windowMasks.count, (totalSamples + 1599) / 1600)
+    guard stepCount > 0 else { return [] }
+
+    let domMask: UInt16 = summary.dominantSlot.map { UInt16(1) << UInt16($0) } ?? 0
+    let strictDomMode = summary.dominantSlotSteps >= 12 && domMask != 0
+
+    var selectedSteps: [Int] = []
+    selectedSteps.reserveCapacity(stepCount)
+    for s in 0..<stepCount {
+        let mask = summary.windowMasks[s]
+        let maskAllowed: Bool
+        let minVoicedSubframes: Int
+        if strictDomMode {
+            maskAllowed = (mask == domMask)
+            minVoicedSubframes = 2
+        } else {
+            guard summary.overlapFraction < 0.35 else { continue }
+            maskAllowed = (mask == 0 || (domMask != 0 && mask == domMask))
+            minVoicedSubframes = 3
+        }
+        guard maskAllowed else { continue }
+        let fLo = s * 10
+        let fHi = min(frameRMS.count, fLo + 10)
+        guard fHi > fLo else { continue }
+        var voicedSub = 0
+        for f in fLo..<fHi where frameRMS[f] >= speechRMS {
+            voicedSub += 1
+        }
+        if voicedSub >= minVoicedSubframes {
+            selectedSteps.append(s)
+        }
+    }
+    guard !selectedSteps.isEmpty else { return [] }
+
+    let taperLen = 40 // 2.5 ms @ 16 kHz, zero samples dropped
+    var out: [Float] = []
+    out.reserveCapacity(selectedSteps.count * 1600)
+    var runIdx = 0
+    var hasPriorRun = false
+    while runIdx < selectedSteps.count {
+        let runStartStep = selectedSteps[runIdx]
+        var runEndStep = runStartStep
+        while runIdx + 1 < selectedSteps.count && selectedSteps[runIdx + 1] == runEndStep + 1 {
+            runIdx += 1
+            runEndStep = selectedSteps[runIdx]
+        }
+        let sampleLo = runStartStep * 1600
+        let sampleHi = min(totalSamples, (runEndStep + 1) * 1600)
+        if sampleHi > sampleLo {
+            var runSamples = Array(samples16k[(base + sampleLo)..<(base + sampleHi)])
+            if hasPriorRun && out.count >= taperLen && runSamples.count >= taperLen {
+                let leftBase = out.count - taperLen
+                for i in 0..<taperLen {
+                    let phase = Double.pi * Double(i + 1) / Double(taperLen + 1)
+                    let fadeOut = Float(0.5 * (1.0 + cos(phase)))
+                    let fadeIn = Float(0.5 * (1.0 - cos(phase)))
+                    out[leftBase + i] *= fadeOut
+                    runSamples[i] *= fadeIn
+                }
+            }
+            out.append(contentsOf: runSamples)
+            hasPriorRun = true
+        }
+        runIdx += 1
+    }
+    return out
+}
+
+private func compactDominantSpeech(
+    samples16k: ArraySlice<Float>,
+    summary: MaskWindowSummary,
+    ambientNoiseRMS: Double?
+) -> (samples: [Float], voicedMS: Int, enrollEligible: Bool, rejectedMultiSpeaker: Bool) {
+    if (summary.singleSpeakerSteps >= 12 && summary.dominantSlotShare < 0.60) ||
+       (summary.singleSpeakerSteps >= 6 && summary.dominantSlotSteps < 12 && summary.dominantSlotShare < 0.60) {
+        return ([], 0, false, true)
+    }
+    let (lockedSpeechRMS, rawVoicedMS, frameRMS, isFlatEnvelope) = computeLockedSpeechThreshold(samples16k, ambientNoiseRMS: ambientNoiseRMS)
+    if summary.activeSteps == 0 && isFlatEnvelope {
+        return ([], 0, false, false)
+    }
+    var out = selectAndTaperDominantSteps(
+        samples16k: samples16k,
+        summary: summary,
+        speechRMS: lockedSpeechRMS,
+        frameRMS: frameRMS
+    )
+    var compactedVoiced = voicedDurationMS(out[...], speechRMS: lockedSpeechRMS)
+
+    // Short (< 2.5 s) clean non-overlap raw fallback when step selection leaves < 1.5 s.
+    if samples16k.count < 40_000 &&
+       summary.overlapSteps == 0 &&
+       (summary.singleSpeakerSteps == 0 || summary.dominantSlotShare >= 0.75) &&
+       out.count < 24_000 &&
+       rawVoicedMS >= 1_500 {
+        out = Array(samples16k)
+        compactedVoiced = rawVoicedMS
+    }
+
+    // Permanent .vsc enrollment eligibility requires positive LS-EEND single-speaker proof
+    // across BOTH the full window and its first 10 seconds (matching enroll_profile's 10s cap).
+    var enrollEligible = false
+    if summary.overlapFraction < 0.25 &&
+       summary.singleSpeakerSteps >= 10 &&
+       summary.dominantSlotShare >= 0.75,
+       let fullDomSlot = summary.dominantSlot {
+        let prefixSteps = min(summary.windowMasks.count, 100)
+        let prefixSummary = summarizeMaskWindow(smoothedMasks: summary.windowMasks, loStep: 0, hiStep: prefixSteps)
+        if prefixSummary.overlapFraction < 0.25 &&
+           prefixSummary.singleSpeakerSteps >= 10 &&
+           prefixSummary.dominantSlot == fullDomSlot &&
+           prefixSummary.dominantSlotShare >= 0.75 {
+            let prefixCount: Int
+            let prefixVoiced: Int
+            if samples16k.count <= 160_000 {
+                prefixCount = out.count
+                prefixVoiced = compactedVoiced
+            } else {
+                let prefixSlice = samples16k.prefix(160_000)
+                let (pSpeechRMS, _, pFrameRMS, _) = computeLockedSpeechThreshold(prefixSlice, ambientNoiseRMS: ambientNoiseRMS)
+                let pOut = selectAndTaperDominantSteps(
+                    samples16k: prefixSlice,
+                    summary: prefixSummary,
+                    speechRMS: pSpeechRMS,
+                    frameRMS: pFrameRMS
+                )
+                prefixCount = pOut.count
+                prefixVoiced = voicedDurationMS(pOut[...], speechRMS: pSpeechRMS)
+            }
+            if prefixCount >= 32_000 && prefixVoiced >= 2_000 {
+                enrollEligible = true
+            }
+        }
+    }
+
+    return (out, compactedVoiced, enrollEligible, false)
 }
 
 private func normalizeVector(_ v: [Float]) -> [Float]? {
@@ -844,54 +1123,294 @@ private final class ProductionLSEEND {
 }
 
 private final class OnlineCosineClusterer {
-    struct Cluster {
+    struct Subcluster {
         let groupID: String
-        var sum: [Double]
-        var count: Int
-        var centroid: [Float]
+        var ownSum: [Double]
+        var ownCount: Int
+        let createdStep: Int
+        var parentID: String?
     }
-    private let threshold: Double
-    private(set) var clusters: [Cluster] = []
 
-    init(threshold: Double = 0.56) {
+    private struct ActiveRoot {
+        let rootIndex: Int
+        let groupID: String
+        let count: Int
+        let centroid: [Float]
+    }
+
+    private let threshold: Double
+    private let mergeThreshold: Double = 0.61
+    private let singletonAbsorbThreshold: Double = 0.54
+    private let singletonAbsorbMargin: Double = 0.06
+    private let maxClusters: Int = 64
+    private var nextGroupNumber: Int = 1
+    private var currentStep: Int = 0
+    private(set) var subclusters: [Subcluster] = []
+    private(set) var anchoredGroups: Set<String> = []
+    private var pendingAnchoredMerges: [String: Set<String>] = [:]
+
+    init(threshold: Double = 0.55) {
         self.threshold = threshold
     }
 
-    func assign(_ embedding: [Float]) -> String {
-        var bestIdx: Int?
-        var bestScore = -1.0
-        for (idx, c) in clusters.enumerated() {
-            let s = cosineSimilarity(c.centroid, embedding)
-            if s > bestScore {
-                bestScore = s
-                bestIdx = idx
-            }
-        }
-        if let idx = bestIdx, bestScore >= threshold {
-            for i in 0..<embedding.count { clusters[idx].sum[i] += Double(embedding[i]) }
-            clusters[idx].count += 1
-            let norm = sqrt(clusters[idx].sum.reduce(0.0) { $0 + $1 * $1 })
-            if norm > 1e-8 {
-                clusters[idx].centroid = clusters[idx].sum.map { Float($0 / norm) }
-            }
-            return clusters[idx].groupID
-        }
-        let gid = "g\(clusters.count + 1)"
-        clusters.append(Cluster(groupID: gid, sum: embedding.map(Double.init), count: 1, centroid: embedding))
-        return gid
+    private static func unitVector(_ embedding: [Float]) -> [Double]? {
+        guard !embedding.isEmpty, embedding.allSatisfy(\.isFinite) else { return nil }
+        let sq = embedding.reduce(0.0) { $0 + Double($1) * Double($1) }
+        let norm = sqrt(sq)
+        guard norm.isFinite && norm > 1e-8 else { return nil }
+        return embedding.map { Double($0) / norm }
     }
 
-    func bestExistingGroup(_ embedding: [Float]) -> String? {
-        var bestGID: String?
-        var bestScore = -1.0
-        for c in clusters {
-            let s = cosineSimilarity(c.centroid, embedding)
-            if s > bestScore {
-                bestScore = s
-                bestGID = c.groupID
+    private func activeRoots(dimension: Int) -> [ActiveRoot] {
+        var roots: [ActiveRoot] = []
+        roots.reserveCapacity(subclusters.count)
+        for (idx, sub) in subclusters.enumerated() where sub.parentID == nil {
+            var totalSum = sub.ownSum
+            var totalCount = sub.ownCount
+            for child in subclusters where child.parentID == sub.groupID {
+                let n = min(totalSum.count, child.ownSum.count)
+                for d in 0..<n { totalSum[d] += child.ownSum[d] }
+                totalCount += child.ownCount
+            }
+            let norm = sqrt(totalSum.reduce(0.0) { $0 + $1 * $1 })
+            guard totalSum.count == dimension, norm.isFinite && norm > 1e-8 else { continue }
+            let centroid = totalSum.map { Float($0 / norm) }
+            roots.append(ActiveRoot(rootIndex: idx, groupID: sub.groupID, count: totalCount, centroid: centroid))
+        }
+        return roots
+    }
+
+    private func hasChildren(_ rootID: String) -> Bool {
+        subclusters.contains { $0.parentID == rootID }
+    }
+
+    private func isPendingInAnchoredMerges(_ gid: String) -> Bool {
+        pendingAnchoredMerges.values.contains { $0.contains(gid) }
+    }
+
+    func drainPendingMerges(for rootID: String) -> [String] {
+        guard let pending = pendingAnchoredMerges.removeValue(forKey: rootID), !pending.isEmpty else {
+            return []
+        }
+        return pending.subtracting([rootID]).sorted()
+    }
+
+    @discardableResult
+    func updateAnchoredGroups(_ anchors: Set<String>) -> [(from: String, into: String)] {
+        anchoredGroups = anchors
+        var anchoredChildrenByParent: [String: [Int]] = [:]
+        for idx in subclusters.indices {
+            let sub = subclusters[idx]
+            if let p = sub.parentID, anchors.contains(sub.groupID) {
+                anchoredChildrenByParent[p, default: []].append(idx)
             }
         }
-        return bestScore >= threshold ? bestGID : nil
+        guard !anchoredChildrenByParent.isEmpty else { return [] }
+
+        var flips: [(from: String, into: String)] = []
+        for parentID in anchoredChildrenByParent.keys.sorted() {
+            guard let childIndices = anchoredChildrenByParent[parentID] else { continue }
+            let pIdxOpt = subclusters.firstIndex { $0.groupID == parentID }
+            let parentIsUnanchoredRoot: Bool
+            if let pIdx = pIdxOpt {
+                parentIsUnanchoredRoot = (subclusters[pIdx].parentID == nil && !anchors.contains(parentID))
+            } else {
+                parentIsUnanchoredRoot = false
+            }
+
+            if !parentIsUnanchoredRoot || childIndices.count >= 2 {
+                // Either parent itself is anchored/non-root or >= 2 distinct anchored children
+                // were previously absorbed into the same unanchored root: detach all anchored children.
+                for cIdx in childIndices {
+                    subclusters[cIdx].parentID = nil
+                }
+            } else if let pIdx = pIdxOpt, let cIdx = childIndices.first {
+                // Exactly 1 anchored child under an unanchored root: flip root ownership p -> c (depth-1).
+                let cID = subclusters[cIdx].groupID
+                subclusters[cIdx].parentID = nil
+                subclusters[pIdx].parentID = cID
+                for idx in subclusters.indices where idx != cIdx && idx != pIdx && subclusters[idx].parentID == parentID {
+                    subclusters[idx].parentID = cID
+                }
+                if let prior = pendingAnchoredMerges.removeValue(forKey: parentID) {
+                    pendingAnchoredMerges[cID, default: []].formUnion(prior)
+                }
+                pendingAnchoredMerges[cID, default: []].insert(parentID)
+                flips.append((from: parentID, into: cID))
+            }
+        }
+        return flips
+    }
+
+    func assign(_ embedding: [Float]) -> (groupID: String?, mergedFrom: [String]) {
+        guard let unit = Self.unitVector(embedding) else { return (nil, []) }
+        currentStep += 1
+        let dim = unit.count
+        let normFloat = unit.map(Float.init)
+
+        let roots = activeRoots(dimension: dim)
+        var bestRoot: ActiveRoot?
+        var bestScore = -2.0
+        for r in roots {
+            let s = cosineSimilarity(r.centroid, normFloat)
+            if s > bestScore {
+                bestScore = s
+                bestRoot = r
+            }
+        }
+
+        var assignedGID: String
+        if let hit = bestRoot, bestScore >= threshold {
+            for d in 0..<dim {
+                subclusters[hit.rootIndex].ownSum[d] += unit[d]
+            }
+            subclusters[hit.rootIndex].ownCount += 1
+            assignedGID = hit.groupID
+        } else {
+            if subclusters.count >= maxClusters {
+                // Tier 1: Losslessly fold oldest unanchored absorbed child into its parent root (zero centroid drift).
+                if let foldIdx = subclusters.indices
+                    .filter({ idx in
+                        guard let p = subclusters[idx].parentID else { return false }
+                        let gid = subclusters[idx].groupID
+                        return !anchoredGroups.contains(gid) && !isPendingInAnchoredMerges(gid) &&
+                               subclusters.contains(where: { $0.groupID == p && $0.parentID == nil })
+                    })
+                    .min(by: { subclusters[$0].createdStep < subclusters[$1].createdStep }),
+                   let parentID = subclusters[foldIdx].parentID,
+                   let pIdx = subclusters.firstIndex(where: { $0.groupID == parentID && $0.parentID == nil }) {
+                    let child = subclusters[foldIdx]
+                    for d in 0..<min(dim, child.ownSum.count) {
+                        subclusters[pIdx].ownSum[d] += child.ownSum[d]
+                    }
+                    subclusters[pIdx].ownCount += child.ownCount
+                    subclusters.remove(at: foldIdx)
+                } else if let evictIdx = subclusters.indices
+                    // Tier 2: Evict oldest aged unanchored childless root singleton.
+                    .filter({ idx in
+                        let s = subclusters[idx]
+                        return s.parentID == nil &&
+                               s.ownCount == 1 &&
+                               !anchoredGroups.contains(s.groupID) &&
+                               !isPendingInAnchoredMerges(s.groupID) &&
+                               (currentStep - s.createdStep) >= 3 &&
+                               !hasChildren(s.groupID)
+                    })
+                    .min(by: { subclusters[$0].createdStep < subclusters[$1].createdStep }) {
+                    subclusters.remove(at: evictIdx)
+                } else {
+                    return (nil, [])
+                }
+            }
+            let gid = "g\(nextGroupNumber)"
+            nextGroupNumber += 1
+            subclusters.append(Subcluster(
+                groupID: gid,
+                ownSum: unit,
+                ownCount: 1,
+                createdStep: currentStep,
+                parentID: nil
+            ))
+            assignedGID = gid
+        }
+
+        var mergedSet: Set<String> = []
+
+        // Target-bound consolidation Step 1: repeatedly merge mature (count >= 2) root pairs involving assignedGID.
+        while true {
+            let curRoots = activeRoots(dimension: dim)
+            guard let target = curRoots.first(where: { $0.groupID == assignedGID }),
+                  target.count >= 2 else { break }
+            let targetAnchored = anchoredGroups.contains(target.groupID)
+            var bestOther: ActiveRoot?
+            var bestSim = -2.0
+            for other in curRoots where other.groupID != target.groupID && other.count >= 2 {
+                if targetAnchored && anchoredGroups.contains(other.groupID) {
+                    continue // cannot-link between two user/undo-anchored groups
+                }
+                let sim = cosineSimilarity(target.centroid, other.centroid)
+                if sim >= mergeThreshold && sim > bestSim {
+                    bestSim = sim
+                    bestOther = other
+                }
+            }
+            guard let partner = bestOther else { break }
+            let partnerAnchored = anchoredGroups.contains(partner.groupID)
+            let dst: ActiveRoot
+            let src: ActiveRoot
+            if partnerAnchored && !targetAnchored {
+                dst = partner
+                src = target
+            } else if targetAnchored && !partnerAnchored {
+                dst = target
+                src = partner
+            } else if partner.count > target.count || (partner.count == target.count && partner.rootIndex < target.rootIndex) {
+                dst = partner
+                src = target
+            } else {
+                dst = target
+                src = partner
+            }
+            // Depth-1 path compression: re-parent both src and src's children to dst.groupID.
+            subclusters[src.rootIndex].parentID = dst.groupID
+            for idx in subclusters.indices where subclusters[idx].parentID == src.groupID {
+                subclusters[idx].parentID = dst.groupID
+            }
+            if let prior = pendingAnchoredMerges.removeValue(forKey: src.groupID) {
+                mergedSet.formUnion(prior)
+            }
+            mergedSet.insert(src.groupID)
+            assignedGID = dst.groupID
+        }
+
+        // Target-bound consolidation Step 2: when assignedGID's root has count >= 3, absorb aged unanchored singletons
+        // whose top match across ALL active count >= 2 roots is assignedGID (>= 0.54, >= 0.06 margin).
+        let postMergeRoots = activeRoots(dimension: dim)
+        if let finalTarget = postMergeRoots.first(where: { $0.groupID == assignedGID }),
+           finalTarget.count >= 3 {
+            let multiRoots = postMergeRoots.filter { $0.count >= 2 }
+            for sIdx in subclusters.indices {
+                let s = subclusters[sIdx]
+                guard s.parentID == nil,
+                      s.groupID != finalTarget.groupID,
+                      s.ownCount == 1,
+                      !anchoredGroups.contains(s.groupID),
+                      (currentStep - s.createdStep) >= 3,
+                      !hasChildren(s.groupID) else { continue }
+                let sNorm = sqrt(s.ownSum.reduce(0.0) { $0 + $1 * $1 })
+                guard sNorm.isFinite && sNorm > 1e-8 else { continue }
+                let sVec = s.ownSum.map { Float($0 / sNorm) }
+
+                var scores: [(gid: String, sim: Double)] = []
+                scores.reserveCapacity(multiRoots.count)
+                for mr in multiRoots {
+                    scores.append((mr.groupID, cosineSimilarity(sVec, mr.centroid)))
+                }
+                scores.sort { $0.sim > $1.sim }
+                guard let top = scores.first,
+                      top.gid == finalTarget.groupID,
+                      top.sim >= singletonAbsorbThreshold else { continue }
+                if scores.count >= 2 {
+                    if (top.sim - scores[1].sim) < singletonAbsorbMargin {
+                        continue
+                    }
+                } else if top.sim < (threshold + singletonAbsorbMargin) {
+                    // When only a single mature root exists on the track, no competing cluster is available
+                    // to establish an open-set margin; require >= threshold + singletonAbsorbMargin (0.61).
+                    continue
+                }
+                subclusters[sIdx].parentID = finalTarget.groupID
+                if let prior = pendingAnchoredMerges.removeValue(forKey: s.groupID) {
+                    mergedSet.formUnion(prior)
+                }
+                mergedSet.insert(s.groupID)
+            }
+        }
+
+        let anchoredDrained = drainPendingMerges(for: assignedGID)
+        mergedSet.formUnion(anchoredDrained)
+        mergedSet.remove(assignedGID)
+        return (assignedGID, mergedSet.sorted())
     }
 }
 
@@ -1201,6 +1720,8 @@ private struct SegmentResultOutput: Encodable {
     let group: String?
     let voiced_ms: Int
     let embedding: [Float]?
+    var enroll_eligible: Bool? = nil
+    var merged_from: [String]? = nil
 }
 
 private struct AnalyzeFileResponse: Encodable {
@@ -1245,31 +1766,14 @@ private struct LiveCommand: Decodable {
     let segment_id: String?
     let start_ms: Int?
     let end_ms: Int?
+    let groups: [String]?
 }
 
-private func inspectOverlapAndSlot(smoothedMasks: [UInt16], startMS: Int, endMS: Int) -> (overlapFraction: Double, dominantSlot: Int?) {
-    guard !smoothedMasks.isEmpty, endMS > startMS else { return (0, nil) }
+private func inspectOverlapAndSlot(smoothedMasks: [UInt16], startMS: Int, endMS: Int) -> MaskWindowSummary {
+    guard endMS > startMS else { return .empty }
     let lo = max(0, startMS / 100)
-    let hi = min(smoothedMasks.count, max(lo + 1, (endMS + 99) / 100))
-    guard lo < hi else { return (0, nil) }
-    var activeFrames = 0
-    var overlapFrames = 0
-    var slotCounts: [Int: Int] = [:]
-    for i in lo..<hi {
-        let mask = smoothedMasks[i]
-        let pop = mask.nonzeroBitCount
-        if pop == 0 { continue }
-        activeFrames += 1
-        if pop >= 2 {
-            overlapFrames += 1
-        } else {
-            let slot = mask.trailingZeroBitCount + 1
-            slotCounts[slot, default: 0] += 1
-        }
-    }
-    let overlapFrac = activeFrames > 0 ? Double(overlapFrames) / Double(activeFrames) : 0.0
-    let dominant = slotCounts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key
-    return (overlapFrac, dominant)
+    let hi = max(lo + 1, (endMS + 99) / 100)
+    return summarizeMaskWindow(smoothedMasks: smoothedMasks, loStep: lo, hiStep: hi)
 }
 
 private func handleAnalyzeFile(_ data: Data) throws {
@@ -1277,18 +1781,32 @@ private func handleAnalyzeFile(_ data: Data) throws {
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
 
-    // Pass 1: Bounded 4s streaming decode -> exact 2:1 decimation -> O(N) cursor ProductionLSEEND.
+    // Pass 1: Bounded 4s streaming decode -> exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND.
     // Scoped inside autoreleasepool so LS-EEND CoreML model & temp dir deallocate BEFORE Pass 2 loads Community-1.
-    let (smoothed, pass1MS): ([UInt16], Int) = try autoreleasepool {
+    let (smoothed, stepRMS, pass1MS): ([UInt16], [Float], Int) = try autoreleasepool {
         let p1Start = DispatchTime.now().uptimeNanoseconds
         let lseend = try ProductionLSEEND(modelDir: modelDir)
         var rawMasks: [UInt16] = []
+        var rmsSteps: [Float] = []
+        var stepEnergyAcc: Double = 0.0
+        var stepSampleCount: Int = 0
         var carryOddSample: Float? = nil
         var chunk8k: [Float] = []
         chunk8k.reserveCapacity(36_000)
 
         try streamDecodeMono16k(audioURL, chunkSeconds: 4.0) { buf in
             guard !buf.isEmpty else { return }
+            for sampleIdx in 0..<buf.count {
+                let s = Double(buf[sampleIdx])
+                stepEnergyAcc += s * s
+                stepSampleCount += 1
+                if stepSampleCount == 1600 {
+                    let rms = sqrt(stepEnergyAcc / 1600.0)
+                    rmsSteps.append(rms.isFinite ? Float(rms) : 0)
+                    stepEnergyAcc = 0.0
+                    stepSampleCount = 0
+                }
+            }
             chunk8k.removeAll(keepingCapacity: true)
             var i = 0
             if let carry = carryOddSample {
@@ -1310,8 +1828,29 @@ private func handleAnalyzeFile(_ data: Data) throws {
         rawMasks.append(contentsOf: try lseend.finish())
         let sm = ProductionLSEEND.medianSmooth(rawMasks)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
-        return (sm, elapsed)
+        return (sm, rmsSteps, elapsed)
     }
+
+    // Build causal 1:1 time-aligned ambient noise floor from smoothed mask == 0 steps.
+    let alignedCount = min(smoothed.count, stepRMS.count)
+    var ambientByStep = [Double?](repeating: nil, count: alignedCount + 1)
+    var runningAmbient = 0.0
+    var quietSteps = 0
+    for s in 0..<alignedCount {
+        ambientByStep[s] = (quietSteps >= 5) ? runningAmbient : nil
+        if smoothed[s] == 0 {
+            let r = Double(stepRMS[s])
+            if r.isFinite && r >= 0.0001 && r <= 0.0045 {
+                if quietSteps == 0 {
+                    runningAmbient = r
+                } else {
+                    runningAmbient = 0.90 * runningAmbient + 0.10 * r
+                }
+                quietSteps += 1
+            }
+        }
+    }
+    ambientByStep[alignedCount] = (quietSteps >= 5) ? runningAmbient : nil
 
     // Pass 2: Single-handle sequential AVAudioFile reader over time-sorted segments + offline AHC clustering.
     let p2Start = DispatchTime.now().uptimeNanoseconds
@@ -1325,6 +1864,7 @@ private func handleAnalyzeFile(_ data: Data) throws {
         let voicedMS: Int
         let embedding: [Float]?
         let dominantSlot: Int?
+        let enrollEligible: Bool?
     }
 
     let sortedIndices = req.segments.indices.sorted {
@@ -1339,102 +1879,132 @@ private func handleAnalyzeFile(_ data: Data) throws {
     clusterInputs.reserveCapacity(req.segments.count)
 
     for origIdx in sortedIndices {
-        let seg = req.segments[origIdx]
-        guard seg.end_ms > seg.start_ms, seg.start_ms >= 0 else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil)
-            continue
-        }
-        let (overlapFrac, dominantSlot) = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: seg.start_ms, endMS: seg.end_ms)
-        if overlapFrac >= 0.35 {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: dominantSlot)
-            continue
-        }
-        let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
-        guard !samples.isEmpty else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil)
-            continue
-        }
-        let slice = samples[samples.startIndex..<samples.endIndex]
-        let voiced = activeVoicedMS(slice)
-        if voiced >= 1_500 {
-            let vec = try embedder.extract(samples16k: slice)
-            clusterInputs.append(OfflineSpeakerClusterer.InputItem(origIndex: origIdx, embedding: vec, voicedMS: voiced))
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "speech", voicedMS: voiced, embedding: vec, dominantSlot: dominantSlot)
-        } else {
-            working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "short", voicedMS: voiced, embedding: nil, dominantSlot: dominantSlot)
+        try autoreleasepool {
+            let seg = req.segments[origIdx]
+            guard seg.end_ms > seg.start_ms, seg.start_ms >= 0 else {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: false)
+                return
+            }
+            let summary = inspectOverlapAndSlot(smoothedMasks: smoothed, startMS: seg.start_ms, endMS: seg.end_ms)
+            if summary.overlapFraction >= 0.35 {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "overlap", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
+                return
+            }
+            let samples = try reader.readWindow(startMS: seg.start_ms, endMS: seg.end_ms)
+            guard !samples.isEmpty else {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: nil, enrollEligible: nil)
+                return
+            }
+            let ambIdx = min(max(0, seg.start_ms / 100), ambientByStep.count - 1)
+            let ambient = ambientByStep[ambIdx]
+            let slice = samples[samples.startIndex..<samples.endIndex]
+            let compacted = compactDominantSpeech(samples16k: slice, summary: summary, ambientNoiseRMS: ambient)
+            if compacted.rejectedMultiSpeaker {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "unresolved", voicedMS: 0, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
+            } else if compacted.samples.count >= 24_000 && compacted.voicedMS >= 1_500 {
+                let compSlice = compacted.samples[compacted.samples.startIndex..<compacted.samples.endIndex]
+                let vec = try embedder.extract(samples16k: compSlice)
+                clusterInputs.append(OfflineSpeakerClusterer.InputItem(origIndex: origIdx, embedding: vec, voicedMS: compacted.voicedMS))
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "speech", voicedMS: compacted.voicedMS, embedding: vec, dominantSlot: summary.dominantSlot, enrollEligible: compacted.enrollEligible)
+            } else {
+                working[origIdx] = PendingSeg(origIndex: origIdx, input: seg, quality: "short", voicedMS: compacted.voicedMS, embedding: nil, dominantSlot: summary.dominantSlot, enrollEligible: false)
+            }
         }
     }
 
     let clusterer = OfflineSpeakerClusterer(threshold: req.cluster_threshold ?? 0.42)
     let assignedByOrigIndex = clusterer.cluster(clusterInputs)
 
-    // Vote LS-EEND slot -> final AHC group ID so short (< 1.5s) utterances align cleanly.
+    // Causally evaluate recency-matched LS-EEND slot fallback in time order (sortedIndices),
+    // then emit results in original request order.
     var slotToGroupVotes: [Int: [String: Int]] = [:]
-    for itemOpt in working {
-        guard let item = itemOpt,
-              item.quality == "speech",
-              let gid = assignedByOrigIndex[item.origIndex],
-              let slot = item.dominantSlot else { continue }
-        slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
-    }
-    var slotMajorityGroup: [Int: String] = [:]
-    for (slot, votes) in slotToGroupVotes {
-        if let top = votes.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key {
-            slotMajorityGroup[slot] = top
-        }
-    }
+    var lastSlotEndMS: [Int: Int] = [:]
+    var lastSlotGroup: [Int: String] = [:]
+    var outputsByOrigIndex = [SegmentResultOutput?](repeating: nil, count: req.segments.count)
 
-    var results: [SegmentResultOutput] = []
-    results.reserveCapacity(req.segments.count)
-    for itemOpt in working {
-        guard let item = itemOpt else { continue }
+    for origIdx in sortedIndices {
+        guard let item = working[origIdx] else { continue }
+        let sMS = item.input.start_ms
+        let eMS = item.input.end_ms
         if item.quality == "speech", let vec = item.embedding {
             if let finalGroup = assignedByOrigIndex[item.origIndex] {
-                results.append(SegmentResultOutput(
+                if let slot = item.dominantSlot {
+                    slotToGroupVotes[slot, default: [:]][finalGroup, default: 0] += 1
+                    lastSlotEndMS[slot] = eMS
+                    lastSlotGroup[slot] = finalGroup
+                }
+                outputsByOrigIndex[origIdx] = SegmentResultOutput(
                     segment_id: item.input.segment_id,
                     quality: "speech",
                     group: finalGroup,
                     voiced_ms: item.voicedMS,
-                    embedding: vec
-                ))
+                    embedding: vec,
+                    enroll_eligible: item.enrollEligible
+                )
             } else {
-                // Ambiguous/mixed-speaker singleton pruned to unresolved rather than creating a noise group.
-                results.append(SegmentResultOutput(
+                if let slot = item.dominantSlot {
+                    lastSlotGroup[slot] = nil
+                }
+                outputsByOrigIndex[origIdx] = SegmentResultOutput(
                     segment_id: item.input.segment_id,
                     quality: "unresolved",
                     group: nil,
                     voiced_ms: item.voicedMS,
-                    embedding: nil
-                ))
+                    embedding: nil,
+                    enroll_eligible: item.enrollEligible
+                )
             }
         } else if item.quality == "short" {
-            if let slot = item.dominantSlot, let gid = slotMajorityGroup[slot] {
-                results.append(SegmentResultOutput(
+            let durMS = eMS - sMS
+            var resolvedGID: String? = nil
+            if durMS < 2_200,
+               item.voicedMS >= 400,
+               let slot = item.dominantSlot,
+               let lastEnd = lastSlotEndMS[slot],
+               sMS >= lastEnd,
+               (sMS - lastEnd) <= 4_000,
+               let votes = slotToGroupVotes[slot],
+               let top = votes.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }) {
+                let totalVotes = votes.values.reduce(0, +)
+                if totalVotes > 0 && top.value * 4 >= totalVotes * 3 && lastSlotGroup[slot] == top.key {
+                    resolvedGID = top.key
+                }
+            }
+            if let gid = resolvedGID {
+                outputsByOrigIndex[origIdx] = SegmentResultOutput(
                     segment_id: item.input.segment_id,
                     quality: "speech",
                     group: gid,
                     voiced_ms: item.voicedMS,
-                    embedding: nil
-                ))
+                    embedding: nil,
+                    enroll_eligible: false
+                )
             } else {
-                results.append(SegmentResultOutput(
+                outputsByOrigIndex[origIdx] = SegmentResultOutput(
                     segment_id: item.input.segment_id,
                     quality: "unresolved",
                     group: nil,
                     voiced_ms: item.voicedMS,
-                    embedding: nil
-                ))
+                    embedding: nil,
+                    enroll_eligible: false
+                )
             }
         } else {
-            results.append(SegmentResultOutput(
+            if let slot = item.dominantSlot {
+                lastSlotGroup[slot] = nil
+            }
+            outputsByOrigIndex[origIdx] = SegmentResultOutput(
                 segment_id: item.input.segment_id,
                 quality: item.quality,
                 group: nil,
                 voiced_ms: item.voicedMS,
-                embedding: nil
-            ))
+                embedding: nil,
+                enroll_eligible: item.enrollEligible
+            )
         }
     }
+
+    let results = outputsByOrigIndex.compactMap { $0 }
 
     let pass2MS = Int((DispatchTime.now().uptimeNanoseconds - p2Start) / 1_000_000)
     let response = AnalyzeFileResponse(
@@ -1477,24 +2047,76 @@ private func handleEmbedCut(_ data: Data) throws {
     }
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
+    // Instantiate CoreML models before t0 so engine_ms measures per-cut decode + inference latency.
+    let lseend = try ProductionLSEEND(modelDir: modelDir)
     let embedder = try Community1Embedder(modelDir: modelDir)
     let t0 = DispatchTime.now().uptimeNanoseconds
-    // Windowed decode using source-rate framePosition + 100 ms AAC preroll (<0.5s on 2-hour M4A).
-    let samples16k: [Float]
+
+    let prerollStartMS = max(0, req.start_ms - 500)
+    let decoded16k: [Float]
     if req.full_decode_reference == true {
-        samples16k = try loadMonoAudioFullStreamSlice(audioURL, startMS: req.start_ms, endMS: req.end_ms)
+        decoded16k = try loadMonoAudioFullStreamSlice(audioURL, startMS: prerollStartMS, endMS: req.end_ms)
     } else {
-        samples16k = try loadMonoAudioWindow(audioURL, startMS: req.start_ms, endMS: req.end_ms)
+        decoded16k = try loadMonoAudioWindow(audioURL, startMS: prerollStartMS, endMS: req.end_ms)
     }
-    guard !samples16k.isEmpty else { throw WorkerEngineError.audioLoadFailed }
-    let slice = samples16k[samples16k.startIndex..<samples16k.endIndex]
-    let voiced = activeVoicedMS(slice)
-    guard voiced >= 2_000 else { throw WorkerEngineError.invalidRequest("insufficient_speech") }
-    let vec = try embedder.extract(samples16k: slice)
+    guard !decoded16k.isEmpty else { throw WorkerEngineError.audioLoadFailed }
+
+    var rawMasks = try lseend.push(decimate16kTo8k(decoded16k))
+    rawMasks.append(contentsOf: try lseend.finish())
+    let maxSteps = (decoded16k.count + 1599) / 1600
+    if rawMasks.count > maxSteps {
+        rawMasks.removeSubrange(maxSteps..<rawMasks.count)
+    }
+    let smoothed = ProductionLSEEND.medianSmooth(rawMasks)
+
+    var quietStepRMS: [Double] = []
+    for stepIdx in 0..<smoothed.count where smoothed[stepIdx] == 0 {
+        let sLo = stepIdx * 1600
+        let sHi = min(decoded16k.count, sLo + 1600)
+        guard sHi > sLo else { continue }
+        let rms = computeSliceRMS(decoded16k[sLo..<sHi])
+        if rms >= 0.0001 && rms <= 0.0045 {
+            quietStepRMS.append(rms)
+        }
+    }
+    let ambientNoise: Double?
+    if quietStepRMS.count >= 5 {
+        let sortedQ = quietStepRMS.sorted()
+        ambientNoise = sortedQ[sortedQ.count / 2]
+    } else {
+        ambientNoise = nil
+    }
+
+    let cutSampleOffset = min(decoded16k.count, max(0, req.start_ms - prerollStartMS) * 16)
+    let cutSamples = decoded16k[cutSampleOffset..<decoded16k.count]
+    guard !cutSamples.isEmpty else { throw WorkerEngineError.audioLoadFailed }
+    let cutStepOffset = max(0, req.start_ms - prerollStartMS) / 100
+    let cutStepCount = max(1, (cutSamples.count + 1599) / 1600)
+    let cutSummary = summarizeMaskWindow(
+        smoothedMasks: smoothed,
+        loStep: cutStepOffset,
+        hiStep: cutStepOffset + cutStepCount
+    )
+
+    if cutSummary.overlapFraction >= 0.25 || (cutSummary.singleSpeakerSteps >= 4 && cutSummary.dominantSlotShare < 0.75) {
+        throw WorkerEngineError.invalidRequest("multi_speaker_segment")
+    }
+    let compacted = compactDominantSpeech(samples16k: cutSamples, summary: cutSummary, ambientNoiseRMS: ambientNoise)
+    if compacted.rejectedMultiSpeaker {
+        throw WorkerEngineError.invalidRequest("multi_speaker_segment")
+    }
+    guard cutSummary.singleSpeakerSteps >= 10,
+          cutSummary.dominantSlotShare >= 0.75,
+          compacted.samples.count >= 32_000,
+          compacted.voicedMS >= 2_000 else {
+        throw WorkerEngineError.invalidRequest("insufficient_speech")
+    }
+
+    let vec = try embedder.extract(samples16k: compacted.samples[...])
     let engineMS = Int((DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000)
     let response = EmbedCutResponse(
         ok: true,
-        voiced_ms: voiced,
+        voiced_ms: compacted.voicedMS,
         engine_ms: engineMS,
         model_generation: SpeakerModelManifest.productionEmbeddingGeneration.uuidString,
         embedding: vec
@@ -1527,6 +2149,10 @@ private final class LiveAudioState: @unchecked Sendable {
     private var maskWorkerBusy = false
     private var maskEpoch: UInt64 = 0
     private var pendingLSEENDReset = false
+    private var ambientAlignedStep: Int = 0
+    private var ambientNoiseRMS: Double = 0.0
+    private var ambientStepCount: Int = 0
+    private var ambientEpoch: UInt64 = 0
 
     init(lseend: ProductionLSEEND, authorizedStartFrame: UInt64? = nil) {
         self.lseend = lseend
@@ -1770,23 +2396,63 @@ private final class LiveAudioState: @unchecked Sendable {
 
     func extractWindow(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?, maskEpoch: UInt64) {
         let res = extractWindowWithStatus(startMS: startMS, endMS: endMS)
-        return (res.samples, res.overlapFraction, res.dominantSlot, res.maskEpoch)
+        return (res.samples, res.summary.overlapFraction, res.summary.dominantSlot, res.maskEpoch)
     }
 
-    func extractWindowWithStatus(startMS: Int, endMS: Int) -> (samples: [Float]?, overlapFraction: Double, dominantSlot: Int?, maskEpoch: UInt64, audioIncomplete: Bool) {
+    func extractWindowWithStatus(startMS: Int, endMS: Int) -> (samples: [Float]?, summary: MaskWindowSummary, maskEpoch: UInt64, audioIncomplete: Bool, ambientNoise: Double?) {
         cond.lock()
         defer { cond.unlock() }
         let currentEpoch = maskEpoch
+        if ambientEpoch != currentEpoch {
+            ambientEpoch = currentEpoch
+            ambientAlignedStep = 0
+            ambientNoiseRMS = 0.0
+            ambientStepCount = 0
+        }
+
+        // Advance O(1) 1:1 time-aligned ambient noise floor bounded strictly to the 45 s PCM ring (<= 454 steps).
+        let floorFrame = max(ringStartFrame, authorizedStartFrame)
+        let ringEnd = ringStartFrame + UInt64(ring.count)
+        let minRingStep = Int((floorFrame + 1599) / 1600)
+        ambientAlignedStep = max(ambientAlignedStep, masksStartStep + 2, minRingStep)
+        let maxAlignedMaskStep = masksStartStep + rawMasks.count - 2
+        while ambientAlignedStep < maxAlignedMaskStep {
+            let stepStartFrame = UInt64(ambientAlignedStep) * 1600
+            let stepEndFrame = stepStartFrame + 1600
+            guard stepEndFrame <= ringEnd else { break }
+            let rel = ambientAlignedStep - masksStartStep
+            var smMask: UInt16 = 0
+            for bit in 0..<10 {
+                let flag: UInt16 = 1 << UInt16(bit)
+                var on = 0
+                for j in (rel - 2)...(rel + 2) where (rawMasks[j] & flag) != 0 { on += 1 }
+                if on >= 3 { smMask |= flag }
+            }
+            if smMask == 0 && !gapRanges.contains(where: { $0.start < stepEndFrame && $0.end > stepStartFrame }) {
+                let rLo = Int(stepStartFrame - ringStartFrame)
+                let rHi = Int(stepEndFrame - ringStartFrame)
+                let stepRMS = computeSliceRMS(ring[rLo..<rHi])
+                if stepRMS >= 0.0001 && stepRMS <= 0.0045 {
+                    if ambientStepCount == 0 {
+                        ambientNoiseRMS = stepRMS
+                    } else {
+                        ambientNoiseRMS = 0.90 * ambientNoiseRMS + 0.10 * stepRMS
+                    }
+                    ambientStepCount += 1
+                }
+            }
+            ambientAlignedStep += 1
+        }
+        let currentAmbient: Double? = (ambientStepCount >= 5) ? ambientNoiseRMS : nil
+
         let wantStart = UInt64(max(0, startMS)) * 16
         let wantEnd = UInt64(max(0, endMS)) * 16
         let wantCount = wantEnd > wantStart ? (wantEnd - wantStart) : 0
         let audioIncomplete = !inputFlushed && maxIngestedFrame < wantEnd
-        guard wantCount > 0 else { return (nil, 0, nil, currentEpoch, audioIncomplete) }
+        guard wantCount > 0 else { return (nil, .empty, currentEpoch, audioIncomplete, currentAmbient) }
 
         let absLo = max(0, startMS / 100)
         let absHi = max(absLo + 1, (endMS + 99) / 100)
-        let relLo = absLo - masksStartStep
-        let relHi = absHi - masksStartStep
         let neededSteps = max(1, absHi - absLo)
         var effectiveMasks = rawMasks
         let coveredRaw = max(0, min(absHi, masksStartStep + effectiveMasks.count) - max(absLo, masksStartStep))
@@ -1803,42 +2469,12 @@ private final class LiveAudioState: @unchecked Sendable {
         }
         let coveredSteps = max(0, min(absHi, masksStartStep + effectiveMasks.count) - max(absLo, masksStartStep))
         guard !effectiveMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
-            return (nil, 0, nil, currentEpoch, audioIncomplete)
-        }
-        var overlap = 0.0
-        var slot: Int? = nil
-        if !effectiveMasks.isEmpty && relHi > 0 && relLo < effectiveMasks.count {
-            let padLo = max(0, relLo - 2)
-            let padHi = min(effectiveMasks.count, relHi + 2)
-            let localSmoothed = ProductionLSEEND.medianSmooth(Array(effectiveMasks[padLo..<padHi]))
-            let winLo = max(0, relLo - padLo)
-            let winHi = min(localSmoothed.count, relHi - padLo)
-            if winHi > winLo {
-                var total = 0
-                var overlapCount = 0
-                var slotCounts: [Int: Int] = [:]
-                for idx in winLo..<winHi {
-                    let mask = localSmoothed[idx]
-                    if mask == 0 { continue }
-                    total += 1
-                    if mask.nonzeroBitCount >= 2 {
-                        overlapCount += 1
-                    } else {
-                        slotCounts[mask.trailingZeroBitCount, default: 0] += 1
-                    }
-                }
-                if total > 0 {
-                    overlap = Double(overlapCount) / Double(total)
-                    slot = slotCounts.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key
-                }
-            }
+            return (nil, .empty, currentEpoch, audioIncomplete, currentAmbient)
         }
 
-        let floorFrame = max(ringStartFrame, authorizedStartFrame)
-        let ringEnd = ringStartFrame + UInt64(ring.count)
         let lo = max(wantStart, floorFrame)
         let hi = min(wantEnd, ringEnd)
-        guard hi > lo else { return (nil, 0, nil, currentEpoch, audioIncomplete) }
+        guard hi > lo else { return (nil, .empty, currentEpoch, audioIncomplete, currentAmbient) }
 
         // Subtract all dropped-frame gap ranges inside [lo, hi) so dropped packets never inflate coverage (G3).
         var droppedFrames: UInt64 = 0
@@ -1855,11 +2491,33 @@ private final class LiveAudioState: @unchecked Sendable {
 
         // Require >= 80% true non-gap authorized coverage AND >= 1,500 ms (24,000 samples @ 16 kHz) valid audio!
         guard coverageRatio >= 0.80 && validFrames >= 24_000 else {
-            return (nil, 0, nil, currentEpoch, audioIncomplete)
+            return (nil, .empty, currentEpoch, audioIncomplete, currentAmbient)
         }
+
+        // Align localMasks 1:1 with the returned [lo, hi) PCM slice so localMasks[k] matches samples[k * 1600].
+        let actualLoStep = Int(lo / 1600)
+        let actualHiStep = max(actualLoStep + 1, Int((hi + 1599) / 1600))
+        let actualRelLo = actualLoStep - masksStartStep
+        let actualRelHi = actualHiStep - masksStartStep
+        var alignedMasks = [UInt16](repeating: 0, count: actualHiStep - actualLoStep)
+        if !effectiveMasks.isEmpty && actualRelHi > 0 && actualRelLo < effectiveMasks.count {
+            let padLo = max(0, actualRelLo - 2)
+            let padHi = min(effectiveMasks.count, max(padLo, actualRelHi + 2))
+            if padHi > padLo {
+                let localSmoothed = ProductionLSEEND.medianSmooth(Array(effectiveMasks[padLo..<padHi]))
+                for k in 0..<(actualHiStep - actualLoStep) {
+                    let rel = actualRelLo + k
+                    if rel >= padLo && rel < padHi {
+                        alignedMasks[k] = localSmoothed[rel - padLo]
+                    }
+                }
+            }
+        }
+        let summary = summarizeMaskWindow(smoothedMasks: alignedMasks, loStep: 0, hiStep: alignedMasks.count)
+
         let iLo = Int(lo - ringStartFrame)
         let iHi = Int(hi - ringStartFrame)
-        return (Array(ring[iLo..<iHi]), overlap, slot, currentEpoch, false)
+        return (Array(ring[iLo..<iHi]), summary, currentEpoch, false, currentAmbient)
     }
 }
 
@@ -1906,9 +2564,32 @@ private func handleLiveSession(_ firstLine: Data) throws {
     let lseend = try ProductionLSEEND(modelDir: modelDir)
     let embedder = try Community1Embedder(modelDir: modelDir)
     let state = LiveAudioState(lseend: lseend, authorizedStartFrame: cfg.authorized_start_frame)
-    let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.56)
+    let clusterer = OnlineCosineClusterer(threshold: cfg.cluster_threshold ?? 0.55)
     var slotToGroupVotes: [Int: [String: Int]] = [:]
+    var lastSlotEndMS: [Int: Int] = [:]
+    var lastSlotGroup: [Int: String] = [:]
     var activeVoteEpoch: UInt64 = 0
+
+    func foldSlotState(mergedFrom: [String], into targetGID: String) {
+        guard !mergedFrom.isEmpty else { return }
+        let mergedSet = Set(mergedFrom)
+        for slot in Array(slotToGroupVotes.keys) {
+            guard var votes = slotToGroupVotes[slot] else { continue }
+            var added = 0
+            for old in mergedSet where old != targetGID {
+                if let c = votes.removeValue(forKey: old) {
+                    added += c
+                }
+            }
+            if added > 0 {
+                votes[targetGID, default: 0] += added
+                slotToGroupVotes[slot] = votes
+            }
+        }
+        for (slot, prev) in lastSlotGroup where mergedSet.contains(prev) {
+            lastSlotGroup[slot] = targetGID
+        }
+    }
 
     let listenFD = try SpeakerLiveSocket.listen(path: cfg.capture_socket)
     setActiveLiveCaptureSocketPath(cfg.capture_socket)
@@ -1978,6 +2659,14 @@ private func handleLiveSession(_ firstLine: Data) throws {
             state.flushTail()
             continue
         }
+        if cmd.cmd == "update_anchored_groups" {
+            let rawGroups = Set((cmd.groups ?? []).filter { !$0.isEmpty })
+            let flips = clusterer.updateAnchoredGroups(rawGroups)
+            for flip in flips {
+                foldSlotState(mergedFrom: [flip.from], into: flip.into)
+            }
+            continue
+        }
         if cmd.cmd == "classify_segment",
            let requestID = cmd.request_id, !requestID.isEmpty,
            let segID = cmd.segment_id, let sMS = cmd.start_ms, let eMS = cmd.end_ms,
@@ -1986,33 +2675,133 @@ private func handleLiveSession(_ firstLine: Data) throws {
             if eMS > sMS {
                 state.waitForWatermark(targetEndFrame16k: UInt64(eMS) * 16, timeoutSeconds: 0.40)
             }
-            let (samples, overlapFrac, dominantSlot, winEpoch, audioIncomplete) = state.extractWindowWithStatus(startMS: sMS, endMS: eMS)
+            let (samples, summary, winEpoch, audioIncomplete, ambientNoise) = state.extractWindowWithStatus(startMS: sMS, endMS: eMS)
             if winEpoch != activeVoteEpoch {
                 slotToGroupVotes.removeAll()
+                lastSlotEndMS.removeAll()
+                lastSlotGroup.removeAll()
                 activeVoteEpoch = winEpoch
             }
+            let dominantSlot = summary.dominantSlot
             var out: SegmentResultOutput
             if samples == nil {
-                out = SegmentResultOutput(retryable: audioIncomplete ? true : nil, segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
-            } else if overlapFrac >= 0.35 {
-                out = SegmentResultOutput(segment_id: segID, quality: "overlap", group: nil, voiced_ms: 0, embedding: nil)
+                out = SegmentResultOutput(
+                    retryable: audioIncomplete ? true : nil,
+                    segment_id: segID,
+                    quality: "unresolved",
+                    group: nil,
+                    voiced_ms: 0,
+                    embedding: nil,
+                    enroll_eligible: nil
+                )
+            } else if summary.overlapFraction >= 0.35 {
+                if let slot = dominantSlot {
+                    lastSlotGroup[slot] = nil
+                }
+                out = SegmentResultOutput(
+                    segment_id: segID,
+                    quality: "overlap",
+                    group: nil,
+                    voiced_ms: 0,
+                    embedding: nil,
+                    enroll_eligible: false
+                )
             } else if let samples, !samples.isEmpty {
                 let slice = samples[samples.startIndex..<samples.endIndex]
-                let voiced = activeVoicedMS(slice)
-                if voiced >= 1_500, let vec = try? embedder.extract(samples16k: slice) {
-                    let gid = clusterer.assign(vec)
+                let compacted = compactDominantSpeech(samples16k: slice, summary: summary, ambientNoiseRMS: ambientNoise)
+                if compacted.rejectedMultiSpeaker {
                     if let slot = dominantSlot {
-                        slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
+                        lastSlotGroup[slot] = nil
                     }
-                    out = SegmentResultOutput(segment_id: segID, quality: "speech", group: gid, voiced_ms: voiced, embedding: vec)
-                } else if let slot = dominantSlot,
-                          let gid = slotToGroupVotes[slot]?.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key })?.key {
-                    out = SegmentResultOutput(segment_id: segID, quality: "speech", group: gid, voiced_ms: voiced, embedding: nil)
+                    out = SegmentResultOutput(
+                        segment_id: segID,
+                        quality: "unresolved",
+                        group: nil,
+                        voiced_ms: 0,
+                        embedding: nil,
+                        enroll_eligible: false
+                    )
+                } else if compacted.samples.count >= 24_000,
+                          compacted.voicedMS >= 1_500,
+                          let vec = try? embedder.extract(samples16k: compacted.samples[...]) {
+                    let (gidOpt, mergedFrom) = clusterer.assign(vec)
+                    if let gid = gidOpt {
+                        foldSlotState(mergedFrom: mergedFrom, into: gid)
+                        if let slot = dominantSlot {
+                            slotToGroupVotes[slot, default: [:]][gid, default: 0] += 1
+                            lastSlotEndMS[slot] = eMS
+                            lastSlotGroup[slot] = gid
+                        }
+                        out = SegmentResultOutput(
+                            segment_id: segID,
+                            quality: "speech",
+                            group: gid,
+                            voiced_ms: compacted.voicedMS,
+                            embedding: vec,
+                            enroll_eligible: compacted.enrollEligible,
+                            merged_from: mergedFrom.isEmpty ? nil : mergedFrom
+                        )
+                    } else {
+                        if let slot = dominantSlot {
+                            lastSlotGroup[slot] = nil
+                        }
+                        out = SegmentResultOutput(
+                            segment_id: segID,
+                            quality: "unresolved",
+                            group: nil,
+                            voiced_ms: compacted.voicedMS,
+                            embedding: nil,
+                            enroll_eligible: compacted.enrollEligible
+                        )
+                    }
                 } else {
-                    out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: voiced, embedding: nil)
+                    let durMS = eMS - sMS
+                    var fallbackGID: String? = nil
+                    if durMS < 2_200,
+                       compacted.voicedMS >= 400,
+                       let slot = dominantSlot,
+                       let lastEnd = lastSlotEndMS[slot],
+                       sMS >= lastEnd,
+                       (sMS - lastEnd) <= 4_000,
+                       let votes = slotToGroupVotes[slot],
+                       let top = votes.max(by: { $0.value != $1.value ? $0.value < $1.value : $0.key > $1.key }) {
+                        let totalVotes = votes.values.reduce(0, +)
+                        if totalVotes > 0 && top.value * 4 >= totalVotes * 3 && lastSlotGroup[slot] == top.key {
+                            fallbackGID = top.key
+                        }
+                    }
+                    if let gid = fallbackGID {
+                        let drained = clusterer.drainPendingMerges(for: gid)
+                        foldSlotState(mergedFrom: drained, into: gid)
+                        out = SegmentResultOutput(
+                            segment_id: segID,
+                            quality: "speech",
+                            group: gid,
+                            voiced_ms: compacted.voicedMS,
+                            embedding: nil,
+                            enroll_eligible: false,
+                            merged_from: drained.isEmpty ? nil : drained
+                        )
+                    } else {
+                        out = SegmentResultOutput(
+                            segment_id: segID,
+                            quality: "unresolved",
+                            group: nil,
+                            voiced_ms: compacted.voicedMS,
+                            embedding: nil,
+                            enroll_eligible: false
+                        )
+                    }
                 }
             } else {
-                out = SegmentResultOutput(segment_id: segID, quality: "unresolved", group: nil, voiced_ms: 0, embedding: nil)
+                out = SegmentResultOutput(
+                    segment_id: segID,
+                    quality: "unresolved",
+                    group: nil,
+                    voiced_ms: 0,
+                    embedding: nil,
+                    enroll_eligible: false
+                )
             }
             out.request_id = requestID
             out.start_ms = sMS

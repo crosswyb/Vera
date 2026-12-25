@@ -109,11 +109,11 @@ def cos(a, b):
     nb = math.sqrt(sum(x * x for x in b))
     return dot / (na * nb)
 
-# 4A. Windowed embed_cut (100ms AAC preroll seek) at start, mid (~31m, non-integer), and tail (~61m) of 62m 48kHz M4A
+# 4A. Windowed embed_cut (100ms AAC preroll seek) at start, mid (~31m, non-integer single-speaker), and tail (~61m) of 62m 48kHz M4A
 # Compare against exact full-stream frame-0 AVAudioFile decode (full_decode_reference=true) to prove cosine >= 0.999!
 probes = [
     ("start", segs62[0]["start_ms"], segs62[0]["end_ms"]),
-    ("mid_nonint", 1_863_420, 1_868_420),
+    ("mid_nonint", segs62[300]["start_ms"] + 37, segs62[300]["end_ms"] - 23),
     ("tail", segs62[-1]["start_ms"], segs62[-1]["end_ms"]),
 ]
 for label, s_ms, e_ms in probes:
@@ -134,10 +134,19 @@ for label, s_ms, e_ms in probes:
     ref_out = json.loads(subprocess.run([worker, "--production-mode"], input=ref_req, capture_output=True, check=True).stdout.decode())
     sim = cos(out["embedding"], ref_out["embedding"])
     eng_ms = out.get("engine_ms", 0)
-    print(f"  embed_cut[{label} @ {s_ms/1000:.2f}s]: engine={eng_ms} ms, cold_proc={dt*1000:.1f} ms, cosine vs full-stream = {sim:.6f}")
+    print(f"  embed_cut[{label} @ {s_ms/1000:.3f}s]: engine={eng_ms} ms, cold_proc={dt*1000:.1f} ms, cosine vs full-stream = {sim:.6f}")
     assert sim >= 0.999, f"embed_cut {label} cosine {sim:.6f} < 0.999!"
     assert eng_ms < 500, f"embed_cut {label} in-engine window decode+infer {eng_ms} ms >= 500 ms!"
     assert dt < 2.0, f"embed_cut {label} cold process wall time unexpectedly slow: {dt:.2f}s"
+
+# Deterministic 50/50 cross-speaker midpoint cut MUST fail closed with multi_speaker_segment (exit 69)!
+mix_start = (segs62[300]["start_ms"] + segs62[300]["end_ms"]) // 2
+mix_end = (segs62[301]["start_ms"] + segs62[301]["end_ms"]) // 2
+mix_req = json.dumps({"mode": "embed_cut", "model_dir": models_dir, "audio_path": m62, "start_ms": mix_start, "end_ms": mix_end}).encode()
+mix_res = subprocess.run([worker, "--production-mode"], input=mix_req, capture_output=True, check=False)
+mix_out = json.loads(mix_res.stdout.decode())
+assert mix_res.returncode == 69 and mix_out.get("ok") is False and mix_out.get("error") == "multi_speaker_segment", (mix_res.returncode, mix_out)
+print(f"  embed_cut[cross_speaker_midpoint @ {mix_start/1000:.2f}s..{mix_end/1000:.2f}s]: rejected as {mix_out['error']} (exit 69) PASS")
 
 # 4B. LiveAudioState 200ms socket-lag watermark wait (speech) & 35% dropped-frame gap (unresolved)
 sock_path = os.path.join(tmp, "live.sock")

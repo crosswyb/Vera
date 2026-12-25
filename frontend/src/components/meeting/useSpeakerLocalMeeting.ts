@@ -135,18 +135,22 @@ export function useSpeakerLocalMeeting({
   }, [liveActive, lastFinalSegmentKey, refresh])
 
   // Subscribe to native DesktopHost `zsjh-meeting-dirty` events for zero-polling refresh when late live
-  // segment results or background offline analysis complete (G7).
+  // segment results, background offline analysis, or global profile/vault activations (`meetingId === ''`) complete (G7).
   const dirtySubActive = Boolean(enabledByContext && meetingId)
   useEffect(() => {
     if (!dirtySubActive) return
     let pendingTimer: number | null = null
+    let pendingNeedProfiles = false
     const onDirty = (evt: Event) => {
-      const detail = (evt as CustomEvent<{ meetingId?: string }>).detail
+      const detail = (evt as CustomEvent<{ meetingId?: string } | undefined>).detail
       if (detail?.meetingId && detail.meetingId !== meetingIdRef.current) return
+      if (!detail?.meetingId) pendingNeedProfiles = true
       if (pendingTimer !== null) return
       pendingTimer = window.setTimeout(() => {
+        const needProfiles = pendingNeedProfiles
+        pendingNeedProfiles = false
         pendingTimer = null
-        void refresh(true, false)
+        void refresh(true, needProfiles)
       }, 220)
     }
     window.addEventListener('zsjh-meeting-dirty', onDirty as EventListener)
@@ -233,6 +237,7 @@ export function useSpeakerLocalMeeting({
         `/live/v2/meetings/${encodeURIComponent(meetingId)}/speaker-local/label`,
         { method: 'POST', body: payload },
       )
+      postNative({ action: 'wakeSpeakerLocal' })
       if (meetingIdRef.current === meetingId && mSeq === mutationSeqRef.current) {
         applyViewUpdate(updated)
         onNotify?.(payload.action === 'undo' ? '已撤销上一次标注。' : '发言人标注已更新。')

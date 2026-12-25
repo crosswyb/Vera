@@ -30,7 +30,23 @@ private extension LiveAudioState {
         rawMasks = Array(repeating: 1, count: 100)
         let afterReset = extractWindow(startMS: 0, endMS: 3_000)
         precondition(afterReset.samples != nil && afterReset.maskEpoch == epochBefore &+ 1, "maskEpoch must propagate")
-        print("live window: 70%/80% coverage, 100% overlap, partial-mask gate, maskEpoch reset PASS")
+
+        // Verify 1:1 localMasks alignment when authorizedStartFrame clips leading audio!
+        // Window [0..6000ms], authorizedStartFrame = 2s (32,000 samples) -> valid slice [2s..6s] (64,000 samples, 66.7% < 80% -> nil);
+        // Window [1000..6000ms], authorizedStartFrame = 2s -> valid slice [2s..6s] (4s / 5s = 80% >= 80%)!
+        // If [0..2s] had slot 0 (mask=1) and [2s..6s] had slot 1 (mask=2), aligned summary must pick dominantSlot == 1 (NOT 0)!
+        ringStartFrame = 0
+        authorizedStartFrame = 32_000 // 2.0s
+        ring = Array(repeating: 0.15, count: 96_000) // 6.0s
+        masksStartStep = 0
+        rawMasks = Array(repeating: UInt16(1), count: 20) + Array(repeating: UInt16(2), count: 45)
+        gapRanges = []
+        let clipped = extractWindowWithStatus(startMS: 1_000, endMS: 6_000)
+        precondition(clipped.samples?.count == 64_000, "expected 64000 clipped samples, got \(clipped.samples?.count ?? -1)")
+        precondition(clipped.summary.dominantSlot == 1 && clipped.summary.windowMasks.count == 40,
+                     "1:1 aligned masks must exclude pre-authorization [1s..2s] slot-0 masks, got slot=\(String(describing: clipped.summary.dominantSlot)) count=\(clipped.summary.windowMasks.count)")
+        authorizedStartFrame = 0
+        print("live window: 70%/80% coverage, 100% overlap, partial-mask gate, maskEpoch reset, 1:1 clipped alignment PASS")
     }
 
     func verifyRealModelShortWindowsAndResidualCap() {
@@ -56,7 +72,114 @@ private extension LiveAudioState {
 
 @main
 private struct SpeakerWindowSmoke {
+    static func verifyOnlineClustererAndCompaction() {
+        func v256(_ pairs: [(Int, Float)]) -> [Float] {
+            var v = [Float](repeating: 0, count: 256)
+            for (i, val) in pairs { v[i] = val }
+            let norm = sqrt(v.reduce(0.0) { $0 + Double($1) * Double($1) })
+            return norm > 1e-8 ? v.map { Float(Double($0) / norm) } : v
+        }
+
+        // 1. Reversible subcluster merge (>= 0.61), aged-singleton absorption (>= 0.54 / 0.06), & race-window anchor unmerge / flip.
+        let cl = OnlineCosineClusterer(threshold: 0.55)
+        let a1 = v256([(0, 1.0)])
+        let b1 = v256([(0, 0.35), (1, 0.93675)]) // cos(a1, b1) = 0.35 < 0.55 -> g2
+        let r1 = cl.assign(a1)
+        let r2 = cl.assign(b1)
+        precondition(r1.groupID == "g1" && r2.groupID == "g2", "initial distinct speakers must split")
+
+        // Singleton outlier of Speaker A at cos(a1) = 0.53 (< 0.55) -> g3 at step 3,
+        // sharing acoustic variance along dim 3 so once g1+g4 consolidate, cos(g3, g1_merged) = 0.615 >= 0.54!
+        let aSingleton = v256([(0, 0.53), (2, 0.78511), (3, 0.32)])
+        let r3 = cl.assign(aSingleton)
+        precondition(r3.groupID == "g3" && r3.mergedFrom.isEmpty, "0.53 (< 0.55) must form singleton g3")
+
+        // Split cluster g4 of Speaker A at cos = 0.45 (< 0.55) -> g4 (step 4), then bridge vector pulls g4 toward g1 >= 0.61!
+        let aSplit1 = v256([(0, 0.45), (3, 0.89303)])
+        let r4 = cl.assign(aSplit1)
+        precondition(r4.groupID == "g4", "expected g4")
+        // Second turn in g1 (step 5): g1 count becomes 2
+        _ = cl.assign(a1)
+        // Second turn in g4 (step 6) bridging toward a1: cos(aSplit2, aSplit1) >= 0.55, and centroid(g4) vs centroid(g1) >= 0.61!
+        let aSplit2 = v256([(0, 0.82), (3, 0.57236)])
+        let r6 = cl.assign(aSplit2)
+        precondition(r6.groupID == "g1" && r6.mergedFrom == ["g3", "g4"],
+                     "expected g4 (>=0.61 mature) AND aged singleton g3 (age=3, cos>=0.54) absorbed into g1, got \(r6)")
+
+        // Race-window anchor unmerge: if BOTH g1 and g4 were independently user-anchored before IPC arrived, g4 detaches cleanly!
+        let flipsBoth = cl.updateAnchoredGroups(["g1", "g4"])
+        precondition(flipsBoth.isEmpty, "two anchored groups must detach without ownership flip")
+        let checkG4 = cl.assign(aSplit1)
+        precondition(checkG4.groupID == "g4", "unmerged anchored g4 must retain its own base centroid")
+
+        // Race-window single-anchor ownership flip: unanchored root p (g1) absorbs g2, then g2 becomes anchored -> p flips into g2!
+        let clFlip = OnlineCosineClusterer(threshold: 0.55)
+        _ = clFlip.assign(a1) // g1
+        _ = clFlip.assign(aSplit1) // g2
+        _ = clFlip.assign(a1) // g1 count=2
+        let mFlip = clFlip.assign(aSplit2) // g2 merges into g1
+        precondition(mFlip.groupID == "g1" && mFlip.mergedFrom == ["g2"], "setup merge into unanchored g1")
+        let flipsSingle = clFlip.updateAnchoredGroups(["g2"])
+        precondition(flipsSingle.count == 1 && flipsSingle[0].from == "g1" && flipsSingle[0].into == "g2",
+                     "single anchored child under unanchored root must flip root ownership to g2")
+        let drainedNext = clFlip.assign(a1)
+        precondition(drainedNext.groupID == "g2" && drainedNext.mergedFrom == ["g1"],
+                     "next utterance on flipped g2 must emit merged_from=[\"g1\"], got \(drainedNext)")
+
+        // Single mature cluster guard: when scores.count == 1 (no competing mature root), a distinct interjection
+        // at cos = 0.545 (< threshold + margin = 0.61) MUST NOT be absorbed without margin!
+        let clSingleGuard = OnlineCosineClusterer(threshold: 0.55)
+        _ = clSingleGuard.assign(a1) // step 1: g1 (count=1)
+        let guestInterject = v256([(0, 0.545), (5, 0.83844)]) // cos(a1) = 0.545 < 0.55 -> g2
+        let rGuest = clSingleGuard.assign(guestInterject)
+        precondition(rGuest.groupID == "g2", "0.545 (< 0.55) must split into g2")
+        _ = clSingleGuard.assign(a1) // step 3: g1 (count=2)
+        _ = clSingleGuard.assign(a1) // step 4: g1 (count=3)
+        let rStep5 = clSingleGuard.assign(a1) // step 5: g1 (count=4), g2 age=3, scores.count==1
+        precondition(rStep5.groupID == "g1" && rStep5.mergedFrom.isEmpty,
+                     "single mature root must NOT swallow 0.545 singleton without competing-cluster margin, got \(rStep5)")
+
+        // 2. 64-slot Tier-1 lossless child compaction + Tier-2 aged singleton eviction.
+        let clCap = OnlineCosineClusterer(threshold: 0.55)
+        for i in 0..<64 {
+            let v = v256([(i, 1.0)])
+            let res = clCap.assign(v)
+            precondition(res.groupID == "g\(i + 1)", "fill slot \(i + 1)")
+        }
+        let overflow = clCap.assign(v256([(100, 1.0)]))
+        precondition(overflow.groupID == "g65" && clCap.subclusters.count == 64,
+                     "aged unanchored singleton must be evicted at 64 capacity")
+
+        // 3. Length-preserving 40-sample seam taper & 10-second prefix purity gate.
+        var handoff = [Float](repeating: 0.02, count: 15 * 16_000) // 15s voiced
+        for i in 0..<handoff.count {
+            handoff[i] = Float(0.03 * sin(Double(i) * 0.11))
+        }
+        // First 8s = Speaker A (slot 0, mask=1), 8..15s = Speaker B (slot 1, mask=2) -> full window B=70/150 (46.7% < 60% -> rejected);
+        // Test 32s case: [0..8s Speaker A (80 steps mask=1), 8..32s Speaker B (240 steps mask=2)] -> full window B=75%, prefix [0..10s] A=80%!
+        var longHandoff = [Float](repeating: 0, count: 32 * 16_000)
+        for i in 0..<longHandoff.count {
+            longHandoff[i] = Float(0.03 * sin(Double(i) * 0.11))
+        }
+        let masks32 = Array(repeating: UInt16(1), count: 80) + Array(repeating: UInt16(2), count: 240)
+        let sum32 = summarizeMaskWindow(smoothedMasks: masks32, loStep: 0, hiStep: 320)
+        let comp32 = compactDominantSpeech(samples16k: longHandoff[...], summary: sum32, ambientNoiseRMS: 0.0005)
+        precondition(!comp32.rejectedMultiSpeaker && comp32.samples.count == 240 * 1600 && comp32.enrollEligible == false,
+                     "32s [8s A + 24s B] must compact 24s exact samples for B matching while blocking enroll_eligible due to 10s prefix mismatch!")
+
+        // Non-contiguous 20-step dominant speech (10 steps + gap + 10 steps) must preserve exact 32,000 samples (2.0s)!
+        let masksGap = Array(repeating: UInt16(1), count: 10) + Array(repeating: UInt16(0), count: 5) + Array(repeating: UInt16(1), count: 10)
+        let sumGap = summarizeMaskWindow(smoothedMasks: masksGap, loStep: 0, hiStep: 25)
+        let compGap = compactDominantSpeech(samples16k: handoff.prefix(25 * 1600), summary: sumGap, ambientNoiseRMS: 0.0005)
+        precondition(compGap.samples.count == 32_000 && compGap.enrollEligible == true,
+                     "20 non-contiguous dominant steps must retain exact 32,000 samples with seam taper, got \(compGap.samples.count) elig=\(compGap.enrollEligible)")
+
+        print("online subcluster consolidation, race-window anchor unmerge/flip, 64-cap eviction & length-preserving compaction PASS")
+    }
+
     static func main() throws {
+        verifyOnlineClustererAndCompaction()
+        guard CommandLine.arguments.count > 1 else { return }
         let models = URL(fileURLWithPath: CommandLine.arguments[1])
         let state = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))
         state.verifyCoveragePrecedesOverlap()

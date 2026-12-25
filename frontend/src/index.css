@@ -393,6 +393,36 @@ textarea.mac-field {
   cursor: not-allowed;
 }
 
+/* Custom Apple Radio (15px crisp circular ring across active/inactive windows & Light/Dark themes) */
+.mac-radio {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  border: 1.25px solid var(--border-strong);
+  background-color: var(--control-bg);
+  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.04);
+  cursor: pointer;
+  transition: border-color 140ms var(--ease-apple), border-width 140ms var(--ease-apple), box-shadow 140ms var(--ease-apple);
+}
+.mac-radio:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+.mac-radio:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--focus-ring);
+}
+.mac-radio:checked {
+  background-color: #ffffff;
+  border: 4.5px solid var(--accent-solid);
+}
+.mac-radio:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* Strict Apple Control Height Tiers: 32px (compact) & 40px (primary), ZERO colored glow shadows */
 .mac-btn-primary {
   display: inline-flex;
