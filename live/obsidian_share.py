@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from threading import RLock
 import json
+import re
 import secrets
 import time
 import http.client
@@ -334,7 +335,13 @@ class Shares:
                     )
                     buf.extend(chunk)
                 result = json.loads(buf)["choices"][0]["message"]["content"]
-                answer = json.loads(result)["text"]
+                cleaned = result.strip() if isinstance(result, str) else ""
+                if cleaned.startswith("```"):
+                    cleaned = re.sub(
+                        r"\A```(?:json)?[ \t]*\r?\n?", "", cleaned, flags=re.IGNORECASE
+                    )
+                    cleaned = re.sub(r"\r?\n?```[ \t]*\Z", "", cleaned).strip()
+                answer = json.loads(cleaned)["text"]
                 require(
                     isinstance(answer, str) and 0 < len(answer) <= 16000,
                     "模型回应格式无效",

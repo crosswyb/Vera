@@ -7,6 +7,7 @@ import threading
 from pathlib import Path
 
 from live.artifact_writer import ArtifactWriter
+from live.obsidian_files import canonical_dir_path, path_is_within, paths_overlap
 from live.store import LiveError, require
 
 
@@ -66,8 +67,16 @@ class MeetingStorage:
                 for meeting in self.store._all(db, "wb_meeting"):
                     if meeting.get("directory"):
                         directory = Path(meeting["output_root"]) / meeting["directory"]
-                        require(not path.is_relative_to(directory), "不能把保存目录设在已有会议文件夹内", 409)
+                        require(not path_is_within(path, directory), "不能把保存目录设在已有会议文件夹内", 409)
+                for grant in self.store._all(db, "wb_obsidian_grant"):
+                    if grant.get("root"):
+                        require(
+                            not paths_overlap(path, grant["root"]),
+                            "不能将会议保存目录设在已授权的 Obsidian 库内或包含已授权库",
+                            409,
+                        )
                 path.mkdir(parents=True, exist_ok=True, mode=0o700)
+                path = canonical_dir_path(path)
                 # Test the actual write path. os.access alone cannot establish
                 # that a mounted or ACL-controlled directory accepts new files.
                 with tempfile.TemporaryFile(prefix=".zsjh-storage-check-", dir=path) as probe:

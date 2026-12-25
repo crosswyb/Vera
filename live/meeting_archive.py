@@ -772,8 +772,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         # version of previously granted material stable when adding metadata.
         version = digest(encode(sources))
         revisions_version = digest(encode(revisions))
-        for hint, point in zip(hints, points):
-            hint["anchor"] = point["anchor"]
+        for hint in hints:
+            hint["anchor"] = _summary_point_anchor(hint["section"], hint)
         return {"version": version, "revisions_version": revisions_version, **sources}
 
     def summary_revisions(self, principal, mid):
@@ -1529,9 +1529,10 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if head(db, m):
                     owner = self.store._acl(db, principal, m["project_id"])["role"] == "owner"
                     projection = make_projection(self, db, m, principal["id"], allow_edits=owner, include_local_speakers=False)
-                    require(projection["complete"], "新版纪要依据已变化，请重新核对", 409)
+                    require(projection["complete"] or projection.get("basis_stale"), "新版纪要依据已变化，请重新核对", 409)
                     current = m.get("base_files", {}).get("minutes_v2") or {}
                     return {"content": render(projection), "state": current.get("state", "unavailable") if owner else "model_only",
+                            "basis_stale": bool(projection.get("basis_stale")),
                             "filename": Path(current.get("path", "03-会议纪要-阅读版.md")).name}
             require(record is not None, "结束会议后自动生成会议文件", 404)
             require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)

@@ -523,17 +523,66 @@ class MeetingAsk:
 
     def purge_meeting(self, db, mid, project):
         """Run inside the meeting deletion fence. In-flight readers must recheck it."""
-        self._purge_source_turns(db, mid, project)
+        db.execute("PRAGMA secure_delete=ON")
         db.execute(
-            """UPDATE records SET data=json_set(data,'$.meeting_id',NULL,'$.meeting_binding',NULL,'$.title','问 Vera')
-               WHERE kind=? AND json_extract(data,'$.project')=? AND json_extract(data,'$.meeting_id')=?""",
-            (SESSION_KIND, project, mid),
+            """UPDATE records SET data=json_set(data,'$.status','forgotten','$.question','',
+                 '$.meeting_id',NULL,'$.source','','$.topic','','$.answer','',
+                 '$.answer_literals',json('[]'),'$.citations',json('[]'),
+                 '$.coverage',json('[]'),'$.uncertainty',json('[]'),
+                 '$.provenance',json('[]'),'$.authorized_sources',json('{}'),'$.recipient','')
+               WHERE kind=? AND json_extract(data,'$.project')=?
+                 AND (json_extract(data,'$.meeting_id')=?
+                      OR json_extract(data,'$.source')=?
+                      OR EXISTS(SELECT 1 FROM json_each(data,'$.provenance') AS ref
+                                WHERE json_extract(ref.value,'$.meeting_id')=?)
+                      OR EXISTS(SELECT 1 FROM json_each(data,'$.citations') AS ref
+                                WHERE json_extract(ref.value,'$.meeting_id')=?)
+                      OR EXISTS(SELECT 1 FROM json_each(data,'$.coverage') AS ref
+                                WHERE json_extract(ref.value,'$.meeting_id')=?)
+                      OR (json_type(data,'$.authorized_sources')='object'
+                          AND EXISTS(SELECT 1 FROM json_each(data,'$.authorized_sources') AS auth
+                                     WHERE auth.key=?)))""",
+            (TURN_KIND, project, mid, mid, mid, mid, mid, mid),
         )
-        db.execute(
-            """UPDATE records SET data=json_set(data,'$.meeting_id',NULL)
-               WHERE kind=? AND json_extract(data,'$.project')=? AND json_extract(data,'$.meeting_id')=?""",
-            (TURN_KIND, project, mid),
-        )
+        session_rows = db.execute(
+            "SELECT id,data FROM records WHERE kind=? AND json_extract(data,'$.project')=?",
+            (SESSION_KIND, project),
+        ).fetchall()
+        for sid, raw_session in session_rows:
+            saved = json.loads(raw_session)
+            bound_to_mid = (
+                saved.get("meeting_id") == mid
+                or (saved.get("meeting_binding") or {}).get("meeting_id") == mid
+            )
+            turn_rows = db.execute(
+                """SELECT data FROM records WHERE kind=? AND id>? AND id<?
+                   ORDER BY json_extract(data,'$.sequence') ASC""",
+                (TURN_KIND, sid + ":", sid + ";"),
+            ).fetchall()
+            turns = [json.loads(r[0]) for r in turn_rows]
+            surviving = [
+                t for t in turns if t.get("status") != "forgotten" and t.get("question")
+            ]
+            if bound_to_mid and not surviving:
+                self._delete_saved_session(db, sid)
+                continue
+            changed = False
+            if bound_to_mid:
+                saved["meeting_id"] = None
+                saved["meeting_binding"] = None
+                changed = True
+            has_forgotten = any(t.get("status") == "forgotten" and not t.get("question") for t in turns)
+            if bound_to_mid or has_forgotten:
+                expected_title = (
+                    "本机人物原话"
+                    if surviving and surviving[0].get("private_speaker_read")
+                    else (surviving[0]["question"][:60] if surviving else "问 Vera")
+                )
+                if saved.get("title") != expected_title:
+                    saved["title"] = expected_title
+                    changed = True
+            if changed:
+                self.store._put(db, SESSION_KIND, sid, saved)
 
     def forget_meeting(self, mid):
         with self.lock:
@@ -541,16 +590,27 @@ class MeetingAsk:
                 if session.origin == mid and not session.durable:
                     del self.sessions[sid]
                     continue
-                if session.durable and session.origin == mid:
-                    session.origin = None
-                    session.meeting_binding = None
-                for turn_id, turn in session.turns.items():
-                    if (turn.source == mid or mid in turn.source_ids or
-                            any(candidate["meeting_id"] == mid for candidate in turn.candidates) or
-                            any(ref["meeting_id"] == mid for ref in turn.provenance.values())):
-                        session.turns[turn_id] = AskTurn(turn.question, id=turn_id, state="forgotten")
-                    elif turn.scope == mid:
-                        turn.scope = None
+                bound_to_mid = (
+                    session.origin == mid
+                    or (session.meeting_binding or {}).get("meeting_id") == mid
+                )
+                for turn_id, turn in list(session.turns.items()):
+                    if (
+                        turn.source == mid
+                        or turn.scope == mid
+                        or mid in turn.source_ids
+                        or mid in turn.authorized_sources
+                        or any(candidate.get("meeting_id") == mid for candidate in turn.candidates)
+                        or any(citation.get("meeting_id") == mid for citation in turn.citations)
+                        or any(ref["meeting_id"] == mid for ref in turn.provenance.values())
+                    ):
+                        session.turns[turn_id] = AskTurn("", id=turn_id, state="forgotten")
+                if session.durable and bound_to_mid:
+                    if not any(t.state != "forgotten" for t in session.turns.values()):
+                        del self.sessions[sid]
+                    else:
+                        session.origin = None
+                        session.meeting_binding = None
 
     def _check_session(self, session):
         require(self.sessions.get(session.id) is session, "本场问答已清空", 409, code="ask_session_closed")

@@ -357,6 +357,9 @@ def register_obsidian(app, wb, project_minutes):
             from live.obsidian_vault import GRANT
 
             wb.store._put(db, GRANT, vid, v)
+        service.indexes.drop(vid)
+        service.shares.forget(vid)
+        service.index_monitor.refresh_registrations()
         return jsonify(vault=public(v))
 
     @api.post("/vaults/resolve-link")

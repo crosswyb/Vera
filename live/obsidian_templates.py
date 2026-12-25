@@ -105,4 +105,8 @@ def named(service, p, vid, inp, tid=None):
             )
         v["epoch"] += 1
         service.store._put(db, GRANT, vid, v)
-        return {"vault": public(v), "template_id": tid}
+        out = {"vault": public(v), "template_id": tid}
+    service.indexes.drop(vid)
+    service.shares.forget(vid)
+    service.index_monitor.refresh_registrations()
+    return out

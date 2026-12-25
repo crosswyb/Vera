@@ -60,64 +60,71 @@ class LocalIndex:
         require(self.conn is not None, "索引已撤销", 403)
         if time.monotonic() < self.next_refresh:
             return
+        prev_stamps = dict(self.stamps)
         seen = set()
         total = 0
-        for path in fs.walk_md(folders, authorize=authorize):
-            # No read outside the declared scope. Recheck before each new file, not only when returning results.
-            authorize()
-            try:
-                stamp = fs.file_stamp(path)
-            except (OSError, LiveError):
-                continue
-            total += stamp[2]
-            require(
-                total <= 256 * 1024 * 1024,
-                "授权索引超过本机容量预算；请选择较小的目录",
-                409,
-            )
-            seen.add(path)
-            if self.stamps.get(path) == stamp:
-                continue
-            if path in self.stamps:
-                self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
-            try:
-                payload, _ = fs.read(path)
-            except (OSError, LiveError):
-                self.stamps.pop(path, None)
-                continue
-            authorize()
-            if denied and denied.page(payload):
+        try:
+            for path in fs.walk_md(folders, authorize=authorize):
+                # No read outside the declared scope. Recheck before each new file, not only when returning results.
+                authorize()
+                try:
+                    stamp = fs.file_stamp(path)
+                except (OSError, LiveError):
+                    continue
+                total += stamp[2]
+                require(
+                    total <= 256 * 1024 * 1024,
+                    "授权索引超过本机容量预算；请选择较小的目录",
+                    409,
+                )
+                seen.add(path)
+                if self.stamps.get(path) == stamp:
+                    continue
+                if path in self.stamps:
+                    self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
+                try:
+                    payload, _ = fs.read(path)
+                except (OSError, LiveError):
+                    self.stamps.pop(path, None)
+                    continue
+                authorize()
+                if denied and denied.page(payload):
+                    self.stamps[path] = stamp
+                    continue
+                auto = path in knownpaths or is_vera_generated_header(payload)
+
+                def rows():
+                    # A pasted boilerplate repeated 200 times on one page should not build 200 index rows.
+                    indexed = set()
+                    for ix, raw in body_lines(payload):
+                        if denied and denied.line(raw):
+                            continue
+                        h = fingerprint(normalized(raw).encode())
+                        if h in indexed:
+                            continue
+                        indexed.add(h)
+                        lineage = 2 if h in fingerprints else int(auto)
+                        yield (
+                            " ".join(token_list(raw + " " + PurePosixPath(path).stem)),
+                            path,
+                            ix,
+                            raw,
+                            lineage,
+                        )
+
+                self.conn.executemany("INSERT INTO snippets VALUES(?,?,?,?,?)", rows())
                 self.stamps[path] = stamp
-                continue
-            auto = path in knownpaths or is_vera_generated_header(payload)
-
-            def rows():
-                # A pasted boilerplate repeated 200 times on one page should not build 200 index rows.
-                indexed = set()
-                for ix, raw in body_lines(payload):
-                    if denied and denied.line(raw):
-                        continue
-                    h = fingerprint(normalized(raw).encode())
-                    if h in indexed:
-                        continue
-                    indexed.add(h)
-                    lineage = 2 if h in fingerprints else int(auto)
-                    yield (
-                        " ".join(token_list(raw + " " + PurePosixPath(path).stem)),
-                        path,
-                        ix,
-                        raw,
-                        lineage,
-                    )
-
-            self.conn.executemany("INSERT INTO snippets VALUES(?,?,?,?,?)", rows())
-            self.stamps[path] = stamp
-        gone = self.stamps.keys() - seen
-        for path in gone:
-            self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
-            self.stamps.pop(path, None)
-        self.conn.commit()
-        self.next_refresh = time.monotonic() + 5.0
+            gone = self.stamps.keys() - seen
+            for path in gone:
+                self.conn.execute("DELETE FROM snippets WHERE path=?", (path,))
+                self.stamps.pop(path, None)
+            self.conn.commit()
+            self.next_refresh = time.monotonic() + 5.0
+        except BaseException:
+            if self.conn is not None:
+                self.conn.rollback()
+            self.stamps = prev_stamps
+            raise
 
     def page(
         self,

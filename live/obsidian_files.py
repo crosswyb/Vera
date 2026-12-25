@@ -2,6 +2,7 @@
 
 import contextlib
 import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -167,6 +168,103 @@ def safe_label(value, cap=65):
 
 def fingerprint(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def canonical_dir_path(path):
+    """Return the kernel-canonical directory path on case-insensitive filesystems without following symlinks."""
+    p = Path(path)
+    if sys.platform != "darwin":
+        return p
+    try:
+        fd = os.open(p, DIR_FLAGS)
+    except OSError:
+        return p
+    try:
+        st = os.fstat(fd)
+        raw = fcntl.fcntl(fd, 50, bytes(1024)).split(b"\x00", 1)[0]
+        cand = Path(os.fsdecode(raw))
+        cand_st = os.stat(cand, follow_symlinks=False)
+        if (
+            cand.is_absolute()
+            and (cand_st.st_dev, cand_st.st_ino) == (st.st_dev, st.st_ino)
+            and cand.resolve(strict=True) == cand
+            and not cand.is_symlink()
+        ):
+            return cand
+    except (OSError, ValueError):
+        pass
+    finally:
+        os.close(fd)
+    return p
+
+
+def resolve_existing_prefix(path):
+    """Resolve symlinks on the deepest existing prefix while preserving non-existent trailing segments."""
+    p = Path(path).expanduser()
+    missing = []
+    cur = p
+    while True:
+        try:
+            resolved = cur.resolve(strict=True)
+            resolved = canonical_dir_path(resolved)
+            break
+        except OSError:
+            parent = cur.parent
+            if parent == cur:
+                resolved = cur
+                break
+            missing.append(cur.name)
+            cur = parent
+    for part in reversed(missing):
+        resolved = resolved / part
+    return resolved
+
+
+def _physical_lineage(path):
+    """Return (target_dev_ino_or_None, ancestor_dev_ino_set) for existing path components."""
+    p = Path(path)
+    target = None
+    try:
+        st = os.stat(p)
+        target = (st.st_dev, st.st_ino)
+    except OSError:
+        pass
+    ancestors = set()
+    cur = p
+    while True:
+        try:
+            st = os.stat(cur)
+            ancestors.add((st.st_dev, st.st_ino))
+        except OSError:
+            pass
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return target, ancestors
+
+
+def path_is_within(child, parent):
+    """Case- and inode-aware containment check: True if `child` is equal to or inside `parent`."""
+    c = resolve_existing_prefix(child)
+    p = resolve_existing_prefix(parent)
+    if c.is_relative_to(p):
+        return True
+    _, c_ancestors = _physical_lineage(c)
+    p_target, _ = _physical_lineage(p)
+    if p_target is not None and p_target in c_ancestors:
+        return True
+    if p_target is None:
+        fc = tuple(unicodedata.normalize("NFC", s).casefold() for s in c.parts)
+        fp = tuple(unicodedata.normalize("NFC", s).casefold() for s in p.parts)
+        if fc[: len(fp)] == fp:
+            return True
+    return False
+
+
+def paths_overlap(a, b):
+    """Bidirectional case- and inode-aware overlap check between two directory roots."""
+    return path_is_within(a, b) or path_is_within(b, a)
 
 
 def exclusive_move(fd, source, dest):

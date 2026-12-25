@@ -20,6 +20,26 @@ from live.model_transport import ModelSessions, ModelRequestError, model_http_er
 from live.provider_settings import loopback_url, search_fetch_endpoint, search_request_endpoint
 
 
+_IPV6_LOCAL_NAT64 = ipaddress.ip_network("64:ff9b:1::/48")
+_IPV6_WELL_KNOWN_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+_IPV6_SIIT_TRANSLATED = ipaddress.ip_network("::ffff:0:0:0/96")
+
+
+def _embedded_ipv4_addresses(address):
+    if not isinstance(address, ipaddress.IPv6Address):
+        return ()
+    extracted = []
+    if address.ipv4_mapped is not None:
+        extracted.append(address.ipv4_mapped)
+    if address.sixtofour is not None:
+        extracted.append(address.sixtofour)
+    if address.teredo is not None:
+        extracted.extend(address.teredo)
+    if address in _IPV6_WELL_KNOWN_NAT64 or address in _IPV6_SIIT_TRANSLATED:
+        extracted.append(ipaddress.IPv4Address(int(address) & 0xFFFFFFFF))
+    return tuple(extracted)
+
+
 def source_url(url):
     if not isinstance(url, str) or len(url) > 3000 or "\\" in url or any(ch.isspace() or ord(ch) < 32 for ch in url):
         raise ValueError("invalid public source URL")
@@ -42,8 +62,13 @@ def source_url(url):
         else:
             raise ValueError("ambiguous source host")
         address = None
-    if address is not None and not address.is_global:
-        raise ValueError("private source URL rejected")
+    if address is not None:
+        if getattr(address, "scope_id", None) or not address.is_global:
+            raise ValueError("private source URL rejected")
+        if isinstance(address, ipaddress.IPv6Address) and address in _IPV6_LOCAL_NAT64:
+            raise ValueError("private source URL rejected")
+        if any(not v4.is_global for v4 in _embedded_ipv4_addresses(address)):
+            raise ValueError("private source URL rejected")
     if parsed.port not in {None, 80, 443}:
         raise ValueError("unsupported source URL")
     return url

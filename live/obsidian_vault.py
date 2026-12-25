@@ -7,15 +7,18 @@ import os
 from pathlib import Path
 import secrets
 import time
+import unicodedata
 
 from live.obsidian_files import (
     VaultFS,
+    canonical_dir_path,
     components,
     exclusive_move,
     fingerprint,
     frontmatter_all_scalars,
     frontmatter_all_vera_ids,
     frontmatter_vera_id,
+    paths_overlap,
     safe_label,
 )
 from live.obsidian_render import (
@@ -199,15 +202,44 @@ class VaultService:
                 if m.get("output_root")
             )
             for e in excluded:
-                q = Path(e).resolve()
                 require(
-                    not (p.is_relative_to(q) or q.is_relative_to(p)),
+                    not paths_overlap(p, e),
                     "库不能与 Vera 状态或会议归档重叠",
                     400,
                 )
             identity = VaultFS.identify(p)
-            matches = [v for v in scoped(db, GRANT, principal) if v["root"] == str(p)]
+            p = canonical_dir_path(p)
+            grants = scoped(db, GRANT, principal)
+            folded_p = unicodedata.normalize("NFC", str(p)).casefold()
+            matches = [
+                v
+                for v in grants
+                if v["root"] == str(p)
+                or (
+                    v["identity"][:2] == identity[:2]
+                    and unicodedata.normalize("NFC", v["root"]).casefold() == folded_p
+                )
+            ]
+            if not matches and len(identity) > 2:
+                remounted = []
+                for v in grants:
+                    old = v["identity"]
+                    if len(old) > 2 and old[1:] == identity[1:] and old[0] != identity[0]:
+                        try:
+                            still_there = VaultFS.identify(v["root"]) == old
+                        except (OSError, LiveError):
+                            still_there = False
+                        if not still_there:
+                            remounted.append(v)
+                if len(remounted) == 1:
+                    matches = remounted
             require(len(matches) <= 1, "此位置已有多条库授权，请先核对并断开重复项", 409)
+            if not matches:
+                require(
+                    not any(v["identity"][:2] == identity[:2] for v in grants),
+                    "此目录已存在库授权，请先核对并断开原授权",
+                    409,
+                )
             if matches:
                 v = matches[0]
                 old = v["identity"]
@@ -218,17 +250,22 @@ class VaultService:
                 )
                 if old[0] == identity[0]:
                     require(reconnect is None, "重连确认已失效，请重新选择", 409)
-                    if old != identity:
+                    if old != identity or v["root"] != str(p):
                         v["identity"] = identity
+                        v["root"] = str(p)
                         self.store._put(db, GRANT, v["id"], v)
                     return public(v)
                 # Bind native confirmation to both the selected directory and the
                 # exact permissions it would restore. Do not read notes before it.
-                token = opaque("reconnect", v["id"], v["epoch"], old, identity)
+                token = (
+                    opaque("reconnect", v["id"], v["epoch"], old, identity)
+                    if v["root"] == str(p)
+                    else opaque("reconnect", v["id"], v["epoch"], old, identity, str(p))
+                )
                 if reconnect is None:
                     return {"reconnect": token}
                 require(reconnect == token, "重连确认已失效，请重新选择", 409)
-                self._reconnect(db, principal, v, identity)
+                self._reconnect(db, principal, v, identity, new_root=str(p))
                 return public(v)
             require(reconnect is None, "原库授权已断开，请重新选择", 409)
             v = {
@@ -261,30 +298,52 @@ class VaultService:
             self.store._put(db, GRANT, v["id"], v)
             return public(v)
 
-    def _reconnect(self, db, principal, v, identity):
+    def _reconnect(self, db, principal, v, identity, *, new_root=None):
         old = v["identity"]
-        fs = VaultFS(v["root"], identity)
-        # A legacy grant has no volume UUID. The same path and inode alone
-        # cannot establish continuity across volumes. Require a saved export.
-        verified = len(old) > 2
+        target_root = new_root or v["root"]
+        fs = VaultFS(target_root, identity)
+        # Verify exported Markdown pages on remount even when volume UUID matches,
+        # so tampered or replaced notes never silently inherit prior file_id trust.
+        prior_md = 0
+        verified_md = 0
+        tampered = False
         for record in scoped(db, ART, principal, v["id"]):
             key = record.get("file_id")
             if record["state"] != "written" or not key or key[0] != old[0]:
                 continue
-            try:
-                current = fs.entity_identity(record["path"])[:2]
+            if record["kind"] == "audio":
+                try:
+                    current = fs.entity_identity(record["path"])[:2]
+                except (LiveError, OSError):
+                    continue
                 if current[1] != key[1]:
                     continue
-                if not verified and record["kind"] != "audio":
-                    data, _ = fs.read(record["path"], expected=current)
-                    verified = fingerprint(data) == record["hash"]
-            except (LiveError, OSError):
+                record["file_id"] = current
+                self.store._put(db, ART, record["id"], record)
                 continue
+            prior_md += 1
+            try:
+                data, current = fs.read(record["path"], expected=None)
+            except FileNotFoundError:
+                continue
+            except (LiveError, OSError):
+                tampered = True
+                continue
+            if current[1] != key[1] or not (
+                fingerprint(data) == record["hash"]
+                or frontmatter_vera_id(data) == record["id"]
+            ):
+                tampered = True
+                continue
+            verified_md += 1
             record["file_id"] = current
             self.store._put(db, ART, record["id"], record)
+        verified = (not tampered) and (
+            verified_md > 0 if (len(old) <= 2 or prior_md > 0) else True
+        )
         require(
             verified,
-            "旧授权缺少磁盘标识，无法核对原库导出页。请恢复原页后重试，或断开后重新授权。",
+            "旧授权缺少磁盘标识或无法核对原库导出页。请恢复原页后重试，或断开后重新授权。",
             409,
         )
         for binding in scoped(db, REL, principal, v["id"]):
@@ -302,7 +361,8 @@ class VaultService:
             if obj:
                 binding["object_key"] = current
             self.store._put(db, REL, binding["id"], binding)
-        require(VaultFS.identify(v["root"]) == identity, "库位置有变化，请重新选择", 409)
+        require(VaultFS.identify(target_root) == identity, "库位置有变化，请重新选择", 409)
+        v["root"] = target_root
         v["identity"] = identity
         v["epoch"] += 1
         self.store._put(db, GRANT, v["id"], v)
@@ -1048,6 +1108,8 @@ class VaultService:
             if other_path == receipt["path"]:
                 continue
             try:
+                if list(fs.file_stamp(other_path)[:2]) == identity:
+                    continue
                 hdr = fs.read_header(other_path)
             except (OSError, LiveError):
                 continue

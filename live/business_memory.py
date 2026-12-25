@@ -1227,7 +1227,14 @@ class BusinessMemory:
         with self.store.transaction() as db:
             project = self._owner(db, principal)
             meeting = self._meeting(db, project, meeting_id)
-            require(meeting and meeting["state"] in {"active", "ended"}, "会议已不可用", 404)
+            require(meeting is not None, "会议已不可用", 404)
+            require(
+                meeting["state"] not in {"deleting", "delete_failed"},
+                "会议正在删除，暂不可修改记忆排除状态",
+                409,
+                code="meeting_deletion_fenced",
+            )
+            require(meeting["state"] in {"active", "ended"}, "会议已不可用", 404)
             key = project + ":" + meeting_id
             source = self._read(db, _SOURCE, key)
             if excluded:

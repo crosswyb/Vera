@@ -216,25 +216,22 @@ def verified_cards(wb, db, m, segments):
             )
         if not refs:
             continue
+        from live.search_providers import source_url
+
         links = []
         for a in result.get("sources", []):
             if a.get("read_status") != "read" or not a.get("content_hash"):
                 continue
-            url = a.get("url") or ""
+            raw_url = a.get("url") or ""
+            if not isinstance(raw_url, str) or any(
+                c.isspace() or ord(c) < 32 for c in raw_url
+            ):
+                continue
+            url = raw_url.split("#", 1)[0]
             try:
+                source_url(url)
                 parts = urlsplit(url)
-                if (
-                    parts.scheme != "https"
-                    or not parts.hostname
-                    or parts.username
-                    or parts.password
-                    or parts.query
-                    or parts.fragment
-                    or not re.fullmatch(r"[a-zA-Z0-9.-]+", parts.hostname)
-                    or "." not in parts.hostname
-                    or parts.hostname.endswith((".local", ".internal", ".localhost"))
-                    or any(c.isspace() for c in url)
-                ):
+                if parts.scheme != "https" or parts.port not in {None, 443} or not parts.hostname:
                     continue
             except (UnicodeError, ValueError):
                 continue
@@ -818,6 +815,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
     result = {
         "enabled": True,
         "complete": False,
+        "basis_stale": False,
         "state": state,
         "transcript_gaps": bool(_coverage_incomplete(m)),
         "generation_issue": {
@@ -866,10 +864,15 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
     ).fetchone()
     if not item:
         return result
-    result.update(run=run, revision=rev, coverage=json.loads(item[1]))
-    if snapshot(wb, db, m)[2] != item[0]:
-        result.update(state="stale")
-        return result
+    basis_stale = snapshot(wb, db, m)[2] != item[0]
+    result.update(
+        run=run,
+        revision=rev,
+        coverage=json.loads(item[1]),
+        basis_stale=basis_stale,
+    )
+    if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed"}:
+        result["state"] = "stale"
     fs = [
         json.loads(r[0])
         for r in db.execute(
@@ -935,7 +938,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
                 },
             )
     sections["sources"] = list(unique.values())
-    result.update(complete=True)
+    result.update(complete=not basis_stale)
     return result
 
 
@@ -984,6 +987,11 @@ def render(projection):
         f"# {literal(projection['title'])} · 会议纪要",
         "",
         f"> 事实修订 {projection['revision']}。不含私人手记。",
+        *(
+            ["> 原话或查证依据已更新；本文件展示上一版已核对纪要，重生成前不会覆盖。"]
+            if projection.get("basis_stale")
+            else []
+        ),
         *(
             ["> 转写或录音存在缺口；本文件仅涵盖已保存的原话。"]
             if projection.get("transcript_gaps")
@@ -1665,11 +1673,14 @@ def finish(wb, actor, work, result):
         summary["minutes_v2_requested"] = True
         wb._end_attempt(db, m, "completed")
         wb._save(db, m)
+        wb.business_memory.refresh_learning_sources(db, m)
         db.execute(
             "DELETE FROM wb_minutes_page WHERE project=? AND mid=?",
             (m["project_id"], m["id"]),
         )
     wb.publish_index(m["id"])
+    if hasattr(wb, "_notify_work"):
+        wb._notify_work()
     return owner  # Caller releases the provider lock before optional local archive I/O.
 
 
@@ -1684,6 +1695,8 @@ def original_hints(wb, db, meeting):
         return None
     proj = make_projection(wb, db, meeting, None, allow_edits=False)
     result = {"topics": [], "decisions": [], "actions": [], "open_questions": []}
+    if not proj["complete"] or proj.get("basis_stale"):
+        return result
     for target, secs in {
         "topics": ("focus", "discussion"),
         "decisions": ("decisions",),
