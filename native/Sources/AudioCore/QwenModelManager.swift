@@ -226,11 +226,7 @@ public actor QwenModelManager {
         if let storageDirectory {
             self.storageDirectory = storageDirectory
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-            self.storageDirectory = appSupport
-                .appendingPathComponent("ZSJH/Models", isDirectory: true)
-                .appendingPathComponent(QwenModelManifest.modelID, isDirectory: true)
+            self.storageDirectory = VeraWorkspaceIsolation.resolveQwenModelDirectory().url
         }
         self.files = files
         self.totalBytes = files.reduce(0) { $0 + $1.bytes }
@@ -352,7 +348,7 @@ public actor QwenModelManager {
                 }
             }
             for dir in candidateDirs {
-                if Self.directoryHasMatchingFileSizes(dir, files: files) {
+                if Self.cacheSnapshotHasMatchingFiles(dir, hubRoot: hubRoot, files: files) {
                     return dir
                 }
             }
@@ -423,6 +419,11 @@ public actor QwenModelManager {
                     let fm = FileManager.default
                     try? fm.removeItem(at: partURL)
                     try fm.copyItem(at: resolvedSource, to: partURL)
+                    let copiedDigest = try Self.sha256Hex(of: partURL)
+                    guard copiedDigest == spec.sha256 else {
+                        try? fm.removeItem(at: partURL)
+                        throw QwenModelError.checksumMismatch(file: spec.name)
+                    }
                     try Task.checkCancellation()
                     try Self.promoteVerifiedPart(partURL: partURL, finalURL: finalURL)
                 }.value
@@ -937,9 +938,41 @@ public actor QwenModelManager {
     }
 
     private static func directoryHasMatchingFileSizes(_ directory: URL, files: [QwenModelFileSpec]) -> Bool {
+        let uid = geteuid()
         for spec in files {
-            let fileURL = directory.appendingPathComponent(spec.name).resolvingSymlinksInPath()
-            guard fileSize(at: fileURL) == spec.bytes else {
+            let fileURL = directory.appendingPathComponent(spec.name)
+            var st = stat()
+            guard Darwin.lstat(fileURL.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == uid,
+                  st.st_nlink == 1,
+                  (st.st_mode & 0o022) == 0,
+                  st.st_size == spec.bytes else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func cacheSnapshotHasMatchingFiles(
+        _ snapshotDir: URL,
+        hubRoot: URL,
+        files: [QwenModelFileSpec]
+    ) -> Bool {
+        let uid = geteuid()
+        let canonicalHub = hubRoot.standardizedFileURL.resolvingSymlinksInPath().path
+        let hubPrefix = canonicalHub.hasSuffix("/") ? canonicalHub : canonicalHub + "/"
+        for spec in files {
+            let resolved = snapshotDir.appendingPathComponent(spec.name).resolvingSymlinksInPath()
+            let resolvedPath = resolved.standardizedFileURL.path
+            guard resolvedPath.hasPrefix(hubPrefix) else {
+                return false
+            }
+            var st = stat()
+            guard Darwin.lstat(resolvedPath, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFREG,
+                  st.st_uid == uid,
+                  st.st_size == spec.bytes else {
                 return false
             }
         }

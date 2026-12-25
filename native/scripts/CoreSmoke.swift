@@ -120,6 +120,24 @@ struct CoreSmoke {
         try FileManager.default.removeItem(at: blobFile)
         let verifiedNow = try await manager.verifyIntegrity(deepHash: true)
         try require(verifiedNow, "imported model is standalone and passes SHA-256")
+        // Group/world-writable file or symlink in storageDirectory must fail lstat check in isInstalled().
+        let installedConfigURL = modelStoreDir.appendingPathComponent("config.json")
+        _ = Darwin.chmod(installedConfigURL.path, 0o666)
+        let writableInstalled = await manager.isInstalled()
+        try require(!writableInstalled, "world-writable file in Qwen storageDirectory must fail isInstalled()")
+        _ = Darwin.chmod(installedConfigURL.path, 0o600)
+        let restoredPermInstalled = await manager.isInstalled()
+        try require(restoredPermInstalled, "restored 0600 file in Qwen storageDirectory must pass isInstalled()")
+        let externalTarget = temporary.appendingPathComponent("external-config.json")
+        try sampleContent.write(to: externalTarget)
+        _ = Darwin.chmod(externalTarget.path, 0o600)
+        try FileManager.default.removeItem(at: installedConfigURL)
+        try FileManager.default.createSymbolicLink(at: installedConfigURL, withDestinationURL: externalTarget)
+        let symlinkInstalled = await manager.isInstalled()
+        try require(!symlinkInstalled, "symlink in Qwen storageDirectory must fail lstat check in isInstalled()")
+        try FileManager.default.removeItem(at: installedConfigURL)
+        try sampleContent.write(to: installedConfigURL)
+        _ = Darwin.chmod(installedConfigURL.path, 0o600)
         // Tampering with installed file must fail deep integrity verification.
         try Data("tampered!!12345678901".utf8).write(to: modelStoreDir.appendingPathComponent("config.json"))
         var caughtTamper = false
@@ -341,6 +359,29 @@ struct CoreSmoke {
         }
         try require(workerCancelled, "FileTranscription.cancel() propagates cancellation to active QwenASRClient task")
         await cancelClient.shutdown()
+
+        // Verify QwenASRClient environment sanitization & synchronous exit termination hook.
+        let sanitizedEnv = QwenASRClient.makeSanitizedWorkerEnvironment(hostEnvironment: [
+            "HOME": "/tmp/synthetic-home",
+            "ZSJH_MLX_SHADERS_JSON": "/tmp/shaders.json",
+            "UNAPPROVED_HOST_MARKER": "dropped",
+            "PATH": "/opt/custom/bin",
+        ])
+        try require(
+            sanitizedEnv["HOME"] == "/tmp/synthetic-home"
+                && sanitizedEnv["ZSJH_MLX_SHADERS_JSON"] == "/tmp/shaders.json"
+                && sanitizedEnv["UNAPPROVED_HOST_MARKER"] == nil
+                && sanitizedEnv["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin",
+            "QwenASRClient.makeSanitizedWorkerEnvironment must strip unapproved vars and lock PATH"
+        )
+        let syncKillClient = QwenASRClient(binaryOverride: mockWorker, modelDirectoryOverride: temporary, idleTimeoutSeconds: 30, maxLiveBacklog: 2)
+        try await syncKillClient.warmup(modelDirectory: temporary, timeoutSeconds: 5.0)
+        let runningBeforeSyncKill = await syncKillClient.isWorkerRunning
+        try require(runningBeforeSyncKill, "Mock Qwen worker must be running after warmup")
+        syncKillClient.terminateProcessSynchronously()
+        let runningAfterSyncKill = await syncKillClient.isWorkerRunning
+        try require(!runningAfterSyncKill, "terminateProcessSynchronously() must synchronously reap running Qwen worker")
+        await syncKillClient.shutdown()
 
         print("AudioCore smoke: transcript, lifecycle, WAV, Opus-in-M4A, QwenModelManager and QwenASRClient checks passed; no capture or external service used.")
     }

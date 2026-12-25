@@ -316,6 +316,7 @@ private final class Host {
         lease?.revoke()
         probe?.cancel()
         await core.stop()
+        await QwenASRClient.shared.shutdown()
         await sealingTask?.value
         await writer.flush()
     }
@@ -358,6 +359,14 @@ struct AudioHelperMain {
         }
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.accessory)
+        signal(SIGTERM, SIG_IGN)
+        let sigTermSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
+        sigTermSource.setEventHandler {
+            QwenASRClient.shared.terminateProcessSynchronously()
+            VeraChildProcessRegistry.terminateDirectManagedChildrenSynchronously(names: ["ZSJHQwenASR"])
+            exit(0)
+        }
+        sigTermSource.resume()
         let host = Host()
         if CommandLine.arguments.contains("--model-status") {
             let locale = "zh-CN"

@@ -234,12 +234,13 @@ struct LoginKeychainSpeakerKeys: SpeakerMasterKeyProvider {
             var addQuery = baseQuery(domain)
             addQuery[kSecUseKeychain] = kc
             addQuery[kSecValueData] = raw
-            var status = SecItemAdd(addQuery as CFDictionary, nil)
+            let status = SecItemAdd(addQuery as CFDictionary, nil)
             if status == errSecDuplicateItem {
-                var delQuery = baseQuery(domain)
-                delQuery[kSecMatchSearchList] = [kc]
-                SecItemDelete(delQuery as CFDictionary)
-                status = SecItemAdd(addQuery as CFDictionary, nil)
+                if let existing = try? read(domain: domain),
+                   existing.withUnsafeBytes({ Data($0) }) == raw {
+                    return
+                }
+                throw SpeakerVaultError.conflict
             }
             guard status == errSecSuccess else { throw SpeakerVaultError.unavailable }
             let verified = try read(domain: domain)
@@ -356,6 +357,10 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
     func importKey(_ key: SymmetricKey, domain: UUID) throws {
         let raw = key.withUnsafeBytes { Data($0) }
         guard raw.count == 32 else { throw SpeakerVaultError.corrupt }
+        if let existing = try? read(domain: domain),
+           existing.withUnsafeBytes({ Data($0) }) == raw {
+            return
+        }
         let dirFD = open(root.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else { throw SpeakerVaultError.unavailable }
         defer { close(dirFD) }
@@ -365,23 +370,22 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
             throw SpeakerVaultError.unsafeDirectory
         }
         let finalName = keyFileName(domain: domain)
-        let tmpName = finalName + ".tmp"
-        var stale = stat()
-        if fstatat(dirFD, tmpName, &stale, AT_SYMLINK_NOFOLLOW) == 0 {
-            guard (stale.st_mode & S_IFMT) == S_IFREG, stale.st_uid == geteuid(),
-                  stale.st_nlink == 1, (stale.st_mode & 0o077) == 0,
-                  unlinkat(dirFD, tmpName, 0) == 0 else {
-                throw SpeakerVaultError.unsafeDirectory
-            }
+        var existingStat = stat()
+        if fstatat(dirFD, finalName, &existingStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            throw SpeakerVaultError.conflict
         }
+        let tmpName = "\(finalName).import.\(UUID().uuidString).tmp"
         let fd = openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw SpeakerVaultError.unavailable }
+        var tmpLinked = true
+        defer {
+            if tmpLinked { _ = unlinkat(dirFD, tmpName, 0) }
+        }
         do {
             try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: raw)
             guard fsync(fd) == 0 else { throw SpeakerVaultError.unavailable }
         } catch {
             close(fd)
-            _ = unlinkat(dirFD, tmpName, 0)
             throw error
         }
         close(fd)
@@ -389,8 +393,12 @@ struct IsolatedFileSpeakerKeys: SpeakerMasterKeyProvider {
         var vals = URLResourceValues()
         vals.isExcludedFromBackup = true
         try tmpURL.setResourceValues(vals)
-        guard renameat(dirFD, tmpName, dirFD, finalName) == 0, fsync(dirFD) == 0 else {
-            _ = unlinkat(dirFD, tmpName, 0)
+        if linkat(dirFD, tmpName, dirFD, finalName, 0) != 0 {
+            throw errno == EEXIST ? SpeakerVaultError.conflict : SpeakerVaultError.unavailable
+        }
+        _ = unlinkat(dirFD, tmpName, 0)
+        tmpLinked = false
+        guard fsync(dirFD) == 0 else {
             throw SpeakerVaultError.unavailable
         }
         let verified = try read(domain: domain)
@@ -911,6 +919,8 @@ final class SpeakerVault {
                 let existingMaster = try legacyKeys.read(domain: scope.domain)
                 try importKey(existingMaster)
                 migratedMasterKey = existingMaster
+            } catch let error as SpeakerVaultError where error == .conflict {
+                throw error
             } catch {
                 guard allowEmptyDomainRekey, Self.domainHasNoCiphertextBlobs(dirPath: location.path) else {
                     throw error

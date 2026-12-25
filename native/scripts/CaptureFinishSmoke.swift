@@ -71,12 +71,49 @@ private func verifyOriginalSaveStaging() throws {
     try cleaned()
     do {
         let stage = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
+        if let stageFolder = try files.contentsOfDirectory(atPath: root.path).first(where: { $0.hasPrefix(".vera-original-") }) {
+            let stagedPath = root.appendingPathComponent(stageFolder).appendingPathComponent("original.caf").path
+            var before = stat()
+            precondition(lstat(stagedPath, &before) == 0)
+            usleep(5_000)
+            let xattrVal = Array("utf-8".utf8)
+            let rc = xattrVal.withUnsafeBytes { raw in
+                setxattr(stagedPath, "com.apple.TextEncoding", raw.baseAddress, raw.count, 0, XATTR_NOFOLLOW)
+            }
+            precondition(rc == 0, "setxattr on staged original failed")
+            var after = stat()
+            precondition(lstat(stagedPath, &after) == 0)
+            precondition(after.st_mtimespec.tv_sec == before.st_mtimespec.tv_sec
+                         && after.st_mtimespec.tv_nsec == before.st_mtimespec.tv_nsec,
+                         "xattr mutation must not alter mtime")
+            precondition(after.st_ctimespec.tv_sec != before.st_ctimespec.tv_sec
+                         || after.st_ctimespec.tv_nsec != before.st_ctimespec.tv_nsec,
+                         "xattr mutation must advance ctime to exercise P1-M1")
+        } else {
+            preconditionFailure("Expected hidden .vera-original-* staging folder")
+        }
         try stage.publish()
     }
     let published = try Data(contentsOf: destination)
     let permissions = try files.attributesOfItem(atPath: destination.path)[.posixPermissions] as? NSNumber
     precondition(published == data && permissions?.intValue == 0o600)
     try files.removeItem(at: destination)
+    try cleaned()
+    do {
+        let stage = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
+        if let stageFolder = try files.contentsOfDirectory(atPath: root.path).first(where: { $0.hasPrefix(".vera-original-") }) {
+            let stagedPath = root.appendingPathComponent(stageFolder).appendingPathComponent("original.caf").path
+            var st = stat()
+            precondition(lstat(stagedPath, &st) == 0)
+            var times = [st.st_atimespec, timespec(tv_sec: st.st_mtimespec.tv_sec + 2, tv_nsec: st.st_mtimespec.tv_nsec)]
+            precondition(utimensat(AT_FDCWD, stagedPath, &times, AT_SYMLINK_NOFOLLOW) == 0)
+        }
+        var rejectedMtimeTamper = false
+        do { try stage.publish() }
+        catch { rejectedMtimeTamper = true }
+        precondition(rejectedMtimeTamper && !files.fileExists(atPath: destination.path),
+                     "mtime mutation on staged file must still fail closed")
+    }
     try cleaned()
     do {
         let stage = try OriginalSaveStaging.prepare(source, destination: destination, choice: choice)
@@ -407,6 +444,7 @@ extension DesktopController {
         let transport = URLSessionConfiguration.ephemeral
         transport.protocolClasses = [FixtureCaptureAck.self]
         host.session = URLSession(configuration: transport)
+        host.resumeSession = host.session
         host.port = 12345; host.agentToken = "fixture-agent"; host.speechToken = "fixture-speech"
         host.processActiveOutbox(complete, directory: directory)
         await host.outboxTask?.value
@@ -434,6 +472,7 @@ extension DesktopController {
         let transport = URLSessionConfiguration.ephemeral
         transport.protocolClasses = [FixtureCaptureAck.self]
         host.session = URLSession(configuration: transport)
+        host.resumeSession = host.session
         host.pageLoaded = true
         let meeting = "synthetic-config", epoch = UUID().uuidString
         let directory = host.outboxRoot.appendingPathComponent(epoch)
@@ -860,6 +899,19 @@ private final class FixtureSpeakerSocket {
         return (start, data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) })
     }
 
+    func rawHeader() throws -> (magic: UInt32, start: UInt64, count: Int) {
+        if client < 0 {
+            guard readable(listener, wait: 1500) else { throw DesktopError(message: "No speaker connection") }
+            client = Darwin.accept(listener, nil, nil)
+            guard client >= 0 else { throw DesktopError(message: "Speaker accept failed") }
+        }
+        let header = try read(16)
+        let magic = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self).littleEndian }
+        let start = header.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 4, as: UInt64.self).littleEndian }
+        let count = header.withUnsafeBytes { Int($0.loadUnaligned(fromByteOffset: 12, as: UInt32.self).littleEndian) }
+        return (magic, start, count)
+    }
+
     deinit {
         if client >= 0 { Darwin.close(client) }
         if listener >= 0 {
@@ -1179,6 +1231,185 @@ private func waitForSpeakerFixture(_ condition: () -> Bool) async throws {
 }
 
 @MainActor
+private func verifySpeakerBackpressure() async throws {
+    let source = FixtureQuitAudioSource()
+    let core = AudioCore(makeSource: { _, _ in source })
+    let sid = "ls_2_0123456789ab"
+    let socket = try FixtureSpeakerSocket(.system)
+    var receipts: [[String]] = []
+    core.onSpeakerAttached = { _, _, _, sources in receipts.append(sources) }
+    var recorded: UInt64 = 0
+    core.onEvent = { event in
+        if event.type == "audio.level" { recorded = event.framesReceived ?? 0 }
+        precondition(event.type != "audio.gap" && event.type != "audio.error")
+    }
+    try await core.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                               captureEpoch: "slow", speakerLiveTargets: [socket.target],
+                               speakerPrebufferEnabled: true, speakerSessionID: sid))
+    try await waitForSpeakerFixture { receipts.last == ["system"] }
+    // Stall the verified peer after a successful attachment. Main capture must keep advancing.
+    let block = speakerPCM(0, frames: 16_000)
+    for _ in 0..<12 { source.onAudio?(block) }
+    try await waitForSpeakerFixture { core.reportStatus(); return recorded == 192_000 }
+    try await waitForSpeakerFixture { receipts.last == [] }
+    precondition(core.state == "running")
+    core.revokeSpeakerProcessing(epoch: "slow", sessionID: sid)
+    let replacement = try FixtureSpeakerSocket(.system)
+    precondition(!core.attachSpeakerProcessing(epoch: "slow", sessionID: sid, targets: [replacement.target]))
+    await core.stop()
+    precondition(!replacement.hasConnection)
+
+    // Verify graceful stop drains authorized PCM and emits the zero-sample VSPK EOF marker.
+    let gracefulSource = FixtureQuitAudioSource()
+    let gracefulCore = AudioCore(makeSource: { _, _ in gracefulSource })
+    let gracefulSocket = try FixtureSpeakerSocket(.system)
+    var gracefulAttached = false
+    gracefulCore.onSpeakerAttached = { _, _, _, sources in
+        if sources == ["system"] { gracefulAttached = true }
+    }
+    var gracefulFrames: UInt64 = 0
+    gracefulCore.onEvent = { event in
+        if event.type == "audio.level" { gracefulFrames = event.framesReceived ?? 0 }
+    }
+    try await gracefulCore.start(.init(meetingID: "fixture", sources: [.system], transcribe: false,
+                                       captureEpoch: "graceful-eof", speakerLiveTargets: [gracefulSocket.target],
+                                       speakerPrebufferEnabled: true, speakerSessionID: "ls_12_0123456789ab"))
+    try await waitForSpeakerFixture { gracefulAttached }
+    gracefulSource.onAudio?(speakerPCM(0.25, frames: 320))
+    try await waitForSpeakerFixture { gracefulCore.reportStatus(); return gracefulFrames == 320 }
+    let livePkt = try gracefulSocket.packet()
+    precondition(livePkt.start == 0 && livePkt.samples.count == 320)
+    await gracefulCore.stop(graceful: true)
+    let eofHdr = try gracefulSocket.rawHeader()
+    precondition(eofHdr.magic == SpeakerLiveSocket.magic && eofHdr.start == 320 && eofHdr.count == 0,
+                 "Graceful stop must emit zero-sample VSPK end-of-input marker, got \(eofHdr)")
+    print("Speaker backpressure reported after attach, full capture continued, revoke blocked retry, and graceful VSPK EOF marker verified.")
+}
+
+extension DesktopController {
+    @MainActor static func verifyHostAuditContracts() throws {
+        let fakeHome = URL(fileURLWithPath: "/tmp/synthetic-home", isDirectory: true)
+        let fakeAppSupport = fakeHome.appendingPathComponent("Library/Application Support", isDirectory: true)
+
+        // 1. Workspace & model isolation matrix: (hasTeamID x envOverride x allowUnsignedDefault)
+        let unsignedDefault = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: [:], hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(unsignedDefault.stateDirectoryIsCustom
+                     && unsignedDefault.outputRootIsCustom
+                     && unsignedDefault.isUnsignedFallback
+                     && unsignedDefault.stateDirectory.path.hasPrefix("/private/tmp/vera-unsigned-501")
+                     && unsignedDefault.outputRoot.path.hasPrefix("/private/tmp/vera-unsigned-501"),
+                     "Unsigned ad-hoc build without overrides must isolate away from ~/Library/Application Support/ZSJH: \(unsignedDefault)")
+
+        let unsignedModels = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
+            environment: [:], hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let unsignedQwen = VeraWorkspaceIsolation.resolveQwenModelDirectory(
+            environment: [:], hasTeamID: false, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        precondition(unsignedModels.isIsolated && unsignedModels.url.path.hasPrefix("/private/tmp/vera-unsigned-501"),
+                     "Unsigned speaker models must isolate under unsigned state dir")
+        precondition(unsignedQwen.isIsolated && unsignedQwen.url.path.hasPrefix("/private/tmp/vera-unsigned-501"),
+                     "Unsigned Qwen models must isolate under unsigned state dir")
+
+        let signedDefault = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: [:], hasTeamID: true, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(!signedDefault.stateDirectoryIsCustom
+                     && !signedDefault.outputRootIsCustom
+                     && !signedDefault.isUnsignedFallback
+                     && signedDefault.stateDirectory.path == fakeHome.appendingPathComponent("Library/Application Support/ZSJH/Workbench").path
+                     && signedDefault.outputRoot.path == fakeHome.appendingPathComponent("Documents/ZSJH/Meetings").path,
+                     "Signed build without overrides must use standard user directories")
+
+        let signedCustomEnv = ["VERA_WORKBENCH_STATE_DIR": "/tmp/custom-vera-state"]
+        let signedCustomSpeaker = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory(
+            environment: signedCustomEnv, hasTeamID: true, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        let signedCustomQwen = VeraWorkspaceIsolation.resolveQwenModelDirectory(
+            environment: signedCustomEnv, hasTeamID: true, uid: 501, appSupportDirectory: fakeAppSupport, homeDirectory: fakeHome
+        )
+        precondition(signedCustomSpeaker.isIsolated && signedCustomSpeaker.url.path.hasPrefix("/tmp/custom-vera-state/Models/"),
+                     "Custom VERA_WORKBENCH_STATE_DIR must isolate SpeakerModels")
+        precondition(signedCustomQwen.isIsolated && signedCustomQwen.url.path.hasPrefix("/tmp/custom-vera-state/Models/"),
+                     "Custom VERA_WORKBENCH_STATE_DIR must isolate Qwen model dir")
+
+        let devOptIn = VeraWorkspaceIsolation.resolveWorkspaceDirectories(
+            environment: [VeraWorkspaceIsolation.allowUnsignedDefaultWorkspaceKey: "1"],
+            hasTeamID: false, uid: 501, homeDirectory: fakeHome, createUnsignedDirectories: false
+        )
+        precondition(!devOptIn.stateDirectoryIsCustom && !devOptIn.isUnsignedFallback,
+                     "Explicit VERA_ALLOW_UNSIGNED_DEFAULT_WORKSPACE=1 opt-in must permit default path")
+
+        // 2. Long-timeout transport routing (120s resumeSession vs 3s session)
+        precondition(Self.usesLongTimeoutTransport(path: "/internal/live/v2/meetings/m1/audio-import/finish", owner: false, hasBody: true))
+        precondition(Self.usesLongTimeoutTransport(path: "/live/v2/meetings/m1/capture/finish", owner: false, hasBody: true))
+        precondition(Self.usesLongTimeoutTransport(path: "/live/v2/vaults/native-select", owner: true, hasBody: true))
+        precondition(Self.usesLongTimeoutTransport(path: "/internal/live/v2/meetings/m1/audio-import/resume", owner: false, hasBody: true))
+        precondition(Self.usesLongTimeoutTransport(path: "/live/v2/meetings/m1/transcript/seg-1", owner: true, hasBody: false))
+        precondition(!Self.usesLongTimeoutTransport(path: "/internal/live/v2/meetings/m1/audio-events", owner: false, hasBody: true))
+        precondition(!Self.usesLongTimeoutTransport(path: "/live/v2/settings", owner: true, hasBody: false))
+
+        // 3. VERA_MINUTES_V2 truthiness, workbench.env parsing, and VERA_MINUTES_AUTHORITY_ROOT forwarding
+        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
+            precondition(Self.isMinutesV2Truthy(truthy), "Expected truthy VERA_MINUTES_V2 for \(truthy)")
+        }
+        for falsy in ["0", "false", "no", "", "2"] {
+            precondition(!Self.isMinutesV2Truthy(falsy), "Expected falsy VERA_MINUTES_V2 for \(falsy)")
+        }
+        let tmpRoot = URL(fileURLWithPath: "/private/tmp/vera-hc-" + UUID().uuidString.prefix(8), isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: tmpRoot) }
+        let envFile = tmpRoot.appendingPathComponent("workbench.env")
+        try Data("""
+        # Synthetic config comment
+        export VERA_MINUTES_V2 = "true"
+        SYNTHETIC_HOST_OPTION=plain_value # trailing comment
+        """.utf8).write(to: envFile)
+        _ = Darwin.chmod(envFile.path, 0o600)
+        precondition(Self.readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFile) == "true")
+        precondition(Self.readEnvFileValue(key: "SYNTHETIC_HOST_OPTION", envFileURL: envFile) == "plain_value")
+
+        let backendEnv = try Self.makeBackendEnvironment(
+            hostEnvironment: [
+                "VERA_MINUTES_V2": "yes",
+                "VERA_MINUTES_AUTHORITY_ROOT": "/tmp/synthetic-minutes-authority",
+                "UNAPPROVED_HOST_MARKER": "dropped",
+            ],
+            baseEnvironment: ["PATH": "/usr/bin:/bin"],
+            bundleValue: { _ in "synthetic" }
+        )
+        precondition(backendEnv["VERA_MINUTES_V2"] == "1"
+                     && backendEnv["VERA_MINUTES_AUTHORITY_ROOT"] == "/tmp/synthetic-minutes-authority"
+                     && backendEnv["UNAPPROVED_HOST_MARKER"] == nil,
+                     "makeBackendEnvironment failed VERA_MINUTES_V2 / VERA_MINUTES_AUTHORITY_ROOT forwarding")
+
+        // 4. Stale live-socket directory cleanup must remove empty/dead-socket dirs and spare active listeners
+        let emptyLiveDir = tmpRoot.appendingPathComponent("vera-spk-live-empty", isDirectory: true)
+        let deadLiveDir = tmpRoot.appendingPathComponent("vera-spk-live-dead", isDirectory: true)
+        let activeLiveDir = tmpRoot.appendingPathComponent("vera-spk-live-active", isDirectory: true)
+        for d in [emptyLiveDir, deadLiveDir, activeLiveDir] {
+            try FileManager.default.createDirectory(at: d, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        }
+        let deadSockPath = deadLiveDir.appendingPathComponent("track.sock").path
+        let deadListenFD = try SpeakerLiveSocket.listen(path: deadSockPath)
+        Darwin.close(deadListenFD) // Closes listener while leaving stale socket inode on disk
+        let activeSockPath = activeLiveDir.appendingPathComponent("track.sock").path
+        let activeListenFD = try SpeakerLiveSocket.listen(path: activeSockPath)
+        defer {
+            Darwin.close(activeListenFD)
+            _ = Darwin.unlink(activeSockPath)
+        }
+        VeraChildProcessRegistry.cleanupStaleLiveSocketDirectories(tmpRoot: tmpRoot.path)
+        precondition(!FileManager.default.fileExists(atPath: emptyLiveDir.path), "Empty vera-spk-live-* dir was not cleaned")
+        precondition(!FileManager.default.fileExists(atPath: deadLiveDir.path), "Dead-socket vera-spk-live-* dir was not cleaned")
+        precondition(FileManager.default.fileExists(atPath: activeSockPath), "Active listening vera-spk-live-* socket was wrongly removed")
+        print("Host audit contracts passed: unsigned isolation, long-timeout routing, VERA_MINUTES_V2/workbench.env parity, and stale socket cleanup.")
+    }
+}
+
+@MainActor
 private func verifySpeakerBacklog() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -1358,12 +1589,14 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        try DesktopController.verifyHostAuditContracts()
         try DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()
         try await verifyCaptureBoundaries()
         try verifyConsentGatedSpeakerRelay()
         try verifySpeakerResampling()
         try await verifySpeakerBacklog()
+        try await verifySpeakerBackpressure()
         try await verifySpeakerPreparation()
         try await verifyAuthorizedFirstSecond()
         try await DesktopController.verifyQuitRequiresLocalReceipt()

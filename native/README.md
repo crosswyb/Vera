@@ -1,6 +1,6 @@
 # Vera 原生开发
 
-[Swift 包](Package.swift)提供三个产品：`AudioCore`（采音与本地识别）、`AudioHelper`（JSONL 控制的 AppKit 音频宿主）和 `DesktopHost`（AppKit + WKWebView 桌面工作台宿主，负责启动随包本机服务并桥接音频助手）。新用户步骤见[安装与首次使用](DISTRIBUTION.md)，第三方音频来源见 [Cicada 上游记录](../third_party/cicada/UPSTREAM.md)。
+[Swift 包](Package.swift)提供四个产品：`AudioCore`（采音与本地识别）、`AudioHelper`（JSONL 控制的 AppKit 音频宿主）、`DesktopHost`（AppKit + WKWebView 桌面工作台宿主，负责启动随包本机服务并桥接音频助手）和 `SpeakerWorker`（默认关闭、按需授权启用的本机发言人分人与声纹推理子进程）。新用户步骤见[安装与首次使用](DISTRIBUTION.md)，第三方音频来源见 [Cicada 上游记录](../third_party/cicada/UPSTREAM.md)。
 
 支持范围：Apple Silicon，macOS 26+，单场会议，明确选择的中文音源。腾讯语音输出、虚拟麦克风和 AI 播报尚未实现。
 
@@ -27,6 +27,7 @@ python3 native/scripts/probe_desktop_backend.py
 - 状态与访问凭据：`~/Library/Application Support/ZSJH/Workbench/`
 - 可选私有服务配置：`~/Library/Application Support/ZSJH/Workbench/workbench.env`
 - 会议文档与录音：`~/Documents/ZSJH/Meetings/`
+- 无 `TeamIdentifier` 的本地 `ad-hoc` 开发构建在未显式指定 `VERA_WORKBENCH_STATE_DIR` / `VERA_WORKBENCH_OUTPUT_ROOT` 时，会自动重定向至 `/private/tmp/vera-unsigned-<uid>/` 隔离目录（含本机模型与声纹密钥文件隔离），不会触碰上述日常资料目录或 `login.keychain-db`。
 
 每场基础产物为会议录音、`02-全量转录.md` 和 `03-会议纪要.md`。实时录音时，电脑声音和麦克风分轨写入原始 PCM CAF；结束会议后在本机逐轨转为 M4A（AAC，每声道 64 kbps），完整解码核验帧数、采样率和声道并登记成功后才清理 CAF（“设置 → 录音归档 → 额外保留原始 CAF 录音”从下次收听生效）。中断或转码失败时保留可用 CAF 原件并支持重试归档；外部导入文件保持原格式且不随删除会议清除。
 

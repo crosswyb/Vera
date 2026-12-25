@@ -53,7 +53,6 @@ final class OriginalSaveStaging: @unchecked Sendable {
     private static func sameCheckedBytes(_ a: stat, _ b: stat) -> Bool {
         sameFile(a, b) && a.st_size == b.st_size
             && a.st_mtimespec.tv_sec == b.st_mtimespec.tv_sec && a.st_mtimespec.tv_nsec == b.st_mtimespec.tv_nsec
-            && a.st_ctimespec.tv_sec == b.st_ctimespec.tv_sec && a.st_ctimespec.tv_nsec == b.st_ctimespec.tv_nsec
     }
 
     private static func clean(_ root: Int32, _ stage: Int32, _ directory: String, _ file: String,

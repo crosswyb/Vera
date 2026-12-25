@@ -353,6 +353,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private let stateDirectory: URL
     private let stateDirectoryIsCustom: Bool
     private let outputRoot: URL
+    private let outputRootIsCustom: Bool
     private let speakerQA: SpeakerQAWorkspace?
     #if VERA_SPEAKER_QA
     private var speakerCleanupToken: String?
@@ -383,23 +384,21 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             self.stateDirectory = qa.state
             self.stateDirectoryIsCustom = true
             self.outputRoot = qa.output
+            self.outputRootIsCustom = true
         } else {
-            let resolvedState = Self.resolveDirectoryOverrideWithFlag(
-                keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"],
-                defaultRelativePath: "Library/Application Support/ZSJH/Workbench"
-            )
-            self.stateDirectory = resolvedState.url
-            self.stateDirectoryIsCustom = resolvedState.isCustomOverride
-            self.outputRoot = Self.resolveDirectoryOverride(
-                keys: ["VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT"],
-                defaultRelativePath: "Documents/ZSJH/Meetings"
-            )
+            let resolved = VeraWorkspaceIsolation.resolveWorkspaceDirectories(createUnsignedDirectories: true)
+            self.stateDirectory = resolved.stateDirectory
+            self.stateDirectoryIsCustom = resolved.stateDirectoryIsCustom
+            self.outputRoot = resolved.outputRoot
+            self.outputRootIsCustom = resolved.outputRootIsCustom
         }
         super.init()
     }
 
     private static func makeChildEnvironment(
-        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+        stateDirectoryOverride: URL? = nil,
+        outputRootOverride: URL? = nil
     ) -> [String: String] {
         let systemKeys = Set([
             "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "__CF_USER_TEXT_ENCODING",
@@ -407,6 +406,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "VERA_WORKBENCH_OUTPUT_ROOT", "ZSJH_WORKBENCH_OUTPUT_ROOT",
         ])
         var values = hostEnvironment.filter { systemKeys.contains($0.key) }
+        if let stateDirectoryOverride {
+            values["VERA_WORKBENCH_STATE_DIR"] = stateDirectoryOverride.path
+        }
+        if let outputRootOverride {
+            values["VERA_WORKBENCH_OUTPUT_ROOT"] = outputRootOverride.path
+        }
         values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         return values
     }
@@ -429,6 +434,62 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             ?? (line.contains("Failed to load Python shared library") ? "Python runtime load failed" : nil)
     }
 
+    nonisolated static func isMinutesV2Truthy(_ raw: String?) -> Bool {
+        guard let normalized = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return false
+        }
+        return normalized == "1" || normalized == "true" || normalized == "yes"
+    }
+
+    nonisolated static func readEnvFileValue(key: String, envFileURL: URL) -> String? {
+        guard !key.isEmpty else { return nil }
+        let fd = Darwin.open(envFileURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_uid == geteuid(),
+              st.st_size >= 0,
+              st.st_size <= 262_144 else {
+            return nil
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
+        guard let data = try? handle.read(upToCount: Int(st.st_size) + 1),
+              data.count <= 262_144,
+              let content = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        var found: String?
+        for rawLine in content.components(separatedBy: .newlines) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") { continue }
+            if line.hasPrefix("export ") {
+                line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let eqIdx = line.firstIndex(of: "=") else { continue }
+            let k = line[..<eqIdx].trimmingCharacters(in: .whitespaces)
+            guard k == key else { continue }
+            var val = String(line[line.index(after: eqIdx)...]).trimmingCharacters(in: .whitespaces)
+            if val.count >= 2,
+               (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                val = String(val.dropFirst().dropLast())
+            } else if let commentRange = val.range(of: " #") {
+                val = String(val[..<commentRange.lowerBound]).trimmingCharacters(in: .whitespaces)
+            }
+            found = val
+        }
+        return found
+    }
+
+    private var isMinutesV2Enabled: Bool {
+        if let raw = ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] {
+            return Self.isMinutesV2Truthy(raw)
+        }
+        let envFile = stateDirectory.appendingPathComponent("workbench.env")
+        return Self.isMinutesV2Truthy(Self.readEnvFileValue(key: "VERA_MINUTES_V2", envFileURL: envFile))
+    }
+
     private static func makeBackendEnvironment(
         hostEnvironment: [String: String] = ProcessInfo.processInfo.environment,
         baseEnvironment: [String: String],
@@ -440,8 +501,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             where hostEnvironment[key] == "1" {
             backendEnvironment[key] = "1"
         }
-        if hostEnvironment["VERA_MINUTES_V2"] == "1" {
-            backendEnvironment["VERA_MINUTES_V2"] = "1"
+        if let rawMinutesV2 = hostEnvironment["VERA_MINUTES_V2"] {
+            backendEnvironment["VERA_MINUTES_V2"] = isMinutesV2Truthy(rawMinutesV2) ? "1" : "0"
+        }
+        if let rawAuthority = hostEnvironment["VERA_MINUTES_AUTHORITY_ROOT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawAuthority.isEmpty {
+            backendEnvironment["VERA_MINUTES_AUTHORITY_ROOT"] = rawAuthority
         }
         if let raw = hostEnvironment[finishedMemoryAskOptOutKey] {
             guard raw == "0" || raw == "1" else {
@@ -456,7 +522,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var childEnvironment: [String: String] {
-        Self.makeChildEnvironment()
+        Self.makeChildEnvironment(
+            stateDirectoryOverride: stateDirectoryIsCustom ? stateDirectory : nil,
+            outputRootOverride: outputRootIsCustom ? outputRoot : nil
+        )
     }
 
     private static func raiseFileDescriptorLimit(target: rlim_t = 4096) {
@@ -981,6 +1050,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         if let coord = speakerLocalCoordinator {
             speakerLocalCoordinator = nil
             Task { await coord.shutdown() }
+        }
+        if closing {
+            VeraChildProcessRegistry.terminateDirectManagedChildrenSynchronously(names: ["SpeakerWorker"])
+            VeraChildProcessRegistry.cleanupStaleLiveSocketDirectories()
         }
         speakerLocalToken = ""
     }
@@ -1983,7 +2056,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     func webView(_ webView: WKWebView, requestMediaCapturePermissionFor origin: WKSecurityOrigin,
                  initiatedByFrame frame: WKFrameInfo, type: WKMediaCaptureType,
                  decisionHandler: @escaping (WKPermissionDecision) -> Void) {
-        decisionHandler(speakerQA == nil ? .prompt : .deny)
+        decisionHandler(.deny)
     }
 
     private func openExternal(_ url: URL) {
@@ -2090,7 +2163,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var vaultNavigationReady: Bool {
-        ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] == "1" && speakerQA == nil &&
+        isMinutesV2Enabled && speakerQA == nil &&
             hostReady && !privateStateRejected && !updates.installing && pageLoaded && workbenchConnected && isWorkbench(webView.url)
     }
 
@@ -2173,7 +2246,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     func application(_ application: NSApplication, open urls: [URL]) {
-        guard ProcessInfo.processInfo.environment["VERA_MINUTES_V2"] == "1", urls.count == 1,
+        guard isMinutesV2Enabled, urls.count == 1,
               let url = urls.first, let route = VaultNavigation(url) else { return }
         pendingVaultRouteGeneration = UUID()
         pendingVaultRoute = route
@@ -2691,6 +2764,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         status = "导入失败：" + message
     }
 
+    nonisolated static func usesLongTimeoutTransport(path: String, owner: Bool, hasBody: Bool) -> Bool {
+        path.hasSuffix("/audio-import/resume")
+            || path.hasSuffix("/audio-import/finish")
+            || path.hasSuffix("/capture/finish")
+            || path.hasSuffix("/vaults/native-select")
+            || (owner && path.contains("/transcript/") && !hasBody)
+    }
+
     private func request(_ path: String, body: Data? = nil, method: String? = nil, owner: Bool = false,
                          speech: Bool = false) async throws -> Data {
         guard !privateStateRejected else { throw DesktopError(message: Self.privateStateError) }
@@ -2702,9 +2783,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         }
         if let body { request.httpMethod = "POST"; request.httpBody = body; request.setValue("application/json", forHTTPHeaderField: "Content-Type") }
         if let method { request.httpMethod = method }
-        // Older imported files can require a whole-file digest before playback.
-        let verifiesAudio = path.hasSuffix("/audio-import/resume") || (owner && path.contains("/transcript/") && body == nil)
-        let transport = verifiesAudio ? resumeSession : session
+        // Heavy whole-file verification, capture/import finalization, and large Obsidian vault scans use the 120s transport.
+        let transport = Self.usesLongTimeoutTransport(path: path, owner: owner, hasBody: body != nil) ? resumeSession : session
         let (data, response) = try await transport.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw DesktopError(message: "会议服务响应无效。") }
         guard (200...299).contains(http.statusCode) else {
@@ -3325,10 +3405,25 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 try Task.checkCancellation()
                 captureState = "stopping"; status = "正在保存完整转写…"
+                let jobKey = replacing ? "audio_retranscription" : "audio_import"
                 let finish = try JSONSerialization.data(withJSONObject: ["import_id": epoch, "state": "completed"])
-                let response = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/finish", body: finish)
-                let completed = try JSONSerialization.jsonObject(with: response) as? [String: Any]
-                let finalJob = completed?[replacing ? "audio_retranscription" : "audio_import"] as? [String: Any]
+                let finalJob: [String: Any]?
+                do {
+                    let response = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/finish", body: finish)
+                    let completed = try JSONSerialization.jsonObject(with: response) as? [String: Any]
+                    finalJob = completed?[jobKey] as? [String: Any]
+                } catch {
+                    if !closing,
+                       let snapshot = try? await meetingSnapshot(meeting),
+                       let snapMeeting = snapshot["meeting"] as? [String: Any],
+                       let committedJob = snapMeeting[jobKey] as? [String: Any],
+                       committedJob["import_id"] as? String == epoch,
+                       committedJob["state"] as? String == "completed" {
+                        finalJob = committedJob
+                    } else {
+                        throw error
+                    }
+                }
                 if finalJob?["state"] as? String == "completed" {
                     status = "文件转写已完成，查证可继续进行"
                     captureState = "stopped"; captureFinish = "complete"
@@ -3339,7 +3434,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             } catch {
                 let cancelled = error is CancellationError || Task.isCancelled
                 captureFinishMeetingId = meeting
-                if registered, !closing {
+                let jobKey = replacing ? "audio_retranscription" : "audio_import"
+                if registered, !closing,
+                   let snapshot = try? await meetingSnapshot(meeting),
+                   let snapMeeting = snapshot["meeting"] as? [String: Any],
+                   let committedJob = snapMeeting[jobKey] as? [String: Any],
+                   committedJob["import_id"] as? String == epoch,
+                   committedJob["state"] as? String == "completed" {
+                    status = "文件转写已完成，查证可继续进行"
+                    captureState = "stopped"; captureFinish = "complete"
+                } else if registered, !closing {
                     let message = String(error.localizedDescription.prefix(300))
                     let finish = try? JSONSerialization.data(withJSONObject: ["import_id": epoch,
                         "state": cancelled ? "cancelled" : "failed",
@@ -4660,7 +4764,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()
         fileTask?.cancel()
-        if speakerQA == nil { Task { await QwenASRClient.shared.shutdown() } }
+        if speakerQA == nil {
+            QwenASRClient.shared.terminateProcessSynchronously()
+            Task { await QwenASRClient.shared.shutdown() }
+        }
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "workbench")
         for record in exports.values {
             record.download.cancel(nil)
@@ -4670,6 +4777,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         try? helperInput?.close(); helperInput = nil
         if helper?.isRunning == true { helper?.terminate() }
         if backend?.isRunning == true { backend?.terminate() }
+        VeraChildProcessRegistry.terminateDirectManagedChildrenSynchronously(names: ["SpeakerWorker", "ZSJHQwenASR"])
+        VeraChildProcessRegistry.cleanupStaleLiveSocketDirectories()
         session.invalidateAndCancel()
         resumeSession.invalidateAndCancel()
         originalSaveSession.invalidateAndCancel()

@@ -339,6 +339,39 @@ struct SpeakerLocalEngineSmoke {
         precondition(isoKeys.hasKey(domain: isoScope.domain), "isolated key file must exist")
         let promotedKey = try isoKeys.read(domain: isoScope.domain)
         try loginKeys.importKey(promotedKey, domain: isoScope.domain)
+        // Re-importing the exact same 32-byte key must be idempotent.
+        try loginKeys.importKey(promotedKey, domain: isoScope.domain)
+        // Importing a different 32-byte key for an existing domain must NEVER call SecItemDelete
+        // to overwrite the login keychain master key; it must fail closed with .conflict.
+        var loginOverwriteRejected = false
+        do {
+            try loginKeys.importKey(SymmetricKey(size: .bits256), domain: isoScope.domain)
+        } catch SpeakerVaultError.conflict {
+            loginOverwriteRejected = true
+        }
+        precondition(loginOverwriteRejected, "LoginKeychainSpeakerKeys.importKey must reject differing key with .conflict")
+        let preservedLoginKey = try loginKeys.read(domain: isoScope.domain)
+        precondition(preservedLoginKey.withUnsafeBytes({ Data($0) }) == promotedKey.withUnsafeBytes({ Data($0) }),
+                     "LoginKeychainSpeakerKeys.importKey must preserve original key bytes on conflict")
+
+        // Verify IsolatedFileSpeakerKeys.importKey also enforces idempotent same-key / .conflict on differing key.
+        do {
+            let isoConflictDomain = UUID()
+            let initialConflictIsoKey = try isoKeys.create(domain: isoConflictDomain)
+            try isoKeys.importKey(initialConflictIsoKey, domain: isoConflictDomain)
+            var isoOverwriteRejected = false
+            do {
+                try isoKeys.importKey(SymmetricKey(size: .bits256), domain: isoConflictDomain)
+            } catch SpeakerVaultError.conflict {
+                isoOverwriteRejected = true
+            }
+            precondition(isoOverwriteRejected, "IsolatedFileSpeakerKeys.importKey must reject differing key with .conflict")
+            let preservedIsoKey = try isoKeys.read(domain: isoConflictDomain)
+            precondition(preservedIsoKey.withUnsafeBytes({ Data($0) }) == initialConflictIsoKey.withUnsafeBytes({ Data($0) }),
+                         "IsolatedFileSpeakerKeys.importKey must preserve original key bytes on conflict")
+            try isoKeys.delete(domain: isoConflictDomain)
+        }
+
         try isoKeys.delete(domain: isoScope.domain)
         precondition(!isoKeys.hasKey(domain: isoScope.domain), "isolated key file must be removed after promotion")
         do {

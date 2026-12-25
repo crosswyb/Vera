@@ -338,7 +338,11 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     // Returning to the same path and PID must not revive an earlier attempt.
     private final class Endpoint: Sendable {
         let target: SpeakerLiveTrackTarget
-        init(_ target: SpeakerLiveTrackTarget) { self.target = target }
+        let disconnected: @Sendable () -> Void
+        init(_ target: SpeakerLiveTrackTarget, disconnected: @escaping @Sendable () -> Void) {
+            self.target = target
+            self.disconnected = disconnected
+        }
     }
     private var requestedTarget: Endpoint?
     private var attachedTarget: Endpoint?
@@ -352,6 +356,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
     private var converter = PCMConverter()
     private let targetFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
     private var previousEnd: UInt64?
+    private var previousEnd16k: UInt64 = 0
     private var convertedThrough16k: UInt64 = 0
     private var emittedFrames16k: UInt64 = 0
     private var bufferedChunks: [BufferedChunk] = []
@@ -438,6 +443,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
             zeroAndReleaseBuffer()
             converter = PCMConverter()
             previousEnd = nil
+            previousEnd16k = 0
             convertedThrough16k = 0
             emittedFrames16k = 0
             if fd >= 0 {
@@ -449,11 +455,12 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
 
     @discardableResult
     public func attach(sessionID: String, target: SpeakerLiveTrackTarget,
+                       disconnected: @escaping @Sendable () -> Void = {},
                        completion: @escaping @Sendable (Bool) -> Void = { _ in }) -> Bool {
         let active = lock.withLock { () -> (Grant, Endpoint)? in
             guard let grant, grant.sessionID == sessionID else { return nil }
             if let requestedTarget, requestedTarget.target == target { return (grant, requestedTarget) }
-            let endpoint = Endpoint(target)
+            let endpoint = Endpoint(target, disconnected: disconnected)
             requestedTarget = endpoint
             if attachedTarget != nil {
                 attachedTarget = nil
@@ -583,6 +590,31 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         }
     }
 
+    /// Only graceful capture completion drains authorized PCM. Zero-length VSPK
+    /// marks a true end of input, distinct from a reconnectable socket EOF.
+    func finish() async {
+        guard let current = lock.withLock({ grant }) else { close(); return }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                defer {
+                    close()
+                    continuation.resume()
+                }
+                guard isCurrent(current), fd >= 0 else { return }
+                try? converter.drain { output in
+                    self.consume(output, end16k: self.previousEnd16k, grant: current)
+                }
+                guard fd >= 0, let target = lock.withLock({ attachedTarget }) else { return }
+                let marker = SpeakerLiveSocket.encodePacket(startFrame: emittedFrames16k, samples: [])
+                _ = writeAllNonBlocking(fd: fd, data: marker, grant: current, target: target)
+            }
+            // A stalled side channel must not hold up capture completion.
+            DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(200)) { [weak self] in
+                self?.close()
+            }
+        }
+    }
+
     public func close() {
         lock.withLock {
             guard !closed else { return }
@@ -642,6 +674,7 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         }
         guard isCurrent(current) else { return }
         previousEnd = end
+        previousEnd16k = end16k
         guard let converted = converter.convert(buffer, to: targetFormat, allowEmpty: true) else {
             previousEnd = nil
             return
@@ -660,20 +693,26 @@ public final class ConsentGatedSpeakerRelay: @unchecked Sendable {
         let samples = Array(UnsafeBufferPointer(start: channel.advanced(by: offset), count: Int(upper - lower)))
         emittedFrames16k = upper
         if fd >= 0, let target = lock.withLock({ attachedTarget }) {
-            if !sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current, target: target) {
-                Darwin.close(fd)
-                fd = -1
-                let notifyHandler: (@Sendable (String) -> Void)? = lock.withLock {
-                    guard grant == current else { return nil }
-                    attachedTarget = nil
-                    return onDisconnectHandler
-                }
+            if sendSamples(fd: fd, startFrame: lower, samples: samples, grant: current, target: target) {
+                return
+            }
+            Darwin.close(fd)
+            fd = -1
+            let (notify, notifyHandler): (Bool, (@Sendable (String) -> Void)?) = lock.withLock {
+                guard grant == current, attachedTarget === target else { return (false, nil) }
+                attachedTarget = nil
+                return (true, onDisconnectHandler)
+            }
+            if notify {
+                target.disconnected()
                 if let notifyHandler {
                     let sid = current.sessionID
                     DispatchQueue.global(qos: .utility).async { notifyHandler(sid) }
                 }
             }
-        } else if isCurrent(current) {
+        }
+        // A retry can safely replay this chunk. The worker trims duplicate frames.
+        if isCurrent(current) {
             bufferedChunks.append(BufferedChunk(startFrame: lower, samples: samples))
             bufferedSamples += samples.count
             while bufferedSamples > Self.maxBufferedSamples {

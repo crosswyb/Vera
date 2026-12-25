@@ -297,6 +297,7 @@ public actor SpeakerModelManager {
     public static let shared = SpeakerModelManager()
 
     public let storageDirectory: URL
+    private let isIsolatedStorage: Bool
     public let files: [SpeakerModelFileSpec]
     public let totalBytes: Int64
     public let mirrors: [SpeakerDownloadMirror]
@@ -318,15 +319,11 @@ public actor SpeakerModelManager {
     ) {
         if let storageDirectory {
             self.storageDirectory = storageDirectory
-        } else if let override = ProcessInfo.processInfo.environment["VERA_SPEAKER_MODELS_DIR"],
-                  !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            self.storageDirectory = URL(fileURLWithPath: override, isDirectory: true)
+            self.isIsolatedStorage = true
         } else {
-            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-                ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
-            self.storageDirectory = appSupport
-                .appendingPathComponent("ZSJH/Models", isDirectory: true)
-                .appendingPathComponent(SpeakerModelManifest.modelID, isDirectory: true)
+            let resolved = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory()
+            self.storageDirectory = resolved.url
+            self.isIsolatedStorage = resolved.isIsolated
         }
         self.files = files
         self.totalBytes = files.reduce(0) { $0 + $1.bytes }
@@ -761,7 +758,9 @@ public actor SpeakerModelManager {
             }
             let home = FileManager.default.homeDirectoryForCurrentUser
             roots.append(home.appendingPathComponent(".cache/huggingface/hub", isDirectory: true))
-            roots.append(home.appendingPathComponent("Library/Application Support/ZSJH/Models/SpeakerModels-v1", isDirectory: true))
+            if !isIsolatedStorage {
+                roots.append(home.appendingPathComponent("Library/Application Support/ZSJH/Models/SpeakerModels-v1", isDirectory: true))
+            }
         }
         let fm = FileManager.default
         for root in roots where fm.fileExists(atPath: root.path) {

@@ -151,10 +151,29 @@ public actor QwenASRClient {
         }
     }
 
+    private final class SyncProcessBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var current: ActiveProcess?
+
+        func store(_ active: ActiveProcess) {
+            lock.withLock { current = active }
+        }
+
+        func clear(matching process: Process? = nil) -> ActiveProcess? {
+            lock.withLock {
+                guard let existing = current else { return nil }
+                if let process, existing.process !== process { return nil }
+                current = nil
+                return existing
+            }
+        }
+    }
+
     private let binaryOverride: URL?
     private let modelDirectoryOverride: URL?
     private let idleTimeoutSeconds: Double
     private let maxLiveBacklog: Int
+    private nonisolated let syncProcessBox = SyncProcessBox()
 
     private var queue: [QueuedJob] = []
     private var nextSequence: UInt64 = 0
@@ -338,6 +357,26 @@ public actor QwenASRClient {
         forceKillProcess()
     }
 
+    /// Non-isolated synchronous teardown hook safe to call from `applicationWillTerminate` or `SIGTERM` handlers.
+    public nonisolated func terminateProcessSynchronously() {
+        guard let active = syncProcessBox.clear() else { return }
+        try? active.stdinHandle.close()
+        let proc = active.process
+        let pid = proc.processIdentifier
+        if proc.isRunning {
+            proc.terminate()
+            for _ in 0..<8 {
+                if !proc.isRunning { break }
+                usleep(15_000)
+            }
+            if proc.isRunning && pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            proc.waitUntilExit()
+        }
+        try? active.stdoutHandle.close()
+    }
+
     public func shutdown() async {
         idleTimerTask?.cancel()
         idleTimerTask = nil
@@ -351,6 +390,7 @@ public actor QwenASRClient {
         }
         guard let active = activeProcess else { return }
         activeProcess = nil
+        _ = syncProcessBox.clear(matching: active.process)
         let readerInFlight = isProcessing
         if active.process.isRunning {
             if !readerInFlight {
@@ -547,9 +587,24 @@ public actor QwenASRClient {
         return nil
     }
 
+    public nonisolated static func makeSanitizedWorkerEnvironment(
+        hostEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        let allowedKeys: Set<String> = [
+            "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE",
+            "__CF_USER_TEXT_ENCODING", "ZSJH_MLX_SHADERS_JSON",
+        ]
+        var values = hostEnvironment.filter { allowedKeys.contains($0.key) }
+        values["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
+        return values
+    }
+
     private func ensureWorkerProcess() throws -> ActiveProcess {
         if let active = activeProcess, active.process.isRunning {
             return active
+        }
+        if let stale = activeProcess {
+            _ = syncProcessBox.clear(matching: stale.process)
         }
         activeProcess = nil
         guard let binaryURL = Self.locateWorkerBinary(override: binaryOverride) else {
@@ -560,6 +615,7 @@ public actor QwenASRClient {
         let stdinPipe = Pipe()
         let stdoutPipe = Pipe()
         proc.executableURL = binaryURL
+        proc.environment = Self.makeSanitizedWorkerEnvironment()
         proc.standardInput = stdinPipe
         proc.standardOutput = stdoutPipe
         proc.standardError = FileHandle.nullDevice
@@ -571,12 +627,14 @@ public actor QwenASRClient {
             stdoutHandle: stdoutPipe.fileHandleForReading
         )
         activeProcess = active
+        syncProcessBox.store(active)
         return active
     }
 
     private func forceKillProcess() {
         guard let active = activeProcess else { return }
         activeProcess = nil
+        _ = syncProcessBox.clear(matching: active.process)
         try? active.stdinHandle.close()
         if !isProcessing {
             try? active.stdoutHandle.close()

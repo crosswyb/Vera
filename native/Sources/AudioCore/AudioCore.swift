@@ -94,7 +94,6 @@ public final class AudioCore {
             let epochStartNs = DispatchTime.now().uptimeNanoseconds
             for kind in requested.sources {
                 guard generation == token, !Task.isCancelled else { return }
-                let capturedEpoch = epoch
                 let stream = try CaptureStream(config: requested, epoch: epoch, epochStartNs: epochStartNs, kind: kind,
                                            source: makeSource(kind, requested),
                                            echoTracker: echoTracker,
@@ -102,13 +101,6 @@ public final class AudioCore {
                                            onEvent: { [weak self] event in self?.onEvent?(event) },
                                            onFailure: { [weak self] code, detail in
                     self?.failCapture(code: code, detail: detail)
-                }, onSpeakerDisconnect: { [weak self] sid in
-                    guard let self, self.epoch == capturedEpoch, self.state == "running",
-                          self.speakerSession?.id == sid,
-                          let meeting = self.config?.meetingID else { return }
-                    let sources = self.streams.filter { $0.isSpeakerAttached(sessionID: sid) }
-                        .map { $0.kind.rawValue }.sorted()
-                    self.onSpeakerAttached?(meeting, capturedEpoch, sid, sources)
                 })
                 streams.append(stream)
                 // Permission may have taken seconds. Apply the latest grant
@@ -152,14 +144,13 @@ public final class AudioCore {
     /// Device release occurs synchronously before the first await. Repeated stop is safe.
     public func stop(graceful: Bool = true) async {
         generation = nil
-        speakerSession = nil
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
         sleepObserver = nil
         if let stopTask { await stopTask.value; return }
         let epochStopNs = DispatchTime.now().uptimeNanoseconds
         let finishing = streams
-        streams = []
-        for stream in finishing { stream.halt() }
+        // Keep the grant reachable for scoped revocation until the authorized tail drains.
+        for stream in finishing { stream.halt(discardBuffered: !graceful) }
         let stopBudgetSeconds = activeSpeechProvider == "qwen_local" ? 6 : 4
         activeSpeechProvider = nil
         let deadline = ContinuousClock.now.advanced(by: .seconds(stopBudgetSeconds))
@@ -172,6 +163,8 @@ public final class AudioCore {
                 Task { @MainActor in await stream.finish(graceful: graceful, deadline: deadline, epochStopNs: epochStopNs) }
             }
             for sourceTask in sourceTasks { await sourceTask.value }
+            streams = []
+            speakerSession = nil
             stopTask = nil
             state = "stopped"
             reportStatus()
@@ -234,12 +227,7 @@ public final class AudioCore {
             return true
         }
         let group = DispatchGroup()
-        for target in targets {
-            guard let stream = streams.first(where: { $0.kind == target.source }) else { continue }
-            group.enter()
-            stream.attachSpeakerProcessing(sessionID: sessionID, target: target) { group.leave() }
-        }
-        group.notify(queue: .main) { [weak self] in
+        let report: @MainActor @Sendable () -> Void = { [weak self] in
             guard let self, self.epoch == expectedEpoch, self.state == "running",
                   self.speakerSession === session,
                   let meeting = self.config?.meetingID else { return }
@@ -247,6 +235,14 @@ public final class AudioCore {
                 .map { $0.kind.rawValue }.sorted()
             self.onSpeakerAttached?(meeting, expectedEpoch, sessionID, sources)
         }
+        for target in targets {
+            guard let stream = streams.first(where: { $0.kind == target.source }) else { continue }
+            group.enter()
+            stream.attachSpeakerProcessing(sessionID: sessionID, target: target, disconnected: {
+                DispatchQueue.main.async(execute: report)
+            }) { group.leave() }
+        }
+        group.notify(queue: .main, execute: report)
         return true
     }
 
@@ -348,16 +344,12 @@ private final class CaptureStream {
 
     init(config: AudioConfig, epoch: String, epochStartNs: UInt64, kind: AudioSourceKind, source: any CapturedAudioSource,
          echoTracker: EchoBleedTracker, speakerFeed: SpeakerAudioFeed?,
-         onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void,
-         onSpeakerDisconnect: @escaping @MainActor (String) -> Void = { _ in }) throws {
+         onEvent: @escaping (AudioEvent) -> Void, onFailure: @escaping (String, String) -> Void) throws {
         self.config = config; self.epoch = epoch; self.epochStartNs = epochStartNs; self.kind = kind; self.source = source
         self.speakerFeed = speakerFeed
         self.echoTracker = echoTracker; self.vad = AdaptiveSpeechVAD(source: kind)
         self.onEvent = onEvent; self.onFailure = onFailure
         self.recording = try config.recordingDirectory.map { try CaptureRecording(directory: $0, epoch: epoch, source: kind) }
-        self.liveSpeakerRelay.setOnDisconnect { sessionID in
-            Task { @MainActor in onSpeakerDisconnect(sessionID) }
-        }
     }
 
     func start() throws {
@@ -502,9 +494,10 @@ private final class CaptureStream {
     }
 
     func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget,
+                                 disconnected: @escaping @Sendable () -> Void,
                                  completion: @escaping @Sendable () -> Void) {
         guard !stopped, !failed else { completion(); return }
-        liveSpeakerRelay.attach(sessionID: sessionID, target: target) { _ in completion() }
+        liveSpeakerRelay.attach(sessionID: sessionID, target: target, disconnected: disconnected) { _ in completion() }
     }
 
     func revokeSpeakerProcessing(sessionID: String? = nil) {
@@ -543,8 +536,8 @@ private final class CaptureStream {
     #endif
 
     func halt(discardBuffered: Bool = false) {
-        revokeSpeakerProcessing()
-        liveSpeakerRelay.close()
+        speakerFeed?.invalidate()
+        if discardBuffered { liveSpeakerRelay.close() }
         silenceWatchdog?.cancel()
         silenceWatchdog = nil
         if discardBuffered { inputTask?.cancel() }
@@ -558,6 +551,7 @@ private final class CaptureStream {
     func finish(graceful: Bool, deadline: ContinuousClock.Instant, epochStopNs: UInt64 = DispatchTime.now().uptimeNanoseconds) async {
         halt(discardBuffered: !graceful)
         await inputTask?.value
+        async let finishSpeaker: Void = liveSpeakerRelay.finish()
         if source.alignsToWallClock, graceful, hasReceivedRealAudio, !failed, !recordingWriteFailed,
            let format = recordingFormat, epochStopNs > epochStartNs {
             let targetEndFrames = UInt64((Double(epochStopNs - epochStartNs) / 1_000_000_000.0 * format.sampleRate).rounded())
@@ -594,6 +588,7 @@ private final class CaptureStream {
         // The recording receipt is independent of whether the recognizer finishes.
         // Journal it before awaiting inference; audio.stopped still follows the ASR tail.
         await recognition?.finish(graceful: graceful, deadline: deadline)
+        await finishSpeaker
         reportLevel()
         var event = makeEvent(type: "audio.stopped")
         event.state = "stopped"; onEvent(event)

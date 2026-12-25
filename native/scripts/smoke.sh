@@ -26,5 +26,5 @@ swiftc -parse-as-library -swift-version 5 "$task_native_dir/Sources/AudioCore/Va
   -o "$task_native_dir/build/VaultNavigationSmoke"
 "$task_native_dir/build/VaultNavigationSmoke"
 
-# Speaker-memory foundations remain closed in the shipping capture process.
+# Offline synthetic smoke for speaker-memory vault, peer channel, and opt-in consent boundaries.
 /bin/zsh "$task_native_dir/scripts/test-speaker-native.sh"
