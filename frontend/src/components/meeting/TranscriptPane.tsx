@@ -67,6 +67,7 @@ export interface TranscriptPaneProps {
   speakerLocalView?: SpeakerLocalMeetingView | null
   speakerProfiles?: SpeakerLocalProfile[]
   speakerModelsInstalled?: boolean
+  speakerLiveFollowMode?: boolean
   speakerFilterKey?: string
   speakerFilterLabel?: string
   onClearSpeakerFilter?: () => void
@@ -102,6 +103,7 @@ export function TranscriptPane({
   speakerLocalView = null,
   speakerProfiles = [],
   speakerModelsInstalled = false,
+  speakerLiveFollowMode = false,
   speakerFilterKey = 'all',
   speakerFilterLabel,
   onClearSpeakerFilter,
@@ -501,6 +503,7 @@ export function TranscriptPane({
                           info={speaker}
                           isOpen={openSpeakerSegId === seg.segment_id}
                           busy={busySpeakerSegId !== null}
+                          liveFollowMode={speakerLiveFollowMode}
                           onToggleOpen={() =>
                             setOpenSpeakerSegId((cur) =>
                               cur === seg.segment_id ? null : seg.segment_id!,

@@ -14,7 +14,7 @@ import {
   Users,
   X,
 } from 'lucide-react'
-import { GroupChangeNotice, groupChanged, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
+import { GroupChangeNotice, groupChanged, isGroupNamed, SpeakerExcerpt, speakerError } from './SpeakerEditScope'
 import { SpeakerVoiceprintForm, type SpeakerSample } from './SpeakerVoiceprintForm'
 import { saveMarkdownFileWithReceipt } from '../../lib/nativeBridge'
 import type {
@@ -43,6 +43,7 @@ export interface SpeakerLocalBarProps {
   modelsInstalled: boolean
   isListening: boolean
   liveUnavailable?: boolean
+  liveFollowMode?: boolean
   isImporting: boolean
   selectedFilter: SpeakerFilterValue
   filteredVisibleCount?: number
@@ -69,6 +70,7 @@ export function SpeakerLocalBar({
   modelsInstalled,
   isListening,
   liveUnavailable = false,
+  liveFollowMode = false,
   isImporting,
   selectedFilter,
   filteredVisibleCount,
@@ -96,6 +98,7 @@ export function SpeakerLocalBar({
   const [originalGroup, setOriginalGroup] = useState<SpeakerLocalGroup | null>(null)
   const [originalPreview, setOriginalPreview] = useState<TranscriptSegment>()
   const [history, setHistory] = useState<{ token: string; checked: boolean } | null>(null)
+  const [exportPromptOpen, setExportPromptOpen] = useState(false)
 
   const activeMeetingIdRef = useRef(meetingId)
   activeMeetingIdRef.current = meetingId
@@ -107,6 +110,7 @@ export function SpeakerLocalBar({
     setOriginalGroup(null)
     setOriginalPreview(undefined)
     setHistory(null)
+    setExportPromptOpen(false)
     setBusyAction(null)
   }, [meetingId])
 
@@ -156,6 +160,17 @@ export function SpeakerLocalBar({
   const historyToken = historyRequired ? view.consent_token : undefined
   const panelActive = view?.enabled && view.feature_enabled && selectedGroup && originalGroup?.group_id === selectedGroup.group_id
 
+  const tentativeGroups = useMemo(
+    () => sortedGroups.filter((g) => (g.tentative_count ?? 0) > 0),
+    [sortedGroups],
+  )
+  const totalTentativeCount = useMemo(
+    () => tentativeGroups.reduce((sum, g) => sum + (g.tentative_count ?? 0), 0),
+    [tentativeGroups],
+  )
+  const exportPromptAllowed =
+    Boolean(view?.feature_enabled && view?.enabled && onApplyLabel) && totalTentativeCount > 0
+
   useEffect(() => {
     if (inlinePanel && !panelActive) {
       setInlinePanel(null)
@@ -166,6 +181,9 @@ export function SpeakerLocalBar({
   useEffect(() => {
     setHistory(null)
   }, [historyToken])
+  useEffect(() => {
+    if (!exportPromptAllowed) setExportPromptOpen(false)
+  }, [exportPromptAllowed])
 
   if (!view || !view.feature_enabled) return null
 
@@ -173,9 +191,10 @@ export function SpeakerLocalBar({
   const isAnalyzing = analysisState === 'queued' || analysisState === 'running'
   const changed = originalGroup && selectedGroup && groupChanged(originalGroup, selectedGroup)
   const hasOverlap = Object.values(view.segments).some((s) => s.state === 'overlap')
+  const totalConfirmedCount = Object.values(view.segments).filter((s) => s.state === 'confirmed').length
   const hasConfirmed =
     sortedGroups.some((g) => g.confirmed || (g.confirmed_count ?? 0) > 0) ||
-    Object.values(view.segments).some((s) => s.state === 'confirmed')
+    totalConfirmedCount > 0
 
   const hiddenGroupCount = Math.max(0, sortedGroups.length - DEFAULT_VISIBLE_GROUPS)
   const visibleGroups = (() => {
@@ -203,13 +222,26 @@ export function SpeakerLocalBar({
     }
   }
 
+  const performExport = async () => {
+    const targetMid = meetingId
+    const res = await onNamedExport()
+    const receipt = await saveMarkdownFileWithReceipt(targetMid, res.filename, res.content)
+    if (activeMeetingIdRef.current !== targetMid) return
+    if (receipt.status === 'saved' || receipt.status === 'browser_download') {
+      const shownName = receipt.filename || res.filename
+      onNotify?.(`已导出「${shownName}」（仅含已确认称呼）`)
+    } else if (receipt.status === 'failed') {
+      setInlineError(receipt.error || '实名阅读稿保存失败，请重试')
+    }
+  }
+
   const openRenamePanel = () => {
     if (!selectedGroup) return
     if (inlinePanel === 'rename') {
       setInlinePanel(null)
       return
     }
-    const seedName = selectedGroup.confirmed
+    const seedName = isGroupNamed(selectedGroup)
       ? selectedGroup.label_display
       : selectedGroup.suggested_name || ''
     setOriginalGroup(selectedGroup)
@@ -344,24 +376,15 @@ export function SpeakerLocalBar({
               id="speaker-local-export-btn"
               type="button"
               disabled={busyAction !== null}
-              onClick={() =>
-                void run('export', async () => {
-                  const targetMid = meetingId
-                  const res = await onNamedExport()
-                  const receipt = await saveMarkdownFileWithReceipt(
-                    targetMid,
-                    res.filename,
-                    res.content,
-                  )
-                  if (activeMeetingIdRef.current !== targetMid) return
-                  if (receipt.status === 'saved' || receipt.status === 'browser_download') {
-                    const shownName = receipt.filename || res.filename
-                    onNotify?.(`已导出「${shownName}」（仅含已确认称呼）`)
-                  } else if (receipt.status === 'failed') {
-                    setInlineError(receipt.error || '实名阅读稿保存失败，请重试')
-                  }
-                })
-              }
+              aria-expanded={exportPromptAllowed ? exportPromptOpen : undefined}
+              onClick={() => {
+                if (exportPromptAllowed) {
+                  setInlineError('')
+                  setExportPromptOpen((cur) => !cur)
+                } else {
+                  void run('export', performExport)
+                }
+              }}
               className="mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]"
             >
               <Download className="w-3 h-3" strokeWidth={1.7} />
@@ -403,6 +426,47 @@ export function SpeakerLocalBar({
           </div>
         </div>
       )}
+      {exportPromptAllowed && exportPromptOpen && (
+        <div
+          role="group"
+          aria-label="实名阅读稿导出范围确认"
+          className="space-y-2 rounded-[10px] border border-[var(--line)] bg-[var(--raised)] px-3 py-2 text-[12px] text-[var(--body-ink)]"
+        >
+          <p>
+            {liveFollowMode
+              ? `本场有 ${tentativeGroups.length} 组共 ${totalTentativeCount} 句同组跟随发言尚未锁定实名（实时会议进行中暂不批量锁定，以便散会后校准分组）。本次导出仅将已确认的 ${totalConfirmedCount} 句记为实名，其余按「声音 N」匿名导出。`
+              : isAnalyzing
+                ? `本场仍有 ${tentativeGroups.length} 组共 ${totalTentativeCount} 句同组跟随发言未锁定实名。待离线分析校准完成后可点击下方「一键确认全部」锁定后再导出，或直接仅导出已确认部分。`
+                : `本场仍有 ${tentativeGroups.length} 组共 ${totalTentativeCount} 句同组跟随发言未锁定实名。如需全部记为实名，请先点击下方「一键确认全部 ${totalTentativeCount} 句」锁定后再导出，或直接仅导出已确认部分。`}
+          </p>
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <button
+              type="button"
+              className="mac-btn-secondary !h-[28px] text-[12px]"
+              onClick={() => setExportPromptOpen(false)}
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              disabled={busyAction !== null}
+              className={
+                liveFollowMode
+                  ? 'mac-btn-primary !h-[28px] text-[12px]'
+                  : 'mac-btn-secondary !h-[28px] text-[12px]'
+              }
+              onClick={() => {
+                setExportPromptOpen(false)
+                void run('export', performExport)
+              }}
+            >
+              {totalConfirmedCount > 0
+                ? `仅导出已确认的 ${totalConfirmedCount} 句（其余匿名）`
+                : '直接按匿名导出'}
+            </button>
+          </div>
+        </div>
+      )}
       {view.suggestions_stale && (
         <p className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--muted)] dark:text-slate-300/85">
           <Info className="w-3.5 h-3.5 shrink-0" strokeWidth={1.7} />
@@ -419,6 +483,65 @@ export function SpeakerLocalBar({
           {inlineError}
         </p>
       )}
+
+      {view.enabled && !liveFollowMode && tentativeGroups.length > 0 && onApplyLabel && (() => {
+        const hiddenTentativeCount = tentativeGroups.filter(
+          (g) => !visibleGroups.some((v) => v.group_id === g.group_id),
+        ).length
+        const pendingPreview =
+          tentativeGroups
+            .slice(0, 4)
+            .map((g) => `${g.label_display} ${g.tentative_count ?? 0} 句`)
+            .join('、') + (tentativeGroups.length > 4 ? ` 等 ${tentativeGroups.length} 组` : '')
+        const suggestReanalyzeFirst = Boolean(
+          canAnalyze && !isAnalyzing && view.analysis?.state !== 'completed',
+        )
+        return (
+          <div
+            data-testid="speaker-post-meeting-confirm-bar"
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[10px] border border-[var(--line)] bg-[var(--raised)] px-3 py-2 text-[12px] text-[var(--body-ink)]"
+          >
+            <span className="min-w-0">
+              {isAnalyzing
+                ? '正在重新分析校准发言人分组，完成后可一键锁定实名…'
+                : `本场有 ${tentativeGroups.length} 组共 ${totalTentativeCount} 句同组跟随发言待锁定实名（${pendingPreview}）${suggestReanalyzeFirst ? '；建议先点上方「重新分析发言人」校准分组' : ''}`}
+            </span>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {hiddenTentativeCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllGroups(true)}
+                  className="text-[11.5px] font-medium text-[var(--accent-ink)] hover:underline cursor-pointer"
+                >
+                  展开全部声音组
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busyAction !== null || isAnalyzing || !view.tentative_state_token}
+                onClick={() => {
+                  const tok = view.tentative_state_token
+                  if (!tok) return
+                  void run('confirm', () =>
+                    onApplyLabel({
+                      action: 'confirm_all_tentative',
+                      expected_tentative_token: tok,
+                    }),
+                  )
+                }}
+                className={
+                  suggestReanalyzeFirst
+                    ? 'mac-btn-secondary !h-[26px] !px-2.5 text-[11.5px]'
+                    : 'mac-btn-primary !h-[26px] !px-2.5 text-[11.5px]'
+                }
+              >
+                <Check className="w-3 h-3" strokeWidth={2} />
+                <span>一键确认全部 {totalTentativeCount} 句</span>
+              </button>
+            </div>
+          </div>
+        )
+      })()}
 
       {/* Bounded Speaker Filter Chips — capped at DEFAULT_VISIBLE_GROUPS by default & scrollable when expanded */}
       {view.enabled && sortedGroups.length > 0 && (
@@ -446,28 +569,39 @@ export function SpeakerLocalBar({
             const active = selectedFilter === key
             const tentativeCount = g.tentative_count ?? 0
             const legacyCount = g.legacy_review_count ?? 0
-            const label = g.confirmed
-              ? g.label_display
-              : tentativeCount > 0
-                ? `${g.label_display} · 待核对 ${tentativeCount}`
-                : g.legacy_review_name && legacyCount > 0
-                  ? `${g.label_display} · 历史待复核：${g.legacy_review_name}`
-                  : g.suggested_name
-                    ? `${g.label_display} · 建议：${g.suggested_name}`
-                    : g.label_display
+            const named = isGroupNamed(g)
+            const lockedChip = g.confirmed || (named && tentativeCount === 0 && (g.confirmed_count ?? 0) > 0)
+            const showTentativeReview = !liveFollowMode && tentativeCount > 0
+            const label =
+              lockedChip || (named && liveFollowMode)
+                ? g.label_display
+                : showTentativeReview
+                  ? `${g.label_display} · 待核对 ${tentativeCount}`
+                  : g.legacy_review_name && legacyCount > 0
+                    ? `${g.label_display} · 历史待复核：${g.legacy_review_name}`
+                    : g.suggested_name
+                      ? `${g.label_display} · 建议：${g.suggested_name}`
+                      : g.label_display
+            const chipTitle =
+              named && tentativeCount > 0
+                ? `${g.label_display}：已锁定 ${g.confirmed_count ?? 0} 句，同组自动跟随 ${tentativeCount} 句${liveFollowMode ? '（结束会议后可统一核对）' : '（待确认锁定）'}`
+                : undefined
             return (
               <span key={g.group_id} className="inline-flex items-center gap-1">
                 <button
                   type="button"
+                  title={chipTitle}
                   onClick={() => onFilterChange(active ? 'all' : key)}
                   className={`rounded-full pl-2.5 pr-1.5 py-0.5 text-[11.5px] font-medium border transition cursor-pointer inline-flex items-center gap-1.5 ${
                     active
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
-                      : g.confirmed
+                      : lockedChip
                         ? 'border-[var(--success-line)] bg-[var(--success-bg)]/60 text-[var(--success)] hover:bg-[var(--success-bg)]'
-                        : g.suggested_name || tentativeCount > 0 || (g.legacy_review_name && legacyCount > 0)
-                          ? 'border-[var(--warning-line)] bg-[var(--warning-bg)]/60 text-[var(--warning)] hover:bg-[var(--warning-bg)]'
-                          : 'border-[var(--line)] bg-[var(--raised)] text-[var(--body-ink)] hover:bg-[var(--nav-hover)]'
+                        : named && liveFollowMode && tentativeCount > 0
+                          ? 'border-[var(--accent)]/35 bg-[var(--accent-soft)] text-[var(--accent-ink)] hover:brightness-95'
+                          : g.suggested_name || showTentativeReview || (g.legacy_review_name && legacyCount > 0)
+                            ? 'border-[var(--warning-line)] bg-[var(--warning-bg)]/60 text-[var(--warning)] hover:bg-[var(--warning-bg)]'
+                            : 'border-[var(--line)] bg-[var(--raised)] text-[var(--body-ink)] hover:bg-[var(--nav-hover)]'
                   }`}
                 >
                   <span>{label}</span>
@@ -475,7 +609,7 @@ export function SpeakerLocalBar({
                     {g.segment_count}
                   </span>
                 </button>
-                {onApplyLabel && tentativeCount > 0 && g.group_state_token && (
+                {onApplyLabel && showTentativeReview && g.group_state_token && (
                   <button
                     type="button"
                     disabled={busyAction !== null}
@@ -584,6 +718,11 @@ export function SpeakerLocalBar({
               <span className="mono-num tabular-nums text-[11.5px] text-[var(--muted)]">
                 共 {selectedGroup.segment_count} 句
               </span>
+              {isGroupNamed(selectedGroup) && (selectedGroup.tentative_count ?? 0) > 0 && (
+                <span className="mono-num tabular-nums text-[11.5px] text-[var(--muted)]">
+                  （已锁定 {selectedGroup.confirmed_count ?? 0} 句 · 同组跟随 {selectedGroup.tentative_count} 句）
+                </span>
+              )}
               {(filteredVisibleCount === 0 || !samples.length) && hasMoreOlder && onLoadOlder && (
                 <button
                   type="button"
@@ -598,7 +737,7 @@ export function SpeakerLocalBar({
 
             <div className="flex flex-wrap items-center gap-1.5">
               {onApplyLabel &&
-                !selectedGroup.confirmed &&
+                !isGroupNamed(selectedGroup) &&
                 selectedGroup.suggested_name &&
                 selectedGroup.suggested_profile_id &&
                 selectedGroup.group_state_token && (
@@ -654,7 +793,7 @@ export function SpeakerLocalBar({
                   }`}
                 >
                   <PenLine className="w-3 h-3" strokeWidth={1.7} />
-                  <span>{selectedGroup.confirmed ? '修改名称' : '命名此声音'}</span>
+                  <span>{isGroupNamed(selectedGroup) ? '修改名称' : '命名此声音'}</span>
                 </button>
               )}
 
@@ -731,7 +870,7 @@ export function SpeakerLocalBar({
                 >
                   {busyAction === 'rename' ? '保存中…' : changed ? `按最新 ${selectedGroup.segment_count} 句保存` : '保存本组命名'}
                 </button>
-                {selectedGroup.confirmed && (
+                {isGroupNamed(selectedGroup) && (
                   <button
                     type="button"
                     disabled={busyAction !== null || !selectedGroup.group_state_token}
@@ -775,7 +914,7 @@ export function SpeakerLocalBar({
                 group={selectedGroup}
                 samples={samples}
                 profiles={activeProfiles}
-                initialName={selectedGroup.confirmed ? selectedGroup.label_display : selectedGroup.suggested_name || ''}
+                initialName={isGroupNamed(selectedGroup) ? selectedGroup.label_display : selectedGroup.suggested_name || ''}
                 initialProfileId={selectedGroup.profile_id || selectedGroup.suggested_profile_id || ''}
                 onEnroll={onEnrollVoiceprint}
                 onApplyLabel={onApplyLabel}

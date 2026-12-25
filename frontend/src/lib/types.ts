@@ -860,6 +860,7 @@ export interface SpeakerLocalGroup {
   group_id: string
   group_number: number
   label_display: string
+  has_group_label?: boolean
   confirmed: boolean
   profile_id?: string | null
   suggested_profile_id?: string | null
@@ -919,6 +920,7 @@ export interface SpeakerLocalMeetingView {
   can_analyze: boolean
   history_consent_required?: boolean
   consent_token?: string
+  tentative_state_token?: string | null
   analysis: SpeakerLocalAnalysisJob
   groups: SpeakerLocalGroup[]
   segments: Record<string, SpeakerLocalSegmentInfo>

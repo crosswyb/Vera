@@ -2303,6 +2303,302 @@ class SpeakerLocalTest(unittest.TestCase):
         p_rem = self.client.get("/internal/live/v2/speaker-local/pending", headers=self._native_headers()).get_json()
         self.assertTrue(any(r["sample_id"] == sid for r in p_rem["removals"]), p_rem["removals"])
 
+    def test_has_group_label_and_tentative_state_token_projection(self):
+        """has_group_label distinguishes named groups from anonymous/suggested/legacy groups even when cleared or tentative."""
+        self._enable_feature()
+        segs = [
+            ("g1-1", 0, 3500, "合成张工第一句"),
+            ("g1-2", 4000, 7500, "合成张工第二句"),
+            ("g1-3", 8000, 11500, "合成张工第三句"),
+            ("g2-1", 12000, 15500, "合成李工第一句"),
+            ("g3-1", 16000, 19500, "合成匿名发言"),
+            ("g4-1", 20000, 23500, "合成历史发言"),
+        ]
+        mid = self._create_meeting_with_segments(title="合成组命名投影测试", input_kind="live", ended=False, segments=segs)
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        sess = lcfg["live_session_id"]
+        self._ack_microphone(mid, sess)
+
+        # Enroll a profile on a separate meeting so g2 can receive a voiceprint suggestion.
+        pid, _ = self._enroll_and_activate(mid, "g2-1", "合成周工")
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        digest = lcfg["match_snapshot_digest"]
+
+        for sid, s_ms, e_ms, grp, sugg in [
+            ("g1-1", 0, 3500, "g1", None),
+            ("g1-2", 4000, 7500, "g1", None),
+            ("g2-1", 12000, 15500, "g2", pid),
+            ("g3-1", 16000, 19500, "g3", None),
+            ("g4-1", 20000, 23500, "g4", None),
+        ]:
+            body = {
+                "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                "segment_id": sid, "revision": 1, "audio_start_ms": s_ms, "audio_end_ms": e_ms,
+                "quality": "speech", "group": grp, "voiced_ms": 3000,
+            }
+            if sugg:
+                body["suggested_profile_id"] = sugg
+                body["used_match_snapshot_digest"] = digest
+            self.assertEqual(
+                self.client.post(
+                    f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+                    headers=self._native_headers(),
+                    json=body,
+                ).status_code,
+                200,
+            )
+
+        # Seed a legacy_review group on g4 directly.
+        with self.wb.store.transaction() as db:
+            st = self.wb.store._get(db, "wb_voice_local_meeting", mid)
+            st["legacy_review_groups"]["L1_m_g4"] = {"display_name": "合成旧称呼", "profile_id": None}
+            self.wb.store._put(db, "wb_voice_local_meeting", mid, st)
+
+        v0 = self._speaker_view(mid)
+        self.assertIsNone(v0["tentative_state_token"])
+        by_gid = {g["group_id"]: g for g in v0["groups"]}
+        self.assertFalse(by_gid["L1_m_g1"]["has_group_label"])
+        self.assertFalse(by_gid["L1_m_g2"]["has_group_label"])
+        self.assertEqual(by_gid["L1_m_g2"]["suggested_name"], "合成周工")
+        self.assertFalse(by_gid["L1_m_g3"]["has_group_label"])
+        self.assertFalse(by_gid["L1_m_g4"]["has_group_label"])
+        self.assertEqual(by_gid["L1_m_g4"]["legacy_review_name"], "合成旧称呼")
+
+        # Name g1 -> fully confirmed, has_group_label True, tentative_state_token None.
+        v1 = self._label(mid, "name_group", group="L1_m_g1", display_name="合成张工")
+        g1_v1 = next(g for g in v1["groups"] if g["group_id"] == "L1_m_g1")
+        self.assertTrue(g1_v1["has_group_label"])
+        self.assertTrue(g1_v1["confirmed"])
+        self.assertIsNone(v1["tentative_state_token"])
+
+        # Clear one segment of g1 -> confirmed becomes False, but has_group_label stays True!
+        v2 = self._label(mid, "clear_segment", segment="g1-2")
+        g1_v2 = next(g for g in v2["groups"] if g["group_id"] == "L1_m_g1")
+        self.assertTrue(g1_v2["has_group_label"])
+        self.assertFalse(g1_v2["confirmed"])
+        self.assertEqual(g1_v2["tentative_count"], 0)
+        self.assertIsNone(v2["tentative_state_token"])
+
+        # New live utterance in g1 -> tentative_count=1, has_group_label=True, tentative_state_token populated.
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                "segment_id": "g1-3", "revision": 1, "audio_start_ms": 8000, "audio_end_ms": 11500,
+                "quality": "speech", "group": "g1", "voiced_ms": 3000,
+            },
+        )
+        v3 = self._speaker_view(mid)
+        g1_v3 = next(g for g in v3["groups"] if g["group_id"] == "L1_m_g1")
+        self.assertTrue(g1_v3["has_group_label"])
+        self.assertFalse(g1_v3["confirmed"])
+        self.assertEqual(g1_v3["tentative_count"], 1)
+        self.assertIsInstance(v3["tentative_state_token"], str)
+        self.assertEqual(len(v3["tentative_state_token"]), 24)
+
+    def test_confirm_all_tentative_atomic_and_single_undo(self):
+        """confirm_all_tentative atomically confirms all tentative groups, preserves cleared/overlap/overrides, and reverts in one undo."""
+        self._enable_feature()
+        segs = [
+            ("a1", 0, 3500, "合成张工确认句"),
+            ("a2", 4000, 7500, "合成张工清除句"),
+            ("a3", 8000, 11500, "合成张工单句覆盖"),
+            ("a4", 12000, 15500, "合成张工待核对句"),
+            ("b1", 16000, 19500, "合成李工确认句"),
+            ("b2", 20000, 23500, "合成李工待核对一"),
+            ("b3", 24000, 27500, "合成李工待核对二"),
+            ("ov1", 28000, 31500, "合成多人叠音"),
+        ]
+        mid = self._create_meeting_with_segments(title="合成批量收口测试", input_kind="live", ended=False, segments=segs)
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        sess = lcfg["live_session_id"]
+        self._ack_microphone(mid, sess)
+
+        # Initial utterances in g1 and g2.
+        for sid, s_ms, e_ms, grp, qual in [
+            ("a1", 0, 3500, "g1", "speech"),
+            ("a2", 4000, 7500, "g1", "speech"),
+            ("a3", 8000, 11500, "g1", "speech"),
+            ("b1", 16000, 19500, "g2", "speech"),
+            ("ov1", 28000, 31500, None, "overlap"),
+        ]:
+            self.client.post(
+                f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+                headers=self._native_headers(),
+                json={
+                    "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                    "segment_id": sid, "revision": 1, "audio_start_ms": s_ms, "audio_end_ms": e_ms,
+                    "quality": qual, "group": grp, "voiced_ms": 3000,
+                },
+            )
+        self._label(mid, "name_group", group="L1_m_g1", display_name="合成张工")
+        self._label(mid, "name_group", group="L1_m_g2", display_name="合成李工")
+        self._label(mid, "clear_segment", segment="a2")
+        self._label(mid, "name_segment", segment="a3", display_name="合成赵工")
+
+        # Subsequent tentative utterances arrive across both groups.
+        for sid, s_ms, e_ms, grp in [
+            ("a4", 12000, 15500, "g1"),
+            ("b2", 20000, 23500, "g2"),
+            ("b3", 24000, 27500, "g2"),
+        ]:
+            self.client.post(
+                f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+                headers=self._native_headers(),
+                json={
+                    "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                    "segment_id": sid, "revision": 1, "audio_start_ms": s_ms, "audio_end_ms": e_ms,
+                    "quality": "speech", "group": grp, "voiced_ms": 3000,
+                },
+            )
+
+        before = self._speaker_view(mid)
+        tok = before["tentative_state_token"]
+        self.assertTrue(tok)
+        self.assertEqual(before["segments"]["a4"]["state"], "tentative_group")
+        self.assertEqual(before["segments"]["b2"]["state"], "tentative_group")
+        self.assertEqual(before["segments"]["b3"]["state"], "tentative_group")
+
+        after = self._label(mid, "confirm_all_tentative", expected_tentative_token=tok)
+        self.assertIsNone(after["tentative_state_token"])
+        self.assertEqual(after["segments"]["a4"]["state"], "confirmed")
+        self.assertEqual(after["segments"]["a4"]["display_name"], "合成张工")
+        self.assertEqual(after["segments"]["b2"]["state"], "confirmed")
+        self.assertEqual(after["segments"]["b2"]["display_name"], "合成李工")
+        self.assertEqual(after["segments"]["b3"]["state"], "confirmed")
+        self.assertEqual(after["segments"]["b3"]["display_name"], "合成李工")
+        # Cleared, manual override, and overlap segments MUST remain untouched.
+        self.assertEqual(after["segments"]["a2"]["state"], "anonymous")
+        self.assertEqual(after["segments"]["a3"]["state"], "confirmed")
+        self.assertEqual(after["segments"]["a3"]["display_name"], "合成赵工")
+        self.assertEqual(after["segments"]["ov1"]["state"], "overlap")
+
+        # Single undo reverts all 3 tentative utterances across both groups atomically.
+        undone = self._label(mid, "undo")
+        self.assertEqual(undone["segments"]["a4"]["state"], "tentative_group")
+        self.assertEqual(undone["segments"]["b2"]["state"], "tentative_group")
+        self.assertEqual(undone["segments"]["b3"]["state"], "tentative_group")
+        self.assertEqual(undone["segments"]["a1"]["state"], "confirmed")
+        self.assertEqual(undone["segments"]["b1"]["state"], "confirmed")
+        self.assertEqual(undone["segments"]["a2"]["state"], "anonymous")
+        self.assertEqual(undone["segments"]["a3"]["display_name"], "合成赵工")
+        self.assertEqual(undone["tentative_state_token"], tok)
+
+    def test_confirm_all_tentative_conflict_analysis_lock_and_validation(self):
+        """confirm_all_tentative enforces 409 speaker_state_conflict (stale token, zero tentative, running analysis) and 400 validation."""
+        self._enable_feature()
+        segs = [
+            ("c1", 0, 3500, "合成原话一"),
+            ("c2", 4000, 7500, "合成原话二"),
+            ("c3", 8000, 11500, "合成原话三"),
+        ]
+        mid = self._create_meeting_with_segments(title="合成并发校验测试", input_kind="live", ended=False, segments=segs)
+        lcfg = self.client.get(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-config?allocate_session=1&capture_epoch=ep1",
+            headers=self._native_headers(),
+        ).get_json()
+        sess = lcfg["live_session_id"]
+        self._ack_microphone(mid, sess)
+
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                "segment_id": "c1", "revision": 1, "audio_start_ms": 0, "audio_end_ms": 3500,
+                "quality": "speech", "group": "g1", "voiced_ms": 3000,
+            },
+        )
+        self._label(mid, "name_group", group="L1_m_g1", display_name="合成张工")
+
+        # 400 validation errors: missing token, mixed single-group fields, misused token on another action.
+        for bad_payload in [
+            {"action": "confirm_all_tentative"},
+            {"action": "confirm_all_tentative", "expected_tentative_token": "tok-12345678", "group_id": "L1_m_g1"},
+            {"action": "confirm_all_tentative", "expected_tentative_token": "tok-12345678", "segment_id": "c1"},
+            {"action": "undo", "expected_tentative_token": "tok-12345678"},
+        ]:
+            r_bad = self.client.post(
+                f"/live/v2/meetings/{mid}/speaker-local/label",
+                headers=self._owner_headers(),
+                json=bad_payload,
+            )
+            self.assertEqual(r_bad.status_code, 400, (bad_payload, r_bad.get_data(as_text=True)))
+
+        # Zero tentative utterances -> 409 speaker_state_conflict.
+        r_zero = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "confirm_all_tentative", "expected_tentative_token": "stale-token-01"},
+        )
+        self.assertEqual(r_zero.status_code, 409)
+        self.assertEqual(r_zero.get_json().get("code"), "speaker_state_conflict")
+
+        # Add c2 -> capture token, then add c3 -> token becomes stale -> 409 speaker_state_conflict with zero mutation.
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                "segment_id": "c2", "revision": 1, "audio_start_ms": 4000, "audio_end_ms": 7500,
+                "quality": "speech", "group": "g1", "voiced_ms": 3000,
+            },
+        )
+        stale_tok = self._speaker_view(mid)["tentative_state_token"]
+        self.client.post(
+            f"/internal/live/v2/meetings/{mid}/speaker-local/live-segment",
+            headers=self._native_headers(),
+            json={
+                "capture_epoch": "ep1", "live_session_id": sess, "source": "microphone",
+                "segment_id": "c3", "revision": 1, "audio_start_ms": 8000, "audio_end_ms": 11500,
+                "quality": "speech", "group": "g1", "voiced_ms": 3000,
+            },
+        )
+        fresh_tok = self._speaker_view(mid)["tentative_state_token"]
+        self.assertNotEqual(stale_tok, fresh_tok)
+
+        r_stale = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "confirm_all_tentative", "expected_tentative_token": stale_tok},
+        )
+        self.assertEqual(r_stale.status_code, 409)
+        self.assertEqual(r_stale.get_json().get("code"), "speaker_state_conflict")
+        self.assertEqual(self._speaker_view(mid)["segments"]["c2"]["state"], "tentative_group")
+
+        # Queued / running offline analysis blocks confirm_all_tentative with 409 speaker_state_conflict.
+        r_ana = self._request_analysis(mid)
+        self.assertEqual(r_ana.status_code, 200, r_ana.get_data(as_text=True))
+        r_queued = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "confirm_all_tentative", "expected_tentative_token": fresh_tok},
+        )
+        self.assertEqual(r_queued.status_code, 409)
+        self.assertEqual(r_queued.get_json().get("code"), "speaker_state_conflict")
+        self.assertEqual(self._speaker_view(mid)["segments"]["c2"]["state"], "tentative_group")
+
+        # After queued analysis expires (60s TTL), projected view.analysis.state becomes "failed", unblocking confirm_all_tentative.
+        self.clock += 65.0
+        r_ok = self.client.post(
+            f"/live/v2/meetings/{mid}/speaker-local/label",
+            headers=self._owner_headers(),
+            json={"action": "confirm_all_tentative", "expected_tentative_token": fresh_tok},
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.get_data(as_text=True))
+        self.assertEqual(r_ok.get_json()["segments"]["c2"]["state"], "confirmed")
+        self.assertEqual(r_ok.get_json()["segments"]["c3"]["state"], "confirmed")
+
 
 if __name__ == "__main__":
     unittest.main()

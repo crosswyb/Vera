@@ -343,4 +343,45 @@ describe('整场历史授权', () => {
     expect(screen.queryByRole('button', { name: '确认分析整场录音' })).toBeNull()
     expect(bar.onAnalyze).not.toHaveBeenCalled()
   })
+
+  it('会中单句改人不受同组新句干扰，暂存合并时仍提示源组变化', async () => {
+    const { popover, group, view, row, onApplyLabel } = fixture()
+    const tentativeRow = {
+      ...row,
+      state: 'tentative_group',
+      tentative_display_name: '合成张工',
+    }
+    const { rerender } = render(
+      <SpeakerSegmentPopover
+        {...popover}
+        info={tentativeRow}
+        groups={[{ ...group, label_display: '合成张工', has_group_label: true, tentative_count: 2 }, view.groups[1]]}
+      />,
+    )
+    expect(screen.getByText(/本句当前按同组自动跟随为「合成张工」/)).toBeVisible()
+    const input = screen.getByLabelText('发言人称呼')
+    fireEvent.change(input, { target: { value: '合成赵工' } })
+
+    // Another utterance arrives in the same group (group token & count change, segment token unchanged).
+    const updatedGroup = { ...group, label_display: '合成张工', has_group_label: true, segment_count: 4, tentative_count: 3, group_state_token: 'group-next' }
+    rerender(<SpeakerSegmentPopover {...popover} info={tentativeRow} groups={[updatedGroup, view.groups[1]]} />)
+    expect(screen.queryByText(/本组.*已更新/)).toBeNull()
+
+    // Staging a merge target immediately reveals the source-group change notice.
+    fireEvent.change(screen.getByLabelText('合并到其他声音组'), { target: { value: 'g2' } })
+    expect(screen.getByText(/本组「合成张工」已更新/)).toBeVisible()
+    fireEvent.change(screen.getByLabelText('合并到其他声音组'), { target: { value: '' } })
+    expect(screen.queryByText(/本组「合成张工」已更新/)).toBeNull()
+
+    // Single-segment Enter submit still works cleanly without stale-group blocking.
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() =>
+      expect(onApplyLabel).toHaveBeenCalledWith({
+        action: 'name_segment',
+        segment_id: 's1',
+        expected_segment_token: 'segment-one',
+        display_name: '合成赵工',
+      }),
+    )
+  })
 })

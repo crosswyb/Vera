@@ -34,6 +34,7 @@ export interface SpeakerLabelPayload {
     | 'clear_legacy_segment'
     | 'confirm_tentative_group'
     | 'confirm_tentative_segment'
+    | 'confirm_all_tentative'
   group_id?: string
   target_group_id?: string
   segment_id?: string
@@ -42,6 +43,7 @@ export interface SpeakerLabelPayload {
   expected_group_token?: string
   expected_target_group_token?: string
   expected_segment_token?: string
+  expected_tentative_token?: string
 }
 
 export interface SpeakerEnrollPayload {
@@ -77,6 +79,7 @@ export function SpeakerSegmentBadge({
   info,
   isOpen,
   busy = false,
+  liveFollowMode = false,
   onToggleOpen,
   onConfirmSuggestion,
   onRejectSuggestion,
@@ -87,6 +90,7 @@ export function SpeakerSegmentBadge({
   info: SpeakerLocalSegmentInfo | undefined
   isOpen: boolean
   busy?: boolean
+  liveFollowMode?: boolean
   onToggleOpen: () => void
   onConfirmSuggestion: () => void
   onRejectSuggestion: () => void
@@ -115,6 +119,23 @@ export function SpeakerSegmentBadge({
   }
 
   if (state === 'tentative_group' && info?.tentative_display_name && info.group) {
+    if (liveFollowMode) {
+      return (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation()
+            onToggleOpen()
+          }}
+          aria-expanded={isOpen}
+          title={`同组自动跟随「${info.tentative_display_name}」；未锁定进实名稿，点此可单独改人`}
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--accent)]/30 bg-[var(--accent-soft)] px-2 py-0.5 text-[12px] font-medium text-[var(--accent-ink)] hover:brightness-95 transition cursor-pointer"
+        >
+          <User className="w-3 h-3 shrink-0" strokeWidth={1.8} />
+          <span>{info.tentative_display_name}</span>
+        </button>
+      )
+    }
     return (
       <span className="inline-flex items-center gap-1">
         <button
@@ -335,6 +356,7 @@ export function SpeakerSegmentPopover({
   const segmentUpdated = original.token !== info?.segment_state_token
   const groupUpdated = original.group && currentGroup && groupChanged(original.group, currentGroup)
   const changed = segmentUpdated || groupUpdated
+  const labelChanged = scope === 'group' ? Boolean(changed) : segmentUpdated
   const mergeChanged = changed || (mergeTarget && target && groupChanged(mergeTarget, target))
   const unavailable = !info?.segment_state_token ||
     (audioWindow(original.segment) !== audioWindow(segment) && !segmentUpdated)
@@ -363,7 +385,7 @@ export function SpeakerSegmentPopover({
       display_name: nameInput.trim(), ...(selectedProfileId ? { profile_id: selectedProfileId } : {}),
     }
     if (scope === 'group') {
-      const group = changed ? currentGroup : original.group
+      const group = labelChanged ? currentGroup : original.group
       if (!group?.group_state_token) return
       return apply({
         action: clear ? 'clear_group' : 'name_group',
@@ -372,7 +394,7 @@ export function SpeakerSegmentPopover({
     }
     return apply({
       action: clear ? 'clear_segment' : 'name_segment',
-      segment_id: original.segmentId, expected_segment_token: changed ? info?.segment_state_token : original.token, ...name,
+      segment_id: original.segmentId, expected_segment_token: labelChanged ? info?.segment_state_token : original.token, ...name,
     })
   }
 
@@ -441,7 +463,9 @@ export function SpeakerSegmentPopover({
           {(unavailable || (currentGroup && missingGroup) || (target && !target.group_state_token)) && (
             <p role="alert" className="text-[var(--warning)]">原话或分组尚未同步，请刷新后再操作。</p>
           )}
-          {original.group && currentGroup && <GroupChangeNotice original={original.group} current={currentGroup} />}
+          {(scope === 'group' || Boolean(mergeTarget)) && original.group && currentGroup && (
+            <GroupChangeNotice original={original.group} current={currentGroup} />
+          )}
           {segmentUpdated && (
             <div role="status" className="space-y-1 text-[var(--warning)]">
               <p>本句的录音或标注已更新，请核对后再操作。</p>
@@ -449,6 +473,11 @@ export function SpeakerSegmentPopover({
             </div>
           )}
           <SpeakerExcerpt label={segmentUpdated ? '最新发言' : '原话'} segment={segment} />
+          {info?.state === 'tentative_group' && info.tentative_display_name && (
+            <p className="rounded-[7px] border border-[var(--line)] bg-[var(--panel)] px-2.5 py-1.5 text-[11.5px] text-[var(--muted)] leading-relaxed">
+              本句当前按同组自动跟随为「{info.tentative_display_name}」（尚未锁定进实名阅读稿）。若实为他人发言，可仅改这一句或恢复匿名。
+            </p>
+          )}
           <div className="space-y-1.5">
             <label className="block text-[12px] font-medium text-[var(--body-ink)]">
               发言人称呼
@@ -468,7 +497,7 @@ export function SpeakerSegmentPopover({
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                     e.preventDefault()
-                    if (!changed) void saveName()
+                    if (!labelChanged) void saveName()
                   }
                   if (e.key === 'Escape') onClose()
                 }}
@@ -480,7 +509,7 @@ export function SpeakerSegmentPopover({
                 onClick={() => void saveName()}
                 className="mac-btn-primary !h-[32px] !px-3 text-[12px] shrink-0"
               >
-                {busy ? '保存中…' : changed ? `按最新 ${count} 句保存` : '保存'}
+                {busy ? '保存中…' : labelChanged ? `按最新 ${count} 句保存` : '保存'}
               </button>
             </div>
           </div>
@@ -574,7 +603,7 @@ export function SpeakerSegmentPopover({
                 onClick={() => void saveName(true)}
                 className="mac-btn-ghost !h-[26px] !px-2 text-[11.5px] hover:!text-[var(--danger)]"
               >
-                {changed ? `按最新 ${count} 句清除称呼` : '清除称呼（恢复匿名）'}
+                {labelChanged ? `按最新 ${count} 句清除称呼` : '清除称呼（恢复匿名）'}
               </button>
             </div>
           )}

@@ -200,6 +200,7 @@ class MeetingLabelAction(Contract):
         "clear_legacy_segment",
         "confirm_tentative_group",
         "confirm_tentative_segment",
+        "confirm_all_tentative",
         "undo",
     ]
     group_id: str | None = Field(default=None, pattern=GROUP_ID)
@@ -210,9 +211,30 @@ class MeetingLabelAction(Contract):
     expected_group_token: str | None = Field(default=None, min_length=8, max_length=64)
     expected_target_group_token: str | None = Field(default=None, min_length=8, max_length=64)
     expected_segment_token: str | None = Field(default=None, min_length=8, max_length=64)
+    expected_tentative_token: str | None = Field(default=None, min_length=8, max_length=64)
 
     @model_validator(mode="after")
     def validate_fields(self):
+        if self.action == "confirm_all_tentative":
+            if any(
+                val is not None
+                for val in (
+                    self.group_id,
+                    self.target_group_id,
+                    self.segment_id,
+                    self.display_name,
+                    self.profile_id,
+                    self.expected_group_token,
+                    self.expected_target_group_token,
+                    self.expected_segment_token,
+                )
+            ):
+                raise ValueError("批量确认新增发言不能同时提交单组或单句参数")
+            if not self.expected_tentative_token:
+                raise ValueError("缺少待核对发言整体状态校验令牌")
+            return self
+        if self.expected_tentative_token is not None:
+            raise ValueError("仅批量确认操作允许提交待核对整体状态令牌")
         if self.action in {"name_group", "name_segment"}:
             self.display_name = _clean_display_name(self.display_name)
         if self.action in GROUP_ACTIONS:
@@ -1858,6 +1880,7 @@ class SpeakerLocalService:
                     "group_id": gid,
                     "group_number": idx,
                     "label_display": label_name,
+                    "has_group_label": True,
                     "confirmed": fully_confirmed,
                     "profile_id": label_pid,
                     "segment_count": len(members),
@@ -1871,6 +1894,7 @@ class SpeakerLocalService:
                     "group_id": gid,
                     "group_number": idx,
                     "label_display": f"声音 {idx}",
+                    "has_group_label": False,
                     "confirmed": False,
                     "legacy_review_name": leg_name,
                     "legacy_review_profile_id": leg_pid,
@@ -1885,6 +1909,7 @@ class SpeakerLocalService:
                     "group_id": gid,
                     "group_number": idx,
                     "label_display": f"声音 {idx}",
+                    "has_group_label": False,
                     "confirmed": False,
                     "suggested_profile_id": vsugg["profile_id"],
                     "suggested_name": vsugg["suggested_name"],
@@ -1900,6 +1925,7 @@ class SpeakerLocalService:
                     "group_id": gid,
                     "group_number": idx,
                     "label_display": f"声音 {idx}",
+                    "has_group_label": False,
                     "confirmed": False,
                     "segment_count": len(members),
                     "confirmed_count": c_cnt,
@@ -1924,12 +1950,28 @@ class SpeakerLocalService:
             )
         )
 
+        tentative_token_pairs = sorted(
+            [g["group_id"], g["group_state_token"]]
+            for g in groups_out
+            if (g.get("tentative_count") or 0) > 0
+        )
+        tentative_state_token = (
+            _sha256_json({
+                "mid": meeting["id"],
+                "authorization": _consent_generations(settings, mstate),
+                "tentative_groups": tentative_token_pairs,
+            })[:24]
+            if tentative_token_pairs
+            else None
+        )
+
         history_required, consent_token = self._analysis_scope(meeting, mstate, settings, all_segs)
         return {
             "schema_version": SCHEMA_VERSION,
             "feature_enabled": settings["enabled"],
             "history_consent_required": history_required,
             "consent_token": consent_token,
+            "tentative_state_token": tentative_state_token,
             "enabled": bool(mstate.get("enabled", False)),
             "match_enabled": bool(mstate.get("match_enabled", True)),
             "version": int(mstate.get("version", 0)),
@@ -2179,6 +2221,20 @@ class SpeakerLocalService:
             require(row.get("state") == "tentative_group", "该句已不在待核对范围内", 409)
         if action == "confirm_tentative_group":
             require(group.get("tentative_count"), "该组暂无新增待核对发言", 409)
+        if action == "confirm_all_tentative":
+            require(
+                (view.get("analysis") or {}).get("state") not in {"queued", "running"},
+                "离线发言人分析进行中，请待校准完成后再批量确认",
+                409,
+                code="speaker_state_conflict",
+            )
+            require(
+                bool(view.get("tentative_state_token")),
+                "当前暂无待核对的同组新增发言",
+                409,
+                code="speaker_state_conflict",
+            )
+            _require_token(view.get("tentative_state_token"), req.expected_tentative_token)
 
         snapshot = {key: deepcopy(mstate[key]) for key in HISTORY_FIELDS}
         snapshot.update(_history_generations(settings, mstate))
@@ -2219,6 +2275,11 @@ class SpeakerLocalService:
             for key in targets:
                 entry = rows[key]
                 if entry["state"] == "tentative_group":
+                    confirm(key, entry["tentative_display_name"], entry.get("tentative_profile_id"))
+
+        elif action == "confirm_all_tentative":
+            for key, entry in rows.items():
+                if entry.get("state") == "tentative_group":
                     confirm(key, entry["tentative_display_name"], entry.get("tentative_profile_id"))
 
         elif action in {"name_group", "confirm_legacy_group", "confirm_suggestion"}:

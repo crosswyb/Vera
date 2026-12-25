@@ -31,6 +31,7 @@ import {
 import { SpeakerNamedReading } from './SpeakerOutputs'
 import { SpeakerReview } from './SpeakerReview'
 import { SpeakerLocalBar } from './SpeakerLocalBar'
+import { deriveSpeakerLiveFollowMode } from './SpeakerEditScope'
 import { useSpeakerLocalMeeting } from './useSpeakerLocalMeeting'
 import { TranscriptPane } from './TranscriptPane'
 import {
@@ -399,10 +400,14 @@ export function MeetingView(props: MeetingViewProps) {
   const snapIsAudioFile = snapshot?.meeting.input_kind === 'audio_file'
   const snapBoundToNative = Boolean(snapMeetingId && nativeState?.meetingId === snapMeetingId)
   const snapIsListening = !snapIsAudioFile && snapBoundToNative && nativeState?.captureState === 'listening'
-  const snapImportState = snapshot?.meeting.audio_import?.state ?? ''
+  const snapImportState =
+    (snapshot?.meeting.audio_retranscription &&
+    VISIBLE_IMPORT_BANNER_STATES.has(snapshot.meeting.audio_retranscription.state || '')
+      ? snapshot.meeting.audio_retranscription.state
+      : snapshot?.meeting.audio_import?.state || snapshot?.meeting.audio_retranscription?.state) || ''
   const snapIsImporting =
     (snapBoundToNative && (nativeState?.captureState === 'importing' || nativeState?.captureState === 'stopping')) ||
-    snapImportState === 'processing'
+    ACTIVE_IMPORT_STATES.has(snapImportState)
   const lastFinalSeg = [...segments].reverse().find((s) => s.type === 'transcript.final' && !s.interim)
   const lastFinalSegmentKey = lastFinalSeg
     ? `${lastFinalSeg.segment_id || lastFinalSeg.id || ''}:${lastFinalSeg.revision ?? 1}`
@@ -569,6 +574,14 @@ export function MeetingView(props: MeetingViewProps) {
   const audioImport = activeRetranscription || meeting.audio_import || meeting.audio_retranscription
   const isRetranscriptionJob = Boolean(activeRetranscription && audioImport === activeRetranscription)
   const importState = audioImport?.state || ''
+  const isImportingActive = isImportingThis || ACTIVE_IMPORT_STATES.has(importState)
+  const speakerLiveFollowMode = deriveSpeakerLiveFollowMode({
+    isAudioFileMeeting,
+    isEnded,
+    isBoundToNative,
+    captureState: nativeState?.captureState,
+    isImportingActive,
+  })
   const importStateLabel = AUDIO_IMPORT_STATE_LABELS[importState] || '等待导入'
   const showImportProgress = Boolean(audioImport && VISIBLE_IMPORT_BANNER_STATES.has(importState))
 
@@ -1581,7 +1594,8 @@ export function MeetingView(props: MeetingViewProps) {
                         modelsInstalled={speakerModelsInstalled}
                         isListening={isListeningThis}
                         liveUnavailable={Boolean(speakerLiveWarning)}
-                        isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+                        liveFollowMode={speakerLiveFollowMode}
+                        isImporting={isImportingActive}
                         selectedFilter={speakerLocal.filter}
                         filteredVisibleCount={filteredTranscriptSegments.length}
                         hasMoreOlder={hasMoreOlder}
@@ -1620,7 +1634,7 @@ export function MeetingView(props: MeetingViewProps) {
                         focusRequestSeq={focusRequestSeq}
                         selectedQuestionId={selectedQuestionId}
                         isListening={isListeningThis}
-                        isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+                        isImporting={isImportingActive}
                         onFollowLatestChange={props.onFollowLatestChange}
                         onClearFocusedSegment={props.onClearFocusedSegment}
                         onLoadOlder={props.onLoadOlderSegments}
@@ -1632,6 +1646,7 @@ export function MeetingView(props: MeetingViewProps) {
                         speakerLocalView={speakerLocalContextOk ? speakerLocal.view : null}
                         speakerProfiles={speakerLocal.profiles}
                         speakerModelsInstalled={speakerModelsInstalled}
+                        speakerLiveFollowMode={speakerLiveFollowMode}
                         speakerFilterKey={speakerLocal.filter}
                         speakerFilterLabel={speakerFilterLabel}
                         onClearSpeakerFilter={() => speakerLocal.setFilter('all')}
@@ -1881,7 +1896,7 @@ export function MeetingView(props: MeetingViewProps) {
               isOwner={isOwner}
               isListening={isListeningThis}
               isStarting={isStartingThis}
-              isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+              isImporting={isImportingActive}
               isAudioFile={isAudioFileMeeting}
               researchPaused={Boolean(meeting.research_paused)}
               snapshotFailed={Boolean(props.snapshotFailed)}
@@ -1943,7 +1958,7 @@ export function MeetingView(props: MeetingViewProps) {
               isOwner={isOwner}
               isListening={isListeningThis}
               isStarting={isStartingThis}
-              isImporting={isImportingThis || ACTIVE_IMPORT_STATES.has(importState)}
+              isImporting={isImportingActive}
               isAudioFile={isAudioFileMeeting}
               researchPaused={Boolean(meeting.research_paused)}
               snapshotFailed={Boolean(props.snapshotFailed)}

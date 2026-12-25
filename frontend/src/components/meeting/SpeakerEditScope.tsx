@@ -1,6 +1,28 @@
 import { SPEECH_SOURCE_LABELS } from '../../lib/format'
 import type { SpeakerLocalGroup, TranscriptSegment } from '../../lib/types'
 
+export function isGroupNamed(
+  group: Pick<SpeakerLocalGroup, 'has_group_label' | 'confirmed' | 'tentative_count'>,
+): boolean {
+  return Boolean(group.has_group_label ?? (group.confirmed || (group.tentative_count ?? 0) > 0))
+}
+
+export function deriveSpeakerLiveFollowMode(params: {
+  isAudioFileMeeting: boolean
+  isEnded: boolean
+  isBoundToNative: boolean
+  captureState?: string | null
+  isImportingActive: boolean
+}): boolean {
+  if (params.isAudioFileMeeting) return params.isImportingActive
+  const nativeCaptureActive =
+    params.isBoundToNative &&
+    (params.captureState === 'starting' ||
+      params.captureState === 'listening' ||
+      params.captureState === 'stopping')
+  return !params.isEnded || nativeCaptureActive
+}
+
 export function speakerError(error: unknown, fallback: string) {
   const message = error instanceof Error ? error.message : error
   return typeof message === 'string' && /[\u4e00-\u9fff]/.test(message) ? message : fallback

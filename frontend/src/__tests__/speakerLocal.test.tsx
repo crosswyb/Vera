@@ -4,6 +4,7 @@ import { ApiError } from '../lib/api'
 import { saveMarkdownFileWithReceipt } from '../lib/nativeBridge'
 import { SpeakerLocalSettingsTab } from '../components/settings/SpeakerLocalSettingsTab'
 import { SpeakerLocalBar } from '../components/meeting/SpeakerLocalBar'
+import { deriveSpeakerLiveFollowMode } from '../components/meeting/SpeakerEditScope'
 import { SpeakerSegmentBadge, SpeakerSegmentPopover } from '../components/meeting/SpeakerSegmentControl'
 import { useSpeakerLocalMeeting } from '../components/meeting/useSpeakerLocalMeeting'
 import type {
@@ -696,5 +697,380 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     fireEvent.click(screen.getByRole('button', { name: '重试标注本场' }))
     await waitFor(() => expect(screen.queryByRole('button', { name: '重试标注本场' })).toBeNull())
     expect(onEnrollVoiceprint).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    {
+      label: 'live active listening',
+      params: { isAudioFileMeeting: false, isEnded: false, isBoundToNative: true, captureState: 'listening', isImportingActive: false },
+      expected: true,
+    },
+    {
+      label: 'live active paused mid-meeting',
+      params: { isAudioFileMeeting: false, isEnded: false, isBoundToNative: false, captureState: 'idle', isImportingActive: false },
+      expected: true,
+    },
+    {
+      label: 'live ended while native stopping drain still active',
+      params: { isAudioFileMeeting: false, isEnded: true, isBoundToNative: true, captureState: 'stopping', isImportingActive: false },
+      expected: true,
+    },
+    {
+      label: 'live ended and capture stopped',
+      params: { isAudioFileMeeting: false, isEnded: true, isBoundToNative: true, captureState: 'stopped', isImportingActive: false },
+      expected: false,
+    },
+    {
+      label: 'live ended while another meeting records in background (unbound)',
+      params: { isAudioFileMeeting: false, isEnded: true, isBoundToNative: false, captureState: 'listening', isImportingActive: false },
+      expected: false,
+    },
+    {
+      label: 'audio_file while importing',
+      params: { isAudioFileMeeting: true, isEnded: false, isBoundToNative: true, captureState: 'importing', isImportingActive: true },
+      expected: true,
+    },
+    {
+      label: 'audio_file after import finished',
+      params: { isAudioFileMeeting: true, isEnded: false, isBoundToNative: false, captureState: 'idle', isImportingActive: false },
+      expected: false,
+    },
+  ])('deriveSpeakerLiveFollowMode: $label -> $expected', ({ params, expected }) => {
+    expect(deriveSpeakerLiveFollowMode(params)).toBe(expected)
+  })
+
+  it.each([true, false])('liveFollowMode=%s toggles live quiet follow vs post-meeting consolidated sign-off', async (liveFollowMode) => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 9,
+      can_analyze: true,
+      tentative_state_token: 'tok-tentative-batch-001',
+      analysis: { state: 'completed' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 10,
+          confirmed_count: 4,
+          tentative_count: 6,
+          legacy_review_count: 0,
+          group_state_token: 'tok-grp-z-01',
+        },
+        {
+          group_id: 'L1_s_g2',
+          group_number: 2,
+          label_display: '合成李工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 7,
+          confirmed_count: 2,
+          tentative_count: 5,
+          legacy_review_count: 0,
+          group_state_token: 'tok-grp-l-02',
+        },
+        {
+          group_id: 'L1_s_g3',
+          group_number: 3,
+          label_display: '声音 3',
+          has_group_label: false,
+          confirmed: false,
+          suggested_profile_id: 'a'.repeat(32),
+          suggested_name: '合成周工',
+          segment_count: 3,
+          confirmed_count: 0,
+          tentative_count: 0,
+          legacy_review_count: 0,
+          group_state_token: 'tok-grp-s-03',
+        },
+      ],
+      segments: {
+        'seg-t1': {
+          quality: 'speech',
+          group: 'L1_s_g1',
+          group_number: 1,
+          state: 'tentative_group',
+          tentative_display_name: '合成张工',
+          voiced_ms: 3100,
+          can_enroll: true,
+          segment_state_token: 'tok-seg-t1',
+          group_state_token: 'tok-grp-z-01',
+        },
+        'seg-c1': {
+          quality: 'speech',
+          group: 'L1_s_g1',
+          group_number: 1,
+          state: 'confirmed',
+          display_name: '合成张工',
+          voiced_ms: 3400,
+          can_enroll: true,
+          segment_state_token: 'tok-seg-c1',
+          group_state_token: 'tok-grp-z-01',
+        },
+      },
+      can_undo: true,
+      active_profile_count: 1,
+    }
+
+    const onApplyLabel = vi.fn().mockResolvedValue(undefined)
+    render(
+      <>
+        <SpeakerLocalBar
+          meetingId="m-follow"
+          view={view}
+          loading={false}
+          modelsInstalled
+          isListening={liveFollowMode}
+          liveFollowMode={liveFollowMode}
+          isImporting={false}
+          selectedFilter="all"
+          onFilterChange={() => {}}
+          onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+          onAnalyze={vi.fn().mockResolvedValue(undefined)}
+          onUndo={vi.fn().mockResolvedValue(undefined)}
+          onApplyLabel={onApplyLabel}
+          onOpenSpeakerSettings={() => {}}
+          onNamedExport={vi.fn().mockResolvedValue({ filename: 'out.md', content: '# out' })}
+        />
+        <SpeakerSegmentBadge
+          info={view.segments['seg-t1']}
+          isOpen={false}
+          liveFollowMode={liveFollowMode}
+          onToggleOpen={() => {}}
+          onConfirmSuggestion={() => {}}
+          onRejectSuggestion={() => {}}
+          onConfirmTentative={() => {}}
+        />
+      </>,
+    )
+
+    // First-time unnamed suggestion always stays visible in both modes.
+    expect(screen.getByText('声音 3 · 建议：合成周工')).toBeVisible()
+
+    if (liveFollowMode) {
+      expect(screen.queryByTestId('speaker-post-meeting-confirm-bar')).toBeNull()
+      expect(screen.queryByText(/待核对/)).toBeNull()
+      expect(screen.queryByRole('button', { name: /确认新增/ })).toBeNull()
+      expect(screen.queryByLabelText('确认同组新增为合成张工')).toBeNull()
+      expect(screen.getAllByText('合成张工').length).toBeGreaterThanOrEqual(2)
+      expect(screen.getByText('合成李工')).toBeVisible()
+    } else {
+      const bar = screen.getByTestId('speaker-post-meeting-confirm-bar')
+      expect(bar).toHaveTextContent('本场有 2 组共 11 句同组跟随发言待锁定实名')
+      expect(bar).toHaveTextContent('合成张工 6 句、合成李工 5 句')
+      expect(screen.getByText('同组待核对：合成张工')).toBeVisible()
+      expect(screen.getByLabelText('确认同组新增为合成张工')).toBeVisible()
+      const batchBtn = screen.getByRole('button', { name: '一键确认全部 11 句' })
+      expect(batchBtn.className).toContain('mac-btn-primary')
+      fireEvent.click(batchBtn)
+      await waitFor(() =>
+        expect(onApplyLabel).toHaveBeenCalledWith({
+          action: 'confirm_all_tentative',
+          expected_tentative_token: 'tok-tentative-batch-001',
+        }),
+      )
+    }
+  })
+
+  it('post-meeting sign-off coordinates with offline AHC state and reveals collapsed pending groups past 8', () => {
+    const groups = Array.from({ length: 10 }, (_, idx) => ({
+      group_id: `L1_s_g${idx + 1}`,
+      group_number: idx + 1,
+      label_display: idx === 9 ? '合成第十人' : `声音 ${idx + 1}`,
+      has_group_label: idx === 9,
+      confirmed: false,
+      segment_count: 20 - idx,
+      confirmed_count: idx === 9 ? 1 : 0,
+      tentative_count: idx === 9 ? 3 : 0,
+      group_state_token: `tok-g-${idx + 1}`,
+    }))
+    const baseView: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 2,
+      can_analyze: true,
+      tentative_state_token: 'tok-batch-10',
+      analysis: { state: 'idle' },
+      groups,
+      segments: {},
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const commonProps = {
+      meetingId: 'm-10',
+      loading: false,
+      modelsInstalled: true,
+      isListening: false,
+      liveFollowMode: false,
+      isImporting: false,
+      selectedFilter: 'all' as const,
+      onFilterChange: () => {},
+      onToggleMeetingEnabled: vi.fn().mockResolvedValue(undefined),
+      onAnalyze: vi.fn().mockResolvedValue(undefined),
+      onUndo: vi.fn().mockResolvedValue(undefined),
+      onApplyLabel: vi.fn().mockResolvedValue(undefined),
+      onOpenSpeakerSettings: () => {},
+      onNamedExport: vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' }),
+    }
+    const { rerender } = render(<SpeakerLocalBar {...commonProps} view={baseView} />)
+    const bar = screen.getByTestId('speaker-post-meeting-confirm-bar')
+    expect(bar).toHaveTextContent('合成第十人 3 句')
+    expect(bar).toHaveTextContent('建议先点上方「重新分析发言人」校准分组')
+    const batchBtn = screen.getByRole('button', { name: '一键确认全部 3 句' })
+    expect(batchBtn.className).toContain('mac-btn-secondary')
+    fireEvent.click(screen.getByRole('button', { name: '展开全部声音组' }))
+    expect(screen.getByText('合成第十人 · 待核对 3')).toBeVisible()
+
+    // While offline analysis is running, batch confirmation is disabled and status updates.
+    rerender(<SpeakerLocalBar {...commonProps} view={{ ...baseView, analysis: { state: 'running' } }} />)
+    expect(screen.getByTestId('speaker-post-meeting-confirm-bar')).toHaveTextContent('正在重新分析校准发言人分组')
+    expect(screen.getByRole('button', { name: '一键确认全部 3 句' })).toBeDisabled()
+  })
+
+  it('preserves 修改名称 prefill, 恢复匿名, and locked chip color on tentative or partially-cleared named groups', () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 3,
+      can_analyze: false,
+      tentative_state_token: 'tok-named-01',
+      analysis: { state: 'completed' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 6,
+          confirmed_count: 2,
+          tentative_count: 4,
+          group_state_token: 'tok-g1',
+        },
+        {
+          group_id: 'L1_s_g2',
+          group_number: 2,
+          label_display: '合成李工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 3,
+          confirmed_count: 2,
+          tentative_count: 0,
+          group_state_token: 'tok-g2',
+        },
+      ],
+      segments: {},
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    render(
+      <SpeakerLocalBar
+        meetingId="m-named"
+        view={view}
+        loading={false}
+        modelsInstalled
+        isListening
+        liveFollowMode
+        isImporting={false}
+        selectedFilter="group:L1_s_g1"
+        onFilterChange={() => {}}
+        onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+        onAnalyze={vi.fn().mockResolvedValue(undefined)}
+        onUndo={vi.fn().mockResolvedValue(undefined)}
+        onApplyLabel={vi.fn().mockResolvedValue(undefined)}
+        onOpenSpeakerSettings={() => {}}
+        onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+      />,
+    )
+    // Partially cleared named group (tentative_count=0, confirmed_count=2) gets locked green styling.
+    const liChip = screen.getByRole('button', { name: /合成李工/ })
+    expect(liChip.className).toContain('var(--success-line)')
+    // Selected tentative named group shows passive breakdown, 修改名称 with prefill, and 恢复匿名 (no extra lock button).
+    expect(screen.getByText(/已锁定 2 句 · 同组跟随 4 句/)).toBeVisible()
+    expect(screen.queryByRole('button', { name: /锁定本组跟随/ })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: '修改名称' }))
+    expect(screen.getByPlaceholderText(/输入发言人称呼/)).toHaveValue('合成张工')
+    expect(screen.getByRole('button', { name: '恢复匿名' })).toBeVisible()
+  })
+
+  it('read-only export scope guard explains locked vs followed counts, counts ungrouped confirmed rows, and auto-closes cleanly', async () => {
+    const onNamedExport = vi.fn().mockResolvedValue({ filename: 'real.md', content: '# real' })
+    const onApplyLabel = vi.fn().mockResolvedValue(undefined)
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 4,
+      can_analyze: false,
+      tentative_state_token: 'tok-exp-01',
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_s_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 5,
+          confirmed_count: 2,
+          tentative_count: 3,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        s1: { quality: 'speech', group: 'L1_s_g1', group_number: 1, state: 'confirmed', display_name: '合成张工', voiced_ms: 3000, can_enroll: true },
+        s2: { quality: 'speech', group: 'L1_s_g1', group_number: 1, state: 'confirmed', display_name: '合成张工', voiced_ms: 3000, can_enroll: true },
+        s3: { quality: 'speech', group: null, group_number: null, state: 'confirmed', display_name: '合成单句人', voiced_ms: 3000, can_enroll: false },
+        s4: { quality: 'speech', group: 'L1_s_g1', group_number: 1, state: 'tentative_group', tentative_display_name: '合成张工', voiced_ms: 3000, can_enroll: true },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const baseProps = {
+      meetingId: 'm-exp',
+      loading: false,
+      modelsInstalled: true,
+      isListening: true,
+      liveFollowMode: true,
+      isImporting: false,
+      selectedFilter: 'all' as const,
+      onFilterChange: () => {},
+      onToggleMeetingEnabled: vi.fn().mockResolvedValue(undefined),
+      onAnalyze: vi.fn().mockResolvedValue(undefined),
+      onUndo: vi.fn().mockResolvedValue(undefined),
+      onApplyLabel,
+      onOpenSpeakerSettings: () => {},
+      onNamedExport,
+    }
+    const { rerender } = render(<SpeakerLocalBar {...baseProps} view={view} />)
+    fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
+    const guard = screen.getByRole('group', { name: '实名阅读稿导出范围确认' })
+    expect(guard).toHaveTextContent('1 组共 3 句同组跟随发言尚未锁定实名')
+    // Includes 2 grouped confirmed + 1 ungrouped confirmed = 3 confirmed segments!
+    const proceedBtn = screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' })
+    expect(onNamedExport).not.toHaveBeenCalled()
+    expect(onApplyLabel).not.toHaveBeenCalled()
+
+    // Disabling meeting speaker recognition auto-closes the export guard.
+    rerender(<SpeakerLocalBar {...baseProps} view={{ ...view, enabled: false }} />)
+    expect(screen.queryByRole('group', { name: '实名阅读稿导出范围确认' })).toBeNull()
+
+    // Re-open and proceed with read-only export (never calls onApplyLabel).
+    rerender(<SpeakerLocalBar {...baseProps} view={view} />)
+    fireEvent.click(screen.getByRole('button', { name: '导出实名阅读稿' }))
+    fireEvent.click(screen.getByRole('button', { name: '仅导出已确认的 3 句（其余匿名）' }))
+    await waitFor(() => expect(onNamedExport).toHaveBeenCalledTimes(1))
+    expect(onApplyLabel).not.toHaveBeenCalled()
+    expect(screen.queryByRole('group', { name: '实名阅读稿导出范围确认' })).toBeNull()
   })
 })
