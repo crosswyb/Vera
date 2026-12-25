@@ -227,10 +227,58 @@ def wait_until(check, limit, failure):
         time.sleep(.025)
 
 
+SPEAKER_MODEL_FILES = {
+    "ls_eend_dih3_step.mlmodelc/analytics/coremldata.bin": 243,
+    "ls_eend_dih3_step.mlmodelc/coremldata.bin": 742,
+    "ls_eend_dih3_step.mlmodelc/metadata.json": 6_509,
+    "ls_eend_dih3_step.mlmodelc/model.mil": 178_782,
+    "ls_eend_dih3_step.mlmodelc/weights/weight.bin": 44_395_136,
+    "FBank.mlmodelc/analytics/coremldata.bin": 243,
+    "FBank.mlmodelc/coremldata.bin": 853,
+    "FBank.mlmodelc/metadata.json": 3_409,
+    "FBank.mlmodelc/model.mil": 15_667,
+    "FBank.mlmodelc/weights/weight.bin": 1_776_896,
+    "Embedding.mlmodelc/analytics/coremldata.bin": 243,
+    "Embedding.mlmodelc/coremldata.bin": 704,
+    "Embedding.mlmodelc/metadata.json": 2_818,
+    "Embedding.mlmodelc/model.mil": 78_432,
+    "Embedding.mlmodelc/weights/weight.bin": 13_412_288,
+}
+
+
+def seed_isolated_speaker_models(state_root: Path) -> None:
+    """Populate sparse 0600 files + manifest-receipt.json under <state_root>/Models/SpeakerModels-v1."""
+    models_dir = state_root / "Models" / "SpeakerModels-v1"
+    models_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(models_dir, 0o700)
+    for rel_path, byte_size in SPEAKER_MODEL_FILES.items():
+        target = models_dir / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(target.parent, 0o700)
+        fd = os.open(str(target), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        try:
+            os.ftruncate(fd, byte_size)
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    receipt = {
+        "modelID": "SpeakerModels-v1",
+        "lseendRevision": "28ce1b1f8ef186729df63b3886fbaae7bc10c4a1",
+        "community1Revision": "7eab74f3463c736418d0eb10296261ae581146c9",
+        "totalBytes": sum(SPEAKER_MODEL_FILES.values()),
+        "verifiedAt": 1_700_000_000.0,
+        "files": SPEAKER_MODEL_FILES,
+    }
+    receipt_path = models_dir / "manifest-receipt.json"
+    receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    os.chmod(receipt_path, 0o600)
+
+
 @contextmanager
 def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
     root = folder / mode
     root.mkdir()
+    seed_isolated_speaker_models(root)
     audio = root / "sample.caf"
     audio.write_bytes(b"isolated fixture")
     st = audio.stat()
@@ -243,6 +291,7 @@ def run_fixture(folder, mode, cut_seconds=20, analyze_seconds=20):
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    DELAY_embed_cut=str(cut_seconds), DELAY_analyze_file=str(analyze_seconds),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port)], env=env,
                                    start_new_session=True)
         try:
@@ -306,11 +355,13 @@ def check_control(folder, long):
 def check_live(folder):
     root = folder / "live"
     root.mkdir()
+    seed_isolated_speaker_models(root)
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(root=root, calls=[], http_ok=False, config_started=False, closed=[], identity=[])
         threading.Thread(target=service.serve_forever, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--live"],
                                    env=env, start_new_session=True)
         try:
@@ -337,6 +388,7 @@ def check_live(folder):
 def check_poll_resilience(folder):
     root = folder / "poll_resilience"
     root.mkdir()
+    seed_isolated_speaker_models(root)
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as service:
         state = service.state = dict(
             root=root, calls=[], closed=[], identity=[], polls=[], heartbeats=[],
@@ -346,6 +398,7 @@ def check_poll_resilience(folder):
         threading.Thread(target=service.serve_forever, daemon=True).start()
         env = dict(os.environ, FIXTURE_DIR=str(root), VERA_WORKBENCH_STATE_DIR=str(root),
                    SECRET_API_KEY_LEAK_PROBE="synthetic-secret-must-not-leak")
+        env.pop("VERA_SPEAKER_MODELS_DIR", None)
         process = subprocess.Popen([folder / "Smoke", root, str(service.server_port), "--poll-resilience"],
                                    env=env, start_new_session=True)
         revoked_file = root / "revoked.jsonl"
