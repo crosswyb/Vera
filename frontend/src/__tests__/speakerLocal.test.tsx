@@ -1365,4 +1365,120 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     expect(screen.queryByText(/组内原话/)).toBeNull()
     expect(screen.getByLabelText('输入发言人称呼')).toHaveValue('合成张工')
   })
+
+  it('enforces mutual exclusion, outside mousedown dismissal, and Escape dismissal across history, enroll, export, and ops floating popovers', () => {
+    const view: SpeakerLocalMeetingView = {
+      schema_version: 3,
+      feature_enabled: true,
+      enabled: true,
+      match_enabled: true,
+      version: 7,
+      can_analyze: true,
+      history_consent_required: true,
+      consent_token: 'tok-history-1',
+      tentative_state_token: 'tok-tent-1',
+      analysis: { state: 'idle' },
+      groups: [
+        {
+          group_id: 'L1_m_g1',
+          group_number: 1,
+          label_display: '合成张工',
+          has_group_label: true,
+          confirmed: false,
+          segment_count: 2,
+          confirmed_count: 1,
+          tentative_count: 1,
+          group_state_token: 'tok-g1',
+        },
+      ],
+      segments: {
+        s1: {
+          quality: 'speech',
+          group: 'L1_m_g1',
+          group_number: 1,
+          state: 'confirmed',
+          display_name: '合成张工',
+          voiced_ms: 3600,
+          can_enroll: true,
+          segment_state_token: 'tok-s1',
+        },
+        s2: {
+          quality: 'speech',
+          group: 'L1_m_g1',
+          group_number: 1,
+          state: 'tentative_group',
+          tentative_display_name: '合成张工',
+          voiced_ms: 3200,
+          can_enroll: true,
+          segment_state_token: 'tok-s2',
+        },
+      },
+      can_undo: false,
+      active_profile_count: 0,
+    }
+    const { container } = render(
+      <div>
+        <div data-testid="outside-transcript-area">合成转写区</div>
+        <SpeakerLocalBar
+          meetingId="m-floating-mutex"
+          view={view}
+          segments={[
+            { segment_id: 's1', source: 'microphone', text: '合成单人清晰样本句一' },
+            { segment_id: 's2', source: 'microphone', text: '合成同组跟随样本句二' },
+          ]}
+          loading={false}
+          modelsInstalled
+          isListening={false}
+          liveFollowMode
+          isImporting={false}
+          selectedFilter="group:L1_m_g1"
+          onFilterChange={() => {}}
+          onToggleMeetingEnabled={vi.fn().mockResolvedValue(undefined)}
+          onAnalyze={vi.fn().mockResolvedValue(undefined)}
+          onUndo={vi.fn().mockResolvedValue(undefined)}
+          onApplyLabel={vi.fn().mockResolvedValue(undefined)}
+          onEnrollVoiceprint={vi.fn().mockResolvedValue({ profile_id: 'a'.repeat(32), display_name: '合成张工' })}
+          onOpenSpeakerSettings={() => {}}
+          onNamedExport={vi.fn().mockResolvedValue({ filename: 'x.md', content: '# x' })}
+        />
+      </div>,
+    )
+
+    // 1. Open history consent popover -> Escape dismisses it
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新分析发言人' }))
+    expect(screen.getByRole('group', { name: '整场录音分析授权' })).toBeVisible()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: '整场录音分析授权' })).toBeNull()
+
+    // 2. Re-open history consent popover -> opening enroll popover closes history consent (no stacked z-40 cards)
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
+    fireEvent.click(screen.getByRole('button', { name: '重新分析发言人' }))
+    expect(screen.getByRole('group', { name: '整场录音分析授权' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    expect(screen.queryByRole('group', { name: '整场录音分析授权' })).toBeNull()
+    expect(screen.getByTestId('speaker-bar-enroll-preview')).toBeVisible()
+
+    // 3. Clicking [操作 ▾] closes enroll popover so the two right-5 popovers never overlap
+    fireEvent.click(screen.getByRole('button', { name: '发言人操作菜单' }))
+    expect(screen.queryByTestId('speaker-bar-enroll-preview')).toBeNull()
+    expect(screen.getByRole('menu', { name: '发言人操作' })).toBeVisible()
+
+    // 4. Open history consent popover -> outside mousedown dismisses it
+    fireEvent.click(screen.getByRole('button', { name: '重新分析发言人' }))
+    expect(screen.getByRole('group', { name: '整场录音分析授权' })).toBeVisible()
+    fireEvent.mouseDown(container.querySelector('[data-testid="outside-transcript-area"]')!)
+    expect(screen.queryByRole('group', { name: '整场录音分析授权' })).toBeNull()
+
+    // 5. Open enroll popover -> outside mousedown and Escape both dismiss it
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    expect(screen.getByTestId('speaker-bar-enroll-preview')).toBeVisible()
+    fireEvent.mouseDown(container.querySelector('[data-testid="outside-transcript-area"]')!)
+    expect(screen.queryByTestId('speaker-bar-enroll-preview')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '记住TA的声纹' }))
+    expect(screen.getByTestId('speaker-bar-enroll-preview')).toBeVisible()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByTestId('speaker-bar-enroll-preview')).toBeNull()
+  })
 })

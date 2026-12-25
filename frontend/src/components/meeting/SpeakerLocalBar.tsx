@@ -203,7 +203,11 @@ export function SpeakerLocalBar({
     if (!exportPromptAllowed) setExportPromptOpen(false)
   }, [exportPromptAllowed])
   useEffect(() => {
-    if (!view?.enabled) setOpsMenuOpen(false)
+    if (!view?.enabled) {
+      setOpsMenuOpen(false)
+      setHistory(null)
+      setInlinePanel(null)
+    }
   }, [view?.enabled])
 
   const groupCountForFade = view?.groups?.length ?? 0
@@ -219,18 +223,24 @@ export function SpeakerLocalBar({
     }
   }, [updateChipsFade, showAllGroups, groupCountForFade, selectedFilter, view?.can_undo, isListening, liveFollowMode])
 
+  const hasFloatingPopover =
+    opsMenuOpen || exportPromptOpen || Boolean(history) || inlinePanel === 'enroll'
   useEffect(() => {
-    if (!opsMenuOpen && !exportPromptOpen) return
+    if (!hasFloatingPopover) return
+    const closeFloatingPopovers = () => {
+      setOpsMenuOpen(false)
+      setExportPromptOpen(false)
+      setHistory(null)
+      setInlinePanel((cur) => (cur === 'enroll' ? null : cur))
+    }
     const onMouseDown = (e: MouseEvent) => {
       const target = e.target as Node | null
       if (target && barRef.current?.contains(target)) return
-      setOpsMenuOpen(false)
-      setExportPromptOpen(false)
+      closeFloatingPopovers()
     }
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setOpsMenuOpen(false)
-        setExportPromptOpen(false)
+        closeFloatingPopovers()
       }
     }
     document.addEventListener('mousedown', onMouseDown)
@@ -239,7 +249,7 @@ export function SpeakerLocalBar({
       document.removeEventListener('mousedown', onMouseDown)
       document.removeEventListener('keydown', onKeyDown)
     }
-  }, [opsMenuOpen, exportPromptOpen])
+  }, [hasFloatingPopover])
 
   if (!view || !view.feature_enabled) return null
 
@@ -293,15 +303,20 @@ export function SpeakerLocalBar({
 
   const triggerAnalyzeAction = () => {
     setOpsMenuOpen(false)
+    setExportPromptOpen(false)
+    setInlinePanel((cur) => (cur === 'enroll' ? null : cur))
     if (historyRequired) {
       if (historyToken) setHistory({ token: historyToken, checked: false })
     } else {
+      setHistory(null)
       void run('analyze', () => onAnalyze())
     }
   }
 
   const triggerExportAction = () => {
     setOpsMenuOpen(false)
+    setHistory(null)
+    setInlinePanel((cur) => (cur === 'enroll' ? null : cur))
     if (exportPromptAllowed) {
       setInlineError('')
       setExportPromptOpen((cur) => !cur)
@@ -326,6 +341,7 @@ export function SpeakerLocalBar({
     setInlineError('')
     setOpsMenuOpen(false)
     setExportPromptOpen(false)
+    setHistory(null)
     setInlinePanel('rename')
   }
 
@@ -335,6 +351,7 @@ export function SpeakerLocalBar({
     setInlineError('')
     setOpsMenuOpen(false)
     setExportPromptOpen(false)
+    setHistory(null)
     setInlinePanel(inlinePanel === 'enroll' ? null : 'enroll')
   }
 
@@ -675,6 +692,8 @@ export function SpeakerLocalBar({
                 disabled={loading || busyAction !== null}
                 onClick={() => {
                   setExportPromptOpen(false)
+                  setHistory(null)
+                  setInlinePanel((cur) => (cur === 'enroll' ? null : cur))
                   setOpsMenuOpen((cur) => !cur)
                 }}
                 className={`inline-flex items-center gap-1 rounded-[7px] border px-2.5 h-[26px] text-[11.5px] font-medium transition cursor-pointer disabled:opacity-50 ${
