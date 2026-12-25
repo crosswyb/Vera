@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from live.artifact_writer import digest
+from live.recording_archive import same_persisted_dir_inode
 from live.store import LiveError, require
 from live.transcript_reading import ReadingTextError, render_reading_html
 
@@ -129,6 +130,8 @@ class _ReadingFolder:
         current_root = root.lstat()
         current = os.stat(self.path.name, dir_fd=self.root_fd, follow_symlinks=False)
         return (stat.S_ISDIR(current_root.st_mode) and stat.S_ISDIR(current.st_mode)
+                and current_root.st_uid == os.getuid() and current.st_uid == os.getuid()
+                and current_root.st_dev == current.st_dev
                 and os.path.samestat(current_root, os.fstat(self.root_fd))
                 and os.path.samestat(current, os.fstat(self.fd))
                 and root.resolve() == root)
@@ -277,11 +280,11 @@ class TranscriptReadingArchive:
             writer = self.writer_for(meeting)
             with self._bound_reading_directory(db, meeting, writer) as directory:
                 discarded = reading.get("discard_stage") or {}
-                if discarded.get("directory_id") == directory.identity():
+                if same_persisted_dir_inode(discarded.get("directory_id"), directory.identity()):
                     _discard_stage(writer, directory, discarded["stage"])
                     reading.pop("discard_stage")
                 planned = reading.get("planned") or {}
-                if planned.get("directory_id") == directory.identity():
+                if same_persisted_dir_inode(planned.get("directory_id"), directory.identity()):
                     _discard_stage(writer, directory, planned["stage"])
                 return self._prepare_in_folder(db, meeting, reading, writer, directory)
         except (OSError, LiveError, ValueError):
@@ -312,12 +315,14 @@ class TranscriptReadingArchive:
             options = {"sound_offsets": _sound_offsets(meeting, segments),
                        "incomplete": _coverage_incomplete(meeting)}
             prior = reading.get("last_saved") or {}
-            if prior.get("directory_id") == directory.identity():
+            if same_persisted_dir_inode(prior.get("directory_id"), directory.identity()):
                 previous_content = render_reading_html(meeting, segments, version=prior["version"], **options)
                 if digest(previous_content) == prior["hash"]:
                     try:
                         name = _exact_name(prior["filename"])
                         if _fingerprint(directory, name) == prior["hash"] and directory.still_named():
+                            if prior.get("directory_id") != directory.identity():
+                                reading["last_saved"] = {**prior, "directory_id": directory.identity()}
                             reading.update(state="ready")
                             reading.pop("planned", None)
                             reading.pop("failure", None)
@@ -328,7 +333,7 @@ class TranscriptReadingArchive:
                         pass
             previous_plan = reading.get("planned")
             if (previous_plan and previous_plan["generation"] == reading["generation"]
-                    and previous_plan.get("directory_id") == directory.identity()):
+                    and same_persisted_dir_inode(previous_plan.get("directory_id"), directory.identity())):
                 content = render_reading_html(meeting, segments, version=previous_plan["version"], **options)
                 if digest(content) == previous_plan["hash"] and previous_plan["original_source"] == source:
                     try:
@@ -387,7 +392,7 @@ class TranscriptReadingArchive:
             try:
                 writer = self.writer_for(meeting)
                 with self._bound_reading_directory(db, meeting, writer) as directory:
-                    require(directory.identity() == planned.get("directory_id"),
+                    require(same_persisted_dir_inode(planned.get("directory_id"), directory.identity()),
                             "会议文件夹已经变化，未写入阅读版", 409)
                     self._publish_reading_in_folder(db, meeting, reading, writer, directory, planned, content)
             except (OSError, LiveError, ValueError, KeyError):
@@ -406,7 +411,7 @@ class TranscriptReadingArchive:
         require(_fingerprint(directory, name) == planned["hash"], "阅读版保存未核实", 409)
         _sync_directory(directory)
         require(directory.still_named(), "会议文件夹已变化，阅读版未标为当前稿", 409)
-        reading.update(state="ready", last_saved=planned)
+        reading.update(state="ready", last_saved={**planned, "directory_id": directory.identity()})
         reading.pop("planned", None)
         reading.pop("failure", None)
         self._event(db, meeting, "transcript_reading.ready", {"version": planned["version"]})
@@ -434,7 +439,7 @@ class TranscriptReadingArchive:
                 writer = self.writer_for(meeting)
                 with self._bound_reading_directory(db, meeting, writer) as directory:
                     for entry in stages:
-                        if entry.get("directory_id") == directory.identity():
+                        if same_persisted_dir_inode(entry.get("directory_id"), directory.identity()):
                             _discard_stage(writer, directory, entry["stage"])
             except (OSError, LiveError, ValueError):
                 # A missing folder or stale external mount is not grounds for
@@ -455,7 +460,7 @@ class TranscriptReadingArchive:
         try:
             writer = self.writer_for(meeting)
             with self._bound_reading_directory(db, meeting, writer) as directory:
-                return (entry.get("directory_id") == directory.identity() and
+                return (same_persisted_dir_inode(entry.get("directory_id"), directory.identity()) and
                         _fingerprint(directory, _exact_name(entry["filename"])) == entry["hash"] and
                         directory.still_named())
         except (OSError, LiveError, ValueError):

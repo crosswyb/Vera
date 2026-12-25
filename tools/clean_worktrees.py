@@ -257,8 +257,56 @@ def _repository_guard(root: Path, *, registered: bool = False) -> tuple[str, str
     return None
 
 
+_COREML_BUNDLE_NAMES = frozenset({
+    "ls_eend_dih3_step.mlmodelc",
+    "FBank.mlmodelc",
+    "Embedding.mlmodelc",
+})
+
+
+def _speaker_worker_running() -> bool:
+    result = subprocess.run(
+        ["pgrep", "-u", str(os.geteuid()), "-x", "SpeakerWorker"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return result.returncode == 0
+
+
+def _abandoned_coreml_scratch(path: Path) -> bool:
+    if not re.fullmatch(r"vera-spk-coreml-[A-Za-z0-9_-]+", path.name):
+        return False
+    if _speaker_worker_running():
+        return False
+    try:
+        root = path.lstat()
+        if not stat.S_ISDIR(root.st_mode) or root.st_uid != os.geteuid() or root.st_mode & 0o077:
+            return False
+        children = list(path.iterdir())
+        for child in children:
+            cinfo = child.lstat()
+            if (
+                child.name not in _COREML_BUNDLE_NAMES
+                or not stat.S_ISDIR(cinfo.st_mode)
+                or cinfo.st_uid != os.geteuid()
+            ):
+                return False
+            for dirpath, dirs, files in os.walk(child, followlinks=False):
+                parent_path = Path(dirpath)
+                for entry_name in (*dirs, *files):
+                    einfo = (parent_path / entry_name).lstat()
+                    if stat.S_ISLNK(einfo.st_mode) or einfo.st_uid != os.geteuid():
+                        return False
+        return True
+    except OSError:
+        return False
+
+
 def _abandoned_build(path: Path) -> bool:
-    """Only the disposable Swift build from test-speaker-worker-lab.sh opts in."""
+    """Only disposable Swift builds and orphaned CoreML worker scratch dirs opt in."""
+    if _abandoned_coreml_scratch(path):
+        return True
     if not re.fullmatch(r"vera-speaker-worker-lab\.[a-zA-Z0-9]{8}", path.name):
         return False
     try:

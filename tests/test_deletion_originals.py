@@ -1,6 +1,7 @@
 """Approved local-save flow with a synthetic generated original; no service calls."""
 import hashlib
 import io
+import os
 import tempfile
 import wave
 import unittest
@@ -145,3 +146,57 @@ class DeletedOriginalsTest(unittest.TestCase):
             self.wb.store._put(db, "member", member["id"], member)
         self.assertEqual(self.commit(token).status_code, 403)
         self.assertFalse(self.output.exists())
+
+    def test_ctime_metadata_touch_and_apfs_st_dev_drift_preserve_verified_originals(self):
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            mic_rel = m["directory"] + "/01-原始音频-microphone-ep1.caf"
+            mic_path = self.wb.writer_for(m).path(mic_rel)
+            mic_path.write_bytes(self.data)
+            mic_st = mic_path.lstat()
+            m["recordings"] = [{
+                "id": "rec-ep1",
+                "epoch": "ep1",
+                "source": "microphone",
+                "state": "saved",
+                "frames_received": 160,
+                "path": mic_rel,
+                "closed_identity": [mic_st.st_dev ^ 3, mic_st.st_ino, mic_st.st_size, mic_st.st_mtime_ns],
+            }]
+            self.wb._save(db, m)
+
+        self.leaving_failed()
+        listed = self.post()
+        self.assertEqual(listed.status_code, 200)
+        by_source = {item["source"]: item["ticket"] for item in listed.json["items"]}
+        self.assertEqual(set(by_source), {"file", "microphone"})
+
+        # Metadata-only chmod advances st_ctime_ns on macOS without altering bytes or st_mtime_ns.
+        before_st = self.original.lstat()
+        os.chmod(self.original, 0o644)
+        os.chmod(self.original, 0o600)
+        after_st = self.original.lstat()
+        self.assertEqual(after_st.st_mtime_ns, before_st.st_mtime_ns)
+        self.assertGreaterEqual(after_st.st_ctime_ns, before_st.st_ctime_ns)
+
+        file_transfer = self.transfer(by_source["file"])
+        self.assertEqual(file_transfer.status_code, 200)
+        self.assertEqual(file_transfer.data, self.data)
+        os.chmod(self.original, 0o644)
+        os.chmod(self.original, 0o600)
+        self.assertEqual(self.commit(by_source["file"]).json, {"authorized": True})
+
+        # Persisted closed_identity with rebooted APFS st_dev still transfers and commits.
+        mic_out = self.save_dir / "synthetic-mic.caf"
+        mic_transfer = self.transfer(by_source["microphone"], mic_out)
+        self.assertEqual(mic_transfer.status_code, 200)
+        self.assertEqual(mic_transfer.data, self.data)
+        self.assertEqual(self.commit(by_source["microphone"]).json, {"authorized": True})
+
+        # Inode mismatch on persisted closed_identity still fails closed.
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", self.mid)
+            m["recordings"][0]["closed_identity"][1] += 1
+            self.wb._save(db, m)
+        relisted = self.post().json["items"]
+        self.assertEqual([item["source"] for item in relisted], ["file"])

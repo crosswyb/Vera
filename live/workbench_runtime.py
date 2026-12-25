@@ -1603,11 +1603,14 @@ class WorkbenchRuntime:
         caps = config.capabilities()
         model_enabled = caps["model_enabled"] if model_enabled is None else model_enabled
         search_enabled = caps["search_enabled"] if search_enabled is None else search_enabled
-        model = TextModel(ModelBudget(limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), config.model) if model_enabled else None
+        state_dir = self.wb.store.path.parent
+        model_usage_db = os.getenv("ZSJH_LIVE_MODEL_USAGE_DB") or (state_dir / "model-usage.sqlite3")
+        model = TextModel(ModelBudget(path=model_usage_db, limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), config.model) if model_enabled else None
         search = None
         try:
             if model and search_enabled:
-                budget = ModelBudget(path=os.getenv("ZSJH_WB_SEARCH_USAGE_DB", ".zsjh/workbench-search-usage.sqlite3"),
+                search_usage_db = os.getenv("ZSJH_WB_SEARCH_USAGE_DB") or (state_dir / "search-usage.sqlite3")
+                budget = ModelBudget(path=search_usage_db,
                                      limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10"))
                 search = build_search_client(config.search.provider, config.search.key(config.model), budget, config.search.base_url)
             researcher = Researcher(search, model, choose_search=model.choose_search) if model else None
@@ -1979,19 +1982,35 @@ class WorkbenchRuntime:
         if self.stop_event.is_set():
             return False
         submitted = self._reap_workers()
-        if time.monotonic() >= self.next_audio_check and (self.audio_job is None or self.audio_job.done()):
+        has_pending_audio = (
+            (self.audio_job is not None and not self.audio_job.done())
+            or any(kind in {"audio_archive", "audio_merge"} for kind, *_ in self.worker_tasks.values())
+        )
+        if time.monotonic() >= self.next_audio_check and not has_pending_audio:
             self.next_audio_check = time.monotonic() + 3
             track = self.wb.next_audio_archive()
             if track:
-                self.audio_job = self.audio_pool.submit(self.wb.archive_recording, *track)
-                self.audio_job.add_done_callback(lambda _f: self.notify())
+                self.audio_job = self._submit_worker(
+                    self.audio_pool,
+                    "audio_archive",
+                    lambda _a, w, _s: self.wb.archive_recording(w["meeting_id"], w["recording_id"]),
+                    None,
+                    {"meeting_id": track[0], "recording_id": track[1]},
+                    None,
+                )
                 self.next_audio_check = 0
                 submitted = True
             else:
                 merge_mid = self.wb.next_audio_merge()
                 if merge_mid:
-                    self.audio_job = self.audio_pool.submit(self.wb.merge_meeting_audio, merge_mid)
-                    self.audio_job.add_done_callback(lambda _f: self.notify())
+                    self.audio_job = self._submit_worker(
+                        self.audio_pool,
+                        "audio_merge",
+                        lambda _a, w, _s: self.wb.merge_meeting_audio(w["meeting_id"]),
+                        None,
+                        {"meeting_id": merge_mid},
+                        None,
+                    )
                     self.next_audio_check = 0
                     submitted = True
         self.research_jobs = {job for job in self.research_jobs if not job.done()}
@@ -2087,6 +2106,10 @@ class WorkbenchRuntime:
                         # Use the claimed recipient. The database lease also
                         # checks the current permission, source and generation.
                         self.wb.business_memory.finish(actor, work, work["recipient_id"], error="outcome_unknown")
+                    elif kind == "audio_archive":
+                        self._fail_unhandled_audio_archive(work["meeting_id"], work["recording_id"])
+                    elif kind == "audio_merge":
+                        self._fail_unhandled_audio_merge(work["meeting_id"])
                     elif kind == "refiner":
                         pass  # Refiner is best-effort; failed attempts never block transcription.
                     else:
@@ -2098,6 +2121,34 @@ class WorkbenchRuntime:
                 # tick retries only this local state write after the lock clears.
             self.worker_tasks.pop(future, None)
         return reaped
+
+    def _fail_unhandled_audio_archive(self, mid, rid):
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            r = next((item for item in m.get("recordings", []) if item.get("id") == rid), None)
+            if not r or r.get("archive_state") not in {"pending", "converting", "cleanup"}:
+                return
+            after_commit = r["archive_state"] == "cleanup"
+            r.update(
+                archive_state="cleanup_failed" if after_commit else "failed",
+                archive_error="本机音频归档任务异常中断",
+                archive_error_code="internal_error",
+            )
+            self.wb._event(db, m, "recording.archive_failed", {"recording_id": rid, "code": "internal_error"})
+            self.wb._save(db, m)
+        self.wb.publish_index(mid)
+
+    def _fail_unhandled_audio_merge(self, mid):
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            merged = dict(m.get("merged_audio") or {})
+            if m.get("state") != "ended" or merged.get("state") not in {"pending", "merging"}:
+                return
+            merged.update(state="failed", error="完整会议音频合成异常中断")
+            m["merged_audio"] = merged
+            self.wb._event(db, m, "recording.merge_failed", {"error": merged["error"]})
+            self.wb._save(db, m)
+        self.wb.publish_index(mid)
 
     def _run(self):
         idle_wait = 0.25
@@ -2113,10 +2164,16 @@ class WorkbenchRuntime:
                     self.wb.publish(did)
                 self.last_success_at = time.monotonic()
                 self.last_error = None
-            except (LiveError, OSError, sqlite3.OperationalError) as exc:
+            except (LiveError, OSError, sqlite3.Error) as exc:
                 # No content/credentials in ordinary logs; surfaced state remains
                 # persisted and no paid operation is automatically retried.
                 self.last_error = type(exc).__name__
+                idle_wait = 0.25
+                self.stop_event.wait(1)
+                continue
+            except Exception as exc:
+                self.last_error = type(exc).__name__
+                LOGGER.warning("Workbench runtime loop recovered from %s", self.last_error)
                 idle_wait = 0.25
                 self.stop_event.wait(1)
                 continue
@@ -2213,7 +2270,7 @@ class WorkbenchRuntime:
                                 )
                                 if matched_opt is not None:
                                     gate_mode = "listen"
-                        except LiveError:
+                        except (LiveError, RequestOutcomeUnknown, ModelBudgetExhausted):
                             raise
                         except Exception:
                             gate_mode = "work"
@@ -2316,9 +2373,11 @@ class WorkbenchRuntime:
             if saving and isinstance(exc, (sqlite3.Error, OSError)):
                 self.wb.coordinator_failed(actor, work, unknown=True, code='outcome_unknown', details=local_save_failure())
                 return
-            code = "outcome_unknown" if isinstance(exc, OutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
+            is_unknown = isinstance(exc, RequestOutcomeUnknown)
+            is_budget = isinstance(exc, ModelBudgetExhausted) or (isinstance(exc, RuntimeError) and "limit reached" in str(exc))
+            code = "outcome_unknown" if is_unknown else "budget_exhausted" if is_budget else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = describe_failure(exc, "detecting")
-            self.wb.coordinator_failed(actor, work, isinstance(exc, OutcomeUnknown), code=code, details=details)
+            self.wb.coordinator_failed(actor, work, is_unknown, code=code, details=details)
 
     def _supplement_detection(self, actor, work, service, baseline, enriched):
         # The unassisted batch owns its correction/scanning budget. Supplement

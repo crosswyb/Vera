@@ -9,6 +9,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from filelock import FileLock
+
 from live.failure_diagnostics import read_historical_ledger
 from live.meeting_ask_evidence import MeetingAskEvidence
 from live.model_budget import ModelBudget
@@ -329,6 +331,40 @@ class StorageHygieneTest(unittest.TestCase):
         self.assertGreaterEqual(res["deleted_ended_operational_rows"], 80)
         after_activity = self.wb.snapshot(self.owner, mid)["activity"]
         self.assertEqual(after_activity, before_activity)
+
+    def test_compact_database_refuses_higher_user_version_and_respects_schema_lock(self):
+        schema_lock = FileLock(str(self.db_path) + ".schema.lock")
+        with schema_lock:
+            with self.assertRaises(SystemExit):
+                compact_database(self.db_path, dry_run=True)
+            with self.assertRaises(SystemExit):
+                compact_database(self.db_path, dry_run=False)
+
+        future_dir = self.root / "future_state"
+        future_dir.mkdir(mode=0o700)
+        future_db = future_dir / "state.sqlite3"
+        conn = sqlite3.connect(future_db)
+        conn.execute("CREATE TABLE records(kind TEXT, id TEXT, data TEXT, PRIMARY KEY(kind, id))")
+        conn.execute("CREATE TABLE events(meeting TEXT, seq INTEGER, key TEXT, data TEXT)")
+        conn.execute("CREATE TABLE wb_future_v3_feature(id TEXT PRIMARY KEY)")
+        conn.execute("CREATE TABLE wb_reference_chunks(id TEXT PRIMARY KEY)")
+        conn.execute("PRAGMA user_version=3")
+        conn.commit()
+        conn.close()
+        future_db.chmod(0o600)
+
+        for dry in (True, False):
+            with self.assertRaises(SystemExit):
+                compact_database(future_db, dry_run=dry)
+
+        verify = sqlite3.connect(future_db)
+        try:
+            self.assertEqual(verify.execute("PRAGMA user_version").fetchone()[0], 3)
+            tables = {r[0] for r in verify.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            self.assertIn("wb_future_v3_feature", tables)
+            self.assertIn("wb_reference_chunks", tables)
+        finally:
+            verify.close()
 
 
 if __name__ == "__main__":

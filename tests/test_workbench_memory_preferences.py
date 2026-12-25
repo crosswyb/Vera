@@ -138,3 +138,24 @@ class MemoryPreferencesTest(unittest.TestCase):
         self.assertEqual(len(seen), 3)
         for content in seen:
             self.assertEqual(content["writing_preferences"], preferences["writing_preferences"])
+
+    def test_feedback_returns_deletion_fenced_code_for_deleting_and_delete_failed(self):
+        for fenced_state in ("deleting", "delete_failed"):
+            with self.store.transaction() as db:
+                self.store._put(db, "wb_meeting", "fenced", {
+                    "id": "fenced", "project_id": self.project, "state": fenced_state,
+                })
+            with self.assertRaises(LiveError) as ctx:
+                self.feedback("fenced")
+            self.assertEqual(ctx.exception.status, 409)
+            self.assertEqual(ctx.exception.details.get("code"), "meeting_deletion_fenced")
+            self.assertEqual(ctx.exception.details.get("deletion_state"), fenced_state)
+
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_meeting", "expired-m", {
+                "id": "expired-m", "project_id": self.project, "state": "expired",
+            })
+        with self.assertRaises(LiveError) as ctx_exp:
+            self.feedback("expired-m")
+        self.assertEqual(ctx_exp.exception.status, 409)
+        self.assertIsNone(ctx_exp.exception.details.get("code"))

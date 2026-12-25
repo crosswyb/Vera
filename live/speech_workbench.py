@@ -1,9 +1,11 @@
 """Meeting audio upload scope, short-lived permissions, and capture completion."""
 
 import json
+import os
+import stat
 import time
 
-from live.recording_archive import identity
+from live.recording_archive import identity, same_persisted_identity
 from live.speech_settings import (
     DASHSCOPE_VOCABULARY_PATH,
     LOCAL_SPEECH_PROVIDERS,
@@ -275,10 +277,21 @@ class SpeechWorkbench:
     def _recording_still_present(self, meeting, recording):
         if recording['state'] not in {'saved', 'partial'} or not recording.get('closed_identity'):
             return False
-        path = self.writer_for(meeting).path(recording['path'])
+        writer = self.writer_for(meeting)
         try:
-            return path.is_file() and identity(path) == recording['closed_identity']
-        except OSError:
+            path = writer.path(recording['path'])
+            root_info = writer.root.lstat()
+            info = path.lstat()
+            return (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == os.getuid()
+                and info.st_dev == root_info.st_dev
+                and same_persisted_identity(
+                    recording['closed_identity'],
+                    [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns],
+                )
+            )
+        except Exception:
             return False
 
     def _recording_closed_without_audio(self, meeting, recording):

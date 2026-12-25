@@ -100,21 +100,45 @@ class ArtifactWriter:
                         continue
                     if directory_fd is not None:
                         name = Path(relative).name
+                        dir_info = os.fstat(directory_fd)
                         try:
                             info = os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
                         except FileNotFoundError:
                             info = None
-                        if info is not None and stat.S_ISREG(info.st_mode) and (info.st_dev, info.st_ino) == (device, inode):
+                        if (
+                            info is not None
+                            and stat.S_ISREG(info.st_mode)
+                            and info.st_uid == os.getuid()
+                            and info.st_dev == dir_info.st_dev
+                            and type(inode) is int
+                            and info.st_ino == inode
+                        ):
                             os.unlink(name, dir_fd=directory_fd)
                             removed += 1
                         if durable_unlink:
                             os.fsync(directory_fd)
                         db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
                         continue
-                    path = self.path(relative)
-                    if path.exists():
-                        info = path.stat()
-                        if not path.is_file() or (info.st_dev, info.st_ino) != (device, inode):
+                    try:
+                        path = self.path(relative)
+                        root_info = self.root.lstat()
+                        info = path.lstat()
+                    except FileNotFoundError:
+                        info = None
+                        path = self.path(relative)
+                    except Exception:
+                        # A symlink or out-of-root target cannot be our temporary file;
+                        # drop the stale registry entry without touching the filesystem target.
+                        db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))
+                        continue
+                    if info is not None:
+                        if (
+                            not stat.S_ISREG(info.st_mode)
+                            or info.st_uid != os.getuid()
+                            or info.st_dev != root_info.st_dev
+                            or type(inode) is not int
+                            or info.st_ino != inode
+                        ):
                             # Relinquish ownership without retaining expired meeting
                             # metadata or touching the user's replacement.
                             db.execute("DELETE FROM temporary_files WHERE path=?", (relative,))

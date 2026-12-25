@@ -3,6 +3,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from tools import clean_worktrees
 
@@ -296,6 +297,41 @@ class CleanWorktreesTests(unittest.TestCase):
             self.assertEqual(orphans_by_path[broken_git.resolve()], "keep_error")
             self.assertTrue(nested_wt.exists() and (nested_wt / "nested.txt").read_text() == "nested work\n")
             self.assertTrue(broken_git.exists() and (broken_git / "important.txt").read_text() == "keep\n")
+
+    def test_abandoned_coreml_scratch_removed_only_when_worker_inactive_and_valid(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            scratch = root / "vera-spk-coreml-aB12cD"
+            scratch.mkdir(mode=0o700)
+            bundle = scratch / "ls_eend_dih3_step.mlmodelc"
+            bundle.mkdir(mode=0o755)
+            (bundle / "metadata.json").write_text("{}", encoding="utf-8")
+
+            def status():
+                return clean_worktrees.inspect_tmp_dirs(root, "vera-", [], cwd=root)[0].status
+
+            with patch.object(clean_worktrees, "_speaker_worker_running", return_value=True):
+                self.assertEqual(status(), "protected_tmp")
+
+            with patch.object(clean_worktrees, "_speaker_worker_running", return_value=False):
+                self.assertEqual(status(), "tmp_removable")
+
+                # World-readable scratch root or unexpected file/symlink must fail closed.
+                scratch.chmod(0o755)
+                self.assertEqual(status(), "protected_tmp")
+                scratch.chmod(0o700)
+                self.assertEqual(status(), "tmp_removable")
+
+                extra = scratch / "notes.txt"
+                extra.write_text("keep", encoding="utf-8")
+                self.assertEqual(status(), "protected_tmp")
+                extra.unlink()
+
+                sym = bundle / "escape-link"
+                sym.symlink_to(root)
+                self.assertEqual(status(), "protected_tmp")
+                sym.unlink()
+                self.assertEqual(status(), "tmp_removable")
 
 
 if __name__ == "__main__":

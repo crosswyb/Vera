@@ -62,7 +62,7 @@ def create_app(database=None, config=None):
                 require(request.mimetype == "multipart/form-data", "请使用文件表单添加资料", 415)
             else:
                 if request.endpoint == "speaker_local_internal_analyze_complete":
-                    request.max_content_length = 4 * 1024 * 1024
+                    request.max_content_length = 10 * 1024 * 1024
                 elif request.endpoint == "personal_note_edit":
                     request.max_content_length = 1536 * 1024
                 require(request.is_json, "修改请求必须使用 JSON", 415, **rejected)

@@ -646,3 +646,50 @@ class TranscriptReadingArchiveTest(unittest.TestCase):
         self.assertIn('　原话 12/120，不是 12%。&lt;确认&gt; &amp; 下一行。', result)
         self.assertIn('&lt;复核&gt; &amp; 记录', result)
         self.assertIn('00:00:00', result)
+
+    def test_apfs_st_dev_drift_preserves_reading_verification_and_cleans_interrupted_stages(self):
+        mid = self.new()
+        self.recording(mid)
+        self.event(mid, 1)
+        self.seal(mid)
+        self.end(mid)
+        self.make_due(mid)
+        self.wb.publish_due_transcript_readings()
+        saved_html = self.current(mid)
+        self.assertTrue(saved_html.is_file())
+
+        # Simulate APFS reboot st_dev shift on persisted last_saved.directory_id
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            orig_dir_id = list(m["transcript_reading"]["last_saved"]["directory_id"])
+            m["transcript_reading"]["last_saved"]["directory_id"] = [orig_dir_id[0] ^ 3, orig_dir_id[1]]
+            self.wb._save(db, m)
+        verified = self.get(self.base(mid) + "/transcript-reading")
+        self.assertEqual(verified["state"], "ready")
+
+        # Inode mismatch on last_saved.directory_id must still fail closed with 409 reading_file_changed
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            m["transcript_reading"]["last_saved"]["directory_id"] = [orig_dir_id[0], orig_dir_id[1] + 1]
+            self.wb._save(db, m)
+        rejected = self.get(self.base(mid) + "/transcript-reading", expected=409)
+        self.assertEqual(rejected["code"], "reading_file_changed")
+
+        # Crash stage cleanup across reboot st_dev shift (both directory_id and temporary_files.device)
+        folder = self.folder(mid).resolve()
+        stage_name = ".zsjh-reading-" + ("a" * 32) + ".tmp"
+        stage_path = folder / stage_name
+        with open(stage_path, "wb") as handle:
+            handle.write(b"interrupted reading draft")
+            self.wb.writer._register_temporary(stage_path, handle.fileno())
+        with self.wb.writer._registry_lock:
+            reg_db = self.wb.writer._conn()
+            reg_db.execute("UPDATE temporary_files SET device = device + 3")
+        with self.wb.store.transaction() as db:
+            m = self.wb.store._get(db, "wb_meeting", mid)
+            m["transcript_reading"]["discard_stage"] = {
+                "stage": stage_name,
+                "directory_id": [orig_dir_id[0] + 3, orig_dir_id[1]],
+            }
+            self.wb._recover_reading_stages(db, m)
+        self.assertFalse(stage_path.exists())

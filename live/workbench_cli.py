@@ -20,7 +20,7 @@ from filelock import FileLock, Timeout, __version__ as filelock_version
 from werkzeug.serving import ThreadedWSGIServer
 
 from live.local_files import StateDirectoryError, private_write, require_private_state_directory
-from live.store import GHOST_REFERENCE_TABLES, LiveStore
+from live.store import GHOST_REFERENCE_TABLES, SCHEMA_USER_VERSION, LiveStore
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -160,9 +160,13 @@ def compact_database(database, *, dry_run=False):
         raise SystemExit("找不到工作区数据库。")
     require_private_state_directory(database.parent)
     lock = FileLock(str(database) + ".workbench-runtime.lock", timeout=0)
+    schema_lock = FileLock(str(database) + ".schema.lock", timeout=0)
     try:
         lock.acquire()
+        schema_lock.acquire()
     except Timeout as exc:
+        if lock.is_locked:
+            lock.release()
         raise SystemExit("Vera 正在运行，请先退出应用后再执行数据库清理。") from exc
     try:
         def total_size():
@@ -177,6 +181,12 @@ def compact_database(database, *, dry_run=False):
         db = sqlite3.connect(database, timeout=10)
         try:
             db.execute("PRAGMA busy_timeout=10000")
+            user_version = int(db.execute("PRAGMA user_version").fetchone()[0] or 0)
+            if user_version > SCHEMA_USER_VERSION:
+                raise SystemExit(
+                    f"数据库版本较新（user_version={user_version} > {SCHEMA_USER_VERSION}），"
+                    "请使用对应新版 Vera 执行数据库清理。"
+                )
             interim_rows, interim_bytes = db.execute(
                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(data)), 0) FROM events WHERE json_extract(data,'$.type')='transcript.interim'"
             ).fetchone()
@@ -210,7 +220,16 @@ def compact_database(database, *, dry_run=False):
             if free_bytes < before_bytes * 1.5:
                 raise SystemExit("磁盘可用空间不足（需要至少 1.5 倍数据库大小），已取消清理。")
             db.execute("BEGIN IMMEDIATE")
-            migration = LiveStore.run_storage_migration_v2(db)
+            if user_version < SCHEMA_USER_VERSION:
+                migration = LiveStore.run_storage_migration_v2(db)
+            else:
+                migration = {
+                    "dropped_ghost_tables": [],
+                    "backfilled_meta_rows": 0,
+                    "migrated_cold_sources": 0,
+                    "migrated_summaries": 0,
+                    "skipped_current_schema": True,
+                }
             if "wb_segment_fts" in {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
                 LiveStore.sync_dirty_segment_fts(db)
                 LiveStore.optimize_segment_fts(db)
@@ -257,6 +276,8 @@ def compact_database(database, *, dry_run=False):
             "reclaimed_bytes": max(0, before_bytes - after_bytes),
         }
     finally:
+        if schema_lock.is_locked:
+            schema_lock.release()
         if lock.is_locked:
             lock.release()
 

@@ -182,6 +182,13 @@ class MemoryPreferences:
             project_id, state = self._personal_state(db, principal)
             meeting = self.store._get(db, "wb_meeting", mid)
             require(meeting["project_id"] == project_id)
+            require(
+                meeting["state"] not in {"deleting", "delete_failed"},
+                "会议正在删除或删除未完成，请在会议列表重试删除",
+                409,
+                code="meeting_deletion_fenced",
+                deletion_state=meeting["state"],
+            )
             require(meeting["state"] in {"active", "ended"}, "会议不可用", 409)
             if surface == "summary":
                 summary = meeting.get("summary", {})

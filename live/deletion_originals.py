@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from live.recording_archive import same_persisted_identity
 from live.store import LiveError, require
 
 
@@ -20,7 +21,7 @@ UNAVAILABLE = "原始录音不可核实，未另存。"
 
 
 def _identity(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
 @dataclass(frozen=True)
@@ -109,8 +110,19 @@ class DeletedOriginals:
         try:
             info = os.fstat(fd)
             file_id = _identity(info)
-            require(stat.S_ISREG(info.st_mode) and info.st_size > 0, UNAVAILABLE, 409)
-            require(not original.recorded_identity or original.recorded_identity == file_id[:4], UNAVAILABLE, 409)
+            require(
+                stat.S_ISREG(info.st_mode)
+                and info.st_size > 0
+                and info.st_uid == os.getuid()
+                and info.st_dev == parent_id[0],
+                UNAVAILABLE,
+                409,
+            )
+            require(
+                not original.recorded_identity or same_persisted_identity(original.recorded_identity, file_id),
+                UNAVAILABLE,
+                409,
+            )
             return os.fdopen(fd, "rb"), parent_id, file_id
         except BaseException:
             os.close(fd)

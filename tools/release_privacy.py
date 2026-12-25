@@ -190,6 +190,11 @@ class _Audit:
             "feishu-sync.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".ds_store",
         }
         forbidden = forbidden or path.suffix.lower() in {".sqlite", ".sqlite3", ".db", ".p8", ".p12", ".pfx", ".key", ".keystore", ".jks"}
+        forbidden = forbidden or name.endswith((
+            ".sqlite-wal", ".sqlite-shm", ".sqlite-journal",
+            ".sqlite3-wal", ".sqlite3-shm", ".sqlite3-journal",
+            ".db-wal", ".db-shm", ".db-journal",
+        ))
         forbidden = forbidden or (path.suffix.lower() == ".pem"
                                   and bool(re.search(r"(?:^|[-_])(?:private|privkey|key|secret)(?:$|[-_])", path.stem.lower())))
         if forbidden or data.startswith(b"SQLite format 3\x00"):

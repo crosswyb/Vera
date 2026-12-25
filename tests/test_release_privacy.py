@@ -311,6 +311,22 @@ class ReleasePrivacyTest(unittest.TestCase):
         self.assertNotIn(term, output.getvalue())
         self.assertNotIn(str(terms), output.getvalue())
 
+    def test_sqlite_wal_shm_and_journal_companions_are_rejected(self):
+        for companion in (
+            "state.sqlite3-wal",
+            "state.sqlite3-shm",
+            "state.sqlite3-journal",
+            "cache.db-wal",
+            "cache.db-shm",
+            "legacy.sqlite-wal",
+            "legacy.sqlite-shm",
+        ):
+            with self.subTest(companion=companion):
+                audit = privacy._Audit(source=True)
+                # Companion WAL/SHM headers do NOT begin with 'SQLite format 3\x00'.
+                audit.scan_bytes(b"\x37\x7f\x06\x82synthetic-wal-frame", f"fixtures/{companion}")
+                self.assertIn("forbidden_file", self.categories(audit.findings))
+
 
 if __name__ == "__main__":
     unittest.main()

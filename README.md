@@ -70,6 +70,8 @@ Each meeting has its own folder, stored by default under `~/Documents/ZSJH/Meeti
 
 Meeting files are kept locally long-term. When you delete a meeting, Vera lists the local files that will be removed and asks for confirmation. Synced documents and chat messages are managed in Feishu.
 
+Local meeting attachments are extracted and searched on-device only. PDFs are parsed inside an isolated short-lived worker process; files exceeding safety limits are rejected cleanly without leaving a partial index—split the document or export it as plain text instead. Removing an attachment immediately makes it unsearchable and unlocatable in Vera, which is separate from erasing your original source file, historical backups, or disk snapshots. For maintaining derived indexes from older releases or removed attachments, see [Local Material Index Maintenance](docs/local-material-index-maintenance.md).
+
 ## Roadmap
 
 My goal is that one day, when a team asks in a meeting "can our current release actually do this?", Vera can deliver a grounded answer before the agenda item closes. Three directions guide this work:
@@ -79,6 +81,10 @@ My goal is that one day, when a team asks in a meeting "can our current release 
 - **Join the conversation.** When Vera has evidence that could change the decision, let it request the floor so participants can decide whether to hear it, ask follow-ups, or interrupt.
 
 Meeting minutes are already here, and turning confirmed decisions into action items for the right people or systems is a natural next step. What I care about getting right first is the earlier moment: clarifying the facts while everyone is still in the room and there is still time to change course.
+
+## Does Vera Remember Who Is Speaking?
+
+No, not by default. Starting a recording does not enroll voiceprint profiles, and upgrading the app never retroactively learns from past meetings. Standard transcription does not automatically identify a specific person by voice or sign their name. Synthetic checks in development builds verify program contracts only; enabling cross-meeting speaker recognition for real meetings requires explicit participant consent as well as scenario- and release-specific evaluation. See [Speaker Memory: Evaluation and Enablement Criteria](docs/speaker-memory-evaluation.md).
 
 ## Building from Source
 
