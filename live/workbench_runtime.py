@@ -13,6 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from datetime import datetime
 from difflib import SequenceMatcher
+from pathlib import Path
 
 import requests
 from filelock import FileLock
@@ -1603,13 +1604,20 @@ class WorkbenchRuntime:
         caps = config.capabilities()
         model_enabled = caps["model_enabled"] if model_enabled is None else model_enabled
         search_enabled = caps["search_enabled"] if search_enabled is None else search_enabled
-        state_dir = self.wb.store.path.parent
-        model_usage_db = os.getenv("ZSJH_LIVE_MODEL_USAGE_DB") or (state_dir / "model-usage.sqlite3")
+        store_path = getattr(getattr(getattr(self, "wb", None), "store", None), "path", None)
+        state_dir = Path(store_path).parent if isinstance(store_path, (str, os.PathLike)) else None
+        model_usage_db = os.getenv("ZSJH_LIVE_MODEL_USAGE_DB") or (
+            (state_dir / "model-usage.sqlite3") if state_dir is not None else None
+        )
         model = TextModel(ModelBudget(path=model_usage_db, limit=os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT")), config.model) if model_enabled else None
         search = None
         try:
             if model and search_enabled:
-                search_usage_db = os.getenv("ZSJH_WB_SEARCH_USAGE_DB") or (state_dir / "search-usage.sqlite3")
+                search_usage_db = os.getenv("ZSJH_WB_SEARCH_USAGE_DB") or (
+                    (state_dir / "search-usage.sqlite3")
+                    if state_dir is not None
+                    else ".zsjh/workbench-search-usage.sqlite3"
+                )
                 budget = ModelBudget(path=search_usage_db,
                                      limit=os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10"))
                 search = build_search_client(config.search.provider, config.search.key(config.model), budget, config.search.base_url)

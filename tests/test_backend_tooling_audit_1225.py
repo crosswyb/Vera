@@ -1,6 +1,8 @@
 """Regression tests for backend file identity, runtime self-healing, and verification tooling."""
 
 import concurrent.futures
+import contextlib
+import io
 import os
 import sqlite3
 import tempfile
@@ -192,6 +194,13 @@ class BackendToolingAudit1225Test(unittest.TestCase):
             self.assertEqual(runtime.researcher.search.budget.path.resolve(), (self.state_dir / "search-usage.sqlite3").resolve())
             self.assertFalse((isolated_cwd / ".zsjh").exists())
 
+            # Unbound / mock-receiver prepare_configuration calls remain supported.
+            with patch("live.workbench_runtime.ModelBudget"):
+                unbound_model, _ = WorkbenchRuntime.prepare_configuration(None, candidate)
+                unbound_model.close()
+                mock_model, _ = WorkbenchRuntime.prepare_configuration(MagicMock(), candidate)
+                mock_model.close()
+
             # Runtime _run() loop survives unexpected KeyError and recovers automatically.
             calls = {"n": 0}
             recovered = threading.Event()
@@ -347,9 +356,11 @@ class BackendToolingAudit1225Test(unittest.TestCase):
         with (
             patch.object(verify_meeting_workbench, "ROOT", fake_root),
             patch.object(verify_meeting_workbench.subprocess, "run", side_effect=fake_run),
+            patch.object(verify_meeting_workbench.unittest.defaultTestLoader, "discover", return_value=unittest.TestSuite()),
             patch.object(verify_meeting_workbench.unittest.TextTestRunner, "run", return_value=fake_suite_result),
             patch.dict(os.environ, {}, clear=False),
             patch("sys.argv", ["verify_meeting_workbench.py", "--output", str(out_dir)]),
+            contextlib.redirect_stdout(io.StringIO()),
         ):
             os.environ.pop("VERA_WORKBENCH_STATE_DIR", None)
             os.environ.pop("ZSJH_WORKBENCH_STATE_DIR", None)
