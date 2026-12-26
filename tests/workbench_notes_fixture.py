@@ -26,6 +26,9 @@ def main():
     parser.add_argument("--browser", action="store_true")
     args = parser.parse_args()
     searches, lookups, errors = [], [], []
+    catalog = "GB/T 98765-2024 能否取得正文？"
+    unavailable = "请查询合成的故障样例。"
+    queries = {GB_QUESTION: GB_QUERY, catalog: "GB/T 98765-2024 题录 原文", unavailable: "合成网络故障"}
 
     class Provider(BaseHTTPRequestHandler):
         def log_message(self, *_):
@@ -40,9 +43,12 @@ def main():
                     searches.append(query)
                     if query == "合成网络故障":
                         status, value = 503, {"error": {"code": "unavailable"}}
+                    elif query not in queries.values():
+                        # Supplementary queries must not fabricate a body for the catalog-only case.
+                        value = {"results": []}
                     else:
                         item = (search_item(url="https://openstd.samr.gov.cn/bzgk/gb/newGbInfo?hcno=fixture", content=None)
-                                if query == "GB/T 98765-2024 题录 原文" else search_item())
+                                if query == queries[catalog] else search_item())
                         item["raw_content"] = item.pop("content")
                         value = {"results": [item]}
                 else:
@@ -51,17 +57,26 @@ def main():
                     if system.startswith("你是会议查证协调器"):
                         actions = []
                         for segment in user["recent_segments"]:
-                            if not segment["is_new"]:
+                            title = segment["text"]
+                            if not segment["is_new"] or title not in queries:
                                 continue
                             ref = {"segment_id": segment["segment_id"], "revision": segment["revision"]}
-                            if segment["text"] == GB_QUESTION:
-                                actions.append({"kind": "create_question", "title": GB_QUESTION, "source_refs": [ref],
-                                    "public_query": GB_QUERY, "original_target": {"kind": "standard", "identifier": "GB/T 98765-2024", "section": "3.2"}})
-                            elif segment["text"] == "合成发言：分别查找题录和故障样例。":
-                                for title, query in [("GB/T 98765-2024 能否取得正文？", "GB/T 98765-2024 题录 原文"),
-                                                     ("查询合成的故障样例", "合成网络故障")]:
-                                    actions.append({"kind": "create_question", "title": title, "source_refs": [ref], "public_query": query})
+                            quote_id = next(q["id"] for q in user["grounding_options"]
+                                            if q["segment_id"] == segment["segment_id"])
+                            action = {"kind": "create_question", "title": title, "source_refs": [ref],
+                                      "public_query": queries[title], "evidence_need": "public",
+                                      "external_fact": title, "grounding_quote_id": quote_id}
+                            if title == GB_QUESTION:
+                                action["original_target"] = {"kind": "standard", "identifier": "GB/T 98765-2024",
+                                                             "section": "3.2"}
+                            actions.append(action)
                         completion = {"actions": actions[:user["action_limit"]]}
+                    elif system.startswith("你是会议查证系统的前置场景分流器"):
+                        completion = {"mode": "work", "quote_id": None}
+                    elif system.startswith("你是会议实时转写校对助手"):
+                        completion = {"edits": []}
+                    elif system.startswith("判断回答会议问题"):
+                        completion = {"route": "web_search"}
                     else:
                         lookups.append(user["original_lookup"])
                         completion = model_answer()
@@ -82,7 +97,9 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="zsjh-notes-") as directory:
             root = Path(directory)
-            env = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
+            env = {k: v for k, v in os.environ.items() if k in {"USER", "LANG", "LC_ALL"}}
+            env.update(HOME=directory, CFFIXED_USER_HOME=directory, TMPDIR=directory,
+                       VERA_WORKBENCH_STATE_DIR=str(root / "state"), VERA_WORKBENCH_OUTPUT_ROOT=str(root / "out"))
             opts = ["--state-dir", str(root / "state"), "--output-root", str(root / "out"), "--env-file", str(root / "absent.env")]
             backend = str(args.backend.resolve())
             subprocess.run([backend, "init", *opts], env=env, check=True, capture_output=True, timeout=25)
@@ -107,8 +124,11 @@ def main():
                 model.update(provider="openai_compatible", base_url=endpoint, enabled=True, name="notes-fixture", api_key="local-fixture")
                 search.update(provider="tavily", base_url=endpoint, enabled=True, use_model_key=False, api_key="local-fixture")
                 request("/live/v2/settings", {"revision": settings["revision"], "model": model, "search": search}, "PUT")
+                caps = request("/live/v2/home")["capabilities"]
                 mid = request("/live/v2/meetings", {"title": "查证便签验收（合成）", "data_scope": "real",
-                    "permissions": {"model": True, "search": True, "auto_search": True}})["id"]
+                    "permissions": {"model": True, "search": True, "auto_search": True,
+                                    "model_recipient": caps["model_consent"]["recipient_id"],
+                                    "search_recipient": caps["search_consent"]["recipient_id"]}})["id"]
                 path = f"/live/v2/meetings/{mid}"
                 audio_path = f"/internal/live/v2/meetings/{mid}/audio-events"
 
@@ -119,27 +139,39 @@ def main():
                         "text": text}, role="agent")
 
                 utterance(1, GB_QUESTION)
-                for n in range(2, 131):
+                for n in range(2, 130):
                     utterance(n, f"合成发言 {n}：这是本机界面翻页验证。")
-                utterance(131, "合成发言：分别查找题录和故障样例。")
+                utterance(130, catalog)
+                utterance(131, unavailable)
                 deadline = time.monotonic() + 25
-                while time.monotonic() < deadline and not errors:
+                expected_states = {GB_QUESTION: "completed", catalog: "insufficient", unavailable: "failed"}
+                while True:
                     snapshot = request(path + "/snapshot")
-                    if {q["state"] for q in snapshot["questions"]} == {"completed", "insufficient", "failed"}:
+                    by_title = {q["title"]: q for q in snapshot["questions"]}
+                    states = {title: q["state"] for title, q in by_title.items()}
+                    if len(snapshot["questions"]) == 3 and states == expected_states:
                         break
+                    if errors or time.monotonic() >= deadline:
+                        raise AssertionError(f"synthetic pipeline did not finish: {list(states.values())}, "
+                                             f"searches={len(searches)}, "
+                                             f"lookups={len(lookups)}, fixture errors: {errors}")
                     time.sleep(.15)
-                else:
-                    raise AssertionError(f"synthetic pipeline did not finish, fixture errors: {errors}")
-                q = next(q for q in snapshot["questions"] if q["title"] == GB_QUESTION)
+                q = by_title[GB_QUESTION]
+                assert by_title[catalog]["result"]["original_evidence"]["state"] == "catalog_only"
                 doc = request(f"/live/v2/artifacts/{q['artifact_id']}")["content"]
                 assert q["anchor_ref"] == {"segment_id": "fixture:mic:1", "revision": 1}
                 assert q["result"]["original_evidence"]["quote"] == GB_QUOTE and GB_QUOTE in doc and "找到原文" in doc
                 assert lookups[0]["section"] == "3.2" and lookups[0]["candidate_source_ids"] == ["source-1"]
-                assert len(lookups) == 1 and len(searches) == 3 and not errors
+                # Three primary requests, two complementary standard queries and one
+                # broader query after the catalog-only response. A 503 must not fan out.
+                expected = [*queries.values(), "gb/t98765-2024 原文", "gb/t98765-2024 原文", "GB T 98765-2024"]
+                assert sorted(searches) == sorted(expected)
+                assert len(lookups) == 1 and not errors
                 page = request(path + "/segments?before=" + str(snapshot["transcript_page"]["next_before"]))
                 assert (len(snapshot["segments"]), len(page["segments"])) == (120, 11)
                 assert len({s["id"] for s in snapshot["segments"] + page["segments"]}) == 131
-                report = {"transcripts": 131, "lookups": len(lookups), "searches": len(searches), "source": "verified",
+                report = {"transcripts": 131, "lookups": len(lookups), "searches": len(searches),
+                          "primary_searches": len(queries), "source": "verified",
                           "catalog": "insufficient", "provider_503": "failed", "markdown": "saved"}
                 if args.browser:
                     private = {**report, "url": base + "/workbench#meeting/" + mid, "meeting_id": mid,
