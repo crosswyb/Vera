@@ -177,6 +177,7 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
     let target: Box | null = null
     let maxOptionH = 0
     let optionsDirty = true
+    let themeDirty = false
     let lastPaintKey = ''
     let active = false
     let pressed = false
@@ -269,6 +270,11 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
     let wasTraveling = false
     const start = () => {
       if (active || !target) return
+      if (themeDirty) {
+        themeDirty = false
+        optionsDirty = true
+        target = measure() ?? target
+      }
       place(target)
       active = true
     }
@@ -321,10 +327,17 @@ export function GlassLens({ value, disabled = false }: GlassLensProps) {
         return moving
       },
       lens: (refresh) => {
-        if (!active || !target) return null
+        if (!active || !target) {
+          if (refresh) {
+            optionsDirty = true
+            themeDirty = true
+          }
+          return null
+        }
         // A theme or viewport change can alter inherited styles without
         // mutating this host. Refresh once, then reuse the new textures.
-        if (refresh) {
+        if (refresh || themeDirty) {
+          themeDirty = false
           optionsDirty = true
           if (!apart) target = measure() ?? target
         }

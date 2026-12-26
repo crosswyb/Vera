@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { ExternalLink, RefreshCw } from 'lucide-react'
 import type {
   FeishuConfirmationStatus,
@@ -8,15 +8,274 @@ import type {
   FeishuStatusPayload,
 } from '../../lib/types'
 import { safeURL } from '../../lib/format'
+import { LazyDetails } from '../common/LazyDetails'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 
 const receiptLabel = { unknown: '可能已发，结果待核对', received: '已获回执', stopped: '未发或已停止', failed: '发送失败' }
 const approvalLabel = { auto: '按已保存规则自动授权', manual: '主持人确认', retry: '主持人确认重试', unrecorded: '原批准记录不可还原' }
 const freshStatusPath = '/live/v2/feishu/status?refresh=1'
 const unverifiedStatus = { authorized: false, message: '暂时无法核实飞书账号，请刷新状态后重试。' }
 
-function localTime(seconds: number) {
-  return new Date(seconds * 1000).toLocaleString('zh-CN')
+const ZH_CN_DATE_TIME_FORMAT = new Intl.DateTimeFormat('zh-CN', {
+  year: 'numeric',
+  month: 'numeric',
+  day: 'numeric',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+})
+
+export function localTime(seconds: number) {
+  const date = new Date(seconds * 1000)
+  if (Number.isNaN(date.getTime())) return 'Invalid Date'
+  return ZH_CN_DATE_TIME_FORMAT.format(date)
 }
+
+type FeishuDeletedReceipt = NonNullable<FeishuSettingsPayload['deleted_receipts']>[number]
+type FeishuJob = FeishuSettingsPayload['jobs'][number]
+
+const EMPTY_JOBS: FeishuJob[] = []
+const EMPTY_RECEIPTS: FeishuDeletedReceipt[] = []
+
+const FeishuDeletedReceiptsSection = React.memo(function FeishuDeletedReceiptsSection({
+  receipts,
+  busy,
+  onManageReceipt,
+}: {
+  receipts: FeishuDeletedReceipt[]
+  busy: boolean
+  onManageReceipt: (id: string, action: 'close' | 'clear') => void
+}) {
+  const getItemKey = useCallback((idx: number) => receipts[idx].id, [receipts])
+  const virtual = useVirtualWindow({
+    count: receipts.length,
+    estimateSize: 108,
+    itemGap: 8,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (receipts.length === 0) return null
+
+  const visible = virtual.isVirtualized
+    ? receipts.slice(virtual.startIndex, virtual.endIndex)
+    : receipts
+
+  const rows = visible.map((r) => (
+    <div
+      key={r.id}
+      ref={virtual.isVirtualized ? virtual.getItemRef(r.id) : undefined}
+      className="rounded-xl border border-[var(--line)] p-3 space-y-1"
+    >
+      <p>删除于 {localTime(r.deleted_at)} · 编号 {r.id.slice(-8)}</p>
+      <p>文档：{receiptLabel[r.document]}；群通知：{receiptLabel[r.message]}</p>
+      <p>{r.closed_at ? '已人工核对结案；' : ''}{localTime(r.expires_at)} 到期</p>
+      <div className="flex gap-3">
+        {!r.closed_at && (
+          <button
+            type="button"
+            className="text-[var(--accent-ink)]"
+            disabled={busy}
+            onClick={() => onManageReceipt(r.id, 'close')}
+          >
+            已核对，结案不重发
+          </button>
+        )}
+        <LazyDetails summary="清除凭条" summaryClassName="cursor-pointer">
+          {() => (
+            <button
+              type="button"
+              disabled={busy}
+              className="text-[var(--danger)]"
+              onClick={() => onManageReceipt(r.id, 'clear')}
+            >
+              确认清除，不再记录后续回执
+            </button>
+          )}
+        </LazyDetails>
+      </div>
+    </div>
+  ))
+
+  return (
+    <section aria-label="已删除会议的投递凭条" className="space-y-2 text-[12.5px]">
+      <h3 className="font-semibold">已删除会议的投递凭条</h3>
+      <p>凭条不含正文、链接或接收方。不会据此重新发送。请到飞书核对在途结果；清除凭条不会撤回飞书内容。</p>
+      {virtual.isVirtualized ? (
+        <div
+          ref={virtual.scrollRef}
+          className="max-h-[420px] overflow-y-auto vera-scroll pr-1"
+        >
+          <div
+            className="space-y-2"
+            style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+          >
+            {rows}
+          </div>
+        </div>
+      ) : (
+        rows
+      )}
+    </section>
+  )
+})
+
+const FeishuRecentJobsBody = React.memo(function FeishuRecentJobsBody({
+  jobs,
+  disableRetry,
+  onRetryJob,
+}: {
+  jobs: FeishuJob[]
+  disableRetry: boolean
+  onRetryJob: (jobId: string, confirmUnknown?: boolean) => void
+}) {
+  const getItemKey = useCallback((idx: number) => jobs[idx].id, [jobs])
+  const virtual = useVirtualWindow({
+    count: jobs.length,
+    estimateSize: 82,
+    itemGap: 8,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (jobs.length === 0) {
+    return (
+      <div className="mt-2.5 space-y-2">
+        <p className="text-[var(--muted)]">暂无同步记录。</p>
+      </div>
+    )
+  }
+
+  const visible = virtual.isVirtualized
+    ? jobs.slice(virtual.startIndex, virtual.endIndex)
+    : jobs
+
+  const rows = visible.map((job) => {
+    const link = safeFeishuUrl(job.url)
+    return (
+      <div
+        key={job.id}
+        ref={virtual.isVirtualized ? virtual.getItemRef(job.id) : undefined}
+        className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 space-y-1"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-[var(--text)]">{job.title || '查证结果'}</span>
+          <span className="text-[11.5px] text-[var(--muted)]">{job.state_label || job.state}</span>
+        </div>
+        {!!job.approvals?.length && (
+          <LazyDetails summary="授权记录" summaryClassName="cursor-pointer">
+            {() => (
+              <ul>
+                {job.approvals!.map((a, i) => (
+                  <li key={i}>
+                    {a.stage === 'message' ? '群通知' : '首发文档'}：{approvalLabel[a.kind]}
+                    {a.actor ? ' · ' + a.actor : ''}
+                    {a.at ? ' · ' + localTime(a.at) : ''}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </LazyDetails>
+        )}
+        {job.error && <p className="text-[var(--danger)]">{job.error}</p>}
+        <div className="flex flex-wrap items-center gap-3 pt-0.5">
+          {link && (
+            <a
+              href={link}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 text-[var(--accent-ink)] hover:underline"
+            >
+              打开飞书文档
+              <ExternalLink className="w-3 h-3" />
+            </a>
+          )}
+          {job.retryable &&
+            (job.state === 'unknown' ? (
+              <LazyDetails
+                className="inline"
+                summary="核对后重试"
+                summaryClassName="cursor-pointer text-[var(--warning)]"
+              >
+                {() => (
+                  <div className="mt-1 space-y-1">
+                    <p className="text-[12px] text-[var(--muted)]">
+                      请先在飞书中确认未收到本次结果，避免重复发送。
+                    </p>
+                    <button
+                      type="button"
+                      disabled={disableRetry}
+                      onClick={() => onRetryJob(job.id, true)}
+                      className="text-[var(--accent-ink)] hover:underline font-medium"
+                    >
+                      已核对，重新发送
+                    </button>
+                  </div>
+                )}
+              </LazyDetails>
+            ) : (
+              <button
+                type="button"
+                disabled={disableRetry}
+                onClick={() => onRetryJob(job.id, false)}
+                className="text-[var(--accent-ink)] hover:underline"
+              >
+                重试同步
+              </button>
+            ))}
+        </div>
+      </div>
+    )
+  })
+
+  if (virtual.isVirtualized) {
+    return (
+      <div
+        ref={virtual.scrollRef}
+        className="mt-2.5 max-h-[460px] overflow-y-auto vera-scroll pr-1"
+      >
+        <div
+          className="space-y-2"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="mt-2.5 space-y-2">{rows}</div>
+})
+
+const FeishuRecentJobsSection = React.memo(function FeishuRecentJobsSection({
+  jobs,
+  disableRetry,
+  onRetryJob,
+}: {
+  jobs: FeishuJob[]
+  disableRetry: boolean
+  onRetryJob: (jobId: string, confirmUnknown?: boolean) => void
+}) {
+  return (
+    <LazyDetails
+      className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]"
+      summaryClassName="cursor-pointer font-medium text-[var(--text)] select-none"
+      summary={`最近同步记录 (${jobs.length})`}
+    >
+      {() => (
+        <FeishuRecentJobsBody
+          jobs={jobs}
+          disableRetry={disableRetry}
+          onRetryJob={onRetryJob}
+        />
+      )}
+    </LazyDetails>
+  )
+})
 
 function safeFeishuUrl(value?: string | null): string | null {
   const url = safeURL(value)
@@ -99,11 +358,17 @@ export function FeishuSettingsTab({
   const [approved, setApproved] = useState(false)
   const [offset, setOffset] = useState(0)
   const [notice, setNotice] = useState('')
-  const resetReview = () => {
+  const apiRef = useRef(api)
+  apiRef.current = api
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const draftConflictRef = useRef(draftConflict)
+  draftConflictRef.current = draftConflict
+  const resetReview = useCallback(() => {
     setPreview(null)
     setApproved(false)
     setNotice('')
-  }
+  }, [])
 
   const review = async (id: string, action: 'preview' | 'dismiss' | 'confirm') => {
     if (busy || dirty || (action === 'confirm' && (!approved || preview?.id !== id))) return
@@ -128,11 +393,11 @@ export function FeishuSettingsTab({
     }
   }
 
-  const manageReceipt = async (id: string, action: 'close' | 'clear') => {
+  const manageReceipt = useCallback(async (id: string, action: 'close' | 'clear') => {
     setBusy(true)
     try {
       const path = '/live/v2/feishu/deleted-receipts/' + encodeURIComponent(id) + '/' + action
-      setPayload(await api<FeishuSettingsPayload>(path, { method: 'POST', body: {} }))
+      setPayload(await apiRef.current<FeishuSettingsPayload>(path, { method: 'POST', body: {} }))
       setOffset(0)
       setNotice(action === 'close' ? '已人工结案，未重新发送。' : '已清除本机凭条。')
     } catch (err) {
@@ -140,7 +405,7 @@ export function FeishuSettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [])
 
   const page = async (next: number) => {
     if (!payload) return
@@ -328,11 +593,11 @@ export function FeishuSettingsTab({
     }
   }
 
-  const handleRetryJob = async (jobId: string, confirmUnknown = false) => {
-    if (draftConflict || busy) return
+  const handleRetryJob = useCallback(async (jobId: string, confirmUnknown = false) => {
+    if (draftConflictRef.current || busyRef.current) return
     setBusy(true)
     try {
-      const res = await api<FeishuSettingsPayload>(
+      const res = await apiRef.current<FeishuSettingsPayload>(
         `/live/v2/feishu/jobs/${encodeURIComponent(jobId)}/retry`,
         { method: 'POST', body: confirmUnknown ? { confirm_unknown: true } : {} },
       )
@@ -345,7 +610,7 @@ export function FeishuSettingsTab({
     } finally {
       setBusy(false)
     }
-  }
+  }, [resetReview])
 
   const pending = payload?.pending
   const badgeTone =
@@ -665,104 +930,18 @@ export function FeishuSettingsTab({
         </section>
       )}
 
-      {!!payload?.deleted_receipts?.length && (
-        <section aria-label="已删除会议的投递凭条" className="space-y-2 text-[12.5px]">
-          <h3 className="font-semibold">已删除会议的投递凭条</h3>
-          <p>凭条不含正文、链接或接收方。不会据此重新发送。请到飞书核对在途结果；清除凭条不会撤回飞书内容。</p>
-          {payload.deleted_receipts.map((r) => (
-            <div key={r.id} className="rounded-xl border border-[var(--line)] p-3 space-y-1">
-              <p>删除于 {localTime(r.deleted_at)} · 编号 {r.id.slice(-8)}</p>
-              <p>文档：{receiptLabel[r.document]}；群通知：{receiptLabel[r.message]}</p>
-              <p>{r.closed_at ? '已人工核对结案；' : ''}{localTime(r.expires_at)} 到期</p>
-              <div className="flex gap-3">
-                {!r.closed_at && <button type="button" className="text-[var(--accent-ink)]" disabled={busy}
-                  onClick={() => void manageReceipt(r.id, 'close')}>已核对，结案不重发</button>}
-                <details><summary className="cursor-pointer">清除凭条</summary>
-                  <button type="button" disabled={busy} className="text-[var(--danger)]"
-                    onClick={() => void manageReceipt(r.id, 'clear')}>确认清除，不再记录后续回执</button>
-                </details>
-              </div>
-            </div>
-          ))}
-        </section>
-      )}
+      <FeishuDeletedReceiptsSection
+        receipts={payload?.deleted_receipts ?? EMPTY_RECEIPTS}
+        busy={busy}
+        onManageReceipt={manageReceipt}
+      />
 
       {/* Recent jobs */}
-      <details className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-3.5 text-[12.5px]">
-        <summary className="cursor-pointer font-medium text-[var(--text)] select-none">
-          最近同步记录 ({payload?.jobs.length ?? 0})
-        </summary>
-        <div className="mt-2.5 space-y-2">
-          {(payload?.jobs ?? []).length === 0 ? (
-            <p className="text-[var(--muted)]">暂无同步记录。</p>
-          ) : (
-            payload!.jobs.map((job) => {
-              const link = safeFeishuUrl(job.url)
-              return (
-                <div
-                  key={job.id}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 space-y-1"
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium text-[var(--text)]">{job.title || '查证结果'}</span>
-                    <span className="text-[11.5px] text-[var(--muted)]">{job.state_label || job.state}</span>
-                  </div>
-                  {!!job.approvals?.length && (
-                    <details><summary className="cursor-pointer">授权记录</summary>
-                      <ul>{job.approvals.map((a, i) => <li key={i}>
-                        {a.stage === 'message' ? '群通知' : '首发文档'}：{approvalLabel[a.kind]}
-                        {a.actor ? ' · ' + a.actor : ''}{a.at ? ' · ' + localTime(a.at) : ''}
-                      </li>)}</ul>
-                    </details>
-                  )}
-                  {job.error && <p className="text-[var(--danger)]">{job.error}</p>}
-                  <div className="flex flex-wrap items-center gap-3 pt-0.5">
-                    {link && (
-                      <a
-                        href={link}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 text-[var(--accent-ink)] hover:underline"
-                      >
-                        打开飞书文档
-                        <ExternalLink className="w-3 h-3" />
-                      </a>
-                    )}
-                    {job.retryable &&
-                      (job.state === 'unknown' ? (
-                        <details className="inline">
-                          <summary className="cursor-pointer text-[var(--warning)]">核对后重试</summary>
-                          <div className="mt-1 space-y-1">
-                            <p className="text-[12px] text-[var(--muted)]">
-                              请先在飞书中确认未收到本次结果，避免重复发送。
-                            </p>
-                            <button
-                              type="button"
-                              disabled={busy || draftConflict}
-                              onClick={() => void handleRetryJob(job.id, true)}
-                              className="text-[var(--accent-ink)] hover:underline font-medium"
-                            >
-                              已核对，重新发送
-                            </button>
-                          </div>
-                        </details>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={busy || draftConflict}
-                          onClick={() => void handleRetryJob(job.id, false)}
-                          className="text-[var(--accent-ink)] hover:underline"
-                        >
-                          重试同步
-                        </button>
-                      ))}
-                  </div>
-                </div>
-              )
-            })
-          )}
-        </div>
-      </details>
+      <FeishuRecentJobsSection
+        jobs={payload?.jobs ?? EMPTY_JOBS}
+        disableRetry={busy || draftConflict}
+        onRetryJob={handleRetryJob}
+      />
     </section>
   )
 }

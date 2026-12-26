@@ -1813,7 +1813,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
       {/* Dedicated translucent tab bar row */}
       <div className="px-5 py-2.5 border-b border-[var(--line)] bg-[var(--surface-translucent)] backdrop-blur-xl flex flex-wrap items-center justify-between gap-3 shrink-0">
         <GlassTabs
-          key={`meeting-tabs-${effectiveTheme}-${layout}`}
+          key={`meeting-tabs-${layout}`}
           aria-label="会议内容"
           size="sm"
           value={effectiveTab}

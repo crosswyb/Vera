@@ -2461,8 +2461,187 @@ function PersonalBrief({
   )
 }
 
+interface PreparedNote {
+  note: Note
+  summary: string
+}
+
+const PersonalNoteRow = memo(function PersonalNoteRow({
+  note,
+  summary,
+  isOpen,
+  isRemoving,
+  hasDraft,
+  busy,
+  itemRef,
+  onToggleOpen,
+  onEdit,
+  onRequestRemove,
+  onCancelRemove,
+  onConfirmRemove,
+}: {
+  note: Note
+  summary: string
+  isOpen: boolean
+  isRemoving: boolean
+  hasDraft: boolean
+  busy: boolean
+  itemRef?: (el: HTMLElement | null) => void
+  onToggleOpen: (noteId: string, nextOpen: boolean) => void
+  onEdit: (note: Note) => void
+  onRequestRemove: (noteId: string) => void
+  onCancelRemove: () => void
+  onConfirmRemove: (note: Note) => void
+}) {
+  return (
+    <div ref={itemRef}>
+      <details
+        open={isOpen}
+        onToggle={(e) => {
+          const next = e.currentTarget.open
+          if (next !== isOpen) onToggleOpen(note.id, next)
+        }}
+        className="rounded-lg border border-[var(--line)] bg-[var(--raised)] px-3 py-2"
+      >
+        <summary
+          className="cursor-pointer font-medium text-[var(--text)]"
+          onClick={(e) => {
+            e.preventDefault()
+            onToggleOpen(note.id, !isOpen)
+          }}
+        >
+          {summary}
+        </summary>
+        {isOpen ? (
+          <>
+            <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{note.text}</p>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                disabled={hasDraft}
+                onClick={() => onEdit(note)}
+              >
+                编辑这条手记
+              </button>
+              <button
+                type="button"
+                className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                disabled={hasDraft || busy}
+                onClick={() => onRequestRemove(note.id)}
+              >
+                删除这条手记…
+              </button>
+            </div>
+            {isRemoving && (
+              <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
+                <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
+                    disabled={busy}
+                    onClick={() => onConfirmRemove(note)}
+                  >
+                    确认删除本机手记
+                  </button>
+                  <button
+                    type="button"
+                    className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
+                    onClick={onCancelRemove}
+                  >
+                    保留
+                  </button>
+                </div>
+              </div>
+            )}
+          </>
+        ) : null}
+      </details>
+    </div>
+  )
+})
+
+const PersonalNotesList = memo(function PersonalNotesList({
+  entries,
+  openNoteIds,
+  hasDraft,
+  busy,
+  removeId,
+  onToggleOpen,
+  onEdit,
+  onRequestRemove,
+  onCancelRemove,
+  onConfirmRemove,
+}: {
+  entries: PreparedNote[]
+  openNoteIds: Set<string>
+  hasDraft: boolean
+  busy: boolean
+  removeId: string
+  onToggleOpen: (noteId: string, nextOpen: boolean) => void
+  onEdit: (note: Note) => void
+  onRequestRemove: (noteId: string) => void
+  onCancelRemove: () => void
+  onConfirmRemove: (note: Note) => void
+}) {
+  const getItemKey = useCallback((idx: number) => entries[idx].note.id, [entries])
+  const virtual = useVirtualWindow({
+    count: entries.length,
+    estimateSize: 44,
+    itemGap: 10,
+    threshold: 40,
+    overscan: 6,
+    measureVariable: true,
+    getItemKey,
+  })
+
+  if (entries.length === 0) return null
+
+  const visible = virtual.isVirtualized
+    ? entries.slice(virtual.startIndex, virtual.endIndex)
+    : entries
+
+  const rows = visible.map(({ note: n, summary }) => (
+    <PersonalNoteRow
+      key={n.id}
+      note={n}
+      summary={summary}
+      isOpen={openNoteIds.has(n.id)}
+      isRemoving={removeId === n.id}
+      hasDraft={hasDraft}
+      busy={busy}
+      itemRef={virtual.isVirtualized ? virtual.getItemRef(n.id) : undefined}
+      onToggleOpen={onToggleOpen}
+      onEdit={onEdit}
+      onRequestRemove={onRequestRemove}
+      onCancelRemove={onCancelRemove}
+      onConfirmRemove={onConfirmRemove}
+    />
+  ))
+
+  if (virtual.isVirtualized) {
+    return (
+      <div
+        ref={virtual.scrollRef}
+        className="max-h-[360px] overflow-y-auto vera-scroll pr-1"
+      >
+        <div
+          className="space-y-2.5"
+          style={{ paddingTop: virtual.paddingTop, paddingBottom: virtual.paddingBottom }}
+        >
+          {rows}
+        </div>
+      </div>
+    )
+  }
+
+  return <div className="space-y-2.5">{rows}</div>
+})
+
 export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
   const [removeId, setRemoveId] = useState('')
+  const [openNoteIds, setOpenNoteIds] = useState<Set<string>>(() => new Set())
   const [offset, setOffset] = useState('')
   const [notes, setNotes] = useState<Note[]>([])
   const [draft, setDraft] = useState('')
@@ -2470,6 +2649,14 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   const [refresh, setRefresh] = useState(0)
+  const busyRef = useRef(busy)
+  busyRef.current = busy
+  const removeIdRef = useRef(removeId)
+  removeIdRef.current = removeId
+
+  useEffect(() => {
+    setOpenNoteIds(new Set())
+  }, [base])
 
   useEffect(() => {
     let live = true
@@ -2484,6 +2671,19 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
       live = false
     }
   }, [api, base, refresh])
+
+  const preparedNotes = useMemo<PreparedNote[]>(
+    () =>
+      notes.map((n) => {
+        const nl = n.text.indexOf('\n')
+        const firstLine = nl === -1 ? n.text : n.text.slice(0, nl)
+        return {
+          note: n,
+          summary: `${n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}${firstLine}`,
+        }
+      }),
+    [notes],
+  )
 
   async function save() {
     if (!draft.trim() || busy) return
@@ -2518,8 +2718,8 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
     }
   }
 
-  async function remove(n: Note) {
-    if (busy || removeId !== n.id) return
+  const remove = useCallback(async (n: Note) => {
+    if (busyRef.current || removeIdRef.current !== n.id) return
     setBusy(true)
     setMessage('')
     try {
@@ -2528,6 +2728,12 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
         body: { expected_revision: n.revision },
       })
       setRemoveId('')
+      setOpenNoteIds((prev) => {
+        if (!prev.has(n.id)) return prev
+        const next = new Set(prev)
+        next.delete(n.id)
+        return next
+      })
       setRefresh((r) => r + 1)
       setMessage('已删除本机手记；不会删除之前已导出的文件或第三方副本。')
     } catch (e) {
@@ -2539,72 +2745,52 @@ export function PersonalNotes({ api, base }: { api: LocalApi; base: string }) {
     } finally {
       setBusy(false)
     }
-  }
+  }, [api, base])
+
+  const handleToggleNoteOpen = useCallback((noteId: string, nextOpen: boolean) => {
+    setOpenNoteIds((prev) => {
+      if (prev.has(noteId) === nextOpen) return prev
+      const next = new Set(prev)
+      if (nextOpen) next.add(noteId)
+      else next.delete(noteId)
+      return next
+    })
+  }, [])
+
+  const handleEditNote = useCallback((n: Note) => {
+    setSelected(n)
+    setDraft(n.text)
+    setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
+    setMessage('')
+  }, [])
+
+  const handleRequestRemove = useCallback((id: string) => {
+    setRemoveId(id)
+  }, [])
+
+  const handleCancelRemove = useCallback(() => {
+    setRemoveId('')
+  }, [])
+
+  const hasDraft = Boolean(draft)
 
   return (
     <div className="space-y-2.5 text-[13px]">
       <p className="text-[12px] text-[var(--muted)]">
         这是你写的手记，默认不导出，也不计入会议原话。
       </p>
-      {notes.map((n) => (
-        <LazyDetails
-          key={n.id}
-          className="rounded-lg border border-[var(--line)] bg-[var(--raised)] px-3 py-2"
-          summaryClassName="cursor-pointer font-medium text-[var(--text)]"
-          summary={`${n.offset_ms != null ? time(n.offset_ms) + ' · ' : ''}${n.text.split('\n')[0]}`}
-        >
-          {() => (
-            <>
-              <p className="mt-1.5 whitespace-pre-wrap text-[var(--body-ink)]">{n.text}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                  disabled={!!draft}
-                  onClick={() => {
-                    setSelected(n)
-                    setDraft(n.text)
-                    setOffset(n.offset_ms != null ? time(n.offset_ms) : '')
-                    setMessage('')
-                  }}
-                >
-                  编辑这条手记
-                </button>
-                <button
-                  type="button"
-                  className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                  disabled={!!draft || busy}
-                  onClick={() => setRemoveId(n.id)}
-                >
-                  删除这条手记…
-                </button>
-              </div>
-              {removeId === n.id && (
-                <div className="mt-2 rounded-lg border border-[var(--danger-line)] bg-[var(--danger-bg)] p-2.5 space-y-2 text-[12px]">
-                  <p className="text-[var(--danger)]">只删除本机这条手记。库中已写出的副本不会被删除。</p>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      className="mac-btn-danger !h-[26px] !px-2.5 text-[12px]"
-                      disabled={busy}
-                      onClick={() => void remove(n)}
-                    >
-                      确认删除本机手记
-                    </button>
-                    <button
-                      type="button"
-                      className="mac-btn-secondary !h-[26px] !px-2.5 text-[12px]"
-                      onClick={() => setRemoveId('')}
-                    >
-                      保留
-                    </button>
-                  </div>
-                </div>
-              )}
-            </>
-          )}
-        </LazyDetails>
-      ))}
+      <PersonalNotesList
+        entries={preparedNotes}
+        openNoteIds={openNoteIds}
+        hasDraft={hasDraft}
+        busy={busy}
+        removeId={removeId}
+        onToggleOpen={handleToggleNoteOpen}
+        onEdit={handleEditNote}
+        onRequestRemove={handleRequestRemove}
+        onCancelRemove={handleCancelRemove}
+        onConfirmRemove={remove}
+      />
       <label className="block space-y-1">
         <span className="text-[12.5px] font-medium text-[var(--body-ink)]">
           {selected ? '编辑手记' : '新手记'}

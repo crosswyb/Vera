@@ -160,7 +160,7 @@ export function SettingsView(props: SettingsViewProps) {
             设置
           </h1>
           <GlassTabs
-            key={`settings-tabs-${effectiveTheme}-${isOwner}-${obsidianAvailable}`}
+            key={`settings-tabs-${isOwner}-${obsidianAvailable}`}
             aria-label="设置分类"
             size="sm"
             value={effectiveTab}
