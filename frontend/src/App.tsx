@@ -47,6 +47,14 @@ import {
 } from './components/dialogs/ContentDialogs'
 import { ApiError, clearApiEtagCache, createApiClient } from './lib/api'
 import {
+  mergeDeduplicatedSegments,
+  mergeLiveVisibleSegments,
+  reconcileSnapshotForPoll,
+  segmentEventSeq,
+  segmentKey,
+  type LiveVisibleSegmentsCache,
+} from './lib/snapshotMerge'
+import {
   consumeDesktopBootstrapAccess,
   downloadMarkdownFile,
   isNativeAvailable,
@@ -266,58 +274,6 @@ function previewRevisionKey(meeting: MeetingRecord, kind: FilePreview['kind']): 
   return JSON.stringify([transcript?.state, transcript?.hash, transcript?.path])
 }
 
-function segmentKey(seg: TranscriptSegment): string {
-  return seg.segment_id || seg.id || ''
-}
-
-function segmentEventSeq(seg: TranscriptSegment): number | null {
-  if (typeof seg.event_seq === 'number' && Number.isFinite(seg.event_seq)) return seg.event_seq
-  const legacySeq = (seg as { seq?: unknown }).seq
-  if (typeof legacySeq === 'number' && Number.isFinite(legacySeq)) return legacySeq
-  return null
-}
-
-function segmentOrderKey(seg: TranscriptSegment): number | null {
-  if (typeof seg.transcript_order === 'number' && Number.isFinite(seg.transcript_order)) {
-    return seg.transcript_order
-  }
-  return segmentEventSeq(seg)
-}
-
-function mergeDeduplicatedSegments(
-  older: TranscriptSegment[],
-  newer: TranscriptSegment[],
-  retractedIds?: ReadonlySet<string>,
-): TranscriptSegment[] {
-  const indexById = new Map<string, number>()
-  const merged: TranscriptSegment[] = []
-  for (const seg of [...older, ...newer]) {
-    if (seg.retracted || seg.type === 'transcript.retracted') continue
-    const key = segmentKey(seg)
-    if (key && retractedIds?.has(key)) continue
-    if (!key) {
-      merged.push(seg)
-      continue
-    }
-    const existingIdx = indexById.get(key)
-    if (existingIdx === undefined) {
-      indexById.set(key, merged.length)
-      merged.push(seg)
-    } else {
-      const prev = merged[existingIdx]
-      const prevRev = typeof prev.revision === 'number' ? prev.revision : 0
-      const nextRev = typeof seg.revision === 'number' ? seg.revision : 0
-      if (nextRev >= prevRev) {
-        merged[existingIdx] = seg
-      }
-    }
-  }
-  if (merged.length > 1 && merged.every((s) => segmentOrderKey(s) !== null)) {
-    return [...merged].sort((a, b) => segmentOrderKey(a)! - segmentOrderKey(b)!)
-  }
-  return merged
-}
-
 interface TranscriptPageResponse {
   segments: TranscriptSegment[]
   has_more?: boolean
@@ -363,7 +319,20 @@ function advanceTranscriptWindow(
     gaps = [...gaps, { after, before, failures: 0 }]
   }
   if (!slidOut.length && !retracted.size && gaps === history.gaps) return history
-  return { ...history, gaps, segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted) }
+  const prevEpoch = previous.transcript_page?.revision_epoch
+  const curEpoch = current.transcript_page?.revision_epoch
+  const revisionEpochUnchanged =
+    Number.isSafeInteger(prevEpoch) &&
+    Number.isSafeInteger(curEpoch) &&
+    prevEpoch === curEpoch &&
+    retracted.size === 0
+  return {
+    ...history,
+    gaps,
+    segments: mergeDeduplicatedSegments(history.segments, slidOut, retracted, {
+      revisionEpochUnchanged,
+    }),
+  }
 }
 
 type QuestionAttempt = {
@@ -485,6 +454,7 @@ export function App() {
   const [serviceSettings, setServiceSettings] = useState<ServiceSettingsResponse | null>(null)
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
+  const lastRawSnapshotRef = useRef<MeetingSnapshot | null>(null)
   snapshotRef.current = snapshot
   const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
   const [snapshotFailed, setSnapshotFailed] = useState(false)
@@ -1162,6 +1132,7 @@ export function App() {
     setEndDialogOpen(false)
     snapshotInFlightRef.current = null
     snapshotRef.current = null
+    lastRawSnapshotRef.current = null
     evidenceReadyRef.current = false
     summaryReqSeqRef.current += 1
     summaryInFlightRef.current = null
@@ -1314,6 +1285,7 @@ export function App() {
       questionRefresh.current.clear()
       setPendingQuestions(new Set())
       snapshotRef.current = null
+      lastRawSnapshotRef.current = null
       setSnapshot(null)
     }
     return () => {
@@ -1403,9 +1375,12 @@ export function App() {
           setSnapshotFailed(false)
         }
         const prevSnap = snapshotRef.current
-        if (prevSnap !== data) {
-          snapshotRef.current = data
-          setSnapshot(data)
+        const snapshotChanged = lastRawSnapshotRef.current !== data && prevSnap !== data
+        if (snapshotChanged) {
+          lastRawSnapshotRef.current = data
+          const reconciled = reconcileSnapshotForPoll(prevSnap, data)
+          snapshotRef.current = reconciled
+          setSnapshot(reconciled)
         }
         if (!evidenceReadyRef.current) {
           evidenceReadyRef.current = true
@@ -1427,9 +1402,10 @@ export function App() {
           }
           setPendingQuestions(new Set(questionRefresh.current.keys()))
         }
-        if (prevSnap && prevSnap !== data && prevSnap.meeting.id === mid) {
+        if (prevSnap && snapshotChanged && prevSnap.meeting.id === mid) {
+          const currentSnap = snapshotRef.current ?? data
           setOlderPage((history) => history?.meetingId === mid
-            ? advanceTranscriptWindow(history, prevSnap, data)
+            ? advanceTranscriptWindow(history, prevSnap, currentSnap)
             : history,
           )
         }
@@ -2346,12 +2322,28 @@ export function App() {
       ? `${nativeState.updates.currentVersion} build ${nativeState.updates.currentBuild}`
       : `${nativeState.updates.currentVersion}`
     : ''
+  const visibleSegmentsCacheRef = useRef<LiveVisibleSegmentsCache | null>(null)
   const visibleSegments = useMemo(() => {
     const latest = activeSnapshot?.segments ?? []
-    const retractedSet = new Set(activeSnapshot?.transcript_page?.retracted_ids ?? [])
     const older = activeOlderPage?.segments ?? []
-    return mergeDeduplicatedSegments(older, latest, retractedSet)
-  }, [activeSnapshot?.segments, activeSnapshot?.transcript_page?.retracted_ids, activeOlderPage])
+    const nextCache = mergeLiveVisibleSegments(visibleSegmentsCacheRef.current, {
+      meetingId: activeSnapshot?.meeting.id ?? '',
+      older,
+      latest,
+      retractedIds: activeSnapshot?.transcript_page?.retracted_ids,
+      changes: activeSnapshot?.transcript_page?.changes,
+      revisionEpoch: activeSnapshot?.transcript_page?.revision_epoch,
+    })
+    visibleSegmentsCacheRef.current = nextCache
+    return nextCache.result
+  }, [
+    activeSnapshot?.meeting.id,
+    activeSnapshot?.segments,
+    activeSnapshot?.transcript_page?.retracted_ids,
+    activeSnapshot?.transcript_page?.changes,
+    activeSnapshot?.transcript_page?.revision_epoch,
+    activeOlderPage,
+  ])
 
   const evidenceCurrent = useCallback(
     (mid: string, generation: number) =>

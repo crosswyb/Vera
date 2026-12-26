@@ -1,5 +1,5 @@
 import {SpeakerEpoch} from './SpeakerViewFence'
-import { useContext,useLayoutEffect, useRef, useState } from 'react'
+import { memo, useContext, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { SpeakerMeetingScope } from './SpeakerMeetingScope'
 import { SpeakerPersonEvidence } from './SpeakerPersonEvidence'
 import { SpeakerMatchCheck } from './SpeakerMatchCheck'
@@ -17,7 +17,7 @@ const button = 'mac-btn-secondary !h-auto min-h-[28px] !px-2.5 py-1 text-xs'
 const pageSize = 12
 
 // Identity is scoped to this owner-only surface; never attach names to a transcript, search, or native command.
-export function SpeakerReview(props: Props) {
+export const SpeakerReview = memo(function SpeakerReview(props: Props) {
   const epoch=useContext(SpeakerEpoch)
   const [open, setOpen] = useState(false)
   const [offset, setOffset] = useState(0)
@@ -38,16 +38,31 @@ export function SpeakerReview(props: Props) {
       document.removeEventListener('keydown', escape)
     }
   }, [open])
-  const available = validRefs(props.segments, props.meetingId)
-  const frozenIds = new Set(frozen)
-  const all = available.filter(s => frozenIds.has(s.segment_id))
-  function useLatest() { setFrozen(available.map(s => s.segment_id)); setOffset(0); setOpen(true) }
+  const available = useMemo(
+    () => (open ? validRefs(props.segments, props.meetingId) : []),
+    [open, props.segments, props.meetingId],
+  )
+  const frozenIds = useMemo(() => (open ? new Set(frozen) : null), [open, frozen])
+  const all = useMemo(
+    () => (open && frozenIds ? available.filter(s => frozenIds.has(s.segment_id)) : []),
+    [open, available, frozenIds],
+  )
+  const hasNewAvailable = useMemo(
+    () => (open && frozenIds ? available.some(s => !frozenIds.has(s.segment_id)) : false),
+    [open, available, frozenIds],
+  )
+  function useLatest() {
+    const latest = open ? available : validRefs(props.segments, props.meetingId)
+    setFrozen(latest.map(s => s.segment_id))
+    setOffset(0)
+    setOpen(true)
+  }
   const end = Math.max(0, all.length - offset)
-  const rows = all.slice(Math.max(0, end - 120), end)
+  const rows = open ? all.slice(Math.max(0, end - 120), end) : []
   return <section aria-label="本场发言人校对" className="min-h-0 max-h-[60%] shrink-0 overflow-y-auto border-b border-[var(--line)] px-4 py-2 text-[var(--text)]">
     <button className={button} aria-expanded={open} onClick={() => open ? close() : useLatest()}>
       {open ? '收起发言人校对' : '校对本场发言人'}</button>
-    {open && available.some(s => !frozenIds.has(s.segment_id)) &&
+    {open && hasNewAvailable &&
       <button className={button} onClick={useLatest}>载入新发言并重新选择</button>}
     {open&&receipt&&<p role="status" className="text-xs text-[var(--muted)]">{receipt}</p>}
     {open && props.permissionCurrent() && <ReviewPage {...props} rows={rows} memory={memory} note={note}
@@ -55,7 +70,7 @@ export function SpeakerReview(props: Props) {
       older={end > 120 ? () => setOffset(n => n + 120) : undefined}
       newer={offset > 0 ? () => setOffset(n => Math.max(0, n - 120)) : undefined} />}
   </section>
-}
+})
 
 type PageProps = Props & { memory: {current:{scopeOpened:boolean;evidence:string;history:string;undo:null|{op:string;grant:number}}}; note:(value:string)=>void; rows: (TranscriptSegment & Ref)[]; older?: () => void; newer?: () => void }
 function ReviewPage({ api, meetingId, rows, permissionCurrent, canEnable, onInspect, profilesAvailable, evidenceAvailable, matchAvailable, liveSelections, ended, older, newer, memory, note }: PageProps) {
