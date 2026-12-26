@@ -853,7 +853,51 @@ extension DesktopController {
         try require(sleepHost.0.resolvedInterruptionProblem(code: "system_sleep", finishState: "failed")?.contains("保存尚未确认") == true,
                     "failed system_sleep problem copy did not warn about unconfirmed save")
 
-        print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, startup DOM race fences hold, and sleep save status copy is truthful.")
+        // Parallel startup cleanup & early model_status preservation:
+        // 1. teardownStartupHelper() detaches `helper` before terminating so terminationHandler
+        //    never invokes failBridge() or overwrites a backend startup error, and reaps the child.
+        let startupHost = DesktopController()
+        let sleepProc = Process()
+        let sleepPipe = Pipe()
+        sleepProc.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleepProc.arguments = ["30"]
+        sleepProc.standardInput = sleepPipe
+        sleepProc.standardOutput = FileHandle.nullDevice
+        sleepProc.standardError = FileHandle.nullDevice
+        sleepProc.terminationHandler = { [weak startupHost] process in
+            Task { @MainActor in
+                guard let startupHost, !startupHost.closing, startupHost.helper === process else { return }
+                startupHost.failBridge("音频组件已退出，收听已停止。")
+            }
+        }
+        try sleepProc.run()
+        startupHost.helper = sleepProc
+        startupHost.helperInput = sleepPipe.fileHandleForWriting
+        startupHost.teardownStartupHelper()
+        let killDeadline = ContinuousClock.now.advanced(by: .seconds(2))
+        while sleepProc.isRunning && .now < killDeadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        try require(!sleepProc.isRunning, "teardownStartupHelper left an orphan helper process running")
+        try require(startupHost.helper == nil && startupHost.helperInput == nil,
+                    "teardownStartupHelper did not clear helper references")
+        try require(!startupHost.bridgeFailed,
+                    "teardownStartupHelper triggered failBridge and risked overwriting backend startup error")
+
+        // 2. Early audio.model_status arriving during concurrent bootBackend() must set modelState
+        //    and status cleanly (not remain stuck at unknown).
+        let earlyStatusHost = DesktopController()
+        try require(earlyStatusHost.modelState == "unknown", "expected initial modelState == unknown")
+        earlyStatusHost.audioLine(try JSONSerialization.data(withJSONObject: [
+            "type": "audio.model_status",
+            "state": "downloadable",
+        ]))
+        try require(earlyStatusHost.modelState == "downloadable" &&
+                    earlyStatusHost.status == "请先安装中文识别模型",
+                    "early audio.model_status did not populate modelState/status before workbench load")
+
+        print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, startup DOM race fences hold, sleep save status copy is truthful, and parallel startup teardown/early model_status contracts hold.")
     }
 }
 

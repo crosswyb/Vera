@@ -606,29 +606,74 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         Self.raiseFileDescriptorLimit()
         buildWindow()
         Task {
-            do {
+            await performInitialStartup()
+        }
+    }
+
+    private func teardownStartupHelper() {
+        guard let process = helper else { return }
+        helper = nil
+        try? helperInput?.close()
+        helperInput = nil
+        if process.isRunning {
+            process.terminate()
+        }
+    }
+
+    private func performInitialStartup() async {
+        var helperLaunchedConcurrently = false
+        var concurrentHelperError: Error?
+        do {
+            if speakerQA != nil {
                 try await bootBackend()
-                if let speakerQA {
-                    try await restrictQAWebKit(in:speakerQA)
-                    showStartupProgress("正在加载隔离验收应用…")
-                    status = speakerQA.cleanupOnly ? "隔离数据清理 · 已关闭处理" : "隔离验收 · 仅合成资料"
-                    loadWorkbench()
-                    return
+                guard !closing, let speakerQA else { return }
+                try await restrictQAWebKit(in:speakerQA)
+                showStartupProgress("正在加载隔离验收应用…")
+                status = speakerQA.cleanupOnly ? "隔离数据清理 · 已关闭处理" : "隔离验收 · 仅合成资料"
+                loadWorkbench()
+                return
+            }
+            // In standard mode, AudioHelper and local model status probes depend only
+            // on childEnvironment and local storage (never backend port/token). Start
+            // them as soon as backend prechecks pass and backend boot begins awaiting.
+            try await bootBackend {
+                do {
+                    try self.launchHelper()
+                    helperLaunchedConcurrently = true
+                    self.checkModel()
+                    self.checkQwenModel()
+                    self.checkSpeakerModels()
+                } catch {
+                    concurrentHelperError = error
                 }
+            }
+            guard !closing else { return }
+            if let concurrentHelperError {
+                throw concurrentHelperError
+            }
+            if !helperLaunchedConcurrently {
                 showStartupProgress("正在连接音频组件…")
                 try launchHelper()
-                showStartupProgress("正在加载应用…")
-                replaySavedCaptures()
-                loadWorkbench()
-                status = "未在收听"
-                Task { try? await self.refreshSpeechConfiguration() }
                 checkModel()
                 checkQwenModel()
                 checkSpeakerModels()
-            } catch {
-                status = error.localizedDescription
-                showStartupFailure(error.localizedDescription)
             }
+            guard !bridgeFailed, helper?.isRunning == true else {
+                throw DesktopError(message: recoveryMessage ?? "音频组件已退出，收听已停止。")
+            }
+            showStartupProgress("正在加载应用…")
+            replaySavedCaptures()
+            loadWorkbench()
+            if modelState == "unknown" {
+                status = "未在收听"
+            }
+            Task { try? await self.refreshSpeechConfiguration() }
+        } catch {
+            if helperLaunchedConcurrently {
+                teardownStartupHelper()
+            }
+            status = error.localizedDescription
+            showStartupFailure(error.localizedDescription)
         }
     }
 
@@ -1265,7 +1310,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         ]
     }
 
-    private func bootBackend() async throws {
+    private func bootBackend(onAsyncWaitStarted: (() -> Void)? = nil) async throws {
         captureStateEndpointUnsupported = false
         meetingStateETagCache.removeAll()
         clearKnownEndedMeetings()
@@ -1290,11 +1335,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard let resources = Bundle.main.resourceURL else { throw DesktopError(message: "请从已打包的真实交互 App 启动。") }
         let executable = resources.appendingPathComponent("backend/zsjh-workbench-backend")
         guard FileManager.default.isExecutableFile(atPath: executable.path) else { throw DesktopError(message: "应用包缺少本机服务，请重新构建。") }
+        var notifiedAsyncWait = false
+        let notifyAsyncWaitOnce = {
+            guard !notifiedAsyncWait else { return }
+            notifiedAsyncWait = true
+            onAsyncWaitStarted?()
+        }
         if !FileManager.default.fileExists(atPath: stateDirectory.appendingPathComponent("credentials.json").path) {
             guard speakerQA?.cleanupOnly != true else {
                 throw DesktopError(message:"原隔离工作区不存在；不会创建或恢复发言人资料。")
             }
             showStartupProgress("正在创建本机工作区…")
+            notifyAsyncWaitOnce()
             try await runInitialization(executable, environment: backendEnvironment)
         }
         showStartupProgress("正在启动本机服务…")
@@ -1384,6 +1436,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     self.completeReady(DesktopError(message: "本机服务启动超时，尚未收听。"))
                     if process.isRunning { process.terminate() }
                 }
+                notifyAsyncWaitOnce()
             } catch { completeReady(DesktopError(message: "无法启动本机服务。")) }
         }
     }
