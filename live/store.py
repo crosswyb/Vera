@@ -118,6 +118,13 @@ WB_MEETING_RECOVER_EXTRA_WHERE = (
 WB_SEG_REORDERED_MID_EXPR = (
     "coalesce(json_extract(data,'$.meeting_id'), CASE WHEN instr(id,':')>1 THEN substr(id,1,instr(id,':')-1) END)"
 )
+# Match wb_segment_meta, including restored records without meeting_id.
+WB_SEG_DUAL_PASS_WHERE = (
+    "kind='wb_segment' AND json_extract(data,'$.type')='transcript.final'"
+    " AND (CASE WHEN json_extract(data,'$.transcript_disputed') THEN 1 ELSE 0 END)=0"
+    " AND (json_extract(data,'$.provider')='qwen_local'"
+    " OR json_extract(data,'$.asr_state') IN ('pending_refinement','refined','fallback_unrefined'))"
+)
 WB_SEG_REORDERED_WHERE = (
     "kind='wb_segment'"
     " AND json_extract(data,'$.type')='transcript.final'"
@@ -566,6 +573,7 @@ class LiveStore:
                     "idx_wb_m_merged_state_v2", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
                     "idx_wb_m_audio_arch_pend_v2", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
                     "idx_wb_seg_reordered_v2", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
+                    "idx_wb_seg_dual_pass",
                     "wb_feishu_dispatch", "wb_feishu_versions",
                     "idx_feishu_job_proj_created", "idx_feishu_receipt_proj_del", "idx_feishu_receipt_exp",
                     "idx_spk_analysis_job_id", "idx_wb_local_material_mid_created",
@@ -626,6 +634,9 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered_v2
                     ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), coalesce(json_extract(data,'$.event_seq'), 0))
                     WHERE {WB_SEG_REORDERED_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_dual_pass
+                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.event_seq'), json_extract(data,'$.asr_state'))
+                    WHERE {WB_SEG_DUAL_PASS_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_legacy
                     ON records(id) WHERE {WB_SEG_LEGACY_STREAM_WHERE}""")
                 # The early stream index had the same name but did not cover

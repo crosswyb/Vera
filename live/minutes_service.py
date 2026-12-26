@@ -277,126 +277,47 @@ def head(db, m):
     ).fetchone()
 
 
-_LOCAL_MATERIAL_NON_KIND_KEYS = frozenset((
-    "vault_lineage",
-    "vault_id",
-    "vault_context",
-    "evidence_kind",
-    "anchor_kind",
-    "doc_id",
-    "reference_documents",
-    "reference_chunks",
-    "reference_titles",
-    "document_evidence",
-    "local_material_only",
-))
-_LOCAL_MATERIAL_BAD_KINDS = frozenset((
-    "vault_passage",
-    "vault_context",
-    "vault_derived",
-    "reference_doc",
-))
-_VERIFIED_Q_KNOWN_KEYS = frozenset((
+# Only known fields whose *key* never marks local provenance can skip the
+# general check. Their values can still contain nested legacy evidence.
+_PUBLIC_CARD_KEYS = frozenset((
     "id", "meeting_id", "project_id", "title", "original_title", "original_target",
     "detection_context", "answer_context", "evidence_need", "version", "generation",
     "state", "stage", "origin", "manual_requested", "request_kind", "initial_request_kind",
-    "defer_research", "public_query", "public_query_origin", "priority",
-    "created_at", "updated_at", "basis_stale", "memory_used", "artifact_id",
-    "web_search_requested", "external_fact", "grounding_quote", "lease_id",
-    "auto_reconsidered_after_asr", "error", "error_code", "auto_query_pending",
-    "superseded_by", "result", "source_refs", "transcript_dependencies", "anchor_ref", "history",
+    "defer_research", "public_query", "public_query_origin", "priority", "created_at",
+    "updated_at", "basis_stale", "memory_used", "artifact_id", "web_search_requested",
+    "external_fact", "grounding_quote", "lease_id", "auto_reconsidered_after_asr",
+    "error", "error_code", "auto_query_pending", "superseded_by", "result", "source_refs",
+    "transcript_dependencies", "anchor_ref", "history", "evidence_status", "answer",
+    "brief", "claims", "sources", "uncertainty", "meeting_evidence", "model", "provider",
+    "verified", "caveat", "segment_id", "revision", "quote", "start", "end", "source",
+    "start_ms", "end_ms", "relation", "epoch", "disputed", "url", "read_status",
+    "content_hash", "retrieved_at", "snippet", "domain", "site", "published_at",
+    "author", "excerpt", "status", "http_status", "final_url", "content_type",
+    "text", "summary", "rank", "score", "source_id", "confidence", "short_answer",
+    "key_points", "claim_indices",
 ))
-_VERIFIED_RES_KNOWN_KEYS = frozenset((
-    "evidence_status", "answer", "brief", "claims", "sources", "uncertainty",
-    "meeting_evidence", "model", "provider", "verified", "caveat",
-))
-_VERIFIED_REF_KNOWN_KEYS = frozenset((
-    "segment_id", "revision", "quote", "start", "end", "source",
-    "start_ms", "end_ms", "relation", "epoch", "disputed",
-))
-_VERIFIED_SRC_KNOWN_KEYS = frozenset((
-    "id", "url", "title", "read_status", "content_hash", "retrieved_at",
-    "snippet", "domain", "site", "published_at", "author", "excerpt",
-    "status", "error", "http_status", "final_url", "content_type",
-    "text", "summary", "rank", "score", "provider",
-))
-_VERIFIED_CLM_KNOWN_KEYS = frozenset((
-    "source_id", "text", "quote", "status", "confidence", "url", "title",
-))
-_VERIFIED_BRIEF_KNOWN_KEYS = frozenset(("short_answer", "caveat", "key_points"))
-_VERIFIED_KP_KNOWN_KEYS = frozenset(("text", "kind", "claim_indices"))
-_VERIFIED_HISTORY_KNOWN_KEYS = frozenset(("version", "title", "state", "result", "updated_at", "stage"))
 _RETRIEVED_AT_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ][0-9:.+Z-]+")
 _UNSAFE_URL_CHAR_RE = re.compile(r"[\s\x00-\x1f]")
 
 
-def _result_has_local_material(result, has_local_material):
-    if type(result) is not dict:
-        return isinstance(result, (list, tuple)) and has_local_material(result)
-    if not (result.keys() <= _VERIFIED_RES_KNOWN_KEYS):
-        return has_local_material(result)
-    for src in result.get("sources") or ():
-        if type(src) is not dict or not (src.keys() <= _VERIFIED_SRC_KNOWN_KEYS):
-            if has_local_material(src):
-                return True
-    for clm in result.get("claims") or ():
-        if type(clm) is not dict or not (clm.keys() <= _VERIFIED_CLM_KNOWN_KEYS):
-            if has_local_material(clm):
-                return True
-    brief = result.get("brief")
-    if brief is not None:
-        if type(brief) is not dict or not (brief.keys() <= _VERIFIED_BRIEF_KNOWN_KEYS):
-            if has_local_material(brief):
-                return True
-        else:
-            for kp in brief.get("key_points") or ():
-                if (
-                    type(kp) is not dict
-                    or not (kp.keys() <= _VERIFIED_KP_KNOWN_KEYS)
-                    or kp.get("kind") in _LOCAL_MATERIAL_BAD_KINDS
-                ):
-                    if has_local_material(kp):
-                        return True
-    uncertainty = result.get("uncertainty")
-    if uncertainty and any(type(u) is not str for u in uncertainty):
-        if has_local_material(uncertainty):
-            return True
-    return False
-
-
 def _question_has_local_material(q, has_local_material):
-    """Shallow/direct local-material check with exact fallback on unexpected keys."""
-    if not (q.keys() <= _VERIFIED_Q_KNOWN_KEYS):
-        if not q.keys().isdisjoint(_LOCAL_MATERIAL_NON_KIND_KEYS) or q.get("kind") in _LOCAL_MATERIAL_BAD_KINDS:
-            if has_local_material(q):
-                return True
-        for k in q.keys() - _VERIFIED_Q_KNOWN_KEYS:
-            v = q[k]
-            if isinstance(v, (dict, list, tuple)) and has_local_material(v):
-                return True
-    result = q.get("result")
-    if result is not None and _result_has_local_material(result, has_local_material):
-        return True
-    for ref in q.get("source_refs") or ():
-        if type(ref) is not dict or not (ref.keys() <= _VERIFIED_REF_KNOWN_KEYS):
-            if has_local_material(ref):
-                return True
-    for dep in q.get("transcript_dependencies") or ():
-        if type(dep) is not dict or not (dep.keys() <= _VERIFIED_REF_KNOWN_KEYS):
-            if has_local_material(dep):
-                return True
-    anchor = q.get("anchor_ref")
-    if anchor is not None and (type(anchor) is not dict or not (anchor.keys() <= _VERIFIED_REF_KNOWN_KEYS)):
-        if has_local_material(anchor):
-            return True
-    history = q.get("history")
-    if history:
-        for item in history:
-            if type(item) is not dict or not (item.keys() <= _VERIFIED_HISTORY_KNOWN_KEYS):
+    """Check every container, including old revisions and nested metadata."""
+    pending = [q]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if not item.keys() <= _PUBLIC_CARD_KEYS:
+                # Includes 'kind' and all provenance markers. Delegate the
+                # complete subtree so their meaning stays in one place.
                 if has_local_material(item):
                     return True
-            elif item.get("result") is not None and _result_has_local_material(item["result"], has_local_material):
-                return True
+                continue
+            children = item.values()
+        else:
+            children = item
+        for child in children:
+            if isinstance(child, (dict, list, tuple)):
+                pending.append(child)
     return False
 
 
@@ -429,7 +350,7 @@ def verified_cards(wb, db, m, segments):
         ):
             continue
         result = q.get("result") or {}
-        if result.get("meeting_evidence"):
+        if not isinstance(result, dict) or result.get("meeting_evidence"):
             continue
         if _question_has_local_material(q, has_local_material):
             continue

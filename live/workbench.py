@@ -55,6 +55,8 @@ from live.store import (
     WB_MEETING_NESTED_PATH_WHERE,
     WB_MEETING_RECOVER_EXTRA_WHERE,
     WB_MEETING_SUMMARY_ACTIVE_WHERE,
+    WB_SEG_DUAL_PASS_WHERE,
+    WB_SEG_REORDERED_MID_EXPR,
     _FTS_ASCII_WORD_RE,
     _FTS_CJK_RUN_RE,
     encode,
@@ -5200,25 +5202,24 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     )
                 ][::-1]
                 segments = context_tail + unread
-                tail_latest = None
 
-                def _recent_tail():
-                    nonlocal tail_latest
-                    if tail_latest is None:
-                        if not has_more_unread:
-                            tail_latest = ()
-                        else:
-                            tail_latest = [
-                                json.loads(r[0]) for r in db.execute(
-                                    """SELECT s.data FROM wb_segment_meta AS sm
-                                       JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
-                                       WHERE sm.meeting_id=? AND sm.type='transcript.final'
-                                         AND sm.transcript_disputed=0 AND sm.event_seq>?
-                                       ORDER BY sm.event_seq DESC LIMIT 16""",
-                                    (m["id"], cursor_seq),
-                                )
-                            ]
-                    return tail_latest
+                def has_recent_unread(cutoff):
+                    if any(min(s.get("first_received_at", s["received_at"]), s["received_at"]) > cutoff
+                           for s in unread):
+                        return True
+                    # Revisions keep their first receipt time. The most recent
+                    # new speech need not be at the end of event_seq order.
+                    return has_more_unread and db.execute(
+                        """SELECT 1 FROM wb_segment_meta AS sm
+                           JOIN records AS s ON s.kind='wb_segment' AND s.id=sm.id
+                           WHERE sm.meeting_id=? AND sm.type='transcript.final'
+                             AND sm.transcript_disputed=0 AND sm.event_seq>?
+                             AND json_extract(s.data,'$.received_at')>?
+                             AND coalesce(json_extract(s.data,'$.first_received_at'),
+                                          json_extract(s.data,'$.received_at'))>?
+                           ORDER BY sm.event_seq DESC LIMIT 1""",
+                        (m["id"], unread[-1]["event_seq"], cutoff, cutoff),
+                    ).fetchone() is not None
 
                 epochs = m.get("capture_epochs") or {}
                 capture_open = m["state"] == "active" and (
@@ -5232,6 +5233,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         or s.get("asr_state") in {"pending_refinement", "refined", "fallback_unrefined"}
                         for s in unread
                     )
+                    or (has_more_unread and db.execute(
+                        f"""SELECT 1 FROM records WHERE {WB_SEG_DUAL_PASS_WHERE}
+                            AND {WB_SEG_REORDERED_MID_EXPR}=? AND json_extract(data,'$.event_seq')>?
+                            LIMIT 1""",
+                        (m["id"], unread[-1]["event_seq"]),
+                    ).fetchone() is not None)
                 )
                 if importing and unread and m.get("audio_import", {}).get("state") == "processing":
                     # Let short fragments coalesce, but do not hold a tail longer
@@ -5250,9 +5257,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if m["state"] == "active":
                         max_debounce_hold = 3.5 if dual_pass_live else 3
                         if now_ts - m.get("pending_since", 0) < max_debounce_hold:
-                            ts_pool = (*segments, *_recent_tail()) if has_more_unread else segments
-                            latest_first_ts = max(min(s.get("first_received_at", s["received_at"]), s["received_at"]) for s in ts_pool)
-                            if now_ts - latest_first_ts < debounce:
+                            cutoff = now_ts - debounce
+                            if (any(min(s.get("first_received_at", s["received_at"]), s["received_at"]) > cutoff
+                                    for s in context_tail) or has_recent_unread(cutoff)):
                                 continue
                     refinement_hold = (
                         self.capabilities.get("refinement_hold_seconds", 1.5 if (dual_pass_live and debounce > 0) else 1.2)
@@ -5306,14 +5313,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                                 unread[0].get("first_received_at", unread[0]["received_at"]),
                                 unread[0]["received_at"],
                             )
-                            unread_ts_pool = (*unread, *_recent_tail()) if has_more_unread else unread
-                            latest_unread_ts = max(
-                                min(s.get("first_received_at", s["received_at"]), s["received_at"])
-                                for s in unread_ts_pool
-                            )
                             if (
-                                now_ts - latest_unread_ts < coalesce_hold
-                                and now_ts - oldest_unread_ts < max_coalesce_wait
+                                now_ts - oldest_unread_ts < max_coalesce_wait
+                                and has_recent_unread(now_ts - coalesce_hold)
                             ):
                                 continue
                 needs_scene_gate = (
@@ -5566,25 +5568,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if last_seen_seq == cursor and not batch:
                     continue
                 if not has_pending_refinement and not exhausted:
-                    for (raw_tail,) in db.execute(
-                        """SELECT s.data FROM (
-                               SELECT id FROM wb_segment_meta
-                               WHERE meeting_id=? AND type='transcript.final'
-                                 AND transcript_disputed=0 AND event_seq>?
-                               ORDER BY event_seq DESC LIMIT 32
-                           ) AS tail
-                           JOIN records AS s ON s.kind='wb_segment' AND s.id=tail.id
-                           WHERE json_extract(s.data,'$.asr_state')='pending_refinement'""",
-                        (m["id"], last_seen_seq),
-                    ):
-                        s_tail = json.loads(raw_tail)
-                        if (
-                            now_refiner_ts
-                            - min(s_tail.get("first_received_at", s_tail.get("received_at", 0)), s_tail.get("received_at", 0))
-                            < 15.0
-                        ):
-                            has_pending_refinement = True
-                            break
+                    # A late revision has a new event_seq but keeps the older
+                    # first_received_at. Pending work can be anywhere in the queue.
+                    has_pending_refinement = db.execute(
+                        f"""SELECT 1 FROM records WHERE {WB_SEG_DUAL_PASS_WHERE}
+                            AND {WB_SEG_REORDERED_MID_EXPR}=? AND json_extract(data,'$.event_seq')>?
+                            AND json_extract(data,'$.asr_state')='pending_refinement'
+                            AND json_extract(data,'$.received_at')>?
+                            AND coalesce(json_extract(data,'$.first_received_at'),
+                                         json_extract(data,'$.received_at'))>?
+                            LIMIT 1""",
+                        (m["id"], last_seen_seq, now_refiner_ts - 15, now_refiner_ts - 15),
+                    ).fetchone() is not None
                 if has_pending_refinement:
                     continue
                 if not batch:
