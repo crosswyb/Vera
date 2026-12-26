@@ -1372,8 +1372,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     "纪要上下文已变化，已停止后续总结请求", 409)
 
             if work.get("minutes_v2_requested"):
-                from live.minutes_service import snapshot
-                require(snapshot(self, db, m)[2] == work["minutes_input"], "会议原始依据已变更", 409)
+                from live.minutes_service import snapshot_digest
+                require(snapshot_digest(self, db, m) == work["minutes_input"], "会议原始依据已变更", 409)
             if dispatch != "dispatched":
                 require(self._summary_card_hints_current(db, m, work, segments),
                         "纪要辅助依据已变更，未采用旧结果。请重试生成。", 409, code="summary_reference_changed")
