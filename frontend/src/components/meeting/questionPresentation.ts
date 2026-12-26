@@ -27,12 +27,16 @@ export type EvidenceContext = {
   available: boolean
   accessDenied?: () => void
   awaitingRefresh?: (id: string) => boolean
-  revealTranscript: () => void
+  revealTranscript: (segmentId?: string) => void
+  scrollToSegment?: (segmentId: string) => void
   feishuPendingStatus?: FeishuPendingStatus
   feishuPendingByQuestion?: Record<string, FeishuPendingJob[]>
 }
 
-export type ReadScope = Omit<EvidenceContext, 'api' | 'revealTranscript' | 'accessDenied'>
+export type ReadScope = Omit<
+  EvidenceContext,
+  'api' | 'revealTranscript' | 'scrollToSegment' | 'accessDenied'
+>
 
 export type Kind = 'meeting_evidence' | 'source_refs'
 
@@ -118,14 +122,30 @@ function isNewerQuestionRecord(candidate: QuestionRecord, existing: QuestionReco
   return cUpdated > eUpdated
 }
 
+type CurrentQuestionsCacheEntry = {
+  len: number
+  first: QuestionRecord | undefined
+  last: QuestionRecord | undefined
+  result: QuestionRecord[]
+}
+
+const currentQuestionsCache = new WeakMap<QuestionRecord[], CurrentQuestionsCacheEntry>()
+
 /**
  * Deduplicate question records by (meeting_id, question_id), keeping only the
  * current highest (version, generation) so older attempts never overwrite newer ones.
  */
 export function selectCurrentQuestions(questions: QuestionRecord[]): QuestionRecord[] {
+  const len = questions.length
+  const first = len > 0 ? questions[0] : undefined
+  const last = len > 0 ? questions[len - 1] : undefined
+  const cached = currentQuestionsCache.get(questions)
+  if (cached && cached.len === len && cached.first === first && cached.last === last) {
+    return cached.result
+  }
   const order: string[] = []
   const byKey = new Map<string, QuestionRecord>()
-  for (let i = 0; i < questions.length; i++) {
+  for (let i = 0; i < len; i++) {
     const q = questions[i]
     const key = q.id ? `${q.meeting_id ?? ''}\0${q.id}` : `__anon:${i}`
     const prev = byKey.get(key)
@@ -136,7 +156,9 @@ export function selectCurrentQuestions(questions: QuestionRecord[]): QuestionRec
       byKey.set(key, q)
     }
   }
-  return order.map((key) => byKey.get(key)!)
+  const result = order.map((key) => byKey.get(key)!)
+  currentQuestionsCache.set(questions, { len, first, last, result })
+  return result
 }
 
 export function selectCurrentQuestionById(
@@ -196,30 +218,187 @@ export function matchesQuestionTab(presentedState: string, tab: QuestionTabKey):
   return NORMALIZED_DONE_STATES.has(presentedState)
 }
 
+type SegmentIndexEntry = {
+  len: number
+  first: TranscriptSegment | undefined
+  last: TranscriptSegment | undefined
+  byId: Map<string, TranscriptSegment>
+  indexById: Map<string, number>
+}
+
+const segmentIndexCache = new WeakMap<TranscriptSegment[], SegmentIndexEntry>()
+
+function getSegmentIndex(segments: TranscriptSegment[]): SegmentIndexEntry {
+  const len = segments.length
+  const first = len > 0 ? segments[0] : undefined
+  const last = len > 0 ? segments[len - 1] : undefined
+  const cached = segmentIndexCache.get(segments)
+  if (cached && cached.len === len && cached.first === first && cached.last === last) {
+    return cached
+  }
+  const byId = new Map<string, TranscriptSegment>()
+  const indexById = new Map<string, number>()
+  for (let i = 0; i < len; i++) {
+    const seg = segments[i]
+    const sid = seg?.segment_id
+    if (sid) {
+      if (!byId.has(sid)) byId.set(sid, seg)
+      indexById.set(sid, i)
+    }
+  }
+  const entry: SegmentIndexEntry = { len, first, last, byId, indexById }
+  segmentIndexCache.set(segments, entry)
+  return entry
+}
+
+type TranscriptPageObj = NonNullable<MeetingSnapshot['transcript_page']>
+
+type PageIndexEntry = {
+  retractedRef: TranscriptPageObj['retracted_ids']
+  retractedLen: number
+  changesRef: TranscriptPageObj['changes']
+  changesLen: number
+  retracted: Set<string>
+  maxChangeRev: Map<string, number>
+}
+
+const pageIndexCache = new WeakMap<TranscriptPageObj, PageIndexEntry>()
+
+function getPageIndex(page: TranscriptPageObj | undefined): PageIndexEntry | null {
+  if (!page) return null
+  const retractedArr = page.retracted_ids
+  const changesArr = page.changes
+  const retractedLen = retractedArr?.length ?? 0
+  const changesLen = changesArr?.length ?? 0
+  const cached = pageIndexCache.get(page)
+  if (
+    cached &&
+    cached.retractedRef === retractedArr &&
+    cached.retractedLen === retractedLen &&
+    cached.changesRef === changesArr &&
+    cached.changesLen === changesLen
+  ) {
+    return cached
+  }
+  const retracted = new Set<string>(retractedArr ?? [])
+  const maxChangeRev = new Map<string, number>()
+  if (changesArr) {
+    for (let i = 0; i < changesArr.length; i++) {
+      const change = changesArr[i]
+      if (change?.segment_id && positive(change.revision)) {
+        const prev = maxChangeRev.get(change.segment_id) ?? 0
+        if (change.revision > prev) {
+          maxChangeRev.set(change.segment_id, change.revision)
+        }
+      }
+    }
+  }
+  const entry: PageIndexEntry = {
+    retractedRef: retractedArr,
+    retractedLen,
+    changesRef: changesArr,
+    changesLen,
+    retracted,
+    maxChangeRev,
+  }
+  pageIndexCache.set(page, entry)
+  return entry
+}
+
 export function loaded(ctx: ReadScope, ref: TranscriptReference) {
-  return ctx.segments.find(s => s.segment_id === ref.segment_id)
+  if (!ref?.segment_id) return undefined
+  return getSegmentIndex(ctx.segments).byId.get(ref.segment_id)
+}
+
+const STALE_QUESTION_STATES = new Set(['superseded', 'needs_review'])
+const TERMINAL_QUESTION_STATES = new Set(['completed', 'insufficient'])
+const ACTIVE_STAGE_STATES = new Set([
+  'failed',
+  'outcome_unknown',
+  'cancelled',
+  'paused',
+  'needs_review',
+  'superseded',
+  '等待研究',
+])
+const LEGACY_DONE_STATES = new Set(['answered', 'done'])
+
+function hasNonBlankText(value: unknown): value is string {
+  if (typeof value !== 'string' || value.length === 0) return false
+  const first = value.charCodeAt(0)
+  const last = value.charCodeAt(value.length - 1)
+  if (first > 32 && last > 32) return true
+  return value.trim().length > 0
+}
+
+function issueFast(
+  ctx: ReadScope,
+  q: QuestionRecord,
+  kind: Kind,
+  ref: TranscriptReference,
+  segById: Map<string, TranscriptSegment>,
+  pageIdx: PageIndexEntry | null,
+  ctxValid: boolean,
+): string {
+  if (
+    !ctxValid ||
+    q.meeting_id !== ctx.meetingId ||
+    !q.id ||
+    (ref?.meeting_id !== undefined && ref.meeting_id !== ctx.meetingId)
+  ) {
+    return '无法确认本场归属'
+  }
+  if (q.basis_stale || STALE_QUESTION_STATES.has(q.state)) return '依据已失效'
+  if (
+    !positive(q.version) ||
+    !positive(q.generation) ||
+    !positive(ref?.revision) ||
+    !hasNonBlankText(ref?.segment_id) ||
+    !Number.isSafeInteger(ctx.page?.revision_epoch)
+  ) {
+    return '缺少可靠版本'
+  }
+  if ((kind === 'meeting_evidence' || 'quote' in ref) && !hasNonBlankText(ref.quote)) {
+    return '缺少有效引文'
+  }
+  const segId = ref.segment_id
+  if (pageIdx) {
+    if (pageIdx.retracted.has(segId)) return '原话已撤回'
+    if (pageIdx.maxChangeRev.size > 0 && (pageIdx.maxChangeRev.get(segId) ?? 0) > ref.revision!) {
+      return '原话已变化或无法确认'
+    }
+  }
+  const segment = segById.get(segId)
+  if (!segment) return ''
+  if (
+    segment.meeting_id !== ctx.meetingId ||
+    segment.type !== 'transcript.final' ||
+    segment.interim ||
+    segment.retracted ||
+    segment.revision !== ref.revision
+  ) {
+    return '原话已变化或无法确认'
+  }
+  if (segment.transcript_disputed) return '原话存在争议'
+  if (!hasNonBlankText(segment.text) || (ref.quote && !segment.text.includes(ref.quote))) {
+    return '引文与原话不符'
+  }
+  return ''
 }
 
 export function issue(ctx: ReadScope | undefined, q: QuestionRecord, kind: Kind, ref: TranscriptReference) {
-  if (!ctx || !ctx.available || !ctx.current(ctx.meetingId, ctx.authGeneration) || q.meeting_id !== ctx.meetingId || !q.id ||
-      (ref?.meeting_id !== undefined && ref.meeting_id !== ctx.meetingId)) return '无法确认本场归属'
-  if (q.basis_stale || ['superseded', 'needs_review'].includes(q.state)) return '依据已失效'
-  if (!positive(q.version) || !positive(q.generation) || !positive(ref?.revision) ||
-      typeof ref?.segment_id !== 'string' || !ref.segment_id.trim() ||
-      !Number.isSafeInteger(ctx.page?.revision_epoch)) return '缺少可靠版本'
-  if ((kind === 'meeting_evidence' || 'quote' in ref) &&
-      (typeof ref.quote !== 'string' || !ref.quote.trim())) return '缺少有效引文'
-  if (ctx.page?.retracted_ids?.includes(ref.segment_id)) return '原话已撤回'
-  // Changes also cover segments outside the loaded page.
-  if (ctx.page?.changes?.some(change => change.segment_id === ref.segment_id &&
-      positive(change.revision) && change.revision! > ref.revision!)) return '原话已变化或无法确认'
-  const segment = loaded(ctx, ref)
-  if (!segment) return ''
-  if (segment.meeting_id !== ctx.meetingId || segment.type !== 'transcript.final' ||
-      segment.interim || segment.retracted || segment.revision !== ref.revision) return '原话已变化或无法确认'
-  if (segment.transcript_disputed) return '原话存在争议'
-  if (typeof segment.text !== 'string' || !segment.text.trim() || (ref.quote && !segment.text.includes(ref.quote))) return '引文与原话不符'
-  return ''
+  if (!ctx || !ctx.available || !ctx.current(ctx.meetingId, ctx.authGeneration)) {
+    return '无法确认本场归属'
+  }
+  return issueFast(
+    ctx,
+    q,
+    kind,
+    ref,
+    getSegmentIndex(ctx.segments).byId,
+    getPageIndex(ctx.page),
+    true,
+  )
 }
 
 export function validAnchorRef(
@@ -310,50 +489,76 @@ function feishuPendingForQuestion(
   }
 }
 
-// A retry advances generation but retains both result and artifact_id. Never
-// authorize individual fields independently, or mix payloads from two attempts.
-export function questionPresentation(ctx: ReadScope | undefined, q: QuestionRecord): PresentedQuestion {
+function presentQuestionWithIndexes(
+  ctx: ReadScope | undefined,
+  q: QuestionRecord,
+  readable: boolean,
+  segById: Map<string, TranscriptSegment> | null,
+  pageIdx: PageIndexEntry | null,
+): PresentedQuestion {
   const pending = !!ctx?.awaitingRefresh?.(q.id)
-  const readable = !!ctx?.available && ctx.current(ctx.meetingId, ctx.authGeneration)
-  const sameMeeting = readable && !!ctx.meetingId && q.meeting_id === ctx.meetingId && !!q.id &&
+  const sameMeeting = readable && !!ctx?.meetingId && q.meeting_id === ctx.meetingId && !!q.id &&
     positive(q.version) && positive(q.generation)
   const failure = !!(q.error || q.error_details || q.failure)
-  const stale = q.basis_stale || ['needs_review', 'superseded'].includes(q.state)
+  const stale = q.basis_stale || STALE_QUESTION_STATES.has(q.state)
   const working = isWorkingQuestion(q.state)
   const progress = sameMeeting && !pending && !stale && !failure && working &&
     q.progress?.generation === q.generation && q.progress?.version === q.version && matchesAttempt(q, q.progress)
     ? q.progress : undefined
-  const terminal = ['completed', 'insufficient'].includes(q.state)
+  const terminal = TERMINAL_QUESTION_STATES.has(q.state)
   // resume_queued records a pause at meeting end. A later manual edit and
   // finish may retain it, unlike the active lease and automatic-query marker.
-  const active = ['failed', 'outcome_unknown', 'cancelled', 'paused', 'needs_review', 'superseded'].includes(q.stage ?? '') ||
+  const active = (q.stage !== undefined && ACTIVE_STAGE_STATES.has(q.stage)) ||
     q.lease_id || q.auto_query_pending ||
-    isWorkingQuestion(q.stage) || q.stage === '等待研究' ||
+    isWorkingQuestion(q.stage) ||
     (q.progress && (!matchesAttempt(q, q.progress) || (q.progress.started_at && !q.progress.finished_at)))
   const eligible = !pending && !failure && !stale && !active
   let answer: QuestionResultPayload | null = null
   let invalid = !!stale
   const flat = !Object.hasOwn(q, 'result')
-  if (sameMeeting && terminal && eligible) {
+  if (sameMeeting && terminal && eligible && ctx && segById) {
     // Match the server's get("result", question): null is NOT absence.
     const result = flat ? q : q.result
-    if (result && typeof result.answer === 'string' && result.answer.trim() && matchesAttempt(q, result) &&
+    if (result && hasNonBlankText(result.answer) && matchesAttempt(q, result) &&
         !result.basis_stale && !result.error && !result.error_details && !result.failure &&
         (result.state === undefined || result.state === q.state) &&
         (!result.evidence_status || (q.state === 'insufficient') === (result.evidence_status === 'insufficient'))) {
       const refs = result.meeting_evidence
-      invalid = refs !== undefined && (!Array.isArray(refs) ||
-        refs.some(ref => issue(ctx, q, 'meeting_evidence', ref) !== ''))
+      if (refs !== undefined) {
+        if (!Array.isArray(refs)) {
+          invalid = true
+        } else {
+          for (let i = 0; i < refs.length; i++) {
+            if (issueFast(ctx, q, 'meeting_evidence', refs[i], segById, pageIdx, true) !== '') {
+              invalid = true
+              break
+            }
+          }
+        }
+      }
       // A changed transcript dependency can invalidate the answer even when
       // that utterance was not quoted in the final text.
-      for (const list of [q.source_refs, q.transcript_dependencies]) {
-        if (Array.isArray(list) && list.some(ref => issue(ctx, q, 'source_refs', ref))) invalid = true
+      if (!invalid && Array.isArray(q.source_refs)) {
+        for (let i = 0; i < q.source_refs.length; i++) {
+          if (issueFast(ctx, q, 'source_refs', q.source_refs[i], segById, pageIdx, true) !== '') {
+            invalid = true
+            break
+          }
+        }
+      }
+      if (!invalid && Array.isArray(q.transcript_dependencies)) {
+        for (let i = 0; i < q.transcript_dependencies.length; i++) {
+          if (issueFast(ctx, q, 'source_refs', q.transcript_dependencies[i], segById, pageIdx, true) !== '') {
+            invalid = true
+            break
+          }
+        }
       }
       if (!invalid) answer = result
     }
   }
   const state = pending ? 'outcome_unknown' : invalid && terminal ? 'needs_review' :
-    (terminal && !answer) || ['answered', 'done'].includes(q.state) ? 'outcome_unknown' : q.state
+    (terminal && !answer) || LEGACY_DONE_STATES.has(q.state) ? 'outcome_unknown' : q.state
   const feishu = feishuPendingForQuestion(ctx, q)
   const canCollapse =
     sameMeeting &&
@@ -385,33 +590,51 @@ export function questionPresentation(ctx: ReadScope | undefined, q: QuestionReco
   }
 }
 
+// A retry advances generation but retains both result and artifact_id. Never
+// authorize individual fields independently, or mix payloads from two attempts.
+export function questionPresentation(ctx: ReadScope | undefined, q: QuestionRecord): PresentedQuestion {
+  const readable = !!ctx?.available && ctx.current(ctx.meetingId, ctx.authGeneration)
+  const segById = readable && ctx ? getSegmentIndex(ctx.segments).byId : null
+  const pageIdx = readable && ctx ? getPageIndex(ctx.page) : null
+  return presentQuestionWithIndexes(ctx, q, readable, segById, pageIdx)
+}
+
 export function buildQuestionQueueView(
   ctx: ReadScope | undefined,
   questions: QuestionRecord[],
   filter: QuestionTabKey,
 ): QuestionQueueView {
   const current = selectCurrentQuestions(questions)
-  const allRows: PresentedQuestionRow[] = current.map((q) => ({ q, ...questionPresentation(ctx, q) }))
-  const counts = {
-    all: allRows.length,
-    action: allRows.filter((row) => matchesQuestionTab(row.state, 'action')).length,
-    working: allRows.filter((row) => matchesQuestionTab(row.state, 'working')).length,
-    done: allRows.filter((row) => matchesQuestionTab(row.state, 'done')).length,
-  }
-  const filtered = allRows.filter((row) => matchesQuestionTab(row.state, filter))
+  const readable = !!ctx?.available && ctx.current(ctx.meetingId, ctx.authGeneration)
+  const segById = readable && ctx ? getSegmentIndex(ctx.segments).byId : null
+  const pageIdx = readable && ctx ? getPageIndex(ctx.page) : null
+  const allRows: PresentedQuestionRow[] = new Array(current.length)
+  const counts = { all: current.length, action: 0, working: 0, done: 0 }
+  const filtered: PresentedQuestionRow[] = []
   const visible: PresentedQuestionRow[] = []
   const collapsed: PresentedQuestionRow[] = []
   let collapsedFailedCount = 0
   let collapsedNeedsQueryCount = 0
   let collapsedWorkingCount = 0
   let collapsedDoneCount = 0
-  for (const row of filtered) {
+  for (let i = 0; i < current.length; i++) {
+    const q = current[i]
+    const row: PresentedQuestionRow = {
+      q,
+      ...presentQuestionWithIndexes(ctx, q, readable, segById, pageIdx),
+    }
+    allRows[i] = row
+    if (isActionableQuestion(row.state)) counts.action += 1
+    if (isWorkingQuestion(row.state)) counts.working += 1
+    if (NORMALIZED_DONE_STATES.has(row.state)) counts.done += 1
+    if (!matchesQuestionTab(row.state, filter)) continue
+    filtered.push(row)
     if (row.canCollapse) {
       collapsed.push(row)
       if (row.state === 'failed') collapsedFailedCount += 1
       if (row.state === 'needs_query') collapsedNeedsQueryCount += 1
-      if (matchesQuestionTab(row.state, 'working')) collapsedWorkingCount += 1
-      if (matchesQuestionTab(row.state, 'done')) collapsedDoneCount += 1
+      if (isWorkingQuestion(row.state)) collapsedWorkingCount += 1
+      if (NORMALIZED_DONE_STATES.has(row.state)) collapsedDoneCount += 1
     } else {
       visible.push(row)
     }
@@ -562,13 +785,39 @@ function extractQuestionTerms(text: string): Array<{ key: string; display: strin
   return out
 }
 
-function questionTermTokens(q: QuestionRecord): Set<string> {
-  const combined = `${q.original_title ?? ''} ${q.title ?? ''}`
+type QuestionTermCacheEntry = {
+  title: string | undefined
+  originalTitle: string | undefined
+  tokens: Set<string>
+  titleTerms: Array<{ key: string; display: string }>
+}
+
+const questionTermCache = new WeakMap<QuestionRecord, QuestionTermCacheEntry>()
+
+function getQuestionTermEntry(q: QuestionRecord): QuestionTermCacheEntry {
+  const cached = questionTermCache.get(q)
+  if (cached && cached.title === q.title && cached.originalTitle === q.original_title) {
+    return cached
+  }
+  const titleTerms = extractQuestionTerms(q.title ?? '')
+  const combined = q.original_title ? `${q.original_title} ${q.title ?? ''}` : (q.title ?? '')
   const tokens = new Set<string>()
-  for (const item of extractQuestionTerms(combined)) {
+  const items = q.original_title ? extractQuestionTerms(combined) : titleTerms
+  for (const item of items) {
     tokens.add(item.key)
   }
-  return tokens
+  const entry: QuestionTermCacheEntry = {
+    title: q.title,
+    originalTitle: q.original_title,
+    tokens,
+    titleTerms,
+  }
+  questionTermCache.set(q, entry)
+  return entry
+}
+
+function questionTermTokens(q: QuestionRecord): Set<string> {
+  return getQuestionTermEntry(q).tokens
 }
 
 function hasSharedTerm(a: Set<string>, b: Set<string>): boolean {
@@ -593,7 +842,7 @@ function resolveClusterTopicLabel(rows: PresentedQuestionRow[]): string {
   const counts = new Map<string, { count: number; display: string }>()
   for (const row of rows) {
     const perRow = new Map<string, string>()
-    for (const item of extractQuestionTerms(row.q.title ?? '')) {
+    for (const item of getQuestionTermEntry(row.q).titleTerms) {
       if (!perRow.has(item.key)) perRow.set(item.key, item.display)
     }
     for (const [key, display] of perRow) {
@@ -666,11 +915,7 @@ export function groupPresentedQuestionClusters(
   if (rows.length <= 1) {
     return rows.map((row) => ({ id: row.q.id, topicLabel: '', rows: [row] }))
   }
-  const segIndexById = new Map<string, number>()
-  for (let i = 0; i < segments.length; i++) {
-    const sid = segments[i]?.segment_id
-    if (sid) segIndexById.set(sid, i)
-  }
+  const segIndexById = getSegmentIndex(segments).indexById
   const tokensByRow = rows.map((row) => questionTermTokens(row.q))
   const clusters: Array<{ rows: PresentedQuestionRow[]; tokenSets: Set<string>[] }> = []
 
@@ -711,11 +956,7 @@ export function findRelatedDiscussionQuestions(
   if (!target?.id || !target.meeting_id) return []
   const current = selectCurrentQuestions(questions)
   const targetSegIds = new Set((target.source_refs ?? []).map((r) => r.segment_id).filter(Boolean))
-  const segIndexById = new Map<string, number>()
-  for (let i = 0; i < segments.length; i++) {
-    const sid = segments[i]?.segment_id
-    if (sid) segIndexById.set(sid, i)
-  }
+  const segIndexById = getSegmentIndex(segments).indexById
   const targetIndices = [...targetSegIds]
     .map((id) => segIndexById.get(id))
     .filter((idx): idx is number => idx !== undefined)

@@ -117,7 +117,7 @@ export function MeetingSearchPane({
                   key={`${q.meeting_id ?? ''}:${q.id}`}
                   type="button"
                   onClick={() => onSelectQuestion(q.id)}
-                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition cursor-pointer"
+                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--panel)]/60 hover:bg-[var(--hover)] p-3.5 transition-colors cursor-pointer"
                 >
                   <div className="flex items-center justify-between gap-2 mb-1">
                     <div className="flex items-center gap-1.5 flex-wrap">
@@ -152,7 +152,7 @@ export function MeetingSearchPane({
                   key={`${segId}-${idx}`}
                   type="button"
                   onClick={() => onSelectSegment(segId)}
-                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)] p-3.5 transition"
+                  className="w-full text-left rounded-2xl border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)] p-3.5 transition-colors"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)] mb-1">
                     <span className="mono-num">

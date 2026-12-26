@@ -24,6 +24,56 @@ import type {
 import { formatShortClock, questionStateLabel, segmentTime, SPEECH_SOURCE_LABELS } from '../../lib/format'
 import { postNative } from '../../lib/nativeBridge'
 import { POPOVER_GLASS_OPTICS, TOPBAR_GLASS_OPTICS } from '../../lib/glassOptics'
+import { useAudioLevels } from '../../hooks/useNativeState'
+
+const AudioLevelMeters = React.memo(function AudioLevelMeters({
+  fallbackLevels,
+}: {
+  fallbackLevels?: Record<string, number>
+}) {
+  const live = useAudioLevels(true)
+  const levels = live?.sourceLevels ?? fallbackLevels
+  const sysLevel = Math.min(1, Math.max(0, levels?.system ?? 0))
+  const micLevel = Math.min(1, Math.max(0, levels?.microphone ?? 0))
+
+  return (
+    <div className="space-y-2.5 text-[12px]">
+      <div className="space-y-1">
+        <div className="flex items-center justify-between text-[var(--body-ink)]">
+          <span className="inline-flex items-center gap-1.5">
+            <Monitor className="w-3.5 h-3.5 text-[var(--muted)]" /> 电脑声音
+          </span>
+          <span className="tabular text-[var(--muted)]">
+            {Math.round(sysLevel * 100)}%
+          </span>
+        </div>
+        <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
+          <div
+            className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-150"
+            style={{ width: `${Math.round(sysLevel * 100)}%` }}
+          />
+        </div>
+      </div>
+
+      <div className="space-y-1">
+        <div className="flex items-center justify-between text-[var(--body-ink)]">
+          <span className="inline-flex items-center gap-1.5">
+            <Mic className="w-3.5 h-3.5 text-[var(--muted)]" /> 麦克风
+          </span>
+          <span className="tabular text-[var(--muted)]">
+            {Math.round(micLevel * 100)}%
+          </span>
+        </div>
+        <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
+          <div
+            className="h-full rounded-full bg-[var(--success)] transition-[width] duration-150"
+            style={{ width: `${Math.round(micLevel * 100)}%` }}
+          />
+        </div>
+      </div>
+    </div>
+  )
+})
 
 export interface TopBarProps {
   route: RouteKind
@@ -51,7 +101,7 @@ export interface TopBarProps {
   onSelectAudioSource: (source: AudioSourceKind) => void
 }
 
-export function TopBar({
+export const TopBar = React.memo(function TopBar({
   route,
   meeting,
   effectiveTheme,
@@ -102,8 +152,6 @@ export function TopBar({
 
   const isListening = nativeState?.captureState === 'listening'
   const currentAudioSource = nativeState?.audioSource || 'system'
-  const sysLevel = Math.min(1, Math.max(0, nativeState?.sourceLevels?.system ?? 0))
-  const micLevel = Math.min(1, Math.max(0, nativeState?.sourceLevels?.microphone ?? 0))
   const controlTint = effectiveTheme === 'dark' ? 0.56 : 0.76
 
   // Close search and audio popovers on outside click / Escape
@@ -413,41 +461,7 @@ export function TopBar({
                     )}
                   </div>
 
-                  <div className="space-y-2.5 text-[12px]">
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[var(--body-ink)]">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Monitor className="w-3.5 h-3.5 text-[var(--muted)]" /> 电脑声音
-                        </span>
-                        <span className="tabular text-[var(--muted)]">
-                          {Math.round(sysLevel * 100)}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-150"
-                          style={{ width: `${Math.round(sysLevel * 100)}%` }}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-[var(--body-ink)]">
-                        <span className="inline-flex items-center gap-1.5">
-                          <Mic className="w-3.5 h-3.5 text-[var(--muted)]" /> 麦克风
-                        </span>
-                        <span className="tabular text-[var(--muted)]">
-                          {Math.round(micLevel * 100)}%
-                        </span>
-                      </div>
-                      <div className="h-1.5 rounded-full bg-black/[0.08] dark:bg-white/[0.12] overflow-hidden">
-                        <div
-                          className="h-full rounded-full bg-[var(--success)] transition-[width] duration-150"
-                          style={{ width: `${Math.round(micLevel * 100)}%` }}
-                        />
-                      </div>
-                    </div>
-                  </div>
+                  <AudioLevelMeters fallbackLevels={nativeState?.sourceLevels} />
 
                   <div className="pt-2.5 border-t border-[var(--line)] space-y-1.5">
                     <label
@@ -538,4 +552,4 @@ export function TopBar({
       </div>
     </header>
   )
-}
+})

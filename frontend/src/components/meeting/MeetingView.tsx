@@ -5,7 +5,7 @@ import {SpeakerViewFence} from '../meeting/SpeakerViewFence'
 import { TranscriptReadingActions, type ReadingAction } from './TranscriptReadingActions'
 import { detectionStatus } from '../../lib/detectionStatus'
 import type { LocalApi } from './LocalMeetingMaterials'
-import { useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Activity,
   AlertTriangle,
@@ -356,7 +356,7 @@ export interface MeetingViewProps {
   onCloseFullSearch: () => void
 }
 
-export function MeetingView(props: MeetingViewProps) {
+export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const {
     snapshot,
     loading,
@@ -394,10 +394,12 @@ export function MeetingView(props: MeetingViewProps) {
   } = props
 
   const [detectionBusy, setDetectionBusy] = useState<string | null>(null)
+  const [evidencePinnedSegmentId, setEvidencePinnedSegmentId] = useState<string | null>(null)
 
   const snapMeetingId = snapshot?.meeting.id ?? null
   const snapMeetingState = snapshot?.meeting.state ?? ''
   const snapIsDemo = snapshot?.meeting.mode === 'demo'
+  const snapIsSynthetic = snapshot?.meeting.data_scope === 'synthetic'
   const snapIsAudioFile = snapshot?.meeting.input_kind === 'audio_file'
   const snapBoundToNative = Boolean(snapMeetingId && nativeState?.meetingId === snapMeetingId)
   const snapIsListening = !snapIsAudioFile && snapBoundToNative && nativeState?.captureState === 'listening'
@@ -409,7 +411,18 @@ export function MeetingView(props: MeetingViewProps) {
   const snapIsImporting =
     (snapBoundToNative && (nativeState?.captureState === 'importing' || nativeState?.captureState === 'stopping')) ||
     ACTIVE_IMPORT_STATES.has(snapImportState)
-  const lastFinalSeg = [...segments].reverse().find((s) => s.type === 'transcript.final' && !s.interim)
+
+  useEffect(() => {
+    setEvidencePinnedSegmentId(null)
+  }, [snapMeetingId])
+
+  const lastFinalSeg = useMemo(() => {
+    for (let i = segments.length - 1; i >= 0; i--) {
+      const s = segments[i]
+      if (s.type === 'transcript.final' && !s.interim) return s
+    }
+    return undefined
+  }, [segments])
   const lastFinalSegmentKey = lastFinalSeg
     ? `${lastFinalSeg.segment_id || lastFinalSeg.id || ''}:${lastFinalSeg.revision ?? 1}`
     : ''
@@ -434,6 +447,108 @@ export function MeetingView(props: MeetingViewProps) {
     onNotify: props.onNotify,
   })
   const speakerModelsInstalled = nativeState?.speakerModels?.status === 'installed'
+
+  const currentQuestions = useMemo(
+    () => (snapshot ? selectCurrentQuestions(snapshot.questions) : []),
+    [snapshot?.questions],
+  )
+
+  const speakerFilterActive =
+    speakerLocal.filter !== 'all' && Boolean(speakerLocal.view?.enabled)
+  const filteredTranscriptSegments = useMemo(() => {
+    if (!speakerFilterActive) return segments
+    const segMap = speakerLocal.view?.segments
+    if (!segMap) return []
+    const filterKey = speakerLocal.filter
+    const targetGroup = filterKey.startsWith('group:') ? filterKey.slice(6) : null
+    return segments.filter((seg) => {
+      const sid = seg.segment_id
+      if (!sid) return false
+      const info = segMap[sid]
+      if (!info) return false
+      if (filterKey === 'overlap') return info.state === 'overlap'
+      if (targetGroup !== null) return info.group === targetGroup
+      return true
+    })
+  }, [segments, speakerFilterActive, speakerLocal.filter, speakerLocal.view?.segments])
+
+  // A QA-only capability issued by the owner-authenticated loopback backend. Never infer access from native model availability.
+  const speakerReviewVersion =
+    snapshot &&
+    props.localApi &&
+    props.authGeneration !== undefined &&
+    props.evidenceCurrent &&
+    props.readingEvidenceReady &&
+    !props.snapshotFailed &&
+    props.nativeAvailable &&
+    isOwner &&
+    snapIsSynthetic &&
+    !snapIsAudioFile &&
+    ['active', 'ended'].includes(snapMeetingState) &&
+    snapshot.capabilities?.speaker_attribution_review === true &&
+    Number.isSafeInteger(snapshot.capabilities.speaker_attribution_version) &&
+    (snapshot.capabilities.speaker_attribution_version ?? -1) >= 0
+      ? snapshot.capabilities.speaker_attribution_version
+      : undefined
+
+  const revealCallbacksRef = useRef({
+    onFollowLatestChange: props.onFollowLatestChange,
+    onClearFocusedSegment: props.onClearFocusedSegment,
+    onMeetingTabChange: props.onMeetingTabChange,
+  })
+  revealCallbacksRef.current = {
+    onFollowLatestChange: props.onFollowLatestChange,
+    onClearFocusedSegment: props.onClearFocusedSegment,
+    onMeetingTabChange: props.onMeetingTabChange,
+  }
+
+  const evidenceContext = useMemo(() => {
+    if (!snapshot || !props.localApi || !props.evidenceCurrent || props.authGeneration === undefined) {
+      return undefined
+    }
+    const mid = snapshot.meeting.id
+    return {
+      api: props.localApi,
+      meetingId: mid,
+      segments,
+      page: snapshot.transcript_page,
+      authGeneration: props.authGeneration,
+      current: props.evidenceCurrent,
+      speakerReviewVersion,
+      accessDenied: props.onEvidenceDenied,
+      awaitingRefresh: props.awaitingRefresh,
+      available: !props.snapshotFailed && ['active', 'ended'].includes(snapshot.meeting.state),
+      feishuPendingStatus: snapshot.feishu_pending_status,
+      feishuPendingByQuestion: snapshot.feishu_pending_by_question,
+      revealTranscript: (segmentId?: string) => {
+        if (segmentId) setEvidencePinnedSegmentId(segmentId)
+        revealCallbacksRef.current.onFollowLatestChange(false)
+        revealCallbacksRef.current.onClearFocusedSegment?.()
+        revealCallbacksRef.current.onMeetingTabChange('transcript')
+      },
+      scrollToSegment: (segmentId: string) => {
+        setEvidencePinnedSegmentId(segmentId)
+        const stream = document.getElementById('transcript-list')
+        stream?.dispatchEvent(
+          new CustomEvent('vera-scroll-to-segment', { detail: { segmentId } }),
+        )
+      },
+    }
+  }, [
+    snapshot?.meeting.id,
+    snapshot?.meeting.state,
+    snapshot?.transcript_page,
+    snapshot?.feishu_pending_status,
+    snapshot?.feishu_pending_by_question,
+    props.localApi,
+    props.evidenceCurrent,
+    props.authGeneration,
+    props.onEvidenceDenied,
+    props.awaitingRefresh,
+    props.snapshotFailed,
+    segments,
+    speakerReviewVersion,
+  ])
 
   if (!snapshot) {
     if (props.snapshotFailed) {
@@ -509,32 +624,11 @@ export function MeetingView(props: MeetingViewProps) {
           ? '继续收听'
           : '开始收听'
   const durationInfo = meetingDurationInfo(meeting, serverOffsetMs, nowMs)
-  const currentQuestions = selectCurrentQuestions(questions)
   const selectedQuestion = selectCurrentQuestionById(currentQuestions, selectedQuestionId, meeting.id)
   const selectedDoc: DocumentRecord | null = selectedQuestion?.artifact_id
     ? documents.find(d => d.id === selectedQuestion.artifact_id && d.meeting_id === meeting.id &&
         d.question_id === selectedQuestion.id && d.question_version === selectedQuestion.version) ?? null
     : null
-  // A QA-only capability issued by the owner-authenticated loopback backend. Never infer access from native model availability.
-  const speakerReviewVersion = props.localApi && props.authGeneration !== undefined && props.evidenceCurrent &&
-    props.readingEvidenceReady && !props.snapshotFailed && props.nativeAvailable && isOwner &&
-    isSynthetic && !isAudioFileMeeting && ['active', 'ended'].includes(meeting.state) &&
-    snapshot.capabilities?.speaker_attribution_review === true &&
-    Number.isSafeInteger(snapshot.capabilities.speaker_attribution_version) && (snapshot.capabilities.speaker_attribution_version ?? -1) >= 0
-    ? snapshot.capabilities.speaker_attribution_version : undefined
-  const evidenceContext = props.localApi && props.evidenceCurrent && props.authGeneration !== undefined ? {
-    api: props.localApi, meetingId: meeting.id, segments, page: snapshot.transcript_page,
-    authGeneration: props.authGeneration, current: props.evidenceCurrent, speakerReviewVersion,
-    accessDenied: props.onEvidenceDenied, awaitingRefresh: props.awaitingRefresh,
-    available: !props.snapshotFailed && ['active', 'ended'].includes(meeting.state),
-    feishuPendingStatus: snapshot.feishu_pending_status,
-    feishuPendingByQuestion: snapshot.feishu_pending_by_question,
-    revealTranscript: () => {
-      props.onFollowLatestChange(false)
-      props.onClearFocusedSegment?.()
-      props.onMeetingTabChange('transcript')
-    },
-  } : undefined
 
   const speechAuth = meeting.speech_authorization
   const isCloudSpeechAuthorized = Boolean(
@@ -1561,21 +1655,6 @@ export function MeetingView(props: MeetingViewProps) {
                     onInspect={props.onInspectSegment} /></SpeakerViewFence>
                 )}
               {(() => {
-                const speakerFilterActive =
-                  speakerLocal.filter !== 'all' && Boolean(speakerLocal.view?.enabled)
-                const filteredTranscriptSegments = !speakerFilterActive
-                  ? segments
-                  : segments.filter((seg) => {
-                      const sid = seg.segment_id
-                      if (!sid) return false
-                      const info = speakerLocal.view?.segments[sid]
-                      if (!info) return false
-                      if (speakerLocal.filter === 'overlap') return info.state === 'overlap'
-                      if (speakerLocal.filter.startsWith('group:')) {
-                        return info.group === speakerLocal.filter.slice(6)
-                      }
-                      return true
-                    })
                 const speakerFilterLabel = !speakerFilterActive
                   ? undefined
                   : speakerLocal.filter === 'overlap'
@@ -1632,6 +1711,7 @@ export function MeetingView(props: MeetingViewProps) {
                         loadingOlder={loadingOlder}
                         followLatest={followLatest}
                         focusedSegmentId={focusedSegmentId}
+                        pinnedSegmentId={evidencePinnedSegmentId}
                         focusRequestSeq={focusRequestSeq}
                         selectedQuestionId={selectedQuestionId}
                         isListening={isListeningThis}
@@ -2016,4 +2096,4 @@ export function MeetingView(props: MeetingViewProps) {
       </div>
     </section>
   )
-}
+})

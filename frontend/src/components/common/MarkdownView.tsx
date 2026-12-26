@@ -1,8 +1,60 @@
-import React from 'react'
+import React, { useMemo } from 'react'
 import { safeURL } from '../../lib/format'
 
 type LiteralRange = [number, number]
 type GeneratedHeading = { titles: Array<string | undefined>; suffix?: string }
+
+export interface MarkdownViewProps {
+  content: string
+  className?: string
+  literalRanges?: LiteralRange[]
+  literalText?: Array<string | undefined>
+  generatedHeading?: GeneratedHeading
+}
+
+const EMPTY_RANGES: LiteralRange[] = []
+const EMPTY_TEXT: Array<string | undefined> = []
+
+function equalRanges(a?: LiteralRange[], b?: LiteralRange[]): boolean {
+  const la = a ?? EMPTY_RANGES
+  const lb = b ?? EMPTY_RANGES
+  if (la === lb) return true
+  if (la.length !== lb.length) return false
+  for (let i = 0; i < la.length; i++) {
+    if (la[i][0] !== lb[i][0] || la[i][1] !== lb[i][1]) return false
+  }
+  return true
+}
+
+function equalOptionalStrings(
+  a?: Array<string | undefined>,
+  b?: Array<string | undefined>,
+): boolean {
+  const la = a ?? EMPTY_TEXT
+  const lb = b ?? EMPTY_TEXT
+  if (la === lb) return true
+  if (la.length !== lb.length) return false
+  for (let i = 0; i < la.length; i++) {
+    if (la[i] !== lb[i]) return false
+  }
+  return true
+}
+
+function equalGeneratedHeading(a?: GeneratedHeading, b?: GeneratedHeading): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  return a.suffix === b.suffix && equalOptionalStrings(a.titles, b.titles)
+}
+
+function areMarkdownViewPropsEqual(prev: MarkdownViewProps, next: MarkdownViewProps): boolean {
+  return (
+    prev.content === next.content &&
+    (prev.className ?? '') === (next.className ?? '') &&
+    equalRanges(prev.literalRanges, next.literalRanges) &&
+    equalOptionalStrings(prev.literalText, next.literalText) &&
+    equalGeneratedHeading(prev.generatedHeading, next.generatedHeading)
+  )
+}
 
 // Mark data (for example a local meeting title) before parsing Markdown,
 // then restore it only in JSX text nodes. This also protects legacy answers
@@ -140,15 +192,12 @@ function renderInline(text: string, literal: (value: string) => string): React.R
   return nodes
 }
 
-export function MarkdownView({
-  content, className = '', literalRanges = [], literalText = [], generatedHeading,
-}: {
-  content: string
-  className?: string
-  literalRanges?: LiteralRange[]
-  literalText?: Array<string | undefined>
-  generatedHeading?: GeneratedHeading
-}) {
+function parseMarkdownBlocks(
+  content: string,
+  literalRanges: LiteralRange[],
+  literalText: Array<string | undefined>,
+  generatedHeading?: GeneratedHeading,
+): React.ReactNode[] {
   const masked = protectLiterals(content || '', literalRanges, literalText, generatedHeading)
   const inline = (value: string) => renderInline(value, masked.text)
   const lines = masked.source.replace(/\r\n/g, '\n').split('\n')
@@ -299,5 +348,19 @@ export function MarkdownView({
     blocks.push(<p key={key++}>{inline(paraLines.join(' '))}</p>)
   }
 
-  return <div className={`vera-md ${className}`}>{blocks}</div>
+  return blocks
 }
+
+export const MarkdownView = React.memo(function MarkdownView({
+  content,
+  className = '',
+  literalRanges = EMPTY_RANGES,
+  literalText = EMPTY_TEXT,
+  generatedHeading,
+}: MarkdownViewProps) {
+  const blocks = useMemo(
+    () => parseMarkdownBlocks(content, literalRanges, literalText, generatedHeading),
+    [content, literalRanges, literalText, generatedHeading],
+  )
+  return <div className={`vera-md ${className}`}>{blocks}</div>
+}, areMarkdownViewPropsEqual)

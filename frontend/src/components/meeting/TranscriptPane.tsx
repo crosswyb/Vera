@@ -7,7 +7,7 @@ import {
   type EvidenceContext,
   type PresentedQuestionRow,
 } from './questionPresentation'
-import React, { useEffect, useRef, useState } from 'react'
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ArrowDown,
   ChevronDown,
@@ -29,6 +29,7 @@ import {
   type SpeakerEnrollResult,
   type SpeakerLabelPayload,
 } from './SpeakerSegmentControl'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type {
   MeetingRecord,
   QuestionRecord,
@@ -50,6 +51,7 @@ export interface TranscriptPaneProps {
   loadingOlder: boolean
   followLatest: boolean
   focusedSegmentId: string | null
+  pinnedSegmentId?: string | null
   focusRequestSeq?: number
   selectedQuestionId: string | null
   isOwner?: boolean
@@ -75,7 +77,99 @@ export interface TranscriptPaneProps {
   onEnrollVoiceprint?: (payload: SpeakerEnrollPayload) => Promise<SpeakerEnrollResult>
 }
 
-export function TranscriptPane({
+interface TranscriptComposerProps {
+  effectiveTheme: 'light' | 'dark'
+  isEnded: boolean
+  onAddUtterance: (text: string) => Promise<void>
+  onOpenQuestionFromComposer: (prefill: string) => void
+}
+
+const TranscriptComposer = React.memo(function TranscriptComposer({
+  effectiveTheme,
+  isEnded,
+  onAddUtterance,
+  onOpenQuestionFromComposer,
+}: TranscriptComposerProps) {
+  const [draft, setDraft] = useState('')
+  const [submitting, setSubmitting] = useState(false)
+  const [submitError, setSubmitError] = useState('')
+
+  const handleSubmitUtterance = async (e?: React.FormEvent) => {
+    e?.preventDefault()
+    const clean = draft.trim()
+    if (!clean || submitting || isEnded) return
+    setSubmitting(true)
+    setSubmitError('')
+    try {
+      await onAddUtterance(clean)
+      setDraft('')
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : '提交讨论失败，请重试')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  return (
+    <div className="vera-bottom-veil pointer-events-none absolute inset-x-0 bottom-0 px-5 pt-8 pb-4 space-y-1.5">
+      {submitError && (
+        <p role="alert" className="pointer-events-auto text-[12px] text-[var(--danger)] px-1">
+          {submitError}
+        </p>
+      )}
+      <form
+        id="transcript-form"
+        onSubmit={handleSubmitUtterance}
+        className="pointer-events-auto flex items-center gap-2"
+      >
+        <div className="flex-1 min-w-0">
+          <GlassInput
+            key={`transcript-composer-${effectiveTheme}`}
+            size="md"
+            tint={effectiveTheme === 'dark' ? 0.56 : 0.76}
+            blur={6}
+            optics={TOPBAR_GLASS_OPTICS}
+            value={draft}
+            disabled={isEnded || submitting}
+            className={isEnded ? 'w-full !opacity-75' : 'w-full'}
+            inputClassName="!text-[13px]"
+            aria-label="补充讨论，或向 Vera 提问"
+            placeholder={isEnded ? '本场会议已结束' : '补充讨论，或向 Vera 提问'}
+            onValueChange={setDraft}
+            onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                void handleSubmitUtterance()
+              }
+            }}
+          />
+        </div>
+        <button
+          type="submit"
+          disabled={isEnded || submitting || !draft.trim()}
+          className="mac-btn-secondary mac-btn-lg shrink-0"
+        >
+          <Send className="w-4 h-4" strokeWidth={1.7} />
+          <span>加入讨论</span>
+        </button>
+        <button
+          type="button"
+          disabled={isEnded}
+          onClick={() => {
+            onOpenQuestionFromComposer(draft.trim())
+            setDraft('')
+          }}
+          className="mac-btn-primary mac-btn-lg shrink-0"
+        >
+          <MessageSquarePlus className="w-4 h-4" strokeWidth={1.7} />
+          <span>问 Vera</span>
+        </button>
+      </form>
+    </div>
+  )
+})
+
+export const TranscriptPane = React.memo(function TranscriptPane({
   meeting,
   effectiveTheme,
   segments,
@@ -86,6 +180,7 @@ export function TranscriptPane({
   loadingOlder,
   followLatest,
   focusedSegmentId,
+  pinnedSegmentId = null,
   focusRequestSeq = 0,
   selectedQuestionId,
   isOwner = false,
@@ -110,9 +205,6 @@ export function TranscriptPane({
   onApplySpeakerLabel,
   onEnrollVoiceprint,
 }: TranscriptPaneProps) {
-  const [draft, setDraft] = useState('')
-  const [submitting, setSubmitting] = useState(false)
-  const [submitError, setSubmitError] = useState('')
   const [openSpeakerSegId, setOpenSpeakerSegId] = useState<string | null>(null)
   const [busySpeakerSegId, setBusySpeakerSegId] = useState<string | null>(null)
   const [expandedSegments, setExpandedSegments] = useState<Set<string>>(() => new Set())
@@ -123,6 +215,8 @@ export function TranscriptPane({
   const lastScrolledFocusRef = useRef<string | null>(null)
   const openSpeakerSegIdRef = useRef<string | null>(null)
   openSpeakerSegIdRef.current = openSpeakerSegId
+  const segmentsRef = useRef(segments)
+  segmentsRef.current = segments
   const isEnded = meeting.state === 'ended'
   const trimmedSearch = searchQuery.trim()
 
@@ -177,6 +271,67 @@ export function TranscriptPane({
     : ''
   const focusKey = focusedSegmentId ? `${focusedSegmentId}:${focusRequestSeq}` : null
 
+  const pinnedTargetId = focusedSegmentId || pinnedSegmentId || openSpeakerSegId
+  const pinnedIndex = useMemo(() => {
+    if (!pinnedTargetId) return null
+    for (let i = 0; i < segments.length; i++) {
+      const s = segments[i]
+      if ((s.segment_id || s.id) === pinnedTargetId) return i
+    }
+    return null
+  }, [pinnedTargetId, segments])
+
+  const getSegmentKey = useCallback(
+    (index: number) => {
+      const seg = segments[index]
+      if (!seg) return String(index)
+      return seg.segment_id || seg.id || `seg-${index}`
+    },
+    [segments],
+  )
+
+  const virtual = useVirtualWindow({
+    count: segments.length,
+    estimateSize: 108,
+    scrollRef: scrollerRef,
+    overscan: 10,
+    threshold: 80,
+    resetKey: `${meeting.id}:${speakerFilterKey}`,
+    measureVariable: true,
+    getItemKey: getSegmentKey,
+    pinnedIndex,
+    initialAlign:
+      followLatest && !showingOlderPage && !focusedSegmentId && !pinnedSegmentId && speakerFilterKey === 'all'
+        ? 'bottom'
+        : 'top',
+  })
+
+  const scrollToIndexRef = useRef(virtual.scrollToIndex)
+  scrollToIndexRef.current = virtual.scrollToIndex
+
+  // Synchronously reveal a segment for EvidenceNavigator `[data-segment-id]` focus jump
+  useEffect(() => {
+    const el = scrollerRef.current
+    if (!el) return
+    const onScrollToSegment = (event: Event) => {
+      const segId = (event as CustomEvent<{ segmentId?: string }>).detail?.segmentId
+      if (!segId) return
+      const cur = segmentsRef.current
+      let idx = -1
+      for (let i = 0; i < cur.length; i++) {
+        if ((cur[i].segment_id || cur[i].id) === segId) {
+          idx = i
+          break
+        }
+      }
+      if (idx >= 0) {
+        scrollToIndexRef.current(idx, { align: 'center', sync: true })
+      }
+    }
+    el.addEventListener('vera-scroll-to-segment', onScrollToSegment)
+    return () => el.removeEventListener('vera-scroll-to-segment', onScrollToSegment)
+  }, [])
+
   // Scroll to top cleanly whenever the user switches to a specific speaker filter
   useEffect(() => {
     if (!speakerFilterKey || speakerFilterKey === 'all') return
@@ -188,11 +343,8 @@ export function TranscriptPane({
   // Auto-scroll when following latest
   useEffect(() => {
     if (!followLatest || showingOlderPage || focusedSegmentId || openSpeakerSegIdRef.current || speakerFilterKey !== 'all') return
-    const el = scrollerRef.current
-    if (el) {
-      el.scrollTop = el.scrollHeight
-    }
-  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, speakerFilterKey])
+    virtual.scrollToEnd()
+  }, [segments.length, lastSegmentSig, followLatest, showingOlderPage, focusedSegmentId, speakerFilterKey, virtual.scrollToEnd])
 
   // Scroll to located segment ONCE per focus request — never yank back on live transcript updates
   useEffect(() => {
@@ -201,6 +353,18 @@ export function TranscriptPane({
       return
     }
     if (lastScrolledFocusRef.current === focusKey || !scrollerRef.current) return
+    if (virtual.isVirtualized) {
+      let idx = -1
+      for (let i = 0; i < segments.length; i++) {
+        if ((segments[i].segment_id || segments[i].id) === focusedSegmentId) {
+          idx = i
+          break
+        }
+      }
+      if (idx >= 0) {
+        virtual.scrollToIndex(idx, { align: 'center', sync: false })
+      }
+    }
     const target = scrollerRef.current.querySelector<HTMLElement>(
       `[data-segment-id="${CSS.escape(focusedSegmentId)}"]`,
     )
@@ -208,22 +372,37 @@ export function TranscriptPane({
       target.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
       lastScrolledFocusRef.current = focusKey
     }
-  }, [focusKey, focusedSegmentId, segments])
+  }, [focusKey, focusedSegmentId, segments, virtual.isVirtualized, virtual.scrollToIndex, virtual.startIndex, virtual.endIndex])
 
   // Map segment_id -> attached current questions (deduplicated by (meeting_id, question_id))
-  const currentQuestions = selectCurrentQuestions(questions)
-  const questionsBySegment = new Map<string, QuestionRecord[]>()
-  for (const q of currentQuestions) {
-    const anchor = q.anchor_ref
-    if (!anchor || q.meeting_id !== meeting.id || q.basis_stale ||
+  const questionsBySegment = useMemo(() => {
+    const currentQuestions = selectCurrentQuestions(questions)
+    const map = new Map<string, QuestionRecord[]>()
+    for (const q of currentQuestions) {
+      const anchor = q.anchor_ref
+      if (
+        !anchor ||
+        q.meeting_id !== meeting.id ||
+        q.basis_stale ||
         (anchor.meeting_id !== undefined && anchor.meeting_id !== meeting.id) ||
-        !Number.isSafeInteger(anchor.revision) || !anchor.revision || anchor.revision < 1 ||
-        !q.source_refs?.some(r => r.segment_id === anchor.segment_id && r.revision === anchor.revision &&
-          (r.meeting_id === undefined || r.meeting_id === meeting.id))) continue
-    const list = questionsBySegment.get(anchor.segment_id) ?? []
-    list.push(q)
-    questionsBySegment.set(anchor.segment_id, list)
-  }
+        !Number.isSafeInteger(anchor.revision) ||
+        !anchor.revision ||
+        anchor.revision < 1 ||
+        !q.source_refs?.some(
+          (r) =>
+            r.segment_id === anchor.segment_id &&
+            r.revision === anchor.revision &&
+            (r.meeting_id === undefined || r.meeting_id === meeting.id),
+        )
+      ) {
+        continue
+      }
+      const list = map.get(anchor.segment_id) ?? []
+      list.push(q)
+      map.set(anchor.segment_id, list)
+    }
+    return map
+  }, [questions, meeting.id])
 
   const toggleSegmentCollapsed = (
     segId: string,
@@ -253,22 +432,6 @@ export function TranscriptPane({
         delete next[segId]
         return next
       })
-    }
-  }
-
-  const handleSubmitUtterance = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    const clean = draft.trim()
-    if (!clean || submitting || isEnded) return
-    setSubmitting(true)
-    setSubmitError('')
-    try {
-      await onAddUtterance(clean)
-      setDraft('')
-    } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : '提交讨论失败，请重试')
-    } finally {
-      setSubmitting(false)
     }
   }
 
@@ -374,6 +537,7 @@ export function TranscriptPane({
         ref={scrollerRef}
         id="transcript-list"
         data-transcript-scroller="true"
+        data-glass-skip=""
         tabIndex={0}
         aria-label="会议发言与查证便签"
         onWheel={(e) => {
@@ -437,8 +601,17 @@ export function TranscriptPane({
             </div>
           )
         ) : (
-          segments.map((seg, idx) => {
+          <>
+            {virtual.paddingTop > 0 && (
+              <div
+                aria-hidden="true"
+                style={{ height: virtual.paddingTop, marginTop: 0 }}
+              />
+            )}
+            {segments.slice(virtual.startIndex, virtual.endIndex).map((seg, offset) => {
+            const idx = virtual.startIndex + offset
             const segId = seg.segment_id || seg.id || `seg-${idx}`
+            const rowKey = `${meeting.id}\0${segId}\0${seg.interim ? 1 : 0}`
             const isFocused = focusedSegmentId === segId
             const attached = seg.meeting_id === meeting.id && seg.type === 'transcript.final' && !seg.transcript_disputed
               ? (questionsBySegment.get(segId) ?? []).filter(q => q.anchor_ref?.revision === seg.revision) : []
@@ -478,7 +651,8 @@ export function TranscriptPane({
 
             return (
               <div
-                key={JSON.stringify([meeting.id, segId, Boolean(seg.interim)])}
+                key={rowKey}
+                ref={virtual.isVirtualized ? (el) => virtual.measureItem(segId, el) : undefined}
                 data-segment-id={segId}
                 data-revision={seg.revision}
                 tabIndex={-1}
@@ -672,66 +846,21 @@ export function TranscriptPane({
                 })()}
               </div>
             )
-          })
+          })}
+            {virtual.paddingBottom > 0 && (
+              <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+            )}
+          </>
         )}
       </div>
 
-      {/* Floating bottom composer (strictly 40px Tier M controls with 8px gap) */}
-      <div className="vera-bottom-veil pointer-events-none absolute inset-x-0 bottom-0 px-5 pt-8 pb-4 space-y-1.5">
-        {submitError && (
-          <p role="alert" className="pointer-events-auto text-[12px] text-[var(--danger)] px-1">
-            {submitError}
-          </p>
-        )}
-        <form
-          id="transcript-form"
-          onSubmit={handleSubmitUtterance}
-          className="pointer-events-auto flex items-center gap-2"
-        >
-          <div className="flex-1 min-w-0">
-            <GlassInput
-              key={`transcript-composer-${effectiveTheme}`}
-              size="md"
-              tint={effectiveTheme === 'dark' ? 0.56 : 0.76}
-              blur={6}
-              optics={TOPBAR_GLASS_OPTICS}
-              value={draft}
-              disabled={isEnded || submitting}
-              className={isEnded ? 'w-full !opacity-75' : 'w-full'}
-              inputClassName="!text-[13px]"
-              aria-label="补充讨论，或向 Vera 提问"
-              placeholder={isEnded ? '本场会议已结束' : '补充讨论，或向 Vera 提问'}
-              onValueChange={setDraft}
-              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
-                  void handleSubmitUtterance()
-                }
-              }}
-            />
-          </div>
-          <button
-            type="submit"
-            disabled={isEnded || submitting || !draft.trim()}
-            className="mac-btn-secondary mac-btn-lg shrink-0"
-          >
-            <Send className="w-4 h-4" strokeWidth={1.7} />
-            <span>加入讨论</span>
-          </button>
-          <button
-            type="button"
-            disabled={isEnded}
-            onClick={() => {
-              onOpenQuestionFromComposer(draft.trim())
-              setDraft('')
-            }}
-            className="mac-btn-primary mac-btn-lg shrink-0"
-          >
-            <MessageSquarePlus className="w-4 h-4" strokeWidth={1.7} />
-            <span>问 Vera</span>
-          </button>
-        </form>
-      </div>
+      {/* Floating bottom composer (isolated draft state prevents full transcript re-renders) */}
+      <TranscriptComposer
+        effectiveTheme={effectiveTheme}
+        isEnded={isEnded}
+        onAddUtterance={onAddUtterance}
+        onOpenQuestionFromComposer={onOpenQuestionFromComposer}
+      />
 
       {openSpeakerSegId &&
         speakerLocalView?.feature_enabled &&
@@ -761,4 +890,4 @@ export function TranscriptPane({
         })()}
     </section>
   )
-}
+})

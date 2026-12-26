@@ -145,7 +145,12 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
       if (locate) {
         if (origin.current) origin.current.transcriptTop = document.getElementById('transcript-list')?.scrollTop
         dialog.current?.close?.()
-        ctx.revealTranscript()
+        ctx.revealTranscript(ref.segment_id)
+        ctx.scrollToSegment?.(ref.segment_id)
+        const stream = document.getElementById('transcript-list')
+        stream?.dispatchEvent(
+          new CustomEvent('vera-scroll-to-segment', { detail: { segmentId: ref.segment_id } }),
+        )
       }
       setPreview({ kind, index, ref, text: data.text, located: locate })
     } catch (error) {

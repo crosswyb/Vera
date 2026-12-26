@@ -1,5 +1,5 @@
 import {registerNewSpeakerConsent,type NewSpeakerMode} from './components/meeting/speakerLiveConsent'
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { GlassStyles } from './components/liquid-glass'
 import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
@@ -82,6 +82,7 @@ import type {
   DetailTabKey,
   HomeResponse,
   LayoutPreference,
+  MaterialItem,
   MeetingPermissions,
   MeetingRecord,
   TranscriptReading,
@@ -386,6 +387,39 @@ function confirmedQuestionRejection(error: unknown): error is ApiError {
     Object.keys(error.details).every(key => key === 'error' || key === 'write_status')
 }
 
+const MeetingSelectOptions = memo(function MeetingSelectOptions({
+  meetings,
+  activeMeetingId,
+}: {
+  meetings: MeetingRecord[]
+  activeMeetingId: string
+}) {
+  const needsFallbackSelectedOption =
+    Boolean(activeMeetingId) && !meetings.some((m) => m.id === activeMeetingId)
+  return (
+    <select
+      id="meeting-select"
+      hidden
+      aria-hidden="true"
+      value={activeMeetingId}
+      onChange={() => {}}
+    >
+      <option value="">选择会议</option>
+      {needsFallbackSelectedOption && (
+        <option value={activeMeetingId}>{activeMeetingId}</option>
+      )}
+      {meetings.map((m) => (
+        <option key={m.id} value={m.id}>
+          {m.title}
+        </option>
+      ))}
+    </select>
+  )
+})
+
+const EMPTY_MEETINGS: MeetingRecord[] = []
+const EMPTY_MATERIALS: MaterialItem[] = []
+
 export function App() {
   const nativeAvailable = isNativeAvailable()
 
@@ -618,6 +652,7 @@ export function App() {
   const searchInputRef = useRef<HTMLInputElement | null>(null)
   const searchSeqRef = useRef(0)
   const [searchQuery, setSearchQuery] = useState('')
+  const deferredSearchQuery = useDeferredValue(searchQuery)
   const [meetingSearchOpen, setMeetingSearchOpen] = useState(false)
   const [fullSearchOpen, setFullSearchOpen] = useState(false)
   const [searchFilter, setSearchFilter] = useState<SearchFilterKind>('all')
@@ -694,6 +729,10 @@ export function App() {
     toast(message)
   }, [])
 
+  const handleSelectAudioSource = useCallback((src: AudioSourceKind) => {
+    postNative({ action: 'setAudioSource', audioSource: src })
+  }, [])
+
   const api = useMemo(
     () =>
       createApiClient({
@@ -728,6 +767,15 @@ export function App() {
         },
       }),
     [],
+  )
+
+  const fetchArtifact = useCallback(
+    (id: string, signal?: AbortSignal) =>
+      api<{ content?: string; state?: string; path?: string }>(
+        `/live/v2/artifacts/${encodeURIComponent(id)}`,
+        signal ? { signal } : undefined,
+      ),
+    [api],
   )
 
   // Native state hook (including PR #43 zsjh-meeting-dirty & zsjh-speech-settings-changed)
@@ -2338,13 +2386,24 @@ export function App() {
   const canSelectHit = (id: string) => evidenceCurrent(activeMeetingId, authGeneration) &&
     snapshotRef.current === activeSnapshot && activeMeetingSearchResult?.questions.some(hit => hit.id === id)
 
-  const knownMeetings = home?.meetings ?? []
-  const needsFallbackSelectedOption =
-    Boolean(activeMeetingId) && !knownMeetings.some((m) => m.id === activeMeetingId)
+  const knownMeetings = home?.meetings ?? EMPTY_MEETINGS
+  const knownMaterials = home?.materials ?? EMPTY_MATERIALS
 
-  const handleSelectAudioSource = (src: AudioSourceKind) => {
-    postNative({ action: 'setAudioSource', audioSource: src })
-  }
+  const permissionsDialogOpen = Boolean(activeSnapshot && permissionTarget === activeMeetingId)
+  const questionDialogOpen =
+    questionDialogState.open &&
+    (!questionDialogState.editing ||
+      canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) &&
+    (!questionDialogState.auditPromoteContext ||
+      (authed &&
+        isOwner &&
+        canRequestAuditModel &&
+        Boolean(activeSnapshot?.meeting.claim_audit) &&
+        questionDialogState.meetingId === activeMeetingId &&
+        route === 'meeting'))
+  const searchQueryDialogOpen = Boolean(
+    publicQueryTarget && canActOnQuestion(activeMeetingId || '', publicQueryTarget),
+  )
 
   return (
     <div
@@ -2353,23 +2412,7 @@ export function App() {
     >
       <GlassStyles />
       {/* Mandatory DesktopHost.swift DOM contract */}
-      <select
-        id="meeting-select"
-        hidden
-        aria-hidden="true"
-        value={activeMeetingId}
-        onChange={() => {}}
-      >
-        <option value="">选择会议</option>
-        {needsFallbackSelectedOption && (
-          <option value={activeMeetingId}>{activeMeetingId}</option>
-        )}
-        {knownMeetings.map((m) => (
-          <option key={m.id} value={m.id}>
-            {m.title}
-          </option>
-        ))}
-      </select>
+      <MeetingSelectOptions meetings={knownMeetings} activeMeetingId={activeMeetingId} />
 
       <Sidebar
         collapsed={sidebarCollapsed}
@@ -2475,7 +2518,7 @@ export function App() {
               meetings={knownMeetings}
               deletionStatus={home?.deletion_status}
               isOwner={isOwner}
-              searchQuery={searchQuery}
+              searchQuery={deferredSearchQuery}
               refreshFailed={homeRefreshFailed}
               effectiveTheme={effectiveTheme}
               serverOffsetMs={serverOffsetMs}
@@ -2497,13 +2540,9 @@ export function App() {
           {route === 'materials' && (
             <MaterialsView
               meetings={knownMeetings}
-              materials={home?.materials ?? []}
-              searchQuery={searchQuery}
-              fetchArtifact={(id) =>
-                api<{ content?: string; state?: string; path?: string }>(
-                  `/live/v2/artifacts/${encodeURIComponent(id)}`,
-                )
-              }
+              materials={knownMaterials}
+              searchQuery={deferredSearchQuery}
+              fetchArtifact={fetchArtifact}
               onOpenInMeeting={(mid, qid) => {
                 navigateTo('meeting', mid, {
                   meetingTab: qid ? 'questions' : 'transcript',
@@ -2556,7 +2595,7 @@ export function App() {
               focusedSegmentId={focusedSegmentId}
               focusRequestSeq={focusRequestSeq}
               fullSearchOpen={fullSearchOpen}
-              searchQuery={searchQuery}
+              searchQuery={deferredSearchQuery}
               searchFilter={searchFilter}
               searchResult={searchPage}
               searchLoading={meetingSearchLoading}
@@ -3112,387 +3151,406 @@ export function App() {
         </main>
       </div>
 
-      {/* All 16 Dialogs */}
-      <StartMeetingDialog
-        syntheticSpeaker={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.speaker_live_match_create===true}
-        open={newMeetingOpen}
-        recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
-        searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={setNewMeetingOpen}
-        settings={serviceSettings}
-        nativeAvailable={nativeAvailable}
-        nativeState={nativeState}
-        defaultAudioSource={nativeState?.audioSource || 'system'}
-        onCreate={handleStartMeeting}
-      />
+      {/* All 15 Dialogs — mounted only when open to avoid idle root-render overhead */}
+      {newMeetingOpen && (
+        <StartMeetingDialog
+          syntheticSpeaker={nativeAvailable&&isOwner&&!homeRefreshFailed&&home?.capabilities?.speaker_live_match_create===true}
+          open={newMeetingOpen}
+          recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
+          searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={setNewMeetingOpen}
+          settings={serviceSettings}
+          nativeAvailable={nativeAvailable}
+          nativeState={nativeState}
+          defaultAudioSource={nativeState?.audioSource || 'system'}
+          onCreate={handleStartMeeting}
+        />
+      )}
 
-      <ImportAudioDialog
-        open={importOpen}
-        recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
-        searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
-        initialPermissions={
-          bindImportTarget
-            ? activeSnapshot?.meeting.id === bindImportTarget.meetingId
-              ? activeSnapshot.meeting.permissions
-              : bindImportTarget.permissions
-            : null
-        }
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => {
-          setImportOpen(open)
-          if (!open) {
-            setRetranscribeTarget(null)
-            setBindImportTarget(null)
+      {importOpen && (
+        <ImportAudioDialog
+          open={importOpen}
+          recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
+          searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
+          initialPermissions={
+            bindImportTarget
+              ? activeSnapshot?.meeting.id === bindImportTarget.meetingId
+                ? activeSnapshot.meeting.permissions
+                : bindImportTarget.permissions
+              : null
           }
-        }}
-        settings={serviceSettings}
-        nativeAvailable={nativeAvailable}
-        nativeState={nativeState}
-        retranscribeMeetingId={retranscribeTarget?.meetingId ?? null}
-        retranscribeMeetingTitle={retranscribeTarget?.title || bindImportTarget?.title}
-        onImport={handleImportAudio}
-      />
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) => {
+            setImportOpen(open)
+            if (!open) {
+              setRetranscribeTarget(null)
+              setBindImportTarget(null)
+            }
+          }}
+          settings={serviceSettings}
+          nativeAvailable={nativeAvailable}
+          nativeState={nativeState}
+          retranscribeMeetingId={retranscribeTarget?.meetingId ?? null}
+          retranscribeMeetingTitle={retranscribeTarget?.title || bindImportTarget?.title}
+          onImport={handleImportAudio}
+        />
+      )}
 
-      <SpeechConsentDialog
-        open={speechConsentState.open}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => setSpeechConsentState((s) => ({ ...s, open }))}
-        scope={speechConsentState.scope}
-        onConfirm={async () => {
-          if (speechConsentState.pendingAction) await speechConsentState.pendingAction()
-        }}
-      />
+      {speechConsentState.open && (
+        <SpeechConsentDialog
+          open={speechConsentState.open}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) => setSpeechConsentState((s) => ({ ...s, open }))}
+          scope={speechConsentState.scope}
+          onConfirm={async () => {
+            if (speechConsentState.pendingAction) await speechConsentState.pendingAction()
+          }}
+        />
+      )}
 
-      <PermissionsDialog
-        key={activeMeetingId}
-        open={!!activeSnapshot && permissionTarget === activeMeetingId}
-        recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
-        searchRecipient={activeSnapshot?.capabilities?.search_enabled ? activeSnapshot.capabilities.search_consent : undefined}
-        synthetic={activeSnapshot?.meeting.data_scope === 'synthetic'}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => setPermissionTarget(open ? activeMeetingId : null)}
-        initial={
-          activeSnapshot?.meeting.permissions ?? { model: false, search: false, auto_search: false }
-        }
-        onSave={async (perms) => {
-          if (!activeMeetingId || permissionTarget !== activeMeetingIdRef.current) return
-          await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/permissions`, {
-            method: 'POST',
-            body: perms,
-          })
-          notify('本场授权已保存')
-          await loadSnapshot(activeMeetingId, false)
-        }}
-      />
+      {permissionsDialogOpen && (
+        <PermissionsDialog
+          key={activeMeetingId}
+          open={permissionsDialogOpen}
+          recipient={activeSnapshot?.capabilities?.model_enabled ? activeSnapshot.capabilities.model_consent : undefined}
+          searchRecipient={activeSnapshot?.capabilities?.search_enabled ? activeSnapshot.capabilities.search_consent : undefined}
+          synthetic={activeSnapshot?.meeting.data_scope === 'synthetic'}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) => setPermissionTarget(open ? activeMeetingId : null)}
+          initial={
+            activeSnapshot?.meeting.permissions ?? { model: false, search: false, auto_search: false }
+          }
+          onSave={async (perms) => {
+            if (!activeMeetingId || permissionTarget !== activeMeetingIdRef.current) return
+            await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/permissions`, {
+              method: 'POST',
+              body: perms,
+            })
+            notify('本场授权已保存')
+            await loadSnapshot(activeMeetingId, false)
+          }}
+        />
+      )}
 
-      <EndMeetingDialog
-        open={endDialogOpen}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={setEndDialogOpen}
-        meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
-        onConfirmEnd={async () => {
-          if (!activeMeetingId) return
-          await stopNativeCaptureAndWait(activeMeetingId)
-          await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
-            method: 'POST',
-            body: { action: 'end' },
-          })
-          notify('会议已结束并开始整理归档')
-          await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
-        }}
-      />
+      {endDialogOpen && (
+        <EndMeetingDialog
+          open={endDialogOpen}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={setEndDialogOpen}
+          meetingTitle={activeSnapshot?.meeting.title || '本场会议'}
+          onConfirmEnd={async () => {
+            if (!activeMeetingId) return
+            await stopNativeCaptureAndWait(activeMeetingId)
+            await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/controls`, {
+              method: 'POST',
+              body: { action: 'end' },
+            })
+            notify('会议已结束并开始整理归档')
+            await Promise.all([loadHome(), loadSnapshot(activeMeetingId, false)])
+          }}
+        />
+      )}
 
-      <SwitchMeetingDialog
-        open={switchPendingId !== null}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => {
-          if (!o) {
+      {switchPendingId !== null && (
+        <SwitchMeetingDialog
+          open={switchPendingId !== null}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(o) => {
+            if (!o) {
+              setSwitchPendingId(null)
+              setSwitchPendingVaultSource(null)
+            }
+          }}
+          onConfirmSwitch={async () => {
+            const targetId = switchPendingId
+            const pendingVault = switchPendingVaultSource
             setSwitchPendingId(null)
             setSwitchPendingVaultSource(null)
-          }
-        }}
-        onConfirmSwitch={async () => {
-          const targetId = switchPendingId
-          const pendingVault = switchPendingVaultSource
-          setSwitchPendingId(null)
-          setSwitchPendingVaultSource(null)
-          if (nativeState?.meetingId) {
-            await stopNativeCaptureAndWait(nativeState.meetingId)
-          }
-          if (targetId) {
-            const matchedVault = pendingVault?.meetingId === targetId ? pendingVault : null
-            navigateTo('meeting', targetId, {
-              skipSwitchCheck: true,
-              meetingTab: matchedVault?.meetingTab,
-            })
-            if (matchedVault?.segmentId) {
-              setSourceDialogState({
-                open: true,
-                meetingId: targetId,
-                segmentId: matchedVault.segmentId,
-                expectedRevision: matchedVault.expectedRevision,
+            if (nativeState?.meetingId) {
+              await stopNativeCaptureAndWait(nativeState.meetingId)
+            }
+            if (targetId) {
+              const matchedVault = pendingVault?.meetingId === targetId ? pendingVault : null
+              navigateTo('meeting', targetId, {
+                skipSwitchCheck: true,
+                meetingTab: matchedVault?.meetingTab,
               })
+              if (matchedVault?.segmentId) {
+                setSourceDialogState({
+                  open: true,
+                  meetingId: targetId,
+                  segmentId: matchedVault.segmentId,
+                  expectedRevision: matchedVault.expectedRevision,
+                })
+              }
             }
-          }
-        }}
-      />
+          }}
+        />
+      )}
 
-      <RenameMeetingDialog
-        open={renameTarget !== null}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => !o && setRenameTarget(null)}
-        meeting={renameTarget}
-        onRename={async (mid, title) => {
-          await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
-            method: 'PATCH',
-            body: { title },
-          })
-          notify('会议名称已更新')
-          await loadHome()
-          if (activeMeetingId === mid) await loadSnapshot(mid, false)
-        }}
-      />
-
-      <DeleteMeetingDialog
-        open={deleteTarget !== null}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => !o && setDeleteTarget(null)}
-        meeting={deleteTarget}
-        fetchDeletionPreview={(mid) =>
-          api(`/live/v2/meetings/${encodeURIComponent(mid)}/deletion`)
-        }
-        onDelete={async (mid, confirmation) => {
-          await stopNativeCaptureAndWait(mid)
-          try {
+      {renameTarget !== null && (
+        <RenameMeetingDialog
+          open={renameTarget !== null}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(o) => !o && setRenameTarget(null)}
+          meeting={renameTarget}
+          onRename={async (mid, title) => {
             await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
-              method: 'DELETE',
-              body: { confirmation },
+              method: 'PATCH',
+              body: { title },
             })
-          } catch (error) {
-            if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
-              const stillDeleting = error.details.deletion_state === 'deleting'
-              dropDeletedMeetingView(mid, stillDeleting ? 'deleting' : 'delete_failed')
-              setDeleteTarget((target) => target?.id === mid ? {
-                id: mid,
-                title: stillDeleting ? '会议正在删除' : '会议删除未完成',
-                state: stillDeleting ? 'deleting' : 'delete_failed',
-                created_at: target.created_at,
-              } : target)
-              void loadHome().catch(() => setHomeRefreshFailed(true))
+            notify('会议名称已更新')
+            await loadHome()
+            if (activeMeetingId === mid) await loadSnapshot(mid, false)
+          }}
+        />
+      )}
+
+      {deleteTarget !== null && (
+        <DeleteMeetingDialog
+          open={deleteTarget !== null}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(o) => !o && setDeleteTarget(null)}
+          meeting={deleteTarget}
+          fetchDeletionPreview={(mid) =>
+            api(`/live/v2/meetings/${encodeURIComponent(mid)}/deletion`)
+          }
+          onDelete={async (mid, confirmation) => {
+            await stopNativeCaptureAndWait(mid)
+            try {
+              await api(`/live/v2/meetings/${encodeURIComponent(mid)}`, {
+                method: 'DELETE',
+                body: { confirmation },
+              })
+            } catch (error) {
+              if (error instanceof ApiError && error.details.code === 'meeting_deletion_fenced') {
+                const stillDeleting = error.details.deletion_state === 'deleting'
+                dropDeletedMeetingView(mid, stillDeleting ? 'deleting' : 'delete_failed')
+                setDeleteTarget((target) => target?.id === mid ? {
+                  id: mid,
+                  title: stillDeleting ? '会议正在删除' : '会议删除未完成',
+                  state: stillDeleting ? 'deleting' : 'delete_failed',
+                  created_at: target.created_at,
+                } : target)
+                void loadHome().catch(() => setHomeRefreshFailed(true))
+              }
+              throw error
+            } finally {
+              if (nativeAvailable) {
+                postNative({ action: 'wakeSpeakerLocal' })
+              }
             }
-            throw error
-          } finally {
-            if (nativeAvailable) {
-              postNative({ action: 'wakeSpeakerLocal' })
+            dropDeletedMeetingView(mid)
+            notify('会议及本机文件已删除')
+            void loadHome().catch(() => setHomeRefreshFailed(true))
+          }}
+        />
+      )}
+
+      {meetingInfoOpen && (
+        <MeetingInfoDialog
+          open={meetingInfoOpen}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={setMeetingInfoOpen}
+          snapshot={activeSnapshot}
+          snapshotFailed={snapshotFailed}
+          detectionPending={detectionPending}
+          serverOffsetMs={serverOffsetMs}
+          nowMs={nowMs}
+          lastSyncLabel={syncStatus}
+        />
+      )}
+
+      {activityOpen && (
+        <ActivityDialog
+          open={activityOpen}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={setActivityOpen}
+          snapshot={activeSnapshot}
+        />
+      )}
+
+      {summaryRevState.open && (
+        <SummaryRevisionDialog
+          open={summaryRevState.open}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) => setSummaryRevState((s) => ({ ...s, open }))}
+          meetingId={summaryRevState.meetingId}
+          initialAnchor={summaryRevState.anchor}
+          api={api}
+          onSaved={(archivePending) => {
+            notify(archivePending ? '修订已保存，但纪要文件或索引未写入。请在会议文件中重试保存。' : '纪要修订已保存')
+            summaryReqSeqRef.current += 1
+            summaryInFlightRef.current = null
+            setSummaryError(null)
+            setSummaryCache(null)
+            if (activeMeetingId === summaryRevState.meetingId) {
+              void loadSnapshot(activeMeetingId, false)
             }
+          }}
+        />
+      )}
+
+      {sourceDialogState.open && (
+        <TranscriptSourceDialog
+          open={sourceDialogState.open}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) => setSourceDialogState((s) => ({ ...s, open }))}
+          meetingId={sourceDialogState.meetingId}
+          segmentId={sourceDialogState.segmentId}
+          expectedRevision={sourceDialogState.expectedRevision}
+          isOwner={isOwner}
+          nativeAvailable={nativeAvailable}
+          api={api}
+          onLocate={(sid) => {
+            if (sourceDialogState.meetingId !== activeMeetingIdRef.current) {
+              navigateTo('meeting', sourceDialogState.meetingId, {
+                meetingTab: 'transcript',
+                preserveScrollFocus: true,
+              })
+            } else {
+              setMeetingTab('transcript')
+            }
+            setFollowLatest(false)
+            setFocusedSegmentId(sid)
+            setFocusRequestSeq((n) => n + 1)
+          }}
+          onCorrected={() => {
+            notify('已保存原话更正')
+            if (activeMeetingId) void loadSnapshot(activeMeetingId, false)
+          }}
+        />
+      )}
+
+      {questionDialogOpen && (
+        <QuestionDialog
+          open={questionDialogOpen}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(open) =>
+            setQuestionDialogState((s) =>
+              open ? { ...s, open } : { ...s, open: false, auditPromoteContext: null },
+            )
           }
-          dropDeletedMeetingView(mid)
-          notify('会议及本机文件已删除')
-          void loadHome().catch(() => setHomeRefreshFailed(true))
-        }}
-      />
-
-      <MeetingInfoDialog
-        open={meetingInfoOpen}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={setMeetingInfoOpen}
-        snapshot={activeSnapshot}
-        snapshotFailed={snapshotFailed}
-        detectionPending={detectionPending}
-        serverOffsetMs={serverOffsetMs}
-        nowMs={nowMs}
-        lastSyncLabel={syncStatus}
-      />
-
-      <ActivityDialog
-        open={activityOpen}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={setActivityOpen}
-        snapshot={activeSnapshot}
-      />
-
-      <SummaryRevisionDialog
-        open={summaryRevState.open}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => setSummaryRevState((s) => ({ ...s, open }))}
-        meetingId={summaryRevState.meetingId}
-        initialAnchor={summaryRevState.anchor}
-        api={api}
-        onSaved={(archivePending) => {
-          notify(archivePending ? '修订已保存，但纪要文件或索引未写入。请在会议文件中重试保存。' : '纪要修订已保存')
-          summaryReqSeqRef.current += 1
-          summaryInFlightRef.current = null
-          setSummaryError(null)
-          setSummaryCache(null)
-          if (activeMeetingId === summaryRevState.meetingId) {
-            void loadSnapshot(activeMeetingId, false)
-          }
-        }}
-      />
-
-      <TranscriptSourceDialog
-        open={sourceDialogState.open}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) => setSourceDialogState((s) => ({ ...s, open }))}
-        meetingId={sourceDialogState.meetingId}
-        segmentId={sourceDialogState.segmentId}
-        expectedRevision={sourceDialogState.expectedRevision}
-        isOwner={isOwner}
-        nativeAvailable={nativeAvailable}
-        api={api}
-        onLocate={(sid) => {
-          if (sourceDialogState.meetingId !== activeMeetingIdRef.current) {
-            navigateTo('meeting', sourceDialogState.meetingId, {
-              meetingTab: 'transcript',
-              preserveScrollFocus: true,
-            })
-          } else {
-            setMeetingTab('transcript')
-          }
-          setFollowLatest(false)
-          setFocusedSegmentId(sid)
-          setFocusRequestSeq((n) => n + 1)
-        }}
-        onCorrected={() => {
-          notify('已保存原话更正')
-          if (activeMeetingId) void loadSnapshot(activeMeetingId, false)
-        }}
-      />
-
-      <QuestionDialog
-        open={
-          questionDialogState.open &&
-          (!questionDialogState.editing ||
-            canActOnQuestion(questionDialogState.meetingId || '', questionDialogState.editing)) &&
-          (!questionDialogState.auditPromoteContext ||
-            (authed &&
-              isOwner &&
-              canRequestAuditModel &&
-              Boolean(activeSnapshot?.meeting.claim_audit) &&
-              questionDialogState.meetingId === activeMeetingId &&
-              route === 'meeting'))
-        }
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(open) =>
-          setQuestionDialogState((s) =>
-            open ? { ...s, open } : { ...s, open: false, auditPromoteContext: null },
-          )
-        }
-        prefill={questionDialogState.prefill}
-        editingQuestion={questionDialogState.editing}
-        auditPromoteContext={questionDialogState.auditPromoteContext ?? null}
-        isOwner={isOwner}
-        otherConfirmedTermCount={countOtherActiveSummaryTermCorrections(
-          snapshot?.questions ?? [],
-          questionDialogState.editing?.id,
-        )}
-        hasExistingSummary={Boolean(
-          snapshot?.meeting.summary?.state === 'completed' ||
-            snapshot?.meeting.summary?.visible_hash,
-        )}
-        onSubmit={async ({ title, publicQuery, forceWeb, applyTermsToSummary }) => {
-          const mid = questionDialogState.meetingId || activeMeetingId
-          if (!mid) return
-          if (questionDialogState.auditPromoteContext) {
-            if (!canRequestAuditModel) return
-            const ctx = questionDialogState.auditPromoteContext
-            const res = await api<{
-              question: QuestionRecord
-              item: ClaimAuditItem
-              claim_audit: ClaimAuditSummary
-            }>(
-              `/live/v2/meetings/${encodeURIComponent(mid)}/claim-audit/items/${encodeURIComponent(ctx.itemId)}/promote`,
-              {
-                method: 'POST',
-                body: {
-                  expected_generation: ctx.generation,
-                  title,
-                  public_query: publicQuery,
-                  web_search_requested: forceWeb,
+          prefill={questionDialogState.prefill}
+          editingQuestion={questionDialogState.editing}
+          auditPromoteContext={questionDialogState.auditPromoteContext ?? null}
+          isOwner={isOwner}
+          otherConfirmedTermCount={countOtherActiveSummaryTermCorrections(
+            snapshot?.questions ?? [],
+            questionDialogState.editing?.id,
+          )}
+          hasExistingSummary={Boolean(
+            snapshot?.meeting.summary?.state === 'completed' ||
+              snapshot?.meeting.summary?.visible_hash,
+          )}
+          onSubmit={async ({ title, publicQuery, forceWeb, applyTermsToSummary }) => {
+            const mid = questionDialogState.meetingId || activeMeetingId
+            if (!mid) return
+            if (questionDialogState.auditPromoteContext) {
+              if (!canRequestAuditModel) return
+              const ctx = questionDialogState.auditPromoteContext
+              const res = await api<{
+                question: QuestionRecord
+                item: ClaimAuditItem
+                claim_audit: ClaimAuditSummary
+              }>(
+                `/live/v2/meetings/${encodeURIComponent(mid)}/claim-audit/items/${encodeURIComponent(ctx.itemId)}/promote`,
+                {
+                  method: 'POST',
+                  body: {
+                    expected_generation: ctx.generation,
+                    title,
+                    public_query: publicQuery,
+                    web_search_requested: forceWeb,
+                  },
                 },
-              },
-            )
-            setClaimAuditDoc((prev) =>
-              prev && prev.meeting_id === mid
-                ? {
-                    ...prev,
-                    ...res.claim_audit,
-                    generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
-                    doc_generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
-                    run_generation: res.claim_audit.generation,
-                    items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
-                  }
-                : prev,
-            )
-            notify('已转为查证问题并加入队列')
-            if (mid === activeMeetingId) await loadSnapshot(mid, false)
-            return
-          }
-          if (questionDialogState.editing) {
-            const q = questionDialogState.editing
-            const hasSummary = Boolean(
-              snapshotRef.current?.meeting.id === mid &&
-                (snapshotRef.current.meeting.summary?.state === 'completed' ||
-                  snapshotRef.current.meeting.summary?.visible_hash),
-            )
-            const current = await updateAttempt(mid, q, {
-              title,
-              public_query: publicQuery,
-              web_search_requested: forceWeb,
-              apply_terms_to_summary: applyTermsToSummary,
-            })
-            if (current) {
-              notify(
-                applyTermsToSummary
-                  ? hasSummary
-                    ? '查证问题已更新，术语更正已保存，重新生成本场纪要时将提供给模型'
-                    : '查证问题已更新，术语更正已保存，下次生成本场纪要时将提供给模型'
-                  : '查证问题已更新',
               )
+              setClaimAuditDoc((prev) =>
+                prev && prev.meeting_id === mid
+                  ? {
+                      ...prev,
+                      ...res.claim_audit,
+                      generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                      doc_generation: res.claim_audit.doc_generation ?? prev.doc_generation ?? prev.generation,
+                      run_generation: res.claim_audit.generation,
+                      items: prev.items.map((it) => (it.id === res.item.id ? res.item : it)),
+                    }
+                  : prev,
+              )
+              notify('已转为查证问题并加入队列')
+              if (mid === activeMeetingId) await loadSnapshot(mid, false)
+              return
             }
-            return
-          } else {
-            const created = await api<QuestionRecord>(
-              `/live/v2/meetings/${encodeURIComponent(mid)}/questions`,
-              {
-                method: 'POST',
-                body: {
-                  title,
-                  public_query: publicQuery,
-                  web_search_requested: forceWeb,
+            if (questionDialogState.editing) {
+              const q = questionDialogState.editing
+              const hasSummary = Boolean(
+                snapshotRef.current?.meeting.id === mid &&
+                  (snapshotRef.current.meeting.summary?.state === 'completed' ||
+                    snapshotRef.current.meeting.summary?.visible_hash),
+              )
+              const current = await updateAttempt(mid, q, {
+                title,
+                public_query: publicQuery,
+                web_search_requested: forceWeb,
+                apply_terms_to_summary: applyTermsToSummary,
+              })
+              if (current) {
+                notify(
+                  applyTermsToSummary
+                    ? hasSummary
+                      ? '查证问题已更新，术语更正已保存，重新生成本场纪要时将提供给模型'
+                      : '查证问题已更新，术语更正已保存，下次生成本场纪要时将提供给模型'
+                    : '查证问题已更新',
+                )
+              }
+              return
+            } else {
+              const created = await api<QuestionRecord>(
+                `/live/v2/meetings/${encodeURIComponent(mid)}/questions`,
+                {
+                  method: 'POST',
+                  body: {
+                    title,
+                    public_query: publicQuery,
+                    web_search_requested: forceWeb,
+                  },
                 },
-              },
-            )
-            setSelectedQuestionId(created.id)
-            notify('已提交查证问题')
-          }
-          if (mid === activeMeetingId) await loadSnapshot(mid, false)
-        }}
-      />
+              )
+              setSelectedQuestionId(created.id)
+              notify('已提交查证问题')
+            }
+            if (mid === activeMeetingId) await loadSnapshot(mid, false)
+          }}
+        />
+      )}
 
-      <SearchQueryDialog
-        open={!!publicQueryTarget && canActOnQuestion(activeMeetingId || '', publicQueryTarget)}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => !o && setPublicQueryTarget(null)}
-        question={publicQueryTarget}
-        onSubmit={async (q, publicQuery) => {
-          if (!activeMeetingId) return
-          const current = await updateAttempt(activeMeetingId, q, {
-            action: 'approve', public_query: publicQuery, web_search_requested: true,
-          })
-          if (current) notify('已提交公开检索词并开始查证')
-        }}
-      />
+      {searchQueryDialogOpen && (
+        <SearchQueryDialog
+          open={searchQueryDialogOpen}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(o) => !o && setPublicQueryTarget(null)}
+          question={publicQueryTarget}
+          onSubmit={async (q, publicQuery) => {
+            if (!activeMeetingId) return
+            const current = await updateAttempt(activeMeetingId, q, {
+              action: 'approve', public_query: publicQuery, web_search_requested: true,
+            })
+            if (current) notify('已提交公开检索词并开始查证')
+          }}
+        />
+      )}
 
-      <MemoryFeedbackDialog
-        open={memoryFeedbackTarget !== null}
-        effectiveTheme={effectiveTheme}
-        onOpenChange={(o) => !o && setMemoryFeedbackTarget(null)}
-        target={memoryFeedbackTarget}
-        api={api}
-        onSubmitted={() => notify('写法反馈已记录')}
-      />
+      {memoryFeedbackTarget !== null && (
+        <MemoryFeedbackDialog
+          open={memoryFeedbackTarget !== null}
+          effectiveTheme={effectiveTheme}
+          onOpenChange={(o) => !o && setMemoryFeedbackTarget(null)}
+          target={memoryFeedbackTarget}
+          api={api}
+          onSubmitted={() => notify('写法反馈已记录')}
+        />
+      )}
 
       {/* Positioned bottom-right with gather={false} so it never covers GlassSearch or ripples the calm workspace */}
       <GlassToaster side="bottom" align="end" gather={false} />

@@ -1,4 +1,5 @@
-import { useState } from 'react'
+import { memo, useMemo, useRef, useState } from 'react'
+import { createMenuController } from '@ui-sdk/react/menu'
 import {
   ArrowRight,
   ArrowUpDown,
@@ -16,8 +17,8 @@ import {
   GlassDropdownMenu,
   GlassDropdownMenuContent,
   GlassDropdownMenuItem,
-  GlassDropdownMenuTrigger,
 } from '../liquid-glass/glass-dropdown-menu'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { MeetingRecord } from '../../lib/types'
 import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../lib/format'
 
@@ -43,7 +44,7 @@ export interface MeetingsViewProps {
   onSaveDeletedOriginal?: (meetingId: string) => void
 }
 
-export function MeetingsView({
+export const MeetingsView = memo(function MeetingsView({
   meetings,
   deletionStatus = [],
   isOwner,
@@ -64,29 +65,88 @@ export function MeetingsView({
 }: MeetingsViewProps) {
   const [filter, setFilter] = useState<MeetingListFilter>('all')
   const [sortAsc, setSortAsc] = useState(false)
+  const [actionMenu] = useState(() => createMenuController<MeetingRecord>())
+  const [menuMeeting, setMenuMeeting] = useState<MeetingRecord | null>(null)
+  const sectionRef = useRef<HTMLElement | null>(null)
+  const listRef = useRef<HTMLDivElement | null>(null)
 
-  const activeMeeting = meetings.find((m) => m.state === 'active') ?? null
-  const activeCount = meetings.filter((m) => m.state === 'active').length
-  const endedCount = meetings.filter((m) => m.state === 'ended').length
-  const importCount = meetings.filter((m) => m.input_kind === 'audio_file').length
+  const { activeMeeting, activeCount, endedCount, importCount, indexedDesc } = useMemo(() => {
+    let active: MeetingRecord | null = null
+    let activeCnt = 0
+    let endedCnt = 0
+    let importCnt = 0
+    const indexed = new Array<{ meeting: MeetingRecord; titleLower: string; sortTs: number }>(
+      meetings.length,
+    )
+    for (let i = 0; i < meetings.length; i++) {
+      const m = meetings[i]
+      if (m.state === 'active') {
+        if (!active) active = m
+        activeCnt += 1
+      } else if (m.state === 'ended') {
+        endedCnt += 1
+      }
+      if (m.input_kind === 'audio_file') {
+        importCnt += 1
+      }
+      indexed[i] = {
+        meeting: m,
+        titleLower: m.title.toLowerCase(),
+        sortTs: m.updated_at ?? m.created_at ?? 0,
+      }
+    }
+    indexed.sort((a, b) => b.sortTs - a.sortTs)
+    return {
+      activeMeeting: active,
+      activeCount: activeCnt,
+      endedCount: endedCnt,
+      importCount: importCnt,
+      indexedDesc: indexed,
+    }
+  }, [meetings])
+
   const q = searchQuery.trim().toLowerCase()
 
-  const filtered = meetings
-    .filter((m) => {
-      if (filter === 'active') return m.state === 'active'
-      if (filter === 'ended') return m.state === 'ended'
-      if (filter === 'import') return m.input_kind === 'audio_file'
-      return true
-    })
-    .filter((m) => !q || m.title.toLowerCase().includes(q))
-    .sort((a, b) => {
-      const ta = a.updated_at ?? a.created_at ?? 0
-      const tb = b.updated_at ?? b.created_at ?? 0
-      return sortAsc ? ta - tb : tb - ta
-    })
+  const filtered = useMemo(() => {
+    const out: MeetingRecord[] = []
+    const len = indexedDesc.length
+    if (sortAsc) {
+      for (let i = len - 1; i >= 0; i--) {
+        const entry = indexedDesc[i]
+        const m = entry.meeting
+        if (filter === 'active' && m.state !== 'active') continue
+        if (filter === 'ended' && m.state !== 'ended') continue
+        if (filter === 'import' && m.input_kind !== 'audio_file') continue
+        if (q && !entry.titleLower.includes(q)) continue
+        out.push(m)
+      }
+    } else {
+      for (let i = 0; i < len; i++) {
+        const entry = indexedDesc[i]
+        const m = entry.meeting
+        if (filter === 'active' && m.state !== 'active') continue
+        if (filter === 'ended' && m.state !== 'ended') continue
+        if (filter === 'import' && m.input_kind !== 'audio_file') continue
+        if (q && !entry.titleLower.includes(q)) continue
+        out.push(m)
+      }
+    }
+    return out
+  }, [indexedDesc, filter, q, sortAsc])
+
+  const virtual = useVirtualWindow({
+    count: filtered.length,
+    estimateSize: 48,
+    scrollRef: sectionRef,
+    listRef,
+    overscan: 10,
+    threshold: 80,
+    resetKey: `${filter}:${sortAsc ? 1 : 0}:${q}`,
+  })
 
   return (
     <section
+      ref={sectionRef}
       id="library-view"
       aria-labelledby="library-title"
       className="h-full min-h-0 overflow-y-auto vera-scroll px-7 py-6 space-y-5 bg-[var(--settings-canvas)]"
@@ -201,7 +261,7 @@ export function MeetingsView({
       {/* Filters & sort */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <GlassTabs
-          key={`meetings-filter-${effectiveTheme}-${meetings.length}`}
+          key={`meetings-filter-${effectiveTheme}`}
           aria-label="按会议筛选"
           size="sm"
           value={filter}
@@ -266,8 +326,11 @@ export function MeetingsView({
             <span>最近更新</span>
             <span className="text-right">{isOwner ? '操作' : ''}</span>
           </div>
-          <div role="list" className="divide-y divide-[var(--line)]">
-            {filtered.map((m) => {
+          <div ref={listRef} role="list" data-glass-skip="" className="divide-y divide-[var(--line)]">
+            {virtual.paddingTop > 0 && (
+              <div aria-hidden="true" style={{ height: virtual.paddingTop }} />
+            )}
+            {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => {
               const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
               const isLive = m.state === 'active'
               return (
@@ -330,38 +393,61 @@ export function MeetingsView({
 
                   <div className="flex justify-end">
                     {isOwner && (
-                      <GlassDropdownMenu>
-                        <GlassDropdownMenuTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label={`更多操作：${m.title}`}
-                            className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--hover)] transition"
-                          >
-                            <MoreHorizontal className="w-4 h-4" />
-                          </button>
-                        </GlassDropdownMenuTrigger>
-                        <GlassDropdownMenuContent align="end" sideOffset={6}>
-                          <GlassDropdownMenuItem onSelect={() => onRenameMeeting(m)}>
-                            <Pencil className="w-3.5 h-3.5 mr-2" />
-                            重命名
-                          </GlassDropdownMenuItem>
-                          <GlassDropdownMenuItem
-                            onSelect={() => onDeleteMeeting(m)}
-                            className="text-[var(--danger)]"
-                          >
-                            <Trash2 className="w-3.5 h-3.5 mr-2" />
-                            删除会议…
-                          </GlassDropdownMenuItem>
-                        </GlassDropdownMenuContent>
-                      </GlassDropdownMenu>
+                      <button
+                        type="button"
+                        aria-label={`更多操作：${m.title}`}
+                        aria-haspopup="menu"
+                        aria-expanded={menuMeeting?.id === m.id}
+                        onClick={(e) => {
+                          setMenuMeeting(m)
+                          void actionMenu.open({ payload: m, anchor: e.currentTarget })
+                        }}
+                        className="w-7 h-7 rounded-lg flex items-center justify-center text-[var(--muted)] hover:text-[var(--text)] hover:bg-[var(--hover)] transition-colors cursor-pointer"
+                      >
+                        <MoreHorizontal className="w-4 h-4" />
+                      </button>
                     )}
                   </div>
                 </div>
               )
             })}
+            {virtual.paddingBottom > 0 && (
+              <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />
+            )}
           </div>
         </div>
       )}
+
+      {isOwner && (
+        <GlassDropdownMenu
+          controller={actionMenu}
+          onOpenChange={(open) => {
+            if (!open) setMenuMeeting(null)
+          }}
+        >
+          <GlassDropdownMenuContent align="end" sideOffset={6}>
+            <GlassDropdownMenuItem
+              onSelect={() => {
+                const target = actionMenu.getPayload() ?? menuMeeting
+                if (target) onRenameMeeting(target)
+              }}
+            >
+              <Pencil className="w-3.5 h-3.5 mr-2" />
+              重命名
+            </GlassDropdownMenuItem>
+            <GlassDropdownMenuItem
+              onSelect={() => {
+                const target = actionMenu.getPayload() ?? menuMeeting
+                if (target) onDeleteMeeting(target)
+              }}
+              className="text-[var(--danger)]"
+            >
+              <Trash2 className="w-3.5 h-3.5 mr-2" />
+              删除会议…
+            </GlassDropdownMenuItem>
+          </GlassDropdownMenuContent>
+        </GlassDropdownMenu>
+      )}
     </section>
   )
-}
+})

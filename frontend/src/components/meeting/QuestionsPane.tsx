@@ -1,6 +1,6 @@
 import {LocalVaultLookup} from './LocalVaultLookup'
 import type {VaultApi} from '../../lib/vaultTypes'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ChevronDown, ChevronRight, Plus } from 'lucide-react'
 import {
   buildQuestionQueueView,
@@ -116,7 +116,7 @@ function emptyQueueStatusCopy(opts: {
   }
 }
 
-export function QuestionsPane({
+export const QuestionsPane = memo(function QuestionsPane({
   vaultApi,
   questions,
   meetingId,
@@ -160,10 +160,13 @@ export function QuestionsPane({
     setDismissedAuto((prev) => (prev.search ? { ...prev, search: '' } : prev))
   }, [trimmedSearch])
 
-  const view = buildQuestionQueueView(evidenceContext, questions, filter)
-  const visibleClusters = groupPresentedQuestionClusters(
-    view.visible,
-    evidenceContext?.segments ?? [],
+  const view = useMemo(
+    () => buildQuestionQueueView(evidenceContext, questions, filter),
+    [evidenceContext, questions, filter],
+  )
+  const visibleClusters = useMemo(
+    () => groupPresentedQuestionClusters(view.visible, evidenceContext?.segments ?? []),
+    [view.visible, evidenceContext?.segments],
   )
   const manualExpanded = expandedForMeeting === meetingScopeKey
   const autoTriggers = computeAutoExpandTriggers(
@@ -381,7 +384,7 @@ export function QuestionsPane({
         </div>
       )}
 
-      <div ref={listRef} className="flex-1 min-h-0 overflow-y-auto vera-scroll p-3 space-y-2">
+      <div ref={listRef} data-glass-skip="" className="flex-1 min-h-0 overflow-y-auto vera-scroll p-3 space-y-2">
         {view.filtered.length === 0 ? (
           <div className="py-12 px-4 text-center space-y-1.5" role="status">
             <p className="text-[13px] font-medium text-[var(--text)] inline-flex items-center justify-center gap-1.5">
@@ -461,4 +464,4 @@ export function QuestionsPane({
       </div>
     </section>
   )
-}
+})

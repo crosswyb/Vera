@@ -70,7 +70,7 @@ function SheetHeader({
 }
 
 /* 1. Meeting Info Dialog */
-export function MeetingInfoDialog({
+function MeetingInfoDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -146,7 +146,11 @@ export function MeetingInfoDialog({
 }
 
 /* 2. Activity Log Dialog */
-export function ActivityDialog({
+export function MeetingInfoDialog(props: React.ComponentProps<typeof MeetingInfoDialogInner>) {
+  return props.open ? <MeetingInfoDialogInner {...props} /> : null
+}
+
+function ActivityDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -244,7 +248,11 @@ function RevisionDiff({ before, after }: { before: string; after: string }) {
 }
 
 
-export function SummaryRevisionDialog({
+export function ActivityDialog(props: React.ComponentProps<typeof ActivityDialogInner>) {
+  return props.open ? <ActivityDialogInner {...props} /> : null
+}
+
+function SummaryRevisionDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -588,7 +596,11 @@ export function SummaryRevisionDialog({
 }
 
 /* 4. Transcript Source Dialog (Relisten Audio + Locate + Edit Correction) */
-export function TranscriptSourceDialog({
+export function SummaryRevisionDialog(props: React.ComponentProps<typeof SummaryRevisionDialogInner>) {
+  return props.open ? <SummaryRevisionDialogInner {...props} /> : null
+}
+
+function TranscriptSourceDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -783,7 +795,11 @@ export function TranscriptSourceDialog({
 }
 
 /* 5. Question Add / Edit Dialog */
-export function QuestionDialog({
+export function TranscriptSourceDialog(props: React.ComponentProps<typeof TranscriptSourceDialogInner>) {
+  return props.open ? <TranscriptSourceDialogInner {...props} /> : null
+}
+
+function QuestionDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1054,7 +1070,11 @@ export function QuestionDialog({
 }
 
 /* 6. Public Search Query Dialog */
-export function SearchQueryDialog({
+export function QuestionDialog(props: React.ComponentProps<typeof QuestionDialogInner>) {
+  return props.open ? <QuestionDialogInner {...props} /> : null
+}
+
+function SearchQueryDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1151,7 +1171,11 @@ export function SearchQueryDialog({
 }
 
 /* 7. Memory Feedback Dialog */
-export function MemoryFeedbackDialog({
+export function SearchQueryDialog(props: React.ComponentProps<typeof SearchQueryDialogInner>) {
+  return props.open ? <SearchQueryDialogInner {...props} /> : null
+}
+
+function MemoryFeedbackDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1297,4 +1321,8 @@ export function MemoryFeedbackDialog({
       </GlassDialogContent>
     </GlassDialog>
   )
+}
+
+export function MemoryFeedbackDialog(props: React.ComponentProps<typeof MemoryFeedbackDialogInner>) {
+  return props.open ? <MemoryFeedbackDialogInner {...props} /> : null
 }

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { memo, useMemo, type ReactNode } from 'react'
 import {
   AudioWaveform,
   BookOpen,
@@ -77,7 +77,7 @@ function NavRow({ id, active = false, collapsed, icon, label, trailing, onClick,
   )
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   collapsed,
   onToggleCollapsed,
   route,
@@ -93,25 +93,43 @@ export function Sidebar({
   onOpenNewMeeting,
   onOpenImportAudio,
 }: SidebarProps) {
-  const activeMeetings = meetings.filter((m) => m.state === 'active')
-  const liveMeeting =
-    activeMeetings.find((m) => m.id === nativeState?.meetingId) ?? activeMeetings[0] ?? null
+  const { liveMeeting, bgMeeting, fallbackRecent } = useMemo(() => {
+    const byId = new Map<string, MeetingRecord>()
+    let firstActive: MeetingRecord | null = null
+    let boundActive: MeetingRecord | null = null
+    const nativeMid = nativeState?.meetingId
+    for (let i = 0; i < meetings.length; i++) {
+      const m = meetings[i]
+      byId.set(m.id, m)
+      if (m.state === 'active') {
+        if (!firstActive) firstActive = m
+        if (nativeMid && m.id === nativeMid) boundActive = m
+      }
+    }
+    const live = boundActive ?? firstActive
+    const bgMid = nativeState?.backgroundRecording?.meetingId
+    const bg = bgMid ? byId.get(bgMid) ?? null : null
+
+    const recent: MeetingRecord[] = []
+    for (let i = 0; i < recentIds.length && recent.length < 4; i++) {
+      const m = byId.get(recentIds[i])
+      if (m && m.id !== live?.id) recent.push(m)
+    }
+    if (recent.length === 0) {
+      for (let i = 0; i < meetings.length && recent.length < 4; i++) {
+        const m = meetings[i]
+        if (m.id !== live?.id) recent.push(m)
+      }
+    }
+    return { liveMeeting: live, bgMeeting: bg, fallbackRecent: recent }
+  }, [meetings, recentIds, nativeState?.meetingId, nativeState?.backgroundRecording?.meetingId])
+
   const bgRec = nativeState?.backgroundRecording
-  const bgMeeting = bgRec?.meetingId ? meetings.find((m) => m.id === bgRec.meetingId) : null
   const showSeparateBgBanner = Boolean(
     bgRec &&
       !(route === 'meeting' && bgRec.meetingId === activeMeetingId) &&
       bgRec.meetingId !== liveMeeting?.id,
   )
-
-  const recentMeetings = recentIds
-    .map((id) => meetings.find((m) => m.id === id))
-    .filter((m): m is MeetingRecord => Boolean(m && m.id !== liveMeeting?.id))
-    .slice(0, 4)
-
-  const fallbackRecent = recentMeetings.length
-    ? recentMeetings
-    : meetings.filter((m) => m.id !== liveMeeting?.id).slice(0, 4)
 
   const liveDuration = liveMeeting ? meetingDurationInfo(liveMeeting, serverOffsetMs, nowMs) : null
   const isLiveSelected = Boolean(liveMeeting && route === 'meeting' && activeMeetingId === liveMeeting.id)
@@ -392,4 +410,4 @@ export function Sidebar({
       </nav>
     </aside>
   )
-}
+})

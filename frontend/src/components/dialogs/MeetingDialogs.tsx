@@ -152,7 +152,7 @@ function SearchDestination({ recipient }: { recipient?: ModelConsent }) {
 import {liveMinutes,type NewSpeakerMode} from '../meeting/speakerLiveConsent'
 
 /* 1. Start Meeting Dialog */
-export function StartMeetingDialog({
+function StartMeetingDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -430,7 +430,11 @@ export function StartMeetingDialog({
 }
 
 /* 2. Import Audio Dialog (supports both fresh import & in-place retranscription) */
-export function ImportAudioDialog({
+export function StartMeetingDialog(props: React.ComponentProps<typeof StartMeetingDialogInner>) {
+  return props.open ? <StartMeetingDialogInner {...props} /> : null
+}
+
+function ImportAudioDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -748,7 +752,11 @@ export function ImportAudioDialog({
 }
 
 /* 3. Speech Consent Dialog */
-export function SpeechConsentDialog({
+export function ImportAudioDialog(props: React.ComponentProps<typeof ImportAudioDialogInner>) {
+  return props.open ? <ImportAudioDialogInner {...props} /> : null
+}
+
+function SpeechConsentDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -850,7 +858,11 @@ export function SpeechConsentDialog({
 }
 
 /* 4. Permissions Dialog */
-export function PermissionsDialog({
+export function SpeechConsentDialog(props: React.ComponentProps<typeof SpeechConsentDialogInner>) {
+  return props.open ? <SpeechConsentDialogInner {...props} /> : null
+}
+
+function PermissionsDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -987,7 +999,11 @@ export function PermissionsDialog({
 }
 
 /* 5. End Meeting Dialog (with Liquid Glass Slide-to-Confirm) */
-export function EndMeetingDialog({
+export function PermissionsDialog(props: React.ComponentProps<typeof PermissionsDialogInner>) {
+  return props.open ? <PermissionsDialogInner {...props} /> : null
+}
+
+function EndMeetingDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1073,7 +1089,11 @@ export function EndMeetingDialog({
 }
 
 /* 6. Switch Meeting Dialog */
-export function SwitchMeetingDialog({
+export function EndMeetingDialog(props: React.ComponentProps<typeof EndMeetingDialogInner>) {
+  return props.open ? <EndMeetingDialogInner {...props} /> : null
+}
+
+function SwitchMeetingDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1137,7 +1157,11 @@ export function SwitchMeetingDialog({
 }
 
 /* 7. Rename Meeting Dialog */
-export function RenameMeetingDialog({
+export function SwitchMeetingDialog(props: React.ComponentProps<typeof SwitchMeetingDialogInner>) {
+  return props.open ? <SwitchMeetingDialogInner {...props} /> : null
+}
+
+function RenameMeetingDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1227,7 +1251,11 @@ export function RenameMeetingDialog({
 }
 
 /* 8. Delete Meeting Dialog */
-export function DeleteMeetingDialog({
+export function RenameMeetingDialog(props: React.ComponentProps<typeof RenameMeetingDialogInner>) {
+  return props.open ? <RenameMeetingDialogInner {...props} /> : null
+}
+
+function DeleteMeetingDialogInner({
   open,
   effectiveTheme = 'light',
   onOpenChange,
@@ -1357,4 +1385,8 @@ export function DeleteMeetingDialog({
       </GlassDialogContent>
     </GlassDialog>
   )
+}
+
+export function DeleteMeetingDialog(props: React.ComponentProps<typeof DeleteMeetingDialogInner>) {
+  return props.open ? <DeleteMeetingDialogInner {...props} /> : null
 }
