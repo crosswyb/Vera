@@ -458,6 +458,62 @@ final class Qwen3ASRAudioEncoderLayer: Module {
     }
 }
 
+/// Fast `im2col + Steel GEMM` path for `3x3 stride 2 pad 1 dilation 1 groups 1` Conv2d.
+/// Uses a zero-copy reshaped transpose view of `conv.weight` (`[Cout, 3, 3, Cin]` -> `[9 * Cin, Cout]`)
+/// so persistent VRAM overhead is 0 bytes and dynamic weight reloads stay coherent automatically.
+/// Safely falls back to standard `Conv2d` whenever kernel/stride/padding/dilation/groups or
+/// spatial dimensions do not match the fast path.
+func conv2d3x3Stride2Pad1Im2Col(_ x: MLXArray, conv: Conv2d) -> MLXArray {
+    let w = conv.weight
+    guard x.ndim == 4,
+          w.ndim == 4,
+          w.dim(1) == 3,
+          w.dim(2) == 3,
+          conv.stride == (2, 2),
+          conv.padding == (1, 1),
+          conv.dilation == (1, 1),
+          conv.groups == 1 else {
+        return conv(x)
+    }
+    let b = x.dim(0)
+    let h = x.dim(1)
+    let width = x.dim(2)
+    let cIn = x.dim(3)
+    let cOut = w.dim(0)
+    guard b > 0, h > 0, width > 0, cIn > 0, cOut > 0, w.dim(3) == cIn else {
+        return conv(x)
+    }
+
+    let outH = (h + 1) / 2
+    let outW = (width + 1) / 2
+    let xp = MLX.padded(
+        x,
+        widths: [IntOrPair((0, 0)), IntOrPair((1, 1)), IntOrPair((1, 1)), IntOrPair((0, 0))]
+    )
+
+    var taps: [MLXArray] = []
+    taps.reserveCapacity(9)
+    for kh in 0..<3 {
+        let hEnd = kh + (outH - 1) * 2 + 1
+        let hSlice: MLXArrayIndex = .stride(from: kh, to: hEnd, by: 2)
+        for kw in 0..<3 {
+            let wEnd = kw + (outW - 1) * 2 + 1
+            let wSlice: MLXArrayIndex = .stride(from: kw, to: wEnd, by: 2)
+            taps.append(xp[0..., hSlice, wSlice, 0...])
+        }
+    }
+
+    let cols = MLX.concatenated(taps, axis: -1).reshaped(b * outH * outW, 9 * cIn)
+    let weightT = w.reshaped(cOut, 9 * cIn).transposed(1, 0)
+    let out2D: MLXArray
+    if let bias = conv.bias {
+        out2D = MLX.addMM(bias, cols, weightT)
+    } else {
+        out2D = MLX.matmul(cols, weightT)
+    }
+    return out2D.reshaped(b, outH, outW, cOut)
+}
+
 final class Qwen3ASRAudioEncoder: Module {
     let nWindow: Int
     let nWindowInfer: Int
@@ -548,7 +604,10 @@ final class Qwen3ASRAudioEncoder: Module {
         let featureLensAfterCnn = chunkLengths.map(featureLengthAfterConvStem)
         let chunkPeLen = featureLengthAfterConvStem(chunkSize)
         let cachedChunkPE = positionalEmbedding(chunkPeLen, dtype: targetDType).expandedDimensions(axis: 0)
-        let convBatchSize = 128
+        // Keep conv2d2/conv2d3 im2col working set comfortably inside the 256 MB Metal
+        // buffer pool (Memory.cacheLimit) and Apple Silicon SLC; 10 evenly tiles 30s (30 chunks)
+        // and 4x30s (120 chunks) while keeping 9s live utterances in a single batch.
+        let convBatchSize = 10
         var hiddenList: [MLXArray] = []
         hiddenList.reserveCapacity(paddedChunks.count)
         var chunkIdx = 0
@@ -559,8 +618,8 @@ final class Qwen3ASRAudioEncoder: Module {
             let batchLen = slice.count
             var x = MLX.stacked(slice, axis: 0).expandedDimensions(axis: -1)
             x = gelu(conv2d1(x))
-            x = gelu(conv2d2(x))
-            x = gelu(conv2d3(x))
+            x = gelu(conv2d3x3Stride2Pad1Im2Col(x, conv: conv2d2))
+            x = gelu(conv2d3x3Stride2Pad1Im2Col(x, conv: conv2d3))
             let f = x.dim(1), t = x.dim(2), c = x.dim(3)
             x = convOut(x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f))
             let pe = x.dim(1) == chunkPeLen
