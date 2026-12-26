@@ -1,6 +1,7 @@
 """Persist the default destination and bind each meeting to its own stable root."""
 
 import hashlib
+import json
 import os
 import tempfile
 import threading
@@ -8,7 +9,7 @@ from pathlib import Path
 
 from live.artifact_writer import ArtifactWriter
 from live.obsidian_files import canonical_dir_path, path_is_within, paths_overlap
-from live.store import LiveError, require
+from live.store import LiveError, WB_MEETING_NO_OUTPUT_ROOT_WHERE, require
 
 
 class MeetingStorage:
@@ -16,7 +17,7 @@ class MeetingStorage:
         initial = str(Path(root).expanduser().resolve())
         with self.store.transaction() as db:
             rows = self.store._all(db, "wb_storage")
-            first_install = not rows and not self.store._all(db, "wb_meeting")
+            first_install = not rows and db.execute("SELECT 1 FROM records WHERE kind='wb_meeting' LIMIT 1").fetchone() is None
             if not rows:
                 settings = {"output_root": initial, "default_output_root": initial}
                 self.store._put(db, "wb_storage", "default", settings)
@@ -24,10 +25,13 @@ class MeetingStorage:
                 settings = self.store._get(db, "wb_storage", "default")
             # Bind legacy meetings before any setting can change. Reopening with
             # a different CLI default must not relocate previously saved files.
-            for meeting in self.store._all(db, "wb_meeting"):
+            for (mid, raw) in db.execute(
+                f"SELECT id, data FROM records INDEXED BY idx_wb_m_no_output_root WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}"
+            ):
+                meeting = json.loads(raw)
                 if not meeting.get("output_root"):
                     meeting["output_root"] = settings["default_output_root"]
-                    self.store._put(db, "wb_meeting", meeting["id"], meeting)
+                    self.store._put(db, "wb_meeting", mid, meeting)
         self._writer_lock = threading.Lock()
         registry = self.store.path.with_name(self.store.path.name + ".temporary.sqlite3")
         self.writer = ArtifactWriter(settings["default_output_root"], registry_path=registry, create_root=first_install)

@@ -186,6 +186,19 @@ export function SpeakerLocalBar({
     () => tentativeGroups.reduce((sum, g) => sum + (g.tentative_count ?? 0), 0),
     [tentativeGroups],
   )
+  const { hasOverlap, totalConfirmedCount } = useMemo(() => {
+    const segMap = view?.segments
+    if (!segMap) return { hasOverlap: false, totalConfirmedCount: 0 }
+    let overlap = false
+    let confirmed = 0
+    for (const key in segMap) {
+      if (!Object.hasOwn(segMap, key)) continue
+      const state = segMap[key]?.state
+      if (state === 'overlap') overlap = true
+      else if (state === 'confirmed') confirmed += 1
+    }
+    return { hasOverlap: overlap, totalConfirmedCount: confirmed }
+  }, [view?.segments])
   const exportPromptAllowed =
     Boolean(view?.feature_enabled && view?.enabled && onApplyLabel) && totalTentativeCount > 0
 
@@ -256,8 +269,6 @@ export function SpeakerLocalBar({
   const analysisState = view.analysis?.state ?? 'idle'
   const isAnalyzing = analysisState === 'queued' || analysisState === 'running'
   const changed = originalGroup && selectedGroup && groupChanged(originalGroup, selectedGroup)
-  const hasOverlap = Object.values(view.segments).some((s) => s.state === 'overlap')
-  const totalConfirmedCount = Object.values(view.segments).filter((s) => s.state === 'confirmed').length
   const hasConfirmed =
     sortedGroups.some((g) => g.confirmed || (g.confirmed_count ?? 0) > 0) ||
     totalConfirmedCount > 0

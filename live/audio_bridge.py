@@ -72,9 +72,9 @@ def run(endpoint, token, meeting, helper, sources, seconds=0, process_id=None):
     try:
         with requests.Session() as session:
             session.trust_env = False
-            initial = session.get(endpoint + f"/live/v2/meetings/{meeting}/snapshot", headers=headers, timeout=(1, 3))
+            initial = session.get(endpoint + f"/internal/live/v2/meetings/{meeting}/capture-state", headers=headers, timeout=(1, 3))
             initial.raise_for_status()
-            if initial.json()["meeting"]["state"] != "active":
+            if initial.json()["state"] != "active":
                 raise ValueError("meeting must be active")
             command = {"meeting_id": meeting, "sources": sources, "locale": "zh-CN"}
             if process_id:
@@ -88,9 +88,9 @@ def run(endpoint, token, meeting, helper, sources, seconds=0, process_id=None):
                 if stopping and (process.poll() is not None or time.monotonic() >= stop_deadline):
                     break
                 if not stopping and time.monotonic() >= next_health:
-                    health = session.get(endpoint + f"/live/v2/meetings/{meeting}/snapshot", headers=headers, timeout=(1, 2))
+                    health = session.get(endpoint + f"/internal/live/v2/meetings/{meeting}/capture-state", headers=headers, timeout=(1, 2))
                     health.raise_for_status()
-                    if health.json()["meeting"]["state"] != "active":
+                    if health.json()["state"] != "active":
                         stopped.set()
                     next_health = time.monotonic() + 1
                 try:

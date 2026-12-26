@@ -1,6 +1,6 @@
 import {LocalVaultLookup} from '../meeting/LocalVaultLookup'
 import {useSpeakerLease,validStamp} from '../../lib/speakerViewLease'
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import React, { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   ChevronDown,
   MessageSquarePlus,
@@ -12,6 +12,7 @@ import {
 } from 'lucide-react'
 import { RangeSlider } from '../liquid-glass/controls/RangeSlider'
 import { MarkdownView } from '../common/MarkdownView'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type {
   AskCitation,
   AskCoverageMeeting,
@@ -107,6 +108,328 @@ export interface VeraChatViewProps {
   onOpenManualQuestion?: (meetingId: string, prefill: string) => void
 }
 
+interface VeraChatComposerHandle {
+  getDraft: () => string
+  setDraft: (value: string) => void
+}
+
+interface VeraChatComposerProps {
+  busy: boolean
+  statusMsg: string
+  statusIsError: boolean
+  meetings: MeetingRecord[]
+  scopeMeetingId: string
+  scopeMeeting: MeetingRecord | null
+  models: AskModelProfile[]
+  selectedModelId: string
+  selectedEffort: string
+  onSelectScope: (meetingId: string) => void
+  onSelectModel: (modelId: string) => void
+  onSelectEffort: (effort: string) => void
+  onSubmitQuestion: (question: string) => Promise<void>
+  onOpenManualQuestion?: (meetingId: string, prefill: string) => void
+}
+
+const VeraChatComposer = React.memo(
+  forwardRef<VeraChatComposerHandle, VeraChatComposerProps>(function VeraChatComposer(
+    {
+      busy,
+      statusMsg,
+      statusIsError,
+      meetings,
+      scopeMeetingId,
+      scopeMeeting,
+      models,
+      selectedModelId,
+      selectedEffort,
+      onSelectScope,
+      onSelectModel,
+      onSelectEffort,
+      onSubmitQuestion,
+      onOpenManualQuestion,
+    },
+    ref,
+  ) {
+    const [draft, setDraft] = useState('')
+    const [scopeOpen, setScopeOpen] = useState(false)
+    const [scopeSearch, setScopeSearch] = useState('')
+    const [modelPickerOpen, setModelPickerOpen] = useState(false)
+    const draftRef = useRef(draft)
+    draftRef.current = draft
+    const scopePopoverRef = useRef<HTMLDivElement | null>(null)
+    const modelPopoverRef = useRef<HTMLDivElement | null>(null)
+    const scopeListRef = useRef<HTMLDivElement | null>(null)
+
+    useImperativeHandle(
+      ref,
+      () => ({
+        getDraft: () => draftRef.current,
+        setDraft: (value: string) => setDraft(value),
+      }),
+      [],
+    )
+
+    useEffect(() => {
+      if (!scopeOpen && !modelPickerOpen) return
+      const handleMouseDown = (event: MouseEvent) => {
+        const target = event.target as Node | null
+        if (scopeOpen && scopePopoverRef.current && target && !scopePopoverRef.current.contains(target)) {
+          setScopeOpen(false)
+        }
+        if (modelPickerOpen && modelPopoverRef.current && target && !modelPopoverRef.current.contains(target)) {
+          setModelPickerOpen(false)
+        }
+      }
+      const handleKeyDown = (event: KeyboardEvent) => {
+        if (event.key === 'Escape') {
+          setScopeOpen(false)
+          setModelPickerOpen(false)
+        }
+      }
+      document.addEventListener('mousedown', handleMouseDown)
+      document.addEventListener('keydown', handleKeyDown)
+      return () => {
+        document.removeEventListener('mousedown', handleMouseDown)
+        document.removeEventListener('keydown', handleKeyDown)
+      }
+    }, [scopeOpen, modelPickerOpen])
+
+    const filteredScopeMeetings = useMemo(() => {
+      if (!scopeOpen) return []
+      const q = scopeSearch.trim().toLowerCase()
+      if (!q) return meetings
+      return meetings.filter((m) => m.title.toLowerCase().includes(q))
+    }, [scopeOpen, meetings, scopeSearch])
+
+    const scopeVirtual = useVirtualWindow({
+      count: filteredScopeMeetings.length,
+      estimateSize: 32,
+      scrollRef: scopeListRef,
+      overscan: 8,
+      threshold: 80,
+      resetKey: `${scopeOpen ? 1 : 0}:${scopeSearch}`,
+    })
+
+    const activeModel = useMemo(
+      () => models.find((m) => m.id === selectedModelId) ?? null,
+      [models, selectedModelId],
+    )
+    const efforts = activeModel?.efforts ?? []
+    const effortIndex = Math.max(0, efforts.indexOf(selectedEffort))
+
+    const handleSubmit = async (e?: React.FormEvent) => {
+      e?.preventDefault()
+      const question = draft.trim()
+      if (!question || busy) return
+      setDraft('')
+      await onSubmitQuestion(question)
+    }
+
+    return (
+      <form
+        id="ask-form"
+        onSubmit={handleSubmit}
+        className="px-6 py-4 border-t border-[var(--line)] bg-[var(--surface)] shrink-0"
+      >
+        <div className="max-w-[780px] mx-auto space-y-2.5">
+          {statusMsg && (
+            <p
+              role="status"
+              className={`text-[12.5px] ${statusIsError ? 'text-[var(--danger)]' : 'text-[var(--muted)]'}`}
+            >
+              {statusMsg}
+            </p>
+          )}
+          <textarea
+            id="ask-input"
+            aria-label="向 Vera 提问"
+            rows={2}
+            maxLength={1000}
+            value={draft}
+            disabled={busy}
+            placeholder="输入问题…（Enter 发送，Shift+Enter 换行）"
+            onChange={(e) => setDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                e.preventDefault()
+                void handleSubmit()
+              }
+            }}
+            className="mac-textarea resize-none"
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2 relative">
+            <div className="flex items-center gap-2">
+              {/* Scope picker */}
+              <div ref={scopePopoverRef} className="relative">
+                <button
+                  id="ask-scope-button"
+                  type="button"
+                  aria-expanded={scopeOpen}
+                  onClick={() => {
+                    setScopeOpen((v) => !v)
+                    setModelPickerOpen(false)
+                  }}
+                  className="mac-btn-secondary !h-[32px] !px-3 text-[12.5px]"
+                >
+                  <span className="max-w-[180px] truncate">
+                    {scopeMeeting ? scopeMeeting.title : '全部会议'}
+                  </span>
+                  <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)]" />
+                </button>
+                {scopeOpen && (
+                  <div className="absolute left-0 bottom-10 w-[280px] rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_16px_40px_rgba(15,23,42,0.18)] p-2.5 space-y-2 z-40">
+                    <input
+                      type="search"
+                      aria-label="搜索会议名称"
+                      value={scopeSearch}
+                      onChange={(e) => setScopeSearch(e.target.value)}
+                      placeholder="搜索会议名称…"
+                      className="vera-field !py-1.5 text-[12.5px]"
+                    />
+                    <div
+                      ref={scopeListRef}
+                      data-glass-skip=""
+                      className="max-h-52 overflow-y-auto vera-scroll space-y-0.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectScope('')
+                          setScopeOpen(false)
+                        }}
+                        className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
+                          !scopeMeetingId
+                            ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                            : 'hover:bg-[var(--hover)]'
+                        }`}
+                      >
+                        全部会议
+                      </button>
+                      {scopeVirtual.paddingTop > 0 && (
+                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingTop }} />
+                      )}
+                      {filteredScopeMeetings
+                        .slice(scopeVirtual.startIndex, scopeVirtual.endIndex)
+                        .map((m) => (
+                          <button
+                            key={m.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectScope(m.id)
+                              setScopeOpen(false)
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
+                              scopeMeetingId === m.id
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                                : 'hover:bg-[var(--hover)]'
+                            }`}
+                          >
+                            {m.title}
+                          </button>
+                        ))}
+                      {scopeVirtual.paddingBottom > 0 && (
+                        <div aria-hidden="true" style={{ height: scopeVirtual.paddingBottom }} />
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Model & reasoning effort picker */}
+              <div ref={modelPopoverRef} className="relative">
+                <button
+                  id="ask-model-button"
+                  type="button"
+                  aria-expanded={modelPickerOpen}
+                  onClick={() => {
+                    setModelPickerOpen((v) => !v)
+                    setScopeOpen(false)
+                  }}
+                  className="mac-btn-secondary !h-[32px] !px-3 text-[12.5px]"
+                >
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--muted)]" />
+                  <span>
+                    {activeModel ? activeModel.name : '默认模型'}
+                    {selectedEffort ? ` · ${selectedEffort}` : ''}
+                  </span>
+                </button>
+                {modelPickerOpen && (
+                  <div className="absolute left-0 bottom-10 w-[290px] rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_16px_40px_rgba(15,23,42,0.18)] p-3.5 space-y-3 z-40">
+                    <div className="space-y-1">
+                      <div className="text-[11.5px] font-medium text-[var(--muted)]">选择模型</div>
+                      {models.length === 0 ? (
+                        <p className="text-[12px] text-[var(--muted)]">暂无可用模型配置</p>
+                      ) : (
+                        models.map((prof) => (
+                          <button
+                            key={prof.id}
+                            type="button"
+                            onClick={() => {
+                              onSelectModel(prof.id)
+                              if (!prof.efforts || prof.efforts.length <= 1) {
+                                setModelPickerOpen(false)
+                              }
+                            }}
+                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
+                              prof.id === selectedModelId
+                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                                : 'hover:bg-[var(--hover)]'
+                            }`}
+                          >
+                            {prof.name}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                    {efforts.length > 1 && (
+                      <div className="space-y-1.5 pt-2 border-t border-[var(--line)]">
+                        <div className="flex items-center justify-between text-[12px]">
+                          <span className="text-[var(--muted)]">推理强度</span>
+                          <span className="font-medium text-[var(--text)]">{selectedEffort}</span>
+                        </div>
+                        <div className="rounded-xl bg-[var(--panel)] px-3 py-2">
+                          <RangeSlider
+                            min={0}
+                            max={efforts.length - 1}
+                            step={1}
+                            value={effortIndex}
+                            restFrost={0.35}
+                            label="推理强度"
+                            onChange={(v) => onSelectEffort(efforts[Math.round(v)] || '')}
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {scopeMeetingId && onOpenManualQuestion && (
+                <button
+                  type="button"
+                  onClick={() => onOpenManualQuestion(scopeMeetingId, draft.trim())}
+                  className="text-[12px] text-[var(--accent-ink)] hover:underline px-1.5"
+                >
+                  转为本场查证问题
+                </button>
+              )}
+            </div>
+
+            <button
+              type="submit"
+              disabled={busy || !draft.trim()}
+              className="mac-btn-primary"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{busy ? '正在整理…' : '发送'}</span>
+            </button>
+          </div>
+        </div>
+      </form>
+    )
+  }),
+)
+
 export function VeraChatView({
   allowLocalVault,
   api,
@@ -129,16 +452,13 @@ export function VeraChatView({
   const [sessionOriginMeetingId, setSessionOriginMeetingId] = useState<string | null>(initialScope || null)
   const [turns, setTurns] = useState<AskTurn[]>([])
   const [scopeMeetingId, setScopeMeetingId] = useState<string>(initialScope)
-  const [scopeOpen, setScopeOpen] = useState(false)
-  const [scopeSearch, setScopeSearch] = useState('')
 
   const [models, setModels] = useState<AskModelProfile[]>([])
   const [selectedModelId, setSelectedModelId] = useState<string>('')
   const [selectedEffort, setSelectedEffort] = useState<string>('')
-  const [modelPickerOpen, setModelPickerOpen] = useState(false)
 
   const [vaultTurn,setVaultTurn]=useState(0)
-  const [draft, setDraft] = useState('')
+  const composerRef = useRef<VeraChatComposerHandle | null>(null)
   const [pendingQuestion, setPendingQuestion] = useState<string | null>(null)
   const [recoveredAnswer, setRecoveredAnswer] = useState<(AskPendingAnswer & { sessionId: string }) | null>(null)
   const [busy, setBusy] = useState(false)
@@ -165,8 +485,6 @@ export function VeraChatView({
   const [statusMsg, setStatusMsg] = useState('')
   const [statusIsError, setStatusIsError] = useState(false)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
-  const scopePopoverRef = useRef<HTMLDivElement | null>(null)
-  const modelPopoverRef = useRef<HTMLDivElement | null>(null)
   const apiRef = useRef(api)
   apiRef.current = api
   const mountedRef = useRef(true)
@@ -368,31 +686,6 @@ export function VeraChatView({
   }, [])
 
   useEffect(() => {
-    if (!scopeOpen && !modelPickerOpen) return
-    const handleMouseDown = (event: MouseEvent) => {
-      const target = event.target as Node | null
-      if (scopeOpen && scopePopoverRef.current && target && !scopePopoverRef.current.contains(target)) {
-        setScopeOpen(false)
-      }
-      if (modelPickerOpen && modelPopoverRef.current && target && !modelPopoverRef.current.contains(target)) {
-        setModelPickerOpen(false)
-      }
-    }
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setScopeOpen(false)
-        setModelPickerOpen(false)
-      }
-    }
-    document.addEventListener('mousedown', handleMouseDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('mousedown', handleMouseDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [scopeOpen, modelPickerOpen])
-
-  useEffect(() => {
     const profile = models.find((m) => m.id === selectedModelId)
     if (profile?.efforts?.length) {
       const validDefault =
@@ -502,7 +795,7 @@ export function VeraChatView({
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
       setVaultTurn(n=>n+1)
       setPendingQuestion(opts.questionText)
-      setDraft('')
+      composerRef.current?.setDraft('')
     }
     const scopeEpoch=privacyEpoch.current
     try {
@@ -567,7 +860,9 @@ export function VeraChatView({
       }
     } catch (err) {
       if (mountedRef.current && requestSeqRef.current === seq) {
-        if (opts.questionText && scopeEpoch===privacyEpoch.current && !document.hidden) setDraft(opts.questionText)
+        if (opts.questionText && scopeEpoch===privacyEpoch.current && !document.hidden) {
+          composerRef.current?.setDraft(opts.questionText)
+        }
         if (opts.followupTurnId && !extra.cancel) {
           // Backend transitions choose/approve out of interactive state before failing; drop stale card.
           setTurns((prev) => prev.filter((t) => t.turn_id !== opts.followupTurnId))
@@ -582,21 +877,16 @@ export function VeraChatView({
     }
   }
 
-  const handleSubmit = async (e?: React.FormEvent) => {
-    e?.preventDefault()
-    const question = draft.trim()
-    if (!question || busy) return
-    await sendAskPayload({ question }, { isFollowupAction: false, questionText: question })
-  }
+  const sendAskPayloadRef = useRef(sendAskPayload)
+  sendAskPayloadRef.current = sendAskPayload
 
-  const activeModel = models.find((m) => m.id === selectedModelId) ?? null
-  const efforts = activeModel?.efforts ?? []
-  const effortIndex = Math.max(0, efforts.indexOf(selectedEffort))
-  const scopeMeeting = meetings.find((m) => m.id === scopeMeetingId) ?? null
-  const filteredScopeMeetings = meetings.filter(
-    (m) =>
-      !scopeSearch.trim() ||
-      m.title.toLowerCase().includes(scopeSearch.trim().toLowerCase()),
+  const handleSubmitQuestion = useCallback(async (question: string) => {
+    await sendAskPayloadRef.current({ question }, { isFollowupAction: false, questionText: question })
+  }, [])
+
+  const scopeMeeting = useMemo(
+    () => meetings.find((m) => m.id === scopeMeetingId) ?? null,
+    [meetings, scopeMeetingId],
   )
 
   const canLocateCitation = (cit: AskCitation): boolean => {
@@ -724,11 +1014,12 @@ export function VeraChatView({
             )}
           </div>
         </header>
-        {allowLocalVault&&<LocalVaultLookup key={(currentSessionId??"new")+":"+scopeMeetingId+":"+vaultTurn} api={api} purpose="ask" meetingId={scopeMeetingId||undefined} initialQuery={draft}/>}
+        {allowLocalVault&&<LocalVaultLookup key={(currentSessionId??"new")+":"+scopeMeetingId+":"+vaultTurn} api={api} purpose="ask" meetingId={scopeMeetingId||undefined} getInitialQuery={()=>composerRef.current?.getDraft()??''}/>}
 
         {/* Conversation stream */}
         <div
           id="ask-chat"
+          data-glass-skip=""
           role="region"
           aria-label="当前会话"
           className="flex-1 min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-5"
@@ -1072,195 +1363,24 @@ export function VeraChatView({
           <div ref={chatEndRef} />
         </div>
 
-        {/* Composer */}
-        <form
-          id="ask-form"
-          onSubmit={handleSubmit}
-          className="px-6 py-4 border-t border-[var(--line)] bg-[var(--surface)] shrink-0"
-        >
-          <div className="max-w-[780px] mx-auto space-y-2.5">
-            {statusMsg && (
-              <p
-                role="status"
-                className={`text-[12.5px] ${statusIsError ? 'text-[var(--danger)]' : 'text-[var(--muted)]'}`}
-              >
-                {statusMsg}
-              </p>
-            )}
-            <textarea
-              id="ask-input"
-              aria-label="向 Vera 提问"
-              rows={2}
-              maxLength={1000}
-              value={draft}
-              disabled={busy}
-              placeholder="输入问题…（Enter 发送，Shift+Enter 换行）"
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                  e.preventDefault()
-                  void handleSubmit()
-                }
-              }}
-              className="mac-textarea resize-none"
-            />
-            <div className="flex flex-wrap items-center justify-between gap-2 relative">
-              <div className="flex items-center gap-2">
-                {/* Scope picker */}
-                <div ref={scopePopoverRef} className="relative">
-                  <button
-                    id="ask-scope-button"
-                    type="button"
-                    aria-expanded={scopeOpen}
-                    onClick={() => {
-                      setScopeOpen((v) => !v)
-                      setModelPickerOpen(false)
-                    }}
-                    className="mac-btn-secondary !h-[32px] !px-3 text-[12.5px]"
-                  >
-                    <span className="max-w-[180px] truncate">
-                      {scopeMeeting ? scopeMeeting.title : '全部会议'}
-                    </span>
-                    <ChevronDown className="w-3.5 h-3.5 text-[var(--muted)]" />
-                  </button>
-                  {scopeOpen && (
-                    <div className="absolute left-0 bottom-10 w-[280px] rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_16px_40px_rgba(15,23,42,0.18)] p-2.5 space-y-2 z-40">
-                      <input
-                        type="search"
-                        aria-label="搜索会议名称"
-                        value={scopeSearch}
-                        onChange={(e) => setScopeSearch(e.target.value)}
-                        placeholder="搜索会议名称…"
-                        className="vera-field !py-1.5 text-[12.5px]"
-                      />
-                      <div className="max-h-52 overflow-y-auto vera-scroll space-y-0.5">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setScopeMeetingId('')
-                            setScopeOpen(false)
-                          }}
-                          className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
-                            !scopeMeetingId
-                              ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                              : 'hover:bg-[var(--hover)]'
-                          }`}
-                        >
-                          全部会议
-                        </button>
-                        {filteredScopeMeetings.map((m) => (
-                          <button
-                            key={m.id}
-                            type="button"
-                            onClick={() => {
-                              setScopeMeetingId(m.id)
-                              setScopeOpen(false)
-                            }}
-                            className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] truncate ${
-                              scopeMeetingId === m.id
-                                ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                                : 'hover:bg-[var(--hover)]'
-                            }`}
-                          >
-                            {m.title}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </div>
-
-                {/* Model & reasoning effort picker */}
-                <div ref={modelPopoverRef} className="relative">
-                  <button
-                    id="ask-model-button"
-                    type="button"
-                    aria-expanded={modelPickerOpen}
-                    onClick={() => {
-                      setModelPickerOpen((v) => !v)
-                      setScopeOpen(false)
-                    }}
-                    className="mac-btn-secondary !h-[32px] !px-3 text-[12.5px]"
-                  >
-                    <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--muted)]" />
-                    <span>
-                      {activeModel ? activeModel.name : '默认模型'}
-                      {selectedEffort ? ` · ${selectedEffort}` : ''}
-                    </span>
-                  </button>
-                  {modelPickerOpen && (
-                    <div className="absolute left-0 bottom-10 w-[290px] rounded-2xl border border-[var(--border)] bg-[var(--surface)] shadow-[0_16px_40px_rgba(15,23,42,0.18)] p-3.5 space-y-3 z-40">
-                      <div className="space-y-1">
-                        <div className="text-[11.5px] font-medium text-[var(--muted)]">选择模型</div>
-                        {models.length === 0 ? (
-                          <p className="text-[12px] text-[var(--muted)]">暂无可用模型配置</p>
-                        ) : (
-                          models.map((prof) => (
-                            <button
-                              key={prof.id}
-                              type="button"
-                              onClick={() => {
-                                setSelectedModelId(prof.id)
-                                if (!prof.efforts || prof.efforts.length <= 1) {
-                                  setModelPickerOpen(false)
-                                }
-                              }}
-                              className={`w-full text-left px-2.5 py-1.5 rounded-lg text-[12.5px] ${
-                                prof.id === selectedModelId
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                                  : 'hover:bg-[var(--hover)]'
-                              }`}
-                            >
-                              {prof.name}
-                            </button>
-                          ))
-                        )}
-                      </div>
-                      {efforts.length > 1 && (
-                        <div className="space-y-1.5 pt-2 border-t border-[var(--line)]">
-                          <div className="flex items-center justify-between text-[12px]">
-                            <span className="text-[var(--muted)]">推理强度</span>
-                            <span className="font-medium text-[var(--text)]">{selectedEffort}</span>
-                          </div>
-                          <div className="rounded-xl bg-[var(--panel)] px-3 py-2">
-                            <RangeSlider
-                              min={0}
-                              max={efforts.length - 1}
-                              step={1}
-                              value={effortIndex}
-                              restFrost={0.35}
-                              label="推理强度"
-                              onChange={(v) => setSelectedEffort(efforts[Math.round(v)] || '')}
-                            />
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {scopeMeetingId && onOpenManualQuestion && (
-                  <button
-                    type="button"
-                    onClick={() => onOpenManualQuestion(scopeMeetingId, draft.trim())}
-                    className="text-[12px] text-[var(--accent-ink)] hover:underline px-1.5"
-                  >
-                    转为本场查证问题
-                  </button>
-                )}
-              </div>
-
-              <button
-                type="submit"
-                disabled={busy || !draft.trim()}
-                className="mac-btn-primary"
-              >
-                <Send className="w-3.5 h-3.5" />
-                <span>{busy ? '正在整理…' : '发送'}</span>
-              </button>
-            </div>
-          </div>
-        </form>
+        {/* Isolated Composer */}
+        <VeraChatComposer
+          ref={composerRef}
+          busy={busy}
+          statusMsg={statusMsg}
+          statusIsError={statusIsError}
+          meetings={meetings}
+          scopeMeetingId={scopeMeetingId}
+          scopeMeeting={scopeMeeting}
+          models={models}
+          selectedModelId={selectedModelId}
+          selectedEffort={selectedEffort}
+          onSelectScope={setScopeMeetingId}
+          onSelectModel={setSelectedModelId}
+          onSelectEffort={setSelectedEffort}
+          onSubmitQuestion={handleSubmitQuestion}
+          onOpenManualQuestion={onOpenManualQuestion}
+        />
       </div>
     </section>
   )

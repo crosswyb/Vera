@@ -1,6 +1,8 @@
 """Local meeting deliverables, independent of question detection and search."""
 
+import bisect
 import hashlib
+import heapq
 import json
 import os
 import re
@@ -40,7 +42,13 @@ def _summary_require(condition, message, code):
 def distinct_utterances(segments):
     """Filter likely speaker bleed in model input while keeping all archived originals."""
     kept = {}
+    # Per (epoch, source): [active_min_heap, floor, expired_ends, expired_items]
+    # active_min_heap entries: (end, seq_idx, start, text, text_len, qualifiers)
+    # expired_items is maintained sorted by end ascending so out-of-order segments
+    # can binary-search only entries with end > start while in-order segments only
+    # scan the small currently-active min-heap.
     tracks = {}
+    seq_idx = 0
     for segment in sorted(segments, key=lambda s: s.get('event_seq', 0)):
         source = segment.get('source')
         epoch = segment.get('capture_epoch')
@@ -50,25 +58,58 @@ def distinct_utterances(segments):
             raw = segment['text'].lower()
             text = _BLEED_NONWORD_RE.sub('', raw)
             text_len = len(text)
-            qualifiers = _BLEED_QUALIFIER_RE.findall(raw)
-            other_source = 'system' if source == 'microphone' else 'microphone'
-            dur = end - start
-            for other_start, other_end, prefix_max_end, other_text, other_qualifiers in reversed(tracks.get((epoch, other_source), ())):
-                if prefix_max_end <= start:
-                    break
-                if text_len < 12 or len(other_text) < 12:
-                    continue
-                overlap = (end if end < other_end else other_end) - (start if start > other_start else other_start)
-                other_dur = other_end - other_start
-                if overlap < .65 * (dur if dur < other_dur else other_dur):
-                    continue
-                if qualifiers == other_qualifiers and SequenceMatcher(None, text, other_text, autojunk=False).ratio() >= .88:
-                    duplicate = True
-                    break
-            if not duplicate:
-                own = tracks.setdefault((epoch, source), [])
-                prev_max = own[-1][2] if own else end
-                own.append((start, end, end if end > prev_max else prev_max, text, qualifiers))
+            if text_len >= 12:
+                qualifiers = _BLEED_QUALIFIER_RE.findall(raw)
+                other_source = 'system' if source == 'microphone' else 'microphone'
+                dur = end - start
+                other_state = tracks.get((epoch, other_source))
+                if other_state is not None:
+                    active, floor, expired_ends, expired_items = other_state
+                    if start >= floor:
+                        while active and active[0][0] <= start:
+                            popped = heapq.heappop(active)
+                            p_end = popped[0]
+                            if not expired_ends or p_end >= expired_ends[-1]:
+                                expired_ends.append(p_end)
+                                expired_items.append(popped)
+                            else:
+                                pos = bisect.bisect_right(expired_ends, p_end)
+                                expired_ends.insert(pos, p_end)
+                                expired_items.insert(pos, popped)
+                        other_state[1] = start
+                        candidates = active
+                    else:
+                        pos = bisect.bisect_right(expired_ends, start)
+                        candidates = (*active, *expired_items[pos:]) if pos < len(expired_items) else active
+                    for other_end, _oidx, other_start, other_text, other_len, other_qualifiers in candidates:
+                        if other_start >= end:
+                            continue
+                        overlap = (end if end < other_end else other_end) - (start if start > other_start else other_start)
+                        other_dur = other_end - other_start
+                        if overlap < .65 * (dur if dur < other_dur else other_dur):
+                            continue
+                        if qualifiers != other_qualifiers:
+                            continue
+                        min_len = text_len if text_len < other_len else other_len
+                        if 2 * min_len < .88 * (text_len + other_len):
+                            continue
+                        if SequenceMatcher(None, text, other_text, autojunk=False).ratio() >= .88:
+                            duplicate = True
+                            break
+                if not duplicate:
+                    own_state = tracks.get((epoch, source))
+                    if own_state is None:
+                        own_state = [[], 0, [], []]
+                        tracks[(epoch, source)] = own_state
+                    seq_idx += 1
+                    entry = (end, seq_idx, start, text, text_len, qualifiers)
+                    if end > own_state[1]:
+                        heapq.heappush(own_state[0], entry)
+                    else:
+                        exp_ends, exp_items = own_state[2], own_state[3]
+                        pos = bisect.bisect_right(exp_ends, end)
+                        exp_ends.insert(pos, end)
+                        exp_items.insert(pos, entry)
         if not duplicate:
             kept[segment['id']] = segment
     return [s for s in segments if s['id'] in kept]
@@ -686,13 +727,34 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if self._complete_revision_export(mid):
                 self.publish_index(mid)
 
-    def _cleanup_revision_stages(self, db, meetings):
+    def _cleanup_revision_stages(self, db, meetings=None):
         # Hold the same SQLite writer lock used by prepare/finalize. A live
         # revision in another process cannot lose its not-yet-committed draft.
-        by_root = {m.get("output_root"): m for m in meetings if m.get("directory") and m.get("output_root")}
-        for root, meeting in by_root.items():
+        if meetings is not None:
+            roots = list(dict.fromkeys(
+                m.get("output_root") for m in meetings if m.get("directory") and m.get("output_root")
+            ))
+        else:
+            extra_registries = any(
+                self.store.path.parent.glob(self.store.path.name + ".temporary-*.sqlite3")
+            )
+            if extra_registries:
+                roots = [
+                    r[0] for r in db.execute(
+                        """SELECT DISTINCT json_extract(data,'$.output_root') FROM records
+                           WHERE kind='wb_meeting'
+                             AND json_extract(data,'$.directory') IS NOT NULL
+                             AND json_extract(data,'$.directory') != ''
+                             AND json_extract(data,'$.output_root') IS NOT NULL
+                             AND json_extract(data,'$.output_root') != ''"""
+                    )
+                    if r[0]
+                ]
+            else:
+                roots = [str(self.writer.root)]
+        for root in roots:
             try:
-                writer = self.writer_for(meeting, existing_registry_only=True)
+                writer = self.writer_for({"output_root": root}, existing_registry_only=True)
                 if writer is None:
                     continue
                 stages = rev_export.registered_stages(writer)
@@ -1086,7 +1148,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     if self._maybe_queue_auto_claim_audit(db, m, segments, fingerprint):
                         self._save(db, m)
                 if self.store.sync_dirty_segment_fts(db):
-                    self.store.optimize_segment_fts(db)
+                    self.store.optimize_segment_fts(db, incremental=True)
                 self.business_memory.schedule(db, m)
         reading = m.get("transcript_reading") or {}
         if reading.get("state") == "pending" and time.time() > reading["not_before"]:
@@ -1184,19 +1246,36 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         return all(fresh[key] == work.get(key) for key in ("verified_references", "follow_ups", "summary_card_inputs"))
 
     def summary_work(self, principal):
+        pid = principal["project_id"]
         with self.store.read_transaction() as db:
-            self.store._acl(db, principal, principal["project_id"], {"agent"})
+            self.store._acl(db, principal, pid, {"agent"})
             has_pending = db.execute(
-                "SELECT 1 FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended' AND json_extract(data,'$.summary.state')='pending' LIMIT 1"
+                """SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state
+                   WHERE kind='wb_meeting'
+                     AND json_extract(data,'$.summary.state')='pending'
+                     AND json_extract(data,'$.state')='ended'
+                     AND json_extract(data,'$.project_id')=?
+                   LIMIT 1""",
+                (pid,),
             ).fetchone()
             if not has_pending:
                 return None
         with self.store.transaction() as db:
-            self.store._acl(db, principal, principal["project_id"], {"agent"})
-            for r in db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended'"):
-                m = json.loads(r[0])
+            self.store._acl(db, principal, pid, {"agent"})
+            pending_meetings = sorted(
+                (json.loads(r[0]) for r in db.execute(
+                    """SELECT data FROM records INDEXED BY idx_wb_m_summary_state
+                       WHERE kind='wb_meeting'
+                         AND json_extract(data,'$.summary.state')='pending'
+                         AND json_extract(data,'$.state')='ended'
+                         AND json_extract(data,'$.project_id')=?""",
+                    (pid,),
+                )),
+                key=lambda m: (m.get("created_at", 0), m["id"]),
+            )
+            for m in pending_meetings:
                 summary = m.get("summary", {})
-                if m["project_id"] != principal["project_id"] or m["state"] != "ended" or summary.get("state") != "pending":
+                if m["project_id"] != pid or m["state"] != "ended" or summary.get("state") != "pending":
                     continue
                 self._hydrate_meeting_summary(db, m)
                 summary = m.get("summary", {})

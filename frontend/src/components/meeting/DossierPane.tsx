@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   ArrowLeft,
@@ -79,7 +79,7 @@ export function computeResearchElapsedLabel(
   return ''
 }
 
-export function DossierPane({
+export const DossierPane = memo(function DossierPane({
   question,
   allQuestions,
   meetingTitle,
@@ -111,7 +111,28 @@ export function DossierPane({
     setMenuOpen(false)
   }, [question?.id, question?.generation, evidenceContext?.authGeneration, evidenceContext?.available])
 
-  if (!question) {
+  const presented = useMemo(
+    () => (question ? questionPresentation(evidenceContext, question) : null),
+    [evidenceContext, question],
+  )
+
+  const relatedQuestionRows = useMemo(() => {
+    if (!question || !presented?.readable || !allQuestions?.length) return []
+    return findRelatedDiscussionQuestions(
+      allQuestions,
+      question,
+      evidenceContext?.segments ?? [],
+    ).map((sibling) => {
+      const siblingPresented = questionPresentation(evidenceContext, sibling)
+      return {
+        q: sibling,
+        state: siblingPresented.state,
+        shortAnswer: siblingPresented.shortAnswer,
+      }
+    })
+  }, [question, presented?.readable, allQuestions, evidenceContext])
+
+  if (!question || !presented) {
     return (
       <section
         id="results-panel"
@@ -137,7 +158,7 @@ export function DossierPane({
     readable,
     feishuPendingStatus,
     feishuPendingJobs,
-  } = questionPresentation(evidenceContext, question)
+  } = presented
   const working = isWorkingQuestion(state)
   const brief = result?.brief
   const answerText = result?.answer
@@ -191,19 +212,6 @@ export function DossierPane({
       onLocateSegment,
   )
   const hasFeishuUnknownJob = feishuPendingJobs.some((job) => job.state === 'unknown')
-  const relatedQuestionRows =
-    readable && allQuestions?.length
-      ? findRelatedDiscussionQuestions(allQuestions, question, evidenceContext?.segments ?? []).map(
-          (sibling) => {
-            const presented = questionPresentation(evidenceContext, sibling)
-            return {
-              q: sibling,
-              state: presented.state,
-              shortAnswer: presented.shortAnswer,
-            }
-          },
-        )
-      : []
   const showRelatedQuestions = Boolean(onSelectQuestion) && relatedQuestionRows.length > 0
 
   const runAction = async (action: 'approve' | 'retry' | 'prioritize' | 'cancel') => {
@@ -722,7 +730,7 @@ export function DossierPane({
       </div>
     </section>
   )
-}
+})
 
 function matchesDocument(doc: DocumentRecord, question: QuestionRecord, context: EvidenceContext) {
   return doc.state === 'saved' && doc.basis_stale === false &&

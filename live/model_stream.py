@@ -12,6 +12,27 @@ from pydantic_core import from_json
 
 DECODED_LIMIT = 1_000_000
 STREAM_WIRE_LIMIT = 16_000_000
+STREAM_IDLE_TIMEOUT = 35.0
+SHORT_ANSWER_PARSE_INTERVAL = 0.12
+
+
+def _set_raw_socket_idle_timeout(response, idle_timeout):
+    if not idle_timeout or idle_timeout <= 0:
+        return
+    raw = getattr(response, "raw", None)
+    if raw is None:
+        return
+    fp = getattr(raw, "_fp", None)
+    sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        sock = getattr(getattr(raw, "_connection", None), "sock", None)
+    if sock is not None and hasattr(sock, "gettimeout") and hasattr(sock, "settimeout"):
+        try:
+            current = sock.gettimeout()
+            if current is None or current > idle_timeout:
+                sock.settimeout(idle_timeout)
+        except OSError:
+            pass
 
 
 class CompletionLimit(RuntimeError):
@@ -21,6 +42,8 @@ class CompletionLimit(RuntimeError):
 
 
 def _short_answer_state(content):
+    if '"short_answer"' not in content:
+        return "", False
     value = content.lstrip()
     if value.startswith("```json"):
         value = value[7:].lstrip()
@@ -49,6 +72,7 @@ def short_answer_preview(content):
 
 
 def read_completion(response, check, progress=None):
+    _set_raw_socket_idle_timeout(response, STREAM_IDLE_TIMEOUT)
     headers = getattr(response, "headers", {})
     streaming = "text/event-stream" in str(headers.get("Content-Type", "")).lower()
     if not streaming:
@@ -60,43 +84,69 @@ def read_completion(response, check, progress=None):
             chunks.append(chunk)
         return json.loads(b"".join(chunks))
 
-    content, reasoning_chars, finish_reason, usage = "", 0, None, {}
+    content_parts, content_chars = [], 0
+    reasoning_chars, finish_reason, usage = 0, None, {}
     decoded_bytes = 0
     last_emit, last_phase, last_draft_len = 0.0, "", 0
-    last_parsed_len = 0
+    last_parsed_len, last_parsed_at = 0, 0.0
+    last_draft = ""
     locked_draft = None
+    sa_tail = ""
+    sa_found = False
+    sa_seen_colon = False
+    sa_seen_quote = False
+    sa_ready = False
     data = []
 
     def emit(force=False):
-        nonlocal last_emit, last_phase, last_draft_len, last_parsed_len, locked_draft
+        nonlocal content_parts, last_emit, last_phase, last_draft_len
+        nonlocal last_parsed_len, last_parsed_at, last_draft, locked_draft
+        if not progress:
+            return
         now = time.monotonic()
-        phase = "answering" if content else "thinking" if reasoning_chars else "waiting"
-        if progress:
-            if locked_draft is not None:
+        phase = "answering" if content_chars else "thinking" if reasoning_chars else "waiting"
+        if locked_draft is not None:
+            if not (force or phase != last_phase or now - last_emit >= .15):
+                return
+            draft = locked_draft
+            draft_grew = len(draft) - last_draft_len >= 8
+        elif not sa_ready:
+            if not (force or phase != last_phase or now - last_emit >= .15):
+                return
+            draft = last_draft
+            draft_grew = False
+        else:
+            should_parse = (
+                content_chars > last_parsed_len
+                and (
+                    force
+                    or last_parsed_at == 0.0
+                    or now - last_parsed_at >= SHORT_ANSWER_PARSE_INTERVAL
+                )
+            )
+            if should_parse:
+                joined = "".join(content_parts)
+                content_parts = [joined]
+                last_parsed_len = content_chars
+                last_parsed_at = now
+                draft, closed = _short_answer_state(joined)
+                last_draft = draft
+                if closed:
+                    locked_draft = draft
+            else:
                 if not (force or phase != last_phase or now - last_emit >= .15):
                     return
-                draft = locked_draft
-                draft_grew = len(draft) - last_draft_len >= 8
-            else:
-                if (not force and phase == last_phase and now - last_emit < .15
-                        and len(content) - last_parsed_len < 8):
-                    return
-                if content:
-                    last_parsed_len = len(content)
-                    draft, closed = _short_answer_state(content)
-                    if closed:
-                        locked_draft = draft
-                else:
-                    draft = ""
-                draft_grew = len(draft) - last_draft_len >= 8
-            if force or phase != last_phase or draft_grew or now - last_emit >= .15:
-                progress("model_delta", {"mode": "stream", "phase": phase, "answer_chars": len(content),
-                    "reasoning_chars": reasoning_chars, "draft": draft,
-                    "last_response_at": time.time()})
-                last_emit, last_phase, last_draft_len = now, phase, len(draft)
+                draft = last_draft
+            draft_grew = len(draft) - last_draft_len >= 8
+        if force or phase != last_phase or draft_grew or now - last_emit >= .15:
+            progress("model_delta", {"mode": "stream", "phase": phase, "answer_chars": content_chars,
+                "reasoning_chars": reasoning_chars, "draft": draft,
+                "last_response_at": time.time()})
+            last_emit, last_phase, last_draft_len = now, phase, len(draft)
 
     def consume():
-        nonlocal content, reasoning_chars, finish_reason, usage, decoded_bytes
+        nonlocal content_chars, reasoning_chars, finish_reason, usage, decoded_bytes
+        nonlocal sa_tail, sa_found, sa_seen_colon, sa_seen_quote, sa_ready
         if not data:
             emit()
             return False
@@ -117,8 +167,33 @@ def read_completion(response, check, progress=None):
             delta = choice.get("delta") or {}
             text = delta.get("content")
             if isinstance(text, str):
-                content += text
-                decoded_bytes += len(text.encode("utf-8"))
+                if text:
+                    content_parts.append(text)
+                    content_chars += len(text)
+                    decoded_bytes += len(text.encode("utf-8"))
+                    if progress and not sa_ready:
+                        window = sa_tail + text
+                        if not sa_found:
+                            idx = window.find('"short_answer"')
+                            if idx >= 0:
+                                sa_found = True
+                                scan = window[idx + 14:]
+                            else:
+                                scan = ""
+                        else:
+                            scan = text
+                        if sa_found and scan:
+                            for ch in scan:
+                                if not sa_seen_colon:
+                                    if ch == ":":
+                                        sa_seen_colon = True
+                                elif not sa_seen_quote:
+                                    if ch == '"':
+                                        sa_seen_quote = True
+                                else:
+                                    sa_ready = True
+                                    break
+                        sa_tail = window[-16:]
             # Count activity, never persist or send the model's private reasoning.
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
             if isinstance(reasoning, str):
@@ -163,12 +238,17 @@ def read_completion(response, check, progress=None):
                 continue
             check(len(chunk))
             pending.extend(chunk)
-            while b"\n" in pending:
-                end = pending.index(b"\n")
-                if end > DECODED_LIMIT:
+            pos = 0
+            while True:
+                end = pending.find(b"\n", pos)
+                if end < 0:
+                    break
+                if end - pos > DECODED_LIMIT:
                     raise CompletionLimit("event", DECODED_LIMIT)
-                yield bytes(pending[:end]).rstrip(b"\r")
-                del pending[:end + 1]
+                yield bytes(pending[pos:end]).rstrip(b"\r")
+                pos = end + 1
+            if pos:
+                del pending[:pos]
             if len(pending) > DECODED_LIMIT:
                 raise CompletionLimit("event", DECODED_LIMIT)
         if pending:
@@ -187,4 +267,5 @@ def read_completion(response, check, progress=None):
     emit(force=True)
     if not finish_reason:
         raise requests.exceptions.ChunkedEncodingError("incomplete completion stream")
+    content = "".join(content_parts)
     return {"choices": [{"message": {"content": content}, "finish_reason": finish_reason}], "usage": usage}

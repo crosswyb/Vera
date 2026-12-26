@@ -1,18 +1,24 @@
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUpRight, Code2, FileText, RefreshCw } from 'lucide-react'
 import { MarkdownView } from '../common/MarkdownView'
+import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { MaterialItem, MeetingRecord } from '../../lib/types'
 import { formatTime } from '../../lib/format'
+
+const MAX_ARTIFACT_CACHE_ENTRIES = 32
 
 export interface MaterialsViewProps {
   meetings: MeetingRecord[]
   materials: MaterialItem[]
   searchQuery: string
-  fetchArtifact: (id: string) => Promise<{ content?: string; state?: string; path?: string }>
+  fetchArtifact: (
+    id: string,
+    signal?: AbortSignal,
+  ) => Promise<{ content?: string; state?: string; path?: string }>
   onOpenInMeeting: (meetingId: string, questionId?: string) => void
 }
 
-export function MaterialsView({
+export const MaterialsView = memo(function MaterialsView({
   meetings,
   materials,
   searchQuery,
@@ -25,47 +31,66 @@ export function MaterialsView({
   const [sortOrder, setSortOrder] = useState<'new' | 'old'>('new')
   const [selectedMaterialId, setSelectedMaterialId] = useState<string | null>(null)
   const [showRawMarkdown, setShowRawMarkdown] = useState(false)
-  const [contentCache, setContentCache] = useState<Record<string, string>>({})
+  const [contentCache, setContentCache] = useState<Map<string, string>>(() => new Map())
   const [loadingArtifact, setLoadingArtifact] = useState(false)
   const [artifactError, setArtifactError] = useState('')
   const requestSeqRef = useRef(0)
   const abortRef = useRef<AbortController | null>(null)
-  const cacheRef = useRef<Record<string, string>>({})
+  const cacheRef = useRef<Map<string, string>>(contentCache)
   cacheRef.current = contentCache
+  const fetchArtifactRef = useRef(fetchArtifact)
+  fetchArtifactRef.current = fetchArtifact
+  const catalogRef = useRef<HTMLElement | null>(null)
+  const materialListRef = useRef<HTMLElement | null>(null)
 
   const q = searchQuery.trim().toLowerCase()
 
-  const filteredMaterials = materials
-    .filter((mat) => {
-      if (selectedMeetingId !== 'all' && mat.meeting_id !== selectedMeetingId) return false
-      if (meetingFilter === 'active' && mat.meeting_state !== 'active') return false
-      if (meetingFilter === 'ended' && mat.meeting_state !== 'ended') return false
-      if (meetingFilter === 'import' && mat.meeting_input_kind !== 'audio_file') return false
-      if (statusFilter === 'saved' && mat.state !== 'saved') return false
-      if (statusFilter === 'stale' && mat.state !== 'stale') return false
+  const filteredMaterials = useMemo(() => {
+    const out: MaterialItem[] = []
+    for (let i = 0; i < materials.length; i++) {
+      const mat = materials[i]
+      if (selectedMeetingId !== 'all' && mat.meeting_id !== selectedMeetingId) continue
+      if (meetingFilter === 'active' && mat.meeting_state !== 'active') continue
+      if (meetingFilter === 'ended' && mat.meeting_state !== 'ended') continue
+      if (meetingFilter === 'import' && mat.meeting_input_kind !== 'audio_file') continue
+      if (statusFilter === 'saved' && mat.state !== 'saved') continue
+      if (statusFilter === 'stale' && mat.state !== 'stale') continue
       if (statusFilter === 'trouble' && !['failed', 'error', 'trouble'].includes(mat.state || '')) {
-        return false
+        continue
       }
       if (q) {
         const hay = `${mat.title} ${mat.meeting_title || ''}`.toLowerCase()
-        return hay.includes(q)
+        if (!hay.includes(q)) continue
       }
-      return true
-    })
-    .sort((a, b) => {
+      out.push(mat)
+    }
+    out.sort((a, b) => {
       const ta = a.updated_at ?? a.created_at ?? 0
       const tb = b.updated_at ?? b.created_at ?? 0
       return sortOrder === 'new' ? tb - ta : ta - tb
     })
+    return out
+  }, [materials, selectedMeetingId, meetingFilter, statusFilter, q, sortOrder])
 
-  const selectedMaterial =
-    filteredMaterials.find((m) => m.id === selectedMaterialId) ?? filteredMaterials[0] ?? null
+  const selectedMaterial = useMemo(
+    () => filteredMaterials.find((m) => m.id === selectedMaterialId) ?? filteredMaterials[0] ?? null,
+    [filteredMaterials, selectedMaterialId],
+  )
 
   const loadMaterialContent = async (mat: MaterialItem, force = false) => {
     abortRef.current?.abort()
     abortRef.current = null
     const seq = ++requestSeqRef.current
-    if (!force && cacheRef.current[mat.id] !== undefined) {
+    if (!force && cacheRef.current.has(mat.id)) {
+      // Touch LRU position
+      const hit = cacheRef.current.get(mat.id)!
+      setContentCache((prev) => {
+        if (!prev.has(mat.id)) return prev
+        const next = new Map(prev)
+        next.delete(mat.id)
+        next.set(mat.id, hit)
+        return next
+      })
       setLoadingArtifact(false)
       setArtifactError('')
       return
@@ -75,9 +100,21 @@ export function MaterialsView({
     setLoadingArtifact(true)
     setArtifactError('')
     try {
-      const data = await fetchArtifact(mat.id)
+      const fetcher = fetchArtifactRef.current
+      const data = await (fetcher.length >= 2 ? fetcher(mat.id, ctrl.signal) : fetcher(mat.id))
       if (seq !== requestSeqRef.current || ctrl.signal.aborted) return
-      setContentCache((prev) => ({ ...prev, [mat.id]: data.content || '' }))
+      const body = data.content || ''
+      setContentCache((prev) => {
+        const next = new Map(prev)
+        next.delete(mat.id)
+        next.set(mat.id, body)
+        while (next.size > MAX_ARTIFACT_CACHE_ENTRIES) {
+          const oldest = next.keys().next().value
+          if (oldest === undefined) break
+          next.delete(oldest)
+        }
+        return next
+      })
     } catch (err) {
       if (seq !== requestSeqRef.current || ctrl.signal.aborted) return
       setArtifactError(err instanceof Error ? err.message : '读取资料失败')
@@ -105,12 +142,44 @@ export function MaterialsView({
     }
   }, [selectedMaterial?.id])
 
-  // Meetings that have materials
-  const countsByMeeting = new Map<string, number>()
-  for (const mat of materials) {
-    countsByMeeting.set(mat.meeting_id, (countsByMeeting.get(mat.meeting_id) ?? 0) + 1)
-  }
-  const catalogMeetings = meetings.filter((m) => (countsByMeeting.get(m.id) ?? 0) > 0)
+  // Meetings that have materials + O(1) title lookup
+  const { countsByMeeting, catalogMeetings, meetingTitleById } = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (let i = 0; i < materials.length; i++) {
+      const mid = materials[i].meeting_id
+      counts.set(mid, (counts.get(mid) ?? 0) + 1)
+    }
+    const catalog: MeetingRecord[] = []
+    const titles = new Map<string, string>()
+    for (let i = 0; i < meetings.length; i++) {
+      const m = meetings[i]
+      titles.set(m.id, m.title)
+      if ((counts.get(m.id) ?? 0) > 0) {
+        catalog.push(m)
+      }
+    }
+    return { countsByMeeting: counts, catalogMeetings: catalog, meetingTitleById: titles }
+  }, [meetings, materials])
+
+  const catalogVirtual = useVirtualWindow({
+    count: catalogMeetings.length,
+    estimateSize: 38,
+    scrollRef: catalogRef,
+    overscan: 10,
+    threshold: 80,
+    resetKey: catalogMeetings.length,
+  })
+
+  const materialVirtual = useVirtualWindow({
+    count: filteredMaterials.length,
+    estimateSize: 76,
+    scrollRef: materialListRef,
+    overscan: 10,
+    threshold: 80,
+    resetKey: `${selectedMeetingId}:${meetingFilter}:${statusFilter}:${sortOrder}:${q}`,
+  })
+
+  const selectedContent = selectedMaterial ? contentCache.get(selectedMaterial.id) || '' : ''
 
   return (
     <section
@@ -167,13 +236,15 @@ export function MaterialsView({
       <div className="flex-1 min-h-0 grid grid-cols-[220px_300px_minmax(0,1fr)] overflow-hidden">
         {/* Col 1: Meeting Catalog */}
         <nav
+          ref={catalogRef}
           aria-label="会议目录"
+          data-glass-skip=""
           className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] bg-[var(--settings-canvas)] p-3 space-y-1"
         >
           <button
             type="button"
             onClick={() => setSelectedMeetingId('all')}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition ${
+            className={`w-full flex items-center justify-between px-3 py-2 rounded-xl text-[13px] transition-colors ${
               selectedMeetingId === 'all'
                 ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
                 : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
@@ -182,58 +253,78 @@ export function MaterialsView({
             <span>全部会议</span>
             <span className="mono-num text-[11.5px] opacity-80">{materials.length}</span>
           </button>
-          {catalogMeetings.map((m) => (
-            <button
-              key={m.id}
-              type="button"
-              onClick={() => setSelectedMeetingId(m.id)}
-              className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] text-left transition ${
-                selectedMeetingId === m.id
-                  ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                  : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
-              }`}
-            >
-              <span className="truncate">{m.title}</span>
-              <span className="mono-num text-[11px] opacity-75 shrink-0">
-                {countsByMeeting.get(m.id) ?? 0}
-              </span>
-            </button>
-          ))}
+          {catalogVirtual.paddingTop > 0 && (
+            <div aria-hidden="true" style={{ height: catalogVirtual.paddingTop, marginTop: 0 }} />
+          )}
+          {catalogMeetings
+            .slice(catalogVirtual.startIndex, catalogVirtual.endIndex)
+            .map((m) => (
+              <button
+                key={m.id}
+                type="button"
+                onClick={() => setSelectedMeetingId(m.id)}
+                className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-[12.5px] text-left transition-colors ${
+                  selectedMeetingId === m.id
+                    ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                    : 'text-[var(--body-ink)] hover:bg-[var(--hover)]'
+                }`}
+              >
+                <span className="truncate">{m.title}</span>
+                <span className="mono-num text-[11px] opacity-75 shrink-0">
+                  {countsByMeeting.get(m.id) ?? 0}
+                </span>
+              </button>
+            ))}
+          {catalogVirtual.paddingBottom > 0 && (
+            <div aria-hidden="true" style={{ height: catalogVirtual.paddingBottom }} />
+          )}
         </nav>
 
         {/* Col 2: Material Index */}
         <section
+          ref={materialListRef}
           aria-label="资料列表"
+          data-glass-skip=""
           className="min-h-0 overflow-y-auto vera-scroll border-r border-[var(--line)] p-3 space-y-1.5"
         >
           {filteredMaterials.length === 0 ? (
             <p className="py-12 text-center text-[13px] text-[var(--muted)]">暂无匹配的资料。</p>
           ) : (
-            filteredMaterials.map((mat) => {
-              const active = selectedMaterial?.id === mat.id
-              return (
-                <button
-                  key={mat.id}
-                  type="button"
-                  onClick={() => setSelectedMaterialId(mat.id)}
-                  className={`w-full text-left rounded-xl border p-3 transition ${
-                    active
-                      ? 'border-[var(--accent)] bg-[var(--accent-soft)]/55'
-                      : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)]'
-                  }`}
-                >
-                  <div className="text-[13px] font-medium text-[var(--text)] line-clamp-2">
-                    {mat.title}
-                  </div>
-                  <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
-                    <span className="truncate">{mat.meeting_title || mat.meeting_id}</span>
-                    <span className="mono-num shrink-0">
-                      {formatTime(mat.updated_at ?? mat.created_at)}
-                    </span>
-                  </div>
-                </button>
-              )
-            })
+            <>
+              {materialVirtual.paddingTop > 0 && (
+                <div aria-hidden="true" style={{ height: materialVirtual.paddingTop, marginTop: 0 }} />
+              )}
+              {filteredMaterials
+                .slice(materialVirtual.startIndex, materialVirtual.endIndex)
+                .map((mat) => {
+                  const active = selectedMaterial?.id === mat.id
+                  return (
+                    <button
+                      key={mat.id}
+                      type="button"
+                      onClick={() => setSelectedMaterialId(mat.id)}
+                      className={`w-full text-left rounded-xl border p-3 transition-colors ${
+                        active
+                          ? 'border-[var(--accent)] bg-[var(--accent-soft)]/55'
+                          : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--panel)]'
+                      }`}
+                    >
+                      <div className="text-[13px] font-medium text-[var(--text)] line-clamp-2">
+                        {mat.title}
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-2 text-[11.5px] text-[var(--muted)]">
+                        <span className="truncate">{mat.meeting_title || mat.meeting_id}</span>
+                        <span className="mono-num shrink-0">
+                          {formatTime(mat.updated_at ?? mat.created_at)}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })}
+              {materialVirtual.paddingBottom > 0 && (
+                <div aria-hidden="true" style={{ height: materialVirtual.paddingBottom }} />
+              )}
+            </>
           )}
         </section>
 
@@ -303,14 +394,17 @@ export function MaterialsView({
                   </div>
                 ) : showRawMarkdown ? (
                   <pre className="rounded-2xl border border-[var(--line)] bg-[var(--panel)] p-4 text-[12.5px] font-mono text-[var(--body-ink)] whitespace-pre-wrap">
-                    {contentCache[selectedMaterial.id] || ''}
+                    {selectedContent}
                   </pre>
                 ) : (
                   <MarkdownView
-                    content={contentCache[selectedMaterial.id] || ''}
+                    content={selectedContent}
                     generatedHeading={{ titles: [selectedMaterial.title] }}
-                    literalText={[selectedMaterial.title, selectedMaterial.meeting_title,
-                      meetings.find((meeting) => meeting.id === selectedMaterial.meeting_id)?.title]}
+                    literalText={[
+                      selectedMaterial.title,
+                      selectedMaterial.meeting_title,
+                      meetingTitleById.get(selectedMaterial.meeting_id),
+                    ]}
                   />
                 )}
               </div>
@@ -320,4 +414,4 @@ export function MaterialsView({
       </div>
     </section>
   )
-}
+})

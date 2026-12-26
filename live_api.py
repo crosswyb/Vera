@@ -1,5 +1,6 @@
 """Local workbench HTTP boundary; the retired replay/RTC routes are archived."""
 
+import gzip
 import os
 from pathlib import Path
 
@@ -10,8 +11,38 @@ from werkzeug.exceptions import HTTPException
 from live.store import LiveError, LiveStore, require
 
 
+_COMPRESSIBLE_MIMETYPES = frozenset({
+    "application/json",
+    "text/html",
+    "text/plain",
+    "text/css",
+    "application/javascript",
+    "text/javascript",
+})
+_GZIP_MIN_BYTES = 4096
+
+
+def _accepts_gzip(header_value):
+    if not header_value or "gzip" not in header_value.lower():
+        return False
+    for part in header_value.lower().split(","):
+        tokens = [t.strip() for t in part.split(";")]
+        if tokens and tokens[0] == "gzip":
+            for param in tokens[1:]:
+                if param.startswith("q="):
+                    try:
+                        if float(param[2:]) <= 0.0:
+                            return False
+                    except ValueError:
+                        return False
+            return True
+    return False
+
+
 def create_app(database=None, config=None):
     app = Flask(__name__)
+    app.json.ensure_ascii = False
+    app.json.sort_keys = False
     app.config.update(MAX_CONTENT_LENGTH=64 * 1024,
                       TRUSTED_HOSTS=os.getenv("ZSJH_LIVE_TRUSTED_HOSTS", "localhost,127.0.0.1,[::1]").split(","),
                       LIVE_DB=database or os.getenv("ZSJH_LIVE_DB", ".zsjh/workbench-pilot/workbench.sqlite3"),
@@ -86,6 +117,24 @@ def create_app(database=None, config=None):
     def headers(response):
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
                                  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+        if (
+            response.status_code == 200
+            and not response.direct_passthrough
+            and not response.is_streamed
+            and "Content-Encoding" not in response.headers
+            and (
+                response.mimetype in _COMPRESSIBLE_MIMETYPES
+                or (response.mimetype and response.mimetype.endswith(("+json", "+xml")))
+            )
+            and _accepts_gzip(request.headers.get("Accept-Encoding", ""))
+        ):
+            body = response.get_data()
+            if len(body) >= _GZIP_MIN_BYTES:
+                compressed = gzip.compress(body, compresslevel=1)
+                if len(compressed) < len(body):
+                    response.set_data(compressed)
+                    response.headers["Content-Encoding"] = "gzip"
+                    response.vary.add("Accept-Encoding")
         return response
 
     @app.errorhandler(Exception)

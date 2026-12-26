@@ -117,7 +117,7 @@ export function SpeakerSegmentBadge({
           onToggleOpen()
         }}
         aria-expanded={isOpen}
-        className={`inline-flex items-center gap-1 rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--success)] hover:brightness-95 transition cursor-pointer ${
+        className={`inline-flex items-center gap-1 rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--success)] hover:brightness-95 transition-colors cursor-pointer ${
           isOpen ? 'ring-2 ring-[var(--accent)]/45' : ''
         }`}
       >
@@ -139,7 +139,7 @@ export function SpeakerSegmentBadge({
           }}
           aria-expanded={isOpen}
           title={`同组自动跟随「${info.tentative_display_name}」；未锁定进实名稿，点此可单独改人`}
-          className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] font-medium transition cursor-pointer ${
+          className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] font-medium transition-colors cursor-pointer ${
             isOpen
               ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
               : 'border-[var(--border)] bg-[var(--panel)] text-[var(--text)] hover:border-[var(--accent)]/50'
@@ -160,7 +160,7 @@ export function SpeakerSegmentBadge({
             onToggleOpen()
           }}
           aria-expanded={isOpen}
-          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition-colors cursor-pointer"
           title="同组新增发言，未确认前不写入实名阅读稿"
         >
           <Clock className="w-3 h-3 shrink-0" strokeWidth={1.8} />
@@ -176,7 +176,7 @@ export function SpeakerSegmentBadge({
               e.stopPropagation()
               onConfirmTentative()
             }}
-            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition-colors cursor-pointer"
           >
             <Check className="w-3 h-3" strokeWidth={2.1} />
           </button>
@@ -196,7 +196,7 @@ export function SpeakerSegmentBadge({
             onToggleOpen()
           }}
           aria-expanded={isOpen}
-          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition-colors cursor-pointer"
           title="旧版本迁移的历史标注，需人工复核确认后才会进入实名阅读稿"
         >
           <Clock className="w-3 h-3 shrink-0" strokeWidth={1.8} />
@@ -212,7 +212,7 @@ export function SpeakerSegmentBadge({
               e.stopPropagation()
               onConfirmLegacy()
             }}
-            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition-colors cursor-pointer"
           >
             <Check className="w-3 h-3" strokeWidth={2.1} />
           </button>
@@ -227,7 +227,7 @@ export function SpeakerSegmentBadge({
               e.stopPropagation()
               onClearLegacy()
             }}
-            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition cursor-pointer"
+            className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition-colors cursor-pointer"
           >
             <X className="w-3 h-3" strokeWidth={2.1} />
           </button>
@@ -247,7 +247,7 @@ export function SpeakerSegmentBadge({
             onToggleOpen()
           }}
           aria-expanded={isOpen}
-          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition cursor-pointer"
+          className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--warning-line)] bg-[var(--warning-bg)] px-2 py-0.5 text-[12px] font-medium text-[var(--warning)] hover:brightness-95 transition-colors cursor-pointer"
           title="本机声纹建议，需人工确认后才会成为正式称呼"
         >
           <AudioLines className="w-3 h-3 shrink-0" strokeWidth={1.8} />
@@ -262,7 +262,7 @@ export function SpeakerSegmentBadge({
             e.stopPropagation()
             onConfirmSuggestion()
           }}
-          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition cursor-pointer"
+          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--success-line)] bg-[var(--success-bg)] text-[var(--success)] hover:brightness-95 disabled:opacity-50 transition-colors cursor-pointer"
         >
           <Check className="w-3 h-3" strokeWidth={2.1} />
         </button>
@@ -275,7 +275,7 @@ export function SpeakerSegmentBadge({
             e.stopPropagation()
             onRejectSuggestion()
           }}
-          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition cursor-pointer"
+          className="inline-flex items-center justify-center w-[22px] h-[22px] rounded-[6px] border border-[var(--line)] bg-[var(--panel)] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition-colors cursor-pointer"
         >
           <X className="w-3 h-3" strokeWidth={2.1} />
         </button>
@@ -293,7 +293,7 @@ export function SpeakerSegmentBadge({
           onToggleOpen()
         }}
         aria-expanded={isOpen}
-        className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--line)] bg-[var(--panel)] px-2 py-0.5 text-[12px] font-medium text-[var(--muted)] hover:text-[var(--text)] transition cursor-pointer"
+        className="inline-flex items-center gap-1 rounded-[6px] border border-[var(--line)] bg-[var(--panel)] px-2 py-0.5 text-[12px] font-medium text-[var(--muted)] hover:text-[var(--text)] transition-colors cursor-pointer"
         title="检测到多人同时发言，未自动归入单一发言人"
       >
         <Users className="w-3 h-3 shrink-0" strokeWidth={1.7} />
@@ -311,7 +311,7 @@ export function SpeakerSegmentBadge({
         onToggleOpen()
       }}
       aria-expanded={isOpen}
-      className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] font-medium transition cursor-pointer ${
+      className={`inline-flex items-center gap-1 rounded-[6px] border px-2 py-0.5 text-[12px] font-medium transition-colors cursor-pointer ${
         isOpen
           ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
           : 'border-[var(--line)] bg-[var(--panel)] text-[var(--body-ink)] hover:border-[var(--accent)] hover:text-[var(--accent-ink)]'
@@ -556,7 +556,7 @@ export function SpeakerSegmentPopover({
                 aria-label="标注应用范围"
               >
                 <label
-                  className={`px-2.5 py-0.5 rounded-[5px] font-medium transition cursor-pointer select-none ${
+                  className={`px-2.5 py-0.5 rounded-[5px] font-medium transition-colors cursor-pointer select-none ${
                     scope === 'segment'
                       ? 'bg-[var(--raised)] text-[var(--text)] shadow-sm'
                       : 'text-[var(--muted)] hover:text-[var(--text)]'
@@ -572,7 +572,7 @@ export function SpeakerSegmentPopover({
                   <span>仅此句</span>
                 </label>
                 <label
-                  className={`px-2.5 py-0.5 rounded-[5px] font-medium tabular-nums transition cursor-pointer select-none ${
+                  className={`px-2.5 py-0.5 rounded-[5px] font-medium tabular-nums transition-colors cursor-pointer select-none ${
                     scope === 'group'
                       ? 'bg-[var(--raised)] text-[var(--text)] shadow-sm'
                       : 'text-[var(--muted)] hover:text-[var(--text)]'
@@ -662,7 +662,7 @@ export function SpeakerSegmentPopover({
                     setNameInput(p.display_name)
                     setSelectedProfileId(p.profile_id)
                   }}
-                  className={`h-[22px] rounded-full border px-2 text-[11.5px] transition cursor-pointer ${
+                  className={`h-[22px] rounded-full border px-2 text-[11.5px] transition-colors cursor-pointer ${
                     selectedProfileId === p.profile_id
                       ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent-ink)]'
                       : 'border-[var(--line)] bg-[var(--panel)] text-[var(--body-ink)] hover:border-[var(--accent)]'
@@ -716,7 +716,7 @@ export function SpeakerSegmentPopover({
                   setPanelTab('enroll')
                   setError('')
                 }}
-                className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)] transition cursor-pointer shrink-0"
+                className="inline-flex items-center gap-1 text-[var(--muted)] hover:text-[var(--text)] transition-colors cursor-pointer shrink-0"
               >
                 <Fingerprint className="w-3 h-3" strokeWidth={1.7} />
                 <span>记住声纹</span>
@@ -751,7 +751,7 @@ export function SpeakerSegmentPopover({
                 type="button"
                 disabled={!allowEdit}
                 onClick={() => void saveName(true)}
-                className="text-[11.5px] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition cursor-pointer shrink-0"
+                className="text-[11.5px] text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 transition-colors cursor-pointer shrink-0"
               >
                 {labelChanged ? `按最新 ${count} 句清除称呼` : '恢复匿名'}
               </button>

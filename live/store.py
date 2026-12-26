@@ -38,6 +38,45 @@ _ORIG_SQLITE_CONNECT = sqlite3.connect
 _FTS_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
 
+WB_MEETING_NO_OUTPUT_ROOT_WHERE = (
+    "kind='wb_meeting' AND (json_extract(data,'$.output_root') IS NULL OR json_extract(data,'$.output_root')='')"
+)
+WB_MEETING_RECOVER_EXTRA_WHERE = (
+    "kind='wb_meeting' AND ("
+    "json_extract(data,'$.transcript_archive_pending')=1"
+    " OR json_extract(data,'$.audio_import.state')='processing'"
+    " OR json_extract(data,'$.audio_retranscription.state')='processing'"
+    " OR json_extract(data,'$.merged_audio.stage') IS NOT NULL"
+    " OR json_extract(data,'$.transcript_reading.discard_stage.stage') IS NOT NULL"
+    " OR json_extract(data,'$.transcript_reading.planned.stage') IS NOT NULL"
+    " OR json_extract(data,'$.coordinator_retry') IS NOT NULL"
+    " OR coalesce(json_extract(data,'$.capture.status'),'') NOT IN ('disconnected','stopped')"
+    " OR data LIKE '%\"state\":\"recording\"%'"
+    " OR data LIKE '%\"state\": \"recording\"%'"
+    " OR data LIKE '%\"state\":\"copying\"%'"
+    " OR data LIKE '%\"state\": \"copying\"%'"
+    " OR data LIKE '%\"state\":\"unavailable\"%'"
+    " OR data LIKE '%\"state\": \"unavailable\"%'"
+    " OR data LIKE '%\"deferred_caf\"%'"
+    ")"
+)
+WB_SEG_REORDERED_MID_EXPR = (
+    "coalesce(json_extract(data,'$.meeting_id'), CASE WHEN instr(id,':')>1 THEN substr(id,1,instr(id,':')-1) END)"
+)
+WB_SEG_REORDERED_WHERE = (
+    "kind='wb_segment'"
+    " AND json_extract(data,'$.type')='transcript.final'"
+    " AND json_extract(data,'$.transcript_order') IS NOT NULL"
+    " AND json_extract(data,'$.transcript_order') != json_extract(data,'$.event_seq')"
+)
+WB_MEETING_NESTED_PATH_WHERE = (
+    "kind='wb_meeting' AND ("
+    "instr(coalesce(json_extract(data,'$.directory'),''), '/') > 0"
+    " OR instr(coalesce(json_extract(data,'$.directory'),''), '..') > 0"
+    " OR instr(coalesce(json_extract(data,'$.output_root'),''), '..') > 0"
+    ")"
+)
+
 
 def fts_segment_tokens(text):
     if not text:
@@ -113,10 +152,16 @@ class LiveStore:
                 expected_indexes = {
                     "idx_records_meeting_id", "idx_records_state", "idx_records_bm_job_status",
                     "idx_records_reading_due",
-                    "idx_events_non_interim", "idx_records_seg_disputed",
+                    "idx_events_non_interim_seq", "idx_records_seg_disputed",
+                    "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
+                    "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
+                    "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
+                    "idx_wb_seg_reordered", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                 }
+                if "idx_events_non_interim" in existing_indexes:
+                    db.execute("DROP INDEX IF EXISTS idx_events_non_interim")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_meeting_id ON records(kind, json_extract(data, '$.meeting_id'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_state ON records(kind, json_extract(data, '$.state'))")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_bm_job_status ON records(kind, json_extract(data, '$.status')) WHERE kind='wb_business_memory_job'")
@@ -124,7 +169,21 @@ class LiveStore:
                     ON records(json_extract(data, '$.transcript_reading.not_before'), id)
                     WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
-                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim ON events(meeting, json_extract(data, '$.type'), seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_summary_state ON records(json_extract(data,'$.summary.state'), id) WHERE kind='wb_meeting'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audit_state ON records(json_extract(data,'$.claim_audit.state'), id) WHERE kind='wb_meeting'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_coord_state ON records(json_extract(data,'$.coordinator_state'), id) WHERE kind='wb_meeting'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_merged_state ON records(json_extract(data,'$.merged_audio.state'), id) WHERE kind='wb_meeting'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_active_del ON records(json_extract(data,'$.state'), id) WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_audio_arch_pend ON records(json_extract(data,'$.audio_archive_pending'), id) WHERE kind='wb_meeting'")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_no_output_root ON records(id) WHERE {WB_MEETING_NO_OUTPUT_ROOT_WHERE}")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_recover_extra ON records(id) WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered
+                    ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), json_extract(data,'$.event_seq'))
+                    WHERE {WB_SEG_REORDERED_WHERE}""")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
+                db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
@@ -180,6 +239,7 @@ class LiveStore:
             state TEXT, basis_stale INTEGER, path TEXT, hash TEXT, created_at REAL
         )""")
         db.execute("CREATE INDEX IF NOT EXISTS idx_wb_d_meta_mid ON wb_document_meta(meeting_id)")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_wb_doc_meta_unsaved ON wb_document_meta(meeting_id) WHERE state IN ('pending','save_failed')")
         db.execute("""CREATE TABLE IF NOT EXISTS wb_segment_meta(
             id TEXT PRIMARY KEY, meeting_id TEXT, event_seq INTEGER, type TEXT,
             transcript_disputed INTEGER, text_len INTEGER
@@ -389,8 +449,11 @@ class LiveStore:
         }
 
     @staticmethod
-    def optimize_segment_fts(db):
-        db.execute("INSERT INTO wb_segment_fts(wb_segment_fts) VALUES('optimize')")
+    def optimize_segment_fts(db, *, incremental=False):
+        if incremental:
+            db.execute("INSERT INTO wb_segment_fts(wb_segment_fts, rank) VALUES('merge', -16)")
+        else:
+            db.execute("INSERT INTO wb_segment_fts(wb_segment_fts) VALUES('optimize')")
 
     def _chmod_files(self):
         for suffix in ("", "-wal", "-shm"):
@@ -436,6 +499,8 @@ class LiveStore:
         db = sqlite3.connect(self.path, timeout=10, isolation_level=None, check_same_thread=False)
         try:
             db.row_factory = sqlite3.Row
+            db.execute("PRAGMA cache_size=-65536")
+            db.execute("PRAGMA temp_store=MEMORY")
             if write:
                 db.execute("PRAGMA foreign_keys=ON")
                 db.execute("PRAGMA synchronous=FULL")
@@ -448,6 +513,12 @@ class LiveStore:
 
     def _release_conn(self, db, write, reusable=True):
         limit = 4 if write else 8
+        if write and reusable:
+            try:
+                if db.execute("PRAGMA secure_delete").fetchone()[0]:
+                    db.execute("PRAGMA secure_delete=OFF")
+            except sqlite3.Error:
+                reusable = False
         if reusable and sqlite3.connect is _ORIG_SQLITE_CONNECT:
             with self._pool_lock:
                 pool = self._write_pool if write else self._read_pool

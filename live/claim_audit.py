@@ -288,22 +288,31 @@ def decode_json_object(raw: Any) -> dict[str, Any]:
     return obj
 
 
+_PUNCT_WS_RE = re.compile(r"[\s，。、“”\"'‘’：:；;！？!?,.\-—（）()《》<>]")
+_NUM_ONLY_RE = re.compile(r"[\d.%％]+")
+_GENERIC_ENTITY_TERMS: frozenset[str] = frozenset({
+    "问题", "风险", "方案", "项目", "系统", "平台", "数据", "模型", "能力", "情况",
+    "效果", "指标", "占比", "比例", "数量", "时间", "周期", "成本", "价格", "版本",
+    "功能", "业务", "客户", "内部", "外部", "当前", "目前", "现有", "全部", "整体",
+    "部分", "相关", "具体", "实际", "口径", "标准", "要求", "范围", "内容", "方式",
+    "需要", "是否", "如何", "什么", "哪些", "这个", "那个", "没有", "已经", "可以",
+})
+
+
 def _norm_punct_ws(text: str) -> str:
-    return re.sub(r"[\s，。、“”\"'‘’：:；;！？!?,.\-—（）()《》<>]", "", text or "")
+    return _PUNCT_WS_RE.sub("", text or "")
 
 
 def _specific_entity_terms(text: str, extra_stopwords: frozenset[str] = frozenset()) -> set[str]:
-    terms = set(relevance_terms(text or ""))
-    generic = {
-        "问题", "风险", "方案", "项目", "系统", "平台", "数据", "模型", "能力", "情况",
-        "效果", "指标", "占比", "比例", "数量", "时间", "周期", "成本", "价格", "版本",
-        "功能", "业务", "客户", "内部", "外部", "当前", "目前", "现有", "全部", "整体",
-        "部分", "相关", "具体", "实际", "口径", "标准", "要求", "范围", "内容", "方式",
-        "需要", "是否", "如何", "什么", "哪些", "这个", "那个", "没有", "已经", "可以",
-    } | set(extra_stopwords)
+    terms = relevance_terms(text or "")
     cleaned: set[str] = set()
     for term in terms:
-        if len(term) < 2 or term in generic or re.fullmatch(r"[\d.%％]+", term):
+        if (
+            len(term) < 2
+            or term in _GENERIC_ENTITY_TERMS
+            or (extra_stopwords and term in extra_stopwords)
+            or _NUM_ONLY_RE.fullmatch(term)
+        ):
             continue
         cleaned.add(term)
     return cleaned
@@ -414,6 +423,7 @@ def consolidate_candidates(
 ) -> list[dict[str, Any]]:
     """Pre-merge cross-window / dual-path duplicates and rank dual_hit > high > round-robin."""
     merged: list[dict[str, Any]] = []
+    by_sid: dict[str, list[list[Any]]] = {}
     for raw in raw_candidates:
         sid = raw["s"]
         if sid not in valid_sids:
@@ -425,21 +435,36 @@ def consolidate_candidates(
             "origins": [raw["origin"]],
             "dual_hit": False,
         }
-        norm_obj = _norm_punct_ws(cand["object"]).lower()
-        cand_terms = _specific_entity_terms(cand["object"] + " " + cand["title"])
 
-        matched_existing = None
-        for ex in merged:
-            same_anchor = ex["s"] == sid
-            ex_obj = _norm_punct_ws(ex["object"]).lower()
-            ex_terms = _specific_entity_terms(ex["object"] + " " + ex["title"])
-            same_obj = bool(norm_obj and ex_obj and (norm_obj == ex_obj or norm_obj in ex_obj or ex_obj in norm_obj))
-            high_term_overlap = bool(cand_terms and ex_terms and _term_jaccard(cand_terms, ex_terms) >= 0.45)
-            if same_anchor and (same_obj or high_term_overlap):
-                matched_existing = ex
-                break
+        bucket = by_sid.get(sid)
+        matched_entry: list[Any] | None = None
+        norm_obj: str | None = None
+        cand_terms: set[str] | None = None
+        if bucket:
+            norm_obj = _norm_punct_ws(cand["object"]).lower()
+            for entry in bucket:
+                ex = entry[0]
+                ex_obj = entry[1]
+                if ex_obj is None:
+                    ex_obj = _norm_punct_ws(ex["object"]).lower()
+                    entry[1] = ex_obj
+                if norm_obj and ex_obj and (norm_obj == ex_obj or norm_obj in ex_obj or ex_obj in norm_obj):
+                    matched_entry = entry
+                    break
+                if cand_terms is None:
+                    cand_terms = _specific_entity_terms(cand["object"] + " " + cand["title"])
+                if not cand_terms:
+                    continue
+                ex_terms = entry[2]
+                if ex_terms is None:
+                    ex_terms = _specific_entity_terms(ex["object"] + " " + ex["title"])
+                    entry[2] = ex_terms
+                if ex_terms and _term_jaccard(cand_terms, ex_terms) >= 0.45:
+                    matched_entry = entry
+                    break
 
-        if matched_existing is not None:
+        if matched_entry is not None:
+            matched_existing = matched_entry[0]
             if cand["origin"] not in matched_existing["origins"]:
                 matched_existing["origins"].append(cand["origin"])
             if {"open_claims", "adversarial_gaps"} <= set(matched_existing["origins"]):
@@ -454,8 +479,14 @@ def consolidate_candidates(
                 matched_existing["impact"] = cand["impact"]
                 matched_existing["needed_evidence"] = cand["needed_evidence"]
                 matched_existing["origin"] = "adversarial_gaps"
+                matched_entry[2] = None
         else:
             merged.append(cand)
+            entry = [cand, norm_obj, cand_terms]
+            if bucket is None:
+                by_sid[sid] = [entry]
+            else:
+                bucket.append(entry)
 
     if len(merged) <= max_candidates:
         return merged

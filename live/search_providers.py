@@ -14,10 +14,72 @@ from collections import OrderedDict
 from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection as _Urllib3HTTPConnection
 
 from live.failure_diagnostics import RequestOutcomeUnknown, describe_failure, request_details, transport_details
 from live.model_transport import ModelSessions, ModelRequestError, model_http_error
 from live.provider_settings import loopback_url, search_fetch_endpoint, search_request_endpoint
+
+
+def _build_keepalive_socket_options():
+    opts = list(getattr(_Urllib3HTTPConnection, "default_socket_options", ()))
+    opts.append((socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1))
+    if hasattr(socket, "TCP_KEEPALIVE"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 15))
+    elif hasattr(socket, "TCP_KEEPIDLE"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 15))
+    if hasattr(socket, "TCP_KEEPINTVL"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5))
+    if hasattr(socket, "TCP_KEEPCNT"):
+        opts.append((socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3))
+    return opts
+
+
+_KEEPALIVE_SOCKET_OPTIONS = tuple(_build_keepalive_socket_options())
+
+
+class KeepAliveHTTPAdapter(HTTPAdapter):
+    """Pooled HTTP adapter with TCP keepalive for fast mid-flight disconnect detection."""
+
+    def __init__(self, *args, **kwargs):
+        self._socket_options = list(_KEEPALIVE_SOCKET_OPTIONS)
+        super().__init__(*args, **kwargs)
+
+    def init_poolmanager(self, connections, maxsize, block=False, **pool_kwargs):
+        pool_kwargs.setdefault("socket_options", self._socket_options)
+        return super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+    def proxy_manager_for(self, proxy, **proxy_kwargs):
+        proxy_kwargs.setdefault("socket_options", self._socket_options)
+        return super().proxy_manager_for(proxy, **proxy_kwargs)
+
+
+def install_keepalive_adapter(session):
+    if getattr(session, "_vera_keepalive_mounted", False):
+        return session
+    adapter = KeepAliveHTTPAdapter(pool_connections=8, pool_maxsize=16)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    session._vera_keepalive_mounted = True
+    return session
+
+
+def set_response_socket_timeout(response, timeout_seconds):
+    if not timeout_seconds or timeout_seconds <= 0:
+        return
+    raw = getattr(response, "raw", None)
+    if raw is None:
+        return
+    fp = getattr(raw, "_fp", None)
+    sock = getattr(getattr(getattr(fp, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        sock = getattr(getattr(raw, "_connection", None), "sock", None)
+    if sock is not None and hasattr(sock, "settimeout"):
+        try:
+            sock.settimeout(timeout_seconds)
+        except OSError:
+            pass
 
 
 _IPV6_LOCAL_NAT64 = ipaddress.ip_network("64:ff9b:1::/48")
@@ -105,6 +167,9 @@ def clean_source_text(text):
 class SearchHTTP:
     _CACHE_TTL_SECONDS = 600
     _CACHE_MAX_ENTRIES = 128
+    _CONNECT_TIMEOUT_SECONDS = 5.0
+    _READ_IDLE_TIMEOUT_SECONDS = 15.0
+    _TOTAL_TIMEOUT_SECONDS = 25.0
     supports_fast_mode = False
     supports_deferred_fetch = False
     _api_key_header = "Authorization"
@@ -177,11 +242,15 @@ class SearchHTTP:
                 return json.loads(cached_raw)
         reservation = self.budget.reserve()
         started = time.monotonic()
+        total_timeout = float(self._TOTAL_TIMEOUT_SECONDS)
+        idle_timeout = min(float(self._READ_IDLE_TIMEOUT_SECONDS), total_timeout)
+        deadline = started + total_timeout
         with self.sessions.acquire() as session:
+            install_keepalive_adapter(session)
             try:
                 key_value = "Bearer " + key if self._api_key_header == "Authorization" else key
                 headers = {self._api_key_header: key_value, **self._extra_headers}
-                options = {"timeout": (5, 25), "stream": True, "allow_redirects": False}
+                options = {"timeout": (float(self._CONNECT_TIMEOUT_SECONDS), idle_timeout), "stream": True, "allow_redirects": False}
                 if before_dispatch:
                     try:
                         request = session.prepare_request(requests.Request("POST", endpoint, headers=headers, json=payload))
@@ -207,14 +276,16 @@ class SearchHTTP:
                     chunks, size = [], 0
                     for chunk in response.iter_content(32768):
                         size += len(chunk)
-                        if size > 1_000_000 or time.monotonic() - started > 25:
+                        remaining = deadline - time.monotonic()
+                        if size > 1_000_000 or remaining <= 0:
                             diagnostic = request_details("response_too_large" if size > 1_000_000 else "response_deadline", "search",
-                                timeout=25, elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
+                                timeout=int(round(total_timeout)), elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
                             self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": "response_limit", "diagnostic": diagnostic})
                             raise SearchOutcomeUnknown(diagnostic=diagnostic)
                         chunks.append(chunk)
+                        set_response_socket_timeout(response, max(0.05, min(idle_timeout, remaining)))
             except requests.RequestException as exc:
-                diagnostic = transport_details(exc, "search", timeout=25,
+                diagnostic = transport_details(exc, "search", timeout=int(round(total_timeout)),
                     elapsed_ms=round((time.monotonic() - started) * 1000), request_id=reservation)
                 self.budget.record(reservation, {"state": "outcome_unknown", "error_kind": type(exc).__name__, "diagnostic": diagnostic})
                 raise SearchOutcomeUnknown(diagnostic=diagnostic) from None

@@ -409,26 +409,83 @@ class DetectionRecovery:
                 self.store._put(db, 'wb_detection_task', other['id'], other)
         return outstanding + task['known_failures']
 
+    @staticmethod
+    def _fetch_segments_by_refs(db, mid, refs, *, final_only=False):
+        needed_keys = sorted({
+            f"{mid}:{r['segment_id']}"
+            for r in refs
+            if isinstance(r, dict) and r.get('segment_id')
+        })
+        result = {}
+        for offset in range(0, len(needed_keys), 200):
+            chunk = needed_keys[offset:offset + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            for (raw,) in db.execute(
+                f"SELECT data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ):
+                seg = json.loads(raw)
+                if final_only and seg.get('type') != 'transcript.final':
+                    continue
+                if final_only:
+                    result[(seg['id'], seg['revision'])] = seg
+                else:
+                    result[seg['id']] = seg
+        return result
+
     def detection_recovery_work(self, principal):
+        pid = principal['project_id']
+        now = time.time()
         with self.store.read_transaction() as db:
-            self.store._acl(db, principal, principal['project_id'], {'agent'})
-            has_pending = db.execute(
-                "SELECT 1 FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending' AND coalesce(json_extract(data,'$.next_at'),0)<=? LIMIT 1",
-                (time.time(),),
-            ).fetchone()
-            if not has_pending:
+            self.store._acl(db, principal, pid, {'agent'})
+            pending_rows = db.execute(
+                "SELECT data FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending' AND coalesce(json_extract(data,'$.next_at'),0)<=?",
+                (now,),
+            ).fetchall()
+            if not pending_rows:
+                return None
+            meeting_cache = {}
+            recipient_cache = {}
+            actionable = False
+            for (raw_task,) in pending_rows:
+                task = json.loads(raw_task)
+                mid = task['meeting_id']
+                if mid not in meeting_cache:
+                    row = db.execute("SELECT data FROM records WHERE kind='wb_meeting' AND id=?", (mid,)).fetchone()
+                    meeting_cache[mid] = json.loads(row[0]) if row else None
+                m = meeting_cache[mid]
+                if (not m or m['project_id'] != pid or m['state'] not in {'active', 'ended'}
+                        or m['research_paused'] or self.blocked_reason(m, db=db, _recipient_cache=recipient_cache)):
+                    continue
+                if unmarked_proposal(m, task):
+                    actionable = True
+                    break
+                if m.get('coordinator_error') or not self.detection_service_ready(m):
+                    continue
+                actionable = True
+                break
+            if not actionable:
                 return None
         with self.store.transaction() as db:
-            self.store._acl(db, principal, principal['project_id'], {'agent'})
+            self.store._acl(db, principal, pid, {'agent'})
+            now = time.time()
             tasks = sorted(
-                (json.loads(r[0]) for r in db.execute("SELECT data FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending'")),
+                (json.loads(r[0]) for r in db.execute(
+                    "SELECT data FROM records WHERE kind='wb_detection_task' AND json_extract(data,'$.state')='pending' AND coalesce(json_extract(data,'$.next_at'),0)<=?",
+                    (now,),
+                )),
                 key=lambda t: (t.get('last_claim_at', 0), t['created_at']),
             )
+            meeting_cache = {}
+            recipient_cache = {}
             for task in tasks:
-                if task['state'] != 'pending' or task.get('next_at', 0) > time.time():
+                if task['state'] != 'pending' or task.get('next_at', 0) > now:
                     continue
-                m = self.store._get(db, 'wb_meeting', task['meeting_id'])
-                if m['project_id'] != principal['project_id'] or m['state'] not in {'active', 'ended'} or m['research_paused'] or self.blocked_reason(m, db=db):
+                mid = task['meeting_id']
+                if mid not in meeting_cache:
+                    meeting_cache[mid] = self.store._get(db, 'wb_meeting', mid)
+                m = meeting_cache[mid]
+                if m['project_id'] != pid or m['state'] not in {'active', 'ended'} or m['research_paused'] or self.blocked_reason(m, db=db, _recipient_cache=recipient_cache):
                     continue
                 if unmarked_proposal(m, task):
                     task.update(state='needs_review', lease=None, updated_at=time.time(), issues=[{
@@ -440,7 +497,9 @@ class DetectionRecovery:
                 # A service incident must not be amplified by this meeting's gaps.
                 if m.get('coordinator_error') or not self.detection_service_ready(m):
                     continue
-                current = {(s['id'], s['revision']): s for s in self._items(db, 'wb_segment', m['id']) if s['type'] == 'transcript.final'}
+                current = self._fetch_segments_by_refs(
+                    db, m['id'], (*task['source_refs'], *task['context_refs']), final_only=True
+                )
                 target_keys = {(r['segment_id'], r['revision']) for r in task['source_refs']}
                 if not target_keys.issubset(current):
                     task.setdefault('original_source_refs', task['source_refs'])
@@ -779,7 +838,7 @@ class DetectionRecovery:
             self._save(db, m)
             return {'id': tid, 'state': task['state']}
 
-    def detection_task_snapshot(self, db, m):
+    def detection_task_snapshot(self, db, m, *, questions=None):
         def titles(proposals):
             return list(dict.fromkeys(proposal['title'].strip() for proposal in proposals
                 if isinstance(proposal.get('title'), str) and proposal['title'].strip()))
@@ -787,8 +846,11 @@ class DetectionRecovery:
         tasks = [t for t in self._detection_tasks(db, m['id']) if t['state'] not in DETECTION_TERMINAL_STATES]
         if not tasks:
             return []
-        current = {s['id']: s for s in self._items(db, 'wb_segment', m['id'])}
-        questions = self._items(db, 'wb_question', m['id'])
+        current = self._fetch_segments_by_refs(
+            db, m['id'], (r for task in tasks for r in task.get('source_refs', ()))
+        )
+        if questions is None:
+            questions = self._items(db, 'wb_question', m['id'])
         rows = []
         for task in tasks:
             segments = [current[r['segment_id']] for r in task['source_refs'] if r['segment_id'] in current]

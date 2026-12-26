@@ -117,15 +117,24 @@ class CleanupTests(unittest.TestCase):
             app = self.normal()
             c, owner = app.test_client(), self.helper.owner
             for endpoint in ("/live/v2/home", f"/live/v2/meetings/{mid}/snapshot"):
+                local_etag = None
                 for who, env in ((owner, {}), (self.helper.member, {}), (owner, {"REMOTE_ADDR":"192.0.2.1"})):
                     actual = c.get(endpoint, headers=who, environ_overrides=env)
                     self.assertEqual(actual.status_code, 200)
                     if who == owner and not env:
                         self.assertTrue(actual.json["capabilities"]["speaker_cleanup_available"])
-                        self.assertNotIn("ETag", actual.headers)
+                        local_etag = actual.headers.get("ETag")
+                        self.assertTrue(local_etag)
                         self.assertEqual(actual.headers["Cache-Control"], "no-store")
+                        revalidated = c.get(endpoint, headers={**who, "If-None-Match": local_etag}, environ_overrides=env)
+                        self.assertEqual(revalidated.status_code, 304)
+                        self.assertEqual(revalidated.headers["Cache-Control"], "no-store")
                     else:
                         self.assertNotIn("speaker_cleanup_available", actual.json["capabilities"])
+                        self.assertNotEqual(actual.headers.get("ETag"), local_etag)
+                        cross = c.get(endpoint, headers={**who, "If-None-Match": local_etag}, environ_overrides=env)
+                        self.assertEqual(cross.status_code, 200)
+                        self.assertNotIn("speaker_cleanup_available", cross.json["capabilities"])
                     self.assertNotIn("speaker_profiles_review", actual.json["capabilities"])
             self.assertEqual(c.get(f"/live/v2/meetings/{mid}/speaker-cleanup", headers=owner).json["state"], "can_revoke")
             self.assertEqual(c.get(REST, headers=self.helper.member).status_code, 404)

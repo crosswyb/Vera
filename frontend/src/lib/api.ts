@@ -20,6 +20,7 @@ export interface ApiRequestOptions {
   onAccessDenied?: () => void
   onServerTime?: (seconds: number) => void
   signal?: AbortSignal
+  timeoutMs?: number
   token?: string
 }
 
@@ -30,22 +31,77 @@ export interface ApiClientConfig {
   onUnauthorized?: (generation: number) => void
 }
 
-const MAX_ETAG_ENTRIES = 160
-const latestRead = new Map<string, symbol>()
-const etagCache = new Map<string, { etag: string; data: unknown }>()
+const DEFAULT_GET_TIMEOUT_MS = 15_000
+const MAX_ETAG_ENTRIES = 48
+const MAX_ETAG_TOTAL_BYTES = 8 * 1024 * 1024
+const MAX_STATIC_BLOB_BYTES = 512 * 1024
+const MAX_POLLED_ENTRY_BYTES = 4 * 1024 * 1024
 
-function setEtagEntry(key: string, value: { etag: string; data: unknown }) {
-  if (etagCache.has(key)) etagCache.delete(key)
-  etagCache.set(key, value)
-  if (etagCache.size > MAX_ETAG_ENTRIES) {
-    const oldest = etagCache.keys().next().value
-    if (oldest !== undefined) etagCache.delete(oldest)
+interface EtagCacheEntry {
+  etag: string
+  data: unknown
+  bytes: number
+}
+
+const latestRead = new Map<string, symbol>()
+const etagCache = new Map<string, EtagCacheEntry>()
+let etagCacheBytes = 0
+
+function isPolledEtagPath(path: string): boolean {
+  return (
+    path === '/live/v2/home' ||
+    path === '/live/v2/settings/business-memory' ||
+    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes)(?:[/?]|$)/.test(path)
+  )
+}
+
+function deleteEtagEntry(key: string) {
+  const existing = etagCache.get(key)
+  if (!existing) return
+  etagCacheBytes = Math.max(0, etagCacheBytes - existing.bytes)
+  etagCache.delete(key)
+}
+
+function touchEtagEntry(key: string): EtagCacheEntry | undefined {
+  const existing = etagCache.get(key)
+  if (!existing) return undefined
+  etagCache.delete(key)
+  etagCache.set(key, existing)
+  return existing
+}
+
+function setEtagEntry(key: string, path: string, etag: string, data: unknown, payloadBytes: number) {
+  const maxPayloadBytes = isPolledEtagPath(path) ? MAX_POLLED_ENTRY_BYTES : MAX_STATIC_BLOB_BYTES
+  if (payloadBytes > maxPayloadBytes) {
+    deleteEtagEntry(key)
+    return
   }
+  const bytes = Math.max(64, payloadBytes * 2)
+  if (bytes > MAX_ETAG_TOTAL_BYTES) {
+    deleteEtagEntry(key)
+    return
+  }
+  deleteEtagEntry(key)
+  while (
+    etagCache.size >= MAX_ETAG_ENTRIES ||
+    (etagCache.size > 0 && etagCacheBytes + bytes > MAX_ETAG_TOTAL_BYTES)
+  ) {
+    const oldest = etagCache.keys().next().value
+    if (oldest === undefined) break
+    deleteEtagEntry(oldest)
+  }
+  etagCache.set(key, { etag, data, bytes })
+  etagCacheBytes += bytes
 }
 
 export function clearApiEtagCache() {
   etagCache.clear()
+  etagCacheBytes = 0
   latestRead.clear()
+}
+
+export function getApiEtagCacheStats() {
+  return { entries: etagCache.size, bytes: etagCacheBytes }
 }
 
 export function createApiClient(config: ApiClientConfig) {
@@ -67,33 +123,66 @@ export function createApiClient(config: ApiClientConfig) {
     }
     const evidenceRead = /^\/live\/v2\/meetings\/[^/]+\/questions\/[^/]+\/evidence$/.test(path)
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
-    const skipCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
+    const speakerLocalMeetingRead = /^\/live\/v2\/meetings\/[^/]+\/speaker-local(?:[/?]|$)/.test(path)
+    const minutesSectionRead = /^\/live\/v2\/meetings\/[^/]+\/minutes(?:[/?]|$)/.test(path)
+    const noDiskCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
+    const skipMemoryEtag =
+      opts.fresh === true ||
+      localMaterial ||
+      (speakerReview && !speakerLocalMeetingRead) ||
+      (privateMinutes && !minutesSectionRead)
     const fileForm = localMaterial && opts.body instanceof FormData ? opts.body : null
     const token = opts.token ?? config.getToken()
     const generation = config.getAuthGeneration()
     const method = opts.method ?? (opts.body !== undefined ? 'POST' : 'GET')
-    const key = !skipCache && method === 'GET' && token ? `${token}:${path}` : null
+    const key = !skipMemoryEtag && method === 'GET' && token ? `${token}:${path}` : null
     // A 304 validates the payload paired with the outgoing If-None-Match,
     // not whatever a concurrent response has since placed under this path.
-    const cached = key ? etagCache.get(key) : undefined
+    const cached = key ? touchEtagEntry(key) : undefined
     const headers: Record<string, string> = {}
     if (token) {
       headers.Authorization = `Bearer ${token}`
     }
     if (method !== 'GET') {
       if (!fileForm) headers['Content-Type'] = 'application/json'
-    } else if (skipCache) {
-      headers['Cache-Control'] = 'no-store'
-    } else if (cached && (!opts.etag || opts.etag === cached.etag)) {
-      headers['If-None-Match'] = cached.etag
+    } else {
+      if (noDiskCache) {
+        headers['Cache-Control'] = 'no-store'
+      }
+      if (cached && (!opts.etag || opts.etag === cached.etag)) {
+        headers['If-None-Match'] = cached.etag
+      }
+    }
+
+    const timeoutMs = opts.timeoutMs ?? (method === 'GET' ? DEFAULT_GET_TIMEOUT_MS : 0)
+    let controller: AbortController | null = null
+    let timeoutTimer: ReturnType<typeof setTimeout> | null = null
+    let timedOut = false
+    let onExternalAbort: (() => void) | null = null
+    let signal = opts.signal
+    if (timeoutMs > 0 && Number.isFinite(timeoutMs)) {
+      controller = new AbortController()
+      signal = controller.signal
+      if (opts.signal) {
+        if (opts.signal.aborted) {
+          controller.abort(opts.signal.reason)
+        } else {
+          onExternalAbort = () => controller?.abort(opts.signal?.reason)
+          opts.signal.addEventListener('abort', onExternalAbort, { once: true })
+        }
+      }
+      timeoutTimer = setTimeout(() => {
+        timedOut = true
+        controller?.abort(new DOMException('请求超时', 'TimeoutError'))
+      }, timeoutMs)
     }
 
     const init: RequestInit = {
       method,
       headers,
-      signal: opts.signal,
+      signal,
       credentials: 'same-origin',
-      ...(skipCache || evidenceRead || meetingLearning ? { redirect: 'error', cache: 'no-store' } : {}),
+      ...(noDiskCache || evidenceRead || meetingLearning ? { redirect: 'error', cache: 'no-store' } : {}),
     }
     if (method !== 'GET') {
       init.body = fileForm ?? JSON.stringify(opts.body === undefined ? {} : opts.body)
@@ -107,6 +196,7 @@ export function createApiClient(config: ApiClientConfig) {
         if (config.getAuthGeneration() !== generation) throw new DOMException('登录已变化', 'AbortError')
         const tag = res.headers.get('ETag')
         if (cached && cached.etag === headers['If-None-Match'] && (tag === null || tag === cached.etag)) {
+          if (key) touchEtagEntry(key)
           return cached.data as T
         }
         throw new ApiError('缺少匹配的本机缓存，请刷新后再试。', 304)
@@ -149,8 +239,8 @@ export function createApiClient(config: ApiClientConfig) {
 
       if (!opts.signal?.aborted && (!opts.isCurrent || opts.isCurrent()) && (!key || latestRead.get(key) === request)) {
         const resEtag = res.headers.get('ETag')
-        if (key && resEtag && payload != null) setEtagEntry(key, { etag: resEtag, data: payload })
-        else if (key) etagCache.delete(key)
+        if (key && resEtag && payload != null) setEtagEntry(key, path, resEtag, payload, text.length)
+        else if (key) deleteEtagEntry(key)
         // A 304 reuses the original body, not a fresh sample of server time.
         const seconds = (payload as { server_time?: unknown } | null)?.server_time
         if (res.status === 200 && typeof seconds === 'number' && Number.isFinite(seconds)) {
@@ -159,7 +249,16 @@ export function createApiClient(config: ApiClientConfig) {
       }
       if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|permission|profile-use|identity|remove|decide|withdraw|speaker-binding|revoke|retry|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()
       return payload as T
+    } catch (error) {
+      if (timedOut && !opts.signal?.aborted) {
+        throw new ApiError('请求超时，请重试', 408, { code: 'request_timeout' })
+      }
+      throw error
     } finally {
+      if (timeoutTimer !== null) clearTimeout(timeoutTimer)
+      if (opts.signal && onExternalAbort) {
+        opts.signal.removeEventListener('abort', onExternalAbort)
+      }
       if (key && latestRead.get(key) === request) latestRead.delete(key)
     }
   }

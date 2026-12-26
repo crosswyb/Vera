@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 import requests
 from pydantic import ConfigDict, Field, field_validator
 
+from live.model_transport import ModelSessions
 from live.store import require, uid
 from live.workbench_contracts import Contract
 
@@ -304,10 +305,16 @@ class SpeechSettingsUpdate(Contract):
 class DashScopeVocabularySync:
     """Compile and cache Bailian Fun-ASR hotword vocabularies from meeting memory."""
 
+    _CACHE_MAX_ENTRIES = 128
+
     def __init__(self):
         self._lock = threading.Lock()
         self._cache = {}
         self._cache_key = secrets.token_bytes(32)
+        self._sessions = ModelSessions()
+
+    def close(self):
+        self._sessions.close()
 
     @staticmethod
     def extract_terms(memory_entries=(), preferred_terms=(), meeting_title='', *, limit=500, fallback_terms=()):
@@ -370,8 +377,10 @@ class DashScopeVocabularySync:
             },
         }
         try:
-            with requests.Session() as session:
-                session.trust_env = False
+            from live.search_providers import install_keepalive_adapter
+
+            with self._sessions.acquire() as session:
+                install_keepalive_adapter(session)
                 resp = session.post(
                     url,
                     headers={'Authorization': 'Bearer ' + api_key, 'Content-Type': 'application/json'},
@@ -384,8 +393,13 @@ class DashScopeVocabularySync:
             data = resp.json()
             vocab_id = str((data.get('output') or {}).get('vocabulary_id') or '').strip()
             if vocab_id and re.fullmatch(r'[a-zA-Z0-9._-]+', vocab_id):
+                now = time.monotonic()
                 with self._lock:
-                    self._cache[fingerprint] = (vocab_id, time.monotonic() + 3600)
+                    if len(self._cache) >= self._CACHE_MAX_ENTRIES:
+                        self._cache = {k: v for k, v in self._cache.items() if v[1] > now}
+                        if len(self._cache) >= self._CACHE_MAX_ENTRIES:
+                            self._cache.pop(next(iter(self._cache)))
+                    self._cache[fingerprint] = (vocab_id, now + 3600)
                 return vocab_id
         except Exception:
             return ''

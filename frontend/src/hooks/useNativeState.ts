@@ -1,6 +1,141 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { NativeState } from '../lib/types'
 import { isNativeAvailable, postNative, readInitialNativeState } from '../lib/nativeBridge'
+
+export interface AudioLevelsSnapshot {
+  sourceLevels?: Record<string, number>
+  sourceFrames?: Record<string, number>
+}
+
+let latestAudioLevels: AudioLevelsSnapshot | null = null
+let activeBridgeCount = 0
+let directAudioWindowBound = false
+const audioListeners = new Set<() => void>()
+
+function shallowRecordEqual(
+  a: Record<string, number> | undefined,
+  b: Record<string, number> | undefined,
+): boolean {
+  if (a === b) return true
+  if (!a || !b) return false
+  const keysA = Object.keys(a)
+  const keysB = Object.keys(b)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    if (!Object.hasOwn(b, k) || a[k] !== b[k]) return false
+  }
+  return true
+}
+
+function deepEqualValues(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!deepEqualValues(a[i], b[i])) return false
+    }
+    return true
+  }
+  const objA = a as Record<string, unknown>
+  const objB = b as Record<string, unknown>
+  const keysA = Object.keys(objA)
+  const keysB = Object.keys(objB)
+  if (keysA.length !== keysB.length) return false
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    if (!Object.hasOwn(objB, k) || !deepEqualValues(objA[k], objB[k])) return false
+  }
+  return true
+}
+
+function nativeStatesEqualIgnoringAudioLevels(
+  prev: NativeState | null,
+  next: NativeState | null,
+): boolean {
+  if (prev === next) return true
+  if (!prev || !next) return false
+  const prevRec = prev as Record<string, unknown>
+  const nextRec = next as Record<string, unknown>
+  const keysA = Object.keys(prevRec)
+  const keysB = Object.keys(nextRec)
+  for (let i = 0; i < keysA.length; i++) {
+    const k = keysA[i]
+    if (k === 'sourceLevels' || k === 'sourceFrames') continue
+    if (!deepEqualValues(prevRec[k], nextRec[k])) return false
+  }
+  for (let i = 0; i < keysB.length; i++) {
+    const k = keysB[i]
+    if (k === 'sourceLevels' || k === 'sourceFrames') continue
+    if (!Object.hasOwn(prevRec, k) && nextRec[k] !== undefined) return false
+  }
+  return true
+}
+
+function publishAudioLevels(detail: NativeState | null) {
+  if (!detail) return
+  const nextLevels = detail.sourceLevels
+  const nextFrames = detail.sourceFrames
+  if (
+    latestAudioLevels &&
+    shallowRecordEqual(latestAudioLevels.sourceLevels, nextLevels) &&
+    shallowRecordEqual(latestAudioLevels.sourceFrames, nextFrames)
+  ) {
+    return
+  }
+  latestAudioLevels = { sourceLevels: nextLevels, sourceFrames: nextFrames }
+  audioListeners.forEach((listener) => listener())
+}
+
+function onDirectNativeAudioEvent(event: Event) {
+  const detail = (event as CustomEvent<NativeState>).detail
+  if (detail && typeof detail === 'object') {
+    publishAudioLevels(detail)
+  }
+}
+
+function subscribeAudioLevels(listener: () => void): () => void {
+  audioListeners.add(listener)
+  if (activeBridgeCount === 0 && !directAudioWindowBound && typeof window !== 'undefined') {
+    directAudioWindowBound = true
+    window.addEventListener('zsjh-native-state', onDirectNativeAudioEvent)
+  }
+  return () => {
+    audioListeners.delete(listener)
+    if (audioListeners.size === 0 && directAudioWindowBound && typeof window !== 'undefined') {
+      directAudioWindowBound = false
+      window.removeEventListener('zsjh-native-state', onDirectNativeAudioEvent)
+    }
+    if (audioListeners.size === 0 && activeBridgeCount === 0) {
+      latestAudioLevels = null
+    }
+  }
+}
+
+function subscribeNoop(): () => void {
+  return () => {}
+}
+
+function getAudioLevelsSnapshot(): AudioLevelsSnapshot | null {
+  return latestAudioLevels
+}
+
+function getNullAudioLevels(): AudioLevelsSnapshot | null {
+  return null
+}
+
+/**
+ * Subscribe to high-frequency (1-2Hz) native audio level/frame updates only when
+ * the Audio Monitor popover is visible, preventing root App re-renders.
+ */
+export function useAudioLevels(enabled: boolean): AudioLevelsSnapshot | null {
+  return useSyncExternalStore(
+    enabled ? subscribeAudioLevels : subscribeNoop,
+    enabled ? getAudioLevelsSnapshot : getNullAudioLevels,
+    getNullAudioLevels,
+  )
+}
 
 export function useNativeState(callbacks?: {
   onShowRecording?: (meetingId: string) => void
@@ -9,15 +144,31 @@ export function useNativeState(callbacks?: {
   onMeetingDirty?: (meetingId?: string) => void
   onSpeechSettingsChanged?: () => void
 }) {
-  const [nativeState, setNativeState] = useState<NativeState | null>(() => readInitialNativeState())
+  const [nativeState, setNativeState] = useState<NativeState | null>(() => {
+    const initial = readInitialNativeState()
+    if (initial) publishAudioLevels(initial)
+    return initial
+  })
+  const nativeStateRef = useRef<NativeState | null>(nativeState)
+  nativeStateRef.current = nativeState
   const nativeAvailable = isNativeAvailable()
   const callbacksRef = useRef(callbacks)
   callbacksRef.current = callbacks
 
   useEffect(() => {
+    activeBridgeCount += 1
+    if (directAudioWindowBound && typeof window !== 'undefined') {
+      directAudioWindowBound = false
+      window.removeEventListener('zsjh-native-state', onDirectNativeAudioEvent)
+    }
     const onState = (event: Event) => {
       const detail = (event as CustomEvent<NativeState>).detail
       if (detail && typeof detail === 'object') {
+        publishAudioLevels(detail)
+        if (nativeStatesEqualIgnoringAudioLevels(nativeStateRef.current, detail)) {
+          return
+        }
+        nativeStateRef.current = detail
         setNativeState(detail)
       }
     }
@@ -55,6 +206,13 @@ export function useNativeState(callbacks?: {
       postNative({ action: 'requestState' })
     }
     return () => {
+      activeBridgeCount = Math.max(0, activeBridgeCount - 1)
+      if (activeBridgeCount === 0 && audioListeners.size === 0) {
+        latestAudioLevels = null
+      } else if (activeBridgeCount === 0 && audioListeners.size > 0 && !directAudioWindowBound) {
+        directAudioWindowBound = true
+        window.addEventListener('zsjh-native-state', onDirectNativeAudioEvent)
+      }
       window.removeEventListener('vera-vault-route', onVaultRoute)
       window.removeEventListener('zsjh-native-state', onState)
       window.removeEventListener('zsjh-show-recording', onShowRecording)

@@ -12,7 +12,7 @@ import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
 
 export type MemoryConfirmMode = { kind: 'enable'; futureRecipient?: string } | { kind: 'backfill' }
 
-export function BusinessMemoryConfirmDialog({
+function BusinessMemoryConfirmDialogInner({
   open,
   effectiveTheme = 'light',
   mode,
@@ -287,4 +287,10 @@ export function BusinessMemoryConfirmDialog({
       </GlassDialogContent>
     </GlassDialog>
   )
+}
+
+export function BusinessMemoryConfirmDialog(
+  props: React.ComponentProps<typeof BusinessMemoryConfirmDialogInner>,
+) {
+  return props.open ? <BusinessMemoryConfirmDialogInner {...props} /> : null
 }

@@ -6,7 +6,7 @@ type Purpose='ask'|'verify'|'understand'|'organize'
 type Hit=VaultSnippet
 interface Result {source:string;results:Hit[];next_cursor:number|null;ignored?:number;total?:number}
 /** A user-initiated, purpose-bound read. No result is fed to a model or persisted by the UI. */
-export function LocalVaultLookup({api,purpose,meetingId,initialQuery,fixedVault}:{api:VaultApi;purpose:Purpose;meetingId?:string;initialQuery?:string;fixedVault?:string}){
+export function LocalVaultLookup({api,purpose,meetingId,initialQuery,getInitialQuery,fixedVault}:{api:VaultApi;purpose:Purpose;meetingId?:string;initialQuery?:string;getInitialQuery?:()=>string;fixedVault?:string}){
   const [open,setOpen]=useState(false),[vaults,setVaults]=useState<Vault[]>([]),[vid,setVid]=useState('')
   const [q,setQ]=useState(''),[result,setResult]=useState<Result|null>(null),[busy,setBusy]=useState(false),[msg,setMsg]=useState('')
   const seq=useRef(0)
@@ -33,7 +33,7 @@ export function LocalVaultLookup({api,purpose,meetingId,initialQuery,fixedVault}
     return()=>{ctrl.abort();clearInterval(timer)}
   },[api,purpose,result,vid,viewedEpoch])
   async function show(){
-    const n=++seq.current;setMsg('');setResult(null);setQ((initialQuery??'').slice(0,128))
+    const n=++seq.current;setMsg('');setResult(null);setQ(((getInitialQuery?.()??initialQuery)??'').slice(0,128))
     if(open){setOpen(false);setBusy(false);return}
     setBusy(true);setOpen(true)
     try{const r=await api<VaultIndex>('/live/v2/vaults',{fresh:true})
