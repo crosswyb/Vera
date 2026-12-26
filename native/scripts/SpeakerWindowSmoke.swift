@@ -242,8 +242,9 @@ private extension ProductionLSEEND {
 private extension Community1Embedder {
     static func verifyAnalyticalFBankVsRealCoreML(modelDir: URL) throws {
         // Compare AnalyticalFBank + Embedding.mlmodelc vs CoreML FBank.mlmodelc + Embedding.mlmodelc
-        let analyticalEmbedder = try Community1Embedder(modelDir: modelDir)
-        precondition(analyticalEmbedder.usesAnalyticalFBank, "Expected default Community1Embedder to use AnalyticalFBank")
+        let embedder = try Community1Embedder(modelDir: modelDir)
+        let requestedCoreML = ProcessInfo.processInfo.environment["VERA_SPEAKER_COREML_FBANK"] == "1"
+        precondition(embedder.usesAnalyticalFBank == !requestedCoreML, "Wrong runtime FBank selection")
 
         let fLoaded = try SpeakerPinnedCoreML.loadIsolated(
             modelDir.appendingPathComponent("FBank.mlmodelc", isDirectory: true),
@@ -305,12 +306,18 @@ private extension Community1Embedder {
             let anaFeatures = AnalyticalFBank.shared.computeFeatures(samples16k: clip[...], scratch: &scratch)
             analyticalSingleTotalMS += Double(DispatchTime.now().uptimeNanoseconds - tA0) / 1_000_000.0
 
-            let refEmb = try analyticalEmbedder.extract(precomputedFBank: refFeatures)
-            let anaEmb = try analyticalEmbedder.extract(precomputedFBank: anaFeatures)
+            let refEmb = try embedder.extract(precomputedFBank: refFeatures)
+            let anaEmb = try embedder.extract(precomputedFBank: anaFeatures)
+            let actual = try embedder.extract(samples16k: clip[...])
+            let selected = requestedCoreML ? refEmb : anaEmb
+            precondition(cosineSimilarity(actual, selected) >= 0.99999,
+                         "Runtime FBank disagrees with selected path on \(label)")
             let cos = cosineSimilarity(refEmb, anaEmb)
             minCosine = min(minCosine, cos)
             precondition(cos >= 0.99999, "AnalyticalFBank vs FBank.mlmodelc embedding cosine too low on \(label): \(cos)")
         }
+
+        print("FBank runtime path PASS: \(requestedCoreML ? "CoreML" : "Analytical"), \(clips.count) clips")
 
         // Benchmark 32 segments: CoreML FBank vs Analytical single-core vs Analytical parallel
         let benchSlices = (0..<32).map { clips[$0 % clips.count].1[...] }
