@@ -72,7 +72,7 @@ def main(executable, backend, models=None, *, match=False):
             process = subprocess.Popen([executable],env=env,stdin=subprocess.PIPE,text=True)
             children.append(process)
             process.stdin.write(json.dumps({"workspace":str(workspace),"port":ready["port"],
-                                          "agent":ready["agent_token"],"token":token}))
+                                          "agent":ready["agent_token"],"token":token,"pollMs":50}))
             process.stdin.close()
             return process
         def counts():
@@ -84,7 +84,7 @@ def main(executable, backend, models=None, *, match=False):
             while time.monotonic() < until:
                 if counts()[state] == 1:
                     return
-                time.sleep(0.25)
+                time.sleep(0.02)
             raise AssertionError(f"native coordinator did not reach {state}; {counts()}")
         first = start()
         if match:
@@ -109,7 +109,8 @@ def main(executable, backend, models=None, *, match=False):
                 pass_file.unlink()
             start()
         else:
-            time.sleep(5)
+            # Coordinator polls every 50ms in smoke mode; 0.30s covers 6 full idle poll cycles.
+            time.sleep(0.30)
             assert counts()["waiting_vault"] == 1 and not vault.exists()
         call("/live/v2/speaker-profiles/samples/" + row["sample_id"] + "/remove",
              {"expected_sample_version":row["sample_version"]})
@@ -156,7 +157,7 @@ def test_match(fixture, call, start, first, wait_inventory, vault):
         meeting = call(path + "/snapshot")["meeting"]
         if meeting["state"] == "ended" and any(track.get("archive_state") == "saved" for track in meeting["recordings"]):
             break
-        time.sleep(0.25)
+        time.sleep(0.05)
     else:
         raise AssertionError("ordinary B end did not publish an AAC track")
 
@@ -171,7 +172,7 @@ def test_match(fixture, call, start, first, wait_inventory, vault):
             result = status()
             if result["state"] == state:
                 return result
-            time.sleep(0.25)
+            time.sleep(0.05)
         raise AssertionError((state,status()["state"]))
 
     try:
