@@ -591,13 +591,16 @@ actor SpeakerTemplateStore {
     }
 
     private static func samplesCohortSignature(_ activeSamples: [[String: Any]]) -> String {
-        activeSamples.compactMap { row -> String? in
+        let parts = activeSamples.map { row -> String in
             guard let pid = row["profile_id"] as? String,
-                  let sid = row["sample_id"] as? String else { return nil }
+                  let sid = row["sample_id"] as? String else {
+                return "<invalid>"
+            }
             let ver = (row["physical_version"] as? NSNumber)?.uint64Value ?? 0
             let gen = (row["model_generation"] as? String) ?? ""
             return "\(pid):\(sid):\(ver):\(gen)"
-        }.sorted().joined(separator: "|")
+        }.sorted()
+        return "\(activeSamples.count)#" + parts.joined(separator: "|")
     }
 
     func storeEmbedding(_ vector: [Float], projectID: String, ownerID: String, profileID: String, sampleID: String, version: UInt64, modelGeneration: UUID) throws {

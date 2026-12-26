@@ -497,12 +497,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             summary["result"] = None
         return m
 
-    def _save(self, db, m):
-        with self._ephemeral_lock:
-            lvl = self._ephemeral_levels.get(m["id"])
-            if lvl is not None and not self._capture_accepts_level(m):
-                self._ephemeral_levels.pop(m["id"], None)
-                lvl = None
+    def _save(self, db, m, *, merge_ephemeral_level=True):
+        lvl = None
+        if merge_ephemeral_level:
+            with self._ephemeral_lock:
+                lvl = self._ephemeral_levels.get(m["id"])
+                if lvl is not None and not self._capture_accepts_level(m):
+                    self._ephemeral_levels.pop(m["id"], None)
+                    lvl = None
         if lvl and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"].update(updated_at=lvl[0], level=lvl[1])
         m.pop("audio_archive_pending", None)
@@ -2308,7 +2310,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if defer_meeting_save:
                 effects["meeting_dirty"] = True
             else:
-                self._save(db, m)
+                self._save(db, m, merge_ephemeral_level=(effects.get("ephemeral_level") != ("clear", None)))
 
         if not manual:
             if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
@@ -2328,6 +2330,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
                 return prior, effects
             needs_durable_write = False
+            was_observed = bool(((m.get("capture_epochs") or {}).get(value.capture_epoch) or {}).get("observed_audio"))
             epoch_lvl = self._capture_event_binding(m, value) if value.source != "file" else None
             if value.source == "file":
                 job = m.get("audio_import", {})
@@ -2337,10 +2340,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     needs_durable_write = True
             else:
                 require(m.get("input_kind", "live") == "live", "音频导入会议不接收实时采音", 409)
-                if epoch_lvl is not None and (value.frames_received or value.audio_end_ms):
-                    raw_epoch = (m.get("capture_epochs") or {}).get(value.capture_epoch)
-                    if raw_epoch is not None and not raw_epoch.get("observed_audio"):
-                        needs_durable_write = True
+                if epoch_lvl is not None and (value.frames_received or value.audio_end_ms) and not was_observed:
+                    needs_durable_write = True
             require(m["state"] == "active", "会议已经结束" if m["state"] == "ended" else "会议数据已到期，不再接收内容", 409)
             if not needs_durable_write:
                 lvl = value.level if value.level is not None else min(value.rms or 0, 1)
@@ -2576,6 +2577,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 return {"type": value.type, "accepted": True}, effects
             if value.type == "audio.level":
                 m["capture"].update(updated_at=time.time(), level=value.level if value.level is not None else min(value.rms or 0, 1))
+                effects["ephemeral_level"] = ("clear", None)
                 _mark_or_save_meeting()
                 return {"type": value.type, "accepted": True}, effects
             if value.type == "audio.gap" and epoch is not None:
@@ -2844,7 +2846,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if not eff["is_pure_interim"]:
                     all_pure_interim = False
             if meeting_dirty:
-                self._save(db, m)
+                clear_ephemeral = any(eff.get("ephemeral_level") == ("clear", None) for eff in committed_effects)
+                self._save(db, m, merge_ephemeral_level=not clear_ephemeral)
             self._interim_write_local.active = bool(results and all_pure_interim)
 
         if committed_effects:

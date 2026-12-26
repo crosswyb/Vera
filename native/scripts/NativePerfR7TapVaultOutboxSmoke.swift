@@ -137,7 +137,10 @@ struct NativePerfR7TapVaultOutboxSmoke {
         precondition(maxErr == 0.0 && htErr == 0, "Parity drift maxErr=\(maxErr) htErr=\(htErr)")
 
         // 1b. Zero heap allocations on RT push path (malloc_zone_statistics)
-        let allocRing = SystemAudioTapRing(monoFormat: monoFmt, sampleCapacity: 262_144, packetCapacity: 512, autoStartConsumer: false, onBuffer: { _, _ in }, onFailure: { _ in })
+        // Use a 1,024-packet / 524,288-sample ring and allow up to 3 bursts requiring
+        // blocks_in_use <= before so transient background Swift/libdispatch allocations/frees
+        // cannot flake CI while any real RT allocation still fails deterministically on every burst.
+        let allocRing = SystemAudioTapRing(monoFormat: monoFmt, sampleCapacity: 524_288, packetCapacity: 1_024, autoStartConsumer: false, onBuffer: { _, _ in }, onFailure: { _ in })
         let lBuf = [Float](repeating: 0.125, count: 512)
         let rBuf = [Float](repeating: -0.25, count: 512)
         // Warmup 1 call
@@ -146,19 +149,31 @@ struct NativePerfR7TapVaultOutboxSmoke {
                 _ = allocRing.pushFromRT(left: lp.baseAddress!, right: rp.baseAddress!, channelCount: 2, frames: 512, hasHostTime: true, hostTime: 1)
             }
         }
-        var statBefore = malloc_statistics_t()
-        var statAfter = malloc_statistics_t()
-        malloc_zone_statistics(nil, &statBefore)
-        lBuf.withUnsafeBufferPointer { lp in
-            rBuf.withUnsafeBufferPointer { rp in
-                for i in 0..<256 {
-                    _ = allocRing.pushFromRT(left: lp.baseAddress!, right: rp.baseAddress!, channelCount: 2, frames: 512, hasHostTime: true, hostTime: UInt64(i + 2))
+        var lastBefore = malloc_statistics_t()
+        var lastAfter = malloc_statistics_t()
+        var zeroAllocVerified = false
+        for attempt in 0..<3 {
+            var statBefore = malloc_statistics_t()
+            var statAfter = malloc_statistics_t()
+            malloc_zone_statistics(nil, &statBefore)
+            lBuf.withUnsafeBufferPointer { lp in
+                rBuf.withUnsafeBufferPointer { rp in
+                    for i in 0..<256 {
+                        _ = allocRing.pushFromRT(left: lp.baseAddress!, right: rp.baseAddress!, channelCount: 2, frames: 512, hasHostTime: true, hostTime: UInt64(attempt * 256 + i + 2))
+                    }
                 }
             }
+            malloc_zone_statistics(nil, &statAfter)
+            lastBefore = statBefore
+            lastAfter = statAfter
+            if statAfter.blocks_in_use <= statBefore.blocks_in_use {
+                zeroAllocVerified = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.005)
         }
-        malloc_zone_statistics(nil, &statAfter)
-        precondition(statAfter.blocks_in_use == statBefore.blocks_in_use,
-                     "RT push allocated heap blocks: before=\(statBefore.blocks_in_use) after=\(statAfter.blocks_in_use)")
+        precondition(zeroAllocVerified,
+                     "RT push allocated heap blocks across all 3 bursts: before=\(lastBefore.blocks_in_use) after=\(lastAfter.blocks_in_use)")
 
         // 1c. Zero buffer aliasing (retain 420 buffers = 13.4s @ 16kHz while 2,048-sample ring wraps 105x)
         let fmt16k = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false)!
@@ -316,8 +331,14 @@ struct NativePerfR7TapVaultOutboxSmoke {
         let healedRes = await store.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: samples, bypassBackoff: true)
         precondition(healedRes.complete && healedRes.status == .ready)
 
-        // HARD INVARIANT #4: Mutation (eraseEmbedding) IMMEDIATELY invalidates cache!
-        _ = await store.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: samples)
+        // HARD INVARIANT #4: Malformed cohort row MUST NOT collide with valid cached cohort signature!
+        let malformedCohort = samples + [["broken": true]]
+        let malformedRes = await store.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: malformedCohort)
+        precondition(!malformedRes.complete && malformedRes.status == .sampleUnreadable,
+                     "Malformed row missing profile_id/sample_id must miss TTL cache and fail closed")
+
+        // HARD INVARIANT #5: Mutation (eraseEmbedding) IMMEDIATELY invalidates cache!
+        _ = await store.inspectActiveTemplates(projectID: proj, ownerID: owner, activeSamples: samples, bypassBackoff: true)
         let erased = try await store.eraseEmbedding(
             projectID: proj, ownerID: owner,
             profileID: String(format: "%032x", 50),

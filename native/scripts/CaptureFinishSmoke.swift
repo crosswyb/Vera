@@ -1832,8 +1832,12 @@ private final class FixtureBatchOutboxProtocol: URLProtocol, @unchecked Sendable
     enum Mode {
         case normalBatch
         case partialFailAt3
+        case partialFailWith404At2
         case disconnectOnceThenRecover
         case legacyStatus(Int)
+        case deletedMeeting404(String)
+        case validateJSONOrEnvelope400
+        case itemZero400WithFailedIndex
     }
     private static let lock = NSLock()
     static var mode: Mode = .normalBatch
@@ -1891,6 +1895,65 @@ private final class FixtureBatchOutboxProtocol: URLProtocol, @unchecked Sendable
                 let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
                 client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
                 client?.urlProtocol(self, didLoad: Data(#"{"error":"unsupported"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            case .deletedMeeting404(let deletedID):
+                if path.contains("/meetings/\(deletedID)/") {
+                    let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(#"{"error":"meeting not found"}"#.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+            case .validateJSONOrEnvelope400:
+                if parsed == nil {
+                    let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                    client?.urlProtocol(self, didLoad: Data(#"{"error":"请求必须是 JSON 对象"}"#.utf8))
+                    client?.urlProtocolDidFinishLoading(self)
+                    return
+                }
+            case .itemZero400WithFailedIndex:
+                let payload: [String: Any] = [
+                    "error": "字段或动作不符合实时契约",
+                    "accepted_count": 0,
+                    "failed_index": 0,
+                    "error_status": 400,
+                    "results": [],
+                ]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            case .partialFailWith404At2:
+                let accepted = min(2, events.count)
+                let results: [[String: Any]] = (0..<accepted).map { idx in
+                    let ev = events[idx]
+                    let seg = ev["segment_id"] as? String ?? "s\(idx)"
+                    return [
+                        "seq": idx + 1,
+                        "canonical_segment_id": "ep:sys:\(seg)",
+                        "current_revision": 1,
+                        "acoustic_revision": 1,
+                        "audio_start_ms": ev["audio_start_ms"] as? Int ?? 0,
+                        "audio_end_ms": ev["audio_end_ms"] as? Int ?? 500,
+                        "needs_acoustic_classification": false,
+                    ]
+                }
+                let payload: [String: Any] = [
+                    "accepted_count": accepted,
+                    "failed_index": accepted,
+                    "error_status": 404,
+                    "error_body": ["error": "not found"],
+                    "results": results,
+                    "last_seq": accepted,
+                ]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
                 client?.urlProtocolDidFinishLoading(self)
                 return
             case .disconnectOnceThenRecover:
@@ -1961,6 +2024,21 @@ private final class FixtureBatchOutboxProtocol: URLProtocol, @unchecked Sendable
             return
         }
 
+        if case .deletedMeeting404(let deletedID) = curMode, path.contains("/meetings/\(deletedID)/") {
+            let resp = HTTPURLResponse(url: url, statusCode: 404, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"error":"meeting not found"}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+        if case .validateJSONOrEnvelope400 = curMode,
+           (try? JSONSerialization.jsonObject(with: rawBody)) == nil {
+            let resp = HTTPURLResponse(url: url, statusCode: 400, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(#"{"error":"invalid json"}"#.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data("{}".utf8))
@@ -2064,7 +2142,8 @@ extension DesktopController {
         let pendingDropAfter = try CaptureEventOutbox.pendingCount(in: dirDrop)
         precondition(pendingDropAfter == 0, "Retry after disconnect must drain all 10 files cleanly")
 
-        // 4. Bulletproof 404 and 405 legacy backend fallback to single-event /audio-events
+        // 4. Bulletproof 404 and 405 legacy backend fallback to single-event /audio-events:
+        //    proves legacy 404 latches ONLY after record 0 succeeds on /audio-events, and subsequent drains stay latched.
         for code in [404, 405] {
             let dirLegacy = root.appendingPathComponent("batch-legacy-\(code)", isDirectory: true)
             let mLegacy = try populateOutbox(dirLegacy, meeting: "m-legacy-\(code)", epoch: UUID().uuidString, count: 5)
@@ -2074,11 +2153,111 @@ extension DesktopController {
             let snapL = FixtureBatchOutboxProtocol.snapshot()
             let pendingLegacy = try CaptureEventOutbox.pendingCount(in: dirLegacy)
             precondition(pendingLegacy == 0, "Legacy \(code) fallback must drain all 5 records")
+            precondition(hostLegacy.audioBatchEndpointUnsupported == true, "Legacy \(code) must latch after fallback")
             precondition(snapL.paths.first?.hasSuffix("/audio-events/batch") == true, "Must probe /batch first")
             precondition(snapL.paths.dropFirst().count == 5 && snapL.paths.dropFirst().allSatisfy { $0.hasSuffix("/audio-events") },
                          "Legacy \(code) fallback must switch immediately to single /audio-events, got \(snapL.paths)")
+            // Second drain on the same host skips /audio-events/batch completely
+            let dirLegacy2 = root.appendingPathComponent("batch-legacy-\(code)-second", isDirectory: true)
+            let mLegacy2 = try populateOutbox(dirLegacy2, meeting: "m-legacy-\(code)-2", epoch: UUID().uuidString, count: 3)
+            FixtureBatchOutboxProtocol.reset(.legacyStatus(code))
+            _ = try await hostLegacy.drainOutbox(mLegacy2, directory: dirLegacy2)
+            let snapL2 = FixtureBatchOutboxProtocol.snapshot()
+            precondition(snapL2.paths.count == 3 && snapL2.paths.allSatisfy { $0.hasSuffix("/audio-events") },
+                         "Latched legacy \(code) host must skip /batch on subsequent drains, got \(snapL2.paths)")
         }
-        print("DesktopHost outbox batching PASS: 200->4 RTTs, partial 409 prefix deletion + FIFO PendingLiveClassifyDispatch, disconnect retry, 404 & 405 fallback.")
+
+        // 5. Deleted-meeting 404 MUST NOT latch audioBatchEndpointUnsupported:
+        //    both /batch and /audio-events return 404 for m-deleted; a subsequent valid meeting on the SAME host MUST still use /audio-events/batch!
+        let dirDeleted = root.appendingPathComponent("batch-deleted-404", isDirectory: true)
+        let mDeleted = try populateOutbox(dirDeleted, meeting: "m-deleted", epoch: UUID().uuidString, count: 4)
+        let dirValidAfterDeleted = root.appendingPathComponent("batch-valid-after-deleted", isDirectory: true)
+        let mValidAfterDeleted = try populateOutbox(dirValidAfterDeleted, meeting: "m-valid-after-deleted", epoch: UUID().uuidString, count: 4)
+        FixtureBatchOutboxProtocol.reset(.deletedMeeting404("m-deleted"))
+        let hostDeleted = makeHost()
+        var sawDeleted404 = false
+        do {
+            _ = try await hostDeleted.drainOutbox(mDeleted, directory: dirDeleted)
+        } catch let err as HTTPFailure {
+            sawDeleted404 = (err.status == 404)
+        }
+        precondition(sawDeleted404, "Deleted-meeting 404 must propagate HTTPFailure(404)")
+        precondition(hostDeleted.audioBatchEndpointUnsupported == false,
+                     "Deleted-meeting 404 must NEVER latch audioBatchEndpointUnsupported")
+        let pendingDeleted = try CaptureEventOutbox.pendingCount(in: dirDeleted)
+        precondition(pendingDeleted == 4,
+                     "Deleted-meeting 404 must leave all 4 records untouched")
+        FixtureBatchOutboxProtocol.reset(.deletedMeeting404("m-deleted"))
+        _ = try await hostDeleted.drainOutbox(mValidAfterDeleted, directory: dirValidAfterDeleted)
+        let snapValidAfter = FixtureBatchOutboxProtocol.snapshot()
+        precondition(snapValidAfter.paths == ["/internal/live/v2/meetings/m-valid-after-deleted/audio-events/batch"],
+                     "Valid meeting after deleted-meeting 404 must still use /audio-events/batch, got \(snapValidAfter.paths)")
+        let pendingValidAfter = try CaptureEventOutbox.pendingCount(in: dirValidAfterDeleted)
+        precondition(pendingValidAfter == 0)
+
+        // 6. Partial-failure response with acceptedCount > 0 and errorStatus == 404:
+        //    MUST delete ONLY 0..<acceptedCount and throw 404 directly WITHOUT self-catching, latching, or double-sending!
+        let dirPartial404 = root.appendingPathComponent("batch-partial-404", isDirectory: true)
+        let mPartial404 = try populateOutbox(dirPartial404, meeting: "m-partial-404", epoch: UUID().uuidString, count: 5)
+        FixtureBatchOutboxProtocol.reset(.partialFailWith404At2)
+        let hostPartial404 = makeHost()
+        var sawPartial404 = false
+        do {
+            _ = try await hostPartial404.drainOutbox(mPartial404, directory: dirPartial404)
+        } catch let err as HTTPFailure {
+            sawPartial404 = (err.status == 404)
+        }
+        let snapP404 = FixtureBatchOutboxProtocol.snapshot()
+        let remP404 = try CaptureEventOutbox.pending(in: dirPartial404).map(\.lastPathComponent)
+        precondition(sawPartial404, "Partial 404 must surface HTTPFailure(404)")
+        precondition(hostPartial404.audioBatchEndpointUnsupported == false,
+                     "Partial 404 must NEVER latch audioBatchEndpointUnsupported")
+        precondition(snapP404.paths == ["/internal/live/v2/meetings/m-partial-404/audio-events/batch"],
+                     "Partial 404 must NOT self-catch or double-send records via /audio-events, got \(snapP404.paths)")
+        precondition(remP404 == ["000000000003.event.json", "000000000004.event.json", "000000000005.event.json"],
+                     "Partial 404 must delete ONLY 1..2 and preserve 3..5, got \(remP404)")
+
+        // 7. Corrupt single record poisoning a batch (envelope-level 400 with NO failed_index):
+        //    falls back to single-record drain for that batch WITHOUT latching so valid records 1..2 commit and 3..5 stay on disk.
+        let dirCorrupt = root.appendingPathComponent("batch-corrupt-400", isDirectory: true)
+        let mCorrupt = try populateOutbox(dirCorrupt, meeting: "m-corrupt", epoch: UUID().uuidString, count: 5)
+        try Data(#"{"type": corrupt}"#.utf8).write(to: dirCorrupt.appendingPathComponent("000000000003.event.json"))
+        FixtureBatchOutboxProtocol.reset(.validateJSONOrEnvelope400)
+        let hostCorrupt = makeHost()
+        var sawCorrupt400 = false
+        do {
+            _ = try await hostCorrupt.drainOutbox(mCorrupt, directory: dirCorrupt)
+        } catch let err as HTTPFailure {
+            sawCorrupt400 = (err.status == 400)
+        }
+        let snapCorrupt = FixtureBatchOutboxProtocol.snapshot()
+        let remCorrupt = try CaptureEventOutbox.pending(in: dirCorrupt).map(\.lastPathComponent)
+        precondition(sawCorrupt400, "Corrupt record 3 must surface HTTPFailure(400)")
+        precondition(hostCorrupt.audioBatchEndpointUnsupported == false,
+                     "Envelope-level 400 fallback must NOT latch audioBatchEndpointUnsupported")
+        precondition(snapCorrupt.paths.count == 4 && snapCorrupt.paths[0].hasSuffix("/audio-events/batch")
+                     && snapCorrupt.paths.dropFirst().allSatisfy { $0.hasSuffix("/audio-events") },
+                     "Corrupt batch must fall back to single-record drain up to corrupt index 3, got \(snapCorrupt.paths)")
+        precondition(remCorrupt == ["000000000003.event.json", "000000000004.event.json", "000000000005.event.json"],
+                     "Valid prefix 1..2 must commit while corrupt 3..5 stay on disk, got \(remCorrupt)")
+
+        // 8. Item-level index-0 HTTP 400 WITH failed_index: must throw directly without single-record retry or latching.
+        let dirItem0 = root.appendingPathComponent("batch-item0-400", isDirectory: true)
+        let mItem0 = try populateOutbox(dirItem0, meeting: "m-item0-400", epoch: UUID().uuidString, count: 3)
+        FixtureBatchOutboxProtocol.reset(.itemZero400WithFailedIndex)
+        let hostItem0 = makeHost()
+        var sawItem0400 = false
+        do {
+            _ = try await hostItem0.drainOutbox(mItem0, directory: dirItem0)
+        } catch let err as HTTPFailure {
+            sawItem0400 = (err.status == 400)
+        }
+        let snapItem0 = FixtureBatchOutboxProtocol.snapshot()
+        precondition(sawItem0400 && hostItem0.audioBatchEndpointUnsupported == false
+                     && snapItem0.paths == ["/internal/live/v2/meetings/m-item0-400/audio-events/batch"],
+                     "Item-0 400 with failed_index must propagate directly without single fallback, got \(snapItem0.paths)")
+
+        print("DesktopHost outbox batching PASS: 200->4 RTTs, partial 409/404 prefix deletion, disconnect retry, deleted-meeting 404 non-latch, legacy 404/405 latch, envelope-400 corrupt-record fallback.")
     }
 }
 

@@ -300,6 +300,19 @@ public enum CaptureEventOutbox {
         return out
     }
 
+    /// Returns true when a batch HTTP 400 error body carries an item-level `failed_index`
+    /// (meaning the batch JSON envelope parsed cleanly and item 0 failed schema/domain validation).
+    /// Envelope-level 400 responses (missing `failed_index`, e.g. from a corrupt JSON record
+    /// poisoning the joined batch array) return false so the caller can fall back to single-record
+    /// drain for that batch without latching endpoint incompatibility.
+    public static func hasItemLevelBatchFailure(_ data: Data?) -> Bool {
+        guard let data,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return false
+        }
+        return root["failed_index"] is Int
+    }
+
     public static func parseBatchResponse(_ data: Data, expectedMaxCount: Int) -> BatchResponse? {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let acceptedCount = root["accepted_count"] as? Int,

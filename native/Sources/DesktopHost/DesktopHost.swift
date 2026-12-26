@@ -89,6 +89,11 @@ private struct SpeakerQAWorkspace {
 
 private struct HTTPFailure: LocalizedError {
     let status: Int
+    let body: Data?
+    init(status: Int, body: Data? = nil) {
+        self.status = status
+        self.body = body
+    }
     var errorDescription: String? { "会议服务拒绝请求（\(status)）。" }
 }
 
@@ -1268,6 +1273,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func bootBackend() async throws {
         captureStateEndpointUnsupported = false
+        audioBatchEndpointUnsupported = false
         meetingStateETagCache.removeAll()
         clearKnownEndedMeetings()
         refreshLatchedMinutesV2()
@@ -2917,7 +2923,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         guard (200...299).contains(http.statusCode) else {
             if owner || speech, let error = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let message = error["error"] as? String { throw DesktopError(message: message) }
-            throw HTTPFailure(status: http.statusCode)
+            throw HTTPFailure(status: http.statusCode, body: data)
         }
         return data
     }
@@ -4764,42 +4770,62 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                         }
                         continue
                     }
+                    let sessionID = activeSpeakerSessionID
+                    let respData: Data
                     do {
-                        let sessionID = activeSpeakerSessionID
-                        let respData = try await request("/internal/live/v2/meetings/\(batch.meetingID)/audio-events/batch", body: batchBody)
-                        guard let outcome = CaptureEventOutbox.parseBatchResponse(respData, expectedMaxCount: batch.records.count) else {
-                            throw DesktopError(message: "会议服务返回了无效的批量音频响应。")
-                        }
-                        if outcome.acceptedCount > 0 {
-                            notifyWorkbenchMeetingDirty(batch.meetingID)
-                        }
-                        for idx in 0..<outcome.acceptedCount {
-                            let item = batch.records[idx]
-                            let meta = outcome.items[idx]
-                            let dispatch = makeLiveClassifyDispatch(
-                                manifest: manifest,
-                                sessionID: sessionID,
-                                eventData: item.data,
-                                canonicalID: meta.canonicalSegmentID,
-                                revision: meta.currentRevision,
-                                acousticRevision: meta.acousticRevision,
-                                needsClassification: meta.needsAcousticClassification,
-                                startMS: meta.audioStartMS,
-                                endMS: meta.audioEndMS
-                            )
-                            try FileManager.default.removeItem(at: item.url)
-                            if let dispatch {
-                                enqueueLiveSegmentClassification(dispatch)
-                            }
-                        }
-                        if outcome.failedIndex != nil || outcome.acceptedCount < batch.records.count {
-                            throw HTTPFailure(status: outcome.errorStatus ?? 500)
-                        }
-                    } catch let failure as HTTPFailure where failure.status == 404 || failure.status == 405 {
+                        respData = try await request("/internal/live/v2/meetings/\(batch.meetingID)/audio-events/batch", body: batchBody)
+                    } catch let failure as HTTPFailure where failure.status == 405 {
                         audioBatchEndpointUnsupported = true
                         for item in batch.records {
                             try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
                         }
+                        continue
+                    } catch let failure as HTTPFailure where failure.status == 404 {
+                        // Do not latch on 404 until single-record /audio-events succeeds for record 0;
+                        // a deleted meeting returns 404 on both endpoints and must not permanently disable batching.
+                        if let first = batch.records.first {
+                            try await drainSingleOutboxRecord(first.url, preloadedData: first.data, manifest: manifest)
+                            audioBatchEndpointUnsupported = true
+                            for item in batch.records.dropFirst() {
+                                try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                            }
+                        }
+                        continue
+                    } catch let failure as HTTPFailure where failure.status == 400 && !CaptureEventOutbox.hasItemLevelBatchFailure(failure.body) {
+                        // Envelope-level 400 with no failed_index (e.g. a corrupt JSON record poisoned the batch array):
+                        // fall back to single-record drain for this batch so valid records 0..<k still commit, without latching.
+                        for item in batch.records {
+                            try await drainSingleOutboxRecord(item.url, preloadedData: item.data, manifest: manifest)
+                        }
+                        continue
+                    }
+                    guard let outcome = CaptureEventOutbox.parseBatchResponse(respData, expectedMaxCount: batch.records.count) else {
+                        throw DesktopError(message: "会议服务返回了无效的批量音频响应。")
+                    }
+                    if outcome.acceptedCount > 0 {
+                        notifyWorkbenchMeetingDirty(batch.meetingID)
+                    }
+                    for idx in 0..<outcome.acceptedCount {
+                        let item = batch.records[idx]
+                        let meta = outcome.items[idx]
+                        let dispatch = makeLiveClassifyDispatch(
+                            manifest: manifest,
+                            sessionID: sessionID,
+                            eventData: item.data,
+                            canonicalID: meta.canonicalSegmentID,
+                            revision: meta.currentRevision,
+                            acousticRevision: meta.acousticRevision,
+                            needsClassification: meta.needsAcousticClassification,
+                            startMS: meta.audioStartMS,
+                            endMS: meta.audioEndMS
+                        )
+                        try FileManager.default.removeItem(at: item.url)
+                        if let dispatch {
+                            enqueueLiveSegmentClassification(dispatch)
+                        }
+                    }
+                    if outcome.failedIndex != nil || outcome.acceptedCount < batch.records.count {
+                        throw HTTPFailure(status: outcome.errorStatus ?? 500)
                     }
                 }
             }

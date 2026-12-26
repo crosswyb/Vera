@@ -388,6 +388,169 @@ class AudioEventsBatchTest(unittest.TestCase):
         self.assertEqual(res2.get_json()["accepted_count"], 2)
         self.assertGreater(self.wb._home_version, v0)
 
+    def _start_registered_epoch(self):
+        m = self.wb.create(self.owner, NewMeeting(title="已登记采音轮次 observed_audio 测试"))
+        mid = m["id"]
+        ep = "22222222-2222-2222-2222-222222222222"
+        rev = self.wb.provider_settings.current.revision
+        self.wb.start_recording(
+            self.agent,
+            mid,
+            RecordingStart(
+                recording_id=ep,
+                provider="apple_local",
+                sources=["system", "microphone"],
+                settings_revision=rev,
+            ),
+        )
+        return mid, ep
+
+    def _raw_epoch(self, mid, epoch) -> dict:
+        with self.store.read_transaction() as db:
+            raw = self.store._get(db, "wb_meeting", mid)
+            return dict((raw.get("capture_epochs") or {}).get(epoch) or {})
+
+    def test_single_audio_level_persists_observed_audio_once_then_stays_ephemeral(self):
+        mid, ep = self._start_registered_epoch()
+        ep_before = self._raw_epoch(mid, ep)
+        self.assertTrue(ep_before, "capture_epochs entry must exist before audio.level")
+        self.assertFalse(bool(ep_before.get("observed_audio")))
+
+        first_level = {
+            "protocol_version": 1,
+            "meeting_id": mid,
+            "capture_epoch": ep,
+            "stream_id": f"system-{ep}",
+            "seq": 1,
+            "type": "audio.level",
+            "source": "system",
+            "occurred_at": self.now,
+            "level": 0.35,
+            "frames_received": 512,
+        }
+        res1 = self.client.post(self._single_url(mid), headers=self.agent_headers, json=first_level)
+        self.assertEqual(res1.status_code, 200)
+        self.assertTrue(
+            bool(self._raw_epoch(mid, ep).get("observed_audio")),
+            "Single /audio-events audio.level with frames_received must persist observed_audio=True",
+        )
+
+        # Subsequent audio.level events must remain ephemeral (zero extra SQLite write).
+        v_before = self.store.write_version
+        for i in range(2, 6):
+            res_n = self.client.post(
+                self._single_url(mid),
+                headers=self.agent_headers,
+                json={**first_level, "seq": i, "level": 0.5, "frames_received": 512 * i, "audio_end_ms": 200 * i},
+            )
+            self.assertEqual(res_n.status_code, 200)
+        self.assertEqual(self.store.write_version, v_before, "Follow-up audio.level after observed_audio=True must skip SQLite writes")
+
+    def test_batch_audio_level_persists_observed_audio_once_then_stays_ephemeral(self):
+        mid, ep = self._start_registered_epoch()
+        ep_before = self._raw_epoch(mid, ep)
+        self.assertTrue(ep_before, "capture_epochs entry must exist before batched audio.level")
+        self.assertFalse(bool(ep_before.get("observed_audio")))
+
+        first_batch = [
+            {
+                "protocol_version": 1,
+                "meeting_id": mid,
+                "capture_epoch": ep,
+                "stream_id": f"system-{ep}",
+                "seq": 1,
+                "type": "audio.level",
+                "source": "system",
+                "occurred_at": self.now,
+                "level": 0.28,
+                "audio_end_ms": 250,
+            },
+            {
+                "protocol_version": 1,
+                "meeting_id": mid,
+                "capture_epoch": ep,
+                "stream_id": f"system-{ep}",
+                "seq": 2,
+                "type": "audio.level",
+                "source": "system",
+                "occurred_at": self.now,
+                "level": 0.62,
+                "audio_end_ms": 500,
+            },
+        ]
+        res1 = self.client.post(self._batch_url(mid), headers=self.agent_headers, json={"events": first_batch})
+        self.assertEqual(res1.status_code, 200)
+        self.assertEqual(res1.get_json()["accepted_count"], 2)
+        self.assertTrue(
+            bool(self._raw_epoch(mid, ep).get("observed_audio")),
+            "Batch /audio-events/batch audio.level with audio_end_ms must persist observed_audio=True",
+        )
+
+        # Subsequent batch containing only audio.level events must stay ephemeral (zero extra SQLite write).
+        v_before = self.store.write_version
+        next_batch = [
+            {
+                "protocol_version": 1,
+                "meeting_id": mid,
+                "capture_epoch": ep,
+                "stream_id": f"system-{ep}",
+                "seq": 3,
+                "type": "audio.level",
+                "source": "system",
+                "occurred_at": self.now,
+                "level": 0.71,
+                "frames_received": 1024,
+                "audio_end_ms": 750,
+            },
+            {
+                "protocol_version": 1,
+                "meeting_id": mid,
+                "capture_epoch": ep,
+                "stream_id": f"system-{ep}",
+                "seq": 4,
+                "type": "audio.level",
+                "source": "system",
+                "occurred_at": self.now,
+                "level": 0.44,
+                "frames_received": 2048,
+                "audio_end_ms": 1000,
+            },
+        ]
+        res2 = self.client.post(self._batch_url(mid), headers=self.agent_headers, json={"events": next_batch})
+        self.assertEqual(res2.status_code, 200)
+        self.assertEqual(res2.get_json()["accepted_count"], 2)
+        self.assertEqual(self.store.write_version, v_before, "Follow-up batch audio.level after observed_audio=True must skip SQLite writes")
+
+    def test_clear_ephemeral_level_does_not_leak_stale_level_into_saved_capture(self):
+        # Seed a high ephemeral level with a future timestamp so lvl[0] >= m["capture"]["updated_at"] would overwrite if merged.
+        self.wb._set_ephemeral_level(self.mid, 9_999_999_999.0, 0.91)
+        status_ev = {
+            "protocol_version": 1,
+            "meeting_id": self.mid,
+            "capture_epoch": self.epoch,
+            "stream_id": f"system-{self.epoch}",
+            "seq": 10,
+            "type": "audio.status",
+            "source": "system",
+            "occurred_at": self.now,
+            "state": "running",
+            "level": 0.05,
+        }
+        res = self.client.post(self._single_url(), headers=self.agent_headers, json=status_ev)
+        self.assertEqual(res.status_code, 200)
+        with self.store.read_transaction() as db:
+            saved = self.store._get(db, "wb_meeting", self.mid)
+        self.assertAlmostEqual(saved["capture"]["level"], 0.05)
+
+        # Same check via batch path
+        self.wb._set_ephemeral_level(self.mid, 9_999_999_999.0, 0.88)
+        status_ev2 = {**status_ev, "seq": 11, "level": 0.12}
+        res_b = self.client.post(self._batch_url(), headers=self.agent_headers, json={"events": [status_ev2]})
+        self.assertEqual(res_b.status_code, 200)
+        with self.store.read_transaction() as db:
+            saved_b = self.store._get(db, "wb_meeting", self.mid)
+        self.assertAlmostEqual(saved_b["capture"]["level"], 0.12)
+
 
 if __name__ == "__main__":
     unittest.main()

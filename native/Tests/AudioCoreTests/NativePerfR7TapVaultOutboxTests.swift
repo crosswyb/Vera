@@ -260,6 +260,12 @@ final class NativePerfR7TapVaultOutboxTests: XCTestCase {
         // Inconsistent failed_index != accepted_count must fail closed (nil)
         let inconsistent = Data(#"{"accepted_count":2,"failed_index":3,"results":[{},{}]}"#.utf8)
         XCTAssertNil(CaptureEventOutbox.parseBatchResponse(inconsistent, expectedMaxCount: 4))
+
+        // Item-level vs envelope-level 400 classification
+        XCTAssertTrue(CaptureEventOutbox.hasItemLevelBatchFailure(Data(#"{"error":"bad","failed_index":0}"#.utf8)))
+        XCTAssertFalse(CaptureEventOutbox.hasItemLevelBatchFailure(Data(#"{"error":"请求必须是 JSON 对象"}"#.utf8)))
+        XCTAssertFalse(CaptureEventOutbox.hasItemLevelBatchFailure(Data("not-json".utf8)))
+        XCTAssertFalse(CaptureEventOutbox.hasItemLevelBatchFailure(nil))
     }
 
     func testImportProgressThrottleInitialIntervalTerminalAndCancelSemantics() {

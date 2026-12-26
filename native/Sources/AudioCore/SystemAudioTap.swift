@@ -162,7 +162,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
 
     @inline(__always)
     private func recordFailureFromRT(_ code: Int32) {
-        _ = pendingFailureCode.compareExchange(expected: 0, desired: code, ordering: .releasing)
+        _ = pendingFailureCode.compareExchange(expected: 0, desired: code, ordering: .sequentiallyConsistent)
         notifyConsumerFromRT()
     }
 
@@ -283,7 +283,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
             consumerSignaled.store(0, ordering: .sequentiallyConsistent)
             let pktW = packetWriteCursor.load(ordering: .sequentiallyConsistent)
             let pktR = packetReadCursor.load(ordering: .relaxed)
-            let fail = pendingFailureCode.load(ordering: .acquiring)
+            let fail = pendingFailureCode.load(ordering: .sequentiallyConsistent)
             if pktW == pktR && (fail == 0 || reportedFailure) {
                 break
             }
@@ -318,7 +318,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
 
             guard let mono = AVAudioPCMBuffer(pcmFormat: monoFormat, frameCapacity: m.frameCount),
                   let dst = mono.floatChannelData else {
-                sampleReadCursor.store(nextSampleRead, ordering: .relaxed)
+                sampleReadCursor.store(nextSampleRead, ordering: .releasing)
                 pktR &+= 1
                 packetReadCursor.store(pktR, ordering: .releasing)
                 if !reportedFailure {
@@ -338,7 +338,7 @@ internal final class SystemAudioTapRing: @unchecked Sendable {
             }
 
             // Advance SPSC read cursors only AFTER copying samples into the owned AVAudioPCMBuffer.
-            sampleReadCursor.store(nextSampleRead, ordering: .relaxed)
+            sampleReadCursor.store(nextSampleRead, ordering: .releasing)
             pktR &+= 1
             packetReadCursor.store(pktR, ordering: .releasing)
 
