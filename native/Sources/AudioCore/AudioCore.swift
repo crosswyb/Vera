@@ -219,6 +219,12 @@ public final class AudioCore {
         return starts
     }
 
+    /// A timestamped fixture can advance faster than the bounded side queue.
+    /// Only inspect the prebuffer before a receiver attaches.
+    func bufferedSpeakerSamplesForTesting(_ source: AudioSourceKind) -> Int? {
+        streams.first { $0.kind == source }?.bufferedSpeakerSamplesForTesting
+    }
+
     /// The return value only acknowledges receipt. Report the actual cumulative
     /// set of verified connections after every requested track has settled.
     @discardableResult
@@ -511,6 +517,10 @@ private final class CaptureStream {
 
     func isSpeakerAttached(sessionID: String) -> Bool {
         liveSpeakerRelay.isAttached(sessionID: sessionID)
+    }
+
+    var bufferedSpeakerSamplesForTesting: Int {
+        liveSpeakerRelay.syncBufferedSummaryForTesting().sampleCount
     }
 
     func attachSpeakerProcessing(sessionID: String, target: SpeakerLiveTrackTarget,

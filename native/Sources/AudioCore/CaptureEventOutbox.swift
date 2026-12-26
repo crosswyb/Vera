@@ -117,56 +117,50 @@ public enum CaptureEventOutbox {
         return true
     }
 
-    public static func pendingCount(in directory: URL) throws -> Int {
+    private static func forEachPendingName(in directory: URL, _ visit: (UnsafePointer<CChar>) -> Void) throws {
         guard let dir = Darwin.opendir(directory.path) else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         defer { Darwin.closedir(dir) }
-        var count = 0
-        while let entry = Darwin.readdir(dir) {
+        while true {
+            errno = 0
+            guard let entry = Darwin.readdir(dir) else {
+                guard errno == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
+                return
+            }
             let nameLen = Int(entry.pointee.d_namlen)
             if nameLen >= eventSuffixBytes.count {
-                let matched = withUnsafePointer(to: entry.pointee.d_name) { ptr in
+                withUnsafePointer(to: entry.pointee.d_name) { ptr in
                     ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
-                        hasEventSuffix(cStr, length: nameLen)
+                        if hasEventSuffix(cStr, length: nameLen) { visit(cStr) }
                     }
                 }
-                if matched { count += 1 }
             }
         }
+    }
+
+    public static func pendingCount(in directory: URL) throws -> Int {
+        var count = 0
+        try forEachPendingName(in: directory) { _ in count += 1 }
         return count
     }
 
     public static func pending(in directory: URL) throws -> [URL] {
-        guard let dir = Darwin.opendir(directory.path) else {
-            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
-        }
-        defer { Darwin.closedir(dir) }
         var names: [String] = []
-        while let entry = Darwin.readdir(dir) {
-            let nameLen = Int(entry.pointee.d_namlen)
-            if nameLen >= eventSuffixBytes.count {
-                let name: String? = withUnsafePointer(to: entry.pointee.d_name) { ptr in
-                    ptr.withMemoryRebound(to: CChar.self, capacity: nameLen + 1) { cStr in
-                        guard hasEventSuffix(cStr, length: nameLen) else { return nil }
-                        return String(cString: cStr)
-                    }
-                }
-                if let name { names.append(name) }
-            }
-        }
+        try forEachPendingName(in: directory) { names.append(String(cString: $0)) }
         names.sort()
         return names.map { directory.appendingPathComponent($0, isDirectory: false) }
     }
 
-    private static func writeAtomically(_ data: Data, named filename: String, in directory: URL) throws {
-        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    private static func writeAtomically(_ data: Data, named filename: String, in directory: URL,
+                                        replacing: Bool = false) throws {
+        let dirFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard dirFD >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
         defer { Darwin.close(dirFD) }
-        let tmpName = ".\(filename).tmp"
-        let fd = Darwin.openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let tmpName = ".\(UUID().uuidString).tmp"
+        let fd = Darwin.openat(dirFD, tmpName, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
         }
@@ -181,6 +175,7 @@ public enum CaptureEventOutbox {
                         if errno == EINTR { continue }
                         throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
                     }
+                    guard written > 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO)) }
                     offset += written
                 }
             }
@@ -189,7 +184,8 @@ public enum CaptureEventOutbox {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
             closed = true
-            if Darwin.renameat(dirFD, tmpName, dirFD, filename) != 0 {
+            let flags = replacing ? 0 : UInt32(RENAME_EXCL)
+            if Darwin.renameatx_np(dirFD, tmpName, dirFD, filename, flags) != 0 {
                 throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
             }
         } catch {
@@ -335,7 +331,7 @@ public enum CaptureEventOutbox {
                 }
                 do {
                     let data = try encoder.encode(sealedValue)
-                    try CaptureEventOutbox.writeAtomically(data, named: "seal.json", in: directory)
+                    try CaptureEventOutbox.writeAtomically(data, named: "seal.json", in: directory, replacing: true)
                     sealError = nil
                 } catch {
                     sealError = error
@@ -412,8 +408,19 @@ public enum CaptureEventOutbox {
         }
 
         private func record(_ event: AudioEvent) throws {
+            // An interrupted capture can have holes after partial acknowledgements.
+            // Append after its highest surviving sequence, never at count + 1.
+            if nextRecord == 0 && cachedPendingCount != 0 {
+                var highest = 0
+                try CaptureEventOutbox.forEachPendingName(in: directory) { name in
+                    let prefix = String(cString: name).dropLast(CaptureEventOutbox.eventSuffixBytes.count)
+                    if prefix.count == 12, let number = Int(prefix) { highest = max(highest, number) }
+                }
+                nextRecord = highest
+            }
+            guard nextRecord < 999_999_999_999 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(EOVERFLOW)) }
             nextRecord += 1
-            let name = String(format: "%012d.event.json", nextRecord)
+            let name = String(format: "%012lld.event.json", Int64(nextRecord))
             let data = try encoder.encode(event)
             try CaptureEventOutbox.writeAtomically(data, named: name, in: directory)
         }

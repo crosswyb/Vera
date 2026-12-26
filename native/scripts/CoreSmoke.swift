@@ -11,7 +11,44 @@ struct CoreSmoke {
         if try !condition() { throw NSError(domain: "AudioCoreSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
     }
 
+    static func verifyResumedOutbox() async throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let manifest = CaptureEventOutbox.Manifest(meetingID: "meeting", epoch: "epoch", sources: [.system])
+        try manifest.write(to: folder)
+        func event(_ seq: Int) -> AudioEvent {
+            var value = AudioEvent(meetingID: "meeting", captureEpoch: "epoch", streamID: "system",
+                                   seq: seq, type: "transcript.final", source: .system)
+            value.audioStartMS = (seq - 1) * 100
+            value.audioEndMS = seq * 100
+            value.text = "segment-\(seq)"
+            return value
+        }
+        // A restarted writer may find non-contiguous records after partial acknowledgement.
+        let legacy = try JSONEncoder().encode(event(1))
+        let first = folder.appendingPathComponent("000000000001.event.json")
+        try legacy.write(to: first)
+        try JSONEncoder().encode(event(3)).write(to: folder.appendingPathComponent("000000000003.event.json"))
+        let stale = folder.appendingPathComponent(".000000000004.event.json.tmp")
+        try Data("stale".utf8).write(to: stale)
+        let writer = CaptureEventOutbox.Writer(directory: folder, manifest: manifest, eventLimit: 3)
+        writer.submit(event(4))
+        writer.submit(event(5))
+        writer.seal()
+        try await writer.flush()
+        let pending = try CaptureEventOutbox.pending(in: folder)
+        try require(try Data(contentsOf: first) == legacy, "resumed writer overwrote an unacknowledged event")
+        try require(try Data(contentsOf: stale) == Data("stale".utf8), "reused interrupted temporary file")
+        try require(try CaptureEventOutbox.pendingCount(in: folder) == 4, "resumed writer's pending count")
+        let events = try pending.map { try JSONDecoder().decode(AudioEvent.self, from: Data(contentsOf: $0)) }
+        try require(events.compactMap(\.text) == ["segment-1", "segment-3", "segment-4"] &&
+                    events.last?.type == "asr.gap" && events.last?.audioStartMS == 400, "resumed writer lost order or gap")
+        try require(try CaptureEventOutbox.Seal.read(from: folder).saved, "resumed writer's seal")
+        print("Resumed outbox passed, legacy events, interrupted temp, order, loss range and seal preserved.")
+    }
+
     @MainActor static func main() async throws {
+        try await verifyResumedOutbox()
         var reducer = TranscriptReducer()
         let draft = try reducer.apply(.init(text: "查一下工作", isFinal: false, startMS: 0, endMS: 700))[0]
         let final = try reducer.apply(.init(text: "查一下工作流", isFinal: true, startMS: 0, endMS: 1000))[0]

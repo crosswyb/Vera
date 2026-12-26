@@ -20,24 +20,28 @@ fi
 tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-long-audio.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 
-# Symlink read-only .mlmodelc directories into isolated temp dir instead of copying multi-MB weights every run.
+# The production verifier requires real directories, including the bundle
+# itself. APFS clones keep the graphs isolated without copying the weights.
 model_src_abs="${model_src:A}"
 models_dir="$tmp/models"
 mkdir -p "$models_dir"
-ln -s "$model_src_abs/ls_eend_dih3_step.mlmodelc" "$models_dir/ls_eend_dih3_step.mlmodelc"
-ln -s "$model_src_abs/FBank.mlmodelc" "$models_dir/FBank.mlmodelc"
-ln -s "$model_src_abs/Embedding.mlmodelc" "$models_dir/Embedding.mlmodelc"
+for graph in ls_eend_dih3_step.mlmodelc FBank.mlmodelc Embedding.mlmodelc; do
+  if ! cp -cR "$model_src_abs/$graph" "$models_dir/$graph"; then
+    rm -rf -- "$models_dir/$graph"
+    cp -R "$model_src_abs/$graph" "$models_dir/$graph"
+  fi
+done
 
 echo "[1/5] Building SpeakerWorker (-c release)..."
 swift build -c release --package-path "$root" --product SpeakerWorker >/dev/null
 worker="$root/.build/release/SpeakerWorker"
 
-fixture_cache_root="${VERA_LONG_AUDIO_FIXTURE_CACHE_DIR:-$root/build/smoke-cache/long-audio-fixtures}"
+fixture_cache_root="${VERA_LONG_AUDIO_FIXTURE_CACHE_DIR:-${VERA_SMOKE_CACHE_DIR:-$root/build/smoke-cache}/long-audio-fixtures}"
 fixtures_dir_file="$tmp/fixtures_dir.txt"
 
 echo "[2/5] Preparing deterministic synthetic speaker clips and multi-speaker AAC M4A fixtures..."
 python3 - "$tmp" "$fixture_cache_root" "$fixtures_dir_file" "${VERA_NO_FIXTURE_CACHE:-0}" <<'PY'
-import hashlib, json, os, random, shutil, struct, subprocess, sys, wave
+import hashlib, json, os, random, shutil, struct, subprocess, sys, tempfile, wave
 
 tmp, cache_root, out_dir_file, no_cache_flag = sys.argv[1:5]
 no_cache = no_cache_flag == "1"
@@ -108,7 +112,24 @@ REQUIRED_FILES = (
 )
 
 def is_complete(directory: str) -> bool:
-    return all(os.path.isfile(os.path.join(directory, name)) for name in REQUIRED_FILES)
+    try:
+        if os.path.islink(directory):
+            return False
+        for name in REQUIRED_FILES:
+            path = os.path.join(directory, name)
+            if os.path.islink(path) or not os.path.isfile(path) or not os.path.getsize(path):
+                return False
+        with open(os.path.join(directory, ".ready")) as marker:
+            if marker.read().strip() != spec_hash:
+                return False
+        for prefix in ("m62", "m120", "perturbed"):
+            with open(os.path.join(directory, f"{prefix}_meta.json")) as meta_file:
+                meta = json.load(meta_file)
+            if not isinstance(meta, dict) or meta.get("m4a_file") != f"{prefix}.m4a" or not meta.get("segments"):
+                return False
+        return True
+    except (OSError, ValueError):
+        return False
 
 spec_hash = hashlib.sha256(
     json.dumps(SPEC, sort_keys=True, ensure_ascii=False).encode("utf-8")
@@ -125,7 +146,13 @@ else:
         with open(out_dir_file, "w") as f:
             f.write(target_dir)
         sys.exit(0)
-    staging_dir = os.path.join(cache_root, f".tmp-{spec_hash}-{os.getpid()}")
+    if os.path.lexists(target_dir):
+        # A torn cache restore must not block testing or remove a concurrent
+        # runner's files. Rebuild privately if the named slot is unusable.
+        no_cache = True
+        target_dir = staging_dir = os.path.join(tmp, "fixtures")
+    else:
+        staging_dir = tempfile.mkdtemp(prefix=f".tmp-{spec_hash}-", dir=cache_root)
 
 os.makedirs(staging_dir, exist_ok=True)
 

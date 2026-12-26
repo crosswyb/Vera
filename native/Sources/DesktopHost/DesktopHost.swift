@@ -4266,7 +4266,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     revision: item.revision, acousticRevision: item.acousticRevision
                 )
             }
-            self?.liveClassifyDrainTask = nil
+            // Cancellation already detached this task. A new session may now
+            // own the drain while the previous request finishes its await.
+            if !Task.isCancelled { self?.liveClassifyDrainTask = nil }
         }
     }
 

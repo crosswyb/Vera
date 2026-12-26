@@ -1783,7 +1783,11 @@ private func verifyAuthorizedFirstSecond() async throws {
     for i in 0..<50 {
         source.deliver(speakerPCM(Float(i + 1) / 64, frames: 320), hostTime: batchStart)
         if (i + 1) % 8 == 0 {
-            try await Task.sleep(for: .milliseconds(1))
+            // Wait for real conversion progress before the next artificial
+            // burst. The side channel deliberately drops excess pending PCM.
+            try await waitForSpeakerFixture {
+                core.bufferedSpeakerSamplesForTesting(.system) == (i + 1) * 320
+            }
         }
     }
     // Invalid hardware times must leave a gap only on the speaker side.
