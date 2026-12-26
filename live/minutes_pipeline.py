@@ -248,7 +248,11 @@ def parallel_map_ordered(
         pool.shutdown(wait=True, cancel_futures=True)
 
     if errors:
-        raise errors[min(errors)]
+        from live.failure_diagnostics import RequestOutcomeUnknown
+        unknown_idxs = [
+            i for i, e in errors.items() if isinstance(e, RequestOutcomeUnknown)
+        ]
+        raise errors[min(unknown_idxs) if unknown_idxs else min(errors)]
     if _is_cancelled():
         raise LiveError("本场生成已中止", 409)
     return results

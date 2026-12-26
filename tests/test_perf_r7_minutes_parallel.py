@@ -24,6 +24,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from live import minutes_budget as fee
+from live.failure_diagnostics import RequestOutcomeUnknown
 from live.minutes_pipeline import (
     DEFAULT_MINUTES_MAX_WORKERS,
     MAX_MINUTES_WORKERS,
@@ -1276,6 +1277,506 @@ class R7MinutesParallelTests(unittest.TestCase):
                     "SELECT COUNT(*) FROM wb_minutes_page WHERE mid=?", (mid,)
                 ).fetchone()[0]
             self.assertGreaterEqual(saved_pages, 1)
+
+    def test_v2_loopback_http_transient_429_releases_meter_hold_and_permanent_429_does_not_retry(self):
+        """Regression test for P1 #1:
+        - Transient HTTP 429 retries via _RateLimitGate must release held Meter tickets
+          via meter.unused(cost_ticket): 0 leaked state='held' rows, uncertain_hold=='0',
+          unpriced_calls==0, no false BudgetPause under limit='2.00' CNY, and accurate
+          final settlement on HTTP 200.
+        - Permanent HTTP 429 (insufficient_quota) must NOT retry and must preserve
+          existing budget/error semantics.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = create_app(
+                root / "state.sqlite3",
+                {
+                    "TESTING": True,
+                    "WORKBENCH_ROOT": root / "meetings",
+                    "WORKBENCH_CAPABILITIES": {
+                        "minutes_v2": True,
+                        "model_enabled": True,
+                        "model_request_limit": None,
+                    },
+                },
+            )
+            wb = app.extensions["workbench"]
+            self.addCleanup(wb.store.close)
+            seed = wb.store.seed(fixture=True)
+            owner, _, _, agent = [wb.store.authenticate(m["token"]) for m in seed["members"]]
+
+            mode = {"kind": "transient_429"}
+            attempts_by_key = {}
+            status_counts = {429: 0, 200: 0}
+            h_lock = threading.Lock()
+
+            class Handler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *_):
+                    pass
+
+                def do_POST(self):
+                    length = int(self.headers.get("Content-Length", "0"))
+                    body = json.loads(self.rfile.read(length))
+                    prompt = json.loads(body["messages"][1]["content"])
+                    pass_name = prompt["pass"]
+                    spans = [s["span"] for s in prompt["segments"]]
+                    req_key = (mode["kind"], pass_name, spans[0])
+                    with h_lock:
+                        attempt = attempts_by_key.get(req_key, 0) + 1
+                        attempts_by_key[req_key] = attempt
+
+                    if mode["kind"] == "permanent_429":
+                        with h_lock:
+                            status_counts[429] += 1
+                        raw = json.dumps(
+                            {"error": {"code": "insufficient_quota", "message": "fixture quota exhausted"}}
+                        ).encode("utf-8")
+                        self.send_response(429)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Retry-After", "0")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+
+                    # Inject 2 transient 429s before returning 200 on every extract page.
+                    # With 2 extract pages and ~0.51+ CNY per hold, 4 leaked holds would
+                    # exceed limit='2.00' CNY and trigger a false BudgetPause without the fix.
+                    if pass_name == "extract" and attempt <= 2:
+                        with h_lock:
+                            status_counts[429] += 1
+                        raw = json.dumps(
+                            {"error": {"code": "rate_limit_exceeded", "message": "fixture rate limit"}}
+                        ).encode("utf-8")
+                        self.send_response(429)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Retry-After", "0")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+                        return
+
+                    with h_lock:
+                        status_counts[200] += 1
+                    payload = {"coverage": spans, "claims": []}
+                    raw = json.dumps(
+                        {
+                            "choices": [{"message": {"content": json.dumps(payload)}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 500, "completion_tokens": 100, "total_tokens": 600},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+            server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            server.daemon_threads = True
+            srv = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True)
+            srv.start()
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+
+            cfg = wb.provider_settings.current.model.model_copy(
+                update=dict(
+                    provider="openai_compatible",
+                    base_url=f"http://127.0.0.1:{server.server_port}",
+                    name="synthetic",
+                    api_key="fixture-only",
+                    max_tokens=256,
+                    timeout_seconds=10,
+                )
+            )
+            wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": cfg})
+            wb.meeting_ask.sync_recipient()
+
+            client = app.test_client()
+            h = {"Authorization": "Bearer fixture-owner-0"}
+            segs, _cat, pgs = _synthetic_v2_segments(target_pages=2)
+            self.assertEqual(len(pgs), 2)
+
+            model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), cfg)
+            self.addCleanup(model.close)
+            runtime = WorkbenchRuntime(wb, model=model)
+            self.addCleanup(runtime.close)
+
+            # Case 1: Priced meeting with limit='2.00' CNY and 2 transient 429s before 200 per extract page
+            mid = wb.create(
+                owner,
+                NewMeeting(title="429临时限流释放预留验证", data_scope="synthetic"),
+            )["id"]
+            for seg in segs:
+                wb.utterance(owner, mid, Utterance(text=seg["text"], segment_id=seg["id"]))
+            wb.control(owner, mid, "end")
+
+            base = f"/live/v2/meetings/{mid}"
+            cur = client.get(base + "/minutes/budget", headers=h).json
+            self.assertEqual(
+                client.put(
+                    base + "/minutes/budget",
+                    headers=h,
+                    json=dict(
+                        expected_revision=cur["revision"],
+                        currency="CNY",
+                        limit="2.00",
+                        input_per_million="25",
+                        output_per_million="25",
+                    ),
+                ).status_code,
+                200,
+            )
+            work = wb.summary_work(agent)
+            self.assertIsNotNone(work)
+            self.assertTrue(work.get("minutes_v2_requested"))
+
+            runtime._summarize(
+                agent,
+                {**work, "max_workers": 2, "rate_limit_base_delay": 0.01},
+                model,
+            )
+
+            summary = wb.snapshot(owner, mid)["meeting"]["summary"]
+            self.assertEqual(summary["state"], "completed")
+            self.assertIsNone(summary.get("error"))
+            self.assertEqual(status_counts[429], 4)
+            self.assertEqual(status_counts[200], 4)
+
+            with wb.store.read_transaction(fenced=True) as db:
+                held_rows = db.execute(
+                    "SELECT COUNT(*) FROM wb_minutes_charge WHERE mid=? AND state='held'",
+                    (mid,),
+                ).fetchone()[0]
+                metered_rows = db.execute(
+                    "SELECT COUNT(*) FROM wb_minutes_charge WHERE mid=? AND state='metered'",
+                    (mid,),
+                ).fetchone()[0]
+            self.assertEqual(held_rows, 0)
+            self.assertEqual(metered_rows, 4)
+
+            budget = client.get(base + "/minutes/budget", headers=h).json
+            self.assertEqual(budget["uncertain_hold"], "0")
+            self.assertEqual(budget["unpriced_calls"], 0)
+            self.assertEqual(budget["attempts"], 4)
+            self.assertEqual(budget["usage_cost"], "0.06")
+            self.assertIsNone(budget["paused_reason"])
+
+            # Case 2: Unpriced meeting hitting transient 429s must not leak phantom held/unpriced rows
+            mode["kind"] = "transient_429_unpriced"
+            mid_unpriced = wb.create(
+                owner,
+                NewMeeting(title="429未定价不漏行验证", data_scope="synthetic"),
+            )["id"]
+            for seg in segs:
+                wb.utterance(owner, mid_unpriced, Utterance(text=seg["text"], segment_id=seg["id"]))
+            wb.control(owner, mid_unpriced, "end")
+            work_unpriced = wb.summary_work(agent)
+            self.assertIsNotNone(work_unpriced)
+
+            runtime._summarize(
+                agent,
+                {**work_unpriced, "max_workers": 2, "rate_limit_base_delay": 0.01},
+                model,
+            )
+            self.assertEqual(wb.snapshot(owner, mid_unpriced)["meeting"]["summary"]["state"], "completed")
+            with wb.store.read_transaction(fenced=True) as db:
+                unpriced_held = db.execute(
+                    "SELECT COUNT(*) FROM wb_minutes_charge WHERE mid=? AND state='held'",
+                    (mid_unpriced,),
+                ).fetchone()[0]
+                unpriced_total = db.execute(
+                    "SELECT COUNT(*) FROM wb_minutes_charge WHERE mid=?",
+                    (mid_unpriced,),
+                ).fetchone()[0]
+            self.assertEqual(unpriced_held, 0)
+            self.assertEqual(unpriced_total, 4)
+
+            # Case 3: Permanent 429 (insufficient_quota) must NOT retry and keeps existing budget/error semantics
+            mode["kind"] = "permanent_429"
+            status_counts[429] = 0
+            mid_perm = wb.create(
+                owner,
+                NewMeeting(title="429永久配额不足不重试验证", data_scope="synthetic"),
+            )["id"]
+            for seg in segs:
+                wb.utterance(owner, mid_perm, Utterance(text=seg["text"], segment_id=seg["id"]))
+            wb.control(owner, mid_perm, "end")
+
+            base_perm = f"/live/v2/meetings/{mid_perm}"
+            cur_perm = client.get(base_perm + "/minutes/budget", headers=h).json
+            self.assertEqual(
+                client.put(
+                    base_perm + "/minutes/budget",
+                    headers=h,
+                    json=dict(
+                        expected_revision=cur_perm["revision"],
+                        currency="CNY",
+                        limit="2.00",
+                        input_per_million="25",
+                        output_per_million="25",
+                    ),
+                ).status_code,
+                200,
+            )
+            work_perm = wb.summary_work(agent)
+            self.assertIsNotNone(work_perm)
+
+            runtime._summarize(
+                agent,
+                {**work_perm, "max_workers": 2, "rate_limit_base_delay": 0.01},
+                model,
+            )
+
+            perm_summary = wb.snapshot(owner, mid_perm)["meeting"]["summary"]
+            self.assertEqual(perm_summary["state"], "failed")
+            self.assertEqual(perm_summary["error"], "request_failed")
+            self.assertEqual(perm_summary["error_details"]["http_status"], 429)
+            self.assertEqual(perm_summary["error_details"]["provider_code"], "insufficient_quota")
+            perm_page_attempts = {
+                k: v for k, v in attempts_by_key.items() if k[0] == "permanent_429"
+            }
+            self.assertGreaterEqual(len(perm_page_attempts), 1)
+            self.assertLessEqual(status_counts[429], 2)
+            self.assertTrue(all(v == 1 for v in perm_page_attempts.values()))
+            with wb.store.read_transaction(fenced=True) as db:
+                perm_held = db.execute(
+                    "SELECT COUNT(*) FROM wb_minutes_charge WHERE mid=? AND state='held'",
+                    (mid_perm,),
+                ).fetchone()[0]
+            self.assertEqual(perm_held, status_counts[429])
+            perm_budget = client.get(base_perm + "/minutes/budget", headers=h).json
+            self.assertGreater(float(perm_budget["uncertain_hold"]), 0)
+
+    def test_outcome_unknown_prioritized_over_lower_index_errors_unit_and_e2e(self):
+        """Regression test for P1 #2:
+        - parallel_map_ordered must prioritize RequestOutcomeUnknown / OutcomeUnknown
+          over any lower-index non-unknown exception (e.g. ValueError, ModelRequestError(500)).
+        - End-to-end WorkbenchRuntime._summarize must land in summary.state == 'outcome_unknown'
+          when Page 0 fails with HTTP 500 or ValueError while already-dispatched Page 2
+          raises RequestOutcomeUnknown / OutcomeUnknown.
+        """
+        # 1. Unit tests on parallel_map_ordered
+        with self.subTest(scope="unit", lower="ValueError", higher="RequestOutcomeUnknown"):
+            barrier = threading.Barrier(2)
+
+            def worker(idx):
+                if idx in (0, 2):
+                    barrier.wait(timeout=3)
+                    if idx == 0:
+                        raise ValueError("page-0-contract-error")
+                    time.sleep(0.025)
+                    raise RequestOutcomeUnknown(diagnostic={"code": "read_timeout", "page": 2})
+                time.sleep(0.04)
+                return idx
+
+            with self.assertRaises(RequestOutcomeUnknown) as ctx:
+                parallel_map_ordered(range(4), worker, max_workers=4)
+            self.assertEqual(ctx.exception.diagnostic["code"], "read_timeout")
+
+        with self.subTest(scope="unit", lower="ModelRequestError(500)", higher="two_OutcomeUnknown"):
+            barrier = threading.Barrier(3)
+
+            def worker_multi(idx):
+                if idx in (0, 2, 3):
+                    barrier.wait(timeout=3)
+                    if idx == 0:
+                        raise ModelRequestError(500)
+                    if idx == 2:
+                        time.sleep(0.03)
+                        raise OutcomeUnknown(diagnostic={"code": "connection_interrupted", "page": 2})
+                    time.sleep(0.015)
+                    raise OutcomeUnknown(diagnostic={"code": "read_timeout", "page": 3})
+                time.sleep(0.05)
+                return idx
+
+            with self.assertRaises(OutcomeUnknown) as ctx:
+                parallel_map_ordered(range(4), worker_multi, max_workers=4)
+            # Lowest-index RequestOutcomeUnknown (index 2) wins deterministically
+            self.assertEqual(ctx.exception.diagnostic["page"], 2)
+
+        # 2. End-to-end WorkbenchRuntime._summarize (v2 loopback HTTP: Page 0 HTTP 500 + Page 2 socket drop)
+        with self.subTest(scope="e2e", pipeline="v2_http_500_vs_socket_drop"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = create_app(
+                    root / "state.sqlite3",
+                    {
+                        "TESTING": True,
+                        "WORKBENCH_ROOT": root / "meetings",
+                        "WORKBENCH_CAPABILITIES": {
+                            "minutes_v2": True,
+                            "model_enabled": True,
+                            "model_request_limit": None,
+                        },
+                    },
+                )
+                wb = app.extensions["workbench"]
+                self.addCleanup(wb.store.close)
+                seed = wb.store.seed(fixture=True)
+                owner, _, _, agent = [wb.store.authenticate(m["token"]) for m in seed["members"]]
+
+                segs, _cat, pgs = _synthetic_v2_segments(target_pages=4)
+                self.assertEqual(len(pgs), 4)
+                page0_span = pgs[0][0]
+                page2_span = pgs[2][0]
+                both_dispatched = threading.Barrier(2)
+                page0_replied = threading.Event()
+
+                class Handler(http.server.BaseHTTPRequestHandler):
+                    def log_message(self, *_):
+                        pass
+
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", "0"))
+                        body = json.loads(self.rfile.read(length))
+                        prompt = json.loads(body["messages"][1]["content"])
+                        spans = [s["span"] for s in prompt["segments"]]
+                        first_span = spans[0]
+                        if first_span in (page0_span, page2_span):
+                            try:
+                                both_dispatched.wait(timeout=3)
+                            except threading.BrokenBarrierError:
+                                pass
+                            if first_span == page0_span:
+                                raw = json.dumps(
+                                    {"error": {"code": "server_error", "message": "fixture 500"}}
+                                ).encode("utf-8")
+                                self.send_response(500)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(raw)))
+                                self.end_headers()
+                                self.wfile.write(raw)
+                                self.wfile.flush()
+                                page0_replied.set()
+                                return
+                            # Ensure Page 0's 500 is received and recorded first, then drop Page 2's socket
+                            page0_replied.wait(timeout=3)
+                            time.sleep(0.05)
+                            self.connection.close()
+                            return
+
+                        time.sleep(0.03)
+                        payload = {"coverage": spans, "claims": []}
+                        raw = json.dumps(
+                            {
+                                "choices": [{"message": {"content": json.dumps(payload)}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                server = LoopbackThreadingHTTPServer(("127.0.0.1", 0), Handler)
+                server.daemon_threads = True
+                srv = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.005}, daemon=True)
+                srv.start()
+                self.addCleanup(server.server_close)
+                self.addCleanup(server.shutdown)
+
+                cfg = wb.provider_settings.current.model.model_copy(
+                    update=dict(
+                        provider="openai_compatible",
+                        base_url=f"http://127.0.0.1:{server.server_port}",
+                        name="synthetic",
+                        api_key="fixture-only",
+                        max_tokens=256,
+                        timeout_seconds=10,
+                    )
+                )
+                wb.provider_settings.current = wb.provider_settings.current.model_copy(update={"model": cfg})
+                wb.meeting_ask.sync_recipient()
+
+                mid = wb.create(
+                    owner,
+                    NewMeeting(title="端到端OutcomeUnknown优先级验证V2", data_scope="synthetic"),
+                )["id"]
+                for seg in segs:
+                    wb.utterance(owner, mid, Utterance(text=seg["text"], segment_id=seg["id"]))
+                wb.control(owner, mid, "end")
+                work = wb.summary_work(agent)
+                self.assertIsNotNone(work)
+                self.assertTrue(work.get("minutes_v2_requested"))
+
+                model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), cfg)
+                self.addCleanup(model.close)
+                runtime = WorkbenchRuntime(wb, model=model)
+                self.addCleanup(runtime.close)
+                runtime._summarize(agent, {**work, "max_workers": 4}, model)
+
+                summary = wb.snapshot(owner, mid)["meeting"]["summary"]
+                self.assertEqual(summary["state"], "outcome_unknown")
+                self.assertEqual(summary["error"], "outcome_unknown")
+                self.assertEqual(summary["attempt"]["dispatch"], "unknown")
+
+        # 3. End-to-end WorkbenchRuntime._summarize (v1: Page 0 ValueError + Page 2 RequestOutcomeUnknown)
+        with self.subTest(scope="e2e", pipeline="v1_value_error_vs_request_outcome_unknown"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                app = create_app(
+                    root / "state.sqlite3",
+                    {
+                        "TESTING": True,
+                        "WORKBENCH_ROOT": root / "meetings",
+                        "WORKBENCH_CAPABILITIES": {"model_enabled": True},
+                    },
+                )
+                wb = app.extensions["workbench"]
+                self.addCleanup(wb.store.close)
+                seed = wb.store.seed(fixture=True)
+                owner, _, _, agent = [wb.store.authenticate(m["token"]) for m in seed["members"]]
+
+                mid = wb.create(
+                    owner,
+                    NewMeeting(
+                        title="端到端OutcomeUnknown优先级验证V1",
+                        data_scope="synthetic",
+                        permissions=MeetingPermissions(model=True),
+                    ),
+                )["id"]
+                for i in range(20):
+                    wb.utterance(
+                        owner,
+                        mid,
+                        Utterance(text=f"并发片段{i:02d}。" * 500, segment_id=f"syn-v1-ou-{i:02d}"),
+                    )
+                wb.control(owner, mid, "end")
+                work = wb.summary_work(agent)
+                self.assertIsNotNone(work)
+
+                both_started = threading.Barrier(2)
+
+                def fake_structured(system, content, contract, validate=None, **kwargs):
+                    bi = content["batch_index"]
+                    if bi in (1, 3):
+                        both_started.wait(timeout=3)
+                        if bi == 1:
+                            raise ValueError("batch-1-contract-invalid")
+                        time.sleep(0.03)
+                        raise RequestOutcomeUnknown(diagnostic={"code": "connection_interrupted"})
+                    time.sleep(0.04)
+                    eid = content["segments"][0]["evidence_id"]
+                    return {
+                        "overview": f"批次{bi}概述",
+                        "topics": [{"text": f"议题{bi}", "evidence_ids": [eid]}],
+                        "decisions": [],
+                        "actions": [],
+                        "open_questions": [],
+                    }
+
+                model = TextModel(ModelBudget(root / "usage.sqlite3", limit="unlimited"), wb.provider_settings.current.model)
+                self.addCleanup(model.close)
+                runtime = WorkbenchRuntime(wb, model=model)
+                self.addCleanup(runtime.close)
+                with patch.object(model, "_structured", side_effect=fake_structured):
+                    runtime._summarize(agent, {**work, "max_workers": 4}, model)
+
+                summary = wb.snapshot(owner, mid)["meeting"]["summary"]
+                self.assertEqual(summary["state"], "outcome_unknown")
+                self.assertEqual(summary["error"], "outcome_unknown")
 
 
 if __name__ == "__main__":

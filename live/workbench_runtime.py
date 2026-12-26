@@ -188,6 +188,7 @@ from live.minutes_pipeline import (
     DEFAULT_RATE_LIMIT_MAX_RETRIES as _MINUTES_RATE_LIMIT_MAX_RETRIES,
     _RateLimitGate,
     _StageCancelled,
+    _is_transient_rate_limit,
     parallel_map_ordered,
     resolve_max_workers as _resolve_minutes_max_workers,
 )
@@ -747,6 +748,8 @@ class TextModel:
                             usage_meta = self._usage_meta(started, is_summary=is_summary, detection=detection,
                                                           routing=routing, memory_phase=memory_phase, audit=audit)
                             self.budget.record(reservation, {**usage_meta, "http_status": response.status_code, "diagnostic": error.diagnostic})
+                            if cost_ticket and _is_transient_rate_limit(error):
+                                meter.unused(cost_ticket)
                             raise error
                         streaming = "text/event-stream" in getattr(response, "headers", {}).get("Content-Type", "").lower()
                         wire_limit = STREAM_WIRE_LIMIT if streaming else 1_000_000
@@ -2593,7 +2596,7 @@ class WorkbenchRuntime:
                     from live.minutes_service import notify_vault
                     notify_vault(self.wb, minutes_owner, work["meeting"]["id"], "after_minutes")
         except Exception as exc:
-            code = "outcome_unknown" if isinstance(exc, OutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
+            code = "outcome_unknown" if isinstance(exc, RequestOutcomeUnknown) else "budget_exhausted" if isinstance(exc, RuntimeError) and "limit reached" in str(exc) else "model_contract_invalid" if isinstance(exc, (ValueError, ValidationError)) else "context_invalid" if isinstance(exc, LiveError) else "request_failed"
             details = describe_failure(exc, "summarizing")
             from live.minutes_pipeline import IncompleteSlice
             if isinstance(exc,IncompleteSlice):
