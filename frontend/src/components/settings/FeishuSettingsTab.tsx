@@ -11,6 +11,8 @@ import { safeURL } from '../../lib/format'
 
 const receiptLabel = { unknown: '可能已发，结果待核对', received: '已获回执', stopped: '未发或已停止', failed: '发送失败' }
 const approvalLabel = { auto: '按已保存规则自动授权', manual: '主持人确认', retry: '主持人确认重试', unrecorded: '原批准记录不可还原' }
+const freshStatusPath = '/live/v2/feishu/status?refresh=1'
+const unverifiedStatus = { authorized: false, message: '暂时无法核实飞书账号，请刷新状态后重试。' }
 
 function localTime(seconds: number) {
   return new Date(seconds * 1000).toLocaleString('zh-CN')
@@ -155,14 +157,15 @@ export function FeishuSettingsTab({
     }
   }
 
-  const load = async (discardDraft = false) => {
+  const load = async ({ refresh = false, discardDraft = false } = {}) => {
     resetReview()
     setOffset(0)
     setBusy(true)
+    if (refresh) setFeedback('')
     try {
       const [cfgRes, stRes] = await Promise.allSettled([
         api<FeishuSettingsPayload>('/live/v2/feishu/settings'),
-        api<FeishuStatusPayload>('/live/v2/feishu/status'),
+        api<FeishuStatusPayload>(refresh ? freshStatusPath : '/live/v2/feishu/status'),
       ])
       setRefreshUnverified(cfgRes.status !== 'fulfilled' || stRes.status !== 'fulfilled')
       if (cfgRes.status === 'fulfilled') {
@@ -173,6 +176,8 @@ export function FeishuSettingsTab({
         if (draftBasis && !discardDraft && draftBasis.account !== accountScope(stRes.value)) setAccountChanged(true)
         setStatus(stRes.value)
         if (stRes.value.authorized) setAuthUrl('')
+      } else {
+        setStatus(unverifiedStatus)
       }
       if (cfgRes.status === 'rejected') {
         setFeedback(cfgRes.reason instanceof Error ? cfgRes.reason.message : '读取飞书设置失败')
@@ -221,10 +226,10 @@ export function FeishuSettingsTab({
       if (!res.authorized) {
         setFeedback(res.message || '等待飞书授权完成…')
       } else {
-        const account = await api<FeishuStatusPayload>('/live/v2/feishu/status')
+        const account = await api<FeishuStatusPayload>(freshStatusPath).catch(() => unverifiedStatus)
         setStatus(account)
-        setAuthUrl('')
-        setFeedback('飞书账号已连接。')
+        if (account.authorized) setAuthUrl('')
+        setFeedback(account.authorized ? '飞书账号已连接。' : '')
       }
     } catch (err) {
       setFeedback(err instanceof Error ? err.message : '确认授权失败')
@@ -388,7 +393,7 @@ export function FeishuSettingsTab({
           <button
             type="button"
             disabled={busy}
-            onClick={() => void load()}
+            onClick={() => void load({ refresh: true })}
             className="inline-flex items-center gap-1 text-[12px] text-[var(--muted)] hover:text-[var(--text)]"
           >
             <RefreshCw className="w-3.5 h-3.5" />
@@ -459,7 +464,7 @@ export function FeishuSettingsTab({
           <p role="status" className="text-[13px] text-[var(--warning)]">
             {draftConflict ? '飞书设置或账号状态已变化，草稿仍保留。请核对并重新填写后再保存。' : '未保存的飞书设置仍保留在本页。'}
           </p>
-          <button type="button" disabled={busy} onClick={() => void load(true)} className="mac-btn-secondary">
+          <button type="button" disabled={busy} onClick={() => void load({ refresh: true, discardDraft: true })} className="mac-btn-secondary">
             放弃草稿并重新载入
           </button>
         </div>

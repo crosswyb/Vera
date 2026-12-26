@@ -24,7 +24,7 @@ describe('Feishu scoped settings draft', () => {
     const updated = { ...saved, jobs: [{ id: 'job', title: '合成任务回执', state: 'sent' }] }
     let snapshot = saved
     const api = vi.fn(async (path: string, opts?: RequestOptions) => {
-      if (path.endsWith('/status')) return { authorized: true, user_name: '合成账号', configured: true }
+      if (path.split('?')[0].endsWith('/status')) return { authorized: true, user_name: '合成账号', configured: true }
       if (path.endsWith('/chats')) return { items: [{ id: 'fresh-chat', name: '合成新通知群' }] }
       if (path.endsWith('/settings') && opts?.method === 'PUT') return {
         ...updated, settings: { ...updated.settings, revision: 3, chat_id: 'fresh-chat', chat_name: '合成新通知群' },
@@ -43,6 +43,7 @@ describe('Feishu scoped settings draft', () => {
     snapshot = updated
     fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
     await screen.findByText('最近同步记录 (1)')
+    expect(api).toHaveBeenCalledWith('/live/v2/feishu/status?refresh=1')
     expect(screen.getByLabelText('云文档保存位置')).toHaveValue('fixture-new-folder')
     expect(screen.getByRole('option', { name: '合成新通知群', selected: true })).toBeInTheDocument()
     expect(screen.getByRole('button', { name: '核对内容与接收方' })).toBeDisabled()
@@ -58,7 +59,8 @@ describe('Feishu scoped settings draft', () => {
     let snapshot = feishuPayload(3)
     let userName = '合成账号'
     const api = vi.fn(async (path: string) => {
-      if (path.endsWith('/status')) return { authorized: true, user_name: userName, configured: true }
+      if (path.endsWith('/status')) return { authorized: true, user_name: '合成账号', configured: true }
+      if (path.endsWith('/status?refresh=1')) return { authorized: true, user_name: userName, configured: true }
       if (path.endsWith('/settings')) return snapshot
       throw new Error('Unexpected fixture request: ' + path)
     })
@@ -79,6 +81,46 @@ describe('Feishu scoped settings draft', () => {
     fireEvent.click(screen.getByRole('button', { name: '放弃草稿并重新载入' }))
     await waitFor(() => expect(folder).toHaveValue(''))
     expect(screen.queryByText(/草稿仍保留/)).not.toBeInTheDocument()
+    expect(api.mock.calls.filter(([path]) => path.endsWith('/status?refresh=1'))).toHaveLength(2)
+  })
+
+  it('shows an unverified account after a refresh error and recovers without losing edits', async () => {
+    let failed = true
+    const api = vi.fn(async (path: string) => {
+      if (path.endsWith('/settings')) return feishuPayload(3)
+      if (failed && path.endsWith('/status?refresh=1')) throw new Error('合成服务不可用')
+      return { authorized: true, user_name: '合成账号', configured: true }
+    })
+    render(<FeishuSettingsTab api={api as never} />)
+    await screen.findByText('已连接 · 合成账号')
+    const folder = screen.getByLabelText('云文档保存位置')
+    fireEvent.change(folder, { target: { value: 'fixture-folder-new' } })
+    fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
+    await screen.findByText(/暂时无法核实飞书账号/)
+    expect(screen.queryByText('已连接 · 合成账号')).toBeNull()
+    expect(screen.getByRole('button', { name: '保存飞书设置' })).toBeDisabled()
+    failed = false
+    fireEvent.click(screen.getByRole('button', { name: '刷新状态' }))
+    await screen.findByText('已连接 · 合成账号')
+    expect(folder).toHaveValue('fixture-folder-new')
+    expect(screen.getByRole('button', { name: '保存飞书设置' })).toBeEnabled()
+  })
+
+  it('rechecks the current account before announcing a successful device login', async () => {
+    const api = vi.fn(async (path: string) => {
+      if (path.endsWith('/settings')) return feishuPayload(3)
+      if (path.endsWith('/auth/start')) return { verification_url: 'https://accounts.feishu.cn/device' }
+      if (path.endsWith('/auth/poll')) return { authorized: true }
+      if (path.endsWith('/status?refresh=1')) return { authorized: false, configured: true, message: '合成账号未能核实' }
+      return { authorized: true, user_name: '合成旧账号', configured: true }
+    })
+    render(<FeishuSettingsTab api={api as never} />)
+    await screen.findByText('已连接 · 合成旧账号')
+    fireEvent.click(screen.getByRole('button', { name: '重新授权' }))
+    fireEvent.click(await screen.findByRole('button', { name: '我已完成授权' }))
+    await screen.findByText('合成账号未能核实')
+    expect(screen.queryByText('飞书账号已连接。')).toBeNull()
+    expect(screen.queryByText('已连接 · 合成旧账号')).toBeNull()
   })
 })
 

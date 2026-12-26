@@ -150,6 +150,9 @@ _FTS_RARE_DF_CAP = 250
 _FTS_SELECTIVE_DF_BUDGET = 800
 _FTS_DF_PROBE_MAX_TOKENS = 24
 _FTS_BM25_MAX_DF = 2000
+# Restrict size-only ranking to a single pair of assigned Han characters.
+# unicode61 may fold Latin accents or case into additional occurrences.
+_FTS_SINGLE_BIGRAM = re.compile(r'"([\u4e00-\u9fa5]{2})"')
 _SIMPLE_CASE_SAFE = re.compile(r"^[\x00-\x7f\u3000-\u303f\u4e00-\u9fff\uff01-\uff20\uff3b-\uff40\uff5b-\uff65]*$")
 
 
@@ -621,21 +624,76 @@ class MeetingAskEvidence:
             return any(_named_meeting(question, meeting["title"])
                        for meeting in self._readable_meetings(db, origin["project_id"], origin["id"]))
 
+    @staticmethod
+    def _single_bigram_hits(db, query, token, limit):
+        # fts_segment_tokens deduplicates tokens. For one exact token the
+        # term frequency is always one, so BM25 strictly prefers fewer
+        # indexed tokens. Only the third column is indexed. Its FTS5 size
+        # follows two zeroes, with 1 or 2 bytes in ascending varint order.
+        layout = db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='wb_segment_fts'"
+        ).fetchone()
+        if not layout or layout[0] != (
+            "CREATE VIRTUAL TABLE wb_segment_fts USING fts5("
+            "seg_key UNINDEXED, mid UNINDEXED, tokens, tokenize='unicode61')"
+        ):
+            return None
+        # A missing/unknown size or a noncanonical occurrence can change
+        # BM25. Sort those first as NULL so even one invalid hit anywhere
+        # in the posting list sends the entire query to SQLite's scorer.
+        # Allow intervening marks when looking for repeated characters.
+        repeated = "*" + "*".join(token * 2) + "*"
+        try:
+            rows = db.execute(
+                """SELECT c.c0, c.c1,
+                          CASE WHEN ((length(d.sz)=3 AND d.sz BETWEEN x'000001' AND x'00007F')
+                                 OR (length(d.sz)=4 AND d.sz BETWEEN x'00008100' AND x'0000FF7F'
+                                     AND substr(d.sz,-1)<=x'7F'))
+                                AND instr(c.c2, char(0))=0
+                                AND instr(c.c2, ?)>0
+                                AND c.c2 NOT GLOB ?
+                               THEN d.sz END AS size
+                   FROM wb_segment_fts AS f
+                   LEFT JOIN wb_segment_fts_docsize AS d ON d.id=f.rowid
+                   LEFT JOIN wb_segment_fts_content AS c ON c.id=f.rowid
+                   WHERE wb_segment_fts MATCH ?
+                   ORDER BY size, f.rowid DESC LIMIT ?""",
+                (token, repeated, query, limit),
+            ).fetchall()
+        except sqlite3.OperationalError:
+            return None
+        if rows and rows[0][2] is None:
+            return None
+        return [(key, mid) for key, mid, _ in rows]
+
     def _run_fts_query(self, db, fts_query, allowed_mids, limit, *, filter_mid_in_sql=True, known_max_df=None):
-        if known_max_df is None or known_max_df > _FTS_BM25_MAX_DF:
+        if not filter_mid_in_sql and (known_max_df is None or known_max_df > _FTS_BM25_MAX_DF):
             df_probe = db.execute(
                 "SELECT COUNT(*) FROM (SELECT 1 FROM wb_segment_fts WHERE wb_segment_fts MATCH ? LIMIT ?)",
                 (fts_query, _FTS_BM25_MAX_DF + 1),
             ).fetchone()[0]
             if df_probe == 0:
                 return []
-            order_by = "bm25(wb_segment_fts), rowid DESC" if df_probe <= _FTS_BM25_MAX_DF else "rowid DESC"
-        else:
-            order_by = "bm25(wb_segment_fts), rowid DESC"
+            if df_probe > _FTS_BM25_MAX_DF:
+                if match := _FTS_SINGLE_BIGRAM.fullmatch(fts_query):
+                    rows = self._single_bigram_hits(db, fts_query, match[1], limit)
+                    if rows is not None:
+                        return rows
+                # OR hits have different matching terms. Rank the complete
+                # posting list, then fetch content only for the chosen IDs.
+                return db.execute(
+                    """SELECT f.seg_key, f.mid FROM (
+                           SELECT rowid AS rid, bm25(wb_segment_fts) AS score
+                           FROM wb_segment_fts WHERE wb_segment_fts MATCH ?
+                           ORDER BY score, rid DESC LIMIT ?
+                       ) AS hits CROSS JOIN wb_segment_fts AS f ON f.rowid=hits.rid
+                       ORDER BY hits.score, hits.rid DESC""",
+                    (fts_query, limit),
+                ).fetchall()
         if not filter_mid_in_sql:
             return db.execute(
-                f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-                f"ORDER BY {order_by} LIMIT ?",
+                "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+                "ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
                 (fts_query, limit),
             ).fetchall()
         if len(allowed_mids) <= 900:
@@ -643,12 +701,12 @@ class MeetingAskEvidence:
             placeholders = ",".join("?" for _ in mid_list)
             return db.execute(
                 f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-                f"AND mid IN ({placeholders}) ORDER BY {order_by} LIMIT ?",
+                f"AND mid IN ({placeholders}) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
                 (fts_query, *mid_list, limit),
             ).fetchall()
         return db.execute(
-            f"SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
-            f"AND mid IN (SELECT value FROM json_each(?)) ORDER BY {order_by} LIMIT ?",
+            "SELECT seg_key, mid FROM wb_segment_fts WHERE wb_segment_fts MATCH ? "
+            "AND mid IN (SELECT value FROM json_each(?)) ORDER BY bm25(wb_segment_fts), rowid DESC LIMIT ?",
             (fts_query, json.dumps(list(allowed_mids)), limit),
         ).fetchall()
 

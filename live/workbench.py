@@ -1021,6 +1021,32 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "audio_busy": m.get("audio_import", {}).get("state") == "processing"
                                   or any(r["state"] in {"recording", "copying"} for r in m.get("recordings", []))}
 
+    @staticmethod
+    def _delete_indexed_meeting_rows(db, kind, mid):
+        if kind not in ('wb_segment', 'wb_question', 'wb_document'):
+            raise ValueError("Unknown meeting projection")
+        meta = kind + '_meta'
+        # A projection can be missing or stale even when its row count is
+        # correct. Keep the indexed lookup, but verify ownership in records.
+        db.execute(
+            f"DELETE FROM records WHERE kind='{kind}' "
+            f"AND id IN (SELECT id FROM {meta} WHERE meeting_id=?) "
+            "AND json_extract(data,'$.meeting_id')=?", (mid, mid),
+        )
+        # idx_records_meeting_id also covers legacy rows absent from the projection.
+        db.execute(
+            f"DELETE FROM records WHERE kind='{kind}' AND json_extract(data,'$.meeting_id')=?", (mid,),
+        )
+        # Normal delete triggers have already removed the projections. Only
+        # orphaned or misattributed entries can remain. Rebuild the latter
+        # through the original triggers without changing the owner's content.
+        if db.execute(f"SELECT 1 FROM {meta} WHERE meeting_id=? LIMIT 1", (mid,)).fetchone():
+            db.execute(
+                f"UPDATE records SET data=data WHERE kind='{kind}' "
+                f"AND id IN (SELECT id FROM {meta} WHERE meeting_id=?)", (mid,),
+            )
+            db.execute(f"DELETE FROM {meta} WHERE meeting_id=?", (mid,))
+
     def delete_meeting(self, principal, mid, confirmation):
         require(confirmation == mid, "请确认要删除的会议后再操作", 400)
         with self.store.transaction() as db:
@@ -1107,11 +1133,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
                     (mid + ":", mid + ";"),
                 )
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_segment' AND id IN "
-                    "(SELECT id FROM wb_segment_meta WHERE meeting_id=?)",
-                    (mid,),
-                )
+                self._delete_indexed_meeting_rows(db, "wb_segment", mid)
                 db.execute(
                     "DELETE FROM records WHERE kind='wb_retranscript' AND id>=? AND id<?",
                     (mid + ":", mid + ";"),
@@ -1131,16 +1153,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 # Use the same owner-scoped fence for any late job, not a broad
                 # cleanup by meeting id. This does not resurrect earlier receipts.
                 fence_deleted_meeting(db, mid, m["project_id"])
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_question' AND id IN "
-                    "(SELECT id FROM wb_question_meta WHERE meeting_id=?)",
-                    (mid,),
-                )
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_document' AND id IN "
-                    "(SELECT id FROM wb_document_meta WHERE meeting_id=?)",
-                    (mid,),
-                )
+                self._delete_indexed_meeting_rows(db, "wb_question", mid)
+                self._delete_indexed_meeting_rows(db, "wb_document", mid)
                 db.execute(
                     "DELETE FROM records WHERE kind='wb_question_source_text' AND json_extract(data,'$.meeting_id')=?",
                     (mid,),
@@ -1199,7 +1213,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         for m in _FTS_ASCII_WORD_RE.finditer(norm):
             if m.start() > 0:
                 tok = m.group(0)
-                terms.append(f'"{tok}"' if m.end() < len(norm) else f'"{tok}"*')
+                at_end = m.end() == len(norm)
+                # NFKC of the full text may compose the last query letter
+                # with a following mark (e.g. cafe + combining acute).
+                # Only require the stable prefix. instr() verifies the literal.
+                if at_end and tok[-1].isalpha():
+                    tok = tok[:-1]
+                if tok:
+                    terms.append(f'"{tok}"*' if at_end else f'"{tok}"')
         unique = list(dict.fromkeys(terms))[:16]
         return " AND ".join(unique)
 

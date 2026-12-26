@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from concurrent.futures import Future
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -176,16 +177,6 @@ def _failure(result, ambiguous):
     return FeishuError("飞书调用未成功，请检查账号及目标权限。" + suffix, "upstream", ambiguous)
 
 
-class _StatusFlight:
-    __slots__ = ("gen", "event", "result", "error")
-
-    def __init__(self, gen):
-        self.gen = gen
-        self.event = threading.Event()
-        self.result = None
-        self.error = None
-
-
 class FeishuCLI:
     def __init__(self):
         self._auth_lock = threading.Lock()
@@ -194,7 +185,6 @@ class FeishuCLI:
         self._account_users = 0
         self._version_cache = None
         self._status_lock = threading.Lock()
-        self._status_gen = 0
         self._status_cache = {}
         self._status_inflight = {}
         self._status_cache_ttl = _STATUS_CACHE_TTL
@@ -202,7 +192,6 @@ class FeishuCLI:
 
     def invalidate_status_cache(self):
         with self._status_lock:
-            self._status_gen += 1
             self._status_cache.clear()
             self._status_inflight.clear()
 
@@ -233,6 +222,9 @@ class FeishuCLI:
 
     def _run(self, args, *, content=None, timeout=25, ambiguous=False, plain=False):
         binary = _native_binary()
+        # Status reads handle failures under their own ordering check. An
+        # expired login seen by an old read must not invalidate a newer one.
+        status_probe = args == ["--version"] or args[:2] == ["auth", "status"]
         env = {
             k: v
             for k, v in os.environ.items()
@@ -259,7 +251,8 @@ class FeishuCLI:
         except subprocess.TimeoutExpired:
             raise FeishuError("等待飞书响应超时，请检查网络和同步状态。", "timeout", ambiguous) from None
         except OSError:
-            self.invalidate_status_cache()
+            if not status_probe:
+                self.invalidate_status_cache()
             raise FeishuError("无法启动飞书 CLI，请检查本机安装。", "unavailable") from None
         if plain and not p.returncode:
             return p.stdout.strip()
@@ -278,7 +271,7 @@ class FeishuCLI:
                 break
         if p.returncode or value.get("ok") is False:
             err = _failure(value.get("error") or {}, ambiguous)
-            if err.kind in ("authorization", "not_configured", "unavailable", "version"):
+            if not status_probe and err.kind in ("authorization", "not_configured", "unavailable", "version"):
                 self.invalidate_status_cache()
             raise err
         if not value:
@@ -290,8 +283,11 @@ class FeishuCLI:
         bin_key = None
         if unpatched:
             binary = _native_binary()
-            st = binary.stat()
-            bin_key = (binary, st.st_dev, st.st_ino, st.st_mtime_ns)
+            try:
+                st = binary.stat()
+            except OSError:
+                raise FeishuError("飞书 CLI 已变化，请检查本机安装后重试。", "unavailable") from None
+            bin_key = (binary, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
             if self._version_cache and self._version_cache[0] == bin_key:
                 return self._version_cache[1]
         version = self._run(["--version"], timeout=5, plain=True)
@@ -313,15 +309,17 @@ class FeishuCLI:
             result = self._run(["auth", "status", "--json"] + (["--verify"] if verify else []))
         except FeishuError as exc:
             state["message"] = str(exc)
-            if exc.kind in ("authorization", "not_configured", "unavailable", "version"):
-                self.invalidate_status_cache()
             return state, False
         app = result.get("appId")
         state["configured"] = bool(app)
         if not app:
             state["message"] = SETUP
             return state, True
-        user = (result.get("identities") or {}).get("user") or {}
+        identities = result.get("identities") or {}
+        user = (identities.get("user") or {}) if isinstance(identities, dict) else None
+        if not isinstance(user, dict):
+            state["message"] = "无法读取飞书账号状态，请刷新后重试。"
+            return state, False
         oid = user.get("openId")
         if not oid or not user.get("available") or (verify and user.get("verified") is not True):
             state["message"] = (
@@ -344,66 +342,45 @@ class FeishuCLI:
         # Never serve cached auth status inside pin_account() (pre-save / pre-send verification).
         if getattr(self._pin_local, "depth", 0) > 0:
             use_cache = False
-        fp = self._status_fingerprint()
-        key = (verify_flag, fp)
-        if not use_cache:
-            with self._status_lock:
-                start_gen = self._status_gen
-            state, cacheable = self._compute_status(verify_flag)
-            if cacheable and not self._auth_in_progress():
-                with self._status_lock:
-                    if self._status_gen == start_gen:
-                        if len(self._status_cache) > 8:
-                            self._status_cache.clear()
-                        self._status_cache[key] = (time.monotonic() + self._status_cache_ttl, dict(state))
-            elif not cacheable:
-                self.invalidate_status_cache()
-            return dict(state)
-
-        logging_in = self._auth_in_progress()
-        now = time.monotonic()
+        fingerprint = self._status_fingerprint()
+        key = (verify_flag, fingerprint)
+        logging_in = use_cache and self._auth_in_progress()
         with self._status_lock:
             cached = self._status_cache.get(key)
-            if cached is not None and cached[0] > now and not logging_in:
+            if use_cache and not logging_in and cached is not None and cached[0] > time.monotonic():
                 return dict(cached[1])
-            existing = self._status_inflight.get(key)
-            if existing is not None:
-                flight = existing
-                is_leader = False
-            else:
-                flight = _StatusFlight(self._status_gen)
+            # Each explicit refresh or pinned check makes its own CLI call.
+            # Later readers can share it, but an earlier call can no longer
+            # replace its result or evict it on timeout.
+            flight = self._status_inflight.get(key) if use_cache else None
+            is_leader = flight is None
+            if is_leader:
+                self._status_cache.pop(key, None)
+                flight = Future()
                 self._status_inflight[key] = flight
-                is_leader = True
+        if not is_leader:
+            return dict(flight.result())
 
-        if is_leader:
-            try:
-                state, cacheable = self._compute_status(verify_flag)
-                flight.result = state
-                logging_after = self._auth_in_progress()
-                if cacheable and not logging_after:
-                    with self._status_lock:
-                        if self._status_gen == flight.gen:
-                            if len(self._status_cache) > 8:
-                                self._status_cache.clear()
-                            self._status_cache[key] = (time.monotonic() + self._status_cache_ttl, dict(state))
-                elif not cacheable:
-                    with self._status_lock:
-                        if self._status_gen == flight.gen:
-                            self._status_cache.pop(key, None)
-            except BaseException as exc:
-                flight.error = exc
-                raise
-            finally:
-                with self._status_lock:
-                    if self._status_inflight.get(key) is flight:
-                        self._status_inflight.pop(key, None)
-                flight.event.set()
+        try:
+            state, cacheable = self._compute_status(verify_flag)
+            logging_in = self._auth_in_progress()
+            with self._status_lock:
+                if self._status_inflight.get(key) is flight:
+                    if not cacheable:
+                        self._status_cache.pop((not verify_flag, fingerprint), None)
+                    elif not logging_in:
+                        if len(self._status_cache) >= 8:
+                            self._status_cache.clear()
+                        self._status_cache[key] = (time.monotonic() + self._status_cache_ttl, dict(state))
+            flight.set_result(state)
             return dict(state)
-
-        flight.event.wait()
-        if flight.error is not None:
-            raise flight.error
-        return dict(flight.result)
+        except BaseException as exc:
+            flight.set_exception(exc)
+            raise
+        finally:
+            with self._status_lock:
+                if self._status_inflight.get(key) is flight:
+                    del self._status_inflight[key]
 
     @contextmanager
     def pin_account(self):
