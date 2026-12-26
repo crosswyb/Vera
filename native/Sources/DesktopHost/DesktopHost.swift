@@ -881,6 +881,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     private func checkForUpdates(showResult: Bool) {
         guard speakerQA == nil, !updates.checking, !updates.preparing, !updates.installing, !closing else { return }
+        if let coord = speakerLocalCoordinator { Task { await coord.wake() } }
         Task {
             guard !updates.checking else { return }
             await updates.retry()
@@ -908,13 +909,18 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func refreshUpdateReadiness() async {
+        var speakerBlocked = false
         do {
             let data = try await request("/live/v2/update-readiness")
             guard let readiness = try JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let allowed = readiness["can_install"] as? Bool, let reason = readiness["reason"] as? String,
                   allowed == reason.isEmpty else { throw DesktopError(message: "无法确认会议与任务状态。") }
             updateBackendBlockReason = reason
+            speakerBlocked = !allowed && (reason.contains("发言人") || reason.contains("声纹"))
         } catch { updateBackendBlockReason = "无法确认会议与任务状态，请稍后重试。" }
+        if speakerBlocked, let coord = speakerLocalCoordinator {
+            await coord.wake()
+        }
         publishNativeState()
     }
 
@@ -3632,6 +3638,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             revokeSpeech(); fileLease = nil; fileTranscriber = nil; fileTask = nil; beginningCapture = false
             activeEpoch = nil; activeMeeting = nil
             if !preserveSelectedAudio { selectedAudio = nil }
+            if registered, let coord = speakerLocalCoordinator {
+                Task { await coord.wake() }
+            }
             publishNativeState()
         }
     }

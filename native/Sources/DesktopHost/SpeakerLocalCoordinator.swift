@@ -579,9 +579,16 @@ actor SpeakerLocalCoordinator {
     private var wakeTimer: Task<Void, Never>?
     private var stopped = false
     static let activePollIntervalMS = 800
-    static let maxIdlePollIntervalMS = 60_000
+    static let maxEnabledIdlePollIntervalMS = 10_000
+    static let maxDisabledIdlePollIntervalMS = 60_000
+    static let maxIdlePollIntervalMS = maxDisabledIdlePollIntervalMS
     private let idlePollLimitMS: Int
     private var pollIntervalMS = 800
+
+    static func nextIdlePollIntervalMS(currentMS: Int, featureEnabled: Bool) -> Int {
+        let cap = featureEnabled ? maxEnabledIdlePollIntervalMS : maxDisabledIdlePollIntervalMS
+        return min(max(activePollIntervalMS, currentMS) * 2, cap)
+    }
     private var consecutivePendingFailures = 0
     private var lastReportedVaultHealthKey: String?
     private var lastVaultHealthStatus: VaultLoadStatus = .ready
@@ -1155,8 +1162,13 @@ actor SpeakerLocalCoordinator {
         }
     }
 
-    private func updatePollInterval(hasActiveWork: Bool) {
-        pollIntervalMS = hasActiveWork ? Self.activePollIntervalMS : min(pollIntervalMS * 2, idlePollLimitMS)
+    private func updatePollInterval(hasActiveWork: Bool, featureEnabled: Bool) {
+        // Older backends cannot wake the coordinator after a queue commit.
+        // Respect both their polling bound and the shorter enabled-idle cap.
+        pollIntervalMS = hasActiveWork ? Self.activePollIntervalMS : min(
+            Self.nextIdlePollIntervalMS(currentMS: pollIntervalMS, featureEnabled: featureEnabled),
+            idlePollLimitMS
+        )
     }
 
     private func tick() async {
@@ -1280,7 +1292,7 @@ actor SpeakerLocalCoordinator {
             || wakePending
             || lastVaultHealthStatus != .ready
             || vaultHealthRetryNeeded
-        updatePollInterval(hasActiveWork: hasActiveWork)
+        updatePollInterval(hasActiveWork: hasActiveWork, featureEnabled: enabled)
         guard enabled, await SpeakerModelManager.shared.isInstalled(), !stopped, !Task.isCancelled else { return }
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
         if enrollmentTask == nil, polledEnrollment == nil {

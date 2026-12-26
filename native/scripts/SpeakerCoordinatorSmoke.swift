@@ -39,6 +39,7 @@ private struct SpeakerCoordinatorSmoke {
         signal(SIGPIPE, SIG_IGN)
         await coordinator.verifyLoopbackProxyDisabled()
         await coordinator.verifyIdleBackoff(supportsBackendWake: supportsBackendWake)
+        await coordinator.verifyTieredIdleBackoffPolicy()
         if CommandLine.arguments.contains("--live") {
             try await coordinator.exerciseLive()
             return
@@ -76,10 +77,18 @@ private extension SpeakerLocalCoordinator {
         let cap = supportsBackendWake ? 60_000 : 30_000
         precondition(pollIntervalMS == 800)
         for attempt in 1...10 {
-            updatePollInterval(hasActiveWork: false)
+            updatePollInterval(hasActiveWork: false, featureEnabled: false)
             precondition(pollIntervalMS == min(800 << attempt, cap))
         }
-        updatePollInterval(hasActiveWork: true)
+        updatePollInterval(hasActiveWork: false, featureEnabled: true)
+        precondition(pollIntervalMS == 10_000)
+        updatePollInterval(hasActiveWork: true, featureEnabled: false)
+        precondition(pollIntervalMS == 800)
+        for attempt in 1...10 {
+            updatePollInterval(hasActiveWork: false, featureEnabled: true)
+            precondition(pollIntervalMS == min(800 << attempt, 10_000))
+        }
+        updatePollInterval(hasActiveWork: true, featureEnabled: true)
         precondition(pollIntervalMS == 800)
     }
 
@@ -87,8 +96,42 @@ private extension SpeakerLocalCoordinator {
         let proxyDict = session.configuration.connectionProxyDictionary
         precondition(proxyDict != nil && proxyDict!.isEmpty,
                      "SpeakerLocalCoordinator URLSession must explicitly disable system proxies via connectionProxyDictionary = [:], got \(String(describing: proxyDict))")
-        precondition(Self.maxIdlePollIntervalMS >= 60_000,
-                     "Expected idle backoff cap >= 60,000ms (75x idle reduction), got \(Self.maxIdlePollIntervalMS)")
+        precondition(Self.maxDisabledIdlePollIntervalMS == 60_000 && Self.maxIdlePollIntervalMS == 60_000,
+                     "Expected disabled idle backoff cap == 60,000ms (75x idle reduction), got \(Self.maxDisabledIdlePollIntervalMS)")
+        precondition(Self.maxEnabledIdlePollIntervalMS == 10_000,
+                     "Expected enabled idle backoff cap == 10,000ms (12.5x idle reduction), got \(Self.maxEnabledIdlePollIntervalMS)")
+    }
+
+    func verifyTieredIdleBackoffPolicy() {
+        var disabledSeq: [Int] = []
+        var cur = Self.activePollIntervalMS
+        for _ in 0..<8 {
+            cur = Self.nextIdlePollIntervalMS(currentMS: cur, featureEnabled: false)
+            disabledSeq.append(cur)
+        }
+        precondition(disabledSeq == [1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000, 60_000],
+                     "Unexpected disabled idle backoff sequence: \(disabledSeq)")
+
+        var enabledSeq: [Int] = []
+        cur = Self.activePollIntervalMS
+        for _ in 0..<6 {
+            cur = Self.nextIdlePollIntervalMS(currentMS: cur, featureEnabled: true)
+            enabledSeq.append(cur)
+        }
+        precondition(enabledSeq == [1_600, 3_200, 6_400, 10_000, 10_000, 10_000],
+                     "Unexpected enabled idle backoff sequence: \(enabledSeq)")
+
+        // Transitioning from disabled 60s backoff to feature_enabled=true must clamp immediately to 10s.
+        let clamped = Self.nextIdlePollIntervalMS(currentMS: Self.maxDisabledIdlePollIntervalMS, featureEnabled: true)
+        precondition(clamped == Self.maxEnabledIdlePollIntervalMS,
+                     "Expected 60s -> enabled clamp to 10,000ms, got \(clamped)")
+
+        // Calling wake() must reset pollIntervalMS back to activePollIntervalMS (800ms).
+        pollIntervalMS = Self.maxEnabledIdlePollIntervalMS
+        wake()
+        precondition(pollIntervalMS == Self.activePollIntervalMS,
+                     "Expected wake() to reset pollIntervalMS to \(Self.activePollIntervalMS), got \(pollIntervalMS)")
+        wakePending = false
     }
     func exerciseLive() async throws {
         func send(_ name: String, _ revision: Int, start: Int = 0, generation: Int? = nil) {

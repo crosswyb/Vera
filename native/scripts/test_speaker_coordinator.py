@@ -647,14 +647,19 @@ def check_idle_backoff(folder):
         delta_enabled_idle = len(state["polls"]) - idle_enabled_start
         assert 1 <= delta_enabled_idle <= 3, f"enabled+idle remained stuck at fast polling ({delta_enabled_idle} polls in 5.2s)"
 
-        # 5. Calling wake() while backed off interrupts the long idle sleep immediately (< 350ms).
+        # 5. Calling wake() while backed off interrupts the long idle sleep immediately (< 350ms)
+        #    and resets pollIntervalMS back to active cadence (next idle poll ~1.6s, not 6.4s/10s).
         before_wake = len(state["polls"])
         wake_t0 = time.monotonic()
         (root / "wake").touch()
         wait_until(lambda: len(state["polls"]) >= before_wake + 1, 1.0, "wake() did not interrupt idle backoff")
         wake_latency_ms = (time.monotonic() - wake_t0) * 1000.0
         assert wake_latency_ms < 400.0, f"wake() latency too high: {wake_latency_ms:.1f}ms"
-        print(f"Idle backoff PASS (disabled={delta_disabled}/4.2s, enabled-idle={delta_enabled_idle}/5.2s, wake={wake_latency_ms:.0f}ms)", flush=True)
+        wait_until(lambda: len(state["polls"]) >= before_wake + 2, 2.6,
+                   "wake() did not reset enabled-idle backoff interval to 800->1600ms")
+        post_wake_gap = state["polls"][before_wake + 1] - state["polls"][before_wake]
+        assert post_wake_gap < 2.4, f"post-wake interval remained backed off: {post_wake_gap:.2f}s"
+        print(f"Idle backoff PASS (disabled={delta_disabled}/4.2s [cap 60s], enabled-idle={delta_enabled_idle}/5.2s [cap 10s], wake={wake_latency_ms:.0f}ms, post-wake={post_wake_gap:.2f}s)", flush=True)
 
 
 def check_group_queries_and_proxy_bypass(folder):
