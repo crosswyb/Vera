@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
 import logging
 import re
+import threading
 import time
 import unicodedata
 from uuid import uuid4
@@ -21,7 +23,7 @@ from live.minutes_pipeline import (
     stable,
     width,
 )
-from live.store import LiveError, encode, require
+from live.store import LiveError, database_files_signature, encode, require
 from live.minutes_restore import check_current
 from live import minutes_budget as fees
 
@@ -86,6 +88,143 @@ EDIT_FIELDS = {
     "polarity",
 }
 KEY = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
+_MINUTES_CACHE_MAXSIZE = 32
+
+
+class _MinutesQueryCache:
+    def __init__(self, maxsize=_MINUTES_CACHE_MAXSIZE):
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._buckets = {
+            "projection": OrderedDict(),
+            "snapshot": OrderedDict(),
+            "transcript_digest": OrderedDict(),
+            "budget_stats": OrderedDict(),
+        }
+
+    def get(self, bucket, key):
+        with self._lock:
+            store = self._buckets[bucket]
+            if key not in store:
+                return None
+            store.move_to_end(key)
+            return store[key]
+
+    def put(self, bucket, key, value):
+        with self._lock:
+            store = self._buckets[bucket]
+            store[key] = value
+            store.move_to_end(key)
+            while len(store) > self._maxsize:
+                store.popitem(last=False)
+
+    def clear(self):
+        with self._lock:
+            for store in self._buckets.values():
+                store.clear()
+
+
+def _store_minutes_cache(store):
+    cache = getattr(store, "_minutes_query_cache", None)
+    if cache is not None:
+        return cache
+    cache = _MinutesQueryCache()
+    try:
+        store._minutes_query_cache = cache
+    except (AttributeError, TypeError):
+        return None
+    return cache
+
+
+def _db_witness_token(wb, db):
+    fence = getattr(wb.store, "_minutes_restore_fence", None)
+    if fence is not None:
+        return fence.token(db)
+    return None
+
+
+def _cache_probe(wb, db):
+    store = wb.store
+    tx_ctx = getattr(store, "tx_cache_context", None)
+    info = tx_ctx(db) if tx_ctx else None
+    if info is None:
+        return None
+    clean, entry_wv, entry_files = info
+    if not clean or store.write_version != entry_wv:
+        return None
+    db_path = store._resolved_path
+    files = database_files_signature(db_path)
+    if files[0] is None or (entry_files is not None and entry_files != files):
+        return None
+    cache = _store_minutes_cache(store)
+    if cache is None:
+        return None
+    data_version = db.execute("PRAGMA data_version").fetchone()[0]
+    disk_sig = (files, _db_witness_token(wb, db))
+    return cache, db_path, data_version, entry_wv, disk_sig
+
+
+def _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+    store = wb.store
+    info = store.tx_cache_context(db)
+    if info is None or store.write_version != write_version:
+        return False
+    clean, entry_wv, _ = info
+    if not clean or entry_wv != write_version:
+        return False
+    return (database_files_signature(db_path), _db_witness_token(wb, db)) == disk_sig
+
+
+def _recordings_sig(m):
+    return tuple((r.get("id"), r.get("started_at")) for r in (m.get("recordings") or ()))
+
+
+def _speaker_fence_ok(wb, db):
+    if getattr(wb.store, "_speaker_restore_fence", None) is not None:
+        from live.speaker_restore_fence import speaker_state_current
+
+        return int(bool(speaker_state_current(wb.store, db)))
+    return 1
+
+
+def _budget_estimate_stats(wb, db, m):
+    probe = _cache_probe(wb, db)
+    if probe is not None:
+        cache, db_path, data_version, write_version, disk_sig = probe
+        key = (
+            db_path,
+            data_version,
+            write_version,
+            m["project_id"],
+            m["id"],
+            disk_sig,
+            _recordings_sig(m),
+        )
+        hit = cache.get("budget_stats", key)
+        if hit is not None:
+            return hit
+    has_meta = (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_segment_meta'"
+        ).fetchone()
+        is not None
+    )
+    if (
+        has_meta
+        and db.execute(
+            "SELECT 1 FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.final' LIMIT 1",
+            (m["id"],),
+        ).fetchone()
+        is None
+    ):
+        stats = (0, 0)
+    else:
+        stats = fees.segment_estimate_stats(
+            final_segments(wb, db, m, include_disputed=True)
+        )
+    if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+        cache.put("budget_stats", key, stats)
+    return stats
 
 
 def init(db):
@@ -257,23 +396,24 @@ def verified_cards(wb, db, m, segments):
     return sorted(rows, key=lambda x: x["id"])
 
 
-def _basis_digest(source, cards):
-    def identity(s):
-        return [
-            s.get(k)
-            for k in (
-                "id",
-                "revision",
-                "text",
-                "capture_epoch",
-                "source",
-                "audio_start_ms",
-                "audio_end_ms",
-                "transcript_disputed",
-            )
-        ]
+def _segment_identity(s):
+    return [
+        s.get(k)
+        for k in (
+            "id",
+            "revision",
+            "text",
+            "capture_epoch",
+            "source",
+            "audio_start_ms",
+            "audio_end_ms",
+            "transcript_disputed",
+        )
+    ]
 
-    return stable([[identity(s) for s in source], cards])
+
+def _basis_digest(source, cards):
+    return stable([[_segment_identity(s) for s in source], cards])
 
 
 def transcript_snapshot(wb, db, m):
@@ -283,12 +423,81 @@ def transcript_snapshot(wb, db, m):
     return source, _basis_digest(source, [])
 
 
-def snapshot(wb, db, m):
-    """The saved projection also depends on the locally joined verification cards."""
+def transcript_digest(wb, db, m):
+    """Check the model input without tying its lease to concurrent card updates."""
+    return _snapshot_cached(wb, db, m, mode="transcript")
+
+
+def _snapshot_index(source, cards):
+    seg_rev = {
+        s["id"]: (s.get("revision"), bool(s.get("transcript_disputed")))
+        for s in source
+    }
+    card_ver = {c["id"]: c.get("question_version") for c in cards}
+    return seg_rev, card_ver
+
+
+def _snapshot_cached(wb, db, m, *, mode="full"):
+    """Return a full projection, its index or digest, or just the original transcript digest."""
     check_current(wb.store, db)
+    probe = _cache_probe(wb, db)
+    if probe is not None:
+        cache, db_path, data_version, write_version, disk_sig = probe
+        key = (
+            db_path,
+            data_version,
+            write_version,
+            m["project_id"],
+            m["id"],
+            disk_sig,
+            _recordings_sig(m),
+        )
+        if mode == "transcript":
+            digest = cache.get("transcript_digest", key)
+            if digest is not None:
+                return digest
+        hit = cache.get("snapshot", key) if mode != "transcript" else None
+        if hit is not None:
+            source_json, cards_json, digest, seg_rev, card_ver = hit
+            if mode == "digest":
+                return digest
+            if mode == "index":
+                return seg_rev, card_ver, digest
+            return json.loads(source_json), json.loads(cards_json), digest
     source = final_segments(wb, db, m, include_disputed=True)
+    if mode == "transcript":
+        digest = _basis_digest(source, [])
+        if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+            cache.put("transcript_digest", key, digest)
+        return digest
     cards = verified_cards(wb, db, m, source)
-    return source, cards, _basis_digest(source, cards)
+    digest = _basis_digest(source, cards)
+    seg_rev, card_ver = _snapshot_index(source, cards)
+    if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+        cache.put(
+            "snapshot",
+            key,
+            (
+                json.dumps(source, ensure_ascii=False, separators=(",", ":")),
+                json.dumps(cards, ensure_ascii=False, separators=(",", ":")),
+                digest,
+                seg_rev,
+                card_ver,
+            ),
+        )
+    if mode == "digest":
+        return digest
+    if mode == "index":
+        return seg_rev, card_ver, digest
+    return source, cards, digest
+
+
+def snapshot(wb, db, m):
+    return _snapshot_cached(wb, db, m, mode="full")
+
+
+def snapshot_digest(wb, db, m):
+    return _snapshot_cached(wb, db, m, mode="digest")
 
 
 def _source_signature(ref):
@@ -906,13 +1115,11 @@ def apply_events(
     return facts
 
 
-def make_projection(
-    wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True, return_digest=False
-):
+def _projection_base(m):
     from live.transcript_reading_archive import _coverage_incomplete
 
     state = m.get("summary", {}).get("state", "local_only")
-    result = {
+    return {
         "enabled": True,
         "complete": False,
         "basis_stale": False,
@@ -940,36 +1147,26 @@ def make_projection(
         "sections": {s: [] for s in SECTIONS},
         "meeting_id": m["id"],
     }
-    check_current(wb.store, db)
-    h = head(db, m)
-    if not h:
-        from live.minutes_pipeline import catalog, batches
 
-        if m["state"] == "ended":
-            raw = final_segments(wb, db, m, include_disputed=True)
-            spans = catalog(raw)
-            minimum = 2 * len(list(batches(spans)))
-            result["coverage"] = {
-                "segments": len(raw),
-                "expected": len(spans),
-                "minimum_scan_calls": minimum,
-                "model_call_limit": wb.capabilities.get("model_request_limit"),
-                # Commercial terms belong to the owner's /minutes/budget
-                # endpoint, never to shared minutes or vault projections.
-                "estimate_basis": "per_meeting_budget",
-                "complete": False,
-            }
-        return (result, "") if return_digest else result
+
+def _build_projection_from_parts(
+    wb,
+    db,
+    m,
+    viewer,
+    *,
+    h,
+    item,
+    seg_rev_map,
+    card_ver_map,
+    cur_digest,
+    raw_facts,
+    allow_edits=True,
+    include_local_speakers=True,
+):
+    result = _projection_base(m)
+    state = result["state"]
     run, rev = h
-    p = m["project_id"]
-    mid = m["id"]
-    item = db.execute(
-        "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
-        (p, mid, run),
-    ).fetchone()
-    if not item:
-        return (result, "") if return_digest else result
-    cur_segments, cur_cards, cur_digest = snapshot(wb, db, m)
     basis_stale = cur_digest != item[0]
     result.update(
         run=run,
@@ -980,26 +1177,18 @@ def make_projection(
     )
     if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed"}:
         result["state"] = "stale"
-    live_seg_map = {s["id"]: s for s in cur_segments}
-    live_card_ver = {c["id"]: c.get("question_version") for c in cur_cards}
 
     def _ref_is_current(ref):
         if not isinstance(ref, dict):
             return False
-        seg = live_seg_map.get(ref.get("segment_id"))
+        seg = seg_rev_map.get(ref.get("segment_id"))
         return bool(
             seg is not None
-            and seg.get("revision") == ref.get("revision")
-            and bool(seg.get("transcript_disputed")) == bool(ref.get("disputed"))
+            and seg[0] == ref.get("revision")
+            and seg[1] == bool(ref.get("disputed"))
         )
 
-    fs = [
-        json.loads(r[0])
-        for r in db.execute(
-            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
-            (p, mid, run),
-        )
-    ]
+    fs = [json.loads(raw) for raw in raw_facts]
     if allow_edits:
         apply_events(
             db,
@@ -1013,7 +1202,7 @@ def make_projection(
         )
     for fact in fs:
         if fact["kind"] == "verification":
-            fact_stale = live_card_ver.get(fact["id"]) != fact.get(
+            fact_stale = card_ver_map.get(fact["id"]) != fact.get(
                 "question_version"
             ) or any(
                 not _ref_is_current(r) for r in (fact.get("source_refs") or ())
@@ -1087,6 +1276,123 @@ def make_projection(
             )
     sections["sources"] = list(unique.values())
     result.update(complete=not basis_stale)
+    return result, cur_digest
+
+
+def make_projection(
+    wb, db, m, viewer, *, allow_edits=True, include_local_speakers=True, return_digest=False
+):
+    from live.transcript_reading_archive import _coverage_incomplete
+
+    # Always enforce the restore fence before reading or populating any cache.
+    check_current(wb.store, db)
+    h = head(db, m)
+    head_run, head_rev = (h[0], h[1]) if h else (None, 0)
+    speaker_fence_ok = _speaker_fence_ok(wb, db)
+    probe = _cache_probe(wb, db)
+    cache_key = None
+    if probe is not None:
+        cache, db_path, data_version, write_version, disk_sig = probe
+        summary = m.get("summary") or {}
+        meta_sig = (
+            m["title"],
+            m["state"],
+            summary.get("state", "local_only"),
+            encode(summary.get("error_details")) if summary.get("error_details") else "",
+            (m.get("base_files", {}).get("minutes_v2") or {}).get("state", "not_written"),
+            bool(_coverage_incomplete(m)),
+            wb.capabilities.get("model_request_limit") if not h else None,
+            _recordings_sig(m),
+        )
+        cache_key = (
+            db_path,
+            data_version,
+            write_version,
+            m["project_id"],
+            m["id"],
+            head_run,
+            head_rev,
+            viewer,
+            bool(allow_edits),
+            bool(include_local_speakers),
+            speaker_fence_ok,
+            disk_sig,
+            meta_sig,
+        )
+        hit = cache.get("projection", cache_key)
+        if hit is not None:
+            result_json, cur_digest = hit
+            obj = json.loads(result_json)
+            return (obj, cur_digest) if return_digest else obj
+
+    if not h:
+        from live.minutes_pipeline import catalog, batches
+
+        result = _projection_base(m)
+        if m["state"] == "ended":
+            raw = final_segments(wb, db, m, include_disputed=True)
+            spans = catalog(raw)
+            minimum = 2 * len(list(batches(spans)))
+            result["coverage"] = {
+                "segments": len(raw),
+                "expected": len(spans),
+                "minimum_scan_calls": minimum,
+                "model_call_limit": wb.capabilities.get("model_request_limit"),
+                # Commercial terms belong to the owner's /minutes/budget
+                # endpoint, never to shared minutes or vault projections.
+                "estimate_basis": "per_meeting_budget",
+                "complete": False,
+            }
+        cur_digest = ""
+    else:
+        run, _rev = h
+        p = m["project_id"]
+        mid = m["id"]
+        item = db.execute(
+            "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
+            (p, mid, run),
+        ).fetchone()
+        if not item:
+            result = _projection_base(m)
+            cur_digest = ""
+        else:
+            seg_rev_map, card_ver_map, cur_digest = _snapshot_cached(
+                wb, db, m, mode="index"
+            )
+            raw_facts = [
+                r[0]
+                for r in db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
+                    (p, mid, run),
+                )
+            ]
+            result, cur_digest = _build_projection_from_parts(
+                wb,
+                db,
+                m,
+                viewer,
+                h=h,
+                item=item,
+                seg_rev_map=seg_rev_map,
+                card_ver_map=card_ver_map,
+                cur_digest=cur_digest,
+                raw_facts=raw_facts,
+                allow_edits=allow_edits,
+                include_local_speakers=include_local_speakers,
+            )
+
+    if (
+        cache_key is not None
+        and _cache_still_valid(wb, db, db_path, write_version, disk_sig)
+    ):
+        cache.put(
+            "projection",
+            cache_key,
+            (
+                json.dumps(result, ensure_ascii=False, separators=(",", ":")),
+                cur_digest,
+            ),
+        )
     return (result, cur_digest) if return_digest else result
 
 
@@ -1274,7 +1580,10 @@ def register_minutes(app, wb):
                     fees.configure(db, m, model, request.get_json(silent=True))
                 return jsonify(
                     fees.status(
-                        db, m, model, final_segments(wb, db, m, include_disputed=True)
+                        db,
+                        m,
+                        model,
+                        estimate_stats=lambda: _budget_estimate_stats(wb, db, m),
                     )
                 )
 
@@ -1309,12 +1618,22 @@ def register_minutes(app, wb):
                 from live.speaker_restore_fence import speaker_state_current
 
                 speaker_fence_ok = int(bool(speaker_state_current(wb.store, db)))
+            probe = _cache_probe(wb, db)
+            disk_sig = probe[-1] if probe is not None else None
+
+            def representation_is_current():
+                if probe is None or getattr(wb, "_home_version", wb.store.write_version) != ver_before:
+                    return False
+                _, db_path, _, write_version, signature = probe
+                return _cache_still_valid(wb, db, db_path, write_version, signature)
+
             etag_before = (
                 '"min:'
                 + stable(
                     [
                         wb.boot_id,
                         ver_before,
+                        disk_sig,
                         m["project_id"],
                         mid,
                         principal["id"],
@@ -1333,7 +1652,7 @@ def register_minutes(app, wb):
             )
             if (
                 request.headers.get("If-None-Match") == etag_before
-                and getattr(wb, "_home_version", wb.store.write_version) == ver_before
+                and representation_is_current()
             ):
                 return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
@@ -1352,30 +1671,45 @@ def register_minutes(app, wb):
                 # Display only to the owner in the local reader. Never feed
                 # titles/passages to the minutes model, shared 03, vault export,
                 # cross-meeting evidence or even the generic search endpoint.
-                for doc in db.execute(
-                    """SELECT m.doc_id,m.file_name,
-                      (SELECT p.chunk_id FROM wb_local_passage p WHERE p.meeting_id=m.meeting_id
-                       AND p.doc_id=m.doc_id ORDER BY p.ordinal LIMIT 1)
-                      FROM wb_local_material m WHERE m.meeting_id=? ORDER BY m.created_at,m.doc_id""",
-                    (mid,),
-                ):
-                    did, name, chunk = doc
-                    if not chunk:
-                        continue
-                    locator_keys.append((did, chunk))
-                    arr.append(
-                        {
-                            "id": "d-" + stable([did, chunk])[:24],
-                            "kind": "material",
-                            "text": name,
-                            "fields": {},
-                            "roles": {},
-                            "status": "stated",
-                            "source_refs": [],
-                            "local_material_only": True,
-                            "document_locator": {"doc_id": did, "chunk_id": chunk},
-                        }
+                has_materials = (
+                    db.execute(
+                        "SELECT 1 FROM wb_local_material WHERE meeting_id=? LIMIT 1",
+                        (mid,),
+                    ).fetchone()
+                    is not None
+                )
+                if has_materials:
+                    from live.meeting_references import _passage_meta_synced
+
+                    passage_table = (
+                        "wb_local_passage_meta"
+                        if _passage_meta_synced(db)
+                        else "wb_local_passage"
                     )
+                    for doc in db.execute(
+                        f"""SELECT m.doc_id,m.file_name,
+                          (SELECT p.chunk_id FROM {passage_table} p WHERE p.meeting_id=m.meeting_id
+                           AND p.doc_id=m.doc_id ORDER BY p.ordinal LIMIT 1)
+                          FROM wb_local_material m WHERE m.meeting_id=? ORDER BY m.created_at,m.doc_id""",
+                        (mid,),
+                    ):
+                        did, name, chunk = doc
+                        if not chunk:
+                            continue
+                        locator_keys.append((did, chunk))
+                        arr.append(
+                            {
+                                "id": "d-" + stable([did, chunk])[:24],
+                                "kind": "material",
+                                "text": name,
+                                "fields": {},
+                                "roles": {},
+                                "status": "stated",
+                                "source_refs": [],
+                                "local_material_only": True,
+                                "document_locator": {"doc_id": did, "chunk_id": chunk},
+                            }
+                        )
             if s == "actions":
                 arr = [f for f in arr if matches_filter(f, flt, role)]
             binding = stable(
@@ -1413,7 +1747,7 @@ def register_minutes(app, wb):
                 if offset + size < len(arr)
                 else None,
             )
-            if getattr(wb, "_home_version", wb.store.write_version) == ver_before:
+            if representation_is_current():
                 response.headers["ETag"] = etag_before
             response.headers["Cache-Control"] = "no-store"
             return response
@@ -1542,10 +1876,9 @@ def register_minutes(app, wb):
         )
         with wb.store.transaction() as db:
             m = select_meeting(wb, db, g.member, mid, True)
+            check_current(wb.store, db)
             p = m["project_id"]
             owner = g.member["id"]
-            obj = make_projection(wb, db, m, owner)
-            h = head(db, m)
             prior = db.execute(
                 "SELECT owner,data,rev FROM wb_minutes_edit WHERE project=? AND mid=? AND id=?",
                 (p, mid, body["key"]),
@@ -1557,15 +1890,47 @@ def register_minutes(app, wb):
                     409,
                 )
                 return jsonify(revision=prior[2], event_id=body["key"])
+            h = head(db, m)
             require(
-                obj["complete"]
-                and h
+                h
                 and type(body.get("expected_revision")) is int
                 and body["expected_revision"] == h[1],
                 "会议原文或纪要已更改，请重新核对",
                 409,
             )
+            item = db.execute(
+                "SELECT input,coverage FROM wb_minutes_run WHERE project=? AND mid=? AND run=?",
+                (p, mid, h[0]),
+            ).fetchone()
+            require(item is not None, "会议原文或纪要已更改，请重新核对", 409)
+            seg_rev_map, card_ver_map, cur_digest = _snapshot_cached(
+                wb, db, m, mode="index"
+            )
+            require(cur_digest == item[0], "会议原文或纪要已更改，请重新核对", 409)
+            raw_facts = [
+                r[0]
+                for r in db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
+                    (p, mid, h[0]),
+                )
+            ]
             action = body.get("action")
+            obj = None
+            if action in ("confirm", "choose_variant", "keep_variants", "rebind_task"):
+                obj, _ = _build_projection_from_parts(
+                    wb,
+                    db,
+                    m,
+                    owner,
+                    h=h,
+                    item=item,
+                    seg_rev_map=seg_rev_map,
+                    card_ver_map=card_ver_map,
+                    cur_digest=cur_digest,
+                    raw_facts=raw_facts,
+                    allow_edits=True,
+                    include_local_speakers=False,
+                )
             field = body.get("field")
             value = body.get("value")
             if action == "confirm":
@@ -1704,7 +2069,20 @@ def register_minutes(app, wb):
                 "UPDATE wb_minutes_head SET rev=? WHERE project=? AND mid=?",
                 (rev, p, mid),
             )
-            obj = make_projection(wb, db, m, owner, include_local_speakers=False)
+            obj, _ = _build_projection_from_parts(
+                wb,
+                db,
+                m,
+                owner,
+                h=(h[0], rev),
+                item=item,
+                seg_rev_map=seg_rev_map,
+                card_ver_map=card_ver_map,
+                cur_digest=cur_digest,
+                raw_facts=raw_facts,
+                allow_edits=True,
+                include_local_speakers=False,
+            )
             file_content = render(obj)
             record = wb._archive_file(
                 db, m, "minutes_v2", file_content, "03-会议纪要-阅读版"
@@ -1838,7 +2216,7 @@ def page_callbacks(wb, actor, work):
             and now["state"] == "ended"
             and summary.get("lease_id") == work["lease_id"]
             and summary.get("state") == "running"
-            and transcript_snapshot(wb, db, now)[1] == work["minutes_transcript"],
+            and transcript_digest(wb, db, now) == work["minutes_transcript"],
             "纪要输入或授权已变更",
             409,
         )
@@ -1881,8 +2259,8 @@ def finish(wb, actor, work, result):
             409,
         )
         source, cards, input_digest = snapshot(wb, db, m)
-        transcript_digest = _basis_digest(source, []) if cards else input_digest
-        require(transcript_digest == work["minutes_transcript"], "会议原始依据已变更", 409)
+        original_digest = _basis_digest(source, []) if cards else input_digest
+        require(original_digest == work["minutes_transcript"], "会议原始依据已变更", 409)
         require(result.get("minutes_v2") is True, "不能将旧版结果写为新版事实", 409)
         owner_id = work.get("minutes_owner")
         if owner_id:

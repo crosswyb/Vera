@@ -502,17 +502,17 @@ class Network50WHTests(unittest.TestCase):
             )
 
         snap_calls = 0
-        orig_snap = minutes_service.snapshot
+        orig_snap = minutes_service._snapshot_cached
 
         def counted_snap(*args, **kwargs):
             nonlocal snap_calls
             snap_calls += 1
             return orig_snap(*args, **kwargs)
 
-        with patch.object(minutes_service, "snapshot", side_effect=counted_snap):
+        with patch.object(minutes_service, "_snapshot_cached", side_effect=counted_snap):
             min1 = self.client.get(f"/live/v2/meetings/{mid}/minutes?section=focus", headers=self.owner_h)
             self.assertEqual(min1.status_code, 200)
-            self.assertEqual(snap_calls, 1, "GET /minutes must call snapshot() only once")
+            self.assertEqual(snap_calls, 1, "GET /minutes must read the snapshot index only once")
             min_etag = min1.headers.get("ETag")
             self.assertTrue(min_etag)
             self.assertEqual(min1.headers.get("Cache-Control"), "no-store")
@@ -522,11 +522,16 @@ class Network50WHTests(unittest.TestCase):
                 headers={**self.owner_h, "If-None-Match": min_etag},
             )
             self.assertEqual(min2.status_code, 304)
-            self.assertEqual(snap_calls, 1, "304 on /minutes must not call snapshot()")
+            self.assertEqual(snap_calls, 1, "304 on /minutes must not read the snapshot")
 
             search_r = self.client.get(f"/live/v2/meetings/{mid}/minutes/search?q=网关", headers=self.owner_h)
             self.assertEqual(search_r.status_code, 200)
-            self.assertEqual(snap_calls, 2, "GET /minutes/search must call snapshot() only once")
+            self.assertEqual(snap_calls, 1, "Warm search should reuse the same projection")
+            self.store._minutes_query_cache.clear()
+            cold = self.client.get(f"/live/v2/meetings/{mid}/minutes/search?q=网关", headers=self.owner_h)
+            self.assertEqual(cold.status_code, 200)
+            self.assertEqual(cold.json, search_r.json)
+            self.assertEqual(snap_calls, 2, "Cold search must read the snapshot index only once")
 
         # Stale run parameter must NOT match ETag from run=""
         bad_run = self.client.get(

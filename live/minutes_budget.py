@@ -110,24 +110,44 @@ def output_cap(model):
     return payload[model.output_token_parameter]
 
 
-def estimate(segments, model, rate):
+def segment_estimate_stats(segments):
     from live.minutes_pipeline import batches, catalog
 
     spans = catalog(segments)
     pages = len(list(batches(spans)))
     if not pages:
-        return None
+        return 0, 0
     raw = sum(len(s["text"].encode("utf8")) for s in segments if s.get("text"))
+    return pages, raw
+
+
+def estimate_from_stats(pages, raw, model, rate):
+    if rate is None or None in rate or not pages:
+        return None
     # Queue planning only. The exact request (including schema/correction prompt) is
     # serialized again at transport handoff. Reconciliation can require extra calls.
     return amount(2 * (raw + pages * 2048), 2 * pages * output_cap(model), rate)
 
 
-def status(db, m, model, segments=()):
+def estimate(segments, model, rate):
+    if rate is None or None in rate:
+        return None
+    pages, raw = segment_estimate_stats(segments)
+    return estimate_from_stats(pages, raw, model, rate)
+
+
+def status(db, m, model, segments=(), *, estimate_stats=None):
     p, mid = m["project_id"], m["id"]
     (rev, curr, cap), rate = config(db, p, mid, identity(model))
     metered, held, unpriced, n = totals(db, p, mid)
-    est = estimate(segments, model, rate)
+    if rate is None or None in rate:
+        est = None
+    elif estimate_stats is not None:
+        pages, raw = estimate_stats() if callable(estimate_stats) else estimate_stats
+        est = estimate_from_stats(pages, raw, model, rate)
+    else:
+        segs = segments() if callable(segments) else segments
+        est = estimate(segs, model, rate)
     reason = None
     if cap is not None:
         if not rate or None in rate:

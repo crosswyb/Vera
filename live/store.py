@@ -83,6 +83,18 @@ WB_MEETING_NESTED_PATH_WHERE = (
 )
 
 
+def database_files_signature(db_path):
+    """Observe the database and WAL without opening files held by SQLite."""
+    def signature(path):
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+    return signature(db_path), signature(db_path + "-wal")
+
+
 def fts_segment_tokens(text):
     if not text:
         return ""
@@ -131,10 +143,12 @@ class LiveStore:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         require_private_state_directory(self.path.parent)
+        self._resolved_path = str(self.path.resolve())
         self.write_version = 0
         self._auth_version = 0
         self._auth_db_version = 0
         self._version_lock = threading.Lock()
+        self._tx_local = threading.local()
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
@@ -163,6 +177,7 @@ class LiveStore:
                     "idx_records_reading_due",
                     "idx_events_non_interim_seq", "idx_events_speech_diag", "idx_events_interim",
                     "idx_records_seg_disputed",
+                    "idx_wb_seg_relisten_support", "idx_wb_seg_manual_corr",
                     "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
                     "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
                     "idx_wb_m_audio_arch_pend", "idx_wb_m_audio_digest",
@@ -183,6 +198,8 @@ class LiveStore:
                     ON records(json_extract(data, '$.transcript_reading.not_before'), id)
                     WHERE kind='wb_meeting' AND json_extract(data, '$.transcript_reading.state')='pending'""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_records_seg_disputed ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data, '$.transcript_disputed')=1")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_relisten_support ON records(kind, id) WHERE kind='wb_segment' AND json_type(data,'$.relisten_support')='object'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_wb_seg_manual_corr ON records(kind, id) WHERE kind='wb_segment' AND json_extract(data,'$.manually_corrected')=1")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_non_interim_seq ON events(meeting, seq) WHERE json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_speech_diag ON events(meeting, seq) WHERE json_extract(data, '$.type') IN ('asr.error','asr.status','asr.gap','audio.error','audio.gap')")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_events_interim ON events(meeting, seq) WHERE json_extract(data, '$.type')='transcript.interim'")
@@ -532,6 +549,10 @@ class LiveStore:
     def bump_write_version(self):
         with self._version_lock:
             self.write_version += 1
+        # Old keys include the previous write version and can never be hit again.
+        cache = getattr(self, "_minutes_query_cache", None)
+        if cache is not None:
+            cache.clear()
 
     def bump_auth_version(self, db_version=None):
         with self._version_lock:
@@ -592,6 +613,9 @@ class LiveStore:
         cleanup = getattr(self, "_obsidian_shutdown", None)
         if cleanup is not None and (stop := cleanup()) is not None:
             stop()
+        minutes_cache = getattr(self, "_minutes_query_cache", None)
+        if minutes_cache is not None:
+            minutes_cache.clear()
         with self._pool_lock:
             conns = [*self._write_pool, *self._read_pool]
             self._write_pool.clear()
@@ -669,15 +693,30 @@ class LiveStore:
         """Wake a local worker after its outbox row is visible on a new connection."""
         self._commit_notifications.setdefault(db, set()).add(callback)
 
+    def tx_cache_context(self, db):
+        active = getattr(self._tx_local, "active", None)
+        if not active or db not in active:
+            return None
+        is_read_only, before_changes, entry_wv, entry_files = active[db]
+        if is_read_only and entry_files is None:
+            return None
+        return (is_read_only or db.total_changes == before_changes), entry_wv, entry_files
+
     @contextmanager
     def transaction(self):
         db, poolable = self._acquire_conn(write=True)
         reusable = poolable
         speaker_fence = getattr(self, "_speaker_restore_fence", None)
         minutes_fence = getattr(self, "_minutes_restore_fence", None)
+        active_txs = getattr(self._tx_local, "active", None)
+        if active_txs is None:
+            active_txs = {}
+            self._tx_local.active = active_txs
         try:
             before_changes = db.total_changes
+            entry_wv = self.write_version
             db.execute("BEGIN IMMEDIATE")
+            active_txs[db] = (False, before_changes, entry_wv, None)
             if speaker_fence is not None:
                 speaker_fence.begin(db)
             if minutes_fence is not None:
@@ -709,6 +748,7 @@ class LiveStore:
             raise
         finally:
             notifications = self._commit_notifications.pop(db, ())
+            active_txs.pop(db, None)
             if speaker_fence is not None:
                 speaker_fence.end(db)
             if minutes_fence is not None:
@@ -732,8 +772,17 @@ class LiveStore:
         db, poolable = self._acquire_conn(write=False)
         reusable = poolable
         minutes_fence = getattr(self, "_minutes_restore_fence", None)
+        active_txs = getattr(self._tx_local, "active", None)
+        if active_txs is None:
+            active_txs = {}
+            self._tx_local.active = active_txs
         try:
+            entry_wv = self.write_version
+            # Capture before the first read. An older pinned snapshot must never
+            # fill a cache entry under another process's newer on-disk version.
+            entry_files = database_files_signature(self._resolved_path) if fenced else None
             db.execute("BEGIN DEFERRED")
+            active_txs[db] = (True, 0, entry_wv, entry_files)
             if minutes_fence is not None:
                 if fenced:
                     minutes_fence.begin_read(db)
@@ -741,6 +790,7 @@ class LiveStore:
                     minutes_fence.mark_unfenced_read(db)
             yield db
         finally:
+            active_txs.pop(db, None)
             if minutes_fence is not None:
                 minutes_fence.end_read(db)
             try:

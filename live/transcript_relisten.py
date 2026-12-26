@@ -25,25 +25,48 @@ def _recording(meeting, segment):
                  and (r.get("duration_ms") or 0) >= segment["audio_end_ms"]), None)
 
 
+def _relisten_candidates(wb, db, project, config, now):
+    grants = {}
+    for record in db.execute(
+        """SELECT s.data,m.data FROM records AS s CROSS JOIN records AS m
+           ON m.kind='wb_meeting' AND m.id=json_extract(s.data,'$.meeting_id')
+           WHERE s.kind='wb_segment'
+             AND json_extract(s.data,'$.transcript_disputed')=1
+             AND json_extract(s.data,'$.relisten_attempt.finished') IS NULL
+             AND coalesce(json_extract(s.data,'$.manually_corrected'),0)=0
+             AND coalesce(json_extract(s.data,'$.relisten_attempt.deadline'),0)<=?
+             AND coalesce(json_extract(s.data,'$.relisten_attempt.count'),0)<2
+             AND json_extract(m.data,'$.project_id')=?
+             AND json_extract(m.data,'$.audio_retranscription.state')='completed'
+           ORDER BY s.id""",
+        (now, project),
+    ):
+        segment, meeting = map(json.loads, record)
+        start, end = segment.get("audio_start_ms"), segment.get("audio_end_ms")
+        if (segment.get("manually_corrected") or not isinstance(start, int) or not isinstance(end, int)
+                or not 0 < end - start <= 30_000):
+            continue
+        mid = meeting["id"]
+        if mid not in grants:
+            grants[mid] = _grant(wb, db, meeting, config)
+        grant = grants[mid]
+        recording = _recording(meeting, segment)
+        attempt = segment.get("relisten_attempt") or {}
+        if (not grant or not recording or attempt.get("deadline", 0) > now
+                or attempt.get("count", 0) >= 2):
+            continue
+        yield segment, meeting, grant, recording, start, end, attempt
+
+
 def claim_relisten(wb, principal):
     project = principal["project_id"]
     with wb.store.read_transaction() as db:
         wb.store._acl(db, principal, project, {"agent"})
-        now_pre = time.time()
-        has_disputed = db.execute(
-            """SELECT 1 FROM records WHERE kind='wb_segment'
-               AND json_extract(data,'$.transcript_disputed')=1
-               AND json_extract(data,'$.relisten_attempt.finished') IS NULL
-               AND coalesce(json_extract(data,'$.relisten_attempt.deadline'),0)<=?
-               AND coalesce(json_extract(data,'$.relisten_attempt.count'),0)<2
-               LIMIT 1""",
-            (now_pre,),
-        ).fetchone()
-        if not has_disputed:
-            return {}
         memory = wb.business_memory
         config = memory._config(db, project)
         if not config["enabled"] or memory._learning_blocked(db):
+            return {}
+        if next(_relisten_candidates(wb, db, project, config, time.time()), None) is None:
             return {}
     with wb.store.transaction() as db:
         wb.store._acl(db, principal, project, {"agent"})
@@ -52,32 +75,19 @@ def claim_relisten(wb, principal):
         if not config["enabled"] or memory._learning_blocked(db):
             return {}
         now = time.time()
-        for record in db.execute("""SELECT s.data,m.data FROM records AS s JOIN records AS m
-                ON m.kind='wb_meeting' AND m.id=json_extract(s.data,'$.meeting_id')
-                WHERE s.kind='wb_segment' AND json_extract(s.data,'$.transcript_disputed')=1
-                AND json_extract(s.data,'$.relisten_attempt.finished') IS NULL
-                AND json_extract(m.data,'$.project_id')=? ORDER BY s.id""", (project,)):
-            segment, meeting = map(json.loads, record)
-            start, end = segment.get("audio_start_ms"), segment.get("audio_end_ms")
-            if (segment.get("manually_corrected") or not isinstance(start, int) or not isinstance(end, int)
-                    or not 0 < end - start <= 30_000):
-                continue
-            grant = _grant(wb, db, meeting, config)
-            recording = _recording(meeting, segment)
-            attempt = segment.get("relisten_attempt") or {}
-            if (not grant or not recording or attempt.get("deadline", 0) > now
-                    or attempt.get("count", 0) >= 2):
-                continue
-            lease = uuid4().hex
-            segment["relisten_attempt"] = {"lease": lease, "count": attempt.get("count", 0) + 1,
-                                          "revision": segment["revision"], "grant": grant, "deadline": now + 90}
-            wb.store._put(db, "wb_segment", meeting["id"] + ":" + segment["id"], segment)
-            return {"meeting_id": meeting["id"], "recording_id": recording["id"], "lease": lease,
-                    "start_ms": start, "end_ms": end, "from_ms": max(0, start - 2000),
-                    "until_ms": min(recording["duration_ms"], end + 2000),
-                    "provider": (meeting.get("audio_retranscription") or {}).get("provider") or "apple_local",
-                    "hotwords": collect_speech_hotwords(wb, db, meeting, limit=40, max_bytes=400)}
-        return {}
+        candidate = next(_relisten_candidates(wb, db, project, config, now), None)
+        if candidate is None:
+            return {}
+        segment, meeting, grant, recording, start, end, attempt = candidate
+        lease = uuid4().hex
+        segment["relisten_attempt"] = {"lease": lease, "count": attempt.get("count", 0) + 1,
+                                      "revision": segment["revision"], "grant": grant, "deadline": now + 90}
+        wb.store._put(db, "wb_segment", meeting["id"] + ":" + segment["id"], segment)
+        return {"meeting_id": meeting["id"], "recording_id": recording["id"], "lease": lease,
+                "start_ms": start, "end_ms": end, "from_ms": max(0, start - 2000),
+                "until_ms": min(recording["duration_ms"], end + 2000),
+                "provider": (meeting.get("audio_retranscription") or {}).get("provider") or "apple_local",
+                "hotwords": collect_speech_hotwords(wb, db, meeting, limit=40, max_bytes=400)}
 
 
 def _statement(text):
@@ -90,7 +100,13 @@ def _support(wb, db, meeting, segment, text):
     words = _statement(text)
     if len(words) < 8 or words not in {_statement(segment["text"]), _statement(segment.get("relisten_alternative") or "")}:
         return None
-    for other in wb._items(db, "wb_segment", meeting["id"]):
+    mid = meeting["id"]
+    for row in db.execute(
+        """SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+           AND json_extract(data,'$.manually_corrected')=1 ORDER BY id""",
+        (mid + ":", mid + ";"),
+    ):
+        other = json.loads(row[0])
         if (other.get("type") != "transcript.final" or not other.get("manually_corrected")
                 or other.get("transcript_disputed") or other.get("capture_epoch") != segment["capture_epoch"]
                 or other.get("source") != segment["source"] or _statement(other["text"]) != words):
@@ -109,6 +125,7 @@ def finish_relisten(wb, principal, mid, lease, text, provider=None):
         config = wb.business_memory._config(db, project)
         grant = _grant(wb, db, meeting, config)
         row = db.execute("""SELECT data FROM records WHERE kind='wb_segment' AND id>? AND id<?
+                AND json_extract(data,'$.transcript_disputed')=1
                 AND json_extract(data,'$.relisten_attempt.lease')=? LIMIT 1""",
                          (mid + ":", mid + ";", lease)).fetchone()
         require(bool(row), "复听依据已变化", 409)

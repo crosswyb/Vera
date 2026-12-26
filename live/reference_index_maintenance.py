@@ -44,14 +44,108 @@ def _startup_files_match(database, earlier):
     return current is not None and all(old is None or old == new for old, new in zip(earlier, current))
 
 
-def _startup_scope_safe(db, database):
+def _startup_fts_within_limit(db, *, has_docsize=None):
+    if has_docsize is None:
+        has_docsize = (
+            db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage_docsize'"
+            ).fetchone()
+            is not None
+        )
+    if has_docsize:
+        doc_count = db.execute(
+            "SELECT count(*) FROM (SELECT 1 FROM wb_local_passage_docsize LIMIT ?)",
+            (_STARTUP_MAX_CHUNKS + 1,),
+        ).fetchone()[0]
+        if doc_count > _STARTUP_MAX_CHUNKS:
+            return False
+    # Look only at shadow-table sizes, not token content. Bound old deleted
+    # segments too, including databases with no remaining logical rows.
+    pages, index_bytes = db.execute(
+        """SELECT count(*),coalesce(sum(length(block)),0)
+           FROM (SELECT block FROM wb_local_passage_data LIMIT ?)""",
+        (_STARTUP_MAX_CHUNKS + 1,),
+    ).fetchone()
+    if pages > _STARTUP_MAX_CHUNKS or index_bytes > _STARTUP_MAX_INDEX_BYTES:
+        return False
+    chunks, chars = db.execute(
+        """SELECT count(*),coalesce(sum(length(text)),0)
+           FROM (SELECT text FROM wb_local_passage LIMIT ?)""",
+        (_STARTUP_MAX_CHUNKS + 1,),
+    ).fetchone()
+    return chunks <= _STARTUP_MAX_CHUNKS and chars <= _STARTUP_MAX_CHARS
+
+
+def _startup_records_pending(db):
     # Mirror Workbench.recover's meetings/summary/coordinator/question/document
-    # recovery, plus its detection, memory and audio subpaths. Required state
-    # values cannot be absent. Optional objects may be absent on a valid record,
-    # but when present must have their own usable state.
-    db_pending = db.execute("""
-        SELECT 1 FROM records AS task WHERE
-        (kind='wb_meeting' AND (
+    # recovery, plus its detection, memory and audio subpaths. Split by kind into
+    # indexed EXISTS branches so SQLite never full-scans unrelated wb_segment rows,
+    # while preserving exact fail-closed checks on non-text JSON field types and
+    # malformed recordings arrays.
+    # For indexed json_extract(data, field), any non-text JSON value is either:
+    #   IS NULL (missing / null), < '' (number / boolean), or a canonical JSON
+    #   array ('['..'\') / object ('{'..'|') where json_type(...) IS NOT 'text'.
+    return db.execute(
+        """SELECT 1 WHERE
+        EXISTS (SELECT 1 FROM records WHERE kind='wb_summary_revision_export' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_meeting'
+                   AND json_extract(data,'$.state') IN ('active','deleting') LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_document'
+                   AND json_extract(data,'$.state') IN ('pending','save_failed') LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_document'
+                   AND json_extract(data,'$.state') IS NULL LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_document'
+                   AND json_extract(data,'$.state') < '' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_document'
+                   AND json_extract(data,'$.state') >= '[' AND json_extract(data,'$.state') < '\\'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_document'
+                   AND json_extract(data,'$.state') >= '{' AND json_extract(data,'$.state') < '|'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_question'
+                   AND json_extract(data,'$.state') IN ('running','queued','backlog') LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records AS task WHERE task.kind='wb_question'
+                   AND json_extract(task.data,'$.state') IN ('paused','outcome_unknown')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM records AS meeting
+                       WHERE meeting.kind='wb_meeting' AND meeting.id=json_extract(task.data,'$.meeting_id')
+                         AND json_extract(meeting.data,'$.research_paused')=1
+                   ) LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_question'
+                   AND json_extract(data,'$.state') IS NULL LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_question'
+                   AND json_extract(data,'$.state') < '' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_question'
+                   AND json_extract(data,'$.state') >= '[' AND json_extract(data,'$.state') < '\\'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_question'
+                   AND json_extract(data,'$.state') >= '{' AND json_extract(data,'$.state') < '|'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_detection_task'
+                   AND json_extract(data,'$.state') IN ('running','pending') LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_detection_task'
+                   AND json_extract(data,'$.state') IS NULL LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_detection_task'
+                   AND json_extract(data,'$.state') < '' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_detection_task'
+                   AND json_extract(data,'$.state') >= '[' AND json_extract(data,'$.state') < '\\'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_detection_task'
+                   AND json_extract(data,'$.state') >= '{' AND json_extract(data,'$.state') < '|'
+                   AND json_type(data,'$.state') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_business_memory_job'
+                   AND json_extract(data,'$.status')='running' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_business_memory_job'
+                   AND json_extract(data,'$.status') IS NULL LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_business_memory_job'
+                   AND json_extract(data,'$.status') < '' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_business_memory_job'
+                   AND json_extract(data,'$.status') >= '[' AND json_extract(data,'$.status') < '\\'
+                   AND json_type(data,'$.status') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_business_memory_job'
+                   AND json_extract(data,'$.status') >= '{' AND json_extract(data,'$.status') < '|'
+                   AND json_type(data,'$.status') IS NOT 'text' LIMIT 1)
+        OR EXISTS (SELECT 1 FROM records WHERE kind='wb_meeting' AND (
             COALESCE(json_extract(data,'$.state'),'') NOT IN ('ended','expired')
             OR COALESCE(json_extract(data,'$.coordinator_state'),'') NOT IN ('idle','failed','outcome_unknown')
             OR json_extract(data,'$.transcript_archive_pending')
@@ -78,36 +172,18 @@ def _startup_scope_safe(db, database):
                           OR json_extract(recording.value,'$.state') IN ('recording','copying','unavailable')
                           OR json_extract(recording.value,'$.archive_state') IN ('pending','converting','cleanup')
                           OR json_type(recording.value,'$.deferred_caf') IS NOT NULL)
-        ))
-        OR kind='wb_summary_revision_export'
-        OR (kind='wb_document' AND (
-            json_type(data,'$.state') IS NOT 'text' OR json_extract(data,'$.state') IN ('pending','save_failed')))
-        OR (kind='wb_question' AND (
-            json_type(data,'$.state') IS NOT 'text'
-            OR json_extract(data,'$.state') IN ('running','queued','backlog')
-            OR (json_extract(data,'$.state') IN ('paused','outcome_unknown') AND NOT EXISTS (
-                SELECT 1 FROM records AS meeting
-                WHERE meeting.kind='wb_meeting' AND meeting.id=json_extract(task.data,'$.meeting_id')
-                  AND json_extract(meeting.data,'$.research_paused')=1
-            ))))
-        OR (kind='wb_detection_task' AND (
-            json_type(data,'$.state') IS NOT 'text' OR json_extract(data,'$.state') IN ('running','pending')))
-        OR (kind='wb_business_memory_job' AND (
-            json_type(data,'$.status') IS NOT 'text' OR json_extract(data,'$.status')='running'))
-        LIMIT 1
-    """).fetchone()
-    if db_pending:
+        ) LIMIT 1)
+        """
+    ).fetchone() is not None
+
+
+def _startup_scope_safe(db, database, *, has_docsize=None):
+    # Cheap O(1) bounds first so large accounts fail fast before touching records.
+    if not _startup_wal_within_limit(database):
         return False
-    chunks, chars = db.execute("""SELECT count(*),coalesce(sum(length(text)),0)
-        FROM (SELECT text FROM wb_local_passage LIMIT ?)""", (_STARTUP_MAX_CHUNKS + 1,)).fetchone()
-    if chunks > _STARTUP_MAX_CHUNKS or chars > _STARTUP_MAX_CHARS:
+    if not _startup_fts_within_limit(db, has_docsize=has_docsize):
         return False
-    # Look only at shadow-table sizes, not token content. Bound old deleted
-    # segments too, including databases with no remaining logical rows.
-    pages, index_bytes = db.execute("""SELECT count(*),coalesce(sum(length(block)),0)
-        FROM (SELECT block FROM wb_local_passage_data LIMIT ?)""", (_STARTUP_MAX_CHUNKS + 1,)).fetchone()
-    return (pages <= _STARTUP_MAX_CHUNKS and index_bytes <= _STARTUP_MAX_INDEX_BYTES
-            and _startup_wal_within_limit(database))
+    return not _startup_records_pending(db)
 
 
 def _startup_wal_within_limit(database):
@@ -143,13 +219,22 @@ def maintain_locked(database, *, dry_run=False, startup_files=None):
                 return _result("pending")
             if startup and (not initialized or "records" not in tables):
                 return _result("startup_deferred")
+            has_docsize = "wb_local_passage_docsize" in tables
+            if startup:
+                # Reject oversized WAL or FTS scale before acquiring BEGIN IMMEDIATE.
+                if (not _startup_files_match(database, startup_files)
+                        or not _startup_wal_within_limit(database)
+                        or not _startup_fts_within_limit(db, has_docsize=has_docsize)
+                        or time.monotonic() >= deadline):
+                    return _result("startup_deferred")
             db.execute("PRAGMA secure_delete=ON")
             db.execute("BEGIN IMMEDIATE")
             # Decide safety within the acquired writer snapshot so no competing
             # SQLite writer can make a meeting active between check and rebuild.
             if startup:
                 if (not _startup_files_match(database, startup_files)
-                        or not _startup_scope_safe(db, database) or time.monotonic() >= deadline):
+                        or not _startup_scope_safe(db, database, has_docsize=has_docsize)
+                        or time.monotonic() >= deadline):
                     return _result("startup_deferred")
             elif "records" in tables and db.execute(
                 """SELECT 1 FROM records WHERE kind='wb_meeting'
