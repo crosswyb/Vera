@@ -1087,6 +1087,12 @@ private final class CloudFileStreamDelegate: NSObject, URLSessionDataDelegate, @
         super.init()
     }
 
+    func makeTask(_ request: URLRequest, session: URLSession) -> URLSessionDataTask {
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        return task
+    }
+
     func attach(
         task: URLSessionDataTask,
         continuation: CheckedContinuation<(String, HTTPURLResponse), Error>
@@ -1357,7 +1363,10 @@ final class CloudFileRecognition {
         let delegate = CloudFileStreamDelegate(provider: config.provider)
         activeStreams[streamID] = delegate
         defer { activeStreams.removeValue(forKey: streamID) }
-        return try await Self.stream(outgoing, session: session, delegate: delegate)
+        // Create the suspended task on the same actor as lease revocation.
+        // Foundation rejects new tasks once cancel() has invalidated the session.
+        let task = delegate.makeTask(outgoing, session: session)
+        return try await Self.stream(task, delegate: delegate)
     }
 
     internal nonisolated static func receiveStreaming(
@@ -1365,18 +1374,16 @@ final class CloudFileRecognition {
         session: URLSession,
         provider: String
     ) async throws -> (String, HTTPURLResponse) {
-        try await stream(outgoing, session: session, delegate: CloudFileStreamDelegate(provider: provider))
+        let delegate = CloudFileStreamDelegate(provider: provider)
+        return try await stream(delegate.makeTask(outgoing, session: session), delegate: delegate)
     }
 
     private nonisolated static func stream(
-        _ outgoing: URLRequest,
-        session: URLSession,
+        _ task: URLSessionDataTask,
         delegate: CloudFileStreamDelegate
     ) async throws -> (String, HTTPURLResponse) {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                let task = session.dataTask(with: outgoing)
-                task.delegate = delegate
                 guard delegate.attach(task: task, continuation: continuation) else {
                     task.cancel()
                     return

@@ -71,6 +71,15 @@ private final class FixtureSource: CapturedAudioSource {
 }
 
 /// Drives URLSession.AsyncBytes without a network connection or credentials.
+// The lease invalidates its session on the main actor. Creating a task on
+// another executor after this point raises an Objective-C exception.
+private final class LeaseFixtureSession: URLSession, @unchecked Sendable {
+    override func dataTask(with request: URLRequest) -> URLSessionDataTask {
+        MainActor.preconditionIsolated()
+        return super.dataTask(with: request)
+    }
+}
+
 private final class FixtureHTTPProtocol: URLProtocol, @unchecked Sendable {
     struct Plan {
         let body: Data
@@ -98,7 +107,7 @@ private final class FixtureHTTPProtocol: URLProtocol, @unchecked Sendable {
         planLock.unlock()
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [FixtureHTTPProtocol.self]
-        return URLSession(configuration: configuration, delegate: SpeechNetworkDelegate(), delegateQueue: nil)
+        return LeaseFixtureSession(configuration: configuration, delegate: SpeechNetworkDelegate(), delegateQueue: nil)
     }
 
     static var activity: (delivered: Int, stops: Int) {
