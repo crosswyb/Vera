@@ -212,12 +212,12 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, on_devi
     if bm is not None and hasattr(bm, "_hotwords_cache") and hasattr(bm, "_hotwords_cache_lock"):
         try:
             if on_device and is_real_scope:
-                bm_epoch = bm._hotwords_epoch(db)
+                bm_epoch = bm._hotwords_epoch(db, for_cache=True)
                 # SQLite data_version is local to each connection. Use the
                 # store's single observer so switching pooled readers can't
                 # reuse vocabulary after an independent writer changes it.
                 ext_gen = bm.store.snapshot_external_version(db)
-                if ext_gen is not None:
+                if bm_epoch is not None and ext_gen is not None:
                     cache_key = (
                         project_id, meeting_id, title, is_real_scope,
                         limit, max_bytes, on_device, custom_hotwords, today, bm_epoch, ext_gen,

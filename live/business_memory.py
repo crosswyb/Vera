@@ -47,6 +47,16 @@ _ENTRY = "wb_business_memory_entry"
 _MEETING_REF_SENTINEL = "\x00meeting"
 _MAX_VIEW_CACHE_ENTRIES = 4
 _MAX_HOTWORDS_CACHE_ENTRIES = 32
+_MEMORY_EPOCH_TRIGGERS = tuple(
+    f"trg_bm_{family}_{event}"
+    for family in ("seg_ref_dirty", "epoch_meta", "epoch_meeting", "epoch_seg", "epoch_v2")
+    for event in ("ins", "upd", "del")
+)
+_MEMORY_EPOCH_SQL = f"""
+    SELECT token FROM wb_business_memory_epoch WHERE id=1 AND
+        (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+         AND name IN ({",".join("?" for _ in _MEMORY_EPOCH_TRIGGERS)})) = {len(_MEMORY_EPOCH_TRIGGERS)}
+"""
 _NON_ASCII_NON_CJK_RE = re.compile(r"[^\x00-\x7f\u4e00-\u9fff]")
 # Non-content receipts for finished artifacts. These never grant access to original meetings.
 _ARTIFACT_SOURCE = "wb_memory_artifact_source"
@@ -1136,9 +1146,15 @@ class BusinessMemory:
         return all_meetings, seg_stats
 
     @staticmethod
-    def _hotwords_epoch(db):
-        row = db.execute("SELECT token FROM wb_business_memory_epoch WHERE id=1").fetchone()
-        return row[0] if row else ""
+    def _hotwords_epoch(db, *, for_cache=False):
+        if not for_cache:
+            row = db.execute("SELECT token FROM wb_business_memory_epoch WHERE id=1").fetchone()
+            return row[0] if row else ""
+        # An older writer can remove triggers while this process is running.
+        # Its commit invalidates the cache once, but subsequent local writes
+        # cannot be tracked until startup reinstalls the missing triggers.
+        row = db.execute(_MEMORY_EPOCH_SQL, _MEMORY_EPOCH_TRIGGERS).fetchone()
+        return row[0] if row else None
 
     @staticmethod
     def _view_segment_stats(db):
@@ -4136,12 +4152,9 @@ class BusinessMemory:
         cache_ver = None
         ext_ver = None
         seg_stats = None
-        if expected_version is not None:
-            sync_fn = getattr(self.store, "sync_external_version", None)
-            if sync_fn is not None:
-                sync_fn()
+        bm_epoch = self._hotwords_epoch(db, for_cache=True) if expected_version is not None else None
+        if bm_epoch is not None and self.store.sync_external_version() == expected_version:
             ext_ver = getattr(self.store, "external_version", 0)
-            bm_epoch = self._hotwords_epoch(db)
             seg_stats = self._view_segment_stats(db)
             cache_ver = (ext_ver, bm_epoch, seg_stats, artifact_ask_available)
             raw_json = None

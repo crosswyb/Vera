@@ -3740,7 +3740,7 @@ class SpeakerLocalService:
         tracks_sig: tuple,
         external_ver: int,
         health_sig: str,
-    ) -> tuple:
+    ) -> tuple | None:
         mid = meeting["id"]
         seg_meta = db.execute(
             """SELECT COUNT(*),
@@ -3754,11 +3754,17 @@ class SpeakerLocalService:
             (mid,),
         ).fetchone()
         seg_meta_sig = tuple(seg_meta) if seg_meta else (0, 0, 0, 0, 0, 0)
+        # Same-length corrections depend on the sequence even when aggregate
+        # counts do not change. A legacy schema may lack one of its triggers.
         dep_row = db.execute(
-            "SELECT seq FROM wb_speaker_dep_seq WHERE scope=?",
+            """SELECT COALESCE((SELECT seq FROM wb_speaker_dep_seq WHERE scope=?), 0)
+               WHERE (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' AND tbl_name='records'
+                      AND name IN ('trg_wb_spk_dep_ins_v2','trg_wb_spk_dep_upd_v2','trg_wb_spk_dep_del_v2'))=3""",
             (f"seg:{mid}",),
         ).fetchone()
-        dep_seq = int(dep_row[0]) if dep_row else 0
+        if dep_row is None:
+            return None
+        dep_seq = int(dep_row[0])
         overlay_row = db.execute(
             """SELECT COUNT(*), COALESCE(MAX(id), ''), COALESCE(SUM(length(data)), 0)
                FROM records
