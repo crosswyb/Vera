@@ -124,7 +124,7 @@ class AudioOutput:
 
             digest = stream(src)
             series = opaque(vid, mid, "audio", tid)
-            with self.s.store.read_transaction() as db:
+            with self.s.store.read_transaction(fenced=True) as db:
                 rows = sorted(
                     (x for x in scoped(db, ART, p, vid) if x["series"] == series),
                     key=lambda r: r["rev"],

@@ -51,7 +51,6 @@ def _fd_matches_canonical_path(fd: int, expected_bytes_nul: bytes, expected_str:
 class _FenceThreadLocal(threading.local):
     def __init__(self):
         self.active = {}
-        self.read_snapshots = {}
 
 _TABLE = "local_speaker_authority_v1"
 _TRIGGER_PREFIX = "local_speaker_authority"
@@ -250,6 +249,9 @@ class SpeakerRestoreFence:
                         auth_bytes_nul,
                         auth_str,
                     )
+                elif _F_GETPATH is not None or _LINUX_PROC_FD:
+                    self._verified_location = None
+                    raise OSError(f"{label} directory changed during verification")
 
             if lock:
                 fcntl.flock(folder, fcntl.LOCK_EX)

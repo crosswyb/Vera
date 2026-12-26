@@ -119,7 +119,7 @@ def select_meeting(wb, db, principal, mid, owner=False):
     identity = wb.store._get(db, "member", principal["id"])
     require(identity["project_id"] == raw["project_id"], "会议不存在", 404)
     m = wb._meeting(db, principal, mid, owner)
-    if wb.capabilities.get("minutes_v2"):
+    if wb.capabilities.get("minutes_v2") or getattr(wb.store, "_minutes_restore_fence", None) is not None:
         check_current(wb.store, db)
     if owner:
         wb.store._acl(db, principal, m["project_id"], {"owner"})

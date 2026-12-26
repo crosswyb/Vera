@@ -131,23 +131,29 @@ class IndexMonitor:
         with self.condition:
             if self.closed:
                 return
-            with s.store.read_transaction(fenced=True) as db:
-                # Determine scope only from local explicit grants. Never scan a home directory.
+            grants = {}
+            try:
+                with s.store.read_transaction(fenced=True) as db:
+                    # Determine scope only from local explicit grants. Never scan a home directory.
+                    for row in db.execute("""SELECT id,json_extract(data,'$.owner'),json_extract(data,'$.project_id'),
+                                                  json_extract(data,'$.epoch') FROM records WHERE kind='wb_obsidian_grant'
+                                                  AND json_extract(data,'$.paused')=0 AND json_array_length(data,'$.read_folders')>0
+                                                  AND json_array_length(data,'$.purposes')>0"""):
+                        vid, owner, project, epoch = row
+                        principal = {"id": owner, "project_id": project}
+                        try:
+                            s.grant(db, principal, vid)
+                        except LiveError as exc:
+                            if exc.status == 503:
+                                # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
+                                return
+                            continue
+                        grants[vid] = (principal, epoch)
+            except LiveError as exc:
+                if exc.status == 503:
+                    # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
+                    return
                 grants = {}
-                for row in db.execute("""SELECT id,json_extract(data,'$.owner'),json_extract(data,'$.project_id'),
-                                              json_extract(data,'$.epoch') FROM records WHERE kind='wb_obsidian_grant'
-                                              AND json_extract(data,'$.paused')=0 AND json_array_length(data,'$.read_folders')>0
-                                              AND json_array_length(data,'$.purposes')>0"""):
-                    vid, owner, project, epoch = row
-                    principal = {"id": owner, "project_id": project}
-                    try:
-                        s.grant(db, principal, vid)
-                    except LiveError as exc:
-                        if exc.status == 503:
-                            # Transient OS pressure (EMFILE/ENOSPC): keep current registrations alive.
-                            return
-                        continue
-                    grants[vid] = (principal, epoch)
             delay = max(0.0, float(initial_delay or 0.0))
             if self.jobs != grants:
                 self.jobs = grants

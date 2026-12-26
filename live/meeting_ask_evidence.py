@@ -473,8 +473,8 @@ class MeetingAskEvidence:
         self.store = workbench.store
         self.archive = archive
 
-    def _read(self):
-        return self.store.read_transaction()
+    def _read(self, *, fenced=False):
+        return self.store.read_transaction(fenced=fenced)
 
     def check_meeting(self, db, principal, meeting_id):
         meeting = self.workbench._meeting(db, principal, meeting_id)
@@ -949,7 +949,12 @@ class MeetingAskEvidence:
 
     def select(self, principal, meeting_id, question, *, topic="", aliases=(), anchor=None, memory_anchor=None,
                expanded=False, minimize=False):
-        with self._read() as db:
+        may_read_v2 = (
+            not minimize
+            and not anchor
+            and bool(self.workbench.capabilities.get("minutes_v2"))
+        )
+        with self._read(fenced=may_read_v2) as db:
             meeting = self.check_meeting(db, principal, meeting_id)
             return self._select(db, meeting, question, topic, aliases, anchor or (), memory_anchor or (),
                                 expanded, minimize)

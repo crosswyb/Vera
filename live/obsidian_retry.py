@@ -61,7 +61,7 @@ def schedule(svc, p, mid, vid, kind, item, epoch, exc, *, now=None):
 
 
 def pending(svc, p, mid, vid, kind, item, epoch):
-    with svc.store.read_transaction() as db:
+    with svc.store.read_transaction(fenced=True) as db:
         return (
             db.execute(
                 "SELECT 1 FROM records WHERE kind=? AND id=?",

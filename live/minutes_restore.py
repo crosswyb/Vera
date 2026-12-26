@@ -105,6 +105,9 @@ class MinutesFence(SpeakerRestoreFence):
         self.bootstrap_error = False
         self._unsettled_lock = threading.Lock()
         self._unsettled_after = None
+        self._state_lock = threading.Lock()
+        self._active_writes = {}
+        self._read_snapshots = {}
 
     def _try_settle_unsettled(self):
         if self._unsettled_after is None:
@@ -441,23 +444,35 @@ class MinutesFence(SpeakerRestoreFence):
             )
 
     def begin(self, db):
-        self._local.active[db] = (self.token(db), self._protected_seq(db))
+        tid = threading.get_ident()
+        tok = self.token(db)
+        seq = self._protected_seq(db)
+        with self._state_lock:
+            self._active_writes[db] = (tid, tok, seq)
 
     def mark_unfenced_read(self, db):
-        self._local.read_snapshots[db] = "unfenced"
+        tid = threading.get_ident()
+        with self._state_lock:
+            self._read_snapshots[db] = (tid, "unfenced")
 
     def begin_read(self, db):
         # WAL readers keep one SQLite snapshot even if another normal writer
         # commits immediately afterwards. Capture the independent witness and
         # that exact snapshot together, not a live marker halfway into a read.
-        reads = self._local.read_snapshots
-        reads[db] = "mismatch"
+        # Fail closed at fenced transaction entry so no branch inside a
+        # fenced=True read can silently bypass rollback detection.
+        tid = threading.get_ident()
+        with self._state_lock:
+            self._read_snapshots[db] = (tid, "mismatch")
         if self.bootstrap_error:
-            return
+            raise LiveError(_DENY, 409)
         settle_err = self._try_settle_unsettled()
         if settle_err is not None:
-            reads[db] = "transient" if _is_transient_os_error(settle_err) else "mismatch"
-            return
+            if _is_transient_os_error(settle_err):
+                with self._state_lock:
+                    self._read_snapshots[db] = (tid, "transient")
+                raise LiveError(_BUSY, 503) from settle_err
+            raise LiveError(_DENY, 409) from settle_err
         try:
             with self._directory() as folder:
                 fcntl.flock(folder, fcntl.LOCK_SH)
@@ -466,52 +481,89 @@ class MinutesFence(SpeakerRestoreFence):
                 if expected and (
                     expected == committed or (pending is not None and expected == pending)
                 ):
-                    reads[db] = "ok"
+                    with self._state_lock:
+                        self._read_snapshots[db] = (tid, "ok")
+                    return
         except OSError as exc:
             # Distinguish transient OS resource exhaustion (EMFILE/ENOSPC/EBUSY)
             # from missing/tampered authority files so temporary spikes return 503.
-            reads[db] = "transient" if _is_transient_os_error(exc) else "mismatch"
+            if _is_transient_os_error(exc):
+                with self._state_lock:
+                    self._read_snapshots[db] = (tid, "transient")
+                raise LiveError(_BUSY, 503) from exc
+            raise LiveError(_DENY, 409) from exc
+        raise LiveError(_DENY, 409)
 
     def end_read(self, db):
-        self._local.read_snapshots.pop(db, None)
+        with self._state_lock:
+            self._read_snapshots.pop(db, None)
 
     def require_current(self, db):
-        reads = self._local.read_snapshots
-        state = reads.get(db)
-        if state == "unfenced":
-            raise RuntimeError(
-                "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
-            )
-        if self.bootstrap_error:
-            raise LiveError(_DENY, 409)
-        settle_err = self._try_settle_unsettled()
-        if settle_err is not None:
-            if _is_transient_os_error(settle_err):
-                raise LiveError(_BUSY, 503) from settle_err
-            raise LiveError(_DENY, 409) from settle_err
-        if state is not None:
+        tid = threading.get_ident()
+        with self._state_lock:
+            read_entry = self._read_snapshots.get(db)
+            write_entry = self._active_writes.get(db)
+        if read_entry is not None:
+            owner_tid, state = read_entry
+            if owner_tid != tid:
+                raise RuntimeError(
+                    "check_current() cannot be called from a different thread than the transaction owner"
+                )
+            if state == "unfenced":
+                raise RuntimeError(
+                    "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
+                )
+            if self.bootstrap_error:
+                raise LiveError(_DENY, 409)
+            settle_err = self._try_settle_unsettled()
+            if settle_err is not None:
+                if _is_transient_os_error(settle_err):
+                    raise LiveError(_BUSY, 503) from settle_err
+                raise LiveError(_DENY, 409) from settle_err
             if state == "ok":
                 return
             if state == "transient":
                 raise LiveError(_BUSY, 503)
             raise LiveError(_DENY, 409)
-        active = self._local.active
-        expected = active[db][0] if db in active else self.token(db)
-        try:
-            with self._directory() as folder:
-                committed, pending = self._read_state(folder)
-                if expected and (
-                    expected == committed or (pending is not None and expected == pending)
-                ):
-                    return
-        except OSError as exc:
-            if _is_transient_os_error(exc):
-                raise LiveError(_BUSY, 503) from exc
-        raise LiveError(_DENY, 409)
+        if write_entry is not None:
+            owner_tid, expected, _seq = write_entry
+            if owner_tid != tid:
+                raise RuntimeError(
+                    "check_current() cannot be called from a different thread than the transaction owner"
+                )
+            if self.bootstrap_error:
+                raise LiveError(_DENY, 409)
+            settle_err = self._try_settle_unsettled()
+            if settle_err is not None:
+                if _is_transient_os_error(settle_err):
+                    raise LiveError(_BUSY, 503) from settle_err
+                raise LiveError(_DENY, 409) from settle_err
+            try:
+                with self._directory() as folder:
+                    fcntl.flock(folder, fcntl.LOCK_SH)
+                    committed, pending = self._read_state(folder)
+                    if expected and (
+                        expected == committed
+                        or (pending is not None and expected == pending)
+                    ):
+                        return
+            except OSError as exc:
+                if _is_transient_os_error(exc):
+                    raise LiveError(_BUSY, 503) from exc
+            raise LiveError(_DENY, 409)
+        raise RuntimeError(
+            "check_current() requires store.read_transaction(fenced=True) or store.transaction()"
+        )
 
     @contextmanager
     def committing(self, db):
-        before, before_seq = getattr(self._local, "active", {}).get(db, (None, None))
+        with self._state_lock:
+            entry = self._active_writes.get(db)
+        if entry is not None and entry[0] != threading.get_ident():
+            raise RuntimeError(
+                "committing() cannot be called from a different thread than the transaction owner"
+            )
+        before, before_seq = (entry[1], entry[2]) if entry is not None else (None, None)
         after = self.token(db)
         after_seq = self._protected_seq(db)
         if before == after and before_seq == after_seq:
@@ -606,7 +658,8 @@ class MinutesFence(SpeakerRestoreFence):
             dir_cm.__exit__(None, None, None)
 
     def end(self, db):
-        self._local.active.pop(db, None)
+        with self._state_lock:
+            self._active_writes.pop(db, None)
 
 
 def install(app, wb, init):
