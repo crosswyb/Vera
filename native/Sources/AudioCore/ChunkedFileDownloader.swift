@@ -233,14 +233,17 @@ internal final class ChunkedDownloadSession: NSObject, URLSessionDataDelegate, @
             }
         }
 
-        func syncAndCloseThrowing() throws {
-            guard let handle = writeHandle else { return }
+        func syncStampAndCloseThrowing(expectedBytes: Int64) throws -> ModelFileStamp {
+            guard let handle = writeHandle else { throw CocoaError(.fileWriteUnknown) }
             writeHandle = nil
             do {
                 if synchronizeOnComplete {
                     try handle.synchronize()
                 }
+                let stamp = try ModelFileStamp(handle)
+                guard stamp.size == expectedBytes else { throw CocoaError(.fileReadCorruptFile) }
                 try handle.close()
+                return stamp
             } catch {
                 try? handle.close()
                 throw error
@@ -481,10 +484,7 @@ internal final class ChunkedDownloadSession: NSObject, URLSessionDataDelegate, @
                 transfer.finish(.failure(URLError(.networkConnectionLost)))
                 return
             }
-            guard let handle = transfer.writeHandle else { throw CocoaError(.fileWriteUnknown) }
-            let stamp = try ModelFileStamp(handle)
-            guard stamp.size == transfer.writtenInFile else { throw CocoaError(.fileReadCorruptFile) }
-            try transfer.syncAndCloseThrowing()
+            let stamp = try transfer.syncStampAndCloseThrowing(expectedBytes: transfer.writtenInFile)
             try stamp.check(transfer.partURL)
             guard !transfer.isCancelled else { throw CancellationError() }
             transfer.finish(.success(ChunkedDownloadResult(
