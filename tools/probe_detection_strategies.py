@@ -15,6 +15,35 @@ from pathlib import Path
 from probe_research_progress import ANSWER, QUOTE
 
 
+def _synthetic_minutes(content):
+    if "candidates" in content:
+        return {"verdicts": [
+            {"candidate": c["candidate"], "disposition": "retain", "supported_fields": [],
+             "supported_text": c["text"], "verified_state": "stated", "evidence": c["refs"]}
+            for c in content["candidates"]
+        ]}
+    if "pass" in content:
+        segments = content["segments"]
+        last = segments[-1]
+        return {
+            "coverage": [s["span"] for s in segments],
+            "claims": [{"kind": "discussion", "text": last["text"], "topic": "合成议题",
+                        "refs": [{"span": last["span"], "quote": last["text"]}]}],
+        }
+    # Older backends use numbered evidence in both extract and review.
+    quotes = content.get("segments") or content["source_quotes"]
+    if "segment_id" in quotes[0]:
+        first = quotes[0]
+        return {"overview": "合成会后总结", "topics": [{"text": "合成议题", "source_refs": [
+            {"segment_id": first["segment_id"], "revision": first["revision"]}]}],
+            "decisions": [], "actions": [], "open_questions": []}
+    if "evidence_id" not in quotes[0]:
+        return {"overview": "合成会后总结"}
+    return {"overview": "合成会后总结",
+            "topics": [{"text": "合成议题", "evidence_ids": [quotes[0]["evidence_id"]]}],
+            "decisions": [], "actions": [], "open_questions": []}
+
+
 def probe(backend):
     blocked, release, realtime_seen = (threading.Event() for _ in range(3))
     detections, searches, answers, errors = [], [], [], []
@@ -55,10 +84,7 @@ def probe(backend):
                     elif system.startswith("判断回答会议问题"):
                         result = {"route": "web_search"}
                     elif system.startswith("你是会议纪要整理员"):
-                        first = content["segments"][0]
-                        result = {"overview": "合成会后总结", "topics": [{"text": "合成议题", "source_refs": [
-                            {"segment_id": first["segment_id"], "revision": first["revision"]}]}],
-                            "decisions": [], "actions": [], "open_questions": []}
+                        result = _synthetic_minutes(content)
                     else:
                         answers.append(content)
                         result = ANSWER
@@ -170,6 +196,10 @@ def probe(backend):
                     and len(s["questions"]) == 1 and s["questions"][0]["state"] == "completed"
                     and len(s["documents"]) == 1 and s["documents"][0]["state"] == "saved")
                 assert final["meeting"]["state"] == "ended"
+                settled = wait_for(ended, lambda s: s["meeting"]["summary"]["state"] not in {"pending", "running"})
+                assert settled["meeting"]["summary"]["state"] == "completed", settled["meeting"]["summary"]["state"]
+                summary = request(f"/live/v2/meetings/{ended}/files/summary")
+                assert summary["content"] and not errors, errors
                 assert final["questions"][0]["title"] == "会后新增合成问题"
                 doc_path = root / "meetings" / final["documents"][0]["path"]
                 assert doc_path.is_file() and doc_path.suffix == ".md"
@@ -182,6 +212,7 @@ def probe(backend):
                     "realtime_detected_while_import_request_blocked": True, "realtime_request_delay_seconds": realtime_delay,
                     "post_meeting_unread_segments_processed": 20, "post_meeting_capture_not_restarted": True,
                     "post_meeting_new_question_researched_and_markdown_saved": True,
+                    "post_meeting_minutes_completed": True,
                     "loopback_searches": len(searches), "loopback_answers": len(answers), "saved_question_documents": 4}
             finally:
                 release.set()

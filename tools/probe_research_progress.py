@@ -153,7 +153,12 @@ def probe(backend, post_meeting=False, large_sse=False):
                 snapshot = wait_for(lambda s: s["questions"][0]["state"] == "completed" and any(d["state"] == "saved" for d in s["documents"]))
                 result.update(final_validated=True, markdown_saved=True, loopback_calls=requests_seen,
                               no_python_on_path=True, production_state_used=False, external_calls=0)
-                content = snapshot["documents"][0]["content"]
+                # Snapshots contain document metadata. Verify the published file via the same endpoint as the UI.
+                did = snapshot["questions"][0]["artifact_id"]
+                saved = request(f"/live/v2/artifacts/{did}")
+                assert saved["document"]["on_disk"] and not saved["document"]["externally_modified"]
+                assert saved["document"]["id"] == did
+                content = saved["content"]
                 assert content.index("## 结论摘要") < content.index("## 完整分析") < content.index("## 关键依据")
                 result["readable_markdown_order"] = True
                 if large_sse:
