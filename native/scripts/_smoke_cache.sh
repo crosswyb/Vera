@@ -98,21 +98,30 @@ _vera_cache_unlock() {
 # hash of the separate, prewarmed dylib.
 _vera_use_swiftpm_audiocore() {
   local bin_dir="$VERA_NATIVE_DIR/.build/debug"
-  local module="$bin_dir/Modules/AudioCore.swiftmodule"
-  [[ -f "$module" ]] || module="$bin_dir/AudioCore.swiftmodule"
-  [[ -f "$module" ]] || return 1
-  local -a products
+  # SwiftPM's Swift Build backend stores per-architecture modules under
+  # AudioCore.swiftmodule/. Its older backend emits a single file in Modules/.
+  local module
+  local -a modules=() products
+  for module in "$bin_dir/Modules/AudioCore.swiftmodule" "$bin_dir/AudioCore.swiftmodule"; do
+    if [[ -f "$module" ]]; then
+      modules+=("$module")
+    elif [[ -d "$module" ]]; then
+      modules+=("$module"/*.swiftmodule(N))
+    fi
+  done
+  (( ${#modules} > 0 )) || return 1
   if [[ -f "$bin_dir/libAudioCore.a" ]]; then
     products=("$bin_dir/libAudioCore.a")
   elif [[ -f "$bin_dir/libAudioCore.dylib" ]]; then
     products=("$bin_dir/libAudioCore.dylib")
-  elif [[ -f "$bin_dir/AudioCore.o" ]]; then
-    products=("$bin_dir/AudioCore.o")
   else
     products=("$bin_dir"/AudioCore.build/*.swift.o(N))
+    if (( ${#products} == 0 )) && [[ -f "$bin_dir/AudioCore.o" ]]; then
+      products=("$bin_dir/AudioCore.o")
+    fi
   fi
   (( ${#products} > 0 )) || return 1
-  VERA_AUDIOCORE_KEY="$(_vera_cache_hash "audiocore-swiftpm" "$bin_dir" "$module" "${products[@]}")" || return 1
+  VERA_AUDIOCORE_KEY="$(_vera_cache_hash "audiocore-swiftpm" "$bin_dir" "${modules[@]}" "${products[@]}")" || return 1
   VERA_AUDIOCORE_DIR="$bin_dir"
   VERA_AUDIOCORE_INCLUDE_FLAGS=(-I "$bin_dir" -I "$bin_dir/Modules")
   VERA_AUDIOCORE_LINK_FLAGS=("${products[@]}" -Xlinker -rpath -Xlinker "$bin_dir")
