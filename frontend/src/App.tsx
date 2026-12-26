@@ -483,7 +483,6 @@ export function App() {
   const [snapshotFailed, setSnapshotFailed] = useState(false)
   const [serverOffsetMs, setServerOffsetMs] = useState(0)
   const [lastSyncLabel, setLastSyncLabel] = useState('已连接')
-  const [nowMs, setNowMs] = useState(() => Date.now())
   const [storageRefreshSeq, setStorageRefreshSeq] = useState(0)
   const activeMeetingIdRef = useRef(activeMeetingId)
   activeMeetingIdRef.current = activeMeetingId
@@ -1620,18 +1619,6 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [authed, route, activeMeetingId, isMeetingBusy, isRealtimeHotPipeline, loadSnapshot])
 
-  // 1s live clock ticker ONLY when live duration or working research is present
-  const needsClockTick = Boolean(
-    home?.meetings.some((m) => m.state === 'active') ||
-      activeSnapshot?.meeting.state === 'active' ||
-      (activeSnapshot ? selectCurrentQuestions(activeSnapshot.questions).some((q) => isWorkingQuestion(q.state)) : false),
-  )
-  useEffect(() => {
-    if (!needsClockTick) return
-    const timer = window.setInterval(() => setNowMs(Date.now()), 1000)
-    return () => window.clearInterval(timer)
-  }, [needsClockTick])
-
   // Auto-load summary content when switching to summary tab or when summary revision advances
   const hasActiveSnapshot = Boolean(activeSnapshot)
   const currentSummaryRevisionKey = computeSummaryRevisionKey(activeSnapshot?.meeting)
@@ -2425,7 +2412,6 @@ export function App() {
         recentIds={recentIds}
         nativeState={nativeState}
         serverOffsetMs={serverOffsetMs}
-        nowMs={nowMs}
         onNavigate={(nextRoute, mid) => navigateTo(nextRoute, mid)}
         onOpenNewMeeting={() => setNewMeetingOpen(true)}
         onOpenImportAudio={openFreshImportDialog}
@@ -2440,7 +2426,6 @@ export function App() {
           layout={layoutPref}
           nativeState={nativeState}
           serverOffsetMs={serverOffsetMs}
-          nowMs={nowMs}
           searchQuery={searchQuery}
           searchInputRef={searchInputRef}
           meetingSearchResult={activeMeetingSearchResult}
@@ -2522,7 +2507,6 @@ export function App() {
               refreshFailed={homeRefreshFailed}
               effectiveTheme={effectiveTheme}
               serverOffsetMs={serverOffsetMs}
-              nowMs={nowMs}
               onRetryRefresh={() => void loadHome()}
               onOpenMeeting={(mid) => navigateTo('meeting', mid)}
               onOpenNewMeeting={() => setNewMeetingOpen(true)}
@@ -2574,7 +2558,6 @@ export function App() {
               layout={layoutPref}
               effectiveTheme={effectiveTheme}
               serverOffsetMs={serverOffsetMs}
-              nowMs={nowMs}
               meetingTab={meetingTab}
               detailTab={detailTab}
               queueFilter={queueFilter}
@@ -3357,7 +3340,6 @@ export function App() {
           snapshotFailed={snapshotFailed}
           detectionPending={detectionPending}
           serverOffsetMs={serverOffsetMs}
-          nowMs={nowMs}
           lastSyncLabel={syncStatus}
         />
       )}

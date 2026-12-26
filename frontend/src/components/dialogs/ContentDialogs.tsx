@@ -28,6 +28,7 @@ import type {
   TranscriptSourceDetail,
 } from '../../lib/types'
 import { computeTextDiff, formatTime, meetingDurationInfo, SPEECH_SOURCE_LABELS } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 import { hasActiveSummaryTermCorrection } from '../meeting/questionPresentation'
 import { postNative } from '../../lib/nativeBridge'
 import { DIALOG_GLASS_OPTICS, useQuietDialogFocus } from '../../lib/glassOptics'
@@ -88,11 +89,12 @@ function MeetingInfoDialogInner({
   snapshotFailed?: boolean
   detectionPending?: boolean
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   lastSyncLabel: string
 }) {
   const meeting = snapshot?.meeting
-  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, nowMs) : null
+  const effectiveNowMs = useLiveClockMs(Boolean(open && meeting?.state === 'active'), nowMs)
+  const duration = meeting ? meetingDurationInfo(meeting, serverOffsetMs, effectiveNowMs) : null
   const detection = detectionStatus(snapshot, snapshotFailed, detectionPending)
   const focusRef = useQuietDialogFocus(open)
 

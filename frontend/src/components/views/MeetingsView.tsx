@@ -21,6 +21,7 @@ import {
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import type { MeetingRecord } from '../../lib/types'
 import { formatTime, libraryCurrentMetaText, meetingDurationInfo } from '../../lib/format'
+import { useLiveClockMs } from '../../hooks/useLiveClock'
 
 export type MeetingListFilter = 'all' | 'active' | 'ended' | 'import'
 
@@ -32,7 +33,7 @@ export interface MeetingsViewProps {
   refreshFailed: boolean
   effectiveTheme: 'light' | 'dark'
   serverOffsetMs: number
-  nowMs: number
+  nowMs?: number
   onRetryRefresh: () => void
   onOpenMeeting: (meetingId: string) => void
   onOpenNewMeeting: () => void
@@ -105,6 +106,7 @@ export const MeetingsView = memo(function MeetingsView({
     }
   }, [meetings])
 
+  const effectiveNowMs = useLiveClockMs(activeCount > 0, nowMs)
   const q = searchQuery.trim().toLowerCase()
 
   const filtered = useMemo(() => {
@@ -243,7 +245,7 @@ export const MeetingsView = memo(function MeetingsView({
                 {activeMeeting.title}
               </h2>
               <p className="text-[12.5px] text-[var(--body-ink)] mono-num">
-                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, nowMs)}
+                {libraryCurrentMetaText(activeMeeting, serverOffsetMs, effectiveNowMs)}
               </p>
             </div>
           </div>
@@ -331,7 +333,7 @@ export const MeetingsView = memo(function MeetingsView({
               <div aria-hidden="true" style={{ height: virtual.paddingTop }} />
             )}
             {filtered.slice(virtual.startIndex, virtual.endIndex).map((m) => {
-              const dur = meetingDurationInfo(m, serverOffsetMs, nowMs)
+              const dur = meetingDurationInfo(m, serverOffsetMs, effectiveNowMs)
               const isLive = m.state === 'active'
               return (
                 <div
