@@ -315,7 +315,8 @@ def _existing_speaker_cleanup_config(args, database):
             "WORKBENCH_SETTINGS_PATH": None,
             "WORKBENCH_CAPABILITIES": {"audio_enabled": False, "model_enabled": False, "search_enabled": False,
                                        "live_asr_refinement": False, "memory_live_enrichment": False,
-                                       "memory_learning_quality_trial": False, "claim_audit_enabled": False}}
+                                       "memory_learning_quality_trial": False, "claim_audit_enabled": False,
+                                       "minutes_v2": False}}
 
 
 def _raise_nofile_limit(target=4096):

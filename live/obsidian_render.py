@@ -2,9 +2,10 @@
 
 import hashlib
 import json
-import string
+import re
 import unicodedata
 
+from live.minutes_pipeline import PUBLISHABLE_FIELD_LABELS, ROLE_KEYS
 from live.store import require
 
 
@@ -57,14 +58,54 @@ REQUIRED = [
 ]
 
 
+_MD_ESCAPE = {
+    "<": "&lt;",
+    ">": "&gt;",
+    "[": "&#91;",
+    "]": "&#93;",
+    "`": "&#96;",
+    "\\": "&#92;",
+    "^": "&#94;",
+    "|": "&#124;",
+    "#": "&#35;",
+    "~": "&#126;",
+    "$": "&#36;",
+}
+_STATUS_LABELS = {
+    "stated": "陈述",
+    "proposed": "提议待定",
+    "assigned": "已指派",
+    "accepted": "已认领",
+    "conditional": "有条件",
+    "done": "已完成",
+    "cancelled": "已取消",
+    "superseded": "已替代",
+    "disputed": "待核实",
+}
+
+
 def text(value):
-    # Keep user content as literal text (no implicit links, YAML, embeds, tasks or blocks).
+    # Keep user content readable while preventing HTML, wikilink, embed, fence, math, comment or block injection.
     raw = " ".join(str(value or "").split())
-    return "".join(
-        f"&#{ord(ch)};" if ch in string.punctuation else ch
+    escaped = "".join(
+        _MD_ESCAPE.get(ch, ch)
         for ch in raw
         if unicodedata.category(ch) not in {"Cf", "Cc"}
-    )
+    ).replace("%%", "&#37;&#37;")
+    if escaped and (
+        re.fullmatch(r"[-*_](?:\s*[-*_]){2,}", escaped)
+        or escaped.startswith(("- ", "* ", "+ "))
+        or re.match(r"\d{1,9}[.)]\s", escaped)
+    ):
+        return f"&#{ord(escaped[0])};" + escaped[1:]
+    return escaped
+
+
+def note_body(value):
+    raw_lines = str(value or "").splitlines()
+    if not raw_lines:
+        return ""
+    return "\n".join(text(line) if line.strip() else "" for line in raw_lines)
 
 
 def opaque(*fields):
@@ -173,7 +214,7 @@ def render(
     lines.append("")
     new_anchors, deep_links = {}, {}
     if kind == "note":
-        lines += [text(note.get("body")), ""]
+        lines += [note_body(note.get("body")), ""]
         if note.get("offset_ms") is not None:
             lines += ["会议时间点：" + str(note["offset_ms"] // 1000) + " 秒", ""]
         return "\n".join(lines), new_anchors, deep_links
@@ -303,17 +344,11 @@ def render(
                             anchor["path"], anchor["block"], "原任务位置（关系待确认）"
                         )
                 elif allow_new_tasks and sec == "actions" and anchor is None:
-                    new_anchors[tid] = {"path": path, "block": tid}
-                    line = (
-                        (
-                            "- [ ] "
-                            if layout.get("tasks", "checkbox") == "checkbox"
-                            else "- "
-                        )
-                        + description
-                        + " ^"
-                        + tid
-                    )
+                    if layout.get("tasks", "checkbox") == "checkbox":
+                        new_anchors[tid] = {"path": path, "block": tid}
+                        line = "- [ ] " + description + " ^" + tid
+                    else:
+                        line = "- " + description
                 elif anchor and anchor.get("missing"):
                     line += " · 原任务块不可用，请重新绑定"
                 elif anchor:
@@ -324,6 +359,14 @@ def render(
                     # Do not add extra checkboxes when this output does not own them.
                     line += " · [在 Vera 查看](" + current + ")"
             lines.append(line)
+            field_revs = row.get("field_revisions") or {}
+            if t_rev := field_revs.get("text"):
+                orig_text = t_rev.get("original_value")
+                lines.append(
+                    f"  - 表述来源：会后修订（原表述：{text(orig_text)}）"
+                    if orig_text
+                    else "  - 表述来源：会后修订"
+                )
             for ref in row.get("source_refs") or []:
                 if not isinstance(ref, dict):
                     continue
@@ -338,43 +381,43 @@ def render(
                 if vault.get("quotes") and isinstance(ref.get("quote"), str):
                     link += "：" + text(ref["quote"])
                 lines.append(link)
-            field_labels = {
-                "due": "期限",
-                "condition": "前提",
-                "scope": "范围",
-                "reason": "理由",
-                "sequence": "顺序",
-                "exclusion": "排除",
-                "lead": "牵头",
-                "assigned": "被指派",
-                "accepted": "认领",
-                "assist": "协助",
-                "initiated": "发起",
-                "team": "团队",
-                "recipient": "接收",
-                "previous": "原值",
-                "prior": "原值",
-                "deliverable": "交付物",
-                "response": "回应",
-                "subject": "主体",
-            }
-            status = {
-                "stated": "陈述",
-                "proposed": "提议待定",
-                "assigned": "已指派",
-                "accepted": "已认领",
-                "conditional": "有条件",
-                "done": "已完成",
-                "cancelled": "已取消",
-                "superseded": "已替代",
-                "disputed": "待核实",
-            }.get(row.get("status"))
+            status = _STATUS_LABELS.get(row.get("status"))
             if status and sec == "actions":
-                lines.append("  - 状态：" + status)
+                if s_rev := field_revs.get("status"):
+                    orig_status = s_rev.get("original_value")
+                    suffix = (
+                        f"（原值：{_STATUS_LABELS.get(orig_status, text(orig_status))}；来源：会后修订）"
+                        if orig_status
+                        else "（来源：会后修订）"
+                    )
+                    lines.append("  - 状态：" + status + suffix)
+                else:
+                    lines.append("  - 状态：" + status)
             for group in ("fields", "roles"):
                 for key, value in (row.get(group) or {}).items():
-                    if key in field_labels and isinstance(value, str) and value:
-                        lines.append("  - " + field_labels[key] + "：" + text(value))
+                    if (
+                        key not in PUBLISHABLE_FIELD_LABELS
+                        or not isinstance(value, str)
+                        or not value
+                    ):
+                        continue
+                    if (
+                        kind != "personal"
+                        and group == "roles"
+                        and key in ROLE_KEYS
+                        and value == "本人"
+                    ):
+                        continue
+                    item_line = "  - " + PUBLISHABLE_FIELD_LABELS[key] + "：" + text(value)
+                    if rev_info := field_revs.get(key):
+                        orig_val = rev_info.get("original_value")
+                        if orig_val and not (
+                            kind != "personal" and key in ROLE_KEYS and orig_val == "本人"
+                        ):
+                            item_line += f"（原值：{text(orig_val)}；来源：会后修订）"
+                        else:
+                            item_line += "（来源：会后修订）"
+                    lines.append(item_line)
             for detail in (
                 "condition",
                 "status_label",

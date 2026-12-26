@@ -35,6 +35,102 @@ class VaultFileTests(unittest.TestCase):
                 with self.fs.folder(folder, create=True):
                     self.fail("unexpected folder")
 
+    def test_identify_wraps_missing_obsidian_400_and_permission_denied_403(self):
+        import os
+
+        plain_dir = Path(self.temp.name).resolve() / "普通目录"
+        plain_dir.mkdir()
+        with self.assertRaises(LiveError) as missing_err:
+            VaultFS.identify(plain_dir)
+        self.assertEqual(missing_err.exception.status, 400)
+        self.assertIn(".obsidian", str(missing_err.exception))
+
+        file_marker_dir = Path(self.temp.name).resolve() / "伪造标记库"
+        file_marker_dir.mkdir()
+        (file_marker_dir / ".obsidian").write_text("not a directory")
+        with self.assertRaises(LiveError) as not_dir_err:
+            VaultFS.identify(file_marker_dir)
+        self.assertEqual(not_dir_err.exception.status, 400)
+
+        if os.geteuid() != 0:
+            locked_root = Path(self.temp.name).resolve() / "无权限库"
+            locked_root.mkdir(mode=0o700)
+            (locked_root / ".obsidian").mkdir(mode=0o700)
+            locked_root.chmod(0o000)
+            self.addCleanup(lambda: locked_root.chmod(0o700))
+            with self.assertRaises(LiveError) as root_perm_err:
+                VaultFS.identify(locked_root)
+            self.assertEqual(root_perm_err.exception.status, 403)
+            locked_root.chmod(0o700)
+
+            locked_marker = locked_root / ".obsidian"
+            locked_marker.chmod(0o000)
+            self.addCleanup(lambda: locked_marker.chmod(0o700))
+            with self.assertRaises(LiveError) as marker_perm_err:
+                VaultFS.identify(locked_root)
+            self.assertEqual(marker_perm_err.exception.status, 403)
+            locked_marker.chmod(0o700)
+
+    def test_table_driven_markdown_escape_and_multiline_note_body(self):
+        from live.obsidian_render import note_body, render, text
+
+        readable = "请于 2026-12-26（周五）18:00 前完成：A/B 方案对比，达成 99.5% 目标！"
+        self.assertEqual(text(readable), readable)
+
+        hazards = (
+            ("<img src=x onerror=1>", "&lt;img", "<img"),
+            ("关联 [[内部页]] 与 ![[嵌入图]]", "&#91;&#91;内部页&#93;&#93;", "[[内部页]]"),
+            ("- [ ] 伪造待办 ^blk", "&#45; &#91; &#93; 伪造待办 &#94;blk", "- [ ]"),
+            ("#标签注入", "&#35;标签注入", "#标签"),
+            ("~~~js", "&#126;&#126;&#126;js", "~~~"),
+            ("金额 $100 至 $200", "&#36;100 至 &#36;200", "$100"),
+            ("前缀 %%隐藏注释%% 后缀", "&#37;&#37;隐藏注释&#37;&#37;", "%%"),
+            ("----", "&#45;---", None),
+            ("- - -", "&#45; - -", None),
+            ("1. 第一条", "&#49;. 第一条", None),
+            ("12) 第十二条", "&#49;2) 第十二条", None),
+        )
+        for raw, expected_sub, forbidden in hazards:
+            escaped = text(raw)
+            with self.subTest(raw=raw):
+                self.assertIn(expected_sub, escaped)
+                if forbidden:
+                    self.assertNotIn(forbidden, escaped)
+        self.assertNotEqual(text("----"), "----")
+        self.assertNotEqual(text("- - -"), "- - -")
+        self.assertFalse(text("1. 第一条").startswith("1. "))
+
+        multiline = "第一段：正常记录，标点清晰。\n\n- 第二段列表项\n----\n1. 第三段编号\n~~~"
+        rendered_body = note_body(multiline)
+        body_lines = rendered_body.splitlines()
+        self.assertEqual(len(body_lines), 6)
+        self.assertEqual(body_lines[0], "第一段：正常记录，标点清晰。")
+        self.assertEqual(body_lines[1], "")
+        self.assertTrue(body_lines[2].startswith("&#45; "))
+        self.assertEqual(body_lines[3], "&#45;---")
+        self.assertTrue(body_lines[4].startswith("&#49;. "))
+        self.assertEqual(body_lines[5], "&#126;&#126;&#126;")
+
+        vault_stub = {
+            "id": "v1",
+            "writer": "w1",
+            "template": "project",
+            "template_layout": {},
+            "quotes": False,
+        }
+        md, _, _ = render(
+            {"title": "多段手记会", "body": multiline, "offset_ms": 12000},
+            mid="m1",
+            vault=vault_stub,
+            series="s1",
+            rev=1,
+            kind="note",
+            source="local",
+            path="Vera/note.md",
+            clock="2026-12-26T00:00:00Z",
+        )
+        self.assertIn("第一段：正常记录，标点清晰。\n\n&#45; 第二段列表项\n&#45;---\n&#49;. 第三段编号\n&#126;&#126;&#126;", md)
+
 
 import json
 from flask import Flask, g

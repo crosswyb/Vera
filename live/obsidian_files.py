@@ -13,7 +13,7 @@ import sys
 import unicodedata
 from pathlib import Path
 
-from live.store import require
+from live.store import LiveError, require
 
 
 MAX_NOTE = 10 * 1024 * 1024
@@ -321,17 +321,41 @@ class VaultFS:
     @staticmethod
     def identify(root):
         root = Path(root)
+        require(root.is_absolute(), "库位置有变化，请重新选择", 409)
+        try:
+            resolved = root.resolve(strict=True)
+            is_link = root.is_symlink()
+        except PermissionError as exc:
+            raise LiveError(
+                "没有访问该目录的权限，请在系统设置中授权「真实交互」访问对应文件夹后重试。",
+                403,
+            ) from exc
         require(
-            root.is_absolute()
-            and root.resolve(strict=True) == root
-            and not root.is_symlink(),
+            resolved == root and not is_link,
             "库位置有变化，请重新选择",
             409,
         )
-        fd = os.open(root, DIR_FLAGS)
+        try:
+            fd = os.open(root, DIR_FLAGS)
+        except PermissionError as exc:
+            raise LiveError(
+                "没有访问该目录的权限，请在系统设置中授权「真实交互」访问对应文件夹后重试。",
+                403,
+            ) from exc
         try:
             st = os.fstat(fd)
-            marker = os.open(".obsidian", DIR_FLAGS, dir_fd=fd)
+            try:
+                marker = os.open(".obsidian", DIR_FLAGS, dir_fd=fd)
+            except (FileNotFoundError, NotADirectoryError) as exc:
+                raise LiveError(
+                    "所选目录不是 Obsidian 笔记库根目录（未找到 .obsidian 文件夹），请选择包含 .obsidian 的库根目录。",
+                    400,
+                ) from exc
+            except PermissionError as exc:
+                raise LiveError(
+                    "无法读取该笔记库的 .obsidian 配置目录，请检查目录权限后重试。",
+                    403,
+                ) from exc
             os.close(marker)
             require(st.st_uid == os.geteuid(), "请选择本人拥有的 Obsidian 库", 403)
             return root_identity(fd, st)

@@ -36,6 +36,9 @@ def main():
         need_state_iso = not any(child_env.get(k, "").strip() for k in state_keys)
         need_output_iso = not any(child_env.get(k, "").strip() for k in output_keys)
         saved_env = {}
+        if "VERA_MINUTES_V2" in os.environ:
+            saved_env["VERA_MINUTES_V2"] = os.environ.pop("VERA_MINUTES_V2", None)
+        child_env.pop("VERA_MINUTES_V2", None)
         if need_state_iso or need_output_iso:
             iso_root = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="vera-verify-isolated-"))).resolve()
             if need_state_iso:
@@ -51,6 +54,7 @@ def main():
                 child_env["VERA_WORKBENCH_OUTPUT_ROOT"] = str(iso_out)
                 os.environ["VERA_WORKBENCH_OUTPUT_ROOT"] = str(iso_out)
 
+        if saved_env:
             def _restore_env():
                 for key, previous in saved_env.items():
                     if previous is None:

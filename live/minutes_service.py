@@ -12,6 +12,7 @@ from uuid import uuid4
 from flask import g, jsonify, request
 from live.meeting_archive import final_segments
 from live.minutes_pipeline import (
+    PUBLISHABLE_FIELD_LABELS,
     SECTIONS,
     SECTION_KIND,
     ROLE_KEYS,
@@ -55,31 +56,7 @@ LABELS = {
     "sources": "原话索引",
     "personal": "与我相关",
 }
-FIELD_LABELS = {
-    "due": "期限",
-    "condition": "前提",
-    "scope": "范围",
-    "reason": "理由",
-    "sequence": "顺序",
-    "exclusion": "排除",
-    "lead": "牵头",
-    "assigned": "被指派",
-    "accepted": "认领",
-    "assist": "协助",
-    "initiated": "发起",
-    "team": "团队",
-    "recipient": "接收",
-    "previous": "原值",
-    "prior": "原值",
-    "deliverable": "交付物",
-    "response": "回应",
-    "subject": "主体",
-    "quantity": "数值",
-    "polarity": "肯定与否定",
-    "question": "查证问题",
-    "limitation": "局限",
-    "evidence": "公开依据（读取日期）",
-}
+FIELD_LABELS = PUBLISHABLE_FIELD_LABELS
 STATUSES = {
     "stated": "陈述",
     "proposed": "提议待定",
@@ -434,11 +411,22 @@ def carry_compatible(db, m, old_run, new_run, facts):
         )
     ]
     undone = {d.get("target_event") for _, ev, _, d in events if ev == "undo"}
-    for i, (eid, ev, owner, data) in enumerate(events):
-        if ev == "undo" or eid in undone or data.get("fact_id") not in by_old:
+    old_grounded = {
+        old_f["id"]: {
+            "text": old_f.get("text"),
+            "status": old_f.get("status"),
+            "fields": dict(old_f.get("fields") or {}),
+            "roles": dict(old_f.get("roles") or {}),
+        }
+        for old_f, _ in by_old.values()
+    }
+    for i, (eid, ev, owner, raw_data) in enumerate(events):
+        if ev == "undo" or eid in undone or raw_data.get("fact_id") not in by_old:
             continue
+        data = dict(raw_data)
         old, f = by_old[data["fact_id"]]
         field = data.get("field")
+        g_old = old_grounded[old["id"]]
         if field == "speaker":
             src = old["source_refs"][data["source_index"]]
             ids = [
@@ -449,10 +437,23 @@ def carry_compatible(db, m, old_run, new_run, facts):
             if len(ids) != 1:
                 continue
             data["source_index"] = ids[0]
-        if ev in ("choose_variant", "keep_variants") and old.get("variants", {}).get(
-            field
-        ) != f.get("variants", {}).get(field):
-            continue
+        if ev in ("choose_variant", "keep_variants"):
+            if old.get("variants", {}).get(field) != f.get("variants", {}).get(field):
+                continue
+            choices = old.get("variants", {}).get(field) or []
+            if ev == "choose_variant":
+                ci = data.get("variant_index")
+                if type(ci) is int and ci in range(len(choices)):
+                    g_old["fields"][field] = choices[ci]["value"]
+            else:
+                g_old["fields"].pop(field, None)
+        elif ev == "confirm" and field != "speaker" and "prior_grounded_value" not in data:
+            if field in ("text", "status"):
+                data["prior_grounded_value"] = g_old.get(field)
+            elif field in ROLE_KEYS:
+                data["prior_grounded_value"] = g_old["roles"].get(field)
+            else:
+                data["prior_grounded_value"] = g_old["fields"].get(field)
         cid = "c-" + stable([new_run, eid])[:32]
         data.update(key=cid, fact_id=f["id"])
         db.execute(
@@ -701,8 +702,34 @@ def _self_acceptance_matches(fact, ref):
     return len(stripped) <= 12
 
 
-def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=True):
+def apply_events(
+    db,
+    m,
+    run,
+    facts,
+    viewer,
+    *,
+    wb=None,
+    include_local_speakers=True,
+    is_ref_current=None,
+):
+    if is_ref_current is None:
+        is_ref_current = lambda _ref: True
     by_id = {f["id"]: f for f in facts}
+    grounded = {
+        f["id"]: {
+            "text": f.get("text"),
+            "status": f.get("status"),
+            "fields": dict(f.get("fields") or {}),
+            "roles": dict(f.get("roles") or {}),
+            "field_sources": {
+                k: list(v) if isinstance(v, list) else []
+                for k, v in (f.get("field_sources") or {}).items()
+            },
+            "source_refs": list(f.get("source_refs") or []),
+        }
+        for f in facts
+    }
     history = []
     for row in db.execute(
         "SELECT id,event,owner,data FROM wb_minutes_edit WHERE project=? AND mid=? AND run=? ORDER BY rev",
@@ -719,6 +746,8 @@ def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=T
         f = by_id.get(data["fact_id"])
         if not f:
             continue
+        fid = f["id"]
+        g_base = grounded[fid]
         field, value = data["field"], data.get("value")
         if action == "rebind_task":
             if f.get("requires_rebind") and (
@@ -739,11 +768,21 @@ def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=T
                 ci = data.get("variant_index")
                 if type(ci) is not int or ci not in range(len(choices)):
                     continue
-                f["fields"][field] = choices[ci]["value"]
-                f["field_sources"][field] = choices[ci]["source_refs"]
+                chosen_val = choices[ci]["value"]
+                chosen_refs = list(choices[ci]["source_refs"])
+                f["fields"][field] = chosen_val
+                f.setdefault("field_sources", {})[field] = chosen_refs
+                g_base["fields"][field] = chosen_val
+                g_base["field_sources"][field] = chosen_refs
             else:
                 f["fields"].pop(field, None)
-                f["field_sources"].pop(field, None)
+                f.get("field_sources", {}).pop(field, None)
+                g_base["fields"].pop(field, None)
+                g_base["field_sources"].pop(field, None)
+            if "field_revisions" in f:
+                f["field_revisions"].pop(field, None)
+                if not f["field_revisions"]:
+                    f.pop("field_revisions", None)
             f.setdefault("variant_decisions", {})[field] = action
             f.setdefault("revisions", []).append(
                 {"id": key, "field": field, "source": "会后确认"}
@@ -756,22 +795,60 @@ def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=T
             if type(idx) is not int or not 0 <= idx < len(f["source_refs"]):
                 continue
             ref = f["source_refs"][idx]
+            if not is_ref_current(ref):
+                continue
             if value == "本人" and owner != viewer:
                 continue
             ref["confirmed_speaker"] = value
-            explicit_speaker_edits.add((f["id"], idx))
-        elif field in ROLE_KEYS:
-            if value == "本人":
-                if owner == viewer:
-                    f["roles"][field] = "本人"
-                else:
-                    f["roles"].pop(field, None)
-            else:
-                f["roles"][field] = value
+            explicit_speaker_edits.add((fid, idx))
+            f.setdefault("revisions", []).append(
+                {"id": key, "field": field, "source": "会后确认"}
+            )
+            continue
+        if field in ROLE_KEYS:
+            if value == "本人" and owner != viewer:
+                f["roles"].pop(field, None)
+                if "field_revisions" in f:
+                    f["field_revisions"].pop(field, None)
+                    if not f["field_revisions"]:
+                        f.pop("field_revisions", None)
+                continue
+            f["roles"][field] = value
+            current_val = f["roles"].get(field)
+            default_base = g_base["roles"].get(field)
         elif field in ("text", "status"):
             f[field] = value
+            current_val = f.get(field)
+            default_base = g_base.get(field)
         else:
             f["fields"][field] = value
+            current_val = f["fields"].get(field)
+            default_base = g_base["fields"].get(field)
+        base_val = (
+            data["prior_grounded_value"]
+            if "prior_grounded_value" in data
+            else default_base
+        )
+        if field in ROLE_KEYS and base_val == "本人" and owner != viewer:
+            base_val = None
+        if current_val != base_val:
+            orig_refs = list(
+                g_base["field_sources"].get(field)
+                or (g_base["source_refs"] if field in ("text", "status") else [])
+            )
+            f.setdefault("field_revisions", {})[field] = {
+                "event_id": key,
+                "field": field,
+                "original_value": base_val,
+                "revised_value": current_val,
+                "source": "post_meeting_revision",
+                "source_label": "会后修订",
+                "original_source_refs": orig_refs,
+            }
+        elif "field_revisions" in f:
+            f["field_revisions"].pop(field, None)
+            if not f["field_revisions"]:
+                f.pop("field_revisions", None)
         f.setdefault("revisions", []).append(
             {"id": key, "field": field, "source": "会后确认"}
         )
@@ -785,8 +862,10 @@ def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=T
     if confirmed_speakers:
         for f in facts:
             for idx, ref in enumerate(f.get("source_refs", [])):
-                if (f["id"], idx) in explicit_speaker_edits or ref.get(
-                    "confirmed_speaker"
+                if (
+                    (f["id"], idx) in explicit_speaker_edits
+                    or ref.get("confirmed_speaker")
+                    or not is_ref_current(ref)
                 ):
                     continue
                 key = (ref.get("segment_id"), ref.get("revision"))
@@ -799,7 +878,9 @@ def apply_events(db, m, run, facts, viewer, *, wb=None, include_local_speakers=T
         if f["kind"] != "action" or "accepted" in f["roles"]:
             continue
         qualified = [
-            r for r in f["source_refs"] if _self_acceptance_matches(f, r)
+            r
+            for r in f["source_refs"]
+            if is_ref_current(r) and _self_acceptance_matches(f, r)
         ]
         speakers = {r["confirmed_speaker"] for r in qualified}
         if len(speakers) == 1:
@@ -816,6 +897,7 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
         "enabled": True,
         "complete": False,
         "basis_stale": False,
+        "basis_digest": "",
         "state": state,
         "transcript_gaps": bool(_coverage_incomplete(m)),
         "generation_issue": {
@@ -823,7 +905,11 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
             for k, v in (m.get("summary", {}).get("error_details") or {}).items()
             if k in ("code", "phase", "first_span", "last_span", "message")
             and (m.get("summary", {}).get("error_details") or {}).get("code")
-            in ("minutes_incomplete_slice", "minutes_cost_paused")
+            in (
+                "minutes_incomplete_slice",
+                "minutes_cost_paused",
+                "minutes_call_limit_insufficient",
+            )
         },
         "file_state": (m.get("base_files", {}).get("minutes_v2") or {}).get(
             "state", "not_written"
@@ -864,15 +950,30 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
     ).fetchone()
     if not item:
         return result
-    basis_stale = snapshot(wb, db, m)[2] != item[0]
+    cur_segments, cur_cards, cur_digest = snapshot(wb, db, m)
+    basis_stale = cur_digest != item[0]
     result.update(
         run=run,
         revision=rev,
         coverage=json.loads(item[1]),
         basis_stale=basis_stale,
+        basis_digest=cur_digest[:16],
     )
     if basis_stale and state not in {"pending", "running", "outcome_unknown", "failed"}:
         result["state"] = "stale"
+    live_seg_map = {s["id"]: s for s in cur_segments}
+    live_card_ver = {c["id"]: c.get("question_version") for c in cur_cards}
+
+    def _ref_is_current(ref):
+        if not isinstance(ref, dict):
+            return False
+        seg = live_seg_map.get(ref.get("segment_id"))
+        return bool(
+            seg is not None
+            and seg.get("revision") == ref.get("revision")
+            and bool(seg.get("transcript_disputed")) == bool(ref.get("disputed"))
+        )
+
     fs = [
         json.loads(r[0])
         for r in db.execute(
@@ -889,15 +990,41 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
             viewer,
             wb=wb,
             include_local_speakers=include_local_speakers,
+            is_ref_current=_ref_is_current,
         )
     for fact in fs:
+        if fact["kind"] == "verification":
+            fact_stale = live_card_ver.get(fact["id"]) != fact.get(
+                "question_version"
+            ) or any(
+                not _ref_is_current(r) for r in (fact.get("source_refs") or ())
+            )
+        else:
+            all_refs = list(fact.get("source_refs") or ())
+            for ref_list in (fact.get("field_sources") or {}).values():
+                if isinstance(ref_list, list):
+                    all_refs.extend(ref_list)
+            all_refs.extend(fact.get("mention_sources") or ())
+            for choices in (fact.get("variants") or {}).values():
+                if isinstance(choices, list):
+                    for choice in choices:
+                        if isinstance(choice, dict):
+                            all_refs.extend(choice.get("source_refs") or ())
+            fact_stale = any(not _ref_is_current(r) for r in all_refs)
+        fact["basis_stale"] = fact_stale
         # An uncertain conclusion must not turn into a confident short title.
         status = fact["status"]
+        revs = fact.get("field_revisions") or {}
+        has_compact_rev = "text" in revs or "status" in revs
         pieces = [fact["text"]]
         for k in ("polarity", "scope", "quantity", "condition", "due", "exclusion"):
             val = fact.get("fields", {}).get(k)
             if val and val not in "".join(pieces):
                 pieces.append(FIELD_LABELS[k] + "：" + val)
+                if k in revs:
+                    has_compact_rev = True
+            elif val and k in revs:
+                has_compact_rev = True
         if status not in ("stated",) and STATUSES.get(status):
             pieces.append(STATUSES[status])
         if fact.get("variants") and not all(
@@ -905,6 +1032,8 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
             for k in fact["variants"]
         ):
             pieces.append("存在待核分歧")
+        if has_compact_rev:
+            pieces.append("含会后修订")
         candidate = "；".join(pieces)
         if width(candidate) <= 90:
             fact["display_text"] = candidate
@@ -944,12 +1073,16 @@ def make_projection(wb, db, m, viewer, *, allow_edits=True, include_local_speake
 
 def matches_filter(f, which, role):
     roles = f["roles"]
+    if which == "all" and not role:
+        return True
     if role and (not roles.get(role) or (which == "mine" and roles[role] != "本人")):
+        return False
+    if which == "history":
+        return not active_status(f) or bool(f.get("basis_stale"))
+    if f.get("basis_stale"):
         return False
     if which == "all":
         return True
-    if which == "history":
-        return not active_status(f)
     if not active_status(f):
         return False
     if which == "mine":
@@ -1007,10 +1140,28 @@ def render(projection):
         if not rows:
             text.append("暂无可核实内容。")
         for row in rows:
+            field_revs = row.get("field_revisions") or {}
             text.append("- " + literal(row["text"]))
+            if t_rev := field_revs.get("text"):
+                orig_text = t_rev.get("original_value")
+                text.append(
+                    f"  - 表述来源：会后修订（原表述：{literal(orig_text)}）"
+                    if orig_text
+                    else "  - 表述来源：会后修订"
+                )
             extra = {**row.get("fields", {}), **row.get("roles", {})}
             if sec == "actions":
-                text.append("  - 状态：" + STATUSES.get(row["status"], "待核实"))
+                status_label = STATUSES.get(row["status"], "待核实")
+                if s_rev := field_revs.get("status"):
+                    orig_status = s_rev.get("original_value")
+                    status_suffix = (
+                        f"（原值：{STATUSES.get(orig_status, literal(orig_status))}；来源：会后修订）"
+                        if orig_status
+                        else "（来源：会后修订）"
+                    )
+                    text.append("  - 状态：" + status_label + status_suffix)
+                else:
+                    text.append("  - 状态：" + status_label)
                 if not any(
                     k in extra for k in ("lead", "assigned", "accepted", "team")
                 ):
@@ -1018,9 +1169,14 @@ def render(projection):
             for k, v in extra.items():
                 if k in ROLE_KEYS and v == "本人":
                     continue  # A shareable file is not the owner's private role view.
-                text.append(
-                    "  - " + FIELD_LABELS.get(k, "核对信息") + "：" + literal(v)
-                )
+                item_line = "  - " + FIELD_LABELS.get(k, "核对信息") + "：" + literal(v)
+                if rev_info := field_revs.get(k):
+                    orig_val = rev_info.get("original_value")
+                    if orig_val and not (k in ROLE_KEYS and orig_val == "本人"):
+                        item_line += f"（原值：{literal(orig_val)}；来源：会后修订）"
+                    else:
+                        item_line += "（来源：会后修订）"
+                text.append(item_line)
             for field, choices in row.get("variants", {}).items():
                 if row.get("variant_decisions", {}).get(field) != "choose_variant":
                     text.append(
@@ -1161,12 +1317,14 @@ def register_minutes(app, wb):
                     )
             if s == "actions":
                 arr = [f for f in arr if matches_filter(f, flt, role)]
+            cur_digest = snapshot(wb, db, m)[2] if obj.get("run") else ""
             binding = stable(
                 [
                     m["project_id"],
                     mid,
                     principal["id"],
                     obj["revision"],
+                    cur_digest,
                     s,
                     flt,
                     role,
@@ -1228,12 +1386,14 @@ def register_minutes(app, wb):
                     if any(norm(term) in norm(v) for v in values if isinstance(v, str)):
                         results.append(f)
                         seen.add(f["id"])
+            cur_digest = snapshot(wb, db, m)[2] if obj.get("run") else ""
             binding = stable(
                 [
                     m["project_id"],
                     mid,
                     principal["id"],
                     obj["revision"],
+                    cur_digest,
                     "search",
                     norm(term),
                 ]

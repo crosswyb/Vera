@@ -97,6 +97,31 @@ SECTION_KIND = {
     "material": "materials",
 }
 ROLE_KEYS = {"assigned", "accepted", "lead", "assist", "team", "initiated", "recipient"}
+PUBLISHABLE_FIELD_LABELS = {
+    "due": "期限",
+    "condition": "前提",
+    "scope": "范围",
+    "reason": "理由",
+    "sequence": "顺序",
+    "exclusion": "排除",
+    "lead": "牵头",
+    "assigned": "被指派",
+    "accepted": "认领",
+    "assist": "协助",
+    "initiated": "发起",
+    "team": "团队",
+    "recipient": "接收",
+    "previous": "原值",
+    "prior": "原值",
+    "deliverable": "交付物",
+    "response": "回应",
+    "subject": "主体",
+    "quantity": "数值",
+    "polarity": "肯定与否定",
+    "question": "查证问题",
+    "limitation": "局限",
+    "evidence": "公开依据（读取日期）",
+}
 PROMPT_VERSION = "minutes-evidence-v2.4"
 
 

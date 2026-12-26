@@ -1222,6 +1222,19 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         self._end_attempt(db,m,"failed","budget_exhausted",{"category":"request","stage":"summarizing","code":"minutes_cost_paused","message":cost["paused_reason"]})
                         self._save(db,m)
                         continue
+                    limit = self.capabilities.get("model_request_limit")
+                    if isinstance(limit, int) and not isinstance(limit, bool):
+                        from live.minutes_pipeline import batches, catalog
+                        min_calls = 2 * len(list(batches(catalog(segments)))) + 1
+                        if segments and min_calls > limit:
+                            self._end_attempt(db, m, "failed", "budget_exhausted", {
+                                "category": "request",
+                                "stage": "summarizing",
+                                "code": "minutes_call_limit_insufficient",
+                                "message": f"本场纪要至少需要 {min_calls} 次模型请求，超过当前运行环境单场上限（{limit} 次），未发起请求。",
+                            })
+                            self._save(db, m)
+                            continue
                 summary.update(state="running", lease_id=uid("summary"))
                 attempt = summary.setdefault("attempt", {})
                 attempt["sources"] = sorted({s["source"] for s in segments if s.get("source") in SOURCE_LABELS})

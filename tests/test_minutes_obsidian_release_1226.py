@@ -1,0 +1,972 @@
+"""Synthetic regression tests for Minutes v2 & Obsidian candidate enablement and 840cecf review fixes (#10-#13)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from live.minutes_pipeline import PUBLISHABLE_FIELD_LABELS, ScanPage, generate
+from live.workbench_api import resolve_minutes_v2_enabled
+from live.workbench_cli import _existing_speaker_cleanup_config, _minutes_authority_config
+from live.workbench_contracts import NewMeeting, Utterance
+from live_api import create_app
+
+
+class CandidateGateAndIsolation1226Tests(unittest.TestCase):
+    def test_resolve_minutes_v2_enabled_truth_table_and_cleanup_isolation(self):
+        self.assertTrue(resolve_minutes_v2_enabled({}, testing=False))
+        self.assertFalse(resolve_minutes_v2_enabled({}, testing=True))
+        self.assertTrue(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": "   "}, testing=False))
+        self.assertFalse(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": "   "}, testing=True))
+        for off in ("0", "false", "FALSE", "no", " No "):
+            self.assertFalse(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": off}, testing=False))
+            self.assertFalse(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": off}, testing=True))
+        for on in ("1", "true", "TRUE", "yes", "custom"):
+            self.assertTrue(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": on}, testing=False))
+            self.assertTrue(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": on}, testing=True))
+
+        # --existing-speaker-cleanup must isolate minutes_v2=False even if VERA_MINUTES_V2=1.
+        tmp_ws = Path("/private/tmp") / ("vera-speaker-app-qa-" + __import__("uuid").uuid4().hex[:12])
+        tmp_ws.mkdir(mode=0o700)
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp_ws, ignore_errors=True))
+        st_dir = tmp_ws / "state"
+        out_dir = tmp_ws / "meetings"
+        st_dir.mkdir(mode=0o700)
+        out_dir.mkdir(mode=0o700)
+        marker = tmp_ws / ".vera-speaker-qa-v1"
+        marker.write_bytes(b"a" * 40 + b"\n")
+        marker.chmod(0o600)
+        db_file = st_dir / "workbench.sqlite3"
+        db_file.write_bytes(b"")
+        db_file.chmod(0o600)
+        args = SimpleNamespace(state_dir=st_dir, output_root=out_dir)
+        cleanup_cfg = _existing_speaker_cleanup_config(args, db_file)
+        self.assertIs(cleanup_cfg["WORKBENCH_CAPABILITIES"]["minutes_v2"], False)
+
+    def test_non_testing_default_on_v2_zero_readonly_fallback_call_limit_and_v1_continuity(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        db_path = root / "state" / "workbench.sqlite3"
+        out_root = root / "meetings"
+
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VERA_MINUTES_V2", None)
+            app = create_app(
+                db_path,
+                {
+                    "TESTING": False,
+                    "WORKBENCH_ROOT": out_root,
+                    "WORKBENCH_SPEECH_TOKEN": "synthetic-native-token",
+                    "WORKBENCH_CAPABILITIES": {
+                        "model_enabled": True,
+                        "search_enabled": False,
+                        "model_request_limit": None,
+                    },
+                    **_minutes_authority_config(db_path),
+                },
+            )
+            wb = app.extensions["workbench"]
+            self.addCleanup(wb.store.close)
+            if hasattr(wb, "obsidian"):
+                self.addCleanup(wb.obsidian.close)
+            self.assertTrue(wb.capabilities["minutes_v2"])
+            self.assertTrue(hasattr(wb, "obsidian"))
+            self.assertTrue((root / "state-minutes-restore-authority").is_dir())
+
+            seed = wb.store.seed(fixture=True)
+            owner, _, _, agent = [
+                wb.store.authenticate(m["token"]) for m in seed["members"]
+            ]
+            h = {"Authorization": "Bearer fixture-owner-0"}
+
+            # 1. Build a V2 meeting under candidate default=True.
+            mid_v2 = wb.create(
+                owner, NewMeeting(title="候选默认开闸会", data_scope="synthetic")
+            )["id"]
+            quote = "你牵头，下周提交验收报告。"
+            wb.utterance(owner, mid_v2, Utterance(text=quote, segment_id="s1"))
+            wb.control(owner, mid_v2, "end")
+            work = wb.summary_work(agent)
+            self.assertIsNotNone(work)
+            self.assertTrue(work.get("minutes_v2_requested"))
+            self.assertNotIn("card_hints", work)
+
+            def v2_model(system, data, contract, validate, **kw):
+                src = {"span": 1, "quote": quote}
+                if contract is ScanPage:
+                    return validate(
+                        contract.model_validate(
+                            {
+                                "coverage": [1],
+                                "claims": [
+                                    {
+                                        "kind": "action",
+                                        "text": "提交验收报告",
+                                        "state": "assigned",
+                                        "topic": "验收",
+                                        "refs": [src],
+                                        "fields": [
+                                            {"field": "deliverable", "value": "提交验收报告", "refs": [src]},
+                                            {"field": "due", "value": "下周", "refs": [src]},
+                                        ],
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                return validate(
+                    contract.model_validate(
+                        {
+                            "verdicts": [
+                                {
+                                    "candidate": 1,
+                                    "disposition": "retain",
+                                    "supported_text": "提交验收报告",
+                                    "supported_fields": ["deliverable", "due"],
+                                    "verified_state": "assigned",
+                                    "evidence": [src],
+                                    "emphasis": True,
+                                }
+                            ]
+                        }
+                    )
+                )
+
+            wb.finish_summary(agent, work, generate(v2_model, work))
+
+            # 2. Seed an N-1 V1 meeting summary file and perturb mtime/ctime/xattr.
+            mid_v1 = wb.create(
+                owner, NewMeeting(title="存量旧版纪要会", data_scope="synthetic")
+            )["id"]
+            wb.utterance(owner, mid_v1, Utterance(text="历史会议已确认采用方案甲。", segment_id="v1s1"))
+            with wb.store.transaction() as db:
+                m1 = wb._meeting(db, owner, mid_v1)
+                m1["state"] = "ended"
+                v1_result = {
+                    "overview": "历史会议确认采用方案甲。",
+                    "topics": [],
+                    "decisions": [
+                        {
+                            "text": "采用方案甲",
+                            "source_refs": [
+                                {
+                                    "segment_id": "manual:" + owner["id"] + ":v1s1",
+                                    "revision": 1,
+                                    "quote": "历史会议已确认采用方案甲。",
+                                }
+                            ],
+                        }
+                    ],
+                    "actions": [],
+                    "open_questions": [],
+                }
+                m1["summary"] = {"state": "completed", "result": v1_result, "has_result": True}
+                wb._publish_summary(m1, "# 存量旧版纪要会 · 会议纪要\n\n采用方案甲\n")
+                wb._save(db, m1)
+                v1_file = wb.writer_for(m1).path(m1["base_files"]["summary"]["path"])
+            os.utime(v1_file, None)
+            if hasattr(os, "setxattr"):
+                try:
+                    os.setxattr(v1_file, b"user.vera_probe", b"1")
+                except OSError:
+                    pass
+            self.assertIn("采用方案甲", wb.meeting_file(owner, mid_v1, "summary")["content"])
+
+            wb.obsidian.close()
+            wb.store.close()
+
+        # 3. Restart with VERA_MINUTES_V2=0 -> read-only fallback preserves existing V2 facts.
+        with patch.dict(os.environ, {"VERA_MINUTES_V2": "0"}, clear=False):
+            app_ro = create_app(
+                db_path,
+                {
+                    "TESTING": False,
+                    "WORKBENCH_ROOT": out_root,
+                    **_minutes_authority_config(db_path),
+                },
+            )
+            wb_ro = app_ro.extensions["workbench"]
+            self.addCleanup(wb_ro.store.close)
+            if hasattr(wb_ro, "obsidian"):
+                self.addCleanup(wb_ro.obsidian.close)
+            self.assertFalse(wb_ro.capabilities["minutes_v2"])
+            self.assertFalse(hasattr(wb_ro, "obsidian"))
+            c_ro = app_ro.test_client()
+            ro_page = c_ro.get(
+                f"/live/v2/meetings/{mid_v2}/minutes?section=actions", headers=h
+            )
+            self.assertEqual(ro_page.status_code, 200)
+            self.assertTrue(ro_page.json["read_only"])
+            self.assertEqual(ro_page.json["items"][0]["text"], "提交验收报告")
+            self.assertEqual(
+                c_ro.post(
+                    f"/live/v2/meetings/{mid_v2}/minutes/runs", headers=h, json={}
+                ).status_code,
+                404,
+            )
+            self.assertIn(
+                "采用方案甲", wb_ro.meeting_file(owner, mid_v1, "summary")["content"]
+            )
+            wb_ro.store.close()
+
+        # 4. Restart with finite model_request_limit=6 and a long multi-batch meeting -> fast-fail before 1st call.
+        with patch.dict(os.environ, {"VERA_MINUTES_V2": "1"}, clear=False):
+            app_lim = create_app(
+                db_path,
+                {
+                    "TESTING": False,
+                    "WORKBENCH_ROOT": out_root,
+                    "WORKBENCH_CAPABILITIES": {
+                        "model_enabled": True,
+                        "search_enabled": False,
+                        "model_request_limit": 6,
+                    },
+                    **_minutes_authority_config(db_path),
+                },
+            )
+            wb_lim = app_lim.extensions["workbench"]
+            self.addCleanup(wb_lim.store.close)
+            if hasattr(wb_lim, "obsidian"):
+                self.addCleanup(wb_lim.obsidian.close)
+            mid_long = wb_lim.create(
+                owner, NewMeeting(title="长会议额度前置拦截", data_scope="synthetic")
+            )["id"]
+            chunk = "合成长段落用于跨分片容量预算校验，不包含任何真实业务内容。" * 25
+            for idx in range(1, 40):
+                wb_lim.utterance(
+                    owner,
+                    mid_long,
+                    Utterance(text=f"第{idx}段：{chunk}", segment_id=f"lg-{idx}"),
+                )
+            wb_lim.control(owner, mid_long, "end")
+            claimed = wb_lim.summary_work(agent)
+            self.assertIsNone(claimed)
+            c_lim = app_lim.test_client()
+            lim_page = c_lim.get(
+                f"/live/v2/meetings/{mid_long}/minutes?section=focus", headers=h
+            ).json
+            self.assertEqual(lim_page["state"], "failed")
+            self.assertEqual(
+                lim_page["generation_issue"]["code"],
+                "minutes_call_limit_insufficient",
+            )
+
+
+class MinutesObsidianSpecs1226Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.app = create_app(
+            self.root / "state" / "workbench.sqlite3",
+            {
+                "TESTING": True,
+                "WORKBENCH_ROOT": self.root / "meetings",
+                "WORKBENCH_SPEECH_TOKEN": "synthetic-native-token",
+                "WORKBENCH_CAPABILITIES": {
+                    "model_enabled": True,
+                    "search_enabled": False,
+                    "minutes_v2": True,
+                },
+            },
+        )
+        self.wb = self.app.extensions["workbench"]
+        self.addCleanup(self.wb.store.close)
+        self.addCleanup(self.wb.obsidian.close)
+        seed = self.wb.store.seed(fixture=True)
+        self.owner, self.member, _, self.agent = [
+            self.wb.store.authenticate(m["token"]) for m in seed["members"]
+        ]
+        self.client = self.app.test_client()
+        self.h = {"Authorization": "Bearer fixture-owner-0"}
+        self.native_h = {
+            **self.h,
+            "X-ZSJH-Speech-Token": "synthetic-native-token",
+        }
+        self.vault = self.root / "vaults" / "SpecVault"
+        self.vault.mkdir(parents=True)
+        (self.vault / ".obsidian").mkdir()
+        sel = self.client.post(
+            "/live/v2/vaults/native-select",
+            headers=self.native_h,
+            json={"path": str(self.vault)},
+        )
+        self.assertEqual(sel.status_code, 200, sel.json)
+        self.vid = sel.json["vault"]["id"]
+
+    def _configure_vault(self, **fields):
+        current = self.wb.obsidian.list(self.owner)["vaults"][0]
+        return self.wb.obsidian.configure(
+            self.owner, self.vid, {"expected_epoch": current["epoch"], **fields}
+        )
+
+    def test_issue_10_shared_23_field_labels_and_private_role_filtering(self):
+        self.assertEqual(len(PUBLISHABLE_FIELD_LABELS), 23)
+        for key in ("quantity", "polarity", "question", "limitation", "evidence"):
+            self.assertIn(key, PUBLISHABLE_FIELD_LABELS)
+
+        mid = self.wb.create(
+            self.owner, NewMeeting(title="字段导出核验会", data_scope="synthetic")
+        )["id"]
+        quote = "明确不采用旧接口，研发乙组协助推进，分3批次交付验证包。"
+        self.wb.utterance(self.owner, mid, Utterance(text=quote, segment_id="s1"))
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+
+        def model(system, data, contract, validate, **kw):
+            src = {"span": 1, "quote": quote}
+            if contract is ScanPage:
+                return validate(
+                    contract.model_validate(
+                        {
+                            "coverage": [1],
+                            "claims": [
+                                {
+                                    "kind": "action",
+                                    "text": "推进验证包交付",
+                                    "state": "assigned",
+                                    "topic": "交付",
+                                    "refs": [src],
+                                    "fields": [
+                                        {"field": "quantity", "value": "3批次", "refs": [src]},
+                                        {
+                                            "field": "polarity",
+                                            "value": "不采用旧接口",
+                                            "refs": [src],
+                                        },
+                                        {"field": "assist", "value": "研发乙组", "refs": [src]},
+                                    ],
+                                }
+                            ],
+                        }
+                    )
+                )
+            return validate(
+                contract.model_validate(
+                    {
+                        "verdicts": [
+                            {
+                                "candidate": 1,
+                                "disposition": "retain",
+                                "supported_text": "推进验证包交付",
+                                "supported_fields": ["quantity", "polarity", "assist"],
+                                "verified_state": "assigned",
+                                "evidence": [src],
+                                "emphasis": True,
+                            }
+                        ]
+                    }
+                )
+            )
+
+        self.wb.finish_summary(self.agent, work, generate(model, work))
+        page = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        fid = page["items"][0]["id"]
+        r = self.client.post(
+            f"/live/v2/meetings/{mid}/minutes/events",
+            headers=self.h,
+            json={
+                "key": "lead-self",
+                "action": "confirm",
+                "expected_revision": page["revision"],
+                "fact_id": fid,
+                "field": "lead",
+                "value": "本人",
+            },
+        )
+        self.assertEqual(r.status_code, 200, r.json)
+
+        doc_03 = self.wb.meeting_file(self.owner, mid, "summary")["content"]
+        self.assertIn("数值：3批次", doc_03)
+        self.assertIn("肯定与否定：不采用旧接口", doc_03)
+        self.assertIn("协助：研发乙组", doc_03)
+        self.assertNotIn("本人", doc_03)
+
+        self._configure_vault(
+            enabled=True,
+            outputs=["minutes", "personal"],
+            ack_local_visibility=True,
+        )
+        exported = self.wb.obsidian.export(
+            self.owner,
+            mid,
+            {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes", "personal"]},
+        )["items"]
+        by_kind = {item["kind"]: (self.vault / item["path"]).read_text() for item in exported}
+        self.assertIn("数值：3批次", by_kind["minutes"])
+        self.assertIn("肯定与否定：不采用旧接口", by_kind["minutes"])
+        self.assertIn("协助：研发乙组", by_kind["minutes"])
+        self.assertNotIn("本人", by_kind["minutes"])
+        self.assertIn("数值：3批次", by_kind["personal"])
+        self.assertIn("肯定与否定：不采用旧接口", by_kind["personal"])
+        self.assertIn("牵头：本人", by_kind["personal"])
+
+    def test_issue_11_per_fact_basis_stale_speaker_gating_filters_and_cursor_409(self):
+        mid = self.wb.create(
+            self.owner, NewMeeting(title="单事实过期与游标核验", data_scope="synthetic")
+        )["id"]
+        # 52 segments -> 52 action facts (>50 page size) so pagination produces next_cursor.
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(text="甲模块周报我来跟进，周三提交。", segment_id="s1"),
+        )
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(text="甲模块周报或者周五提交，由测试组配合。", segment_id="s2"),
+        )
+        for idx in range(3, 55):
+            self.wb.utterance(
+                self.owner,
+                mid,
+                Utterance(
+                    text=f"乙模块第{idx}项巡检任务下周完成。",
+                    segment_id=f"s{idx}",
+                ),
+            )
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+
+        def model(system, data, contract, validate, **kw):
+            if contract is ScanPage:
+                spans = data["segments"]
+                claims = []
+                for sp in spans:
+                    sid = sp["span"]
+                    q = {"span": sid, "quote": sp["text"]}
+                    if sid == 1:
+                        q2 = {"span": 2, "quote": spans[1]["text"]}
+                        claims.append(
+                            {
+                                "kind": "action",
+                                "text": "甲模块周报",
+                                "state": "assigned",
+                                "topic": "甲模块",
+                                "refs": [q],
+                                "fields": [
+                                    {"field": "deliverable", "value": "甲模块周报", "refs": [q]},
+                                    {"field": "due", "value": "周三", "refs": [q]},
+                                    {"field": "due", "value": "周五", "refs": [q2]},
+                                ],
+                            }
+                        )
+                    elif sid >= 3:
+                        claims.append(
+                            {
+                                "kind": "action",
+                                "text": f"乙模块第{sid}项巡检任务",
+                                "state": "assigned",
+                                "topic": f"乙模块{sid}",
+                                "refs": [q],
+                                "fields": [
+                                    {"field": "deliverable", "value": f"乙模块第{sid}项巡检任务", "refs": [q]},
+                                ],
+                            }
+                        )
+                return validate(
+                    contract.model_validate(
+                        {"coverage": [sp["span"] for sp in spans], "claims": claims}
+                    )
+                )
+            verdicts = []
+            for cand in data["candidates"]:
+                cid = cand["candidate"]
+                ev = [{"span": r["span"], "quote": r["quote"]} for r in cand["refs"]]
+                if cand["text"] == "甲模块周报":
+                    verdicts.append(
+                        {
+                            "candidate": cid,
+                            "disposition": "retain",
+                            "supported_text": "甲模块周报",
+                            "supported_fields": ["deliverable", "due"],
+                            "verified_state": "assigned",
+                            "evidence": ev,
+                            "emphasis": True,
+                        }
+                    )
+                else:
+                    verdicts.append(
+                        {
+                            "candidate": cid,
+                            "disposition": "retain",
+                            "supported_text": cand["text"],
+                            "supported_fields": ["deliverable"],
+                            "verified_state": "assigned",
+                            "evidence": ev,
+                            "emphasis": False,
+                        }
+                    )
+            return validate(contract.model_validate({"verdicts": verdicts}))
+
+        self.wb.finish_summary(self.agent, work, generate(model, work))
+
+        first_page = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all",
+            headers=self.h,
+        ).json
+        self.assertEqual(first_page["total"], 53)
+        self.assertIsNotNone(first_page["next_cursor"])
+        old_section_cursor = first_page["next_cursor"]
+        old_digest = first_page["basis_digest"]
+        self.assertTrue(old_digest)
+
+        search_page = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes/search?q=模块", headers=self.h
+        ).json
+        self.assertEqual(search_page["total"], 53)
+        self.assertIsNotNone(search_page["next_cursor"])
+        old_search_cursor = search_page["next_cursor"]
+
+        f_alpha = next(x for x in first_page["items"] if x["text"] == "甲模块周报")
+        f_beta = next(x for x in first_page["items"] if x["text"] == "乙模块第3项巡检任务")
+
+        # Confirm speaker="本人" on s1 (triggers self-acceptance) + keep_variants on f_alpha, and lead="本人" on f_beta.
+        rev = first_page["revision"]
+        for idx, ev in enumerate(
+            (
+                {
+                    "key": "spk-s1",
+                    "action": "confirm",
+                    "fact_id": f_alpha["id"],
+                    "field": "speaker",
+                    "source_index": 0,
+                    "value": "本人",
+                },
+                {
+                    "key": "keep-due",
+                    "action": "keep_variants",
+                    "fact_id": f_alpha["id"],
+                    "field": "due",
+                },
+                {
+                    "key": "lead-s3",
+                    "action": "confirm",
+                    "fact_id": f_beta["id"],
+                    "field": "lead",
+                    "value": "本人",
+                },
+            )
+        ):
+            res = self.client.post(
+                f"/live/v2/meetings/{mid}/minutes/events",
+                headers=self.h,
+                json={"expected_revision": rev + idx, **ev},
+            )
+            self.assertEqual(res.status_code, 200, res.json)
+
+        mine_before = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=mine",
+            headers=self.h,
+        ).json
+        self.assertEqual(
+            {x["id"] for x in mine_before["items"]},
+            {f_alpha["id"], f_beta["id"]},
+        )
+
+        # Grab fresh cursors at current revision before editing transcript.
+        cur_sec_cursor = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all",
+            headers=self.h,
+        ).json["next_cursor"]
+        cur_srch_cursor = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes/search?q=模块",
+            headers=self.h,
+        ).json["next_cursor"]
+
+        # Step A: Edit ONLY segment s2 (which is referenced solely inside f_alpha.variants["due"] after keep_variants,
+        # while primary source_refs[0] s1 is still at revision=1) -> f_alpha MUST immediately become basis_stale!
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(
+                text="甲模块周报不再采用周五备选时间。",
+                segment_id="s2",
+                revision=2,
+            ),
+        )
+        for bad_url in (
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all&cursor={cur_sec_cursor}",
+            f"/live/v2/meetings/{mid}/minutes/search?q=模块&cursor={cur_srch_cursor}",
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all&cursor={old_section_cursor}",
+            f"/live/v2/meetings/{mid}/minutes/search?q=模块&cursor={old_search_cursor}",
+        ):
+            self.assertEqual(
+                self.client.get(bad_url, headers=self.h).status_code, 409, bad_url
+            )
+        mine_after_s2 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=mine",
+            headers=self.h,
+        ).json
+        self.assertEqual([x["id"] for x in mine_after_s2["items"]], [f_beta["id"]])
+        all_after_s2 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all",
+            headers=self.h,
+        ).json
+        alpha_after_s2 = next(x for x in all_after_s2["items"] if x["id"] == f_alpha["id"])
+        self.assertTrue(alpha_after_s2["basis_stale"])
+
+        # Step B: Now also edit primary segment s1 -> stale speaker edit & self-acceptance on s1 must be gated too!
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(
+                text="甲模块周报改由他人负责，待重新确认。",
+                segment_id="s1",
+                revision=2,
+            ),
+        )
+
+        # filter=mine and /personal-brief immediately mask stale f_alpha while keeping current f_beta!
+        mine_after = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=mine",
+            headers=self.h,
+        ).json
+        self.assertNotEqual(mine_after["basis_digest"], old_digest)
+        self.assertEqual([x["id"] for x in mine_after["items"]], [f_beta["id"]])
+        self.assertFalse(mine_after["items"][0]["basis_stale"])
+
+        brief_after = self.client.get(
+            f"/live/v2/meetings/{mid}/personal-brief", headers=self.h
+        ).json
+        self.assertEqual(
+            [x["id"] for x in brief_after["sections"]["personal"]], [f_beta["id"]]
+        )
+
+        # Stale speaker edit & self-acceptance on f_alpha must not remain projected, while filter=all & history retain f_alpha.
+        all_after = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=all",
+            headers=self.h,
+        ).json
+        alpha_after = next(x for x in all_after["items"] if x["id"] == f_alpha["id"])
+        self.assertTrue(alpha_after["basis_stale"])
+        self.assertNotIn("confirmed_speaker", alpha_after["source_refs"][0])
+        self.assertNotIn("accepted", alpha_after["roles"])
+
+        hist_after = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions&filter=history",
+            headers=self.h,
+        ).json
+        self.assertIn(f_alpha["id"], {x["id"] for x in hist_after["items"]})
+
+        # Also verify variant-only staleness: if s2 (only in f_alpha.variants["due"]) changes on a fresh run, f_alpha also marks basis_stale.
+        self.assertEqual(
+            self.client.get(
+                f"/live/v2/meetings/{mid}/minutes?section=actions&filter=pending_review",
+                headers=self.h,
+            ).json["total"],
+            51,
+        )
+
+    def test_issue_12_dynamic_baseline_field_revisions_carry_compatible_and_undo(self):
+        mid = self.wb.create(
+            self.owner, NewMeeting(title="修订溯源核验会", data_scope="synthetic")
+        )["id"]
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(text="提交巡检方案，初步定在周三。", segment_id="s1"),
+        )
+        self.wb.utterance(
+            self.owner,
+            mid,
+            Utterance(text="补充一下，提交巡检方案也可以在周五。", segment_id="s2"),
+        )
+        self.wb.control(self.owner, mid, "end")
+
+        def run_generation():
+            w = self.wb.summary_work(self.agent)
+            self.assertIsNotNone(w)
+
+            def model(system, data, contract, validate, **kw):
+                q1 = {"span": 1, "quote": "提交巡检方案，初步定在周三。"}
+                q2 = {"span": 2, "quote": "补充一下，提交巡检方案也可以在周五。"}
+                if contract is ScanPage:
+                    return validate(
+                        contract.model_validate(
+                            {
+                                "coverage": [1, 2],
+                                "claims": [
+                                    {
+                                        "kind": "action",
+                                        "text": "提交巡检方案",
+                                        "state": "assigned",
+                                        "topic": "巡检",
+                                        "refs": [q1],
+                                        "fields": [
+                                            {"field": "deliverable", "value": "提交巡检方案", "refs": [q1]},
+                                            {"field": "due", "value": "周三", "refs": [q1]},
+                                            {"field": "due", "value": "周五", "refs": [q2]},
+                                        ],
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                return validate(
+                    contract.model_validate(
+                        {
+                            "verdicts": [
+                                {
+                                    "candidate": 1,
+                                    "disposition": "retain",
+                                    "supported_text": "提交巡检方案",
+                                    "supported_fields": ["deliverable", "due"],
+                                    "verified_state": "assigned",
+                                    "evidence": [q1],
+                                    "emphasis": True,
+                                }
+                            ]
+                        }
+                    )
+                )
+
+            self.wb.finish_summary(self.agent, w, generate(model, w))
+
+        run_generation()
+        p0 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        fid = p0["items"][0]["id"]
+        rev = p0["revision"]
+
+        # 1. choose_variant picks "周五" (index 1) -> grounded in transcript, so no field_revisions yet.
+        r1 = self.client.post(
+            f"/live/v2/meetings/{mid}/minutes/events",
+            headers=self.h,
+            json={
+                "key": "pick-fri",
+                "action": "choose_variant",
+                "expected_revision": rev,
+                "fact_id": fid,
+                "field": "due",
+                "variant_index": 1,
+            },
+        )
+        self.assertEqual(r1.status_code, 200, r1.json)
+        p1 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        self.assertEqual(p1["items"][0]["fields"]["due"], "周五")
+        self.assertNotIn("field_revisions", p1["items"][0])
+
+        # 2. Owner manually confirms due="下周一", status="done", text="提交双人巡检终稿".
+        for idx, ev in enumerate(
+            (
+                {"key": "rev-due", "action": "confirm", "fact_id": fid, "field": "due", "value": "下周一"},
+                {"key": "rev-status", "action": "confirm", "fact_id": fid, "field": "status", "value": "done"},
+                {"key": "rev-text", "action": "confirm", "fact_id": fid, "field": "text", "value": "提交双人巡检终稿"},
+            )
+        ):
+            resp = self.client.post(
+                f"/live/v2/meetings/{mid}/minutes/events",
+                headers=self.h,
+                json={"expected_revision": p1["revision"] + idx, **ev},
+            )
+            self.assertEqual(resp.status_code, 200, resp.json)
+
+        p2 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        item2 = p2["items"][0]
+        revs = item2["field_revisions"]
+        self.assertEqual(revs["due"]["original_value"], "周五")
+        self.assertEqual(revs["due"]["revised_value"], "下周一")
+        self.assertEqual(revs["due"]["source_label"], "会后修订")
+        self.assertTrue(revs["due"]["original_source_refs"])
+        self.assertEqual(item2["field_sources"]["due"][0]["quote"], "补充一下，提交巡检方案也可以在周五。")
+        self.assertEqual(revs["status"]["original_value"], "assigned")
+        self.assertEqual(revs["status"]["revised_value"], "done")
+        self.assertEqual(revs["text"]["original_value"], "提交巡检方案")
+        self.assertEqual(revs["text"]["revised_value"], "提交双人巡检终稿")
+        self.assertIn("含会后修订", item2["display_text"])
+
+        doc_03 = self.wb.meeting_file(self.owner, mid, "summary")["content"]
+        self.assertIn("表述来源：会后修订（原表述：提交巡检方案）", doc_03)
+        self.assertIn("状态：已完成（原值：已指派；来源：会后修订）", doc_03)
+        self.assertIn("期限：下周一（原值：周五；来源：会后修订）", doc_03)
+
+        self._configure_vault(
+            enabled=True, outputs=["minutes"], ack_local_visibility=True
+        )
+        obs_item = self.wb.obsidian.export(
+            self.owner,
+            mid,
+            {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        obs_md = (self.vault / obs_item["path"]).read_text()
+        self.assertIn("表述来源：会后修订（原表述：提交巡检方案）", obs_md)
+        self.assertIn("状态：已完成（原值：已指派；来源：会后修订）", obs_md)
+        self.assertIn("期限：下周一（原值：周五；来源：会后修订）", obs_md)
+
+        # 3. Regenerate V2 minutes -> carry_compatible preserves prior_grounded_value ("周五", "assigned", "提交巡检方案").
+        self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
+        run_generation()
+        p3 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        item3 = p3["items"][0]
+        self.assertEqual(item3["field_revisions"]["due"]["original_value"], "周五")
+        self.assertEqual(item3["field_revisions"]["status"]["original_value"], "assigned")
+        self.assertEqual(item3["field_revisions"]["text"]["original_value"], "提交巡检方案")
+
+        # 4. Undo all three confirm edits -> symmetric restoration back to grounded baseline.
+        confirm_events = [
+            e["id"]
+            for e in item3["revisions"]
+            if e["field"] in ("due", "status", "text")
+        ][-3:]
+        cur_rev = p3["revision"]
+        for idx, target_id in enumerate(confirm_events):
+            u = self.client.post(
+                f"/live/v2/meetings/{mid}/minutes/events",
+                headers=self.h,
+                json={
+                    "key": f"undo-{idx}",
+                    "action": "undo",
+                    "expected_revision": cur_rev + idx,
+                    "target_event": target_id,
+                },
+            )
+            self.assertEqual(u.status_code, 200, u.json)
+        p4 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        item4 = p4["items"][0]
+        self.assertNotIn("field_revisions", item4)
+        self.assertEqual(item4["fields"]["due"], "周五")
+        self.assertEqual(item4["status"], "assigned")
+        self.assertEqual(item4["text"], "提交巡检方案")
+        self.assertNotIn("含会后修订", item4.get("display_text", ""))
+
+    def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
+        mid = self.wb.create(
+            self.owner, NewMeeting(title="复选框锚点生命周期", data_scope="synthetic")
+        )["id"]
+        quote = "周五前完成归档脚本自检。"
+        self.wb.utterance(self.owner, mid, Utterance(text=quote, segment_id="s1"))
+        self.wb.control(self.owner, mid, "end")
+        work = self.wb.summary_work(self.agent)
+
+        def model(system, data, contract, validate, **kw):
+            src = {"span": 1, "quote": quote}
+            if contract is ScanPage:
+                return validate(
+                    contract.model_validate(
+                        {
+                            "coverage": [1],
+                            "claims": [
+                                {
+                                    "kind": "action",
+                                    "text": "完成归档脚本自检",
+                                    "state": "assigned",
+                                    "topic": "自检",
+                                    "refs": [src],
+                                    "fields": [{"field": "due", "value": "周五", "refs": [src]}],
+                                }
+                            ],
+                        }
+                    )
+                )
+            return validate(
+                contract.model_validate(
+                    {
+                        "verdicts": [
+                            {
+                                "candidate": 1,
+                                "disposition": "retain",
+                                "supported_text": "完成归档脚本自检",
+                                "supported_fields": ["due"],
+                                "verified_state": "assigned",
+                                "evidence": [src],
+                                "emphasis": True,
+                            }
+                        ]
+                    }
+                )
+            )
+
+        self.wb.finish_summary(self.agent, work, generate(model, work))
+
+        # 1. First publish with tasks="plain" -> 0 checkboxes, 0 ^t- block anchors.
+        self._configure_vault(
+            enabled=True,
+            outputs=["minutes"],
+            template_layout={"tasks": "plain"},
+            ack_local_visibility=True,
+        )
+        r1 = self.wb.obsidian.export(
+            self.owner,
+            mid,
+            {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        md1 = (self.vault / r1["path"]).read_text()
+        self.assertEqual(md1.count("- [ ] "), 0)
+        self.assertNotIn(" ^t-", md1)
+
+        # 2. Switch to tasks="checkbox" and publish new revision -> 1 checkbox + ^t- anchor registered!
+        self._configure_vault(template_layout={"tasks": "checkbox"})
+        p_cur = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        fid = p_cur["items"][0]["id"]
+        self.client.post(
+            f"/live/v2/meetings/{mid}/minutes/events",
+            headers=self.h,
+            json={
+                "key": "due-r2",
+                "action": "confirm",
+                "expected_revision": p_cur["revision"],
+                "fact_id": fid,
+                "field": "due",
+                "value": "周四",
+            },
+        )
+        # Simulate external user note edit on r1 so r2 writes a distinct revision file, or template change writes r2.
+        (self.vault / r1["path"]).write_text(md1 + "\n手写批注\n")
+        r2 = self.wb.obsidian.export(
+            self.owner,
+            mid,
+            {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        md2 = (self.vault / r2["path"]).read_text()
+        self.assertEqual(md2.count("- [ ] "), 1)
+        self.assertIn(" ^t-", md2)
+
+        # 3. Third revision -> 0 new checkboxes, references rev 2's block anchor ("首次任务位置").
+        p_r2 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        self.client.post(
+            f"/live/v2/meetings/{mid}/minutes/events",
+            headers=self.h,
+            json={
+                "key": "due-r3",
+                "action": "confirm",
+                "expected_revision": p_r2["revision"],
+                "fact_id": fid,
+                "field": "due",
+                "value": "周三",
+            },
+        )
+        (self.vault / r2["path"]).write_text(md2 + "\n第二次手写批注\n")
+        r3 = self.wb.obsidian.export(
+            self.owner,
+            mid,
+            {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
+        )["items"][0]
+        md3 = (self.vault / r3["path"]).read_text()
+        self.assertEqual(md3.count("- [ ] "), 0)
+        self.assertIn("首次任务位置", md3)
+        self.assertIn(r2["path"].removesuffix(".md") + "#^t-", md3)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -41,6 +41,12 @@ def create_app(database=None, config=None):
             if raw_ca is not None
             else not app.config.get("TESTING", False)
         )
+    if "minutes_v2" not in capabilities:
+        from live.workbench_api import resolve_minutes_v2_enabled
+
+        capabilities["minutes_v2"] = resolve_minutes_v2_enabled(
+            testing=bool(app.config.get("TESTING", False))
+        )
     app.config["WORKBENCH_CAPABILITIES"] = capabilities
     store = LiveStore(Path(app.config["LIVE_DB"]))
     app.extensions["live_store"] = store

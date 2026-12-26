@@ -102,6 +102,14 @@ class TranscriptRelistenResult(Contract):
     provider: Literal["apple_local", "qwen_local"] | None = Field(default=None)
 
 
+def resolve_minutes_v2_enabled(env=None, *, testing: bool = False) -> bool:
+    source = os.environ if env is None else env
+    raw = source.get("VERA_MINUTES_V2")
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in {"0", "false", "no"}
+    return not bool(testing)
+
+
 def register_workbench(app, store):
     def enabled(key):
         return os.getenv(key, "false").lower() in {"1", "true", "yes"}
@@ -114,7 +122,8 @@ def register_workbench(app, store):
             "model_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_MODEL_REQUEST_LIMIT") or os.getenv("ZSJH_LIVE_MODEL_REQUEST_LIMIT", "6")),
             "search_request_limit": ModelBudget.parse_limit(os.getenv("ZSJH_WB_SEARCH_REQUEST_LIMIT", "10")),
             "research_slots": 2, "native_audio_status": "development_build", "tencent_voice_status": "not_verified",
-            "topics_enabled": False, "topic_ask_enabled": False, "minutes_v2": enabled("VERA_MINUTES_V2")}
+            "topics_enabled": False, "topic_ask_enabled": False,
+            "minutes_v2": resolve_minutes_v2_enabled(testing=bool(app.config.get("TESTING", False)))}
     caps.update(app.config.get("WORKBENCH_CAPABILITIES", {}))
     root = app.config.get("WORKBENCH_ROOT") or os.getenv("ZSJH_WB_OUTPUT_ROOT") or store.path.parent / "workbench-meetings"
     wb = Workbench(store, root, caps)
