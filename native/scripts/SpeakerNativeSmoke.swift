@@ -9,9 +9,22 @@ private enum SmokeError: Error { case failed(String), expectedRefusal }
 private func check(_ condition: @autoclosure () throws -> Bool, _ label: String) throws {
     if try !condition() { throw SmokeError.failed(label) }
 }
-private func rejects(_ label: String, _ work: () throws -> Void) throws {
-    do { try work() } catch { return }
+private func rejects(_ label: String, expecting expected: SpeakerVaultError? = nil, _ work: () throws -> Void) throws {
+    do { try work() } catch {
+        if let expected, error as? SpeakerVaultError != expected {
+            let actual = (error as? SpeakerVaultError).map { String(describing: $0) } ?? "non-vault error"
+            throw SmokeError.failed("\(label) expected \(expected), got \(actual)")
+        }
+        return
+    }
     throw SmokeError.failed(label)
+}
+
+private func vaultStep<T>(_ label: String, _ work: () throws -> T) throws -> T {
+    do { return try work() }
+    catch let error as SmokeError { throw error }
+    catch let error as SpeakerVaultError { throw SmokeError.failed("\(label) failed (\(error))") }
+    catch { throw SmokeError.failed("\(label) failed (code \((error as NSError).code))") }
 }
 
 private final class MemoryOnlyKeys: SpeakerMasterKeyProvider {
@@ -43,12 +56,35 @@ private final class SyntheticTrack: CapturedAudioSource {
 }
 
 @main enum SpeakerNativeSmoke {
+    private static func fixtureRoot() -> URL {
+        let tmp = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let env = ProcessInfo.processInfo.environment
+        guard let state = env["VERA_WORKBENCH_STATE_DIR"], state.hasPrefix("/"),
+              let output = env["VERA_WORKBENCH_OUTPUT_ROOT"], output.hasPrefix("/") else { return tmp }
+        // Only use the private scratch layout created by the verification tools.
+        // Never put the fixture inside a configured workbench state or output directory.
+        let root = URL(fileURLWithPath: state, isDirectory: true).deletingLastPathComponent()
+        guard root.lastPathComponent.hasPrefix("vera-ci-native_speaker_vault_and_feed-")
+                || root.lastPathComponent.hasPrefix("vera-verify-isolated-"),
+              root.appendingPathComponent("state").path == state,
+              root.appendingPathComponent("output").path == output,
+              root.resolvingSymlinksInPath().path == root.path else { return tmp }
+        for path in [root.path, state, output] {
+            var info = stat()
+            guard lstat(path, &info) == 0, info.st_uid == geteuid(),
+                  info.st_mode & S_IFMT == S_IFDIR, info.st_mode & 0o077 == 0 else { return tmp }
+        }
+        return root
+    }
+
     @MainActor static func main() async throws {
-        let parent = FileManager.default.temporaryDirectory.appendingPathComponent("speaker-fixture-" + UUID().uuidString)
-        try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false,
-                                               attributes: [.posixPermissions: 0o700])
+        let parent = fixtureRoot().appendingPathComponent("speaker-fixture-" + UUID().uuidString, isDirectory: true)
+        try vaultStep("create private fixture") {
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: false,
+                                                   attributes: [.posixPermissions: 0o700])
+        }
         defer { try? FileManager.default.removeItem(at: parent) }
-        try vault(parent)
+        try vaultStep("vault exercise") { try vault(parent) }
         try await feed(parent)
         print("PASS: bounded per-track grants, backpressure, original recording intact; isolated encrypted ledger, restart, revocation and unavailable key. No physical devices, formal keychain, real voices or external service used.")
     }
@@ -90,8 +126,8 @@ private final class SyntheticTrack: CapturedAudioSource {
                     return syncSucceeds ? fsync(fd) : -1
                 }, mayUse:ledger)
         }
-        try rejects("reading non-existent vault must not create keys") { _ = try open() }
-        var vault: SpeakerVault? = try open(scope,.create)
+        try rejects("reading non-existent vault must not create keys", expecting: .unavailable) { _ = try open() }
+        var vault: SpeakerVault? = try vaultStep("initial domain creation") { try open(scope,.create) }
         ownerPresent = false
         try rejects("locked owner session cannot use open handle") { try vault!.stage(record,as:a) }
         ownerPresent = true
@@ -109,7 +145,7 @@ private final class SyntheticTrack: CapturedAudioSource {
         vault!.invalidate()
         try rejects("invalidated handle cannot later decrypt") { _ = try vault!.read(a) }
         vault = nil
-        var domainDir = parent.appendingPathComponent([scope.owner,scope.project,scope.domain].map(\.uuidString).joined(separator:"."))
+        let domainDir = parent.appendingPathComponent([scope.owner,scope.project,scope.domain].map(\.uuidString).joined(separator:"."))
         let blobs = try FileManager.default.contentsOfDirectory(at:domainDir,includingPropertiesForKeys:nil)
         let finalFiles = blobs.filter { $0.pathExtension == "vsc" }
         let pending = try requireOne(blobs.filter { $0.pathExtension == "pending" })
@@ -133,40 +169,42 @@ private final class SyntheticTrack: CapturedAudioSource {
         for other in [otherProject,otherOwner] {
             try rejects("another scope cannot open the domain") { _ = try open(other) }
         }
-        var backup = URLResourceValues()
-        backup.isExcludedFromBackup = false
-        try domainDir.setResourceValues(backup)
-        _ = domainDir.path.withCString { pathPtr in
-            removexattr(pathPtr, "com.apple.metadata:com_apple_backup_excludeItem", XATTR_NOFOLLOW)
+        // Exercise the exact inode marker validated by SpeakerVault. Setting a
+        // URL resource value can leave a pre-existing, invalid plist in place.
+        let marker = "com.apple.metadata:com_apple_backup_excludeItem"
+        let fd = Darwin.open(domainDir.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else { throw SmokeError.failed("open fixture domain for marker checks") }
+        defer { close(fd) }
+        func readMarker(_ label: String) throws -> Data {
+            var bytes = Data(count: 4096)
+            let size = bytes.withUnsafeMutableBytes { fgetxattr(fd, marker, $0.baseAddress, $0.count, 0, 0) }
+            guard size > 0, size <= bytes.count else { throw SmokeError.failed(label) }
+            return bytes.prefix(size)
         }
-        domainDir.removeAllCachedResourceValues()
-        try check(
-            domainDir.path.withCString { pathPtr in
-                getxattr(pathPtr, "com.apple.metadata:com_apple_backup_excludeItem", nil, 0, 0, XATTR_NOFOLLOW)
-            } < 0,
-            "backup exclusion xattr must be cleared before negative reopen test"
-        )
-        try rejects("normal reopen rejects missing backup exclusion") { _ = try open() }
+        func installMarker(_ bytes: Data, _ label: String) throws {
+            let status = bytes.withUnsafeBytes { fsetxattr(fd, marker, $0.baseAddress, $0.count, 0, 0) }
+            try check(status == 0, label)
+            try check(try readMarker(label) == bytes, label)
+        }
+        let original = try readMarker("read original backup exclusion")
         let readsBeforeInvalidBackup = keys.readCount
+        try check(fremovexattr(fd, marker, 0) == 0, "remove backup exclusion")
+        try check(fgetxattr(fd, marker, nil, 0, 0, 0) == -1 && errno == ENOATTR,
+                  "backup exclusion xattr must be cleared before negative reopen test")
+        try rejects("missing backup exclusion", expecting: .unsafeDirectory) { _ = try open() }
         let invalidFlag = try PropertyListSerialization.data(fromPropertyList: "unrelated", format: .binary, options: 0)
-        let wroteInvalid = invalidFlag.withUnsafeBytes { raw in
-            setxattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem",
-                     raw.baseAddress, raw.count, 0, XATTR_NOFOLLOW)
-        }
-        try check(wroteInvalid == 0, "install invalid backup exclusion marker")
-        try rejects("normal reopen rejects wrong backup exclusion") { _ = try open() }
+        try installMarker(invalidFlag, "install invalid backup exclusion")
+        try rejects("wrong backup exclusion", expecting: .unsafeDirectory) { _ = try open() }
         try check(keys.readCount == readsBeforeInvalidBackup, "backup exclusion checked before key access")
-        _ = removexattr(domainDir.path, "com.apple.metadata:com_apple_backup_excludeItem", XATTR_NOFOLLOW)
-        domainDir.removeAllCachedResourceValues()
-        backup.isExcludedFromBackup = true
-        try domainDir.setResourceValues(backup)
-        domainDir.removeAllCachedResourceValues()
+        try installMarker(original, "restore original backup exclusion")
         keys.locked = true
-        try rejects("locked") { _ = try open() }
-        try rejects("existing domain cannot recreated when locked") { _ = try open(scope,.create) }
+        try rejects("locked provider", expecting: .unavailable) { _ = try open() }
+        try check(keys.readCount == readsBeforeInvalidBackup + 1, "restored marker must reach locked provider")
+        try rejects("existing domain cannot be recreated when locked", expecting: .conflict) { _ = try open(scope,.create) }
         keys.locked = false
         let saved = keys.values.removeValue(forKey:scope.domain)!
-        try rejects("missing key cannot open for use") { _ = try open() }
+        try rejects("missing key cannot open for use", expecting: .unavailable) { _ = try open() }
+        try check(keys.readCount == readsBeforeInvalidBackup + 2, "missing key must reach provider")
         try check(keys.created == 1, "no automatic re-key")
 
         // An authorized owner can finish local deletion even when no key can
@@ -177,7 +215,7 @@ private final class SyntheticTrack: CapturedAudioSource {
         active.removeAll { $0 == a }; erased.append(a)
         let priorReads = keys.readCount
         keys.locked = true
-        vault = try open(scope,.cleanup)
+        vault = try vaultStep("cleanup without key") { try open(scope,.cleanup) }
         try rejects("cleanup handle cannot decrypt") { _ = try vault!.read(a) }
         try rejects("unrelated sample cannot be erased") { try vault!.erase(b) }
         try rejects("absent without explicit attestation is not a cleanup receipt") { try vault!.erase(neverWritten) }
@@ -201,7 +239,7 @@ private final class SyntheticTrack: CapturedAudioSource {
         vault = nil
         keys.locked = false
         keys.values[scope.domain] = saved
-        vault = try open()
+        vault = try vaultStep("positive reopen after marker restoration") { try open() }
         try check(try vault!.hasPublishedStage(b), "published stage is recoverable after lost acknowledgement")
         try vault!.verifyPublishedStage(b)
         try rejects("reconciliation is not activation") { _ = try vault!.read(b) }
@@ -214,7 +252,7 @@ private final class SyntheticTrack: CapturedAudioSource {
         try rejects("revoked sample cannot return") { _ = try vault!.read(a) }
         vault = nil
         active.removeAll(); erased.append(b)
-        vault = try open(scope,.cleanup)
+        vault = try vaultStep("cleanup after positive reopen") { try open(scope,.cleanup) }
         let leaf = try requireOne(FileManager.default.contentsOfDirectory(at:domainDir,includingPropertiesForKeys:nil)
             .filter { $0.pathExtension == "vsc" })
         let savedFile = domainDir.appendingPathComponent("holder")

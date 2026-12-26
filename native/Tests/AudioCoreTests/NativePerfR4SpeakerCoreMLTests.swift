@@ -2,6 +2,7 @@ import CoreML
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 import XCTest
 @testable import AudioCore
 
@@ -48,6 +49,28 @@ final class NativePerfR4SpeakerCoreMLTests: XCTestCase {
         XCTAssertEqual(isolated?.path, "/private/tmp/vera-state-iso/CoreMLCache-u\(geteuid())")
     }
 
+    func testRemovingModelsOnlyClearsPinnedRuntimeArtifacts() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("vera-runtime-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let slot = SpeakerPinnedCoreML.deterministicSlotDirectory(
+            forBundleNamed: "Embedding.mlmodelc", files: SpeakerModelManifest.embeddingFiles, cacheRoot: root
+        )
+        let bundle = slot.appendingPathComponent("Embedding.mlmodelc", isDirectory: true)
+        try fm.createDirectory(at: bundle, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let owned = bundle.appendingPathComponent("metadata.json")
+        let other = bundle.appendingPathComponent("unrelated.txt")
+        try Data([1]).write(to: owned)
+        try Data([2]).write(to: other)
+        let manager = SpeakerModelManager(
+            storageDirectory: root.appendingPathComponent("fixture-store"), runtimeCacheRoot: root
+        )
+        _ = try await manager.removeModels()
+        _ = try await manager.removeModels()
+        XCTAssertFalse(fm.fileExists(atPath: owned.path))
+        XCTAssertEqual(try Data(contentsOf: other), Data([2]))
+    }
+
     func testVerifyBundleStrictModeRejectsSymlinkAndPermissiveMode() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("vera-r4-strict-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -73,11 +96,7 @@ final class NativePerfR4SpeakerCoreMLTests: XCTestCase {
 
     func testDeterministicCacheTamperSelfHealSymlinkRejectionAndConcurrentFlock() throws {
         guard SpeakerModelManager.isAppleSilicon else { return }
-        let realModelsDir = URL(
-            fileURLWithPath: FileManager.default.homeDirectoryForCurrentUser.path
-                + "/Library/Application Support/ZSJH/Models/SpeakerModels-v1",
-            isDirectory: true
-        )
+        let realModelsDir = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory().url
         let embSource = realModelsDir.appendingPathComponent("Embedding.mlmodelc", isDirectory: true)
         guard FileManager.default.fileExists(atPath: embSource.path) else {
             throw XCTSkip("Local SpeakerModels-v1 not installed at \(embSource.path)")
@@ -154,8 +173,7 @@ final class NativePerfR4SpeakerCoreMLTests: XCTestCase {
         // 5. Concurrent flock load stress (6 concurrent threads rebuilding a cold slot simultaneously)
         let concCacheRoot = root.appendingPathComponent("concurrent-cache", isDirectory: true)
         let group = DispatchGroup()
-        let errLock = NSLock()
-        var errors: [Error] = []
+        let failures = Mutex<[String]>([])
         for _ in 0..<6 {
             group.enter()
             DispatchQueue.global(qos: .userInitiated).async {
@@ -167,13 +185,12 @@ final class NativePerfR4SpeakerCoreMLTests: XCTestCase {
                     )
                     loaded.cleanup()
                 } catch {
-                    errLock.lock()
-                    errors.append(error)
-                    errLock.unlock()
+                    failures.withLock { $0.append(String(describing: error)) }
                 }
             }
         }
         group.wait()
+        let errors = failures.withLock { $0 }
         XCTAssertTrue(errors.isEmpty, "Concurrent flock CoreML cache loads failed: \(errors)")
         let concEntries = try FileManager.default.contentsOfDirectory(atPath: concCacheRoot.path)
         XCTAssertFalse(concEntries.contains(where: { $0.hasPrefix(".staging-") }), "Zero .staging-* leaks allowed")

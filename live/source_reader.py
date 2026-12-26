@@ -415,18 +415,30 @@ def relevance_terms(text):
 
 
 _RESTRICTED_SPEECH = re.compile(r'(?:不要|别|不能|禁止|不宜|不得).{0,10}(?:外传|外发|对外|往外说|发群|发到群|公开)')
-_PRIVATE_QUERY = re.compile(
+_PRIVATE_CORE_RE = re.compile(
     r'(?:内部|保密|未公开|密钥|令牌)|'
     r'\bapi_key\b|'
-    r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*[:=]\s*\S+|'
-    r'(?:bearer\s+[A-Za-z0-9._-]{8,}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8,}|gh[posr]_[A-Za-z0-9]{16,}|AIza[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9]{16,})|'
-    r'(?:人民币|[￥¥$])\s*\d|\d[\d,.]*\s*(?:万|亿)?\s*(?:元|美元)|'
-    r'\d[\d,.]*\s*(?:万|亿)(?=\s|$|中标|预算|项目|合同)|'
-    r'[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\d)1[3-9]\d{9}(?!\d)', re.I)
+    r'(?:api[_ -]?key|password|passwd|secret|access[_ -]?token)\s*+[:=]\s*+\S|'
+    r'(?:bearer\s++[A-Za-z0-9._-]{8}|(?:sk|pk|rk|xox[baprs])[-_][A-Za-z0-9_-]{8}|gh[posr]_[A-Za-z0-9]{16}|AIza[A-Za-z0-9_-]{16}|sk-[A-Za-z0-9]{16})|'
+    r'(?:人民币|[￥¥$])\s*+\d|'
+    r'(?<!\d)1[3-9]\d{9}(?!\d)',
+    re.I,
+)
+_PRIVATE_EMAIL_RE = re.compile(r'(?<![\w.+-])[\w.+-]++@[\w.-]+\.[a-z]{2}', re.I)
+_PRIVATE_AMOUNT_RE = re.compile(
+    r'(?<![\d,.])[,.]*+\d[\d,.]*+\s*+'
+    r'(?:(?:元|美元)|[万亿](?:\s*+(?:元|美元)|(?=\s|$|中标|预算|项目|合同)))'
+)
 
 
 def restrict_public_query(query):
-    return bool(_PRIVATE_QUERY.search(query))
+    if _PRIVATE_CORE_RE.search(query):
+        return True
+    if "@" in query and _PRIVATE_EMAIL_RE.search(query):
+        return True
+    if ("元" in query or "万" in query or "亿" in query) and _PRIVATE_AMOUNT_RE.search(query):
+        return True
+    return False
 
 
 def restricted_speech(text):

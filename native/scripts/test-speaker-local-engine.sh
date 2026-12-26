@@ -632,9 +632,21 @@ try:
     assert os.path.isdir(cache_dir), f"Expected deterministic cache dir: {cache_dir}"
     assert (stat.S_IMODE(os.lstat(cache_dir).st_mode) & 0o077) == 0, "Cache root must be 0700"
     slot_dirs = [d for d in os.listdir(cache_dir) if d.startswith(f"u{os.geteuid()}-")]
-    assert len(slot_dirs) >= 3, f"Expected 3 deterministic CoreML slots (LS-EEND/FBank/Embedding), got {slot_dirs}"
+    # Analytical FBank does not open FBank.mlmodelc. Check exact bundle names,
+    # not merely a slot count that an unrelated or duplicated entry can satisfy.
+    expected = {"ls_eend_dih3_step.mlmodelc", "Embedding.mlmodelc"}
+    if det_env.get("VERA_SPEAKER_COREML_FBANK") == "1":
+        expected.add("FBank.mlmodelc")
+    observed = set()
     for sd in slot_dirs:
-        assert (stat.S_IMODE(os.lstat(os.path.join(cache_dir, sd)).st_mode) & 0o077) == 0, f"Slot {sd} must be 0700"
+        path = os.path.join(cache_dir, sd)
+        mode = os.lstat(path).st_mode
+        assert stat.S_ISDIR(mode) and stat.S_IMODE(mode) == 0o700, f"Slot {sd} must be 0700"
+        entries = os.listdir(path)
+        assert len(entries) == 1 and entries[0] in expected, (sd, entries)
+        assert stat.S_ISDIR(os.lstat(os.path.join(path, entries[0])).st_mode)
+        observed.add(entries[0])
+    assert observed == expected and len(slot_dirs) == len(expected), (observed, expected, slot_dirs)
 
     def encode_packet(start_frame, chunk):
         header = struct.pack("<IQI", 0x5653504B, start_frame, len(chunk))
@@ -842,12 +854,18 @@ def cos(a, b):
 for label, cand, min_cos in [("island", island_out, 0.95), ("seek_fallback", fallback_out, 0.9999)]:
     assert cand["ok"] is True and len(cand["segments"]) == 4
     gmap = {}
+    assert full_out["ok"] is True and len(full_out["segments"]) == 4
+    assert [r["segment_id"] for r in full_out["segments"]] == [s["segment_id"] for s in segs]
+    assert len({r["group"] for r in full_out["segments"]}) == 2, "Two source speakers must remain distinct"
     for fs, cs in zip(full_out["segments"], cand["segments"]):
+        assert fs["segment_id"] == cs["segment_id"], (label, fs["segment_id"], cs["segment_id"])
         assert fs["quality"] == cs["quality"] == "speech", (label, fs, cs)
+        assert isinstance(fs["enroll_eligible"], bool) and fs["enroll_eligible"] is cs["enroll_eligible"], (label, fs["segment_id"], "enroll_eligible")
         gmap.setdefault(fs["group"], cs["group"])
         assert gmap[fs["group"]] == cs["group"], (label, gmap, fs, cs)
         c = cos(fs["embedding"], cs["embedding"])
         assert c >= min_cos, (label, fs["segment_id"], c)
+    assert len(gmap) == len(set(gmap.values())), (label, "merged different speakers", gmap)
 assert cos(island_out["segments"][1]["embedding"], island_out["segments"][3]["embedding"]) >= 0.98, "Repeated speaker across sparse M4A islands must stay self-consistent"
 assert island_out["pass1_ms"] < full_out["pass1_ms"], f"Expected island Pass-1 ({island_out['pass1_ms']}ms) < full ({full_out['pass1_ms']}ms)"
 print(f"Real CoreML R4 Gates OK: silent_prefilter={sil_ms:.1f}ms, utility_session_reuse+purity+idle_reap PASS, sparse3m_m4a_pass1 island={island_out['pass1_ms']}ms vs full={full_out['pass1_ms']}ms (fallback parity PASS)")

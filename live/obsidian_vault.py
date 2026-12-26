@@ -5,6 +5,7 @@ import errno
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import time
 import unicodedata
@@ -30,8 +31,16 @@ from live.obsidian_render import (
     options,
     render,
     taskid,
+    text as rendered_text,
 )
-from live.store import LiveError, require
+from live.obsidian_suppression import normalized
+from live.store import (
+    JSON_IDENTIFIER_CANDIDATE,
+    LiveError,
+    WB_OBS_ART_KNOW_SOURCES_WHERE,
+    require,
+    safe_json_instr_needle,
+)
 
 
 GRANT = "wb_obsidian_grant"
@@ -121,6 +130,91 @@ def public(vault):
 
 def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _task_body_lines(content):
+    """Keep Markdown indentation and the full opening fence when proving task ownership."""
+    header = False
+    fence = comment = ""
+    for index, raw in enumerate(content.decode("utf-8-sig", errors="replace").splitlines()):
+        line = raw.rstrip()
+        if index == 0 and line == "---":
+            header = True
+            continue
+        if header:
+            header = line not in ("---", "...")
+            continue
+        if not line:
+            continue
+        trimmed = line.lstrip()
+        if line.startswith(("    ", "\t")):
+            if not comment and not fence:
+                yield line, False
+            continue
+        if fence:
+            if trimmed.startswith(fence) and not trimmed.strip(fence[0]):
+                fence = ""
+            continue
+        if not comment and trimmed.startswith(("~~~", "```")):
+            fence = trimmed[: len(trimmed) - len(trimmed.lstrip(trimmed[0]))]
+            continue
+        if comment or "%%" in line or "<!--" in line:
+            if not comment:
+                yield line, False
+            for token in re.finditer(r"<!--|-->|%%", line):
+                if token[0] == comment:
+                    comment = ""
+                elif not comment and token[0] != "-->":
+                    comment = "-->" if token[0] == "<!--" else "%%"
+            continue
+        yield line, True
+
+
+def _task_blocks(content, known, checked_ids, unkeyed):
+    by_block = {}
+    for line, can_own in _task_body_lines(content):
+        body, sep, block = line.rpartition(" ^")
+        label = body if sep else line
+        checkbox = re.match(r"(?:[-+*]|\d{1,9}[.)])[ \t]+\[.\][ \t]+(.+)", label.lstrip(" >\t"))
+        if checkbox:
+            # Users can turn a generated link into a task. A reference, a nested
+            # item or an inline comment can veto migration, never prove ownership.
+            linked = {
+                tid for tid in re.findall(r"#\^(t-[a-f0-9]{16})(?=\||\]\])", checkbox[1])
+                if tid in known
+            }
+            checked_ids.update(linked)
+            if sep and block in known:
+                checked_ids.add(block)
+            elif not linked:
+                caption = normalized(checkbox[1])
+                unkeyed.add(caption)
+                unkeyed.add(caption.partition(" ✅")[0])
+        if can_own and sep and block in known:
+            by_block[block] = (line, bool(checkbox)) if block not in by_block else (None, False)
+    return by_block
+
+
+def _published_task_blocks(receipt, content, wanted, by_block):
+    # Old receipts hash both the original line (including ^tid) and a stripped
+    # copy without the block ID. Only the former can prove a plain publication.
+    hashes = set(receipt.get("line_hashes") or ())
+    digest = fingerprint(content)
+    for tid in wanted:
+        target = receipt["anchors"][tid]
+        line, checkbox = by_block.get(tid, (None, False))
+        usable = bool(line) and target.get("path") == receipt["path"] and target.get("block") == tid
+        plain = False
+        if usable and not checkbox:
+            plain = (
+                line.startswith("- ")
+                and not line.startswith("- [")
+                and (digest == receipt["hash"] or fingerprint(normalized(line).encode()) in hashes)
+            )
+        # A proven plain reservation may be transferred to a new checkbox.
+        # It is never itself a valid link for an inherited or pending task.
+        proof = (digest, normalized(line[2:].rpartition(" ^")[0])) if plain else None
+        yield tid, {**target, "missing": not (usable and checkbox)}, proof
 
 
 class VaultService:
@@ -614,10 +708,14 @@ class VaultService:
         )
         # Invalidate composite receipts containing this origin, without writing to the user vault.
         # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
+        mid_needle = safe_json_instr_needle(mid)
+        ks_instr = JSON_IDENTIFIER_CANDIDATE if mid_needle is not None else ""
+        ks_params = [project_id, *([mid_needle] if mid_needle is not None else []), mid]
         db.execute(
-            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND EXISTS "
+            f"DELETE FROM records WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE} "
+            f"AND json_extract(data,'$.project_id')=?{ks_instr} AND EXISTS "
             "(SELECT 1 FROM json_each(records.data,'$.knowledge_sources') WHERE value=?)",
-            (ART, project_id, mid),
+            ks_params,
         )
         # No reading, changing or deleting the user's vault files here.
 
@@ -1187,7 +1285,7 @@ class VaultService:
             pending = next(
                 (r for r in reversed(same) if r["state"] in ("intent", "blocked")), None
             )
-            edited = False
+            edited = None
             if latest and kind == "knowledge" and "group_id" in note:
                 from live.obsidian_relations import accessible
 
@@ -1198,8 +1296,6 @@ class VaultService:
                         accessible(self, db, p, origin, v)
                 except LiveError:
                     latest = None
-            if latest:
-                edited, _ = self._file_state(v, latest)
             wanted = {
                 taskid(vid, mid, str(fid))
                 for entries in (note.get("sections") or {}).values()
@@ -1209,27 +1305,91 @@ class VaultService:
                 if fid
             }
             anchors = {}
+            plain, plain_pages, old_labels = {}, {}, {}
+            checked_ids, unkeyed, scanned = set(), set(), {}
+            task_pages = {
+                old["id"]: old
+                for old in rows
+                if old["state"] == "written"
+                and old["meeting_id"] == mid
+                and old["kind"] in ("minutes", "personal")
+                and old["kind"] in v["outputs"]
+            }
+            known = {tid for old in task_pages.values() for tid in old.get("anchors", {})}
+            owner_pages = {key for key, page in task_pages.items() if wanted.intersection(page.get("anchors", {}))}
+            sibling_stamps = {}
+
+            def read_task_page(page):
+                nonlocal edited
+                # The sole original owner is rehashed at commit. For siblings,
+                # take a cheap stamp *before* reading to catch concurrent edits.
+                if page["id"] in task_pages and owner_pages != {page["id"]}:
+                    fs = VaultFS(v["root"], v["identity"])
+                    sibling_stamps[page["path"]] = fs.file_stamp(page["path"])
+                changed, raw = self._file_state(v, page)
+                if page is latest:
+                    edited = changed
+                return changed, raw
+
             for old in rows:
-                if old["state"] != "written" or not wanted.intersection(
-                    old.get("anchors", {})
-                ):
+                relevant = wanted.intersection(old.get("anchors", {}))
+                if old["state"] != "written" or not relevant:
                     continue
-                allowed = old["kind"] in v["outputs"] and old["meeting_id"] == mid
                 try:
-                    old_bytes = self._file_state(v, old)[1] if allowed else b""
+                    old_bytes = read_task_page(old)[1] if old["id"] in task_pages else b""
                 except (OSError, LiveError):
                     old_bytes = b""
-                lines = old_bytes.splitlines()
-                for tid, target in old.get("anchors", {}).items():
-                    if tid in wanted:
-                        suffix = b" ^" + tid.encode()
-                        # A checkbox may have been completed in the vault. Its unique block is
-                        # sufficient. Never infer meeting completion or recreate a missing block.
-                        usable = (
-                            sum(1 for line in lines if line.rstrip().endswith(suffix))
-                            == 1
-                        )
-                        anchors[tid] = {**target, "missing": not usable}
+                scanned[old["id"]] = bool(old_bytes)
+                blocks = _task_blocks(old_bytes, known, checked_ids, unkeyed)
+                for tid, target, proof in _published_task_blocks(old, old_bytes, relevant, blocks):
+                    if tid in anchors:
+                        plain.pop(tid, None)
+                        target["missing"] = True
+                    elif proof and old["kind"] in ("minutes", "personal"):
+                        digest, old_labels[tid] = proof
+                        plain[tid] = old["id"]
+                        plain_pages[old["id"]] = (old, digest)
+                    anchors[tid] = target
+            candidates = {}
+            if (
+                plain
+                and kind in ("minutes", "personal")
+                and v.get("template_layout", {}).get("tasks", "checkbox") == "checkbox"
+            ):
+                for row in (note.get("sections") or {}).get("actions") or ():
+                    if (
+                        isinstance(row, dict)
+                        and row.get("id")
+                        and not row.get("task_anchor_fid")
+                        and not row.get("requires_rebind")
+                    ):
+                        tid = taskid(vid, mid, str(row["id"]))
+                        if tid in plain and tid not in (overlay or {}) and tid not in checked_ids:
+                            label = normalized(rendered_text(row.get("text")))
+                            if label and label not in unkeyed and old_labels[tid] not in unkeyed:
+                                candidates[tid] = label
+            if candidates:
+                # Only proven migration candidates require checking sibling pages.
+                # Publication time cannot exclude subsequent edits to an older
+                # revision. Read each authorized page once, parse only edits.
+                for old in task_pages.values():
+                    if old["id"] in scanned:
+                        if not scanned[old["id"]]:
+                            candidates.clear()
+                            break
+                        continue
+                    try:
+                        changed, raw = read_task_page(old)
+                    except (OSError, LiveError):
+                        candidates.clear()
+                        break
+                    if changed:
+                        _task_blocks(raw, known, checked_ids, unkeyed)
+                for tid, label in candidates.items():
+                    if tid not in checked_ids and label not in unkeyed and old_labels[tid] not in unkeyed:
+                        anchors.pop(tid, None)
+            if edited is None:
+                edited = self._file_state(v, latest)[0] if latest else False
             if overlay is not None:
                 anchors.update(overlay)
             rev = latest["rev"] + 1 if latest else 1
@@ -1338,6 +1498,15 @@ class VaultService:
                     default=str,
                 ).encode()
             )
+            # Some old checkbox-layout pages already link to a plain block.
+            # Refresh both the owner and linked outputs once, even at the same revision.
+            if kind in ("minutes", "personal"):
+                migrated = (plain.keys() - anchors.keys()) | {
+                    tid for tid, target in anchors.items() if tid in wanted and target.get("replaces_plain")
+                }
+                missing = [tid for tid, target in anchors.items() if target.get("missing")]
+                if migrated or missing:
+                    semantic = fingerprint(json.dumps([semantic, sorted(migrated), sorted(missing)]).encode())
             if latest and not pending and latest["semantic"] == semantic:
                 seal = opaque(
                     "unchanged", latest["id"], semantic, latest["hash"], edited
@@ -1373,6 +1542,10 @@ class VaultService:
                 only_fact=item,
                 bindings=bindings,
             )
+            transfers = {}
+            for tid in newanchors.keys() & plain.keys():
+                transfers.setdefault(plain[tid], set()).add(tid)
+                newanchors[tid]["replaces_plain"] = True
             data = content.encode()
             seal = opaque(
                 "publish",
@@ -1439,7 +1612,9 @@ class VaultService:
                         other["state"] in ("written", "intent")
                         or other.get("phase") == "publishing"
                     )
-                    and set(other.get("anchors", {})).intersection(newanchors)
+                    and set(other.get("anchors", {})).intersection(newanchors).difference(
+                        transfers.get(other["id"], ())
+                    )
                 ]
                 if conflicting:
                     if automatic and mode == "publish" and any(
@@ -1561,6 +1736,7 @@ class VaultService:
                             or other.get("phase") == "publishing"
                         )
                         for a in other.get("anchors", {})
+                        if a not in transfers.get(other["id"], ())
                     }
                     require(
                         not existing.intersection(r["anchors"]),
@@ -1575,6 +1751,25 @@ class VaultService:
             if r["state"] == "written":
                 return saved(r)
             require(r["phase"] == "publishing", "发布状态需要人工核对", 409)
+            # Relinquish only the proven plain block in the transaction that
+            # verifies the new file. Failed writes retain the original receipt.
+            if transfers:
+                for sibling, stamp in sibling_stamps.items():
+                    try:
+                        require(fs.file_stamp(sibling) == stamp, "相关任务页已变化，请重新预览", 409)
+                    except OSError as exc:
+                        raise LiveError("相关任务页已变化，请重新预览", 409) from exc
+            for old_id, blocks in transfers.items():
+                previous = self.store._get(db, ART, old_id)
+                observed, digest = plain_pages[old_id]
+                require(
+                    previous == observed and fingerprint(self._file_state(v, previous)[1]) == digest,
+                    "原任务页已变化，请核对后重新预览",
+                    409,
+                )
+                for tid in blocks:
+                    del previous["anchors"][tid]
+                self.store._put(db, ART, old_id, previous)
             with fs.folder(path_prefix) as fd:
                 try:
                     destination = os.stat(name, dir_fd=fd, follow_symlinks=False)

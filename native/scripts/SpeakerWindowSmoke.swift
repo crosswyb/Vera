@@ -144,6 +144,24 @@ private extension LiveAudioState {
                      "Cross-boundary rawMasks+peekedTail values incorrect: \(spanRes.summary.windowMasks)")
         spanState.signalStop()
         print("live window cross-boundary rawMasks+peekedTail direct slice PASS")
+
+        // 6. First packet arrived at 10s. A missing prefix cannot be filled by later
+        // masks. Keep the exact 80% boundary usable with only two smoothing steps of lookahead.
+        var peekBudget = 0
+        let lateState = LiveAudioState(lseend: nil, authorizedStartFrame: 0, testPeekMasks: { steps in
+            peekBudget = steps
+            return Array(repeating: UInt16(2), count: min(steps, 9))
+        })
+        lateState.ingest(startFrame: 160_000, samples: [Float](repeating: 0.08, count: 29 * 1_600))
+        lateState.residual16k.removeAll(keepingCapacity: true)
+        lateState.rawMasks = Array(repeating: 1, count: 20) // remaining 9 steps are buffered
+        let missingPrefix = lateState.extractWindowWithStatus(startMS: 9_000, endMS: 12_000)
+        precondition(missingPrefix.samples == nil && !missingPrefix.audioIncomplete && !missingPrefix.masksIncomplete,
+                     "An irrecoverable leading gap must not be retried as a pending mask tail")
+        let boundary = lateState.extractWindowWithStatus(startMS: 9_400, endMS: 12_400)
+        precondition(boundary.samples?.count == 38_400 && !boundary.masksIncomplete && peekBudget == 6,
+                     "80% coverage must succeed with just four missing steps plus two smoothing steps")
+        lateState.signalStop()
     }
 
     func verifyRealModelShortWindowsAndResidualCap() {
@@ -164,6 +182,170 @@ private extension LiveAudioState {
         precondition(capped.residual16k.count <= capped.maxSamples, "residual16k exceeded 45s cap: \(capped.residual16k.count)")
         precondition(capped.maskEpoch == epoch0 &+ 1 && capped.pendingLSEENDReset, "residual16k cap must advance maskEpoch and request LS-EEND reset")
         print("live window real CoreML short-window (2.0s/2.5s/3.0s/6.0s) & residual16k 45s cap PASS")
+    }
+}
+
+private extension ProductionLSEEND {
+    static func verifyPeekBufferedMasksBitExactAndSpeed(modelDir: URL) throws {
+        // Generate deterministic 6.4s 8kHz multi-tone audio split into 3 chunks so we test
+        // peeking at BOTH parity==0 and parity==1, repeated peeks, and post-peek push() continuity!
+        func synth8k(start: Int, count: Int) -> [Float] {
+            (0..<count).map { i in
+                let t = Double(start + i) / 8_000.0
+                let env = 0.5 + 0.5 * sin(2 * .pi * 1.7 * t)
+                let f = ((start + i) / 16_000) % 2 == 0 ? 290.0 : 480.0
+                return Float(0.18 * env * sin(2 * .pi * f * t))
+            }
+        }
+        let c1 = synth8k(start: 0, count: 16_000)       // 2.0s (20 steps -> parity flips evenly)
+        let c2 = synth8k(start: 16_000, count: 8_800)   // 1.1s (11 steps -> flips parity to opposite!)
+        let c3 = synth8k(start: 24_800, count: 16_000)  // 2.0s
+
+        let clean = try ProductionLSEEND(modelDir: modelDir)
+        let peeked = try ProductionLSEEND(modelDir: modelDir)
+        let refAtC1 = try ProductionLSEEND(modelDir: modelDir)
+        let refAtC2 = try ProductionLSEEND(modelDir: modelDir)
+
+        var cleanOut: [UInt16] = []
+        var peekedOut: [UInt16] = []
+
+        cleanOut.append(contentsOf: try clean.push(c1))
+        peekedOut.append(contentsOf: try peeked.push(c1))
+        _ = try refAtC1.push(c1)
+        let expectedTail1 = try refAtC1.finish()
+
+        // Peek multiple depths consecutively (1 twice -> zero-snapshot path, then 2, 5, 12 -> active-bank snapshot)
+        let p1a = peeked.peekBufferedMasks(maxSteps: 1)
+        let p1b = peeked.peekBufferedMasks(maxSteps: 1)
+        let p2 = peeked.peekBufferedMasks(maxSteps: 2)
+        let p5 = peeked.peekBufferedMasks(maxSteps: 5)
+        let p12 = peeked.peekBufferedMasks(maxSteps: 12)
+        precondition(p1a == Array(expectedTail1.prefix(1)) && p1b == p1a, "peek(1) parity mismatch at c1")
+        precondition(p2 == Array(expectedTail1.prefix(2)), "peek(2) parity mismatch at c1")
+        precondition(p5 == Array(expectedTail1.prefix(5)), "peek(5) parity mismatch at c1")
+        precondition(p12 == Array(expectedTail1.prefix(12)), "peek(12) parity mismatch at c1")
+
+        cleanOut.append(contentsOf: try clean.push(c2))
+        peekedOut.append(contentsOf: try peeked.push(c2))
+        _ = try refAtC2.push(c1)
+        _ = try refAtC2.push(c2)
+        let expectedTail2 = try refAtC2.finish()
+
+        // Now test at opposite parity!
+        let q1 = peeked.peekBufferedMasks(maxSteps: 1)
+        let q3 = peeked.peekBufferedMasks(maxSteps: 3)
+        let q1Again = peeked.peekBufferedMasks(maxSteps: 1)
+        precondition(q1 == Array(expectedTail2.prefix(1)) && q1Again == q1, "peek(1) opposite-parity mismatch at c2")
+        precondition(q3 == Array(expectedTail2.prefix(3)), "peek(3) opposite-parity mismatch at c2")
+
+        cleanOut.append(contentsOf: try clean.push(c3))
+        peekedOut.append(contentsOf: try peeked.push(c3))
+        cleanOut.append(contentsOf: try clean.finish())
+        peekedOut.append(contentsOf: try peeked.finish())
+        precondition(cleanOut == peekedOut, "Post-peek push/finish output diverged from clean reference!")
+
+        // Benchmark: peek(1) zero-snapshot vs legacy full 8000-zero push+restore (simulated by peek(12))
+        let iters = 20
+        let t1 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<iters { _ = peeked.peekBufferedMasks(maxSteps: 1) }
+        let peek1MS = Double(DispatchTime.now().uptimeNanoseconds - t1) / 1_000_000.0 / Double(iters)
+        let t12 = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<iters { _ = peeked.peekBufferedMasks(maxSteps: 12) }
+        let peek12MS = Double(DispatchTime.now().uptimeNanoseconds - t12) / 1_000_000.0 / Double(iters)
+        print(String(format: "ProductionLSEEND peekBufferedMasks bit-exact PASS (both parities + post-peek push): peek(1)=%.2fms, peek(12)=%.2fms",
+                     peek1MS, peek12MS))
+    }
+}
+
+private extension Community1Embedder {
+    static func verifyAnalyticalFBankVsRealCoreML(modelDir: URL) throws {
+        // Compare AnalyticalFBank + Embedding.mlmodelc vs CoreML FBank.mlmodelc + Embedding.mlmodelc
+        let embedder = try Community1Embedder(modelDir: modelDir)
+        let requestedCoreML = ProcessInfo.processInfo.environment["VERA_SPEAKER_COREML_FBANK"] == "1"
+        precondition(embedder.usesAnalyticalFBank == !requestedCoreML, "Wrong runtime FBank selection")
+
+        let fLoaded = try SpeakerPinnedCoreML.loadIsolated(
+            modelDir.appendingPathComponent("FBank.mlmodelc", isDirectory: true),
+            files: SpeakerModelManifest.fbankFiles
+        )
+        defer { fLoaded.cleanup() }
+        let fModel = fLoaded.model
+        guard let cAudio = fModel.modelDescription.inputDescriptionsByName["audio"]?.multiArrayConstraint else {
+            fatalError("Missing audio input on FBank.mlmodelc")
+        }
+        let audioArr = try MLMultiArray(shape: cAudio.shape, dataType: cAudio.dataType)
+        let fProvider = try MLDictionaryFeatureProvider(dictionary: ["audio": MLFeatureValue(multiArray: audioArr)])
+
+        func synthSpeechLike(_ count: Int, f0: Double, amp: Float) -> [Float] {
+            (0..<count).map { i in
+                let t = Double(i) / 16_000.0
+                let env = 0.4 + 0.6 * abs(sin(2 * .pi * 3.1 * t))
+                let s = 0.50 * sin(2 * .pi * f0 * t)
+                    + 0.30 * sin(2 * .pi * (f0 * 2.7) * t)
+                    + 0.15 * sin(2 * .pi * (f0 * 5.3) * t)
+                    + 0.05 * sin(2 * .pi * (f0 * 11.1) * t)
+                return Float(env * s) * amp
+            }
+        }
+        let clips: [(String, [Float])] = [
+            ("short_3s_normal", synthSpeechLike(48_000, f0: 165.0, amp: 0.18)),
+            ("exact_10s_bright", synthSpeechLike(160_000, f0: 245.0, amp: 0.22)),
+            ("long_14s_cropped", synthSpeechLike(224_000, f0: 130.0, amp: 0.15)),
+            ("far_field_minus46dbfs", synthSpeechLike(64_000, f0: 195.0, amp: 0.005)),
+        ]
+
+        var scratch = AnalyticalFBank.Scratch()
+        var minCosine = 1.0
+        var coreMLFBankTotalMS = 0.0
+        var analyticalSingleTotalMS = 0.0
+
+        for (label, clip) in clips {
+            // Prepare tiled/cropped audio identically for CoreML FBank.mlmodelc
+            let slice: ArraySlice<Float> = clip.count > 160_000
+                ? clip[(clip.count - 160_000) / 2 ..< (clip.count - 160_000) / 2 + 160_000]
+                : clip[...]
+            let outPtr = audioArr.dataPointer.assumingMemoryBound(to: Float.self)
+            var off = 0
+            slice.withUnsafeBufferPointer { src in
+                while off < 160_000 {
+                    let take = min(slice.count, 160_000 - off)
+                    memcpy(outPtr.advanced(by: off), src.baseAddress!, take * MemoryLayout<Float>.size)
+                    off += take
+                }
+            }
+            let tC0 = DispatchTime.now().uptimeNanoseconds
+            guard let fOut = try fModel.prediction(from: fProvider).featureValue(for: "fbank_features")?.multiArrayValue else {
+                fatalError("FBank.mlmodelc returned nil")
+            }
+            coreMLFBankTotalMS += Double(DispatchTime.now().uptimeNanoseconds - tC0) / 1_000_000.0
+            let refFeatures = MultiArrayFastIO.readFloats(fOut, count: AnalyticalFBank.featureCount)
+
+            let tA0 = DispatchTime.now().uptimeNanoseconds
+            let anaFeatures = AnalyticalFBank.shared.computeFeatures(samples16k: clip[...], scratch: &scratch)
+            analyticalSingleTotalMS += Double(DispatchTime.now().uptimeNanoseconds - tA0) / 1_000_000.0
+
+            let refEmb = try embedder.extract(precomputedFBank: refFeatures)
+            let anaEmb = try embedder.extract(precomputedFBank: anaFeatures)
+            let actual = try embedder.extract(samples16k: clip[...])
+            let selected = requestedCoreML ? refEmb : anaEmb
+            precondition(cosineSimilarity(actual, selected) >= 0.99999,
+                         "Runtime FBank disagrees with selected path on \(label)")
+            let cos = cosineSimilarity(refEmb, anaEmb)
+            minCosine = min(minCosine, cos)
+            precondition(cos >= 0.99999, "AnalyticalFBank vs FBank.mlmodelc embedding cosine too low on \(label): \(cos)")
+        }
+
+        print("FBank runtime path PASS: \(requestedCoreML ? "CoreML" : "Analytical"), \(clips.count) clips")
+
+        // Benchmark 32 segments: CoreML FBank vs Analytical single-core vs Analytical parallel
+        let benchSlices = (0..<32).map { clips[$0 % clips.count].1[...] }
+        let tPar0 = DispatchTime.now().uptimeNanoseconds
+        _ = AnalyticalFBank.shared.computeFeaturesBatchParallel(benchSlices)
+        let parPerSegMS = Double(DispatchTime.now().uptimeNanoseconds - tPar0) / 1_000_000.0 / 32.0
+        let corePerSegMS = coreMLFBankTotalMS / Double(clips.count)
+        let anaPerSegMS = analyticalSingleTotalMS / Double(clips.count)
+        print(String(format: "AnalyticalFBank vs real FBank.mlmodelc+Embedding.mlmodelc PASS: min_cosine=%.6f (>=0.99999), CoreML=%.2fms/seg, Analytical1C=%.2fms/seg (%.1fx), AnalyticalParallel=%.2fms/seg (%.1fx)",
+                     minCosine, corePerSegMS, anaPerSegMS, corePerSegMS / max(0.01, anaPerSegMS), parPerSegMS, corePerSegMS / max(0.01, parPerSegMS)))
     }
 }
 
@@ -494,7 +676,59 @@ private struct SpeakerWindowSmoke {
             ],
             "unexpected boundary-clamped islands: \(String(describing: clamped))"
         )
+        let edge = planPass1Islands(
+            segments: [(59_925, Int.max), (8_000, 8_100), (7_925, 8_125), (7_925, 8_125), (-1, 100)],
+            totalDurationMS: 60_001
+        )
+        precondition(edge == [Pass1Island(startStep: 64, endStep: 92), Pass1Island(startStep: 584, endStep: 601)],
+                     "overlapping, unsorted and duplicate segments must retain the last partial step")
+        precondition(planPass1Islands(segments: [(1_500, 3_500)], totalDurationMS: 10_000) == nil,
+                     "exactly 45% coverage must stay on full stream")
         print("Pass-1 sparse island planner (dense guard, 6s merge / 4s fallback preservation, boundary clamping) PASS")
+    }
+
+    static func verifySparsePass1Evidence() {
+        let raw = [UInt16](repeating: 1, count: 20) + [3, 3, 1, 0]
+        let last = Pass1Island(startStep: 577, endStep: 600)
+        let fileEnd: Int64 = 600 * 1_600
+        let expected = ProductionLSEEND.medianSmooth(raw).prefix(23)
+        let tail = checkedPass1Masks(raw, island: last, decodedSamples: 23 * 1_600, fileEnd16k: fileEnd)
+        precondition(tail == expected && tail?.last == 1, "smooth the flush context before trimming the last mask")
+        for start in [576, 577] {
+            let window = Pass1Island(startStep: start, endStep: start + 23)
+            precondition(checkedPass1Masks(raw, island: window, decodedSamples: 0, fileEnd16k: fileEnd) == nil,
+                         "EOF and penultimate islands must not conceal missing audio")
+            precondition(checkedPass1Masks(raw, island: window, decodedSamples: 22 * 1_600, fileEnd16k: fileEnd) == nil,
+                         "a lost 100 ms step must force full-stream retry")
+        }
+        let partialEnd = fileEnd - 1_280
+        precondition(checkedPass1Masks(raw, island: last, decodedSamples: 22 * 1_600 + 320, fileEnd16k: partialEnd) == expected,
+                     "a real 20 ms final step must count as covered")
+        precondition(checkedPass1Masks(Array(raw.prefix(22)), island: last, decodedSamples: 23 * 1_600, fileEnd16k: fileEnd) == nil,
+                     "a missing mask cannot be treated as silence")
+
+        let masks = [UInt16](repeating: 0, count: 30)
+        let rms = [Float](repeating: 0.0003, count: 6) + [Float](repeating: 0, count: 18) + [Float](repeating: 0.003, count: 6)
+        let full = pass1AmbientByStep(smoothed: masks, stepRMS: rms, islands: nil)
+        let sparse = pass1AmbientByStep(smoothed: masks, stepRMS: rms,
+                                       islands: [Pass1Island(startStep: 0, endStep: 6), Pass1Island(startStep: 24, endStep: 30)])
+        precondition(full[24] != nil && sparse[5] == full[5] && sparse[24] == nil && sparse[28] == nil,
+                     "a skipped gap must not transfer old room noise to a fresh island")
+        precondition(abs((sparse[29] ?? 0) - Double(rms[24])) < 1e-10,
+                     "only prior quiet frames in this island establish the new floor")
+
+        // [75, 1600) starts partway through a global 100 ms step. The last 400 ms are overlapping speech.
+        let timeline = [UInt16](repeating: 1, count: 12) + [UInt16](repeating: 3, count: 4)
+        let summary = inspectOverlapAndSlot(smoothedMasks: timeline, startMS: 75, endMS: 1_600)
+        let pcm = [Float](repeating: 0.2, count: 18_000) + [Float](repeating: -0.2, count: 6_400)
+        let selected = compactDominantSpeech(samples16k: pcm[...], summary: summary, ambientNoiseRMS: nil,
+                                             firstStepOffsetSamples: 75 * 16)
+        precondition(selected.samples.count == 18_000 && selected.samples.allSatisfy { $0 > 0 } &&
+                     selected.voicedMS == 1_125 && !selected.enrollEligible,
+                     "step alignment must exclude all overlapping PCM, including the 75 ms at the boundary")
+        let beyond = inspectOverlapAndSlot(smoothedMasks: timeline, startMS: 1_500, endMS: Int.max)
+        precondition(beyond.windowMasks == [3], "unexpected timestamps must not allocate masks beyond the file")
+        print("sparse EOF, smoothing context, ambient reset and non-aligned overlap boundaries PASS")
     }
 
     static func verifyOfflineClustererN5000BLASEquivalence() {
@@ -615,6 +849,14 @@ private struct SpeakerWindowSmoke {
         precondition(prodSets == refSets, "N=5000 flat Float32 vDSP_mmul micro-cluster partition diverged from exact Double reference!")
         precondition(microAssigned[3] == microAssigned[0], "0.7800001 must merge with e0 at 0.78 micro-cluster threshold")
         precondition(microAssigned[4] != microAssigned[0], "0.7799999 must NOT merge with e0 at 0.78 micro-cluster threshold")
+        // Both centroids score 0.8 against [1,0]. The legacy >= comparison selects the later one.
+        let tied: [OfflineSpeakerClusterer.InputItem] = (0..<1_501).map { i in
+            let vector: [Float] = i == 2 ? [1, 0] : [0.8, i.isMultiple(of: 2) ? 0.6 : -0.6]
+            return .init(origIndex: i, embedding: vector, voicedMS: 3_000)
+        }
+        let tiedGroups = microOnlyClusterer.cluster(tied)
+        precondition(tiedGroups.count == tied.count && tiedGroups[2] == tiedGroups[1] && tiedGroups[2] != tiedGroups[0],
+                     "a true tie above the 0.78 threshold must keep the original later-wins ordering")
         print(String(format: "offline N=5000 flat Float32 vDSP_mmul + Double boundary 100%% exact partition parity PASS (refMicro=%.1fms, prodTotal=%.1fms)", refMicroMS, prodTotalMS))
     }
 
@@ -623,6 +865,7 @@ private struct SpeakerWindowSmoke {
         LiveAudioState.verifyLockDecoupledPeekAndFlush()
         verifyOfflineClustererParityAndSpeed()
         verifyPass1SparseIslandPlanner()
+        verifySparsePass1Evidence()
         verifyOfflineClustererN5000BLASEquivalence()
         guard CommandLine.arguments.count > 1 else { return }
         let models = URL(fileURLWithPath: CommandLine.arguments[1])
@@ -630,5 +873,7 @@ private struct SpeakerWindowSmoke {
         state.verifyCoveragePrecedesOverlap()
         let realState = try LiveAudioState(lseend: ProductionLSEEND(modelDir: models))
         realState.verifyRealModelShortWindowsAndResidualCap()
+        try ProductionLSEEND.verifyPeekBufferedMasksBitExactAndSpeed(modelDir: models)
+        try Community1Embedder.verifyAnalyticalFBankVsRealCoreML(modelDir: models)
     }
 }

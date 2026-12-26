@@ -4,13 +4,18 @@ private struct SpeakerCoordinatorSmoke {
     static func main() async throws {
         let root = URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
         let port = Int(CommandLine.arguments[2])!
+        let supportsBackendWake = !CommandLine.arguments.contains("--legacy-backend")
         let revokedLog = root.appendingPathComponent("revoked.jsonl")
         let revokedLock = NSLock()
         let coordinator = SpeakerLocalCoordinator(
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
             useLoginKeychainUnlock: false,
-            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "LIVE_READY_DELAY", "UTILITY_MODE", "UTILITY_CRASH_ON_REQ"],
+            supportsBackendWake: supportsBackendWake,
+            extraWorkerEnvironmentKeys: [
+                "FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "GROUP_QUERY_MODE",
+                "LIVE_READY_DELAY", "UTILITY_MODE", "UTILITY_CRASH_ON_REQ",
+            ],
             onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
                 let obj: [String: Any] = [
@@ -35,6 +40,9 @@ private struct SpeakerCoordinatorSmoke {
             }
         )
         signal(SIGPIPE, SIG_IGN)
+        await coordinator.verifyLoopbackProxyDisabled()
+        await coordinator.verifyIdleBackoff(supportsBackendWake: supportsBackendWake)
+        await coordinator.verifyTieredIdleBackoffPolicy()
         if CommandLine.arguments.contains("--live") {
             try await coordinator.exerciseLive()
             return
@@ -51,8 +59,20 @@ private struct SpeakerCoordinatorSmoke {
             try await coordinator.exerciseR4ParallelAttachAndCancel(root: root)
             return
         }
+        if CommandLine.arguments.contains("--r4-stale-idle") {
+            await coordinator.verifyCancelledIdleCallback()
+            return
+        }
         let loop = Task { await coordinator.serve() }
+        let wakeFlag = root.appendingPathComponent("wake")
         while !FileManager.default.fileExists(atPath: root.appendingPathComponent("finish").path) {
+            if FileManager.default.fileExists(atPath: wakeFlag.path) {
+                try? FileManager.default.removeItem(at: wakeFlag)
+                await coordinator.wake()
+                if CommandLine.arguments.contains("--r4-poll-race") {
+                    try Data().write(to: root.appendingPathComponent("wake-ack"))
+                }
+            }
             try await Task.sleep(for: .milliseconds(30))
         }
         loop.cancel()
@@ -67,6 +87,74 @@ private extension SpeakerTemplateStore {
 }
 
 private extension SpeakerLocalCoordinator {
+    func verifyIdleBackoff(supportsBackendWake: Bool) {
+        let cap = supportsBackendWake ? 60_000 : 30_000
+        precondition(pollIntervalMS == 800)
+        for attempt in 1...10 {
+            updatePollInterval(hasActiveWork: false, featureEnabled: false)
+            precondition(pollIntervalMS == min(800 << attempt, cap))
+        }
+        updatePollInterval(hasActiveWork: false, featureEnabled: true)
+        precondition(pollIntervalMS == 10_000)
+        updatePollInterval(hasActiveWork: true, featureEnabled: false)
+        precondition(pollIntervalMS == 800)
+        for attempt in 1...10 {
+            updatePollInterval(hasActiveWork: false, featureEnabled: true)
+            precondition(pollIntervalMS == min(800 << attempt, 10_000))
+        }
+        updatePollInterval(hasActiveWork: true, featureEnabled: true)
+        precondition(pollIntervalMS == 800)
+    }
+
+    func verifyLoopbackProxyDisabled() {
+        let child = Self.makeWorkerEnvironment(extraKeys: [], hostEnvironment: [
+            "VERA_SPEAKER_COREML_CACHE_DIR": "/fixture/models",
+            "VERA_SPEAKER_EPHEMERAL_SCRATCH": "1",
+            "SECRET_API_KEY_LEAK_PROBE": "fixture",
+        ])
+        precondition(child["VERA_SPEAKER_COREML_CACHE_DIR"] == "/fixture/models"
+                     && child["VERA_SPEAKER_EPHEMERAL_SCRATCH"] == "1"
+                     && child["SECRET_API_KEY_LEAK_PROBE"] == nil)
+        let proxyDict = session.configuration.connectionProxyDictionary
+        precondition(proxyDict != nil && proxyDict!.isEmpty,
+                     "SpeakerLocalCoordinator URLSession must explicitly disable system proxies via connectionProxyDictionary = [:], got \(String(describing: proxyDict))")
+        precondition(Self.maxDisabledIdlePollIntervalMS == 60_000 && Self.maxIdlePollIntervalMS == 60_000,
+                     "Expected disabled idle backoff cap == 60,000ms (75x idle reduction), got \(Self.maxDisabledIdlePollIntervalMS)")
+        precondition(Self.maxEnabledIdlePollIntervalMS == 10_000,
+                     "Expected enabled idle backoff cap == 10,000ms (12.5x idle reduction), got \(Self.maxEnabledIdlePollIntervalMS)")
+    }
+
+    func verifyTieredIdleBackoffPolicy() {
+        var disabledSeq: [Int] = []
+        var cur = Self.activePollIntervalMS
+        for _ in 0..<8 {
+            cur = Self.nextIdlePollIntervalMS(currentMS: cur, featureEnabled: false)
+            disabledSeq.append(cur)
+        }
+        precondition(disabledSeq == [1_600, 3_200, 6_400, 12_800, 25_600, 51_200, 60_000, 60_000],
+                     "Unexpected disabled idle backoff sequence: \(disabledSeq)")
+
+        var enabledSeq: [Int] = []
+        cur = Self.activePollIntervalMS
+        for _ in 0..<6 {
+            cur = Self.nextIdlePollIntervalMS(currentMS: cur, featureEnabled: true)
+            enabledSeq.append(cur)
+        }
+        precondition(enabledSeq == [1_600, 3_200, 6_400, 10_000, 10_000, 10_000],
+                     "Unexpected enabled idle backoff sequence: \(enabledSeq)")
+
+        // Transitioning from disabled 60s backoff to feature_enabled=true must clamp immediately to 10s.
+        let clamped = Self.nextIdlePollIntervalMS(currentMS: Self.maxDisabledIdlePollIntervalMS, featureEnabled: true)
+        precondition(clamped == Self.maxEnabledIdlePollIntervalMS,
+                     "Expected 60s -> enabled clamp to 10,000ms, got \(clamped)")
+
+        // Calling wake() must reset pollIntervalMS back to activePollIntervalMS (800ms).
+        pollIntervalMS = Self.maxEnabledIdlePollIntervalMS
+        wake()
+        precondition(pollIntervalMS == Self.activePollIntervalMS,
+                     "Expected wake() to reset pollIntervalMS to \(Self.activePollIntervalMS), got \(pollIntervalMS)")
+        wakePending = false
+    }
     func exerciseLive() async throws {
         func send(_ name: String, _ revision: Int, start: Int = 0, generation: Int? = nil) {
             classifyLiveSegment(meetingID: "m", epoch: "e", sessionID: "ls_1_0123456789ab", source: .microphone,
@@ -274,8 +362,21 @@ private extension SpeakerLocalCoordinator {
             try await Task.sleep(for: .milliseconds(30))
         }
         loop.cancel()
-        await shutdown()
+        shutdown()
         await loop.value
+    }
+
+    func verifyCancelledIdleCallback() async {
+        let pipe = Pipe()
+        let replacement = UtilityWorkerSession(process: Process(), stdinHandle: pipe.fileHandleForWriting,
+                                               stdoutHandle: pipe.fileHandleForReading)
+        utilityWorker = replacement
+        // Model the old sleep completing just before the actor cancels it for a new request.
+        let expired = Task { self.reapUtilityWorkerIfIdle() }
+        expired.cancel()
+        await expired.value
+        precondition(utilityWorker === replacement, "Cancelled idle callback discarded the replacement worker")
+        utilityWorker = nil
     }
 
     func exerciseR4ParallelAttachAndCancel(root: URL) async throws {
@@ -293,6 +394,13 @@ private extension SpeakerLocalCoordinator {
                      "Expected 2 ordered live targets, got \(targets)")
         precondition(elapsed < .milliseconds(650),
                      "Dual-track attachLiveSession took \(elapsed) (>= 650ms -> not running in parallel!)")
+        // The helper has not acknowledged yet. A duplicate attach must not orphan the first pair.
+        let duplicate = await attachLiveSession(
+            meetingID: "m", epoch: "e_par", sessionID: parallelSID,
+            sources: [.microphone, .system], helperPID: getpid()
+        )
+        precondition(duplicate.isEmpty && targets.allSatisfy { liveWorkers[$0.source]?.process.processIdentifier == $0.workerPID },
+                     "Duplicate attach replaced a live worker before acknowledgement")
         stopLiveSession(sessionID: parallelSID)
         precondition(liveWorkers.isEmpty && startingWorkers.isEmpty)
 
@@ -322,7 +430,7 @@ private extension SpeakerLocalCoordinator {
         let cancelledTargets = await attachTask.value
         precondition(cancelledTargets.isEmpty && liveWorkers.isEmpty && startingWorkers.isEmpty,
                      "Cancelled attachLiveSession must return [] and leave zero live/starting workers")
-        await shutdown()
+        shutdown()
         print("R4 parallel attachLiveSession (\(elapsed)) + mid-flight cancel zero-orphan PASS")
     }
 }

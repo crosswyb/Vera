@@ -1214,7 +1214,7 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
         self.assertTrue(del_res["deleted"])
         t_after_del = current_token()
         self.assertNotEqual(t_before_del, t_after_del)
-        with wb.store.read_transaction() as db:
+        with wb.store.read_transaction(fenced=True) as db:
             self.assertTrue(wb.store.local_material_maintenance_pending(db))
 
         # Close store cleanly to mimic app restart startup window, then run maintain_reference_index_at_startup().
@@ -1365,12 +1365,20 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
         }
         other_guarded_with_whitelist = {
             ("live/meeting_archive.py", "MeetingArchive.meeting_file"),
+            ("live/meeting_archive.py", "MeetingArchive.check_summary_work"),
+            ("live/meeting_storage.py", "MeetingStorage.storage"),
         }
         other_wrapper_whitelist = {
             ("live/meeting_ask_evidence.py", "MeetingAskEvidence._read"),
         }
-        sensitive_symbols = {"check_current", "original_hints", "make_projection"}
-        sensitive_prefixes = ("wb_minutes_", "wb_obsidian_")
+        sensitive_symbols = {
+            "check_current",
+            "original_hints",
+            "make_projection",
+            "local_material_maintenance_pending",
+            "transcript_digest",
+        }
+        sensitive_prefixes = ("wb_minutes_", "wb_obsidian_", "wb_local_material", "wb_local_passage")
 
         def audit_sources(sources: dict[str, str], *, check_whitelist_used: bool = True):
             violations = []
@@ -1553,6 +1561,23 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                         select_fenced_vals.append(kws[0].value)
         self.assertEqual([False, True], select_fenced_vals)
 
+        # 2b) Verify MeetingStorage.storage unconditionally passes fenced=True.
+        storage_tree = ast.parse(repo_sources["live/meeting_storage.py"], filename="live/meeting_storage.py")
+        storage_fenced_vals = []
+        for node in ast.walk(storage_tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "storage":
+                for sub in ast.walk(node):
+                    if (
+                        isinstance(sub, ast.Call)
+                        and isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "read_transaction"
+                    ):
+                        kws = [kw.value for kw in sub.keywords if kw.arg == "fenced"]
+                        self.assertEqual(1, len(kws), f"storage read_transaction at L{sub.lineno} must pass fenced=True")
+                        self.assertIsInstance(kws[0], ast.Constant)
+                        storage_fenced_vals.append(kws[0].value)
+        self.assertEqual([True], storage_fenced_vals)
+
         # 3) Negative self-tests: confirm the AST gate catches every kind of missing fence.
         bad_cases = {
             "live/minutes_new_leak.py": "def f(store):\n    with store.read_transaction() as db:\n        pass\n",
@@ -1566,6 +1591,21 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                 "def f(store):\n"
                 "    with store.read_transaction() as db:\n"
                 "        db.execute(\"SELECT 1 FROM records WHERE kind='wb_obsidian_grant'\")\n"
+            ),
+            "live/other_local_material_leak.py": (
+                "def f(store):\n"
+                "    with store.read_transaction() as db:\n"
+                "        db.execute('SELECT 1 FROM wb_local_material')\n"
+            ),
+            "live/other_local_material_maint_leak.py": (
+                "def f(store):\n"
+                "    with store.read_transaction() as db:\n"
+                "        return store.local_material_maintenance_pending(db)\n"
+            ),
+            "live/other_local_passage_leak.py": (
+                "def f(store):\n"
+                "    with store.read_transaction() as db:\n"
+                "        db.execute('SELECT 1 FROM wb_local_passage_meta')\n"
             ),
             "live/other_symbol_leak.py": (
                 "def f(store, wb, m):\n"
@@ -1617,22 +1657,37 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                 (pid, mid, owner["id"], "n-authz", 1, encode({"text": "合成手记"})),
             )
             wb.store._put(db, "wb_obsidian_grant", "vault-authz", {"id": "vault-authz", "project_id": pid, "enabled": True})
+            db.execute(
+                "INSERT INTO wb_local_material(doc_id,meeting_id,file_name,chunk_count,created_at,extraction_note) "
+                "VALUES(?,?,?,?,?,?)",
+                ("doc-authz", mid, "syn-authz.txt", 1, 1000.0, ""),
+            )
+            db.execute(
+                "INSERT INTO wb_local_passage(meeting_id,doc_id,chunk_id,ordinal,locator_label,text) "
+                "VALUES(?,?,?,?,?,?)",
+                (mid, "doc-authz", "c-0000", 0, "第1段", "合成参考资料段落"),
+            )
 
         authorizer_violations = []
         sql_violations = []
         unfenced_tx_count = 0
+        fenced_tx_count = 0
         orig_rt = wb.store.read_transaction
-        sql_forbidden_re = re.compile(r"wb_minutes_|wb_obsidian_", re.IGNORECASE)
+        sql_forbidden_re = re.compile(
+            r"wb_minutes_|wb_obsidian_|wb_local_material|wb_local_passage", re.IGNORECASE
+        )
 
         @contextmanager
         def guarded_read_transaction(*, fenced=False):
-            nonlocal unfenced_tx_count
+            nonlocal unfenced_tx_count, fenced_tx_count
             with orig_rt(fenced=fenced) as db:
                 if not fenced:
                     unfenced_tx_count += 1
 
                     def authorizer(action, arg1, arg2, dbname, source):
-                        if arg1 and (arg1.startswith("wb_minutes_") or arg1.startswith("wb_obsidian_")):
+                        if arg1 and arg1.startswith(
+                            ("wb_minutes_", "wb_obsidian_", "wb_local_material", "wb_local_passage")
+                        ):
                             authorizer_violations.append((action, arg1, arg2))
                             return sqlite3.SQLITE_DENY
                         return sqlite3.SQLITE_OK
@@ -1649,6 +1704,7 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                         db.set_authorizer(None)
                         db.set_trace_callback(None)
                 else:
+                    fenced_tx_count += 1
                     yield db
 
         with patch.object(wb.store, "read_transaction", side_effect=guarded_read_transaction):
@@ -1676,22 +1732,40 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
             r_tr = client.get(f"/live/v2/meetings/{mid}/files/transcript", headers=h)
             self.assertEqual(200, r_tr.status_code, r_tr.data)
 
+            # 5b) storage() touches wb_local_material_maintenance so it MUST enter fenced=True.
+            fenced_before_storage = fenced_tx_count
+            storage_info = wb.storage(owner)
+            self.assertIn("attachment_index_maintenance_pending", storage_info)
+            self.assertEqual(fenced_before_storage + 1, fenced_tx_count)
+
             self.assertGreaterEqual(unfenced_tx_count, 5)
             self.assertEqual([], authorizer_violations)
             self.assertEqual([], sql_violations)
 
-            # 6) Negative proof: any unfenced SELECT against wb_minutes_* is IMMEDIATELY denied by SQLite authorizer!
+            # 6) Negative proof: any unfenced SELECT against wb_minutes_* or wb_local_material*/wb_local_passage*
+            # is IMMEDIATELY denied by SQLite authorizer!
             with wb.store.read_transaction() as db:
                 with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
                     db.execute("SELECT run FROM wb_minutes_head").fetchall()
                 with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
                     db.execute("SELECT token FROM wb_minutes_witness").fetchall()
+                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                    db.execute("SELECT doc_id FROM wb_local_material").fetchall()
+                with self.assertRaisesRegex(sqlite3.DatabaseError, r"prohibited|not authorized"):
+                    db.execute("SELECT generation FROM wb_local_material_maintenance").fetchall()
+                with self.assertRaisesRegex(
+                    sqlite3.DatabaseError, r"prohibited|not authorized|vtable constructor failed"
+                ):
+                    db.execute("SELECT doc_id FROM wb_local_passage").fetchall()
                 # Unfenced query touching wb_obsidian_* data in records is caught immediately by SQL trace guard.
                 db.execute("SELECT id FROM records WHERE kind='wb_obsidian_grant'").fetchall()
 
-            self.assertGreaterEqual(len(authorizer_violations), 2)
+            self.assertGreaterEqual(len(authorizer_violations), 5)
             self.assertTrue(any(tbl == "wb_minutes_head" for _, tbl, _ in authorizer_violations))
             self.assertTrue(any(tbl == "wb_minutes_witness" for _, tbl, _ in authorizer_violations))
+            self.assertTrue(any(tbl == "wb_local_material" for _, tbl, _ in authorizer_violations))
+            self.assertTrue(any(tbl == "wb_local_material_maintenance" for _, tbl, _ in authorizer_violations))
+            self.assertTrue(any(tbl.startswith("wb_local_passage") for _, tbl, _ in authorizer_violations))
             self.assertTrue(any("wb_obsidian_grant" in s for s in sql_violations))
 
             # 7) Pooled connection cleanup proof: fenced=True reads still succeed cleanly after unfenced exits.

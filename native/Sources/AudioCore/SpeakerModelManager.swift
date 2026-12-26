@@ -355,15 +355,9 @@ public enum SpeakerPinnedCoreML {
         guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else {
             throw Rejection.unapproved
         }
-        if (st.st_mode & 0o077) != 0 {
-            guard chmod(root.path, 0o700) == 0,
-                  lstat(root.path, &st) == 0,
-                  (st.st_mode & S_IFMT) == S_IFDIR,
-                  st.st_uid == uid,
-                  (st.st_mode & 0o077) == 0 else {
-                throw Rejection.unapproved
-            }
-        }
+        // The configured directory can predate the app. Never change the
+        // permissions of a user-supplied or shared directory.
+        guard st.st_mode & 0o777 == 0o700 else { throw Rejection.unapproved }
         guard let cReal = Darwin.realpath(root.path, nil) else {
             throw Rejection.unavailable
         }
@@ -371,13 +365,66 @@ public enum SpeakerPinnedCoreML {
         return URL(fileURLWithPath: String(cString: cReal), isDirectory: true)
     }
 
-    private static func removeEntrySafely(_ url: URL) {
+    private static func openSlotLock(_ slot: URL) throws -> Int32 {
+        let path = slot.deletingLastPathComponent().appendingPathComponent(".lock-\(slot.lastPathComponent)")
+        let fd = open(path.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw errno == ELOOP ? Rejection.unapproved : Rejection.unavailable
+        }
         var st = stat()
-        guard lstat(url.path, &st) == 0 else { return }
-        if (st.st_mode & S_IFMT) == S_IFLNK || (st.st_mode & S_IFMT) == S_IFREG {
-            _ = Darwin.unlink(url.path)
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG,
+              st.st_uid == geteuid(), st.st_nlink == 1, st.st_mode & 0o077 == 0 else {
+            close(fd)
+            throw Rejection.unapproved
+        }
+        return fd
+    }
+
+    // Caller holds the slot's exclusive lock. Slots live under configurable
+    // roots, so only remove manifest paths and empty directories. Keep the
+    // lock inode stable for concurrent processes, including after uninstall.
+    private static func clearManagedSlot(
+        _ slot: URL, bundleName: String, files: [String: (Int64, String)]
+    ) throws {
+        var st = stat()
+        guard lstat(slot.path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw Rejection.unavailable
+        }
+        if st.st_mode & S_IFMT == S_IFLNK {
+            guard unlink(slot.path) == 0 else { throw Rejection.unavailable }
+            return
+        }
+        guard st.st_mode & S_IFMT == S_IFDIR, st.st_uid == geteuid() else { throw Rejection.unapproved }
+        let bundle = slot.appendingPathComponent(bundleName, isDirectory: true)
+        if lstat(bundle.path, &st) == 0, st.st_mode & S_IFMT == S_IFLNK {
+            guard unlink(bundle.path) == 0 else { throw Rejection.unavailable }
         } else {
-            try? FileManager.default.removeItem(at: url)
+            try VeraWorkspaceIsolation.removeManagedModelArtifacts(
+                in: bundle, managedRelativePaths: Set(files.keys),
+                removableSubdirectoriesDesc: ["analytics", "weights"]
+            )
+        }
+        _ = Darwin.rmdir(slot.path)
+    }
+
+    static func removeRuntimeCopies(in root: URL) throws {
+        var st = stat()
+        guard lstat(root.path, &st) == 0 else {
+            if errno == ENOENT { return }
+            throw Rejection.unavailable
+        }
+        let cache = try ensureOwnedPrivateCacheRoot(root)
+        for (name, files) in [
+            ("ls_eend_dih3_step.mlmodelc", SpeakerModelManifest.lseendFiles),
+            ("FBank.mlmodelc", SpeakerModelManifest.fbankFiles),
+            ("Embedding.mlmodelc", SpeakerModelManifest.embeddingFiles),
+        ] {
+            let slot = deterministicSlotDirectory(forBundleNamed: name, files: files, cacheRoot: cache)
+            let fd = try openSlotLock(slot)
+            defer { close(fd) }
+            try acquireFlock(fd, operation: LOCK_EX)
+            try clearManagedSlot(slot, bundleName: name, files: files)
         }
     }
 
@@ -542,24 +589,8 @@ public enum SpeakerPinnedCoreML {
         let bundleName = sourceBundle.lastPathComponent
         let slotDir = deterministicSlotDirectory(forBundleNamed: bundleName, files: allowed, cacheRoot: canonicalRoot)
         let destBundle = slotDir.appendingPathComponent(bundleName, isDirectory: true)
-        let lockURL = canonicalRoot.appendingPathComponent(".lock-\(slotDir.lastPathComponent)")
-
-        let lockFD = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
-        guard lockFD >= 0 else {
-            throw (errno == ELOOP) ? Rejection.unapproved : Rejection.unavailable
-        }
-        defer {
-            _ = flock(lockFD, LOCK_UN)
-            close(lockFD)
-        }
-        var lockSt = stat()
-        guard fstat(lockFD, &lockSt) == 0,
-              (lockSt.st_mode & S_IFMT) == S_IFREG,
-              lockSt.st_uid == geteuid(),
-              lockSt.st_nlink == 1 else {
-            throw Rejection.unapproved
-        }
-        _ = fchmod(lockFD, 0o600)
+        let lockFD = try openSlotLock(slotDir)
+        defer { close(lockFD) }
 
         let config = MLModelConfiguration()
         config.computeUnits = computeUnits
@@ -602,11 +633,21 @@ public enum SpeakerPinnedCoreML {
         // Single-pass full SHA-256 verification on staged copy before atomic publish.
         try verifyBundle(stagedBundle, files: allowed, strictPrivateMode: true)
 
-        removeEntrySafely(slotDir)
-        guard Darwin.rename(stagingPath, slotDir.path) == 0 else {
-            throw Rejection.unavailable
+        try clearManagedSlot(slotDir, bundleName: bundleName, files: allowed)
+        var remaining = stat()
+        if lstat(slotDir.path, &remaining) == 0 {
+            // An unrelated file kept the directory alive. Publish only the
+            // verified bundle, or use ephemeral storage if that path is taken.
+            guard remaining.st_mode & S_IFMT == S_IFDIR, remaining.st_uid == geteuid(),
+                  remaining.st_mode & 0o777 == 0o700,
+                  lstat(destBundle.path, &remaining) != 0, errno == ENOENT else {
+                return try loadEphemeralScratch(sourceBundle, files: allowed, computeUnits: computeUnits)
+            }
+            guard Darwin.rename(stagedBundle.path, destBundle.path) == 0 else { throw Rejection.unavailable }
+        } else {
+            guard errno == ENOENT, Darwin.rename(stagingPath, slotDir.path) == 0 else { throw Rejection.unavailable }
+            promoted = true
         }
-        promoted = true
 
         // Downgrade to shared lock while CoreML opens the verified deterministic bundle.
         try acquireFlock(lockFD, operation: LOCK_SH)
@@ -633,6 +674,7 @@ public actor SpeakerModelManager {
     public let totalBytes: Int64
     public let mirrors: [SpeakerDownloadMirror]
     private let cacheRootsOverride: [URL]?
+    private let runtimeCacheRoot: URL?
 
     private var activeTask: Task<Void, Error>?
     private var activeOperationID: UUID?
@@ -647,7 +689,8 @@ public actor SpeakerModelManager {
         storageDirectory: URL? = nil,
         files: [SpeakerModelFileSpec] = SpeakerModelManifest.files,
         mirrors: [SpeakerDownloadMirror] = SpeakerDownloadMirror.defaultMirrors,
-        cacheRootsOverride: [URL]? = nil
+        cacheRootsOverride: [URL]? = nil,
+        runtimeCacheRoot: URL? = nil
     ) {
         if let storageDirectory {
             self.storageDirectory = storageDirectory
@@ -661,6 +704,8 @@ public actor SpeakerModelManager {
         self.totalBytes = files.reduce(0) { $0 + $1.bytes }
         self.mirrors = mirrors
         self.cacheRootsOverride = cacheRootsOverride
+        // Managers created for an alternate store must not touch the default cache.
+        self.runtimeCacheRoot = runtimeCacheRoot ?? (storageDirectory == nil ? SpeakerPinnedCoreML.deterministicCacheRoot() : nil)
     }
 
     public static var isAppleSilicon: Bool {
@@ -795,6 +840,9 @@ public actor SpeakerModelManager {
                 managedRelativePaths: managed,
                 removableSubdirectoriesDesc: removableSubdirsDesc
             )
+            if let runtimeCacheRoot {
+                try SpeakerPinnedCoreML.removeRuntimeCopies(in: runtimeCacheRoot)
+            }
         } catch {
             throw SpeakerModelError.fileSystemFailure(detail: error.localizedDescription)
         }

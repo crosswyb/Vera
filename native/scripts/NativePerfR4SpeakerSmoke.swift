@@ -3,6 +3,7 @@ import CoreML
 import CryptoKit
 import Darwin
 import Foundation
+import Synchronization
 
 // CLT-runnable smoke verifying 50WH R4 SpeakerPinnedCoreML deterministic 0700 verified cache:
 // - Manifest digest determinism & cache root isolation rules (VERA_SPEAKER_EPHEMERAL_SCRATCH, STATE_DIR, COREML_CACHE_DIR)
@@ -18,7 +19,7 @@ struct NativePerfR4SpeakerSmoke {
         }
     }
 
-    static func main() throws {
+    static func main() async throws {
         // 1. Digest determinism + cache root routing
         let d1 = SpeakerPinnedCoreML.manifestDigest(bundleName: "Embedding.mlmodelc", files: SpeakerModelManifest.embeddingFiles)
         let d2 = SpeakerPinnedCoreML.manifestDigest(bundleName: "Embedding.mlmodelc", files: SpeakerModelManifest.embeddingFiles)
@@ -81,9 +82,33 @@ struct NativePerfR4SpeakerSmoke {
         }
         try require(symlinkRejected, "symlinked weight file must be rejected")
 
+        // Managed uninstall must work without model weights or a user store.
+        let runtime = root.appendingPathComponent("runtime", isDirectory: true)
+        let slot = SpeakerPinnedCoreML.deterministicSlotDirectory(
+            forBundleNamed: "Embedding.mlmodelc", files: SpeakerModelManifest.embeddingFiles, cacheRoot: runtime
+        )
+        let copy = slot.appendingPathComponent("Embedding.mlmodelc/weights", isDirectory: true)
+        try fm.createDirectory(at: copy, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let cached = copy.appendingPathComponent("weight.bin")
+        let neighbor = copy.appendingPathComponent("notes.txt")
+        try Data([1]).write(to: cached)
+        try Data([2]).write(to: neighbor)
+        let isolated = SpeakerModelManager(
+            storageDirectory: root.appendingPathComponent("models"), runtimeCacheRoot: runtime
+        )
+        _ = try await isolated.removeModels()
+        _ = try await isolated.removeModels()
+        try require(!fm.fileExists(atPath: cached.path), "model removal left runtime weights")
+        try require(try Data(contentsOf: neighbor) == Data([2]), "model removal discarded an unrelated file")
+        print("Managed speaker cache removal PASS (idempotent, unrelated file intact)")
+
+        try testModelCache(root: root)
+    }
+
+    private static func testModelCache(root: URL) throws {
+        let fm = FileManager.default
         // 3. Real CoreML deterministic cache verification when local SpeakerModels-v1 is installed
-        let realModelsDir = fm.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/ZSJH/Models/SpeakerModels-v1", isDirectory: true)
+        let realModelsDir = VeraWorkspaceIsolation.resolveSpeakerModelsDirectory().url
         let embSource = realModelsDir.appendingPathComponent("Embedding.mlmodelc", isDirectory: true)
         if SpeakerModelManager.isAppleSilicon && fm.fileExists(atPath: embSource.path) {
             let cacheRoot = root.appendingPathComponent("real-cache", isDirectory: true)
@@ -102,6 +127,8 @@ struct NativePerfR4SpeakerSmoke {
             var slotSt = stat()
             try require(lstat(slotDir.path, &slotSt) == 0 && (slotSt.st_mode & 0o077) == 0, "slot must be 0700")
 
+            let sibling = slotDir.appendingPathComponent("keep.txt")
+            try Data([42]).write(to: sibling)
             // Tamper 1 byte -> self-heal
             let metaURL = slotDir.appendingPathComponent("Embedding.mlmodelc/metadata.json")
             var metaBytes = try Data(contentsOf: metaURL)
@@ -117,6 +144,20 @@ struct NativePerfR4SpeakerSmoke {
                 files: SpeakerModelManifest.embeddingFiles, strictPrivateMode: true
             )
 
+            try require(try Data(contentsOf: sibling) == Data([42]), "repair removed an unrelated file")
+            let shared = root.appendingPathComponent("shared", isDirectory: true)
+            try fm.createDirectory(at: shared, withIntermediateDirectories: false)
+            try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: shared.path)
+            do {
+                let bad = try SpeakerPinnedCoreML.loadIsolated(
+                    embSource, files: SpeakerModelManifest.embeddingFiles, cacheRootOverride: shared
+                )
+                bad.cleanup()
+                try require(false, "permissive cache root accepted")
+            } catch SpeakerPinnedCoreML.Rejection.unapproved {}
+            var original = stat()
+            try require(lstat(shared.path, &original) == 0 && original.st_mode & 0o777 == 0o755,
+                        "loading changed permissions on a pre-existing directory")
             // Symlinked cacheRoot must fail closed
             let symRoot = root.appendingPathComponent("sym-cache-root", isDirectory: true)
             try fm.createSymbolicLink(at: symRoot, withDestinationURL: realCacheRoot)
@@ -135,8 +176,7 @@ struct NativePerfR4SpeakerSmoke {
             // 6-way concurrent flock rebuild
             let concRoot = root.appendingPathComponent("conc-cache", isDirectory: true)
             let grp = DispatchGroup()
-            let errLock = NSLock()
-            var errs: [Error] = []
+            let failures = Mutex<[String]>([])
             for _ in 0..<6 {
                 grp.enter()
                 DispatchQueue.global(qos: .userInitiated).async {
@@ -148,13 +188,12 @@ struct NativePerfR4SpeakerSmoke {
                         )
                         l.cleanup()
                     } catch {
-                        errLock.lock()
-                        errs.append(error)
-                        errLock.unlock()
+                        failures.withLock { $0.append(String(describing: error)) }
                     }
                 }
             }
             grp.wait()
+            let errs = failures.withLock { $0 }
             try require(errs.isEmpty, "concurrent flock rebuild failed: \(errs)")
             let entries = try fm.contentsOfDirectory(atPath: concRoot.path)
             try require(!entries.contains(where: { $0.hasPrefix(".staging-") }), "leaked .staging-* dir: \(entries)")

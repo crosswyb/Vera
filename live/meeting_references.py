@@ -104,13 +104,66 @@ def _is_passage_meta_dirty(db):
     return row is None or row[0] != 0
 
 
+def _standard_passage_content(db):
+    return [r[1] for r in db.execute("PRAGMA table_info(wb_local_passage_content)")] == [
+        "id", "c0", "c1", "c2", "c3", "c4", "c5"
+    ]
+
+
+_PASSAGE_CHECK_TRIGGERS = {
+    f"check_{table}_{op}": (table, op)
+    for table in ("wb_local_passage_content", "wb_local_passage_meta")
+    for op in ("insert", "delete", "update")
+}
+
+
+def _passage_schema_cookie(db):
+    # Column replacement via DDL does not fire row triggers. Ignore only creation
+    # of SQLite's own planner statistics tables by the first ANALYZE.
+    schema = db.execute("PRAGMA main.schema_version").fetchone()[0]
+    stats = db.execute(
+        "SELECT COUNT(*) FROM main.sqlite_master WHERE type='table' AND name GLOB 'sqlite_stat[1-4]'"
+    ).fetchone()[0]
+    return schema - stats
+
+
+def _remember_passage_check(db):
+    # Keep the proof in the verifying writer's TEMP database. Its changes roll
+    # back with savepoints and never add triggers to an older client's schema.
+    if not hasattr(db, "idle_writer_confirms") or not db.in_transaction or not _standard_passage_content(db):
+        return
+    if not db.execute("SELECT 1 FROM wb_local_passage_meta LIMIT 1").fetchone():
+        return
+    try:
+        db.execute("CREATE TEMP TABLE IF NOT EXISTS wb_passage_check(version INTEGER, temp_cookie INTEGER, main_cookie INTEGER)")
+        db.execute("DELETE FROM temp.wb_passage_check")
+        for name, (table, op) in _PASSAGE_CHECK_TRIGGERS.items():
+            db.execute(f"DROP TRIGGER IF EXISTS temp.{name}")
+            db.execute(f"""CREATE TEMP TRIGGER {name} AFTER {op} ON main.{table}
+                           BEGIN DELETE FROM wb_passage_check; END""")
+        db.execute("INSERT INTO temp.wb_passage_check VALUES (?,?,?)", (
+            db.execute("PRAGMA main.data_version").fetchone()[0],
+            db.execute("PRAGMA temp.schema_version").fetchone()[0],
+            _passage_schema_cookie(db),
+        ))
+    except sqlite3.OperationalError:
+        # Defensive SQLite forbids even temporary triggers on FTS shadow tables.
+        # No receipt means the ordinary exact check remains in effect.
+        return
+
+
+def _writer_passages_unchanged(writer):
+    row = writer.execute("SELECT version, temp_cookie, main_cookie FROM temp.wb_passage_check").fetchone()
+    return (row is not None and row[0] == writer.execute("PRAGMA main.data_version").fetchone()[0]
+            and row[1] == writer.execute("PRAGMA temp.schema_version").fetchone()[0]
+            and row[2] == _passage_schema_cookie(writer))
+
+
 def _passage_meta_stats_match(db, meeting_id=None):
     # Compare identities as well as counts: row IDs can be reused or swapped.
     # The standard content-backed FTS5 layout allows one ordered B-tree walk
     # without a virtual-table round trip per row. Fall back on other layouts.
-    if [r[1] for r in db.execute("PRAGMA table_info(wb_local_passage_content)")] == [
-        "id", "c0", "c1", "c2", "c3", "c4", "c5"
-    ]:
+    if _standard_passage_content(db):
         passages = """(SELECT id AS rowid,c0 AS meeting_id,c1 AS doc_id,c2 AS chunk_id,
                        c3 AS ordinal,c4 AS locator_label,c5 AS text FROM wb_local_passage_content)"""
     else:
@@ -167,6 +220,8 @@ def _passage_meta_synced(db, *, meeting_id=None):
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_local_passage'"
     ).fetchone() is None:
         return True
+    if meeting_id is None and hasattr(db, "idle_writer_confirms") and db.idle_writer_confirms(_writer_passages_unchanged):
+        return True
     return _passage_meta_stats_match(db, meeting_id)
 
 
@@ -203,6 +258,9 @@ def _ensure_passage_meta(db):
                FROM wb_local_passage"""
         )
         db.execute("UPDATE wb_local_passage_meta_dirty SET dirty=0 WHERE id=1")
+        if not _passage_meta_stats_match(db):
+            return
+    _remember_passage_check(db)
 
 
 def remove_materials(db, mid, doc_id=None):

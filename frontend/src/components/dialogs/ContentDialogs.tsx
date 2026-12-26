@@ -1,5 +1,5 @@
 import { detectionStatus } from '../../lib/detectionStatus'
-import React, { useEffect, useState, type ReactNode } from 'react'
+import React, { useEffect, useMemo, useState, type ReactNode } from 'react'
 import {
   Activity,
   AudioLines,
@@ -240,17 +240,42 @@ const SECTION_LABELS: Record<string, string> = {
   topics: '讨论要点', decisions: '明确决定', actions: '后续行动', open_questions: '未决问题',
 }
 
-function RevisionDiff({ before, after }: { before: string; after: string }) {
-  return computeTextDiff(before, after).map((tok, idx) => {
-    if (tok.type === 'del') {
-      return <del key={idx} className="bg-[var(--diff-del-bg)] text-[var(--danger)] px-0.5 rounded line-through">{tok.text}</del>
-    }
-    if (tok.type === 'add') {
-      return <ins key={idx} className="bg-[var(--diff-add-bg)] text-[var(--success)] px-0.5 rounded no-underline font-medium">{tok.text}</ins>
-    }
-    return <span key={idx}>{tok.text}</span>
-  })
-}
+const RevisionDiff = React.memo(function RevisionDiff({
+  before,
+  after,
+}: {
+  before: string
+  after: string
+}) {
+  const tokens = useMemo(() => computeTextDiff(before, after), [before, after])
+  return (
+    <>
+      {tokens.map((tok, idx) => {
+        if (tok.type === 'del') {
+          return (
+            <del
+              key={idx}
+              className="bg-[var(--diff-del-bg)] text-[var(--danger)] px-0.5 rounded line-through"
+            >
+              {tok.text}
+            </del>
+          )
+        }
+        if (tok.type === 'add') {
+          return (
+            <ins
+              key={idx}
+              className="bg-[var(--diff-add-bg)] text-[var(--success)] px-0.5 rounded no-underline font-medium"
+            >
+              {tok.text}
+            </ins>
+          )
+        }
+        return <span key={idx}>{tok.text}</span>
+      })}
+    </>
+  )
+})
 
 
 export function ActivityDialog(props: React.ComponentProps<typeof ActivityDialogInner>) {

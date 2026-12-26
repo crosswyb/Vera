@@ -7,12 +7,14 @@ import os
 import re
 import resource
 import secrets
+import select
 import shutil
 import signal
 import socketserver
 import sqlite3
 import stat
 import sys
+import threading
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -353,6 +355,21 @@ def _minutes_authority_config(database):
     }
 
 
+_speaker_wake_lock = threading.Lock()
+
+
+def _wake_speaker_local():
+    # After ready, only these atomic wake lines use the private desktop pipe.
+    # Serialize the writable check with the write. If the reader has fallen
+    # behind, its pending wakes already tell it to fetch the whole queue.
+    with _speaker_wake_lock:
+        fd = sys.stdout.fileno()
+        poller = select.poll()
+        poller.register(fd, select.POLLOUT)
+        if poller.poll(0):
+            os.write(fd, b'{"type":"speaker_local_wake"}\n')
+
+
 def _main():
     _raise_nofile_limit()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -479,9 +496,12 @@ def _main():
                  "speech_token": speech_token}
         if speaker_local_token:
             ready["speaker_local_token"] = speaker_local_token
+            ready["speaker_local_wake"] = True
         if local_cleanup:
             ready["speaker_cleanup_token"] = local_cleanup["WORKBENCH_SPEAKER_CLEANUP_TOKEN"]
         print(json.dumps(ready), flush=True)
+        if speaker_local_token:
+            wb.speaker_local.on_work_available = _wake_speaker_local
     else:
         print(f"Workbench: http://127.0.0.1:{server.server_port}/workbench", flush=True)
         print("成员访问码保存在私有 credentials.json；不会输出到日志。", flush=True)
@@ -493,6 +513,8 @@ def _main():
     except KeyboardInterrupt:
         pass
     finally:
+        if speaker_local_token:
+            wb.speaker_local.on_work_available = None
         if runtime is not None:
             feishu_worker.close()
             runtime.close()

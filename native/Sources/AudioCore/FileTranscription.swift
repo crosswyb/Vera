@@ -146,6 +146,10 @@ public struct AudioFileInfo: Sendable {
 
 @MainActor
 public final class FileTranscription {
+    internal static let timeRangeResumeMinStartMS = 5_000
+    internal static let timeRangeResumePrerollMS = 1_000
+    typealias DecoderOpener = (AVURLAsset, AVAudioFormat?, CMTimeRange?) async throws -> FileAudioDecoder
+
     /// Awaiting delivery gives durable consumers backpressure, including during
     /// finalization. A completed import means every transcript was acknowledged.
     public var onEvent: ((AudioEvent) async throws -> Void)?
@@ -154,26 +158,40 @@ public final class FileTranscription {
     private var qwenTask: Task<QwenTranscribeResponse, Error>?
     private let qwenClient: QwenASRClient
     private let qwenInstalledOverride: Bool?
+    private let decoderOpener: DecoderOpener
     private var running = false
     private var cancelled = false
     private var cloudTransport: CloudFileRecognition.Transport?
     private var cloudRetryDelay: (@Sendable (Int) -> Duration)?
+    internal private(set) var lastResumeUsedTimeRange = false
+    internal private(set) var lastResumeFellBackToFullDecode = false
+
+    private static func defaultDecoderOpener(_ asset: AVURLAsset, _ format: AVAudioFormat?, _ range: CMTimeRange?) async throws -> FileAudioDecoder {
+        try await FileAudioDecoder.open(asset, format: format, range: range)
+    }
+
     public init() {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
+        self.decoderOpener = Self.defaultDecoderOpener
     }
 
     init(cloudTransport: @escaping CloudFileRecognition.Transport,
-         cloudRetryDelay: (@Sendable (Int) -> Duration)? = nil) {
+         cloudRetryDelay: (@Sendable (Int) -> Duration)? = nil,
+         decoderOpener: DecoderOpener? = nil) {
         self.qwenClient = .shared
         self.qwenInstalledOverride = nil
+        self.decoderOpener = decoderOpener ?? Self.defaultDecoderOpener
         self.cloudTransport = cloudTransport
         self.cloudRetryDelay = cloudRetryDelay
     }
 
-    init(qwenClient: QwenASRClient, qwenInstalledOverride: Bool? = nil) {
+    init(qwenClient: QwenASRClient,
+         qwenInstalledOverride: Bool? = nil,
+         decoderOpener: DecoderOpener? = nil) {
         self.qwenClient = qwenClient
         self.qwenInstalledOverride = qwenInstalledOverride
+        self.decoderOpener = decoderOpener ?? Self.defaultDecoderOpener
     }
 
     public func cancel() async {
@@ -317,6 +335,80 @@ public final class FileTranscription {
         }
     }
 
+    private struct ResumeDecoderAttempt {
+        let decoder: FileAudioDecoder
+        let firstBuffer: AVAudioPCMBuffer?
+        let prefixFramesToSkip: Int
+        let usedTimeRange: Bool
+    }
+
+    internal static func validatedResumeSeekFrame(
+        firstPTSSeconds: Double?,
+        prerollStartMS: Int,
+        requestedStartMS: Int
+    ) -> Int? {
+        guard let firstPTSSeconds, firstPTSSeconds.isFinite else { return nil }
+        let ptsMS = firstPTSSeconds * 1000.0
+        guard ptsMS >= Double(prerollStartMS) - 500.0, ptsMS <= Double(requestedStartMS) else {
+            return nil
+        }
+        return Int((firstPTSSeconds * Double(SpeechPCM.rate)).rounded())
+    }
+
+    /// Opens a decoder for resuming at `requestedStartMS`. When `requestedStartMS >= 5_000`,
+    /// seeks with a 1,000 ms preroll to warm AAC/MP3 MDCT overlap and the resampler; if opening
+    /// or validating the first buffer fails, fall back before committing any audio.
+    private func openResumeDecoder(asset: AVURLAsset, requestedStartMS: Int, startFrame: Int) async throws -> ResumeDecoderAttempt {
+        lastResumeUsedTimeRange = false
+        lastResumeFellBackToFullDecode = false
+        if requestedStartMS >= Self.timeRangeResumeMinStartMS {
+            let prerollStartMS = max(0, requestedStartMS - Self.timeRangeResumePrerollMS)
+            let range = CMTimeRange(
+                start: CMTime(value: Int64(prerollStartMS), timescale: 1000),
+                duration: .positiveInfinity
+            )
+            do {
+                let ranged = try await decoderOpener(asset, nil, range)
+                do {
+                    // A usable buffer does not prove a seek succeeded. An ignored
+                    // range can otherwise publish several misaligned chunks before
+                    // the total duration check at EOF detects the discrepancy.
+                    guard let first = try ranged.nextBuffer(),
+                          let seekFrame = Self.validatedResumeSeekFrame(
+                              firstPTSSeconds: ranged.firstPresentationTimeSeconds,
+                              prerollStartMS: prerollStartMS,
+                              requestedStartMS: requestedStartMS
+                          ) else {
+                        throw CloudSpeechError.invalidAudio
+                    }
+                    lastResumeUsedTimeRange = true
+                    return ResumeDecoderAttempt(
+                        decoder: ranged,
+                        firstBuffer: first,
+                        prefixFramesToSkip: max(0, startFrame - seekFrame),
+                        usedTimeRange: true
+                    )
+                } catch {
+                    ranged.cancel()
+                    throw error
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
+                lastResumeFellBackToFullDecode = true
+            }
+        }
+        let full = try await decoderOpener(asset, nil, nil)
+        return ResumeDecoderAttempt(
+            decoder: full,
+            firstBuffer: nil,
+            prefixFramesToSkip: startFrame,
+            usedTimeRange: false
+        )
+    }
+
     private func runCloud(url: URL, info: AudioFileInfo, meetingID: String, epoch: String,
                           config: SpeechSessionConfig, lease: SpeechLease, startMS: Int, revision: Int,
                           initialSequence: Int) async throws {
@@ -330,22 +422,16 @@ public final class FileTranscription {
         }
         cloud = worker
         defer { worker.close(); cloud = nil }
-        let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url))
-        defer { decoder.cancel() }
-        let pcm = SpeechPCM()
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let requestedStartMS = max(0, min(startMS, info.durationMS))
         let startFrame = Int((Double(requestedStartMS) * Double(SpeechPCM.rate) / 1000).rounded())
         let durationFrames = Int((Double(info.durationMS) * Double(SpeechPCM.rate) / 1000).rounded())
         // Concurrent inline WAV uploads can consume most of the request
         // deadline on slow links. Keep a single upload in flight.
         let parallelRequests = 1
-        var chunker = CloudAudioChunker(minimumSeconds: config.provider == "dashscope" ? 60 : 20,
-                                       maximumSeconds: config.provider == "dashscope" ? 90 : 60,
-                                       expectedFrames: config.provider == "dashscope" ? durationFrames - startFrame : nil)
         var sequence = max(0, initialSequence)
         var pending: [(task: Task<String, Error>, frames: Int, endFrame: Int, last: Bool)] = []
         defer { for chunk in pending { chunk.task.cancel() } }
-        var remainingPrefixFrames = startFrame
         var publishedMS = requestedStartMS
         func event(_ type: String) -> AudioEvent {
             sequence += 1
@@ -390,11 +476,13 @@ public final class FileTranscription {
             if end < info.durationMS { try await publishProgress(end) }
             pending.removeFirst()
         }
+        var submittedAnyChunk = false
         func submit(_ samples: [Int16], through endFrame: Int, last: Bool = false) async throws {
             try Task.checkCancellation()
             try lease.check()
             guard !cancelled else { throw CancellationError() }
             guard Self.milliseconds(startFrame + endFrame) <= info.durationMS + 250 else { throw CloudSpeechError.invalidAudio }
+            submittedAnyChunk = true
             let task = Task { @MainActor in
                 // No audio upload is needed for chunks of digital silence.
                 samples.allSatisfy { $0 == 0 } ? "" : try await worker.transcribe(samples)
@@ -404,24 +492,38 @@ public final class FileTranscription {
             // the oldest acknowledgement preserves a contiguous resume point.
             if pending.count >= parallelRequests { try await publishFirst() }
         }
-        func feed(_ samples: [Int16]) async throws {
-            var input = samples
-            if remainingPrefixFrames > 0 {
-                if input.count <= remainingPrefixFrames {
-                    remainingPrefixFrames -= input.count
-                    return
+        func runDecodePass(attempt: ResumeDecoderAttempt) async throws -> (lastChunk: [Int16]?, sentFrames: Int) {
+            let decoder = attempt.decoder
+            defer { decoder.cancel() }
+            let pcm = SpeechPCM()
+            var chunker = CloudAudioChunker(minimumSeconds: config.provider == "dashscope" ? 60 : 20,
+                                            maximumSeconds: config.provider == "dashscope" ? 90 : 60,
+                                            expectedFrames: config.provider == "dashscope" ? durationFrames - startFrame : nil)
+            var remainingPrefixFrames = attempt.prefixFramesToSkip
+            func feed(_ samples: [Int16]) async throws {
+                var input = samples
+                if remainingPrefixFrames > 0 {
+                    if input.count <= remainingPrefixFrames {
+                        remainingPrefixFrames -= input.count
+                        return
+                    }
+                    input = Array(input.dropFirst(remainingPrefixFrames))
+                    remainingPrefixFrames = 0
                 }
-                input = Array(input.dropFirst(remainingPrefixFrames))
-                remainingPrefixFrames = 0
-            }
-            var offset = 0
-            while offset < input.count {
-                if let chunk = chunker.next(input, from: &offset) {
-                    try await submit(chunk, through: chunker.sentFrames)
+                var offset = 0
+                while offset < input.count {
+                    if let chunk = chunker.next(input, from: &offset) {
+                        try await submit(chunk, through: chunker.sentFrames)
+                    }
                 }
             }
-        }
-        try await withTaskCancellationHandler {
+            if let firstBuffer = attempt.firstBuffer {
+                try Task.checkCancellation()
+                try lease.check()
+                guard !cancelled else { throw CancellationError() }
+                try await feed(pcm.samples(firstBuffer))
+                await Task.yield()
+            }
             while let buffer = try decoder.nextBuffer() {
                 try Task.checkCancellation()
                 try lease.check()
@@ -438,7 +540,37 @@ public final class FileTranscription {
             guard decodedMS > 0, abs(info.durationMS - decodedMS) <= 250 else {
                 throw CloudSpeechError.invalidAudio
             }
-            if let lastChunk { try await submit(lastChunk, through: chunker.sentFrames, last: true) }
+            return (lastChunk, chunker.sentFrames)
+        }
+        try await withTaskCancellationHandler {
+            let initialAttempt = try await openResumeDecoder(asset: asset, requestedStartMS: requestedStartMS, startFrame: startFrame)
+            let passResult: (lastChunk: [Int16]?, sentFrames: Int)
+            if initialAttempt.usedTimeRange {
+                do {
+                    passResult = try await runDecodePass(attempt: initialAttempt)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if submittedAnyChunk || cancelled || Task.isCancelled {
+                        throw error
+                    }
+                    try lease.check()
+                    lastResumeUsedTimeRange = false
+                    lastResumeFellBackToFullDecode = true
+                    let fallback = try await decoderOpener(asset, nil, nil)
+                    passResult = try await runDecodePass(attempt: ResumeDecoderAttempt(
+                        decoder: fallback,
+                        firstBuffer: nil,
+                        prefixFramesToSkip: startFrame,
+                        usedTimeRange: false
+                    ))
+                }
+            } else {
+                passResult = try await runDecodePass(attempt: initialAttempt)
+            }
+            if let lastChunk = passResult.lastChunk {
+                try await submit(lastChunk, through: passResult.sentFrames, last: true)
+            }
             while !pending.isEmpty { try await publishFirst() }
             try Task.checkCancellation()
             try lease.check()
@@ -510,16 +642,13 @@ public final class FileTranscription {
             return
         }
 
-        let decoder = try await FileAudioDecoder.open(AVURLAsset(url: url))
-        defer { decoder.cancel() }
-        let pcm = SpeechPCM()
+        let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
         let requestedStartMS = max(0, min(startMS, info.durationMS))
         let startFrame = Int((Double(requestedStartMS) * Double(SpeechPCM.rate) / 1000).rounded())
         let durationFrames = Int((Double(info.durationMS) * Double(SpeechPCM.rate) / 1000).rounded())
         let expectedFrames = max(0, durationFrames - startFrame)
-        var chunker = LocalQuietValleyChunker(minSeconds: 22, maxSeconds: 30)
-        var remainingPrefixFrames = startFrame
         var publishedMS = requestedStartMS
+        var emittedAnyChunk = false
 
         func publishProgress(_ offset: Int) async throws {
             var progress = event("import.progress")
@@ -535,6 +664,7 @@ public final class FileTranscription {
             guard Self.milliseconds(absoluteEndFrame) <= info.durationMS + 250 else {
                 throw CloudSpeechError.invalidAudio
             }
+            emittedAnyChunk = true
             let start = min(info.durationMS, Self.milliseconds(absoluteEndFrame - samples.count))
             let end = isLast ? info.durationMS : min(info.durationMS, Self.milliseconds(absoluteEndFrame))
             let isSilent = samples.allSatisfy { abs(Int($0)) < 24 }
@@ -574,39 +704,80 @@ public final class FileTranscription {
             }
         }
 
-        func feed(_ incoming: [Int16]) async throws {
-            var input = incoming
-            if remainingPrefixFrames > 0 {
-                if input.count <= remainingPrefixFrames {
-                    remainingPrefixFrames -= input.count
-                    return
+        func runQwenDecodePass(attempt: ResumeDecoderAttempt) async throws -> (tailChunks: [[Int16]], sentFrames: Int) {
+            let decoder = attempt.decoder
+            defer { decoder.cancel() }
+            let pcm = SpeechPCM()
+            var chunker = LocalQuietValleyChunker(minSeconds: 22, maxSeconds: 30)
+            var remainingPrefixFrames = attempt.prefixFramesToSkip
+
+            func feed(_ incoming: [Int16]) async throws {
+                var input = incoming
+                if remainingPrefixFrames > 0 {
+                    if input.count <= remainingPrefixFrames {
+                        remainingPrefixFrames -= input.count
+                        return
+                    }
+                    input = Array(input.dropFirst(remainingPrefixFrames))
+                    remainingPrefixFrames = 0
                 }
-                input = Array(input.dropFirst(remainingPrefixFrames))
-                remainingPrefixFrames = 0
+                chunker.append(input)
+                while let chunk = chunker.popChunkIfReady(expectedTotalFrames: expectedFrames) {
+                    try await processChunk(chunk, endFrame: chunker.sentFrames, isLast: false)
+                }
             }
-            chunker.append(input)
-            while let chunk = chunker.popChunkIfReady(expectedTotalFrames: expectedFrames) {
-                try await processChunk(chunk, endFrame: chunker.sentFrames, isLast: false)
+
+            if let firstBuffer = attempt.firstBuffer {
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
+                try await feed(pcm.samples(firstBuffer))
+                await Task.yield()
             }
+            while let buffer = try decoder.nextBuffer() {
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
+                try await feed(pcm.samples(buffer))
+                await Task.yield()
+            }
+            try await feed(pcm.drain())
+            guard remainingPrefixFrames == 0 else { throw CloudSpeechError.invalidAudio }
+            let tailChunks = chunker.finish()
+            let decodedMS = Self.milliseconds(startFrame + chunker.sentFrames)
+            guard decodedMS > 0, abs(info.durationMS - decodedMS) <= 250 else {
+                throw CloudSpeechError.invalidAudio
+            }
+            return (tailChunks, chunker.sentFrames)
         }
 
-        while let buffer = try decoder.nextBuffer() {
-            try Task.checkCancellation()
-            guard !cancelled else { throw CancellationError() }
-            try await feed(pcm.samples(buffer))
-            await Task.yield()
+        let initialAttempt = try await openResumeDecoder(asset: asset, requestedStartMS: requestedStartMS, startFrame: startFrame)
+        let qwenPass: (tailChunks: [[Int16]], sentFrames: Int)
+        if initialAttempt.usedTimeRange {
+            do {
+                qwenPass = try await runQwenDecodePass(attempt: initialAttempt)
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if emittedAnyChunk || cancelled || Task.isCancelled {
+                    throw error
+                }
+                lastResumeUsedTimeRange = false
+                lastResumeFellBackToFullDecode = true
+                let fallback = try await decoderOpener(asset, nil, nil)
+                qwenPass = try await runQwenDecodePass(attempt: ResumeDecoderAttempt(
+                    decoder: fallback,
+                    firstBuffer: nil,
+                    prefixFramesToSkip: startFrame,
+                    usedTimeRange: false
+                ))
+            }
+        } else {
+            qwenPass = try await runQwenDecodePass(attempt: initialAttempt)
         }
-        try await feed(pcm.drain())
-        guard remainingPrefixFrames == 0 else { throw CloudSpeechError.invalidAudio }
-        let tailChunks = chunker.finish()
-        let decodedMS = Self.milliseconds(startFrame + chunker.sentFrames)
-        guard decodedMS > 0, abs(info.durationMS - decodedMS) <= 250 else {
-            throw CloudSpeechError.invalidAudio
-        }
-        for (idx, chunk) in tailChunks.enumerated() {
-            let isLast = idx == tailChunks.count - 1
-            let remainingAfter = tailChunks.dropFirst(idx + 1).reduce(0) { $0 + $1.count }
-            let chunkEndFrame = chunker.sentFrames - remainingAfter
+
+        for (idx, chunk) in qwenPass.tailChunks.enumerated() {
+            let isLast = idx == qwenPass.tailChunks.count - 1
+            let remainingAfter = qwenPass.tailChunks.dropFirst(idx + 1).reduce(0) { $0 + $1.count }
+            let chunkEndFrame = qwenPass.sentFrames - remainingAfter
             try await processChunk(chunk, endFrame: chunkEndFrame, isLast: isLast)
         }
         try Task.checkCancellation()

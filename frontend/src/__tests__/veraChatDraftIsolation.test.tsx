@@ -33,10 +33,10 @@ function fixture() {
     }
     throw new Error('意外的测试请求')
   })
-  const chat = (initialSessionId: string | null = 'A') => (
+  const chat = (initialSessionId: string | null = 'A', meetingIds = ['A', 'B', 'C']) => (
     <VeraChatView
       api={api as never}
-      meetings={['A', 'B', 'C'].map(id => ({ id, title: '会议' + id, state: 'active' as const }))}
+      meetings={meetingIds.map(id => ({ id, title: '会议' + id, state: 'active' as const }))}
       initialSessionId={initialSessionId}
       onNotify={vi.fn()}
       onOpenSettingsAI={vi.fn()}
@@ -51,6 +51,11 @@ function fixture() {
 const input = () => screen.getByLabelText('向 Vera 提问')
 const edit = (value: string) => fireEvent.change(input(), { target: { value } })
 const send = () => fireEvent.click(screen.getByRole('button', { name: '发送' }))
+const chooseScope = (name: string) => {
+  fireEvent.click(document.getElementById('ask-scope-button')!)
+  fireEvent.click(screen.getByRole('button', { name }))
+}
+const startNew = () => act(async () => { fireEvent.click(screen.getByRole('button', { name: '新建' })) })
 const open = async (id: string) => {
   await act(async () => { fireEvent.click(screen.getByRole('button', { name: '会话' + id })) })
   expect(input()).toBeEnabled()
@@ -181,4 +186,241 @@ it('does not resurrect drafts after deletion or unmount, even on cold re-entry',
   render(chat())
   await screen.findByText('范围：会议A')
   expect(input()).toHaveValue('')
+})
+
+it('follows the latest explicit scope across reloads, including an explicit all with a single citation', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({
+    session_id: 'A', meeting_id: null, turns: [
+      { turn_id: 't1', status: 'answered', meeting_id: 'C', scope_explicit: true },
+      { turn_id: 't2', status: 'answered', meeting_id: 'B', scope_explicit: true },
+    ],
+  }).mockResolvedValueOnce({
+    session_id: 'B', meeting_id: 'B', turns: [
+      { turn_id: 't3', status: 'answered', meeting_id: null, scope_explicit: true,
+        source_meeting_id: 'C', citations: [{ meeting_id: 'C', title: '会议C' }] },
+    ],
+  })
+  render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  expect(screen.getByText('范围：会议B')).toBeVisible()
+  edit('追问同一场')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenLastCalledWith({ session_id: 'A', scope_meeting_id: 'B', question: '追问同一场' })
+  await open('B')
+  expect(screen.getByText('范围：全部会议与已授权记忆')).toBeVisible()
+  edit('跨场比较')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenLastCalledWith({ session_id: 'B', scope_meeting_id: null, question: '跨场比较' })
+})
+
+it('restores a draft together with its local scope, even when the history origin is different', async () => {
+  const { chat, ask } = fixture()
+  render(chat())
+  await screen.findByText('范围：会议A')
+  chooseScope('会议C')
+  edit('单场预算')
+  await open('B')
+  chooseScope('全部会议')
+  edit('全部会议的预算')
+  await open('A')
+  expect(input()).toHaveValue('单场预算')
+  expect(screen.getByText('范围：会议C')).toBeVisible()
+  await act(async () => { send() })
+  expect(ask).toHaveBeenLastCalledWith({ session_id: 'A', scope_meeting_id: 'C', question: '单场预算' })
+  await open('B')
+  expect(input()).toHaveValue('全部会议的预算')
+  expect(screen.getByText('范围：全部会议与已授权记忆')).toBeVisible()
+})
+
+it('keeps unsent empty-session drafts reachable without moving them to another new session or sending text', async () => {
+  const { chat, create, load, ask } = fixture()
+  create.mockResolvedValueOnce({ session_id: 'fresh1' }).mockResolvedValueOnce({ session_id: 'fresh2' })
+  render(chat())
+  await screen.findByText('范围：会议A')
+  await startNew()
+  expect(screen.getByText('范围：会议A')).toBeVisible()
+  chooseScope('会议C')
+  edit('预算草稿')
+  await open('B')
+  expect(input()).toHaveValue('')
+  await startNew()
+  expect(input()).toHaveValue('')
+  expect(ask).not.toHaveBeenCalled()
+  expect(screen.queryByText('预算草稿')).toBeNull()
+  load.mockResolvedValueOnce({ session_id: 'fresh1', meeting_id: 'A', turns: [] })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /未发送草稿/ })) })
+  expect(input()).toHaveValue('预算草稿')
+  expect(screen.getByText('范围：会议C')).toBeVisible()
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'fresh1', scope_meeting_id: 'C', question: '预算草稿' })
+  expect(screen.queryByRole('button', { name: /未发送草稿/ })).toBeNull()
+})
+
+it('keeps the pre-session draft reachable while a cold history load is superseded', async () => {
+  const { chat, load, ask } = fixture()
+  const delayed = deferred()
+  load.mockReturnValueOnce(delayed.promise)
+  render(chat(null))
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  chooseScope('会议C')
+  edit('新会话的第一问')
+  await open('B')
+  await act(async () => { delayed.resolve({ session_id: 'A', meeting_id: 'A', turns: [] }) })
+  expect(input()).toHaveValue('')
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /未发送草稿/ })) })
+  expect(input()).toHaveValue('新会话的第一问')
+  expect(screen.getByText('范围：会议C')).toBeVisible()
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'C', scope_meeting_id: 'C', question: '新会话的第一问' })
+})
+
+it.each([
+  { status: 'forgotten', scope_explicit: true, meeting_id: null },
+  { status: 'answered', scope_explicit: true, meeting_id: 'deleted' },
+  { status: 'answered', scope_explicit: true },
+])('requires an explicit replacement for a missing scope without falling back to any earlier meeting (%j)', async last => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: null, turns: [
+    { turn_id: 'earlier', status: 'answered', scope_explicit: true, meeting_id: 'B' },
+    { turn_id: 'last', ...last },
+  ] })
+  render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  edit('保留但不发送')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  fireEvent.keyDown(input(), { key: 'Enter' })
+  fireEvent.submit(document.getElementById('ask-form')!)
+  expect(input()).toHaveValue('保留但不发送')
+  expect(ask).not.toHaveBeenCalled()
+  chooseScope('会议C')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', scope_meeting_id: 'C', question: '保留但不发送' })
+})
+
+it('keeps a still-present scope after an evidence revision, and blocks if that meeting disappears', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: null, turns: [
+    { turn_id: 'last', status: 'forgotten', scope_explicit: true, meeting_id: 'B' },
+  ] })
+  const view = render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  expect(screen.getByText('范围：会议B')).toBeVisible()
+  edit('待核对')
+  view.rerender(chat('A', ['A', 'C']))
+  expect(screen.queryByText('范围：全部会议与已授权记忆')).toBeNull()
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  expect(ask).not.toHaveBeenCalled()
+  chooseScope('全部会议')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', scope_meeting_id: null, question: '待核对' })
+})
+
+it('waits for the authorized display before inferring the scope of a pending answer', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: null, turns: [],
+    pending_answer: { turn_id: 'pending', status: 'ready' } })
+  ask.mockResolvedValueOnce({ turn_id: 'pending', status: 'answered', answer: '已核对',
+    meeting_id: 'B', scope_explicit: true })
+  render(chat())
+  const display = await screen.findByRole('button', { name: '查看已生成的回答' })
+  edit('确认后再问')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  await act(async () => { fireEvent.click(display) })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', turn_id: 'pending', display: true })
+  expect(screen.getByText('范围：会议B')).toBeVisible()
+  expect(input()).toHaveValue('确认后再问')
+  expect(screen.getByRole('button', { name: '发送' })).toBeEnabled()
+})
+
+it('allows a fresh chat after deletion but never converts an unresolved draft to all meetings', async () => {
+  const { chat, load, create, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: null, turns: [
+    { turn_id: 'last', status: 'forgotten', scope_explicit: true, meeting_id: null },
+  ] })
+  render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  await startNew()
+  expect(create).toHaveBeenCalledOnce()
+  edit('新建后暂未选择')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  await open('B')
+  load.mockResolvedValueOnce({ session_id: 'C', meeting_id: null, turns: [] })
+  await act(async () => { fireEvent.click(screen.getByRole('button', { name: /未发送草稿/ })) })
+  expect(input()).toHaveValue('新建后暂未选择')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  chooseScope('会议B')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'C', scope_meeting_id: 'B', question: '新建后暂未选择' })
+})
+
+it('does not reuse a previously sent all-meeting choice after the latest turn is redacted', async () => {
+  const { chat, load, ask } = fixture()
+  render(chat())
+  await screen.findByText('范围：会议A')
+  chooseScope('全部会议')
+  edit('第一轮')
+  ask.mockResolvedValueOnce({ status: 'local', turn_id: 't1', meeting_id: null, scope_explicit: true })
+  await act(async () => { send() })
+  await open('B')
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: null, turns: [
+    { turn_id: 't1', status: 'forgotten', scope_explicit: true, meeting_id: null },
+  ] })
+  await open('A')
+  edit('不要自动扩大')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  expect(ask).toHaveBeenCalledOnce()
+})
+
+it('keeps legacy implicit meeting scope and ignores citations when choosing the next scope', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: 'B', turns: [
+    { turn_id: 'legacy', status: 'answered', source_meeting_id: 'C', citations: [{ meeting_id: 'C' }] },
+  ] })
+  render(chat())
+  await screen.findByText('范围：会议B')
+  edit('沿用旧版范围')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', scope_meeting_id: 'B', question: '沿用旧版范围' })
+})
+
+it('does not resurrect an older explicit all when a later implicit turn followed the origin', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: 'B', turns: [
+    { turn_id: 'all', status: 'answered', scope_explicit: true, meeting_id: null },
+    { turn_id: 'legacy', status: 'answered', scope_explicit: false, meeting_id: 'B' },
+  ] })
+  render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  edit('旧客户端沿用单场')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', scope_meeting_id: 'B', question: '旧客户端沿用单场' })
+})
+
+it('requires a fresh choice if the session origin is missing and no turn supplies one', async () => {
+  const { chat, load, ask } = fixture()
+  load.mockResolvedValueOnce({ session_id: 'A', turns: [] })
+  render(chat())
+  await waitFor(() => expect(load).toHaveBeenCalledWith('A'))
+  edit('不确定原范围')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  expect(ask).not.toHaveBeenCalled()
+})
+
+it('does not let a cached all-meeting draft override a newly missing meeting', async () => {
+  const { chat, load, ask } = fixture()
+  render(chat())
+  await screen.findByText('范围：会议A')
+  chooseScope('全部会议')
+  edit('等我确认新范围')
+  await open('B')
+  load.mockResolvedValueOnce({ session_id: 'A', meeting_id: 'A', turns: [
+    { turn_id: 'deleted', status: 'answered', scope_explicit: true, meeting_id: 'deleted' },
+  ] })
+  await open('A')
+  expect(input()).toHaveValue('等我确认新范围')
+  expect(screen.getByRole('button', { name: '发送' })).toBeDisabled()
+  chooseScope('全部会议')
+  await act(async () => { send() })
+  expect(ask).toHaveBeenCalledExactlyOnceWith({ session_id: 'A', scope_meeting_id: null, question: '等我确认新范围' })
 })

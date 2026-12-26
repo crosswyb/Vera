@@ -35,14 +35,20 @@ final class LSEENDLabStream {
     private var input: [String:MLMultiArray] = [:]
     private let stateNames = ["enc_ret_kv","enc_ret_scale","enc_conv_cache","dec_ret_kv","dec_ret_scale","top_buffer"]
     private var pcm: [Float] = []
-    private var mels: [[Float]] = Array(repeating:Array(repeating:0,count:23),count:7)
+    private var pcmHead = 0
+    private var mels: [Float] = [Float](repeating: 0, count: 7 * 23)
+    private var melHeadFrames = 0
     private var mean = [Float](repeating:0,count:23)
     private var processedMels = 0
     private var modelSteps = 0
     private var start: UInt64?
     private var nextFrame: UInt64?
     private let window = (0..<200).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / 200) }
-    private let filter: [[Float]]
+    private let flatFilter: [Float]
+    private var fftReal = [Float](repeating: 0, count: 1024)
+    private var fftImag = [Float](repeating: 0, count: 1024)
+    private var fftPowers = [Float](repeating: 0, count: 513)
+    private var bandEnergies = [Float](repeating: 0, count: 23)
 
     init(model: MLModel) throws {
         self.model = model
@@ -53,14 +59,17 @@ final class LSEENDLabStream {
         }
         let maxMel = 15 + log(4) / (log(6.4)/27)
         let nodes = (0..<25).map { hz(maxMel * Double($0)/24) }
-        self.filter = (0..<23).map { i in
-            (0...512).map { bin in
+        var flat = [Float](repeating: 0, count: 23 * 513)
+        for i in 0..<23 {
+            let rowBase = i * 513
+            for bin in 0...512 {
                 let f = Double(bin) * 8000 / 1024
                 let a = (f-nodes[i])/(nodes[i+1]-nodes[i])
                 let b = (nodes[i+2]-f)/(nodes[i+2]-nodes[i+1])
-                return Float(max(0,min(a,b))*2/(nodes[i+2]-nodes[i]))
+                flat[rowBase + bin] = Float(max(0,min(a,b))*2/(nodes[i+2]-nodes[i]))
             }
         }
+        self.flatFilter = flat
         guard let fft = vDSP_create_fftsetup(10,FFTRadix(kFFTRadix2)) else { throw SpeakerLabError.unavailable }
         self.fft = fft
         try reset()
@@ -70,7 +79,9 @@ final class LSEENDLabStream {
 
     private func reset() throws {
         pcm = Array(repeating:0,count:100)
-        mels = Array(repeating:Array(repeating:0,count:23),count:7)
+        pcmHead = 0
+        mels = Array(repeating:0,count:7*23)
+        melHeadFrames = 0
         mean = Array(repeating:0,count:23)
         processedMels = 0
         modelSteps = 0
@@ -81,7 +92,7 @@ final class LSEENDLabStream {
         for name in names {
             guard let config = description[name]?.multiArrayConstraint else { throw SpeakerLabError.invalid }
             let array = try MLMultiArray(shape:config.shape,dataType:config.dataType)
-            for index in 0..<array.count { array[index] = 0 }
+            MultiArrayFastIO.zero(array)
             next[name] = array
         }
         input = next
@@ -99,12 +110,13 @@ final class LSEENDLabStream {
         }
         nextFrame = frames.upperBound
         pcm.append(contentsOf:samples)
-        while pcm.count >= 200 {
-            let row = melFrame()
-            processedMels += 1
-            for i in mean.indices { mean[i] += (row[i]-mean[i]) / Float(processedMels) }
-            mels.append(zip(row,mean).map(-))
-            pcm.removeFirst(80)
+        while pcm.count - pcmHead >= 200 {
+            computeNextMelFrame()
+            pcmHead += 80
+        }
+        if pcmHead >= 16_384 {
+            pcm.removeFirst(pcmHead)
+            pcmHead = 0
         }
         return try predict(cappedAt:frames.upperBound)
     }
@@ -115,26 +127,39 @@ final class LSEENDLabStream {
         guard let nextFrame, nextFrame == authorizedEnd, start != nil else { throw SpeakerLabError.invalid }
         // Nine output steps of model lookahead, plus seven mel frames and the
         // 200-sample STFT window. This does not modify capture or recording.
-        pcm.append(contentsOf:Array(repeating:0,count:8_000))
-        while pcm.count >= 200 {
-            let row = melFrame()
-            processedMels += 1
-            for i in mean.indices { mean[i] += (row[i]-mean[i]) / Float(processedMels) }
-            mels.append(zip(row,mean).map(-))
-            pcm.removeFirst(80)
+        pcm.append(contentsOf:repeatElement(Float(0), count:8_000))
+        while pcm.count - pcmHead >= 200 {
+            computeNextMelFrame()
+            pcmHead += 80
+        }
+        if pcmHead >= 16_384 {
+            pcm.removeFirst(pcmHead)
+            pcmHead = 0
         }
         return try predict(cappedAt:authorizedEnd)
     }
 
     private func predict(cappedAt authorizedEnd: UInt64) throws -> [(Range<UInt64>,[Int])] {
         var result: [(Range<UInt64>,[Int])] = []
-        while mels.count >= 15 {
+        guard let flat = input["frame"], flat.count == 345,
+              let ingest = input["ingest"], let decode = input["decode"] else { throw SpeakerLabError.invalid }
+        let flatIsFloat32Contig = (flat.dataType == .float32 && MultiArrayFastIO.isContiguous(flat))
+        let flatPtr = flatIsFloat32Contig ? flat.dataPointer.assumingMemoryBound(to: Float.self) : nil
+
+        while (mels.count / 23) - melHeadFrames >= 15 {
             if modelSteps >= 9, let start, start + UInt64(modelSteps-9)*800 >= authorizedEnd { break }
-            guard let flat = input["frame"], flat.count == 345,
-                  let ingest = input["ingest"], let decode = input["decode"] else { throw SpeakerLabError.invalid }
-            for (index,value) in mels.prefix(15).joined().enumerated() { flat[index] = NSNumber(value:value) }
-            ingest[0] = 1
-            decode[0] = modelSteps >= 9 ? 1 : 0
+            let baseOffset = melHeadFrames * 23
+            if let flatPtr {
+                _ = mels.withUnsafeBufferPointer { buf in
+                    memcpy(flatPtr, buf.baseAddress!.advanced(by: baseOffset), 345 * MemoryLayout<Float>.size)
+                }
+            } else {
+                for index in 0..<345 {
+                    flat[index] = NSNumber(value: mels[baseOffset + index])
+                }
+            }
+            MultiArrayFastIO.writeScalar(ingest, value: 1.0)
+            MultiArrayFastIO.writeScalar(decode, value: modelSteps >= 9 ? 1.0 : 0.0)
             let provider = try MLDictionaryFeatureProvider(dictionary:input.mapValues { MLFeatureValue(multiArray:$0) })
             let prediction = try model.prediction(from:provider)
             for name in stateNames {
@@ -144,36 +169,58 @@ final class LSEENDLabStream {
             }
             if modelSteps >= 9, let start {
                 guard let logits = prediction.featureValue(for:"full_logits")?.multiArrayValue,
-                      logits.count == 12, (0..<12).allSatisfy({ logits[$0].doubleValue.isFinite }) else {
+                      logits.count == 12 else {
+                    throw SpeakerLabError.invalid
+                }
+                let vals = MultiArrayFastIO.readFloats(logits, count: 12)
+                guard vals.allSatisfy(\.isFinite) else {
                     throw SpeakerLabError.invalid
                 }
                 let sample = start + UInt64(modelSteps-9)*800
                 // Lab-only postprocessing: never names, embeddings, logits, or
                 // a calibrated operating point. Slot IDs are grant-local.
-                let slots = (1...10).filter { logits[$0].doubleValue > 0 }
+                let slots = (1...10).filter { vals[$0] > 0 }
                 if sample + 800 <= authorizedEnd { result.append((sample..<(sample+800),slots)) }
             }
-            mels.removeFirst(10)
+            melHeadFrames += 10
             modelSteps += 1
+        }
+        if melHeadFrames >= 1_024 {
+            mels.removeFirst(melHeadFrames * 23)
+            melHeadFrames = 0
         }
         return result
     }
 
-    private func melFrame() -> [Float] {
-        var real = [Float](repeating:0,count:1024)
-        var imag = real
-        for i in window.indices { real[i+412] = pcm[i]*window[i] }
-        real.withUnsafeMutableBufferPointer { r in
-            imag.withUnsafeMutableBufferPointer { im in
-                var split = DSPSplitComplex(realp:r.baseAddress!,imagp:im.baseAddress!)
-                vDSP_fft_zip(fft,&split,1,10,FFTDirection(FFT_FORWARD))
+    private func computeNextMelFrame() {
+        _ = fftReal.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+        _ = fftImag.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
+        pcm.withUnsafeBufferPointer { pBuf in
+            window.withUnsafeBufferPointer { wBuf in
+                fftReal.withUnsafeMutableBufferPointer { rBuf in
+                    vDSP_vmul(pBuf.baseAddress!.advanced(by: pcmHead), 1,
+                              wBuf.baseAddress!, 1,
+                              rBuf.baseAddress!.advanced(by: 412), 1,
+                              200)
+                }
             }
         }
-        let powers = (0...512).map { i in real[i]*real[i] + imag[i]*imag[i] }
-        return filter.map { band in
-            var energy: Float = 0
-            vDSP_dotpr(powers,1,band,1,&energy,513)
-            return log10(max(energy,1e-10))
+        fftReal.withUnsafeMutableBufferPointer { r in
+            fftImag.withUnsafeMutableBufferPointer { im in
+                var split = DSPSplitComplex(realp:r.baseAddress!,imagp:im.baseAddress!)
+                vDSP_fft_zip(fft,&split,1,10,FFTDirection(FFT_FORWARD))
+                fftPowers.withUnsafeMutableBufferPointer { pOut in
+                    vDSP_zvmags(&split, 1, pOut.baseAddress!, 1, 513)
+                }
+            }
+        }
+        vDSP_mmul(flatFilter, 1, fftPowers, 1, &bandEnergies, 1, 23, 1, 513)
+        processedMels += 1
+        let invN = 1.0 / Float(processedMels)
+        for bandIdx in 0..<23 {
+            let val = log10(max(bandEnergies[bandIdx], 1e-10))
+            mean[bandIdx] += (val - mean[bandIdx]) * invN
+            mels.append(val - mean[bandIdx])
         }
     }
 }
