@@ -10,7 +10,6 @@ import stat
 import struct
 import subprocess
 import tempfile
-import xml.etree.ElementTree as ET
 from typing import NamedTuple
 
 
@@ -35,30 +34,12 @@ def _run(args, timeout, *, pass_fds=()):
     return result.stdout
 
 
-def _track(path, container, codec):
-    # afinfo's XML writer corrupts some UTF-8 path bytes (including names in
-    # warning elements). Give it a short ASCII alias to the same open inode.
-    with path.open('rb') as stream:
-        fd = stream.fileno()
-        info = _run(['/usr/bin/afinfo', '-x', f'/dev/fd/{fd}'], timeout=60, pass_fds=(fd,))
-        size = os.fstat(fd).st_size
-    try:
-        file = ET.fromstring(info).find('{*}audio_file')
-        if file is None or file.findtext('{*}file_type', '').strip("' ") != container:
-            raise ValueError('unexpected container')
-        track, = file.findall('./{*}tracks/{*}track')
-        if track.findtext('{*}format_type', '').strip() != codec:
-            raise ValueError('unexpected audio codec')
-        offset, length = int(track.findtext('{*}data_offset')), int(track.findtext('{*}audio_bytes'))
-        if offset < 0 or length < 1 or offset + length > size:
-            raise ValueError('missing audio payload')
-        result = _Track(float(track.findtext('{*}sample_rate')), int(track.findtext('{*}num_channels')),
-                        int(track.findtext('./{*}packet_table_info/{*}valid_frames')))
-        if not math.isfinite(result.rate) or result.rate <= 0 or not 1 <= result.channels <= 8 or result.frames < 1:
-            raise ValueError('invalid audio format or empty track')
-        return result
-    except (ValueError, TypeError, ET.ParseError) as exc:
-        raise AudioCodecError(f'Invalid {container} audio: {exc}', code='invalid_audio_track') from exc
+class _PacketTableInfo(C.Structure):  # AudioFilePacketTableInfo
+    _fields_ = [
+        ('valid_frames', C.c_int64),
+        ('priming_frames', C.c_int32),
+        ('remainder_frames', C.c_int32),
+    ]
 
 
 class _StreamFormat(C.Structure):  # AudioStreamBasicDescription
@@ -80,6 +61,10 @@ def _bind(lib, name, result, *args):
     return fn
 
 
+def _fcc(code: bytes) -> int:
+    return int.from_bytes(code, 'big')
+
+
 @lru_cache(maxsize=1)
 def _core_audio_api():
     u32, ptr = C.c_uint32, C.c_void_p
@@ -88,11 +73,76 @@ def _core_audio_api():
     return {
         'new_url': _bind(cf, 'CFURLCreateFromFileSystemRepresentation', ptr, ptr, C.c_char_p, C.c_long, C.c_ubyte),
         'release': _bind(cf, 'CFRelease', None, ptr),
+        'af_open': _bind(audio, 'AudioFileOpenURL', C.c_int32, ptr, C.c_int8, u32, C.POINTER(ptr)),
+        'af_get_prop': _bind(audio, 'AudioFileGetProperty', C.c_int32, ptr, u32, C.POINTER(u32), ptr),
+        'af_close': _bind(audio, 'AudioFileClose', C.c_int32, ptr),
         'open': _bind(audio, 'ExtAudioFileOpenURL', C.c_int32, ptr, C.POINTER(ptr)),
         'set_prop': _bind(audio, 'ExtAudioFileSetProperty', C.c_int32, ptr, u32, u32, ptr),
         'read': _bind(audio, 'ExtAudioFileRead', C.c_int32, ptr, C.POINTER(u32), C.POINTER(_BufferList)),
         'dispose': _bind(audio, 'ExtAudioFileDispose', C.c_int32, ptr),
     }
+
+
+def _track(path, container, codec):
+    path = Path(path)
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise AudioCodecError(f'Invalid {container} audio: {exc}', code='invalid_audio_track') from exc
+    api = _core_audio_api()
+    raw_path = os.fsencode(path)
+    url = api['new_url'](None, raw_path, len(raw_path), 0)
+    if not url:
+        raise AudioCodecError(f'Invalid {container} audio: could not create file URL', code='invalid_audio_track')
+    handle = C.c_void_p()
+    try:
+        status = api['af_open'](url, 1, 0, C.byref(handle))  # kAudioFileReadPermission = 1
+    finally:
+        api['release'](url)
+    if status:
+        raise AudioCodecError(f'Invalid {container} audio: OSStatus {status}', code='invalid_audio_track')
+    try:
+        def _prop(prop_id: bytes, buf):
+            prop_size = C.c_uint32(C.sizeof(buf))
+            return api['af_get_prop'](handle, _fcc(prop_id), C.byref(prop_size), C.byref(buf))
+
+        file_fmt = C.c_uint32()
+        data_fmt = _StreamFormat()
+        data_offset = C.c_int64()
+        audio_bytes = C.c_uint64()
+        if (
+            _prop(b'ffmt', file_fmt)
+            or _prop(b'dfmt', data_fmt)
+            or _prop(b'doff', data_offset)
+            or _prop(b'bcnt', audio_bytes)
+        ):
+            raise ValueError('missing audio metadata')
+        actual_container = file_fmt.value.to_bytes(4, 'big').decode('ascii', errors='replace').strip()
+        if actual_container != container:
+            raise ValueError('unexpected container')
+        actual_codec = data_fmt.format.to_bytes(4, 'big').decode('ascii', errors='replace').strip()
+        if actual_codec != codec:
+            raise ValueError('unexpected audio codec')
+        if data_offset.value < 0 or audio_bytes.value < 1 or data_offset.value + audio_bytes.value > size:
+            raise ValueError('missing audio payload')
+        pti = _PacketTableInfo()
+        if _prop(b'pnfo', pti) == 0:
+            frames = int(pti.valid_frames)
+        elif codec == 'lpcm':
+            packet_count = C.c_uint64()
+            if _prop(b'pcnt', packet_count) != 0:
+                raise ValueError('missing frame count')
+            frames = int(packet_count.value * data_fmt.packet_frames)
+        else:
+            raise ValueError('missing packet table info')
+        result = _Track(float(data_fmt.rate), int(data_fmt.channels), frames)
+        if not math.isfinite(result.rate) or result.rate <= 0 or not 1 <= result.channels <= 8 or result.frames < 1:
+            raise ValueError('invalid audio format or empty track')
+        return result
+    except (ValueError, TypeError) as exc:
+        raise AudioCodecError(f'Invalid {container} audio: {exc}', code='invalid_audio_track') from exc
+    finally:
+        api['af_close'](handle)
 
 
 @lru_cache(maxsize=1)
@@ -172,8 +222,8 @@ def _identity(path):
     return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
 
 
-def verify_caf_archive(src, encoded):
-    source = _track(src, 'caff', 'lpcm')
+def verify_caf_archive(src, encoded, *, source=None):
+    source = source if source is not None else _track(src, 'caff', 'lpcm')
     if _track(encoded, 'm4af', 'aac') != source:
         raise AudioCodecError('AAC sample rate, channel count or valid frame count changed', code='track_metadata_mismatch')
     _check_decoded(encoded, source)
@@ -196,7 +246,7 @@ def encode_caf(src: Path, dest: Path) -> _Track:
         _run(['/usr/bin/afconvert', '-f', 'm4af', '-d', f'aac@{source.rate:g}', '-b',
               str(64000 * source.channels), '-s', '0', src, encoded],
              timeout=max(120, source.frames / source.rate * 2 + 60))
-        verified = verify_caf_archive(src, encoded)
+        verified = verify_caf_archive(src, encoded, source=source)
         with encoded.open('rb') as checked:
             os.fchmod(checked.fileno(), 0o600)
             os.fsync(checked.fileno())
