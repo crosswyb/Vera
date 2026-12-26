@@ -889,82 +889,109 @@ private final class StaticFeatureProvider: NSObject, MLFeatureProvider {
 }
 
 private final class ProductionLSEEND {
-    private let model: MLModel
-    private let cleanup: () -> Void
-    private let fft: FFTSetup
+    enum ExecutionMode {
+        case liveStreaming
+        case offlineBatch
+    }
+
+    private let modelDir: URL
+    private let executionMode: ExecutionMode
+    private var nativeRunner: (any LSEENDRunner)?
+    private var model: MLModel?
+    private var cleanup: () -> Void = {}
+    private let melFrontend: LSEENDMelFrontend
     private let stateNames = ["enc_ret_kv", "enc_ret_scale", "enc_conv_cache", "dec_ret_kv", "dec_ret_scale", "top_buffer"]
 
-    // Ping-pong pre-allocated state banks + zero-copy MLPredictionOptions.outputBackings (eliminates 260k IOSurface allocs/hr).
-    private var frameArr: MLMultiArray!
-    private var ingestArr: MLMultiArray!
-    private var decodeArr: MLMultiArray!
-    private var logitsOut: MLMultiArray!
+    // Ping-pong pre-allocated state banks + zero-copy MLPredictionOptions.outputBackings (CoreML fallback only).
+    private var frameArr: MLMultiArray?
+    private var ingestArr: MLMultiArray?
+    private var decodeArr: MLMultiArray?
+    private var logitsOut: MLMultiArray?
     private var bankA: [String: MLMultiArray] = [:]
     private var bankB: [String: MLMultiArray] = [:]
-    private var providerA: StaticFeatureProvider!
-    private var providerB: StaticFeatureProvider!
-    private var optionsAB: MLPredictionOptions!
-    private var optionsBA: MLPredictionOptions!
+    private var providerA: StaticFeatureProvider?
+    private var providerB: StaticFeatureProvider?
+    private var optionsAB: MLPredictionOptions?
+    private var optionsBA: MLPredictionOptions?
     private var parity = 0
-
-    // O(1) cursor-indexed buffers (never O(N^2) removeFirst per frame).
-    private var pcm = [Float](repeating: 0, count: 100)
-    private var pcmHead = 0
-    private var mels = [Float](repeating: 0, count: 7 * 23) // flat row-major (frames * 23)
-    private var melHeadFrames = 0
-    private var mean = [Float](repeating: 0, count: 23)
-    private var processedMels = 0
     private var modelSteps = 0
 
-    // Pre-allocated DSP work buffers (zero per-10ms heap allocation).
-    private let window = (0..<200).map { 0.5 - 0.5 * cos(2 * Float.pi * Float($0) / 200) }
-    private let flatFilter: [Float] // contiguous 23 x 513 row-major matrix
-    private var fftReal = [Float](repeating: 0, count: 1024)
-    private var fftImag = [Float](repeating: 0, count: 1024)
-    private var fftPowers = [Float](repeating: 0, count: 513)
-    private var bandEnergies = [Float](repeating: 0, count: 23)
+    // Reusable batch feature staging buffer for native runners (zero per-push heap churn).
+    private var batchFeaturesScratch: [Float] = []
+    private var batchDecodeScratch: [Bool] = []
 
-    init(modelDir: URL, computeUnits: MLComputeUnits = .cpuOnly) throws {
-        // LS-EEND step is a tiny stateful recurrent model (15x23 inputs, ~37k steps/hour);
-        // .cpuOnly + ping-pong outputBackings avoids ANE IPC & per-step IOSurface allocation while staying bit-exact.
+    init(
+        modelDir: URL,
+        executionMode: ExecutionMode = .liveStreaming,
+        computeUnits: MLComputeUnits = .cpuOnly
+    ) throws {
+        guard let melFrontend = LSEENDMelFrontend() else {
+            throw WorkerEngineError.modelUnavailable
+        }
+        self.modelDir = modelDir
+        self.executionMode = executionMode
+        self.melFrontend = melFrontend
+
+        let bundleURL = modelDir.appendingPathComponent("ls_eend_dih3_step.mlmodelc", isDirectory: true)
+        let pref = LSEENDBackendPreference.fromEnvironment()
+        var loadedNative: (any LSEENDRunner)? = nil
+
+        if pref != .coreml {
+            let constructed: (any LSEENDRunner)? = autoreleasepool {
+                guard let weightPack = try? LSEENDWeightPack.load(fromBundle: bundleURL, verifyManifest: true) else {
+                    return nil
+                }
+                switch pref {
+                case .auto:
+                    switch executionMode {
+                    case .offlineBatch:
+                        return (try? MetalLSEENDRunner(weights: weightPack, maxBatchSize: 256, precision: .fp32))
+                            ?? AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+                    case .liveStreaming:
+                        return AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+                    }
+                case .accelerate:
+                    return AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+                case .metal:
+                    return (try? MetalLSEENDRunner(weights: weightPack, maxBatchSize: 256, precision: .fp32))
+                        ?? AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+                case .metalFP16:
+                    return (try? MetalLSEENDRunner(weights: weightPack, maxBatchSize: 256, precision: .fp16WithFP32State))
+                        ?? AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+                case .coreml:
+                    return nil
+                }
+            }
+            loadedNative = constructed
+            malloc_zone_pressure_relief(nil, 0)
+        }
+
+        if let loadedNative {
+            self.nativeRunner = loadedNative
+            try reset()
+            return
+        }
+
+        // CoreML fallback path (.cpuOnly + ping-pong outputBackings).
         let envCU = ProcessInfo.processInfo.environment["VERA_LSEEND_COMPUTE_UNITS"]
         let resolvedUnits: MLComputeUnits = (envCU == "ane") ? .cpuAndNeuralEngine : computeUnits
         let loaded = try SpeakerPinnedCoreML.loadIsolated(
-            modelDir.appendingPathComponent("ls_eend_dih3_step.mlmodelc", isDirectory: true),
+            bundleURL,
             files: SpeakerModelManifest.lseendFiles,
             computeUnits: resolvedUnits
         )
         self.model = loaded.model
         self.cleanup = loaded.cleanup
-        func hz(_ mel: Double) -> Double { mel < 15 ? mel * (200 / 3) : 1000 * exp(log(6.4) / 27 * (mel - 15)) }
-        let maxMel = 15 + log(4) / (log(6.4) / 27)
-        let nodes = (0..<25).map { hz(maxMel * Double($0) / 24) }
-        var flat = [Float](repeating: 0, count: 23 * 513)
-        for i in 0..<23 {
-            let rowBase = i * 513
-            for bin in 0...512 {
-                let f = Double(bin) * 8000 / 1024
-                let a = (f - nodes[i]) / (nodes[i + 1] - nodes[i])
-                let b = (nodes[i + 2] - f) / (nodes[i + 2] - nodes[i + 1])
-                flat[rowBase + bin] = Float(max(0, min(a, b)) * 2 / (nodes[i + 2] - nodes[i]))
-            }
-        }
-        self.flatFilter = flat
-        guard let fft = vDSP_create_fftsetup(10, FFTRadix(kFFTRadix2)) else {
-            loaded.cleanup()
-            throw WorkerEngineError.modelUnavailable
-        }
-        self.fft = fft
         try allocateBuffers()
         try reset()
     }
 
     deinit {
-        vDSP_destroy_fftsetup(fft)
         cleanup()
     }
 
     private func allocateBuffers() throws {
+        guard let model else { throw WorkerEngineError.modelUnavailable }
         let inDescs = model.modelDescription.inputDescriptionsByName
         let outDescs = model.modelDescription.outputDescriptionsByName
         guard let cFrame = inDescs["frame"]?.multiArrayConstraint,
@@ -973,21 +1000,25 @@ private final class ProductionLSEEND {
               let cLogits = outDescs["full_logits"]?.multiArrayConstraint else {
             throw WorkerEngineError.modelUnavailable
         }
-        frameArr = try MLMultiArray(shape: cFrame.shape, dataType: cFrame.dataType)
-        ingestArr = try MLMultiArray(shape: cIngest.shape, dataType: cIngest.dataType)
-        decodeArr = try MLMultiArray(shape: cDecode.shape, dataType: cDecode.dataType)
-        logitsOut = try MLMultiArray(shape: cLogits.shape, dataType: cLogits.dataType)
+        let fArr = try MLMultiArray(shape: cFrame.shape, dataType: cFrame.dataType)
+        let iArr = try MLMultiArray(shape: cIngest.shape, dataType: cIngest.dataType)
+        let dArr = try MLMultiArray(shape: cDecode.shape, dataType: cDecode.dataType)
+        let lOut = try MLMultiArray(shape: cLogits.shape, dataType: cLogits.dataType)
+        frameArr = fArr
+        ingestArr = iArr
+        decodeArr = dArr
+        logitsOut = lOut
 
         var aBank: [String: MLMultiArray] = [:]
         var bBank: [String: MLMultiArray] = [:]
         var aFeat: [String: MLFeatureValue] = [
-            "frame": MLFeatureValue(multiArray: frameArr),
-            "ingest": MLFeatureValue(multiArray: ingestArr),
-            "decode": MLFeatureValue(multiArray: decodeArr),
+            "frame": MLFeatureValue(multiArray: fArr),
+            "ingest": MLFeatureValue(multiArray: iArr),
+            "decode": MLFeatureValue(multiArray: dArr),
         ]
         var bFeat = aFeat
-        var backAB: [String: Any] = ["full_logits": logitsOut!]
-        var backBA: [String: Any] = ["full_logits": logitsOut!]
+        var backAB: [String: Any] = ["full_logits": lOut]
+        var backBA: [String: Any] = ["full_logits": lOut]
 
         for name in stateNames {
             guard let c = inDescs[name]?.multiArrayConstraint else { throw WorkerEngineError.modelUnavailable }
@@ -1014,67 +1045,26 @@ private final class ProductionLSEEND {
     }
 
     func reset() throws {
-        pcm = [Float](repeating: 0, count: 100)
-        pcmHead = 0
-        mels = [Float](repeating: 0, count: 7 * 23)
-        melHeadFrames = 0
-        mean = [Float](repeating: 0, count: 23)
-        processedMels = 0
+        melFrontend.reset()
         modelSteps = 0
         parity = 0
-        MultiArrayFastIO.zero(frameArr)
-        MultiArrayFastIO.zero(ingestArr)
-        MultiArrayFastIO.zero(decodeArr)
-        MultiArrayFastIO.zero(logitsOut)
+        if let nativeRunner {
+            nativeRunner.reset()
+            return
+        }
+        if let f = frameArr { MultiArrayFastIO.zero(f) }
+        if let i = ingestArr { MultiArrayFastIO.zero(i) }
+        if let d = decodeArr { MultiArrayFastIO.zero(d) }
+        if let l = logitsOut { MultiArrayFastIO.zero(l) }
         for name in stateNames {
             if let a = bankA[name] { MultiArrayFastIO.zero(a) }
             if let b = bankB[name] { MultiArrayFastIO.zero(b) }
         }
     }
 
-    private func computeNextMelFrame() {
-        _ = fftReal.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
-        _ = fftImag.withUnsafeMutableBytes { memset($0.baseAddress!, 0, $0.count) }
-        pcm.withUnsafeBufferPointer { pBuf in
-            window.withUnsafeBufferPointer { wBuf in
-                fftReal.withUnsafeMutableBufferPointer { rBuf in
-                    vDSP_vmul(pBuf.baseAddress!.advanced(by: pcmHead), 1,
-                              wBuf.baseAddress!, 1,
-                              rBuf.baseAddress!.advanced(by: 412), 1,
-                              200)
-                }
-            }
-        }
-        fftReal.withUnsafeMutableBufferPointer { r in
-            fftImag.withUnsafeMutableBufferPointer { im in
-                var split = DSPSplitComplex(realp: r.baseAddress!, imagp: im.baseAddress!)
-                vDSP_fft_zip(fft, &split, 1, 10, FFTDirection(FFT_FORWARD))
-                fftPowers.withUnsafeMutableBufferPointer { pOut in
-                    vDSP_zvmags(&split, 1, pOut.baseAddress!, 1, 513)
-                }
-            }
-        }
-        vDSP_mmul(flatFilter, 1, fftPowers, 1, &bandEnergies, 1, 23, 1, 513)
-        processedMels += 1
-        let invN = 1.0 / Float(processedMels)
-        for bandIdx in 0..<23 {
-            let val = log10(max(bandEnergies[bandIdx], 1e-10))
-            mean[bandIdx] += (val - mean[bandIdx]) * invN
-            mels.append(val - mean[bandIdx])
-        }
-    }
-
     /// Push 8 kHz mono samples (arbitrary length) and return 10 Hz slot bitmasks (bit k = speaker slot k+1).
     func push(_ samples8k: [Float]) throws -> [UInt16] {
-        pcm.append(contentsOf: samples8k)
-        while pcm.count - pcmHead >= 200 {
-            computeNextMelFrame()
-            pcmHead += 80
-        }
-        if pcmHead >= 16_384 {
-            pcm.removeFirst(pcmHead)
-            pcmHead = 0
-        }
+        melFrontend.appendPCMAndCompute(samples8k, compactPCM: true)
         return try stepAvailable()
     }
 
@@ -1117,17 +1107,11 @@ private final class ProductionLSEEND {
 
     /// Non-destructively flushes up to `maxSteps` right-context masks already buffered inside
     /// LS-EEND's 9-step causal delay line, then restores exact recurrent & DSP state for live streaming.
-    ///
-    /// - On-demand stepping: advances only `min(warmupNeeded + maxSteps, maxFlushSteps)` CoreML steps.
-    /// - Zero-snapshot fast path (`stepsToRun == 1`): writes to the inactive ping-pong bank without
-    ///   flipping `parity`, leaving the active bank untouched (zero 3.8 MB tensor copy).
-    /// - Active-bank-only snapshot (`stepsToRun >= 2`): snapshots only the 6 active parity tensors.
-    /// - O(1) tail rollback on `pcm`/`mels` without cloning or compacting buffered history.
     func peekBufferedMasks(maxSteps: Int) -> [UInt16] {
         guard maxSteps > 0 else { return [] }
-        let availPCM = pcm.count - pcmHead
+        let availPCM = melFrontend.availablePCMCount
         let maxMelFrames = (availPCM + 8_000 >= 200) ? ((availPCM + 8_000 - 200) / 80 + 1) : 0
-        let availMels = (mels.count / 23) - melHeadFrames
+        let availMels = melFrontend.availableMelFrames
         let totalMels = availMels + maxMelFrames
         let maxPossibleSteps = (totalMels >= 15) ? ((totalMels - 15) / 10 + 1) : 0
         guard maxPossibleSteps > 0 else { return [] }
@@ -1147,17 +1131,13 @@ private final class ProductionLSEEND {
             neededZeros = 0
         }
 
-        let origPCMCount = pcm.count
-        let origPCMHead = pcmHead
-        let origMelsCount = mels.count
-        let origMelHeadFrames = melHeadFrames
-        let savedMean = mean
-        let savedProcessedMels = processedMels
+        let melCheckpoint = melFrontend.checkpointForPeek()
         let savedModelSteps = modelSteps
         let savedParity = parity
+        let savedNativeState: LSEENDState? = nativeRunner?.snapshotState()
 
         var savedActiveBank: [String: SavedTensor]? = nil
-        if stepsToRun >= 2 {
+        if nativeRunner == nil && stepsToRun >= 2 {
             let activeBank = (savedParity == 0) ? bankA : bankB
             var snap: [String: SavedTensor] = [:]
             snap.reserveCapacity(stateNames.count)
@@ -1168,18 +1148,12 @@ private final class ProductionLSEEND {
         }
 
         defer {
-            if pcm.count > origPCMCount {
-                pcm.removeSubrange(origPCMCount..<pcm.count)
-            }
-            pcmHead = origPCMHead
-            if mels.count > origMelsCount {
-                mels.removeSubrange(origMelsCount..<mels.count)
-            }
-            melHeadFrames = origMelHeadFrames
-            mean = savedMean
-            processedMels = savedProcessedMels
+            melFrontend.rollbackPeek(melCheckpoint)
             modelSteps = savedModelSteps
             parity = savedParity
+            if let savedNativeState, let nativeRunner {
+                nativeRunner.restoreState(savedNativeState)
+            }
             if let savedActiveBank {
                 let activeBank = (savedParity == 0) ? bankA : bankB
                 for name in stateNames {
@@ -1190,20 +1164,93 @@ private final class ProductionLSEEND {
             }
         }
 
-        if neededZeros > 0 {
-            pcm.append(contentsOf: repeatElement(Float(0), count: neededZeros))
-        }
-        for _ in 0..<neededNewMels {
-            computeNextMelFrame()
-            pcmHead += 80
-        }
+        melFrontend.appendZeroPCMAndCompute(zeroCount: neededZeros, exactNewFrames: neededNewMels)
         let masks = (try? stepAvailable(maxSteps: stepsToRun, compactMels: false)) ?? []
         return Array(masks.prefix(maxSteps))
     }
 
+    private func runNativeWithFallback(
+        runner: any LSEENDRunner,
+        features: [Float],
+        steps: Int,
+        decodeFlags: [Bool]
+    ) throws -> [Float] {
+        do {
+            return try runner.stepBatch(features: features, steps: steps, decodeFlags: decodeFlags)
+        } catch LSEENDNativeError.nonFiniteOutput, LSEENDNativeError.metalUnavailable {
+            // Transparent FP32 CPU fallback if metal_fp16 or GPU fails mid-stream (state already rolled back by MetalLSEENDRunner).
+            let saved = runner.snapshotState()
+            let bundleURL = modelDir.appendingPathComponent("ls_eend_dih3_step.mlmodelc", isDirectory: true)
+            let weightPack = try LSEENDWeightPack.load(fromBundle: bundleURL, verifyManifest: true)
+            let cpuFallback = AccelerateLSEENDRunner(weights: weightPack, maxBatchSize: 128)
+            cpuFallback.restoreState(saved)
+            self.nativeRunner = cpuFallback
+            return try cpuFallback.stepBatch(features: features, steps: steps, decodeFlags: decodeFlags)
+        }
+    }
+
     private func stepAvailable(maxSteps: Int = Int.max, compactMels: Bool = true) throws -> [UInt16] {
+        let availMels = melFrontend.availableMelFrames
+        guard availMels >= 15, maxSteps > 0 else { return [] }
+        let totalSteps = min(maxSteps, (availMels - 15) / 10 + 1)
+
+        if let runner = nativeRunner {
+            var masks: [UInt16] = []
+            masks.reserveCapacity(totalSteps)
+            var done = 0
+            let chunkCap = runner.maxBatchSize
+            while done < totalSteps {
+                let activeRunner = self.nativeRunner ?? runner
+                let chunk = min(chunkCap, totalSteps - done)
+                let featCount = chunk * LSEENDConstants.inputDim
+                if batchFeaturesScratch.count < featCount {
+                    batchFeaturesScratch = [Float](repeating: 0, count: featCount)
+                }
+                batchDecodeScratch.removeAll(keepingCapacity: true)
+                batchDecodeScratch.reserveCapacity(chunk)
+
+                melFrontend.mels.withUnsafeBufferPointer { mBuf in
+                    batchFeaturesScratch.withUnsafeMutableBufferPointer { fBuf in
+                        guard let mPtr = mBuf.baseAddress, let fPtr = fBuf.baseAddress else { return }
+                        for s in 0..<chunk {
+                            let srcOff = (melFrontend.melHeadFrames + s * 10) * 23
+                            memcpy(
+                                fPtr.advanced(by: s * LSEENDConstants.inputDim),
+                                mPtr.advanced(by: srcOff),
+                                LSEENDConstants.inputDim * MemoryLayout<Float>.size
+                            )
+                            batchDecodeScratch.append((modelSteps + s) >= 9)
+                        }
+                    }
+                }
+
+                let logits = try runNativeWithFallback(
+                    runner: activeRunner,
+                    features: batchFeaturesScratch,
+                    steps: chunk,
+                    decodeFlags: batchDecodeScratch
+                )
+                for s in 0..<chunk where batchDecodeScratch[s] {
+                    let rowBase = s * LSEENDConstants.numSlots
+                    var mask: UInt16 = 0
+                    for slot in 1...10 {
+                        if logits[rowBase + slot] > 0.0 {
+                            mask |= (1 << UInt16(slot - 1))
+                        }
+                    }
+                    masks.append(mask)
+                }
+                melFrontend.advanceMelHead(byFrames: chunk * 10, compact: compactMels)
+                modelSteps += chunk
+                done += chunk
+            }
+            return masks
+        }
+
+        // Legacy CoreML .cpuOnly fallback path
         var masks: [UInt16] = []
-        guard let flat = frameArr, let ingest = ingestArr, let decode = decodeArr, let logits = logitsOut else {
+        guard let model, let flat = frameArr, let ingest = ingestArr, let decode = decodeArr, let logits = logitsOut,
+              let providerA, let providerB, let optionsAB, let optionsBA else {
             throw WorkerEngineError.modelUnavailable
         }
         let flatIsFloat32Contig = (flat.dataType == .float32 && MultiArrayFastIO.isContiguous(flat) && flat.count >= 345)
@@ -1212,16 +1259,16 @@ private final class ProductionLSEEND {
         let logitsPtr = logitsIsFloat32Contig ? logits.dataPointer.assumingMemoryBound(to: Float.self) : nil
 
         var executedSteps = 0
-        while executedSteps < maxSteps && (mels.count / 23) - melHeadFrames >= 15 {
+        while executedSteps < totalSteps {
             try autoreleasepool {
-                let baseFloatOffset = melHeadFrames * 23
+                let baseFloatOffset = melFrontend.melHeadFrames * 23
                 if let flatPtr {
-                    _ = mels.withUnsafeBufferPointer { buf in
+                    _ = melFrontend.mels.withUnsafeBufferPointer { buf in
                         memcpy(flatPtr, buf.baseAddress!.advanced(by: baseFloatOffset), 345 * MemoryLayout<Float>.size)
                     }
                 } else {
                     for i in 0..<345 {
-                        flat[i] = NSNumber(value: mels[baseFloatOffset + i])
+                        flat[i] = NSNumber(value: melFrontend.mels[baseFloatOffset + i])
                     }
                 }
                 MultiArrayFastIO.writeScalar(ingest, value: 1.0)
@@ -1251,14 +1298,13 @@ private final class ProductionLSEEND {
                     }
                     masks.append(mask)
                 }
-                melHeadFrames += 10
+                melFrontend.advanceMelHead(byFrames: 10, compact: false)
                 modelSteps += 1
                 executedSteps += 1
             }
         }
-        if compactMels && melHeadFrames >= 1_024 {
-            mels.removeFirst(melHeadFrames * 23)
-            melHeadFrames = 0
+        if compactMels {
+            melFrontend.advanceMelHead(byFrames: 0, compact: true)
         }
         return masks
     }
@@ -2491,8 +2537,9 @@ private func runPass1SparseIslands(
 
     var globalSmoothed = [UInt16](repeating: 0, count: totalSteps)
     var globalRMS = [Float](repeating: 0.0, count: totalSteps)
+    let pass1BatchSamples8k = 256 * 800 // 25.6s (256 LS-EEND steps for Metal; chunked to 128 inside Accelerate)
     var chunk8k: [Float] = []
-    chunk8k.reserveCapacity(36_000)
+    chunk8k.reserveCapacity(pass1BatchSamples8k + 36_000)
 
     let maxSeekDriftSrc = max(16, Int64(srcFmt.sampleRate * 0.02)) // 20 ms tolerance
     let ratio = srcFmt.sampleRate / 16_000.0
@@ -2502,6 +2549,7 @@ private func runPass1SparseIslands(
             if islandIdx > 0 {
                 try lseend.reset()
             }
+            chunk8k.removeAll(keepingCapacity: true)
             let islandStart16k = Int64(island.startStep) * 1_600
             let islandEnd16k = Int64(island.endStep) * 1_600
             let islandSteps = island.endStep - island.startStep
@@ -2578,7 +2626,6 @@ private func runPass1SparseIslands(
                                     stepSampleCount = 0
                                 }
                             }
-                            chunk8k.removeAll(keepingCapacity: true)
                             var i = lo
                             if let carry = carryOddSample {
                                 chunk8k.append(0.5 * (carry + ptr[lo]))
@@ -2592,8 +2639,9 @@ private func runPass1SparseIslands(
                             if i < hi {
                                 carryOddSample = ptr[i]
                             }
-                            if !chunk8k.isEmpty {
+                            if chunk8k.count >= pass1BatchSamples8k {
                                 rawMasks.append(contentsOf: try lseend.push(chunk8k))
+                                chunk8k.removeAll(keepingCapacity: true)
                             }
                         }
                     }
@@ -2606,6 +2654,10 @@ private func runPass1SparseIslands(
                 }
             }
 
+            if !chunk8k.isEmpty {
+                rawMasks.append(contentsOf: try lseend.push(chunk8k))
+                chunk8k.removeAll(keepingCapacity: true)
+            }
             rawMasks.append(contentsOf: try lseend.finish())
             guard let islandSmoothed = checkedPass1Masks(
                 rawMasks, island: island, decodedSamples: islandSamplesConsumed, fileEnd16k: fileEnd16k
@@ -2649,12 +2701,12 @@ private func handleAnalyzeFile(_ data: Data) throws {
     let modelDir = URL(fileURLWithPath: req.model_dir, isDirectory: true)
     let audioURL = URL(fileURLWithPath: req.audio_path)
 
-    // Pass 1: On-demand sparse-track islands (<45% coverage) or bounded 4s full streaming decode ->
-    // exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND.
-    // Scoped inside autoreleasepool so LS-EEND CoreML model & temp dir deallocate BEFORE Pass 2 loads Community-1.
+    // Pass 1: On-demand sparse-track islands (<45% coverage) or bounded 25.6s (256-step) full streaming decode ->
+    // exact 2:1 decimation + 100ms stepRMS -> O(N) cursor ProductionLSEEND (offline Metal Full-FP32 / Accelerate fallback).
+    // Scoped inside autoreleasepool so LS-EEND Metal/CoreML buffers deallocate BEFORE Pass 2 loads Community-1.
     let (smoothed, stepRMS, pass1MS, pass1Islands): ([UInt16], [Float], Int, [Pass1Island]?) = try autoreleasepool {
         let p1Start = DispatchTime.now().uptimeNanoseconds
-        let lseend = try ProductionLSEEND(modelDir: modelDir)
+        let lseend = try ProductionLSEEND(modelDir: modelDir, executionMode: .offlineBatch)
         if let sparse = try runPass1SparseIslands(audioURL: audioURL, segments: req.segments, lseend: lseend) {
             let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
             return (sparse.smoothed, sparse.stepRMS, elapsed, sparse.islands)
@@ -2665,10 +2717,11 @@ private func handleAnalyzeFile(_ data: Data) throws {
         var stepEnergyAcc: Double = 0.0
         var stepSampleCount: Int = 0
         var carryOddSample: Float? = nil
+        let pass1BatchSamples8k = 256 * 800 // 25.6s (256 LS-EEND steps for Metal; chunked to 128 inside Accelerate)
         var chunk8k: [Float] = []
-        chunk8k.reserveCapacity(36_000)
+        chunk8k.reserveCapacity(pass1BatchSamples8k + 36_000)
 
-        try streamDecodeMono16k(audioURL, chunkSeconds: 4.0) { buf in
+        try streamDecodeMono16k(audioURL, chunkSeconds: 25.6) { buf in
             guard !buf.isEmpty else { return }
             for sampleIdx in 0..<buf.count {
                 let s = Double(buf[sampleIdx])
@@ -2681,7 +2734,6 @@ private func handleAnalyzeFile(_ data: Data) throws {
                     stepSampleCount = 0
                 }
             }
-            chunk8k.removeAll(keepingCapacity: true)
             var i = 0
             if let carry = carryOddSample {
                 chunk8k.append(0.5 * (carry + buf[0]))
@@ -2695,15 +2747,21 @@ private func handleAnalyzeFile(_ data: Data) throws {
             if i < buf.count {
                 carryOddSample = buf[i]
             }
-            if !chunk8k.isEmpty {
+            if chunk8k.count >= pass1BatchSamples8k {
                 rawMasks.append(contentsOf: try lseend.push(chunk8k))
+                chunk8k.removeAll(keepingCapacity: true)
             }
+        }
+        if !chunk8k.isEmpty {
+            rawMasks.append(contentsOf: try lseend.push(chunk8k))
+            chunk8k.removeAll(keepingCapacity: true)
         }
         rawMasks.append(contentsOf: try lseend.finish())
         let sm = ProductionLSEEND.medianSmooth(rawMasks)
         let elapsed = Int((DispatchTime.now().uptimeNanoseconds - p1Start) / 1_000_000)
         return (sm, rmsSteps, elapsed, nil)
     }
+    malloc_zone_pressure_relief(nil, 0)
 
     let ambientByStep = pass1AmbientByStep(smoothed: smoothed, stepRMS: stepRMS, islands: pass1Islands)
 
