@@ -1213,7 +1213,7 @@ class LegacyPlainTaskTests(unittest.TestCase):
         ):
             with self.subTest(kind=kind, variant=variant):
                 case, original = self._fixture(stale_links=True)
-                with case.store.read_transaction() as db:
+                with case.store.read_transaction(fenced=True) as db:
                     later = next(case.vault / a["path"] for a in case.store._all(db, ART)
                                  if a["kind"] == kind and case.vault / a["path"] != original)
                 line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
@@ -1231,7 +1231,7 @@ class LegacyPlainTaskTests(unittest.TestCase):
                 }[variant]
                 later.write_text(later.read_text().replace(link, replacement))
                 self._assert_rebind(case)
-                with case.store.read_transaction() as db:
+                with case.store.read_transaction(fenced=True) as db:
                     owners = [case.vault / r["path"] for r in case.store._all(db, ART) if r.get("anchors")]
                 self.assertEqual(owners, [original])
 
@@ -1274,7 +1274,7 @@ class LegacyPlainTaskTests(unittest.TestCase):
         from live.store import LiveError
 
         case, original = self._fixture(stale_links=True)
-        with case.store.read_transaction() as db:
+        with case.store.read_transaction(fenced=True) as db:
             page = next(case.vault / a["path"] for a in case.store._all(db, ART) if a["kind"] == "personal")
         line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
         checked = line.replace("- ", "- [x] ", 1)
