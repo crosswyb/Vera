@@ -121,14 +121,19 @@ def parse_worktree_list(main_dir: Path) -> list[dict[str, str | bool]]:
     return entries
 
 
-def _git_status_counts(worktree_path: Path) -> tuple[int, int] | None:
-    result = _run_git(worktree_path, "status", "--porcelain", "--untracked-files=normal")
+def _git_status_counts(worktree_path: Path, head: str, branch: str) -> tuple[int, int] | None:
+    result = _run_git(worktree_path, "status", "--porcelain=v2", "--branch", "--untracked-files=normal")
     if result.returncode != 0:
+        return None
+    lines = result.stdout.splitlines()
+    if f"# branch.oid {head}" not in lines or f"# branch.head {branch}" not in lines:
         return None
     dirty_tracked = 0
     untracked = 0
-    for line in result.stdout.splitlines():
-        if line.startswith("??"):
+    for line in lines:
+        if line.startswith("# "):
+            continue
+        if line.startswith("? "):
             untracked += 1
         elif line.strip():
             dirty_tracked += 1
@@ -149,6 +154,18 @@ def _registered_worktree_paths(entries: list[dict[str, str | bool]]) -> set[Path
         wt_path = Path(str(entry["worktree"]))
         registered_paths.add(wt_path.resolve() if wt_path.exists() else wt_path)
     return registered_paths
+
+
+def _merge_status(main_dir: Path, base_ref: str, head: str) -> str:
+    ancestor = _run_git(main_dir, "merge-base", "--is-ancestor", head, base_ref)
+    if ancestor.returncode == 0:
+        return "removable_merged"
+    if ancestor.returncode == 1:
+        cherry = _run_git(main_dir, "cherry", base_ref, head)
+        lines = [line for line in cherry.stdout.splitlines() if line.strip()]
+        if cherry.returncode == 0 and lines and all(line.startswith("-") for line in lines):
+            return "review_rebased"
+    return "keep_unmerged"
 
 
 def _inspect_single_worktree(
@@ -177,9 +194,9 @@ def _inspect_single_worktree(
     if _is_path_inside(cwd_real, wt_real):
         return WorktreeItem(str(wt_real), branch, head, size_kb, "protected_cwd", "current working directory")
 
-    counts = _git_status_counts(wt_real)
+    counts = _git_status_counts(wt_real, head, branch)
     if counts is None:
-        return WorktreeItem(str(wt_real), branch, head, size_kb, "keep_error", "git status failed")
+        return WorktreeItem(str(wt_real), branch, head, size_kb, "keep_error", "git status failed or checkout changed")
 
     dirty_tracked, untracked = counts
     if dirty_tracked > 0 or untracked > 0:
@@ -194,16 +211,14 @@ def _inspect_single_worktree(
             untracked=untracked,
         )
 
-    is_ancestor = _run_git(main_dir, "merge-base", "--is-ancestor", head, base_ref).returncode == 0
-    if is_ancestor:
+    merge_status = _merge_status(main_dir, base_ref, head)
+    if merge_status == "removable_merged":
         return WorktreeItem(str(wt_real), branch, head, size_kb, "removable_merged", f"merged into {base_ref}")
 
     ahead_res = _run_git(main_dir, "rev-list", "--count", f"{base_ref}..{head}")
     ahead = int(ahead_res.stdout.strip()) if ahead_res.returncode == 0 and ahead_res.stdout.strip().isdigit() else 1
 
-    cherry_res = _run_git(main_dir, "cherry", base_ref, head)
-    cherry_lines = [line for line in cherry_res.stdout.splitlines() if line.strip()]
-    if cherry_res.returncode == 0 and cherry_lines and all(line.startswith("-") for line in cherry_lines):
+    if merge_status == "review_rebased":
         return WorktreeItem(
             str(wt_real),
             branch,
@@ -310,13 +325,17 @@ _COREML_BUNDLE_NAMES = frozenset({
 
 
 def _speaker_worker_running() -> bool:
-    result = subprocess.run(
-        ["pgrep", "-u", str(os.geteuid()), "-x", "SpeakerWorker"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    return result.returncode == 0
+    try:
+        result = subprocess.run(
+            ["pgrep", "-u", str(os.geteuid()), "-x", "SpeakerWorker"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except OSError:
+        return True
+    # Only exit status 1 positively establishes that no worker matched.
+    return result.returncode != 1
 
 
 def _abandoned_coreml_scratch(path: Path, *, speaker_worker_running: bool | None = None) -> bool:
@@ -488,13 +507,18 @@ def inspect_tmp_dirs(
         return list(pool.map(_inspect_entry, entries))
 
 
-def _remove_worktree_safe(main_dir: Path, wt_path: Path) -> tuple[bool, str]:
+def _remove_worktree_safe(main_dir: Path, item: WorktreeItem, base_ref: str) -> tuple[bool, str]:
+    wt_path = Path(item.path)
+    if wt_path.is_symlink() or not (wt_path / ".git").is_file() or (wt_path / ".git").is_symlink():
+        return False, "refused: worktree path or metadata replaced"
     guard = _repository_guard(wt_path, registered=True)
     if guard:
         return False, guard[1]
-    counts = _git_status_counts(wt_path)
+    if _merge_status(main_dir, base_ref, item.head) != item.status:
+        return False, "refused: merge status changed before removal"
+    counts = _git_status_counts(wt_path, item.head, item.branch)
     if counts is None:
-        return False, "git status check failed before removal"
+        return False, "refused: git status failed or checkout changed before removal"
     if counts[0] > 0 or counts[1] > 0:
         return False, f"refused: worktree became dirty ({counts[0]} modified, {counts[1]} untracked)"
 
@@ -589,7 +613,7 @@ def run_cleanup(
         tmp_root_real = tmp_root.resolve() if tmp_root.exists() else tmp_root
 
         for item in planned_wt:
-            ok, msg = _remove_worktree_safe(main_dir, Path(item.path))
+            ok, msg = _remove_worktree_safe(main_dir, item, base_ref)
             if ok:
                 actions["removed_worktrees"].append({"path": item.path, "branch": item.branch, "note": msg})
             else:

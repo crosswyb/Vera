@@ -280,6 +280,40 @@ printf 'dirty inside tmp\\n' > "$tmp_dirty_wt/README.md"
             by_path = {Path(item["path"]).resolve(): item["status"] for item in report["worktrees"]}
             self.assertEqual(by_path[wt_cwd.resolve()], "protected_cwd")
 
+    def test_apply_rechecks_head_and_branch_after_the_worktree_scan(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main, wt_root, tmp_root = self._init_workspace(root)
+            changed = self._add_worktree(main, wt_root / "changed", "feat/changed")
+            switched = self._add_worktree(main, wt_root / "switched", "feat/switched")
+            initial_scan = clean_worktrees.inspect_worktrees(main, "origin/main", cwd=root)
+            _git(changed, "commit", "--allow-empty", "-m", "unmerged work after inspection")
+            _git(switched, "switch", "--detach", "HEAD")
+            with patch.object(clean_worktrees, "inspect_worktrees", return_value=initial_scan):
+                result = clean_worktrees.run_cleanup(
+                    main, "origin/main", wt_root, apply=True, tmp_root=tmp_root, cwd=root
+                )
+            self.assertEqual(result["actions"]["removed_worktrees"], [])
+            self.assertEqual(len(result["actions"]["errors"]), 2)
+            self.assertEqual(_git(changed, "log", "-1", "--format=%s"), "unmerged work after inspection")
+            self.assertEqual(_git(switched, "branch", "--show-current"), "")
+
+    def test_apply_rechecks_base_before_removing_a_previously_merged_head(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            main, wt_root, tmp_root = self._init_workspace(root)
+            changed = self._add_worktree(main, wt_root / "changed", "feat/changed")
+            _git(changed, "commit", "--allow-empty", "-m", "was merged before base changed")
+            _git(main, "branch", "integration", "feat/changed")
+            initial_scan = clean_worktrees.inspect_worktrees(main, "integration", cwd=root)
+            _git(main, "branch", "-f", "integration", "main")
+            with patch.object(clean_worktrees, "inspect_worktrees", return_value=initial_scan):
+                result = clean_worktrees.run_cleanup(
+                    main, "integration", wt_root, apply=True, tmp_root=tmp_root, cwd=root
+                )
+            self.assertEqual(result["actions"]["removed_worktrees"], [])
+            self.assertTrue(changed.exists())
+
     def test_tmp_symlink_never_deletes_target_and_nested_worktree_parent_is_protected(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -371,6 +405,19 @@ printf 'dirty inside tmp\\n' > "$tmp_dirty_wt/README.md"
                 self.assertEqual(status(), "protected_tmp")
                 sym.unlink()
                 self.assertEqual(status(), "tmp_removable")
+
+    def test_worker_probe_errors_cannot_authorize_scratch_removal(self):
+        with tempfile.TemporaryDirectory() as td:
+            scratch = Path(td) / "vera-spk-coreml-fixture"
+            (scratch / "Embedding.mlmodelc").mkdir(parents=True)
+            scratch.chmod(0o700)
+            for returncode in (0, 1, 2, 3, -9):
+                with self.subTest(returncode=returncode), patch.object(
+                    clean_worktrees.subprocess, "run", return_value=subprocess.CompletedProcess([], returncode)
+                ):
+                    self.assertEqual(clean_worktrees._abandoned_build(scratch), returncode == 1)
+            with patch.object(clean_worktrees.subprocess, "run", side_effect=FileNotFoundError):
+                self.assertFalse(clean_worktrees._abandoned_build(scratch))
 
     def test_parallel_inspection_caches_speaker_worker_check_and_avoids_duplicate_apply_scan(self):
         with tempfile.TemporaryDirectory() as td:
