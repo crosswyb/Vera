@@ -106,7 +106,7 @@ private final class LineReader: @unchecked Sendable {
     init(_ handle: FileHandle, limit: Int = 65_536) { self.handle = handle; self.limit = limit }
     func start(line: @escaping (Data) -> Void, ended: @escaping () -> Void) {
         DispatchQueue.global(qos: .userInitiated).async { [self] in
-            var buffer = Data()
+            var splitter = ByteLineSplitter(maxLineBytes: limit, initialCapacity: 8_192)
             defer { ended() }
             var chunk = [UInt8](repeating: 0, count: 4096)
             while true {
@@ -115,13 +115,10 @@ private final class LineReader: @unchecked Sendable {
                 let received = chunk.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress!, $0.count) }
                 if received < 0, errno == EINTR { continue }
                 guard received > 0 else { return }
-                buffer.append(contentsOf: chunk.prefix(received))
-                while let end = buffer.firstIndex(of: 10) {
-                    guard buffer.distance(from: buffer.startIndex, to: end) <= limit else { return }
-                    let value = Data(buffer[..<end]); buffer.removeSubrange(...end)
-                    line(value)
+                let withinLimit = chunk.withUnsafeBufferPointer { buf in
+                    splitter.append(UnsafeBufferPointer(start: buf.baseAddress, count: received), onLine: line)
                 }
-                guard buffer.count <= limit else { return }
+                guard withinLimit else { return }
             }
         }
     }
@@ -158,6 +155,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         build: (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String).flatMap(Int.init))
     private var updateTask: Task<Void, Never>?
     private var updateReadinessTask: Task<Void, Never>?
+    private var updateLastPublishedState: String = ""
+    private var updateLastPublishedBytes: Int64 = 0
+    private var updateLastProgressPublish: ContinuousClock.Instant?
     private var updateBackendBlockReason = "正在确认会议与任务状态…"
     private var updatePromptVisible = false
     private var updatePromptPending = false
@@ -837,9 +837,28 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         checkForUpdates(showResult: true)
     }
 
+    private func handleUpdateStateChange() {
+        let state = updates.payload["state"] as? String ?? ""
+        let stateChanged = (state != updateLastPublishedState)
+        updateLastPublishedState = state
+        let now = ContinuousClock.now
+        let isDownloadingProgress = (state == "downloading" && !stateChanged)
+        let isFirstBytes = (updateLastPublishedBytes == 0 && updates.downloadedBytes > 0)
+        let isBoundary = (updates.downloadedBytes <= 0)
+            || isFirstBytes
+            || (updates.totalBytes > 0 && updates.downloadedBytes >= updates.totalBytes)
+        if !isDownloadingProgress || isBoundary
+            || updateLastProgressPublish == nil
+            || updateLastProgressPublish!.duration(to: now) >= .milliseconds(115) {
+            updateLastProgressPublish = now
+            updateLastPublishedBytes = updates.downloadedBytes
+            publishNativeState()
+        }
+    }
+
     private func startUpdateChecks() {
         guard speakerQA == nil, updateTask == nil else { return }
-        updates.didChange = { [weak self] in self?.publishNativeState() }
+        updates.didChange = { [weak self] in self?.handleUpdateStateChange() }
         updates.didPrepare = { [weak self] in Task { await self?.promptToInstallUpdate() } }
         updateReadinessTask = Task { [weak self] in
             while !Task.isCancelled {

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum AudioSourceKind: String, Codable, CaseIterable, Sendable {
@@ -63,7 +64,57 @@ public struct AudioEvent: Codable, Sendable {
         self.seq = seq
         self.type = type
         self.source = source
-        self.occurredAt = ISO8601DateFormatter().string(from: now)
+        self.occurredAt = Self.formatISO8601UTC(now)
+    }
+
+    /// Formats a `Date` as UTC `YYYY-MM-DDTHH:MM:SSZ`, byte-for-byte identical to
+    /// `ISO8601DateFormatter().string(from:)` without per-event ICU formatter allocation.
+    public static func formatISO8601UTC(_ date: Date) -> String {
+        let raw = date.timeIntervalSince1970
+        guard raw.isFinite else { return ISO8601DateFormatter().string(from: date) }
+        // Match Foundation ISO8601DateFormatter (ICU UDate millisecond rounding before second floor).
+        let floored = floor((raw * 1000.0).rounded(.toNearestOrEven) / 1000.0)
+        // [0000-01-01T00:00:00Z, 9999-12-31T23:59:59Z]
+        guard floored >= -62_167_219_200.0 && floored <= 253_402_300_799.0 else {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        var t = time_t(floored)
+        var utc = tm()
+        guard gmtime_r(&t, &utc) != nil else {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        let year = Int(utc.tm_year) + 1900
+        let month = Int(utc.tm_mon) + 1
+        let day = Int(utc.tm_mday)
+        let hour = Int(utc.tm_hour)
+        let minute = Int(utc.tm_min)
+        let second = Int(utc.tm_sec)
+        guard (0...9999).contains(year) else {
+            return ISO8601DateFormatter().string(from: date)
+        }
+        return String(unsafeUninitializedCapacity: 20) { buf in
+            buf[0] = UInt8(48 + (year / 1000) % 10)
+            buf[1] = UInt8(48 + (year / 100) % 10)
+            buf[2] = UInt8(48 + (year / 10) % 10)
+            buf[3] = UInt8(48 + year % 10)
+            buf[4] = 45 // '-'
+            buf[5] = UInt8(48 + month / 10)
+            buf[6] = UInt8(48 + month % 10)
+            buf[7] = 45 // '-'
+            buf[8] = UInt8(48 + day / 10)
+            buf[9] = UInt8(48 + day % 10)
+            buf[10] = 84 // 'T'
+            buf[11] = UInt8(48 + hour / 10)
+            buf[12] = UInt8(48 + hour % 10)
+            buf[13] = 58 // ':'
+            buf[14] = UInt8(48 + minute / 10)
+            buf[15] = UInt8(48 + minute % 10)
+            buf[16] = 58 // ':'
+            buf[17] = UInt8(48 + second / 10)
+            buf[18] = UInt8(48 + second % 10)
+            buf[19] = 90 // 'Z'
+            return 20
+        }
     }
 }
 

@@ -140,7 +140,42 @@ struct ReleaseCheckSmoke {
         await unavailable.check(automatically: true)
         try require(persistentFailures == 2 && unavailable.payload["failureStage"] as? String == "check",
                     "A persistent timeout should stop after one recovery attempt")
+        // Verify 120ms download progress throttle: first packet, >=120ms ticks, completion & retry-0 reset fire immediately;
+        // rapid 6,250-chunk bursts collapse without flooding didChange/publishNativeState.
+        let throttle = VeraDownloadProgressThrottle(interval: .milliseconds(120))
+        let baseInstant = ContinuousClock.now
+        try require(throttle.shouldEmit(received: 0, total: 200_000_000, now: baseInstant), "initial 0 must emit")
+        try require(!throttle.shouldEmit(received: 0, total: 200_000_000, now: baseInstant.advanced(by: .milliseconds(5))), "duplicate 0 suppressed")
+        try require(throttle.shouldEmit(received: 32_768, total: 200_000_000, now: baseInstant.advanced(by: .milliseconds(1))), "first non-zero packet must emit immediately")
+        var burstEmits = 0
+        for i in 2..<6_250 {
+            let t = baseInstant.advanced(by: .microseconds(Int64(i) * 200)) // 1.25s total span across 6,250 chunks
+            if throttle.shouldEmit(received: Int64(i) * 32_000, total: 200_000_000, now: t) {
+                burstEmits += 1
+            }
+        }
+        try require(burstEmits >= 8 && burstEmits <= 14, "6,250 chunks over 1.25s should throttle to ~10 ticks, got \(burstEmits)")
+        try require(throttle.shouldEmit(received: 200_000_000, total: 200_000_000, now: baseInstant.advanced(by: .milliseconds(1251))), "completion must emit immediately")
+        try require(throttle.shouldEmit(received: 0, total: 200_000_000, now: baseInstant.advanced(by: .milliseconds(1252))), "retry reset to 0 must emit immediately")
+
+        var checkerNotifications = 0
+        let throttledChecker = VeraUpdateChecker(version: "0.1.0", build: 57, fetchLatest: { newer }, prepareUpdate: { _, progress, stageChanged in
+            stageChanged(.downloading)
+            for i in 0..<2_000 {
+                progress(Int64(i) * 32_768, 200_000_000)
+            }
+            progress(200_000_000, 200_000_000)
+            try await Task.sleep(for: .milliseconds(20))
+            stageChanged(.verifying)
+            return URL(fileURLWithPath: "/tmp/synthetic-throttled.app")
+        })
+        throttledChecker.didChange = { checkerNotifications += 1 }
+        await throttledChecker.check()
+        try require(throttledChecker.prepared != nil && checkerNotifications <= 10,
+                    "2,000 rapid progress updates should be throttled to <=10 didChange notifications, got \(checkerNotifications)")
+
         print("PASS: a temporary check timeout recovers automatically, and a persistent timeout stops after two requests")
+        print("PASS: 120ms update download progress throttle collapses 6,250-chunk bursts while preserving first/completion/stage edges")
         print("PASS: release validation, automatic interval, manual retry, failed refresh, older release, and shared requests")
         if CommandLine.arguments.contains("--live") {
             let live = try await VeraRelease.latest()

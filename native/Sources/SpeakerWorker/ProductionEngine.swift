@@ -37,13 +37,15 @@ private enum MultiArrayFastIO {
 
     @inline(__always)
     static func isContiguous(_ arr: MLMultiArray) -> Bool {
-        let shape = arr.shape.map(\.intValue)
-        let strides = arr.strides.map(\.intValue)
-        guard shape.count == strides.count, !shape.isEmpty else { return false }
+        let shape = arr.shape
+        let strides = arr.strides
+        let rank = shape.count
+        guard rank == strides.count, rank > 0 else { return false }
         var expected = 1
-        for i in stride(from: shape.count - 1, through: 0, by: -1) {
-            if shape[i] > 1 && strides[i] != expected { return false }
-            expected *= max(1, shape[i])
+        for i in stride(from: rank - 1, through: 0, by: -1) {
+            let dim = shape[i].intValue
+            if dim > 1 && strides[i].intValue != expected { return false }
+            expected *= max(1, dim)
         }
         return true
     }
@@ -63,6 +65,23 @@ private enum MultiArrayFastIO {
             return arr.dataPointer.assumingMemoryBound(to: Float.self)[flatIndex]
         }
         return arr[flatIndex].floatValue
+    }
+
+    /// Reads `count` contiguous floats with a single contiguity check + `memcpy`,
+    /// eliminating per-element `shape`/`strides` heap allocations.
+    static func readFloats(_ arr: MLMultiArray, count: Int) -> [Float] {
+        let n = min(count, arr.count)
+        guard n > 0 else { return [] }
+        if arr.dataType == .float32, isContiguous(arr) {
+            let src = arr.dataPointer.assumingMemoryBound(to: Float.self)
+            return [Float](unsafeUninitializedCapacity: n) { dst, initializedCount in
+                memcpy(dst.baseAddress!, src, n * MemoryLayout<Float>.size)
+                initializedCount = n
+            }
+        }
+        var out = [Float](repeating: 0, count: n)
+        for i in 0..<n { out[i] = arr[i].floatValue }
+        return out
     }
 
     static func copyFlat(_ src: MLMultiArray, to dst: MLMultiArray) {
@@ -756,7 +775,7 @@ private final class Community1Embedder {
                   eOut.count == 256 else {
                 throw WorkerEngineError.modelUnavailable
             }
-            return (0..<256).map { MultiArrayFastIO.readFloat(eOut, flatIndex: $0) }
+            return MultiArrayFastIO.readFloats(eOut, count: 256)
         }
         guard let norm = normalizeVector(raw) else { throw WorkerEngineError.modelUnavailable }
         return norm
@@ -1099,10 +1118,59 @@ private final class ProductionLSEEND {
         return masks
     }
 
+    /// Bit-parallel 3-input majority across 10 speaker slots (true iff >= 2 of 3 bits set).
+    @inline(__always)
+    static func maj3(_ a: UInt16, _ b: UInt16, _ c: UInt16) -> UInt16 {
+        ((a & b) | (c & (a | b))) & 0x03FF
+    }
+
+    /// Bit-parallel 5-input majority across 10 speaker slots (true iff >= 3 of 5 bits set).
+    /// Also computes exact >= 3 of 4 when `e == 0`.
+    @inline(__always)
+    static func maj5(_ a: UInt16, _ b: UInt16, _ c: UInt16, _ d: UInt16, _ e: UInt16) -> UInt16 {
+        let ab = a & b
+        let aOrb = a | b
+        let abc1 = aOrb | c
+        let abc2 = ab | (c & aOrb)
+        let abc3 = ab & c
+        let de1 = d | e
+        let de2 = d & e
+        return (abc3 | (abc2 & de1) | (abc1 & de2)) & 0x03FF
+    }
+
     /// 5-frame (500ms) per-slot median filter eliminates single-frame glitches while preserving real overlap.
     static func medianSmooth(_ masks: [UInt16], radius: Int = 2) -> [UInt16] {
-        guard masks.count > 2 else { return masks }
         let n = masks.count
+        guard n > 2 else { return masks }
+        if radius == 2 {
+            var out = [UInt16](repeating: 0, count: n)
+            masks.withUnsafeBufferPointer { src in
+                out.withUnsafeMutableBufferPointer { dst in
+                    guard let s = src.baseAddress, let d = dst.baseAddress else { return }
+                    if n == 3 {
+                        let m = maj3(s[0], s[1], s[2])
+                        d[0] = m; d[1] = m; d[2] = m
+                        return
+                    }
+                    if n == 4 {
+                        let m0 = maj3(s[0], s[1], s[2])
+                        let m1 = maj5(s[0], s[1], s[2], s[3], 0)
+                        let m3 = maj3(s[1], s[2], s[3])
+                        d[0] = m0; d[1] = m1; d[2] = m1; d[3] = m3
+                        return
+                    }
+                    d[0] = maj3(s[0], s[1], s[2])
+                    d[1] = maj5(s[0], s[1], s[2], s[3], 0)
+                    let lastMid = n - 2
+                    for i in 2..<lastMid {
+                        d[i] = maj5(s[i - 2], s[i - 1], s[i], s[i + 1], s[i + 2])
+                    }
+                    d[n - 2] = maj5(s[n - 4], s[n - 3], s[n - 2], s[n - 1], 0)
+                    d[n - 1] = maj3(s[n - 3], s[n - 2], s[n - 1])
+                }
+            }
+            return out
+        }
         var out = [UInt16](repeating: 0, count: n)
         for i in 0..<n {
             let lo = max(0, i - radius)
@@ -1131,11 +1199,11 @@ private final class OnlineCosineClusterer {
         var parentID: String?
     }
 
-    private struct ActiveRoot {
-        let rootIndex: Int
+    private struct CachedRoot {
+        var rootIndex: Int
         let groupID: String
-        let count: Int
-        let centroid: [Float]
+        var totalSum: [Double]
+        var count: Int
     }
 
     private let threshold: Double
@@ -1149,6 +1217,13 @@ private final class OnlineCosineClusterer {
     private(set) var anchoredGroups: Set<String> = []
     private var pendingAnchoredMerges: [String: Set<String>] = [:]
 
+    // Incrementally maintained root centroid matrix (K x D row-major Float32) for vDSP_mmul scoring.
+    private var cachedDim: Int = 0
+    private var cachedRoots: [CachedRoot] = []
+    private var centroidMat: [Float] = []
+    private var scoreBuf: [Float] = []
+    private var cacheValid: Bool = false
+
     init(threshold: Double = 0.55) {
         self.threshold = threshold
     }
@@ -1161,23 +1236,120 @@ private final class OnlineCosineClusterer {
         return embedding.map { Double($0) / norm }
     }
 
-    private func activeRoots(dimension: Int) -> [ActiveRoot] {
-        var roots: [ActiveRoot] = []
-        roots.reserveCapacity(subclusters.count)
+    private func ensureCache(dimension: Int) {
+        if cacheValid && cachedDim == dimension { return }
+        cachedRoots.removeAll(keepingCapacity: true)
+        centroidMat.removeAll(keepingCapacity: true)
+        cachedDim = dimension
+
+        var rootPosByID: [String: Int] = [:]
+        rootPosByID.reserveCapacity(subclusters.count)
         for (idx, sub) in subclusters.enumerated() where sub.parentID == nil {
-            var totalSum = sub.ownSum
-            var totalCount = sub.ownCount
-            for child in subclusters where child.parentID == sub.groupID {
-                let n = min(totalSum.count, child.ownSum.count)
-                for d in 0..<n { totalSum[d] += child.ownSum[d] }
-                totalCount += child.ownCount
-            }
-            let norm = sqrt(totalSum.reduce(0.0) { $0 + $1 * $1 })
-            guard totalSum.count == dimension, norm.isFinite && norm > 1e-8 else { continue }
-            let centroid = totalSum.map { Float($0 / norm) }
-            roots.append(ActiveRoot(rootIndex: idx, groupID: sub.groupID, count: totalCount, centroid: centroid))
+            rootPosByID[sub.groupID] = cachedRoots.count
+            cachedRoots.append(CachedRoot(
+                rootIndex: idx,
+                groupID: sub.groupID,
+                totalSum: sub.ownSum,
+                count: sub.ownCount
+            ))
         }
-        return roots
+        for child in subclusters {
+            guard let pid = child.parentID, let pos = rootPosByID[pid] else { continue }
+            let n = min(cachedRoots[pos].totalSum.count, child.ownSum.count)
+            for d in 0..<n {
+                cachedRoots[pos].totalSum[d] += child.ownSum[d]
+            }
+            cachedRoots[pos].count += child.ownCount
+        }
+
+        var validRoots: [CachedRoot] = []
+        validRoots.reserveCapacity(cachedRoots.count)
+        centroidMat.reserveCapacity(cachedRoots.count * dimension)
+        for r in cachedRoots {
+            guard r.totalSum.count == dimension else { continue }
+            var sq = 0.0
+            for d in 0..<dimension {
+                let v = r.totalSum[d]
+                sq += v * v
+            }
+            let norm = sqrt(sq)
+            guard norm.isFinite && norm > 1e-8 else { continue }
+            for d in 0..<dimension {
+                centroidMat.append(Float(r.totalSum[d] / norm))
+            }
+            validRoots.append(r)
+        }
+        cachedRoots = validRoots
+        cacheValid = true
+    }
+
+    private func updateCentroidRow(at pos: Int) {
+        let dim = cachedDim
+        var sq = 0.0
+        let sum = cachedRoots[pos].totalSum
+        for d in 0..<dim {
+            let v = sum[d]
+            sq += v * v
+        }
+        let norm = sqrt(sq)
+        guard norm.isFinite && norm > 1e-8 else {
+            cacheValid = false
+            return
+        }
+        let rowBase = pos * dim
+        for d in 0..<dim {
+            centroidMat[rowBase + d] = Float(sum[d] / norm)
+        }
+    }
+
+    private func removeCachedRoot(at pos: Int) {
+        let dim = cachedDim
+        let rowStart = pos * dim
+        centroidMat.removeSubrange(rowStart..<(rowStart + dim))
+        cachedRoots.remove(at: pos)
+    }
+
+    private func scoreAllRoots(against query: [Float], dim: Int) {
+        let k = cachedRoots.count
+        guard k > 0 else { return }
+        if scoreBuf.count < k {
+            scoreBuf = [Float](repeating: 0, count: max(k, 64))
+        }
+        centroidMat.withUnsafeBufferPointer { matPtr in
+            query.withUnsafeBufferPointer { qPtr in
+                scoreBuf.withUnsafeMutableBufferPointer { outPtr in
+                    vDSP_mmul(
+                        matPtr.baseAddress!, 1,
+                        qPtr.baseAddress!, 1,
+                        outPtr.baseAddress!, 1,
+                        vDSP_Length(k),
+                        vDSP_Length(1),
+                        vDSP_Length(dim)
+                    )
+                }
+            }
+        }
+    }
+
+    private func scoreAllRoots(againstRow rowIndex: Int, dim: Int) {
+        let k = cachedRoots.count
+        guard k > 0 else { return }
+        if scoreBuf.count < k {
+            scoreBuf = [Float](repeating: 0, count: max(k, 64))
+        }
+        centroidMat.withUnsafeBufferPointer { matPtr in
+            scoreBuf.withUnsafeMutableBufferPointer { outPtr in
+                let base = matPtr.baseAddress!
+                vDSP_mmul(
+                    base, 1,
+                    base.advanced(by: rowIndex * dim), 1,
+                    outPtr.baseAddress!, 1,
+                    vDSP_Length(k),
+                    vDSP_Length(1),
+                    vDSP_Length(dim)
+                )
+            }
+        }
     }
 
     private func hasChildren(_ rootID: String) -> Bool {
@@ -1239,6 +1411,7 @@ private final class OnlineCosineClusterer {
                 flips.append((from: parentID, into: cID))
             }
         }
+        cacheValid = false
         return flips
     }
 
@@ -1248,25 +1421,33 @@ private final class OnlineCosineClusterer {
         let dim = unit.count
         let normFloat = unit.map(Float.init)
 
-        let roots = activeRoots(dimension: dim)
-        var bestRoot: ActiveRoot?
+        ensureCache(dimension: dim)
+        var bestPos = -1
         var bestScore = -2.0
-        for r in roots {
-            let s = cosineSimilarity(r.centroid, normFloat)
-            if s > bestScore {
-                bestScore = s
-                bestRoot = r
+        if !cachedRoots.isEmpty {
+            scoreAllRoots(against: normFloat, dim: dim)
+            for pos in 0..<cachedRoots.count {
+                let s = Double(scoreBuf[pos])
+                if s > bestScore {
+                    bestScore = s
+                    bestPos = pos
+                }
             }
         }
 
         var assignedGID: String
-        if let hit = bestRoot, bestScore >= threshold {
+        if bestPos >= 0 && bestScore >= threshold {
+            let rootIndex = cachedRoots[bestPos].rootIndex
             for d in 0..<dim {
-                subclusters[hit.rootIndex].ownSum[d] += unit[d]
+                subclusters[rootIndex].ownSum[d] += unit[d]
+                cachedRoots[bestPos].totalSum[d] += unit[d]
             }
-            subclusters[hit.rootIndex].ownCount += 1
-            assignedGID = hit.groupID
+            subclusters[rootIndex].ownCount += 1
+            cachedRoots[bestPos].count += 1
+            updateCentroidRow(at: bestPos)
+            assignedGID = cachedRoots[bestPos].groupID
         } else {
+            var didRemoveSubcluster = false
             if subclusters.count >= maxClusters {
                 // Tier 1: Losslessly fold oldest unanchored absorbed child into its parent root (zero centroid drift).
                 if let foldIdx = subclusters.indices
@@ -1285,6 +1466,7 @@ private final class OnlineCosineClusterer {
                     }
                     subclusters[pIdx].ownCount += child.ownCount
                     subclusters.remove(at: foldIdx)
+                    didRemoveSubcluster = true
                 } else if let evictIdx = subclusters.indices
                     // Tier 2: Evict oldest aged unanchored childless root singleton.
                     .filter({ idx in
@@ -1298,12 +1480,14 @@ private final class OnlineCosineClusterer {
                     })
                     .min(by: { subclusters[$0].createdStep < subclusters[$1].createdStep }) {
                     subclusters.remove(at: evictIdx)
+                    didRemoveSubcluster = true
                 } else {
                     return (nil, [])
                 }
             }
             let gid = "g\(nextGroupNumber)"
             nextGroupNumber += 1
+            let newIdx = subclusters.count
             subclusters.append(Subcluster(
                 groupID: gid,
                 ownSum: unit,
@@ -1311,6 +1495,17 @@ private final class OnlineCosineClusterer {
                 createdStep: currentStep,
                 parentID: nil
             ))
+            if didRemoveSubcluster {
+                cacheValid = false
+            } else if cacheValid && cachedDim == dim {
+                cachedRoots.append(CachedRoot(
+                    rootIndex: newIdx,
+                    groupID: gid,
+                    totalSum: unit,
+                    count: 1
+                ))
+                centroidMat.append(contentsOf: normFloat)
+            }
             assignedGID = gid
         }
 
@@ -1318,39 +1513,47 @@ private final class OnlineCosineClusterer {
 
         // Target-bound consolidation Step 1: repeatedly merge mature (count >= 2) root pairs involving assignedGID.
         while true {
-            let curRoots = activeRoots(dimension: dim)
-            guard let target = curRoots.first(where: { $0.groupID == assignedGID }),
-                  target.count >= 2 else { break }
+            ensureCache(dimension: dim)
+            guard let targetPos = cachedRoots.firstIndex(where: { $0.groupID == assignedGID }),
+                  cachedRoots[targetPos].count >= 2 else { break }
+            let target = cachedRoots[targetPos]
             let targetAnchored = anchoredGroups.contains(target.groupID)
-            var bestOther: ActiveRoot?
+            scoreAllRoots(againstRow: targetPos, dim: dim)
+
+            var bestOtherPos = -1
             var bestSim = -2.0
-            for other in curRoots where other.groupID != target.groupID && other.count >= 2 {
+            for pos in 0..<cachedRoots.count where pos != targetPos {
+                let other = cachedRoots[pos]
+                guard other.count >= 2 else { continue }
                 if targetAnchored && anchoredGroups.contains(other.groupID) {
                     continue // cannot-link between two user/undo-anchored groups
                 }
-                let sim = cosineSimilarity(target.centroid, other.centroid)
+                let sim = Double(scoreBuf[pos])
                 if sim >= mergeThreshold && sim > bestSim {
                     bestSim = sim
-                    bestOther = other
+                    bestOtherPos = pos
                 }
             }
-            guard let partner = bestOther else { break }
+            guard bestOtherPos >= 0 else { break }
+            let partner = cachedRoots[bestOtherPos]
             let partnerAnchored = anchoredGroups.contains(partner.groupID)
-            let dst: ActiveRoot
-            let src: ActiveRoot
+            let dstPos: Int
+            let srcPos: Int
             if partnerAnchored && !targetAnchored {
-                dst = partner
-                src = target
+                dstPos = bestOtherPos
+                srcPos = targetPos
             } else if targetAnchored && !partnerAnchored {
-                dst = target
-                src = partner
+                dstPos = targetPos
+                srcPos = bestOtherPos
             } else if partner.count > target.count || (partner.count == target.count && partner.rootIndex < target.rootIndex) {
-                dst = partner
-                src = target
+                dstPos = bestOtherPos
+                srcPos = targetPos
             } else {
-                dst = target
-                src = partner
+                dstPos = targetPos
+                srcPos = bestOtherPos
             }
+            let dst = cachedRoots[dstPos]
+            let src = cachedRoots[srcPos]
             // Depth-1 path compression: re-parent both src and src's children to dst.groupID.
             subclusters[src.rootIndex].parentID = dst.groupID
             for idx in subclusters.indices where subclusters[idx].parentID == src.groupID {
@@ -1361,49 +1564,81 @@ private final class OnlineCosineClusterer {
             }
             mergedSet.insert(src.groupID)
             assignedGID = dst.groupID
+
+            // Incrementally merge src's totalSum & count into dst and remove src from centroidMat.
+            for d in 0..<dim {
+                cachedRoots[dstPos].totalSum[d] += src.totalSum[d]
+            }
+            cachedRoots[dstPos].count += src.count
+            updateCentroidRow(at: dstPos)
+            removeCachedRoot(at: srcPos)
         }
 
         // Target-bound consolidation Step 2: when assignedGID's root has count >= 3, absorb aged unanchored singletons
         // whose top match across ALL active count >= 2 roots is assignedGID (>= 0.54, >= 0.06 margin).
-        let postMergeRoots = activeRoots(dimension: dim)
-        if let finalTarget = postMergeRoots.first(where: { $0.groupID == assignedGID }),
-           finalTarget.count >= 3 {
-            let multiRoots = postMergeRoots.filter { $0.count >= 2 }
-            for sIdx in subclusters.indices {
-                let s = subclusters[sIdx]
+        ensureCache(dimension: dim)
+        if let finalTargetPos = cachedRoots.firstIndex(where: { $0.groupID == assignedGID }),
+           cachedRoots[finalTargetPos].count >= 3 {
+            let finalTargetGID = cachedRoots[finalTargetPos].groupID
+            var multiRootPositions: [Int] = []
+            multiRootPositions.reserveCapacity(cachedRoots.count)
+            for pos in 0..<cachedRoots.count where cachedRoots[pos].count >= 2 {
+                multiRootPositions.append(pos)
+            }
+            // Pre-compute cos(finalTarget, r) for all roots in one vDSP_mmul; any singleton with
+            // cos(s, finalTarget) < singletonAbsorbThreshold cannot be absorbed, skipping redundant mmuls.
+            scoreAllRoots(againstRow: finalTargetPos, dim: dim)
+            let targetSims = Array(scoreBuf.prefix(cachedRoots.count))
+            var absorbedPositions: [Int] = []
+            for pos in 0..<cachedRoots.count {
+                let r = cachedRoots[pos]
+                guard r.groupID != finalTargetGID, r.count == 1 else { continue }
+                guard Double(targetSims[pos]) >= singletonAbsorbThreshold else { continue }
+                let s = subclusters[r.rootIndex]
                 guard s.parentID == nil,
-                      s.groupID != finalTarget.groupID,
                       s.ownCount == 1,
                       !anchoredGroups.contains(s.groupID),
                       (currentStep - s.createdStep) >= 3,
                       !hasChildren(s.groupID) else { continue }
-                let sNorm = sqrt(s.ownSum.reduce(0.0) { $0 + $1 * $1 })
-                guard sNorm.isFinite && sNorm > 1e-8 else { continue }
-                let sVec = s.ownSum.map { Float($0 / sNorm) }
 
-                var scores: [(gid: String, sim: Double)] = []
-                scores.reserveCapacity(multiRoots.count)
-                for mr in multiRoots {
-                    scores.append((mr.groupID, cosineSimilarity(sVec, mr.centroid)))
+                scoreAllRoots(againstRow: pos, dim: dim)
+                var topPos = -1
+                var topSim = -2.0
+                var secondSim = -2.0
+                for mrPos in multiRootPositions {
+                    let sim = Double(scoreBuf[mrPos])
+                    if sim > topSim {
+                        secondSim = topSim
+                        topSim = sim
+                        topPos = mrPos
+                    } else if sim > secondSim {
+                        secondSim = sim
+                    }
                 }
-                scores.sort { $0.sim > $1.sim }
-                guard let top = scores.first,
-                      top.gid == finalTarget.groupID,
-                      top.sim >= singletonAbsorbThreshold else { continue }
-                if scores.count >= 2 {
-                    if (top.sim - scores[1].sim) < singletonAbsorbMargin {
+                guard topPos >= 0,
+                      cachedRoots[topPos].groupID == finalTargetGID,
+                      topSim >= singletonAbsorbThreshold else { continue }
+                if multiRootPositions.count >= 2 {
+                    if (topSim - secondSim) < singletonAbsorbMargin {
                         continue
                     }
-                } else if top.sim < (threshold + singletonAbsorbMargin) {
+                } else if topSim < (threshold + singletonAbsorbMargin) {
                     // When only a single mature root exists on the track, no competing cluster is available
                     // to establish an open-set margin; require >= threshold + singletonAbsorbMargin (0.61).
                     continue
                 }
-                subclusters[sIdx].parentID = finalTarget.groupID
-                if let prior = pendingAnchoredMerges.removeValue(forKey: s.groupID) {
-                    mergedSet.formUnion(prior)
+                absorbedPositions.append(pos)
+            }
+            if !absorbedPositions.isEmpty {
+                for pos in absorbedPositions {
+                    let r = cachedRoots[pos]
+                    subclusters[r.rootIndex].parentID = finalTargetGID
+                    if let prior = pendingAnchoredMerges.removeValue(forKey: r.groupID) {
+                        mergedSet.formUnion(prior)
+                    }
+                    mergedSet.insert(r.groupID)
                 }
-                mergedSet.insert(s.groupID)
+                cacheValid = false
             }
         }
 
@@ -2257,6 +2492,97 @@ private struct FloatCircularRingBuffer {
     }
 }
 
+/// Cursor-indexed Float FIFO buffer eliminating O(N) `removeFirst(take)` memmove storms
+/// while preserving `.count` for bounded-cap invariants.
+private struct FloatCursorBuffer {
+    private var storage: [Float] = []
+    private var head: Int = 0
+
+    var count: Int { storage.count - head }
+    var isEmpty: Bool { head >= storage.count }
+
+    mutating func append(_ samples: ArraySlice<Float>) {
+        guard !samples.isEmpty else { return }
+        maybeCompact(incoming: samples.count)
+        storage.append(contentsOf: samples)
+    }
+
+    mutating func appendZeros(_ zeroCount: Int) {
+        guard zeroCount > 0 else { return }
+        maybeCompact(incoming: zeroCount)
+        storage.reserveCapacity(storage.count + zeroCount)
+        storage.append(contentsOf: repeatElement(Float(0), count: zeroCount))
+    }
+
+    mutating func popPrefix(_ take: Int) -> [Float] {
+        let n = min(take, count)
+        guard n > 0 else { return [] }
+        let out = Array(storage[head..<(head + n)])
+        head += n
+        trimIfNeeded()
+        return out
+    }
+
+    mutating func dropFirst(_ dropCount: Int) {
+        let n = min(dropCount, count)
+        guard n > 0 else { return }
+        head += n
+        trimIfNeeded()
+    }
+
+    mutating func drainAll() -> [Float] {
+        guard count > 0 else {
+            removeAll(keepingCapacity: true)
+            return []
+        }
+        let out: [Float]
+        if head == 0 {
+            out = storage
+            storage = []
+        } else {
+            out = Array(storage[head..<storage.count])
+            removeAll(keepingCapacity: true)
+        }
+        return out
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = true) {
+        let keep = keepingCapacity && storage.capacity <= 1_048_576
+        storage.removeAll(keepingCapacity: keep)
+        head = 0
+    }
+
+    private mutating func maybeCompact(incoming: Int) {
+        if head == storage.count {
+            removeAll(keepingCapacity: true)
+        } else if head > 0 && storage.count + incoming > storage.capacity && head >= 16_384 {
+            compact()
+        }
+    }
+
+    private mutating func trimIfNeeded() {
+        if head == storage.count {
+            removeAll(keepingCapacity: true)
+        } else if head >= 65_536 && head * 2 >= storage.count {
+            compact()
+        }
+    }
+
+    private mutating func compact() {
+        let remaining = storage.count - head
+        if remaining > 0 {
+            storage.withUnsafeMutableBufferPointer { buf in
+                guard let base = buf.baseAddress else { return }
+                memmove(base, base.advanced(by: head), remaining * MemoryLayout<Float>.size)
+            }
+            storage.removeLast(head)
+        } else {
+            removeAll(keepingCapacity: true)
+        }
+        head = 0
+    }
+}
+
 /// Bounded ring buffer holding the last 45 seconds of 16 kHz mono PCM + time-aligned 10 Hz LS-EEND masks,
 /// with authorized-start floor, explicit dropped-frame gap subtraction, and condition-based watermark waiting.
 private final class LiveAudioState: @unchecked Sendable {
@@ -2281,7 +2607,7 @@ private final class LiveAudioState: @unchecked Sendable {
     private let testPeekMasks: ((Int) -> [UInt16])?
     private let testFlushMasks: (() -> [UInt16])?
     private let lseendLock = NSLock()
-    private var residual16k: [Float] = []
+    private var residual16k = FloatCursorBuffer()
     private var stopped = false
     private var inputFlushed = false
     private var maskWorkerStarted = false
@@ -2378,8 +2704,7 @@ private final class LiveAudioState: @unchecked Sendable {
             cond.unlock()
             return
         }
-        let tail16 = residual16k
-        residual16k.removeAll(keepingCapacity: true)
+        let tail16 = residual16k.drainAll()
         let epochSnap = maskEpoch
         let shouldReset = pendingLSEENDReset
         pendingLSEENDReset = false
@@ -2440,8 +2765,7 @@ private final class LiveAudioState: @unchecked Sendable {
             }
             // Drain aligned 100 ms steps (up to 1.0 s per batch) off the socket reader thread.
             let take = min((residual16k.count / 1600) * 1600, 16_000)
-            let chunk16 = Array(residual16k.prefix(take))
-            residual16k.removeFirst(take)
+            let chunk16 = residual16k.popPrefix(take)
             let epochSnap = maskEpoch
             let shouldReset = pendingLSEENDReset
             pendingLSEENDReset = false
@@ -2551,7 +2875,7 @@ private final class LiveAudioState: @unchecked Sendable {
                 maskEpoch &+= 1
                 pendingLSEENDReset = true
             } else {
-                residual16k.append(contentsOf: [Float](repeating: 0, count: Int(gap)))
+                residual16k.appendZeros(Int(gap))
             }
         } else if maskStart < masksFeedEndFrame {
             let overlap = Int(masksFeedEndFrame - maskStart)
@@ -2563,12 +2887,12 @@ private final class LiveAudioState: @unchecked Sendable {
             }
         }
         if !maskSamples.isEmpty {
-            residual16k.append(contentsOf: maskSamples)
+            residual16k.append(maskSamples)
             masksFeedEndFrame = max(masksFeedEndFrame, maskStart + UInt64(maskSamples.count))
             if residual16k.count > maxSamples {
                 let dropSteps = (residual16k.count - maxSamples + 1599) / 1600
                 let dropSamples = min(residual16k.count, dropSteps * 1600)
-                residual16k.removeFirst(dropSamples)
+                residual16k.dropFirst(dropSamples)
                 rawMasks.removeAll(keepingCapacity: true)
                 masksStartStep = Int((masksFeedEndFrame - UInt64(residual16k.count)) / 1600)
                 maskEpoch &+= 1
@@ -2614,13 +2938,13 @@ private final class LiveAudioState: @unchecked Sendable {
             let stepEndFrame = stepStartFrame + 1600
             guard stepEndFrame <= initialRingEnd else { break }
             let rel = ambientAlignedStep - masksStartStep
-            var smMask: UInt16 = 0
-            for bit in 0..<10 {
-                let flag: UInt16 = 1 << UInt16(bit)
-                var on = 0
-                for j in (rel - 2)...(rel + 2) where (rawMasks[j] & flag) != 0 { on += 1 }
-                if on >= 3 { smMask |= flag }
-            }
+            let smMask = ProductionLSEEND.maj5(
+                rawMasks[rel - 2],
+                rawMasks[rel - 1],
+                rawMasks[rel],
+                rawMasks[rel + 1],
+                rawMasks[rel + 2]
+            )
             if smMask == 0 && !gapRanges.contains(where: { $0.start < stepEndFrame && $0.end > stepStartFrame }) {
                 let rLo = Int(stepStartFrame - ringStartFrame)
                 let rHi = Int(stepEndFrame - ringStartFrame)
@@ -2649,15 +2973,15 @@ private final class LiveAudioState: @unchecked Sendable {
         let absLo = max(0, startMS / 100)
         let absHi = max(absLo + 1, (endMS + 99) / 100)
         let neededSteps = max(1, absHi - absLo)
-        var effectiveMasks = rawMasks
+        var peekedTail: [UInt16] = []
         var effectiveMasksStartStep = masksStartStep
         var lockContended = false
-        let coveredRaw = max(0, min(absHi, effectiveMasksStartStep + effectiveMasks.count) - max(absLo, effectiveMasksStartStep))
-        if (effectiveMasks.isEmpty || Double(coveredRaw) / Double(neededSteps) < 0.80),
+        let coveredRaw = max(0, min(absHi, effectiveMasksStartStep + rawMasks.count) - max(absLo, effectiveMasksStartStep))
+        if (rawMasks.isEmpty || Double(coveredRaw) / Double(neededSteps) < 0.80),
            !stopped, !maskWorkerBusy, masksInitialized, !pendingLSEENDReset,
            (lseend != nil || testPeekMasks != nil) {
             let feedSteps = Int(masksFeedEndFrame / 1600)
-            let savedRawEndStep = effectiveMasksStartStep + effectiveMasks.count
+            let savedRawEndStep = effectiveMasksStartStep + rawMasks.count
             let buffered = feedSteps - savedRawEndStep
             if buffered > 0 {
                 let savedEpoch = currentEpoch
@@ -2681,16 +3005,15 @@ private final class LiveAudioState: @unchecked Sendable {
                 cond.lock()
                 holdingCond = true
                 currentEpoch = maskEpoch
-                effectiveMasks = rawMasks
                 effectiveMasksStartStep = masksStartStep
                 if stopped {
                     return (nil, .empty, currentEpoch, false, false, currentAmbient)
                 }
                 if currentEpoch == savedEpoch {
-                    let currentRawEndStep = effectiveMasksStartStep + effectiveMasks.count
+                    let currentRawEndStep = effectiveMasksStartStep + rawMasks.count
                     if !maskWorkerBusy && maskWorkerGeneration == savedWorkerGen && currentRawEndStep == savedRawEndStep {
                         if !peeked.isEmpty {
-                            effectiveMasks.append(contentsOf: peeked)
+                            peekedTail = peeked
                         }
                     } else {
                         let newCovered = max(0, min(absHi, currentRawEndStep) - max(absLo, effectiveMasksStartStep))
@@ -2702,15 +3025,17 @@ private final class LiveAudioState: @unchecked Sendable {
             }
         }
 
+        let rawCount = rawMasks.count
+        let effectiveCount = rawCount + peekedTail.count
         let audioIncomplete = !stopped && !inputFlushed && maxIngestedFrame < wantEnd
-        let coveredSteps = max(0, min(absHi, effectiveMasksStartStep + effectiveMasks.count) - max(absLo, effectiveMasksStartStep))
-        guard !effectiveMasks.isEmpty, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
+        let coveredSteps = max(0, min(absHi, effectiveMasksStartStep + effectiveCount) - max(absLo, effectiveMasksStartStep))
+        guard effectiveCount > 0, Double(coveredSteps) / Double(neededSteps) >= 0.80 else {
             let potentialSteps = Int((masksFeedEndFrame + 1599) / 1600)
             let masksIncomplete = !stopped && (
                 maskWorkerBusy
                 || lockContended
                 || residual16k.count >= 1600
-                || (!inputFlushed && potentialSteps > (effectiveMasksStartStep + effectiveMasks.count))
+                || (!inputFlushed && potentialSteps > (effectiveMasksStartStep + effectiveCount))
             )
             return (nil, .empty, currentEpoch, audioIncomplete, masksIncomplete, currentAmbient)
         }
@@ -2740,16 +3065,27 @@ private final class LiveAudioState: @unchecked Sendable {
         }
 
         // Align localMasks 1:1 with the returned [lo, hi) PCM slice so localMasks[k] matches samples[k * 1600].
+        // Slice directly across `rawMasks` + `peekedTail` without CoW-copying the full 216k `rawMasks` buffer.
         let actualLoStep = Int(lo / 1600)
         let actualHiStep = max(actualLoStep + 1, Int((hi + 1599) / 1600))
         let actualRelLo = actualLoStep - effectiveMasksStartStep
         let actualRelHi = actualHiStep - effectiveMasksStartStep
         var alignedMasks = [UInt16](repeating: 0, count: actualHiStep - actualLoStep)
-        if !effectiveMasks.isEmpty && actualRelHi > 0 && actualRelLo < effectiveMasks.count {
+        if effectiveCount > 0 && actualRelHi > 0 && actualRelLo < effectiveCount {
             let padLo = max(0, actualRelLo - 2)
-            let padHi = min(effectiveMasks.count, max(padLo, actualRelHi + 2))
+            let padHi = min(effectiveCount, max(padLo, actualRelHi + 2))
             if padHi > padLo {
-                let localSmoothed = ProductionLSEEND.medianSmooth(Array(effectiveMasks[padLo..<padHi]))
+                var padded: [UInt16] = []
+                padded.reserveCapacity(padHi - padLo)
+                if padLo < rawCount {
+                    padded.append(contentsOf: rawMasks[padLo..<min(padHi, rawCount)])
+                }
+                if padHi > rawCount {
+                    let peekLo = max(0, padLo - rawCount)
+                    let peekHi = padHi - rawCount
+                    padded.append(contentsOf: peekedTail[peekLo..<peekHi])
+                }
+                let localSmoothed = ProductionLSEEND.medianSmooth(padded)
                 for k in 0..<(actualHiStep - actualLoStep) {
                     let rel = actualRelLo + k
                     if rel >= padLo && rel < padHi {

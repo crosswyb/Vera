@@ -126,6 +126,24 @@ private extension LiveAudioState {
 
         state.signalStop()
         print("live window lock-decoupled peek, maskWorkerBusy race guard, stopped status & flushTail 40,000-sample recovery PASS")
+
+        // 5. Direct cross-boundary slice spanning rawMasks + peekedTail (zero full rawMasks CoW copy)
+        let spanState = LiveAudioState(
+            lseend: nil,
+            authorizedStartFrame: 0,
+            testPeekMasks: { maxSteps in Array(repeating: UInt16(2), count: min(maxSteps, 10)) }
+        )
+        spanState.ingest(startFrame: 0, samples: [Float](repeating: 0.08, count: 40_000)) // 2.5s = 25 steps
+        spanState.cond.lock()
+        spanState.rawMasks = Array(repeating: UInt16(1), count: 15) // first 1.5s in rawMasks, next 1.0s peeked
+        spanState.cond.unlock()
+        let spanRes = spanState.extractWindowWithStatus(startMS: 0, endMS: 2_500)
+        precondition(spanRes.samples?.count == 40_000 && spanRes.summary.windowMasks.count == 25,
+                     "Cross-boundary rawMasks+peekedTail slice failed: count=\(spanRes.summary.windowMasks.count)")
+        precondition(spanRes.summary.windowMasks[0] == 1 && spanRes.summary.windowMasks[24] == 2,
+                     "Cross-boundary rawMasks+peekedTail values incorrect: \(spanRes.summary.windowMasks)")
+        spanState.signalStop()
+        print("live window cross-boundary rawMasks+peekedTail direct slice PASS")
     }
 
     func verifyRealModelShortWindowsAndResidualCap() {
@@ -254,6 +272,73 @@ private struct SpeakerWindowSmoke {
                      "20 non-contiguous dominant steps must retain exact 32,000 samples with seam taper, got \(compGap.samples.count) elig=\(compGap.enrollEligible)")
 
         print("online subcluster consolidation, race-window anchor unmerge/flip, 64-cap eviction & length-preserving compaction PASS")
+
+        // 4. SWAR bit-parallel medianSmooth bit-exact verification against reference loop across lengths 0..128 + upper bits
+        func referenceMedianSmooth(_ masks: [UInt16], radius: Int = 2) -> [UInt16] {
+            guard masks.count > 2 else { return masks }
+            let n = masks.count
+            var out = [UInt16](repeating: 0, count: n)
+            for i in 0..<n {
+                let lo = max(0, i - radius)
+                let hi = min(n - 1, i + radius)
+                let half = (hi - lo + 1) / 2
+                var smoothed: UInt16 = 0
+                for bit in 0..<10 {
+                    let flag: UInt16 = 1 << UInt16(bit)
+                    var on = 0
+                    for j in lo...hi where (masks[j] & flag) != 0 { on += 1 }
+                    if on > half { smoothed |= flag }
+                }
+                out[i] = smoothed
+            }
+            return out
+        }
+        var prng: UInt64 = 0x50574152
+        for len in [0, 1, 2, 3, 4, 5, 6, 7, 8, 17, 64, 128] {
+            var arr = [UInt16](repeating: 0, count: len)
+            for i in 0..<len {
+                prng = prng &* 6364136223846793005 &+ 1442695040888963407
+                arr[i] = UInt16(truncatingIfNeeded: prng >> 48) // includes upper bits 10..15
+            }
+            let fast = ProductionLSEEND.medianSmooth(arr)
+            let ref = referenceMedianSmooth(arr)
+            precondition(fast == ref, "SWAR medianSmooth mismatch at len=\(len)")
+        }
+
+        // 5. MultiArrayFastIO.readFloats bit-exact verification on contiguous Float32 MLMultiArray
+        if let arr = try? MLMultiArray(shape: [1, 256], dataType: .float32) {
+            let ptr = arr.dataPointer.assumingMemoryBound(to: Float.self)
+            var expected = [Float](repeating: 0, count: 256)
+            for i in 0..<256 {
+                let v = Float(sin(Double(i) * 0.17))
+                ptr[i] = v
+                expected[i] = v
+            }
+            let fast = MultiArrayFastIO.readFloats(arr, count: 256)
+            precondition(fast == expected, "MultiArrayFastIO.readFloats bit-exact mismatch")
+        }
+
+        // 6. FloatCursorBuffer FIFO equivalence under repeated append / appendZeros / popPrefix / dropFirst / drainAll
+        var q = FloatCursorBuffer()
+        var refQ: [Float] = []
+        for step in 0..<60 {
+            let chunk = (0..<12_000).map { Float(step * 12_000 + $0) }
+            q.append(chunk[...])
+            refQ.append(contentsOf: chunk)
+            if step % 5 == 0 {
+                q.appendZeros(3_200)
+                refQ.append(contentsOf: repeatElement(Float(0), count: 3_200))
+            }
+            let popped = q.popPrefix(16_000)
+            let refPop = Array(refQ.prefix(16_000))
+            refQ.removeFirst(min(16_000, refQ.count))
+            precondition(popped == refPop && q.count == refQ.count, "FloatCursorBuffer pop mismatch at step \(step)")
+        }
+        q.dropFirst(4_800)
+        refQ.removeFirst(min(4_800, refQ.count))
+        precondition(q.drainAll() == refQ && q.isEmpty, "FloatCursorBuffer drainAll mismatch")
+
+        print("50WH R2 ProductionEngine checks (SWAR maj5, MultiArrayFastIO.readFloats, FloatCursorBuffer) PASS")
     }
 
     static func main() throws {

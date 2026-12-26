@@ -615,6 +615,16 @@ public actor QwenModelManager {
         onProgress?(statusSnapshot())
     }
 
+    private func updateDownloadProgressIfActive(
+        downloaded: Int64,
+        speed: Int64,
+        sourceLabel: String?,
+        onProgress: (@Sendable (QwenModelSnapshotStatus) -> Void)?
+    ) {
+        guard currentPhase == "downloading" else { return }
+        updateProgress(downloaded: downloaded, speed: speed, sourceLabel: sourceLabel, onProgress: onProgress)
+    }
+
     private func downloadSingleFile(
         spec: QwenModelFileSpec,
         into directory: URL,
@@ -642,11 +652,8 @@ public actor QwenModelManager {
             }
         }
 
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 7200
-        let session = URLSession(configuration: config)
-        defer { session.finishTasksAndInvalidate() }
+        let downloader = ChunkedDownloadSession(requestTimeout: 25, resourceTimeout: 7200)
+        defer { downloader.invalidate() }
 
         for source in sources {
             try Task.checkCancellation()
@@ -667,97 +674,68 @@ public actor QwenModelManager {
 
             do {
                 updateProgress(downloaded: completedBase + resumeOffset, speed: 0, sourceLabel: source.label, onProgress: onProgress)
-                let (asyncBytes, response) = try await session.bytes(for: req)
-                guard let http = response as? HTTPURLResponse else {
-                    throw QwenModelError.networkFailure(detail: "\(source.label) 响应无效")
-                }
+                let sourceLabel = source.label
+                let expectedBytes = spec.bytes
+                let fileName = spec.name
+                let result = try await downloader.download(
+                    request: req,
+                    to: partURL,
+                    expectedBytes: expectedBytes,
+                    requestedResumeOffset: resumeOffset,
+                    bufferSize: 262_144,
+                    progressIntervalSeconds: 0.18,
+                    synchronizeOnComplete: true,
+                    validateResponse: { http, requestedOffset in
+                        let appending: Bool
+                        let effectiveOffset: Int64
+                        if requestedOffset > 0 && http.statusCode == 206 {
+                            if let rangeStart = ChunkedDownloadSession.parseContentRangeStart(headers: http.allHeaderFields),
+                               rangeStart != requestedOffset {
+                                return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 断点起始位置不匹配"))
+                            }
+                            appending = true
+                            effectiveOffset = requestedOffset
+                        } else if http.statusCode == 200 {
+                            appending = false
+                            effectiveOffset = 0
+                        } else if http.statusCode == 416 {
+                            try? FileManager.default.removeItem(at: partURL)
+                            return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 断点范围失效，正在重试"))
+                        } else {
+                            return .reject(QwenModelError.networkFailure(detail: "\(sourceLabel) 返回 HTTP \(http.statusCode)"))
+                        }
 
-                let appending: Bool
-                if resumeOffset > 0 && http.statusCode == 206 {
-                    appending = true
-                } else if http.statusCode == 200 {
-                    appending = false
-                    resumeOffset = 0
-                } else if http.statusCode == 416 {
-                    try? fm.removeItem(at: partURL)
-                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 断点范围失效，正在重试")
-                    continue
-                } else {
-                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 返回 HTTP \(http.statusCode)")
-                    continue
-                }
-
-                if let remoteTotal = Self.parseExpectedTotalBytes(statusCode: http.statusCode, headers: http.allHeaderFields),
-                   remoteTotal != spec.bytes {
-                    if !appending {
-                        try? fm.removeItem(at: partURL)
-                    }
-                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: remoteTotal, expected: spec.bytes)
-                    continue
-                }
-
-                if !appending || !fm.fileExists(atPath: partURL.path) {
-                    fm.createFile(atPath: partURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
-                }
-                let handle = try FileHandle(forWritingTo: partURL)
-                defer { try? handle.close() }
-                if appending {
-                    try handle.seekToEnd()
-                } else {
-                    try handle.truncate(atOffset: 0)
-                }
-
-                var writtenInFile = resumeOffset
-                var chunkBuffer = Data()
-                chunkBuffer.reserveCapacity(262_144)
-                var speedWindowStart = ContinuousClock.now
-                var speedWindowBytes: Int64 = 0
-                var currentSpeed: Int64 = 0
-
-                for try await byte in asyncBytes {
-                    chunkBuffer.append(byte)
-                    if chunkBuffer.count >= 262_144 {
-                        try Task.checkCancellation()
-                        try handle.write(contentsOf: chunkBuffer)
-                        let count = Int64(chunkBuffer.count)
-                        writtenInFile += count
-                        speedWindowBytes += count
-                        chunkBuffer.removeAll(keepingCapacity: true)
-
-                        let elapsed = ContinuousClock.now - speedWindowStart
-                        let elapsedSec = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
-                        if elapsedSec >= 0.18 {
-                            currentSpeed = Int64((Double(speedWindowBytes) / elapsedSec).rounded())
-                            speedWindowStart = ContinuousClock.now
-                            speedWindowBytes = 0
-                            updateProgress(
+                        if let remoteTotal = Self.parseExpectedTotalBytes(statusCode: http.statusCode, headers: http.allHeaderFields),
+                           remoteTotal != expectedBytes {
+                            if !appending {
+                                try? FileManager.default.removeItem(at: partURL)
+                            }
+                            return .reject(QwenModelError.sizeMismatch(file: fileName, actual: remoteTotal, expected: expectedBytes))
+                        }
+                        return .accept(appending: appending, effectiveResumeOffset: effectiveOffset)
+                    },
+                    onProgress: { [weak self] writtenInFile, speed in
+                        Task {
+                            await self?.updateDownloadProgressIfActive(
                                 downloaded: completedBase + writtenInFile,
-                                speed: currentSpeed,
-                                sourceLabel: source.label,
+                                speed: speed,
+                                sourceLabel: sourceLabel,
                                 onProgress: onProgress
                             )
                         }
                     }
-                }
-                if !chunkBuffer.isEmpty {
-                    try Task.checkCancellation()
-                    try handle.write(contentsOf: chunkBuffer)
-                    writtenInFile += Int64(chunkBuffer.count)
-                    chunkBuffer.removeAll()
-                }
-                try handle.synchronize()
-                try handle.close()
+                )
 
-                guard writtenInFile == spec.bytes else {
-                    if !appending || writtenInFile > spec.bytes {
+                guard result.bytesWritten == spec.bytes else {
+                    if !result.appending || result.bytesWritten > spec.bytes {
                         try? fm.removeItem(at: partURL)
                     }
-                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: writtenInFile, expected: spec.bytes)
+                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: result.bytesWritten, expected: spec.bytes)
                     continue
                 }
 
                 setPhase("verifying", onProgress: onProgress)
-                let digest = try await Self.sha256HexDetached(of: partURL)
+                let digest = result.sha256Hex
                 currentPhase = "downloading"
                 guard digest == spec.sha256 else {
                     try? fm.removeItem(at: partURL)
@@ -766,12 +744,23 @@ public actor QwenModelManager {
                 }
 
                 try Self.promoteVerifiedPart(partURL: partURL, finalURL: finalURL)
-                updateProgress(downloaded: completedBase + spec.bytes, speed: currentSpeed, sourceLabel: source.label, onProgress: onProgress)
+                updateProgress(downloaded: completedBase + spec.bytes, speed: result.finalSpeedBytesPerSec, sourceLabel: source.label, onProgress: onProgress)
                 return
             } catch is CancellationError {
                 throw CancellationError()
             } catch let qerr as QwenModelError {
                 lastError = qerr
+            } catch let cerr as ChunkedDownloadError {
+                switch cerr {
+                case .invalidResponse:
+                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 响应无效")
+                case let .sizeExceeded(actual, expected):
+                    try? fm.removeItem(at: partURL)
+                    lastError = QwenModelError.sizeMismatch(file: spec.name, actual: actual, expected: expected)
+                case .resumeFileMismatch:
+                    try? fm.removeItem(at: partURL)
+                    lastError = QwenModelError.networkFailure(detail: "\(source.label) 断点文件不一致，正在重试")
+                }
             } catch {
                 lastError = QwenModelError.networkFailure(detail: "\(source.label) 连接中断")
             }

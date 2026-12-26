@@ -9,13 +9,18 @@ import ObjectiveC.runtime
 final class RuntimeCompositeMetalLibrary: NSObject {
     private let metalDevice: any MTLDevice
     private let sources: [String: String]
+    private let sortedUnitKeys: [String]
     private let lock = NSLock()
     private var compiled: [String: any MTLLibrary] = [:]
+    private var functionToUnit: [String: String] = [:]
+    private var unitFunctions: [String: Set<String>] = [:]
+    private var missingFunctions: Set<String> = []
     @objc var label: String? = "com.zsjh.qwenasr.mlx-default"
 
     init(device: any MTLDevice, sources: [String: String]) {
         self.metalDevice = device
         self.sources = sources
+        self.sortedUnitKeys = sources.keys.sorted()
         super.init()
     }
 
@@ -23,37 +28,74 @@ final class RuntimeCompositeMetalLibrary: NSObject {
 
     @objc var functionNames: [String] {
         lock.lock()
-        let libs = Array(compiled.values)
+        let names = Array(functionToUnit.keys)
         lock.unlock()
-        return libs.flatMap(\.functionNames)
+        return names
+    }
+
+    private func cachedLibrary(forFunction name: String) -> (hit: (any MTLLibrary)?, knownMissing: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let unit = functionToUnit[name], let lib = compiled[unit] {
+            return (lib, false)
+        }
+        return (nil, missingFunctions.contains(name))
+    }
+
+    private func markMissing(_ name: String) {
+        lock.lock()
+        if functionToUnit[name] == nil {
+            missingFunctions.insert(name)
+        }
+        lock.unlock()
     }
 
     @objc(newFunctionWithName:)
     func newFunction(withName name: String) -> (any MTLFunction)? {
+        let cached = cachedLibrary(forFunction: name)
+        if let lib = cached.hit {
+            return lib.makeFunction(name: name)
+        }
+        if cached.knownMissing {
+            return nil
+        }
         for unit in candidateUnits(for: name) {
-            guard let lib = try? library(forUnit: unit) else { continue }
-            if let fn = lib.makeFunction(name: name) {
+            guard let (lib, names) = try? libraryAndFunctions(forUnit: unit) else { continue }
+            if names.contains(name), let fn = lib.makeFunction(name: name) {
                 return fn
             }
         }
+        markMissing(name)
         return nil
     }
 
     @objc(newFunctionWithDescriptor:error:)
     func newFunction(withDescriptor descriptor: MTLFunctionDescriptor) throws -> any MTLFunction {
         let targetName = descriptor.name ?? ""
-        var lastError: Error?
-        for unit in candidateUnits(for: targetName) {
-            do {
-                let lib = try library(forUnit: unit)
-                if lib.functionNames.contains(targetName) {
-                    return try lib.makeFunction(descriptor: descriptor)
+        let cached = cachedLibrary(forFunction: targetName)
+        if let lib = cached.hit {
+            return try lib.makeFunction(descriptor: descriptor)
+        }
+        if !cached.knownMissing {
+            var lastError: Error?
+            for unit in candidateUnits(for: targetName) {
+                do {
+                    let (lib, names) = try libraryAndFunctions(forUnit: unit)
+                    if names.contains(targetName) {
+                        return try lib.makeFunction(descriptor: descriptor)
+                    }
+                } catch {
+                    lastError = error
                 }
-            } catch {
-                lastError = error
+            }
+            if lastError == nil {
+                markMissing(targetName)
+            }
+            if let lastError {
+                throw lastError
             }
         }
-        throw lastError ?? NSError(
+        throw NSError(
             domain: "ZSJHQwenASR.Metal",
             code: 404,
             userInfo: [NSLocalizedDescriptionKey: "Metal kernel not found: \(targetName)"]
@@ -62,29 +104,41 @@ final class RuntimeCompositeMetalLibrary: NSObject {
 
     @objc(newFunctionWithName:constantValues:error:)
     func newFunction(withName name: String, constantValues: MTLFunctionConstantValues) throws -> any MTLFunction {
-        var lastError: Error?
-        for unit in candidateUnits(for: name) {
-            do {
-                let lib = try library(forUnit: unit)
-                if lib.functionNames.contains(name) {
-                    return try lib.makeFunction(name: name, constantValues: constantValues)
+        let cached = cachedLibrary(forFunction: name)
+        if let lib = cached.hit {
+            return try lib.makeFunction(name: name, constantValues: constantValues)
+        }
+        if !cached.knownMissing {
+            var lastError: Error?
+            for unit in candidateUnits(for: name) {
+                do {
+                    let (lib, names) = try libraryAndFunctions(forUnit: unit)
+                    if names.contains(name) {
+                        return try lib.makeFunction(name: name, constantValues: constantValues)
+                    }
+                } catch {
+                    lastError = error
                 }
-            } catch {
-                lastError = error
+            }
+            if lastError == nil {
+                markMissing(name)
+            }
+            if let lastError {
+                throw lastError
             }
         }
-        throw lastError ?? NSError(
+        throw NSError(
             domain: "ZSJHQwenASR.Metal",
             code: 404,
             userInfo: [NSLocalizedDescriptionKey: "Metal specialized kernel not found: \(name)"]
         )
     }
 
-    private func library(forUnit unit: String) throws -> any MTLLibrary {
+    private func libraryAndFunctions(forUnit unit: String) throws -> (any MTLLibrary, Set<String>) {
         lock.lock()
-        if let cached = compiled[unit] {
+        if let cached = compiled[unit], let names = unitFunctions[unit] {
             lock.unlock()
-            return cached
+            return (cached, names)
         }
         let source = sources[unit]
         lock.unlock()
@@ -105,23 +159,64 @@ final class RuntimeCompositeMetalLibrary: NSObject {
             options.languageVersion = .version3_2
         }
         let built = try metalDevice.makeLibrary(source: source, options: options)
+        let builtNames = Set(built.functionNames)
         lock.lock()
-        if let existing = compiled[unit] {
+        if let existing = compiled[unit], let existingNames = unitFunctions[unit] {
             lock.unlock()
-            return existing
+            return (existing, existingNames)
         }
         compiled[unit] = built
+        unitFunctions[unit] = builtNames
+        for fn in builtNames {
+            functionToUnit[fn] = unit
+            missingFunctions.remove(fn)
+        }
         lock.unlock()
-        return built
+        return (built, builtNames)
     }
 
-    private func candidateUnits(for kernelName: String) -> [String] {
+    private static func symbolStems(for kernelName: String) -> [String] {
+        let dtypeMarkers = [
+            "_bfloat16", "_float16", "_float32", "_float64", "_half",
+            "_uint8", "_uint16", "_uint32", "_uint64",
+            "_int8", "_int16", "_int32", "_int64",
+            "_bool", "_complex64",
+        ]
+        var stems: [String] = []
+        for marker in dtypeMarkers {
+            if let range = kernelName.range(of: marker) {
+                let prefix = String(kernelName[..<range.lowerBound])
+                if prefix.count >= 4 && !stems.contains(prefix) {
+                    stems.append(prefix)
+                }
+            }
+        }
+        let parts = kernelName.split(separator: "_", omittingEmptySubsequences: true)
+        if parts.count >= 2 {
+            let two = "\(parts[0])_\(parts[1])"
+            if two.count >= 5 && !stems.contains(two) {
+                stems.append(two)
+            }
+        }
+        if parts.count >= 3 {
+            let three = "\(parts[0])_\(parts[1])_\(parts[2])"
+            if three.count >= 6 && !stems.contains(three) {
+                stems.append(three)
+            }
+        }
+        return stems
+    }
+
+    func candidateUnits(for kernelName: String) -> [String] {
         var ordered: [String] = []
+        var seen: Set<String> = []
+        ordered.reserveCapacity(sortedUnitKeys.count)
         func prefer(_ unit: String) {
-            if sources[unit] != nil && !ordered.contains(unit) {
+            if sources[unit] != nil && seen.insert(unit).inserted {
                 ordered.append(unit)
             }
         }
+        // Tier 1: Direct curated prefix/substring routes.
         if kernelName.contains("rms_norm") {
             prefer("rms_norm.metal")
         } else if kernelName.contains("layer_norm") {
@@ -136,6 +231,8 @@ final class RuntimeCompositeMetalLibrary: NSObject {
         } else if kernelName.contains("attention") {
             prefer("steel/attn/kernels/steel_attention.metal")
             prefer("scaled_dot_product_attention.metal")
+        } else if kernelName.contains("dot_product") || kernelName.hasPrefix("dot_") {
+            prefer("dot.metal")
         } else if kernelName.hasPrefix("arg_") {
             prefer("arg_reduce.metal")
         } else if kernelName.contains("conv") || kernelName.contains("im2col") || kernelName.contains("winograd") {
@@ -153,8 +250,30 @@ final class RuntimeCompositeMetalLibrary: NSObject {
         } else if kernelName.contains("searchsorted") {
             prefer("searchsorted.metal")
         }
-        for key in sources.keys.sorted() where !ordered.contains(key) {
-            ordered.append(key)
+
+        // Tier 2: Lightweight text pre-screening for exact kernel name.
+        if !kernelName.isEmpty {
+            for key in sortedUnitKeys where !seen.contains(key) {
+                if let src = sources[key], src.contains(kernelName) {
+                    prefer(key)
+                }
+            }
+            // Tier 3: Stem pre-screening for macro-instantiated kernel families (e.g. `"foo_" #dtype`).
+            let stems = Self.symbolStems(for: kernelName)
+            if !stems.isEmpty {
+                for key in sortedUnitKeys where !seen.contains(key) {
+                    guard let src = sources[key] else { continue }
+                    for stem in stems where src.contains(stem) {
+                        prefer(key)
+                        break
+                    }
+                }
+            }
+        }
+
+        // Tier 4: Full fallback so preprocessor macro expansion can never cause a false negative.
+        for key in sortedUnitKeys where !seen.contains(key) {
+            prefer(key)
         }
         return ordered
     }
