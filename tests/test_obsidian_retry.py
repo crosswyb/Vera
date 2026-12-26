@@ -5,6 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 from tests import test_obsidian_vault as fixture
 from live import obsidian_retry as q
+from live.store import LiveError
 
 
 class VaultRetry(TestCase):
@@ -60,6 +61,30 @@ class VaultRetry(TestCase):
             {"vault_id": self.vid, "mode": "publish", "kinds": ["minutes"]},
         )
         self.assertTrue(result["complete"])
+        self.assertIsNone(self.job())
+        self.assertEqual(1, len(list(self.vault.rglob("*.md"))))
+
+    def test_transient_minutes_guard_does_not_revoke_the_retry(self):
+        epoch = self.prime()
+        q.schedule(
+            self.service, self.owner, self.mid, self.vid, "minutes", None,
+            epoch, OSError(errno.EBUSY, "fixture"), now=10,
+        )
+        initial = self.job()
+        fence = self.store._minutes_restore_fence
+        with patch.object(fence, "require_current", side_effect=LiveError("busy", 503)):
+            with self.assertRaises(LiveError) as busy:
+                q.step(self.service, now=15)
+            self.assertEqual(503, busy.exception.status)
+        self.assertEqual(initial, self.job())
+
+        # Once an attempt was charged, preserve the original retry budget.
+        with patch.object(self.service, "_current", side_effect=LiveError("busy", 503)):
+            self.assertTrue(q.step(self.service, now=15))
+        self.assertEqual("waiting", self.job()["state"])
+        self.assertEqual(45, self.job()["due"])
+        self.assertEqual([], list(self.vault.rglob("*.md")))
+        self.assertTrue(q.step(self.service, now=45))
         self.assertIsNone(self.job())
         self.assertEqual(1, len(list(self.vault.rglob("*.md"))))
 

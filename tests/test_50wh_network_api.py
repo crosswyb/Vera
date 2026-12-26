@@ -311,6 +311,45 @@ class Network50WHTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 4. ETag/304 on speaker-local, business-memory, minutes + single snapshot()
     # ------------------------------------------------------------------
+    def test_speaker_etag_expires_at_sample_and_job_deadlines_without_database_writes(self):
+        from live.speaker_local import DEFAULT_MODEL_GENERATION, MEETING_KIND, PROFILE_KIND, SAMPLE_KIND
+
+        meeting = self.wb.create(self.owner, NewMeeting(title="合成时钟测试", data_scope="synthetic"))
+        mid = meeting["id"]
+        sl = self.wb.speaker_local
+        sl.update_settings(self.owner, SpeakerLocalSettingsUpdate(enabled=True))
+        now = 1_800_000_000.0
+        profile = "1" * 32
+        meta = {"project_id": self.owner["project_id"], "owner_id": self.owner["id"], "state": "active"}
+        with self.store.transaction() as db:
+            state = sl._meeting_state_in(db, meeting, self.owner["id"], sl._settings_in(db))
+            state.update(enabled=True, match_enabled=True, analysis_job={"state": "running", "lease_expires_at": now + 2})
+            self.store._put(db, MEETING_KIND, mid, state)
+            self.store._put(db, PROFILE_KIND, profile, {**meta, "display_name": "测试"})
+            self.store._put(db, SAMPLE_KIND, "2" * 32, {
+                **meta, "profile_id": profile, "model_generation": DEFAULT_MODEL_GENERATION, "expires_at": now + 1,
+            })
+
+        url = f"/live/v2/meetings/{mid}/speaker-local"
+        with patch.object(sl, "now", side_effect=lambda: now):
+            first = self.client.get(url, headers=self.owner_h)
+            self.assertEqual(1, first.get_json()["active_profile_count"])
+            self.assertEqual("running", first.get_json()["analysis"]["state"])
+            old = {**self.owner_h, "If-None-Match": first.headers["ETag"]}
+            self.assertEqual(304, self.client.get(url, headers=old).status_code)
+            now += 1
+            second = self.client.get(url, headers=old)
+            self.assertEqual(200, second.status_code)
+            self.assertEqual(0, second.get_json()["active_profile_count"])
+            self.assertNotEqual(first.headers["ETag"], second.headers["ETag"])
+            recent = {**self.owner_h, "If-None-Match": second.headers["ETag"]}
+            self.assertEqual(304, self.client.get(url, headers=recent).status_code)
+            now += 1
+            final = self.client.get(url, headers=recent)
+            self.assertEqual(200, final.status_code)
+            self.assertEqual("failed", final.get_json()["analysis"]["state"])
+            self.assertNotEqual(second.headers["ETag"], final.headers["ETag"])
+
     def test_new_etags_on_speaker_local_business_memory_and_minutes_single_snapshot(self):
         m = self.wb.create(self.owner, NewMeeting(title="多端点 ETag 与单次快照测试", data_scope="synthetic"))
         mid = m["id"]

@@ -1234,16 +1234,20 @@ class SpeakerLocalService:
             return state
         return self._empty_meeting_state(meeting, owner_id, settings)
 
-    def _is_job_expired(self, job: dict, now: float) -> tuple[bool, str | None]:
+    def _is_job_expired(
+        self, job: dict, now: float, *, cache_deadlines: list[float] | None = None,
+    ) -> tuple[bool, str | None]:
         st = job.get("state")
-        if st == "queued":
-            q_exp = job.get("queued_expires_at")
-            if isinstance(q_exp, (int, float)) and now >= q_exp:
-                return True, "本机分人引擎未就绪或未响应，请检查模型状态后重试。"
-        elif st == "running":
-            l_exp = job.get("lease_expires_at")
-            if isinstance(l_exp, (int, float)) and now >= l_exp:
+        if st not in {"queued", "running"}:
+            return False, None
+        deadline = job.get("queued_expires_at" if st == "queued" else "lease_expires_at")
+        if isinstance(deadline, (int, float)):
+            if now >= deadline:
+                if st == "queued":
+                    return True, "本机分人引擎未就绪或未响应，请检查模型状态后重试。"
                 return True, "本机发言人分析响应超时，请点击重新分析。"
+            if cache_deadlines is not None:
+                cache_deadlines.append(deadline)
         return False, None
 
     def _sweep_stale_analysis_jobs_in(self, db, project_id: str) -> bool:
@@ -2899,6 +2903,7 @@ class SpeakerLocalService:
         all_segs: list[dict] | None = None,
         selected_tracks: dict | None = None,
         cache_version: int | None = None,
+        cache_deadlines: list[float] | None = None,
         out_ctx: dict | None = None,
     ) -> dict:
         if mstate is None:
@@ -2931,7 +2936,9 @@ class SpeakerLocalService:
 
         # Project expired job state cleanly even in read transactions.
         job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
-        expired, exp_msg = self._is_job_expired(job_view, now)
+        expired, exp_msg = self._is_job_expired(job_view, now, cache_deadlines=cache_deadlines)
+        if cache_deadlines is not None:
+            cache_deadlines.append(cohort["valid_until"])
         if expired:
             job_view = {
                 "job_id": job_view.get("job_id"),
@@ -3412,7 +3419,7 @@ class SpeakerLocalService:
         view["suggestions_stale"] = has_stale_raw_sugg
         return view
 
-    def meeting_view(self, actor: dict, mid: str) -> dict:
+    def meeting_view(self, actor: dict, mid: str, *, cache_deadlines: list[float] | None = None) -> dict:
         version = self.wb.store.write_version
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
@@ -3421,7 +3428,9 @@ class SpeakerLocalService:
             state = self._meeting_state_in(db, meeting, owner["id"], settings, persist_migration=False)
             if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
                 self._verify_import(meeting, self.wb.writer_for(meeting).root)
-            return self._project_meeting_view(db, owner, meeting, settings, mstate=state, cache_version=version)
+            return self._project_meeting_view(
+                db, owner, meeting, settings, mstate=state, cache_version=version, cache_deadlines=cache_deadlines,
+            )
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
         if req.enabled:
@@ -5157,9 +5166,38 @@ def register_speaker_local(app, wb, body):
         )
         return reply(service.remove_sample(owner(), pid, sid))
 
+    etag_lock = threading.Lock()
+    etag_cache = {}
+
     @app.get("/live/v2/meetings/<mid>/speaker-local")
     def speaker_local_meeting_view(mid):
-        return reply(service.meeting_view(owner(), mid))
+        actor = owner()
+        version = wb._home_version
+        key = (version, actor["project_id"], actor["id"], mid)
+        now = service.now()
+        validator = request.headers.get("If-None-Match")
+        if validator:
+            with etag_lock:
+                cached = etag_cache.get(key)
+            if cached and cached[0] == validator and cached[1] <= now < cached[2]:
+                return "", 304, {"ETag": validator, "Cache-Control": "no-store"}
+
+        # Sample and job expiry can change the projection without a DB write.
+        # Capture their deadlines in the very same snapshot as the response.
+        deadlines = []
+        data = service.meeting_view(actor, mid, cache_deadlines=deadlines)
+        response = jsonify(data)
+        response.headers["Cache-Control"] = "no-store"
+        if version == wb._home_version:
+            ttl = 10.0 if data["analysis"]["state"] in {"queued", "running"} else 60.0
+            digest = hashlib.sha256(response.get_data()).hexdigest()[:24]
+            etag = f'"sl:{wb.boot_id}:{version}:{actor["id"]}:{mid}:{digest}"'
+            response.headers["ETag"] = etag
+            with etag_lock:
+                if len(etag_cache) >= 64:
+                    etag_cache.clear()
+                etag_cache[key] = (etag, now, min([now + ttl, *deadlines]))
+        return response
 
     @app.post("/live/v2/meetings/<mid>/speaker-local/consent")
     def speaker_local_meeting_consent(mid):
