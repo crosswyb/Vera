@@ -116,6 +116,22 @@ class CaptureCodecTest(unittest.TestCase):
         self.assertFalse(self.dest.exists())
         self.assertEqual(list(self.dir.glob('.encode-*')), [])
 
+    def test_archive_requires_exactly_one_audio_track_not_just_matching_first_track(self):
+        self.make_track(frames=48064)
+        codec.encode_caf(self.source, self.dest)
+        api = codec._core_audio_api()
+        get_property = api['af_get_prop']
+
+        def get_with_extra_track(handle, prop, size, value):
+            if prop == codec._fcc(b'atct'):
+                codec.C.cast(value, codec.C.POINTER(codec.C.c_uint32))[0] = 2
+                return 0
+            return get_property(handle, prop, size, value)
+
+        with patch.dict(api, af_get_prop=get_with_extra_track):
+            with self.assertRaisesRegex(codec.AudioCodecError, 'audio track count'):
+                codec.verify_caf_archive(self.source, self.dest)
+
     def test_source_changes_before_publication(self):
         self.make_track(frames=2001)
         decode = codec._check_decoded
