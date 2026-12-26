@@ -5,6 +5,7 @@ import json
 import os
 import select
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,8 +13,10 @@ import urllib.request
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
-from loopback_http import LoopbackThreadingHTTPServer
-from test_workbench_original_evidence import GB_QUERY, GB_QUESTION, GB_QUOTE, model_answer, search_item
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from tests.loopback_http import LoopbackThreadingHTTPServer
+from tests.test_workbench_original_evidence import GB_QUERY, GB_QUESTION, GB_QUOTE, model_answer, search_item
 
 
 def main():
