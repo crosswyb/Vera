@@ -154,7 +154,6 @@ const TranscriptComposer = React.memo(function TranscriptComposer({
             size="md"
             tint={effectiveTheme === 'dark' ? 0.56 : 0.76}
             blur={6}
-            backdrop=".vera-bottom-veil"
             optics={TOPBAR_GLASS_OPTICS}
             value={draft}
             disabled={isEnded || submitting}
