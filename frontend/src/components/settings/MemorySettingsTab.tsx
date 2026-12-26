@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react'
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ArrowLeft, Check, ChevronRight, Pause, Pencil, Play, Plus, RefreshCw, RotateCcw, Square, Trash2 } from 'lucide-react'
 import { Switch } from '../liquid-glass/controls/Switch'
 import { LazyDetails } from '../common/LazyDetails'
@@ -277,54 +277,57 @@ const LearningRecordsList = memo(function LearningRecordsList({
       ref={virtual.scrollRef}
       className={
         jobs.length > 40
-          ? 'mt-2.5 space-y-2 max-h-80 overflow-y-auto vera-scroll'
-          : 'mt-2.5 space-y-2'
+          ? 'mt-2.5 max-h-80 overflow-y-auto vera-scroll'
+          : 'mt-2.5'
       }
     >
-      {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
-      {visibleJobs.map((job) => {
-        const jobStatus = job.status || job.state
-        const jobStatusLabel =
-          jobStatus === 'paused' && !canResumePausedJob(job, snap)
-            ? !snap?.enabled
-              ? '记忆已停用 · 已暂停'
-              : '自动学习已关闭 · 已暂停'
-            : jobStatus === 'needs_source_authorization'
-              ? '等待本场授权'
-              : formatLearningJobStatus(jobStatus)
-        return (
-          <div
-            key={job.id}
-            ref={virtual.getItemRef(job.id)}
-            className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 flex items-center justify-between gap-2"
-          >
-            <div className="min-w-0">
-              <div className="font-medium text-[var(--text)] truncate">
-                {job.meeting_title || job.meeting_id || '学习任务'}
+      <div className="flex flex-col">
+        {virtual.paddingTop > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />}
+        {visibleJobs.map((job, offset) => {
+          const absIdx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+          const jobStatus = job.status || job.state
+          const jobStatusLabel =
+            jobStatus === 'paused' && !canResumePausedJob(job, snap)
+              ? !snap?.enabled
+                ? '记忆已停用 · 已暂停'
+                : '自动学习已关闭 · 已暂停'
+              : jobStatus === 'needs_source_authorization'
+                ? '等待本场授权'
+                : formatLearningJobStatus(jobStatus)
+          return (
+            <div
+              key={job.id}
+              ref={virtual.getItemRef(job.id)}
+              className={`${absIdx < jobs.length - 1 ? 'mb-2 ' : ''}rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3 py-2 flex items-center justify-between gap-2`}
+            >
+              <div className="min-w-0">
+                <div className="font-medium text-[var(--text)] truncate">
+                  {job.meeting_title || job.meeting_id || '学习任务'}
+                </div>
+                <div className="text-[11.5px] text-[var(--muted)]">
+                  {jobStatusLabel}
+                  {job.error ? ` · ${formatLearningError(job.error)}` : ''}
+                </div>
               </div>
-              <div className="text-[11.5px] text-[var(--muted)]">
-                {jobStatusLabel}
-                {job.error ? ` · ${formatLearningError(job.error)}` : ''}
-              </div>
+              {(job.retryable || job.partial) && job.meeting_id && (
+                retryMeeting === job.meeting_id ? (
+                  <MeetingLearning key={recipientId + ':' + job.meeting_id} meetingId={job.meeting_id} api={api} />
+                ) : (
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => onSelectRetryMeeting(job.meeting_id!)}
+                    className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+                  >
+                    {jobStatus === 'needs_source_authorization' ? '核对本场学习授权' : '查看重试范围'}
+                  </button>
+                )
+              )}
             </div>
-            {(job.retryable || job.partial) && job.meeting_id && (
-              retryMeeting === job.meeting_id ? (
-                <MeetingLearning key={recipientId + ':' + job.meeting_id} meetingId={job.meeting_id} api={api} />
-              ) : (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => onSelectRetryMeeting(job.meeting_id!)}
-                  className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-                >
-                  {jobStatus === 'needs_source_authorization' ? '核对本场学习授权' : '查看重试范围'}
-                </button>
-              )
-            )}
-          </div>
-        )
-      })}
-      {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+          )
+        })}
+        {virtual.paddingBottom > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />}
+      </div>
     </div>
   )
 })
@@ -387,25 +390,30 @@ const ExcludedMeetingsList = memo(function ExcludedMeetingsList({
           className="vera-field !py-1.5 flex-1 text-[12.5px]"
         />
       </div>
-      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll space-y-1">
-        {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
-        {visible.map((m) => (
-          <div
-            key={m.meeting_id}
-            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
-          >
-            <span className="truncate text-[var(--text)]">{m.title}</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onToggleExclusion(m.meeting_id, !m.excluded)}
-              className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-            >
-              {m.excluded ? '取消排除' : '排除学习'}
-            </button>
-          </div>
-        ))}
-        {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll">
+        <div className="flex flex-col">
+          {virtual.paddingTop > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />}
+          {visible.map((m, offset) => {
+            const absIdx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+            return (
+              <div
+                key={m.meeting_id}
+                className={`${absIdx < filteredExclMeetings.length - 1 ? 'mb-1 ' : ''}flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]`}
+              >
+                <span className="truncate text-[var(--text)]">{m.title}</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onToggleExclusion(m.meeting_id, !m.excluded)}
+                  className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+                >
+                  {m.excluded ? '取消排除' : '排除学习'}
+                </button>
+              </div>
+            )
+          })}
+          {virtual.paddingBottom > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />}
+        </div>
       </div>
     </div>
   )
@@ -471,25 +479,30 @@ const HistoryGrantsList = memo(function HistoryGrantsList({
           className="vera-field !py-1.5 flex-1 text-[12.5px]"
         />
       </div>
-      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll space-y-1">
-        {virtual.paddingTop > 0 && <div aria-hidden="true" style={{ height: virtual.paddingTop, marginBlockEnd: 0 }} />}
-        {visible.map((h) => (
-          <div
-            key={h.meeting_id}
-            className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]"
-          >
-            <span className="truncate text-[var(--text)]">{h.title}</span>
-            <button
-              type="button"
-              disabled={busy}
-              onClick={() => void onHistoryGrant(h.meeting_id, !h.allowed, Boolean(h.allowed))}
-              className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
-            >
-              {h.allowed ? '撤回授权' : '允许往期问答'}
-            </button>
-          </div>
-        ))}
-        {virtual.paddingBottom > 0 && <div aria-hidden="true" style={{ height: virtual.paddingBottom }} />}
+      <div ref={virtual.scrollRef} className="max-h-48 overflow-y-auto vera-scroll">
+        <div className="flex flex-col">
+          {virtual.paddingTop > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />}
+          {visible.map((h, offset) => {
+            const absIdx = virtual.isVirtualized ? virtual.startIndex + offset : offset
+            return (
+              <div
+                key={h.meeting_id}
+                className={`${absIdx < filteredHistGrants.length - 1 ? 'mb-1 ' : ''}flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg hover:bg-[var(--panel)] text-[12.5px]`}
+              >
+                <span className="truncate text-[var(--text)]">{h.title}</span>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={() => void onHistoryGrant(h.meeting_id, !h.allowed, Boolean(h.allowed))}
+                  className="text-[12px] text-[var(--accent-ink)] hover:underline shrink-0"
+                >
+                  {h.allowed ? '撤回授权' : '允许往期问答'}
+                </button>
+              </div>
+            )
+          })}
+          {virtual.paddingBottom > 0 && <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />}
+        </div>
       </div>
     </div>
   )
@@ -657,6 +670,10 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
   const [dirQuery, setDirQuery] = useState('')
   const [dirMeeting, setDirMeeting] = useState('')
   const [selectedEntryId, setSelectedEntryId] = useState<string | null>(null)
+  const [libraryLocateKey, setLibraryLocateKey] = useState<string | null>(null)
+  const libraryLocateSeqRef = useRef(0)
+  const libraryScrollRef = useRef<HTMLDivElement | null>(null)
+  const libraryListRef = useRef<HTMLDivElement | null>(null)
 
   // In-place editor for selected entry in library view
   const [inlineDraft, setInlineDraft] = useState<MemoryEditDraft | null>(null)
@@ -900,13 +917,46 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
     }
   }
 
+  const requestLibraryLocate = useCallback((entryId: string) => {
+    libraryLocateSeqRef.current += 1
+    setLibraryLocateKey(`${libraryLocateSeqRef.current}:${entryId}`)
+  }, [])
+
+  const isLibraryEntryVisible = useCallback((index: number, buttonEl?: HTMLElement | null): boolean => {
+    const scroller = libraryScrollRef.current
+    if (!scroller) return true
+    if (buttonEl) {
+      const scrollerRect = scroller.getBoundingClientRect()
+      const btnRect = buttonEl.getBoundingClientRect()
+      if (scrollerRect.height > 0 && btnRect.height > 0) {
+        return btnRect.top >= scrollerRect.top - 1 && btnRect.bottom <= scrollerRect.bottom + 1
+      }
+    }
+    const vpHeight = scroller.clientHeight > 0 ? scroller.clientHeight : 380
+    const top = scroller.scrollTop
+    const bottom = top + vpHeight
+    const stride = 52 + 4
+    const itemTop = index * stride
+    const itemBottom = itemTop + 52
+    return itemTop >= top - 1 && itemBottom <= bottom + 1
+  }, [])
+
   const startInlineEdit = (entry: BusinessMemoryEntry) => {
     if (entry.status === 'forgotten' || entry.status === 'unavailable') return
-    if (view !== 'library') {
+    const enteringLibrary = view !== 'library'
+    if (enteringLibrary) {
       setDirQuery('')
       setDirMeeting('')
     }
     setSelectedEntryId(entry.id)
+    if (enteringLibrary) {
+      requestLibraryLocate(entry.id)
+    } else {
+      const idx = filteredEntries.findIndex((e) => e.id === entry.id)
+      if (idx >= 0 && !isLibraryEntryVisible(idx)) {
+        requestLibraryLocate(entry.id)
+      }
+    }
     setView('library')
     setInlineDraft(createDraftFromEntry(entry))
     setInlineError('')
@@ -1047,12 +1097,14 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
     count: view === 'library' ? filteredEntries.length : 0,
     estimateSize: 52,
     itemGap: 4,
+    scrollRef: libraryScrollRef,
+    listRef: libraryListRef,
     measureVariable: true,
     getItemKey: (i) => filteredEntries[i].id,
     overscan: 8,
     threshold: 40,
     locateIndex: selectedEntryIdx,
-    locateKey: filteredEntries.length > 40 ? selectedEntry?.id : null,
+    locateKey: view === 'library' && filteredEntries.length > 40 ? libraryLocateKey : null,
     resetKey: `${view}:${dirQuery}:${dirMeeting}`,
     viewportHeightOverride: 380,
   })
@@ -1314,7 +1366,14 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
             )}
             <button
               type="button"
-              onClick={() => setView('library')}
+              onClick={() => {
+                if (selectedEntryId) {
+                  requestLibraryLocate(selectedEntryId)
+                } else {
+                  setLibraryLocateKey(null)
+                }
+                setView('library')
+              }}
               className="w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-2 text-[13px] font-medium text-[var(--accent-ink)] hover:bg-[var(--hover)] transition"
             >
               查看全部记忆（{entries.length} 条） →
@@ -1536,13 +1595,19 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
             <input
               type="search"
               value={dirQuery}
-              onChange={(e) => setDirQuery(e.target.value)}
+              onChange={(e) => {
+                setLibraryLocateKey(null)
+                setDirQuery(e.target.value)
+              }}
               placeholder="搜索术语、口径或关键词…"
               className="vera-field flex-1 min-w-[200px]"
             />
             <select
               value={dirMeeting}
-              onChange={(e) => setDirMeeting(e.target.value)}
+              onChange={(e) => {
+                setLibraryLocateKey(null)
+                setDirMeeting(e.target.value)
+              }}
               className="vera-select"
             >
               <option value="">全部来源会议</option>
@@ -1557,36 +1622,44 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
           <div className="grid grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)] gap-3 min-h-[300px]">
             <div
               ref={libraryVirtual.scrollRef}
-              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-2 space-y-1 max-h-[380px] overflow-y-auto vera-scroll"
+              className="rounded-xl border border-[var(--line)] bg-[var(--panel)]/45 p-2 max-h-[380px] overflow-y-auto vera-scroll"
             >
-              {libraryVirtual.paddingTop > 0 && (
-                <div aria-hidden="true" style={{ height: libraryVirtual.paddingTop, marginBlockEnd: 0 }} />
-              )}
-              {(libraryVirtual.isVirtualized
-                ? filteredEntries.slice(libraryVirtual.startIndex, libraryVirtual.endIndex)
-                : filteredEntries
-              ).map((ent) => (
-                <button
-                  key={ent.id}
-                  ref={libraryVirtual.getItemRef(ent.id)}
-                  type="button"
-                  onClick={() => {
-                    if (inlineDraft && inlineDraft.id !== ent.id) cancelInlineEdit()
-                    setSelectedEntryId(ent.id)
-                  }}
-                  className={`w-full text-left rounded-lg px-2.5 py-2 text-[12.5px] transition ${
-                    selectedEntry?.id === ent.id
-                      ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
-                      : 'hover:bg-[var(--hover)] text-[var(--body-ink)]'
-                  }`}
-                >
-                  <div className="truncate">{ent.subject} · {ent.key}</div>
-                  <div className="text-[11px] text-[var(--muted)] truncate mt-0.5">{ent.text}</div>
-                </button>
-              ))}
-              {libraryVirtual.paddingBottom > 0 && (
-                <div aria-hidden="true" style={{ height: libraryVirtual.paddingBottom }} />
-              )}
+              <div ref={libraryListRef} className="flex flex-col">
+                {libraryVirtual.paddingTop > 0 && (
+                  <div aria-hidden="true" className="shrink-0" style={{ height: libraryVirtual.paddingTop }} />
+                )}
+                {(libraryVirtual.isVirtualized
+                  ? filteredEntries.slice(libraryVirtual.startIndex, libraryVirtual.endIndex)
+                  : filteredEntries
+                ).map((ent, offset) => {
+                  const absIdx = libraryVirtual.isVirtualized ? libraryVirtual.startIndex + offset : offset
+                  return (
+                    <button
+                      key={ent.id}
+                      ref={libraryVirtual.getItemRef(ent.id)}
+                      type="button"
+                      onClick={(e) => {
+                        if (inlineDraft && inlineDraft.id !== ent.id) cancelInlineEdit()
+                        setSelectedEntryId(ent.id)
+                        if (!isLibraryEntryVisible(absIdx, e.currentTarget)) {
+                          requestLibraryLocate(ent.id)
+                        }
+                      }}
+                      className={`${absIdx < filteredEntries.length - 1 ? 'mb-1 ' : ''}w-full text-left rounded-lg px-2.5 py-2 text-[12.5px] transition ${
+                        selectedEntry?.id === ent.id
+                          ? 'bg-[var(--accent-soft)] text-[var(--accent-ink)] font-medium'
+                          : 'hover:bg-[var(--hover)] text-[var(--body-ink)]'
+                      }`}
+                    >
+                      <div className="truncate">{ent.subject} · {ent.key}</div>
+                      <div className="text-[11px] text-[var(--muted)] truncate mt-0.5">{ent.text}</div>
+                    </button>
+                  )
+                })}
+                {libraryVirtual.paddingBottom > 0 && (
+                  <div aria-hidden="true" className="shrink-0" style={{ height: libraryVirtual.paddingBottom }} />
+                )}
+              </div>
             </div>
 
             <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-4">
