@@ -1089,13 +1089,30 @@ class Test50WHR5WriteLockSpeakerMem(unittest.TestCase):
                 s.sendall(
                     f"POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
                 )
-                interim = s.recv(4096)
+                interim = b""
+                while b"\r\n\r\n" not in interim:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    interim += chunk
                 self.assertEqual(interim, b"HTTP/1.1 100 Continue\r\n\r\n")
                 s.sendall(payload)
-                reply = s.recv(4096)
-                self.assertIn(b"HTTP/1.1 200 OK", reply)
-                self.assertIn(b"Connection: keep-alive", reply)
-                self.assertTrue(reply.endswith(payload))
+                reply = b""
+                while b"\r\n\r\n" not in reply:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+                head, _, body = reply.partition(b"\r\n\r\n")
+                while len(body) < len(payload):
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    body += chunk
+                reply = head + b"\r\n\r\n" + body
+                self.assertIn(b"HTTP/1.1 200 OK", head)
+                self.assertIn(b"Connection: keep-alive", head)
+                self.assertEqual(body, payload)
 
             # Follow-up normal request still succeeds cleanly
             r = sess.get(f"http://127.0.0.1:{server.server_port}/ping", timeout=5)
