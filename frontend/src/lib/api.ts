@@ -20,6 +20,9 @@ export interface ApiRequestOptions {
   transformForCache?: (payload: unknown, prevCached: unknown, headers: Headers) => unknown
   fresh?: boolean
   snapshotPoll?: boolean
+  suppressUnauthorized?: boolean
+  /** A parallel boot read must not populate the shared ETag cache before /home authorizes it. */
+  waitForHome?: Promise<void>
   isCurrent?: () => boolean
   onAccessDenied?: () => void
   onServerTime?: (seconds: number) => void
@@ -56,7 +59,7 @@ function isPolledEtagPath(path: string): boolean {
   return (
     path === '/live/v2/home' ||
     path === '/live/v2/settings/business-memory' ||
-    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes)(?:[?]|$)/.test(path)
+    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes|claim-audit)(?:[?]|$)/.test(path)
   )
 }
 
@@ -142,7 +145,8 @@ export function createApiClient(config: ApiClientConfig) {
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
     const speakerLocalMeetingRead = /^\/live\/v2\/meetings\/[^/]+\/speaker-local(?:[?]|$)/.test(path)
     const minutesSectionRead = /^\/live\/v2\/meetings\/[^/]+\/minutes(?:[?]|$)/.test(path)
-    const noDiskCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
+    const claimAuditRead = /^\/live\/v2\/meetings\/[^/]+\/claim-audit$/.test(path)
+    const noDiskCache = localMaterial || speakerReview || privateMinutes || claimAuditRead || opts.fresh === true
     const skipMemoryEtag =
       opts.fresh === true ||
       localMaterial ||
@@ -215,6 +219,13 @@ export function createApiClient(config: ApiClientConfig) {
     if (key) latestRead.set(key, request)
     try {
       const res = await fetch(path, init)
+      const receivedAt = opts.waitForHome ? Date.now() : null
+      if (opts.waitForHome) {
+        await opts.waitForHome
+        if (signal?.aborted || (opts.isCurrent && !opts.isCurrent())) {
+          throw new DOMException('预取已取消', 'AbortError')
+        }
+      }
       if (res.status === 304) {
         if (config.getAuthGeneration() !== generation) throw new DOMException('登录已变化', 'AbortError')
         const tag = res.headers.get('ETag')
@@ -231,7 +242,7 @@ export function createApiClient(config: ApiClientConfig) {
       if ((res.status === 401 || res.status === 403) && !opts.signal?.aborted &&
           config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
         opts.onAccessDenied?.()
-        if (res.status === 401) config.onUnauthorized?.(generation)
+        if (res.status === 401 && !opts.suppressUnauthorized) config.onUnauthorized?.(generation)
       }
       if (res.status === 401) {
         let message = '访问凭证无效或已过期'
@@ -286,7 +297,7 @@ export function createApiClient(config: ApiClientConfig) {
         // A 304 reuses the original body, not a fresh sample of server time.
         const seconds = (payload as { server_time?: unknown } | null)?.server_time
         if (res.status === 200 && typeof seconds === 'number' && Number.isFinite(seconds)) {
-          opts.onServerTime?.(seconds)
+          opts.onServerTime?.(receivedAt === null ? seconds : seconds + (Date.now() - receivedAt) / 1000)
         }
       }
       if(method!=='GET'&&speakerReview&&/(?:permissions|apply|undo|enroll|control|permission|profile-use|identity|remove|decide|withdraw|speaker-binding|revoke|retry|link|unlink|forget|history-permission|named-reading)$/.test(path))notifyLocalSpeakerChange()

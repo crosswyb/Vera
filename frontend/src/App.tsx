@@ -1,5 +1,5 @@
 import {registerNewSpeakerConsent,type NewSpeakerMode} from './components/meeting/speakerLiveConsent'
-import { memo, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, memo, Suspense, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { flushSync } from 'react-dom'
 import { GlassStyles } from './components/liquid-glass'
 import { GlassToaster, toast } from './components/liquid-glass/glass-toast'
@@ -8,7 +8,6 @@ import { TopBar } from './components/layout/TopBar'
 import { NativeRecoveryBanner } from './components/common/NativeRecoveryBanner'
 import { LoginView } from './components/views/LoginView'
 import { MeetingsView } from './components/views/MeetingsView'
-import { MaterialsView } from './components/views/MaterialsView'
 import { AlertTriangle } from 'lucide-react'
 import {
   countOtherActiveSummaryTermCorrections,
@@ -23,9 +22,19 @@ import {
   validAnchorRef,
 } from './components/meeting/questionPresentation'
 import { MeetingView } from './components/meeting/MeetingView'
-import { VeraChatView } from './components/views/VeraChatView'
-import { GuideView } from './components/views/GuideView'
-import { SettingsView } from './components/settings/SettingsView'
+
+const MaterialsView = lazy(() =>
+  import('./components/views/MaterialsView').then((m) => ({ default: m.MaterialsView })),
+)
+const VeraChatView = lazy(() =>
+  import('./components/views/VeraChatView').then((m) => ({ default: m.VeraChatView })),
+)
+const GuideView = lazy(() =>
+  import('./components/views/GuideView').then((m) => ({ default: m.GuideView })),
+)
+const SettingsView = lazy(() =>
+  import('./components/settings/SettingsView').then((m) => ({ default: m.SettingsView })),
+)
 import {
   DeleteMeetingDialog,
   EndMeetingDialog,
@@ -266,6 +275,18 @@ function computeSummaryRevisionKey(meeting: MeetingRecord | null | undefined): s
   return JSON.stringify([state, generation, hash, path, meeting.summary?.basis_stale, meeting.summary?.incomplete])
 }
 
+type SnapshotValidator = { meetingId: string; etag: string; cursor: SnapshotDeltaCursor | null }
+
+function readSnapshotResponse(mid: string, baseline: MeetingSnapshot | null, raw: unknown, headers: Headers) {
+  const { snapshot, cursor } = mergeSnapshotDelta(baseline, raw as MeetingSnapshot | SnapshotDeltaPayload)
+  if (snapshot.meeting?.id !== mid) throw new Error('会议不匹配')
+  const etag = headers.get('ETag')
+  const validator = etag
+    ? { meetingId: mid, etag, cursor: cursor ?? parseDeltaCursorHeader(headers.get('X-Vera-Delta-Cursor')) }
+    : null
+  return { snapshot, validator }
+}
+
 type FilePreview = {
   meetingId: string
   authGeneration: number
@@ -493,6 +514,8 @@ export function App() {
   const settingsTabRef = useRef(settingsTab)
   settingsTabRef.current = settingsTab
   const [meetingTab, setMeetingTab] = useState<MeetingTabKey>(initialHash.meetingTab)
+  const meetingTabRef = useRef(meetingTab)
+  meetingTabRef.current = meetingTab
   const [detailTab, setDetailTab] = useState<DetailTabKey>(initialHash.detailTab)
   const [queueFilter, setQueueFilter] = useState<QueueFilterKind>('all')
   const [selectedQuestionId, setSelectedQuestionId] = useState<string | null>(initialHash.questionId)
@@ -513,11 +536,7 @@ export function App() {
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
   const lastRawSnapshotRef = useRef<MeetingSnapshot | null>(null)
-  const snapshotDeltaCursorRef = useRef<{
-    meetingId: string
-    etag: string
-    cursor: SnapshotDeltaCursor | null
-  } | null>(null)
+  const snapshotDeltaCursorRef = useRef<SnapshotValidator | null>(null)
   snapshotRef.current = snapshot
   const activeSnapshot = snapshot?.meeting.id === activeMeetingId ? snapshot : null
   const [snapshotFailed, setSnapshotFailed] = useState(false)
@@ -538,6 +557,52 @@ export function App() {
   const snapshotInFlightRef = useRef<{ queued: boolean } | null>(null)
   const lastSnapshotPollAtRef = useRef(0)
   const fastRefreshTimerRef = useRef<number | null>(null)
+  const bootPrefetchRef = useRef<{
+    generation: number
+    meetingId: string
+    homeAuthorized: boolean
+    releaseHome: () => void
+    snapshotController: AbortController
+    snapshotPromise: Promise<{
+      snapshot: MeetingSnapshot
+      validator: SnapshotValidator | null
+      clockOffset: number | null
+    }> | null
+    minutesController: AbortController | null
+    minutesPath: string | null
+    minutesPromise: Promise<unknown> | null
+    minutesConsumed: boolean
+    summaryController: AbortController | null
+    summaryPromise: Promise<{ content?: string; saved_content?: string; state?: string }> | null
+    summaryConsumed: boolean
+  } | null>(null)
+  const abortBootPrefetch = useCallback(() => {
+    const prev = bootPrefetchRef.current
+    if (!prev) return
+    bootPrefetchRef.current = null
+    prev.snapshotController.abort()
+    prev.minutesController?.abort()
+    prev.summaryController?.abort()
+    prev.releaseHome()
+  }, [])
+  const consumeBootPrefetchedMinutes = useCallback((path: string): Promise<unknown> | null => {
+    const entry = bootPrefetchRef.current
+    if (
+      !entry ||
+      !entry.homeAuthorized ||
+      entry.minutesConsumed ||
+      !entry.minutesPromise ||
+      entry.minutesPath !== path ||
+      entry.generation !== authGenRef.current ||
+      entry.minutesController?.signal.aborted
+    ) {
+      return null
+    }
+    entry.minutesConsumed = true
+    const promise = entry.minutesPromise
+    entry.minutesPromise = null
+    return promise
+  }, [])
 
   // Transcript paging & follow (scoped by meetingId)
   const [olderPage, setOlderPage] = useState<TranscriptHistory | null>(null)
@@ -684,8 +749,30 @@ export function App() {
   } | null>(null)
   const summaryReqSeqRef = useRef(0)
   const summaryInFlightRef = useRef<string | null>(null)
-  const activeSummaryContent = summaryCache?.meetingId === activeMeetingId ? summaryCache.content : null
   const [summaryLoading, setSummaryLoading] = useState(false)
+  const cancelBootSummary = useCallback(() => {
+    const entry = bootPrefetchRef.current
+    if (!entry) return
+    entry.minutesController?.abort()
+    entry.minutesController = null
+    entry.minutesPromise = null
+    entry.minutesPath = null
+    entry.summaryController?.abort()
+    entry.summaryController = null
+    entry.summaryPromise = null
+  }, [])
+  // Clicks and citation jumps may bypass hashchange. Retire the old read even
+  // if the transport ignores abort and the user comes straight back.
+  useLayoutEffect(() => {
+    if (route === 'meeting' && meetingTab === 'summary') return
+    if (summaryInFlightRef.current) {
+      summaryReqSeqRef.current += 1
+      summaryInFlightRef.current = null
+      setSummaryLoading(false)
+    }
+    cancelBootSummary()
+  }, [route, meetingTab, cancelBootSummary])
+  const activeSummaryContent = summaryCache?.meetingId === activeMeetingId ? summaryCache.content : null
   const [filePreview, setFilePreview] = useState<FilePreview | null>(null)
   const filePreviewRef = useRef<FilePreview | null>(null)
   const activeFilePreview = filePreview?.meetingId === activeMeetingId ? filePreview : null
@@ -762,6 +849,7 @@ export function App() {
   const [claimAuditError, setClaimAuditError] = useState<string | null>(null)
   const [claimAuditRetryNonce, setClaimAuditRetryNonce] = useState(0)
   const claimAuditReqSeqRef = useRef(0)
+  const forceFreshClaimAuditRef = useRef(false)
   const [publicQueryTarget, setPublicQueryTarget] = useState<QuestionRecord | null>(null)
   const [memoryFeedbackTarget, setMemoryFeedbackTarget] = useState<{
     meetingId: string
@@ -791,6 +879,7 @@ export function App() {
           // Retire this generation before notifying the host or awaiting React.
           authGenRef.current += 1
           tokenRef.current = ''
+          abortBootPrefetch()
           clearApiEtagCache()
           denyEvidenceAccess()
           setAuthed(false)
@@ -950,6 +1039,12 @@ export function App() {
       searchSeqRef.current += 1
       setFullSearchOpen(false)
       setMeetingSearchOpen(false)
+      if (
+        bootPrefetchRef.current &&
+        (nextRoute !== 'meeting' || !idOrSub || idOrSub !== bootPrefetchRef.current.meetingId)
+      ) {
+        abortBootPrefetch()
+      }
       routeRef.current = nextRoute
       setRoute(nextRoute)
       if (nextRoute === 'meeting' && idOrSub) {
@@ -959,6 +1054,8 @@ export function App() {
         const nextTab = opts?.meetingTab ?? 'transcript'
         const nextDetailTab = opts?.detailTab ?? 'answer'
         const nextQuestionId = opts?.questionId ?? null
+        meetingTabRef.current = nextTab
+        if (nextTab !== 'summary') cancelBootSummary()
         setMeetingTab(nextTab)
         setDetailTab(nextDetailTab)
         setSelectedQuestionId(nextQuestionId)
@@ -1085,11 +1182,20 @@ export function App() {
   useEffect(() => {
     const applyParsedRoute = () => {
       const parsed = parseHash(window.location.hash)
+      if (
+        bootPrefetchRef.current &&
+        (parsed.route !== 'meeting' || parsed.meetingId !== bootPrefetchRef.current.meetingId)
+      ) {
+        abortBootPrefetch()
+      }
       routeRef.current = parsed.route
       setRoute(parsed.route)
       if (parsed.veraSessionId) setVeraSessionId(parsed.veraSessionId)
       if (parsed.route === 'settings') setSettingsTab(parsed.settingsTab)
       if (parsed.route === 'meeting') {
+        meetingTabRef.current = parsed.meetingTab
+        // Two hash changes can be batched into one render. Abort on the first departure.
+        if (parsed.meetingTab !== 'summary') cancelBootSummary()
         setMeetingTab(parsed.meetingTab)
         setDetailTab(parsed.detailTab)
         setSelectedQuestionId(parsed.questionId)
@@ -1156,6 +1262,7 @@ export function App() {
   const dropDeletedMeetingView = useCallback((mid: string, state?: 'deleting' | 'delete_failed') => {
     // Retire data fetched before the deletion fence, even when cleanup failed.
     homeLoadSequence.current += 1
+    if (bootPrefetchRef.current?.meetingId === mid) abortBootPrefetch()
     clearApiEtagCache()
     setHome((current) => {
       if (!current) return current
@@ -1225,13 +1332,17 @@ export function App() {
         homeRef.current = data
         setHome(data)
       }
+      const deleting = data.deletion_status?.find((m) => m.id === activeMeetingIdRef.current)
+      if (deleting && (deleting.state === 'deleting' || deleting.state === 'delete_failed')) {
+        dropDeletedMeetingView(deleting.id, deleting.state)
+      }
       if (homeRefreshFailedRef.current) {
         homeRefreshFailedRef.current = false
         setHomeRefreshFailed(false)
       }
     }
     return data
-  }, [api, syncServerClock])
+  }, [api, syncServerClock, dropDeletedMeetingView])
 
   const loadSettings = useCallback(async () => {
     const data = await api<ServiceSettingsResponse>('/live/v2/settings')
@@ -1443,7 +1554,7 @@ export function App() {
         const requestPath = !showSpinner && validator?.cursor
           ? `${baseSnapshotPath}?delta=1&${formatDeltaCursorQuery(validator.cursor)}`
           : baseSnapshotPath
-        const data = await api<MeetingSnapshot>(requestPath, {
+        const readSnapshot = () => api<MeetingSnapshot>(requestPath, {
           isCurrent,
           onServerTime: syncServerClock,
           snapshotPoll: !showSpinner && prevSnapBeforeReq?.meeting.id === mid,
@@ -1452,23 +1563,40 @@ export function App() {
           // after a failed poll, while retaining 304s on older full-only servers.
           etag: validator?.etag ?? null,
           transformForCache: (raw, prevCached, headers) => {
-            const headerCursor = parseDeltaCursorHeader(headers.get('X-Vera-Delta-Cursor'))
             const baseline =
               (snapshotRef.current?.meeting.id === mid ? snapshotRef.current : null) ??
               ((prevCached as MeetingSnapshot | null)?.meeting?.id === mid
                 ? (prevCached as MeetingSnapshot)
                 : null)
-            const merged = mergeSnapshotDelta(
-              baseline,
-              raw as MeetingSnapshot | SnapshotDeltaPayload,
-            )
-            const etag = headers.get('ETag')
-            snapshotDeltaCursorRef.current = etag
-              ? { meetingId: mid, etag, cursor: merged.cursor ?? headerCursor }
-              : null
-            return merged.snapshot
+            const response = readSnapshotResponse(mid, baseline, raw, headers)
+            snapshotDeltaCursorRef.current = response.validator
+            return response.snapshot
           },
         })
+        const prefetch = bootPrefetchRef.current
+        let data: MeetingSnapshot
+        if (
+          showSpinner && prefetch?.homeAuthorized && prefetch.snapshotPromise &&
+          prefetch.generation === authGeneration && prefetch.meetingId === mid &&
+          !prefetch.snapshotController.signal.aborted
+        ) {
+          const pending = prefetch.snapshotPromise
+          prefetch.snapshotPromise = null
+          try {
+            const result = await pending
+            if (!isCurrent()) return
+            if (prefetch.snapshotController.signal.aborted) throw new DOMException('预取已取消', 'AbortError')
+            data = result.snapshot
+            snapshotDeltaCursorRef.current = result.validator
+            if (result.clockOffset !== null) syncServerClock((Date.now() - result.clockOffset) / 1000)
+          } catch (error) {
+            const cancelled = (error instanceof Error || error instanceof DOMException) && error.name === 'AbortError'
+            if (!isCurrent() || (!cancelled && !(error instanceof ApiError && error.status === 401))) throw error
+            data = await readSnapshot()
+          }
+        } else {
+          data = await readSnapshot()
+        }
         if (!isCurrent()) return
         if (data.meeting.id !== mid) throw new Error('会议不匹配')
         const preview = filePreviewRef.current
@@ -1635,11 +1763,12 @@ export function App() {
     }
   }, [nativeState, authed, notify, loadHome, scheduleFastSnapshotRefresh, commitMeetingSelection])
 
-  // Initial auth bootstrap
+  // Initial auth bootstrap (with safe auth-gated parallel deep-link boot prefetch)
   useEffect(() => {
     let cancelled = false
     const generation = authGenRef.current
     const runAuth = async () => {
+      abortBootPrefetch()
       if (desktopRetired.current) return
       if (!token) {
         setAuthLoading(false)
@@ -1650,9 +1779,141 @@ export function App() {
       }
       setAuthLoading(true)
       setLoginError('')
+
+      let prefetchEntry: typeof bootPrefetchRef.current = null
+      const prefetchMid = routeRef.current === 'meeting' ? activeMeetingIdRef.current : ''
+      if (prefetchMid) {
+        const prefetchTab = meetingTabRef.current
+        let releaseHome!: () => void
+        const waitForHome = new Promise<void>((resolve) => { releaseHome = resolve })
+        const snapshotController = new AbortController()
+        const isSnapshotAlive = () =>
+          !cancelled &&
+          !snapshotController.signal.aborted &&
+          generation === authGenRef.current &&
+          routeRef.current === 'meeting' &&
+          activeMeetingIdRef.current === prefetchMid
+        // A speculative baseline must not publish its cursor or clock until this meeting
+        // is authorized and adopts it. Never pair an old 304 with a missing cursor.
+        let validator: SnapshotValidator | null = null
+        let clockOffset: number | null = null
+        const snapshotPromise = api<MeetingSnapshot>(
+          `/live/v2/meetings/${encodeURIComponent(prefetchMid)}/snapshot`,
+          {
+            signal: snapshotController.signal,
+            isCurrent: isSnapshotAlive,
+            suppressUnauthorized: true,
+            waitForHome,
+            etag: null,
+            transformForCache: (raw, _previous, headers) => {
+              const response = readSnapshotResponse(prefetchMid, null, raw, headers)
+              validator = response.validator
+              return response.snapshot
+            },
+            onServerTime: (seconds) => { clockOffset = Date.now() - seconds * 1000 },
+          },
+        ).then((snapshot) => ({ snapshot, validator, clockOffset }))
+        void snapshotPromise.catch(() => {})
+
+        let minutesController: AbortController | null = null
+        let minutesPath: string | null = null
+        let minutesPromise: Promise<unknown> | null = null
+        let summaryController: AbortController | null = null
+        let summaryPromise: Promise<{ content?: string; saved_content?: string; state?: string }> | null = null
+
+        if (prefetchTab === 'summary') {
+          const isLocalHost = ['127.0.0.1', 'localhost', '[::1]'].includes(window.location.hostname)
+          if (isLocalHost) {
+            minutesController = new AbortController()
+            minutesPath = `/live/v2/meetings/${encodeURIComponent(prefetchMid)}/minutes?section=focus`
+            const minCtrl = minutesController
+            minutesPromise = api(minutesPath, {
+              waitForHome,
+              signal: minCtrl.signal,
+              isCurrent: () =>
+                !cancelled &&
+                !minCtrl.signal.aborted &&
+                generation === authGenRef.current &&
+                routeRef.current === 'meeting' &&
+                activeMeetingIdRef.current === prefetchMid &&
+                meetingTabRef.current === 'summary',
+              suppressUnauthorized: true,
+            })
+            void minutesPromise.catch(() => {})
+          }
+          summaryController = new AbortController()
+          const sumCtrl = summaryController
+          summaryPromise = api<{ content?: string; saved_content?: string; state?: string }>(
+            `/live/v2/meetings/${encodeURIComponent(prefetchMid)}/files/summary`,
+            {
+              signal: sumCtrl.signal,
+              waitForHome,
+              isCurrent: () =>
+                !cancelled &&
+                !sumCtrl.signal.aborted &&
+                generation === authGenRef.current &&
+                routeRef.current === 'meeting' &&
+                activeMeetingIdRef.current === prefetchMid &&
+                meetingTabRef.current === 'summary',
+              suppressUnauthorized: true,
+            },
+          )
+          void summaryPromise.catch(() => {})
+        }
+
+        prefetchEntry = {
+          generation,
+          meetingId: prefetchMid,
+          homeAuthorized: false,
+          releaseHome,
+          snapshotController,
+          snapshotPromise,
+          minutesController,
+          minutesPath,
+          minutesPromise,
+          minutesConsumed: false,
+          summaryController,
+          summaryPromise,
+          summaryConsumed: false,
+        }
+        bootPrefetchRef.current = prefetchEntry
+      }
+
       try {
         const homeData = await loadHome()
-        if (cancelled || generation !== authGenRef.current) return
+        if (cancelled || generation !== authGenRef.current) {
+          if (bootPrefetchRef.current === prefetchEntry) abortBootPrefetch()
+          return
+        }
+        if (prefetchEntry && bootPrefetchRef.current === prefetchEntry) {
+          const stillOnTarget =
+            routeRef.current === 'meeting' && activeMeetingIdRef.current === prefetchEntry.meetingId
+          if (!stillOnTarget) {
+            abortBootPrefetch()
+          } else {
+            prefetchEntry.homeAuthorized = true
+            const isHomeOwner = homeData.member?.role === 'owner'
+            const homeMeeting = homeData.meetings?.find((m) => m.id === prefetchEntry!.meetingId)
+            const canUseMinutes =
+              isHomeOwner &&
+              meetingTabRef.current === 'summary' &&
+              (homeMeeting === undefined || homeMeeting.state === 'ended') &&
+              (homeData.capabilities?.minutes_v2 === true ||
+                (homeMeeting?.summary?.minutes_v2_revision ?? 0) > 0)
+            if (!canUseMinutes && prefetchEntry.minutesController) {
+              prefetchEntry.minutesController.abort()
+              prefetchEntry.minutesController = null
+              prefetchEntry.minutesPromise = null
+              prefetchEntry.minutesPath = null
+            }
+            if (meetingTabRef.current !== 'summary' && prefetchEntry.summaryController) {
+              prefetchEntry.summaryController.abort()
+              prefetchEntry.summaryController = null
+              prefetchEntry.summaryPromise = null
+            }
+            prefetchEntry.releaseHome()
+          }
+        }
         setAuthed(true)
         if (homeData.member?.role === 'owner') {
           void loadSettings().catch(() => {
@@ -1663,6 +1924,7 @@ export function App() {
           postNative({ action: 'workbenchConnected' })
         }
       } catch (err) {
+        if (bootPrefetchRef.current === prefetchEntry) abortBootPrefetch()
         if (cancelled || generation !== authGenRef.current) return
         if (bootstrapRef.current?.isDesktopBootstrap) {
           postNative({ action: 'workbenchConnectionFailed' })
@@ -1677,8 +1939,9 @@ export function App() {
     void runAuth()
     return () => {
       cancelled = true
+      abortBootPrefetch()
     }
-  }, [token, loadHome, loadSettings, nativeAvailable])
+  }, [token, loadHome, loadSettings, nativeAvailable, api, syncServerClock, abortBootPrefetch])
 
   // Home 5s polling
   useEffect(() => {
@@ -1770,12 +2033,61 @@ export function App() {
       if (!isRetry && summaryInFlightRef.current === flightKey) return
       summaryInFlightRef.current = flightKey
       const seq = ++summaryReqSeqRef.current
+      const reqAuthGen = authGenRef.current
       setSummaryLoading(true)
       try {
-        const res = await api<{ content?: string; saved_content?: string; state?: string }>(
-          `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`,
+        const prefetch = !isRetry ? bootPrefetchRef.current : null
+        const canAdoptSummary = Boolean(
+          prefetch &&
+            prefetch.homeAuthorized &&
+            !prefetch.summaryConsumed &&
+            prefetch.summaryPromise &&
+            prefetch.generation === reqAuthGen &&
+            prefetch.meetingId === targetMid &&
+            !prefetch.summaryController?.signal.aborted,
         )
-        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        if (canAdoptSummary && prefetch) {
+          prefetch.summaryConsumed = true
+        }
+        const summaryPrefetchPromise = canAdoptSummary && prefetch ? prefetch.summaryPromise : null
+        if (canAdoptSummary && prefetch) {
+          prefetch.summaryPromise = null
+        }
+        const summaryPath = `/live/v2/meetings/${encodeURIComponent(targetMid)}/files/summary`
+        let res: { content?: string; saved_content?: string; state?: string }
+        if (summaryPrefetchPromise) {
+          try {
+            res = await summaryPrefetchPromise
+          } catch (prefetchErr) {
+            if (
+              summaryReqSeqRef.current !== seq ||
+              activeMeetingIdRef.current !== targetMid ||
+              authGenRef.current !== reqAuthGen
+            ) {
+              return
+            }
+            const isAbort =
+              (prefetchErr instanceof DOMException || prefetchErr instanceof Error) &&
+              prefetchErr.name === 'AbortError'
+            if (isAbort) {
+              if (meetingTabRef.current !== 'summary') return
+              res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+            } else if (prefetchErr instanceof ApiError && prefetchErr.status === 401) {
+              res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+            } else {
+              throw prefetchErr
+            }
+          }
+        } else {
+          res = await api<{ content?: string; saved_content?: string; state?: string }>(summaryPath)
+        }
+        if (
+          summaryReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== targetMid ||
+          authGenRef.current !== reqAuthGen
+        ) {
+          return
+        }
         const note = res.state === 'external_edit' ? '> 磁盘文件已另行修改，以下显示应用内保存稿。可在「会议文件」中对照。\n\n'
           : res.state === 'unavailable' ? '> 原文件不可用，以下为应用内保存稿。\n\n' : ''
         setSummaryCache({
@@ -1785,7 +2097,16 @@ export function App() {
         })
         setSummaryError((prev) => (prev?.meetingId === targetMid ? null : prev))
       } catch (err) {
-        if (summaryReqSeqRef.current !== seq || activeMeetingIdRef.current !== targetMid) return
+        if (
+          summaryReqSeqRef.current !== seq ||
+          activeMeetingIdRef.current !== targetMid ||
+          authGenRef.current !== reqAuthGen
+        ) {
+          return
+        }
+        if ((err instanceof DOMException || err instanceof Error) && err.name === 'AbortError') {
+          return
+        }
         const curMeeting =
           snapshotRef.current?.meeting.id === targetMid ? snapshotRef.current.meeting : null
         const summaryExpected = Boolean(
@@ -1810,10 +2131,8 @@ export function App() {
           })
         }
       } finally {
-        if (summaryInFlightRef.current === flightKey) {
-          summaryInFlightRef.current = null
-        }
         if (summaryReqSeqRef.current === seq) {
+          summaryInFlightRef.current = null
           setSummaryLoading(false)
         }
       }
@@ -1859,10 +2178,12 @@ export function App() {
     const seq = ++claimAuditReqSeqRef.current
     setClaimAuditLoading(true)
     setClaimAuditError(null)
+    const forceFresh = forceFreshClaimAuditRef.current
+    forceFreshClaimAuditRef.current = false
     void api<ClaimAuditDocument>(
       `/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/claim-audit`,
       {
-        fresh: true,
+        ...(forceFresh ? { fresh: true } : {}),
         signal: controller.signal,
         isCurrent: () =>
           claimAuditReqSeqRef.current === seq && activeMeetingIdRef.current === activeMeetingId,
@@ -2009,6 +2330,7 @@ export function App() {
   // Handlers
   const handleManualLogin = async (code: string) => {
     authGenRef.current += 1
+    abortBootPrefetch()
     clearApiEtagCache()
     try {
       window.sessionStorage.setItem('wb_access', code)
@@ -2744,6 +3066,7 @@ export function App() {
             : prev,
         )
         notify('已提交会后风险审校')
+        forceFreshClaimAuditRef.current = true
         await loadSnapshot(activeMeetingId, false)
       } catch (err) {
         notify(err instanceof Error ? err.message : '启动风险审校失败')
@@ -2783,6 +3106,7 @@ export function App() {
               }
             : prev,
         )
+        forceFreshClaimAuditRef.current = true
         await loadSnapshot(activeMeetingId, false)
       } catch (err) {
         notify(err instanceof Error ? err.message : '更新审校状态失败')
@@ -2807,7 +3131,10 @@ export function App() {
         setSourceDialogState({ open: true, meetingId: activeMeetingId, segmentId: sid })
       }
     },
-    retryClaimAuditLoad: () => setClaimAuditRetryNonce((n) => n + 1),
+    retryClaimAuditLoad: () => {
+      forceFreshClaimAuditRef.current = true
+      setClaimAuditRetryNonce((n) => n + 1)
+    },
     openPublicQueryDialog: (q: QuestionRecord) => {
       clearQuestionFeedback()
       setPublicQueryTarget(q)
@@ -3366,13 +3693,15 @@ export function App() {
           )}
 
           {route === 'materials' && (
-            <MaterialsView
-              meetings={knownMeetings}
-              materials={knownMaterials}
-              searchQuery={deferredSearchQuery}
-              fetchArtifact={fetchArtifact}
-              onOpenInMeeting={handleOpenMaterialInMeeting}
-            />
+            <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
+              <MaterialsView
+                meetings={knownMeetings}
+                materials={knownMaterials}
+                searchQuery={deferredSearchQuery}
+                fetchArtifact={fetchArtifact}
+                onOpenInMeeting={handleOpenMaterialInMeeting}
+              />
+            </Suspense>
           )}
 
           {route === 'meeting' && (
@@ -3380,6 +3709,7 @@ export function App() {
               speakerProfilesAvailable={home?.capabilities?.speaker_profiles_review===true && !homeRefreshFailed}
               speakerLocalAvailable={home?.capabilities?.speaker_local_available===true && !homeRefreshFailed}
               localApi={api}
+              consumeBootPrefetchedMinutes={consumeBootPrefetchedMinutes}
               snapshot={activeSnapshot}
               loading={Boolean(activeMeetingId) && !activeSnapshot && !snapshotFailed}
               snapshotFailed={snapshotFailed}
@@ -3499,82 +3829,88 @@ export function App() {
           )}
 
           {route === 'vera' && isOwner && (
-            <VeraChatView
-              allowLocalVault={false}
-              api={api}
-              meetings={knownMeetings}
-              initialSessionId={veraSessionId || null}
-              onNotify={notify}
-              onOpenSettingsAI={() => navigateTo('settings', 'ai')}
-              onOpenTranscriptSource={(mid, sid) =>
-                setSourceDialogState({ open: true, meetingId: mid, segmentId: sid })
-              }
-              onOpenSummaryRevision={(mid, anchor) =>
-                setSummaryRevState({ open: true, meetingId: mid, anchor })
-              }
-              onOpenAnswerFeedback={({ meetingId, sessionId, turnId, sourceMeetingId }) =>
-                setMemoryFeedbackTarget({
-                  meetingId,
-                  surface: 'answer',
-                  sessionId,
-                  turnId,
-                  sourceMeetingId,
-                })
-              }
-              onOpenManualQuestion={(mid, prefill) =>
-                setQuestionDialogState({ open: true, meetingId: mid, prefill, editing: null })
-              }
-            />
+            <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
+              <VeraChatView
+                allowLocalVault={false}
+                api={api}
+                meetings={knownMeetings}
+                initialSessionId={veraSessionId || null}
+                onNotify={notify}
+                onOpenSettingsAI={() => navigateTo('settings', 'ai')}
+                onOpenTranscriptSource={(mid, sid) =>
+                  setSourceDialogState({ open: true, meetingId: mid, segmentId: sid })
+                }
+                onOpenSummaryRevision={(mid, anchor) =>
+                  setSummaryRevState({ open: true, meetingId: mid, anchor })
+                }
+                onOpenAnswerFeedback={({ meetingId, sessionId, turnId, sourceMeetingId }) =>
+                  setMemoryFeedbackTarget({
+                    meetingId,
+                    surface: 'answer',
+                    sessionId,
+                    turnId,
+                    sourceMeetingId,
+                  })
+                }
+                onOpenManualQuestion={(mid, prefill) =>
+                  setQuestionDialogState({ open: true, meetingId: mid, prefill, editing: null })
+                }
+              />
+            </Suspense>
           )}
 
           {route === 'guide' && (
-            <GuideView
-              onOpenFirstSetup={() => navigateTo('settings', 'start')}
-              onStartMeeting={() => setNewMeetingOpen(true)}
-              onImportAudio={openFreshImportDialog}
-              onTryDemo={() => void handleTryDemo()}
-            />
+            <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
+              <GuideView
+                onOpenFirstSetup={() => navigateTo('settings', 'start')}
+                onStartMeeting={() => setNewMeetingOpen(true)}
+                onImportAudio={openFreshImportDialog}
+                onTryDemo={() => void handleTryDemo()}
+              />
+            </Suspense>
           )}
 
           {route === 'settings' && (
-            <SettingsView
-              api={api}
-              speakerCleanup={home?.capabilities?.speaker_cleanup_available===true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration,current:()=>authGenRef.current===authGeneration&&routeRef.current==='settings'}:undefined}
-              speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
-              speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
-              speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
-              minutesV2Enabled={home?.capabilities?.minutes_v2 === true && !homeRefreshFailed}
-              onSpeakerLocalSettingsChanged={() => {
-                void loadHome().catch(() => setHomeRefreshFailed(true))
-              }}
-              activeTab={settingsTab}
-              isOwner={isOwner}
-              nativeAvailable={nativeAvailable}
-              nativeState={nativeState}
-              effectiveTheme={effectiveTheme}
-              themePreference={themePref}
-              layoutPreference={layoutPref}
-              densityPreference={densityPref}
-              storageRefreshSeq={storageRefreshSeq}
-              settings={serviceSettings}
-              onTabChange={(tab) => navigateTo('settings', tab)}
-              onSettingsUpdated={setServiceSettings}
-              onReloadSettings={async () => {
-                await loadSettings()
-              }}
-              onFeishuSettingsSaved={() => {
-                void loadHome().catch(() => setHomeRefreshFailed(true))
-              }}
-              onThemePreferenceChange={handleThemeChange}
-              onLayoutPreferenceChange={handleLayoutChange}
-              onDensityPreferenceChange={handleDensityChange}
-              onOpenTranscriptSource={(mid, sid) =>
-                setSourceDialogState({ open: true, meetingId: mid, segmentId: sid })
-              }
-              onOpenSummaryRevision={(mid, anchor) =>
-                setSummaryRevState({ open: true, meetingId: mid, anchor })
-              }
-            />
+            <Suspense fallback={<div className="h-full flex items-center justify-center text-[13px] text-[var(--muted)]">正在加载…</div>}>
+              <SettingsView
+                api={api}
+                speakerCleanup={home?.capabilities?.speaker_cleanup_available===true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration,current:()=>authGenRef.current===authGeneration&&routeRef.current==='settings'}:undefined}
+                speakerProfiles={home?.capabilities?.speaker_profiles_review === true && nativeAvailable && isOwner && !homeRefreshFailed ? {scope:authGeneration, current:()=>authGenRef.current===authGeneration && routeRef.current==='settings'} : undefined}
+                speakerLocalAvailable={home?.capabilities?.speaker_local_available === true && nativeAvailable && isOwner && !homeRefreshFailed}
+                speakerLocalEnabled={home?.capabilities?.speaker_local_enabled === true}
+                minutesV2Enabled={home?.capabilities?.minutes_v2 === true && !homeRefreshFailed}
+                onSpeakerLocalSettingsChanged={() => {
+                  void loadHome().catch(() => setHomeRefreshFailed(true))
+                }}
+                activeTab={settingsTab}
+                isOwner={isOwner}
+                nativeAvailable={nativeAvailable}
+                nativeState={nativeState}
+                effectiveTheme={effectiveTheme}
+                themePreference={themePref}
+                layoutPreference={layoutPref}
+                densityPreference={densityPref}
+                storageRefreshSeq={storageRefreshSeq}
+                settings={serviceSettings}
+                onTabChange={(tab) => navigateTo('settings', tab)}
+                onSettingsUpdated={setServiceSettings}
+                onReloadSettings={async () => {
+                  await loadSettings()
+                }}
+                onFeishuSettingsSaved={() => {
+                  void loadHome().catch(() => setHomeRefreshFailed(true))
+                }}
+                onThemePreferenceChange={handleThemeChange}
+                onLayoutPreferenceChange={handleLayoutChange}
+                onDensityPreferenceChange={handleDensityChange}
+                onOpenTranscriptSource={(mid, sid) =>
+                  setSourceDialogState({ open: true, meetingId: mid, segmentId: sid })
+                }
+                onOpenSummaryRevision={(mid, anchor) =>
+                  setSummaryRevState({ open: true, meetingId: mid, anchor })
+                }
+              />
+            </Suspense>
           )}
         </main>
       </div>
@@ -3906,6 +4242,7 @@ export function App() {
                   : prev,
               )
               notify('已转为查证问题并加入队列')
+              forceFreshClaimAuditRef.current = true
               if (mid === activeMeetingId) await loadSnapshot(mid, false)
               return
             }

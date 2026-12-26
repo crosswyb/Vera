@@ -1,4 +1,5 @@
 import { afterEach, expect, it } from 'vitest'
+import { useLayoutEffect, useRef } from 'react'
 import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MarkdownView } from '../components/common/MarkdownView'
 
@@ -19,6 +20,24 @@ it('renders an unfinished streamed heading as text until its title arrives', () 
 function article(content = body) {
   return <div className="vera-scroll" data-testid="reader"><MarkdownView content={content} /></div>
 }
+
+it('accepts a restored position immediately when a long result mounts inside an existing scroller', () => {
+  function Reader({ ready }: { ready: boolean }) {
+    const scroll = useRef<HTMLDivElement>(null)
+    useLayoutEffect(() => {
+      if (!ready) return
+      scroll.current!.scrollTop = 44 * 400
+      scroll.current!.dispatchEvent(new Event('scroll'))
+    }, [ready])
+    return <div ref={scroll} className="vera-scroll">
+      {ready && <MarkdownView content={body} scrollContainerRef={scroll} />}
+    </div>
+  }
+  const view = render(<Reader ready={false} />)
+  view.rerender(<Reader ready />)
+  expect(screen.queryByText('长文段落0')).toBeNull()
+  expect(screen.getByText('长文段落400')).toBeInTheDocument()
+})
 
 it('preserves a native copy selection across a distant scroll without mounting intervening text', () => {
   const { container, rerender } = render(article())

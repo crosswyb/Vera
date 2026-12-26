@@ -233,6 +233,7 @@ export interface MeetingViewProps {
   speakerProfilesAvailable?: boolean
   speakerLocalAvailable?: boolean
   localApi?: LocalApi
+  consumeBootPrefetchedMinutes?: (path: string) => Promise<unknown> | null
   snapshot: MeetingSnapshot | null
   loading: boolean
   snapshotFailed?: boolean
@@ -2174,6 +2175,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}
                           native={nativeAvailable}
                           onOpenObsidianSettings={props.onOpenObsidianSettings}
+                          consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
                       {summary.message && (

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { flushSync } from 'react-dom'
+import { useVirtualTextRows } from '../../hooks/useVirtualTextRows'
 import { safeURL } from '../../lib/format'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
 import { findScrollableAncestor } from '../../lib/scrollAncestor'
@@ -456,59 +456,6 @@ function renderMarkdownBlock(
   }
 }
 
-interface SelectedBlocks {
-  version: number
-  start: number
-  end: number
-}
-
-function useSelectedBlocks(
-  rootRef: React.RefObject<HTMLDivElement | null>,
-  version: number,
-  count: number,
-  enabled: boolean,
-) {
-  const [selected, setSelected] = useState<SelectedBlocks | null>(null)
-  useLayoutEffect(() => {
-    const root = rootRef.current
-    if (!enabled || !root) return
-    const doc = root.ownerDocument
-    function blockIndex(node: Node) {
-      const element = node instanceof Element ? node : node.parentElement
-      const block = element?.closest<HTMLElement>('[data-md-index]')
-      return block?.parentElement === root ? Number(block.dataset.mdIndex) : undefined
-    }
-    const track = () => {
-      const selection = doc.getSelection()
-      const range = selection?.rangeCount && !selection.isCollapsed ? selection.getRangeAt(0) : null
-      if (!range?.intersectsNode(root)) {
-        setSelected(null)
-        return
-      }
-      const start = blockIndex(range.startContainer) ?? 0
-      const end = (blockIndex(range.endContainer) ?? count - 1) + 1
-      setSelected(prev => prev?.version === version && prev.start === start && prev.end === end
-        ? prev : { version, start, end })
-    }
-    // Materialize before the browser computes its native select-all range.
-    // Never intercept a field's selection or write to the clipboard.
-    const prepareSelectAll = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'a') return
-      const target = event.target
-      if (!(target instanceof Element) || target.closest('input, textarea, [contenteditable]')) return
-      if (!target.contains(root) && !root.contains(target)) return
-      flushSync(() => setSelected({ version, start: 0, end: count }))
-    }
-    doc.addEventListener('selectionchange', track)
-    doc.addEventListener('keydown', prepareSelectAll, true)
-    return () => {
-      doc.removeEventListener('selectionchange', track)
-      doc.removeEventListener('keydown', prepareSelectAll, true)
-    }
-  }, [rootRef, version, count, enabled])
-  return selected?.version === version ? selected : null
-}
-
 export const MarkdownView = React.memo(function MarkdownView({
   content,
   className = '',
@@ -575,7 +522,15 @@ export const MarkdownView = React.memo(function MarkdownView({
     }
   }, [wantsVirtualization, scrollContainerRef, bindScrollRef, parsed.version])
 
-  const selected = useSelectedBlocks(rootRef, parsed.version, parsed.blocks.length, virtual.isVirtualized)
+  const visibleBlocks = useVirtualTextRows({
+    rootRef,
+    version: parsed.version,
+    count: parsed.blocks.length,
+    virtual,
+    keyAt: getBlockKey,
+    classAt: () => 'vera-md-block flow-root',
+    renderAt: (idx) => renderMarkdownBlock(parsed.blocks[idx], idx, parsed.restoreLiteral),
+  })
   if (!virtual.isVirtualized) {
     return (
       <div ref={rootRef} className={`vera-md ${className}`}>
@@ -584,34 +539,5 @@ export const MarkdownView = React.memo(function MarkdownView({
     )
   }
 
-  // Keep selected text mounted even when it is far away from the viewport.
-  // Empty edge spacers keep root-level native selection boundaries stable.
-  const spans = [{ start: virtual.startIndex, end: virtual.endIndex }]
-  if (selected) spans.push(selected)
-  spans.sort((a, b) => a.start - b.start)
-  const visibleBlocks: React.ReactNode[] = []
-  let cursor = 0
-  for (const { start, end } of spans) {
-    if (cursor === 0 || start > cursor) {
-      const height = virtual.getItemOffset(start) - virtual.getItemOffset(cursor)
-      visibleBlocks.push(<div key={`gap-${cursor}`} aria-hidden="true" style={{ height }} />)
-    }
-    for (let idx = Math.max(start, cursor); idx < end; idx++) {
-      const key = getBlockKey(idx)
-      const inView = idx >= virtual.startIndex && idx < virtual.endIndex
-      visibleBlocks.push(
-        <div key={key} data-md-index={idx} ref={inView ? virtual.getItemRef(key) : undefined} className="vera-md-block flow-root">
-          {renderMarkdownBlock(parsed.blocks[idx], idx, parsed.restoreLiteral)}
-        </div>,
-      )
-    }
-    cursor = Math.max(cursor, end)
-  }
-
-  return (
-    <div ref={rootRef} className={`vera-md ${className}`}>
-      {visibleBlocks}
-      <div aria-hidden="true" style={{ height: virtual.totalHeight - virtual.getItemOffset(cursor) }} />
-    </div>
-  )
+  return <div ref={rootRef} className={`vera-md ${className}`}>{visibleBlocks}</div>
 }, areMarkdownViewPropsEqual)

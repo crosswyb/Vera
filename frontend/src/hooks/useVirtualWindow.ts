@@ -1064,8 +1064,9 @@ export function useVirtualWindow({
     if (parent && !scrollElRef.current) setScrollContainerRef(parent)
   }, [externalScrollRef, setScrollContainerRef])
 
-  // Attach passive scroll listener (re-binds cleanly when conditional container mounts/unmounts)
-  useEffect(() => {
+  // Parent layout effects may restore a reading position as soon as results
+  // mount in an existing scroller. Catch that first scroll before paint.
+  useLayoutEffect(() => {
     const el = scrollEl ?? externalScrollRef?.current ?? null
     if (!el || !isVirtualized) return
     const onScroll = () => {
