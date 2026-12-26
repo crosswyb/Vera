@@ -681,9 +681,44 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
   const deferred: { element: Element; opacity: number }[] = []
   type RectLike = { left: number; top: number; right: number; bottom: number }
   const hits = (rect: DOMRect, clip: RectLike | undefined) =>
-    !clip || (rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
+    !clip || (clip.left < clip.right && clip.top < clip.bottom &&
+      rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
   const isClippingOverflow = (value: string) =>
     value === 'hidden' || value === 'auto' || value === 'scroll' || value === 'clip' || value === 'overlay'
+  // Off-screen wrappers can have positioned descendants inside the region.
+  // Index Vera's positioning utilities and inline anchors once per snapshot,
+  // keeping ordinary rows out of style inspection even when tracking pins.
+  let escapePaths: Set<Element> | undefined
+  const pinCandidate = (node: Element) => {
+    const position = (node as HTMLElement).style?.position
+    return position === 'fixed' || position === 'sticky' || node.classList.contains('fixed') || node.classList.contains('sticky')
+  }
+  const mayEscape = (node: Element) => {
+    if (!node.childElementCount) return (!region || !!found) && pinCandidate(node)
+    if (!escapePaths) {
+      escapePaths = new Set()
+      for (const el of root.querySelectorAll('.fixed, .sticky, .absolute, [style*="fixed"], [style*="sticky"], [style*="absolute"]')) {
+        if (region && !(found && pinCandidate(el)) && !hits(el.getBoundingClientRect(), region)) continue
+        for (let at: Element | null = el; at && at !== root && !escapePaths.has(at); at = at.parentElement) {
+          escapePaths.add(at)
+        }
+      }
+    }
+    return escapePaths.has(node)
+  }
+  const clipChildren = (element: Element, style: CSSStyleDeclaration, rect: DOMRect, clip?: RectLike) => {
+    if (element === root || element === document.body || element === document.documentElement) return clip
+    const both = isClippingOverflow(style.overflow)
+    const x = both || isClippingOverflow(style.overflowX)
+    const y = both || isClippingOverflow(style.overflowY)
+    if (!x && !y) return clip
+    return {
+      left: Math.max(clip?.left ?? -Infinity, x ? rect.left : -Infinity),
+      right: Math.min(clip?.right ?? Infinity, x ? rect.right : Infinity),
+      top: Math.max(clip?.top ?? -Infinity, y ? rect.top : -Infinity),
+      bottom: Math.min(clip?.bottom ?? Infinity, y ? rect.bottom : Infinity),
+    }
+  }
   const lang = localeOf(document.documentElement.lang)
   const range = document.createRange()
 
@@ -713,16 +748,14 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
           continue
         }
         if (skip?.(node)) continue
-        // Cull siblings outside the clip before calling getComputedStyle (the main traversal cost).
-        // Empty rects (including `display: contents`) and boxes still intersecting the outer
-        // `region` (so `position: fixed` / `sticky` descendants inside an overflow container stay
-        // deferred and unclipped) still proceed to style inspection.
+        // Prune outside the sampled region before reading styles. The narrower
+        // overflow clip may still contain descendants of an off-clip wrapper.
         const rect = node.getBoundingClientRect()
-        if (!isEmpty(rect) && !hits(rect, childClip) && (!region || !hits(rect, region))) continue
+        if (!isEmpty(rect) && !hits(rect, region ?? childClip) && !mayEscape(node)) continue
         const childStyle = getComputedStyle(node)
         if (childStyle.display === 'none' || childStyle.visibility === 'hidden') continue
         if (childStyle.position !== 'fixed' && childStyle.position !== 'sticky' && childStyle.display !== 'contents') {
-          if (isEmpty(rect) || !hits(rect, childClip)) continue
+          if (isEmpty(rect) || (!hits(rect, childClip) && !node.childElementCount)) continue
         }
         const [layer, z] = layerOf(childStyle, inFlexOrGrid)
         children.push({ node, childStyle, layer, z, rect: childStyle.display === 'contents' ? undefined : rect })
@@ -746,7 +779,13 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     const rect = measured ?? element.getBoundingClientRect()
     // Screen-reader-only text (a 1 px square) and empty boxes are not painted, a hairline is;
     // nothing outside the region is visited.
-    if (isEmpty(rect) || !hits(rect, clip)) return
+    if (isEmpty(rect)) return
+    if (!hits(rect, clip)) {
+      // A positioned descendant can still reach the clip. Walk only the
+      // children, preserving the wrapper's opacity and its own overflow.
+      if (!isDeferred && element.childElementCount) drawChildren(clipChildren(element, style, rect, clip))
+      return
+    }
     if (found) {
       if (isDeferred) found.touched = true
       else if (!found.loose) {
@@ -843,29 +882,13 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       if (element.readyState >= 2 && element.videoWidth && isClean(element, element.currentSrc)) drawFitted(ctx, element, element.videoWidth, element.videoHeight, box, radius, style)
       return
     }
-    const clipsAll = isClippingOverflow(style.overflow)
-    const clipsX = clipsAll || isClippingOverflow(style.overflowX)
-    const clipsY = clipsAll || isClippingOverflow(style.overflowY)
-    const clips =
-      element !== root &&
-      element !== document.body &&
-      element !== document.documentElement &&
-      (clipsX || clipsY)
-    let nextClip = clip
+    const nextClip = clipChildren(element, style, rect, clip)
+    const clips = nextClip !== clip
     if (clips) {
       ctx.save()
       ctx.beginPath()
       ctx.roundRect(box.x, box.y, box.w, box.h, radius)
       ctx.clip()
-      const left = clipsX ? (clip ? Math.max(clip.left, rect.left) : rect.left) : (clip?.left ?? -Infinity)
-      const right = clipsX ? (clip ? Math.min(clip.right, rect.right) : rect.right) : (clip?.right ?? Infinity)
-      const top = clipsY ? (clip ? Math.max(clip.top, rect.top) : rect.top) : (clip?.top ?? -Infinity)
-      const bottom = clipsY ? (clip ? Math.min(clip.bottom, rect.bottom) : rect.bottom) : (clip?.bottom ?? Infinity)
-      nextClip = { left, top, right, bottom }
-      if (nextClip.right <= nextClip.left || nextClip.bottom <= nextClip.top) {
-        ctx.restore()
-        return
-      }
     }
     drawChildren(nextClip)
     if (clips) ctx.restore()

@@ -862,6 +862,61 @@ describe('50WH Round-3 Liquid Glass Engine, Controls Runtime & DOM Snapshot Spee
     probeRecent.remove()
   })
 
+  it('keeps positioned descendants of clipped rows and tracks pins beyond the cached region', () => {
+    const box = (top: number, height: number, css = '') => {
+      const el = document.createElement('div')
+      el.style.cssText = css
+      el.getBoundingClientRect = () => makeRect(0, top, 200, height)
+      return el
+    }
+    const root = box(0, 800)
+    const scroller = box(100, 100, 'overflow: auto')
+    const row = box(230, 50, 'overflow: visible')
+    const wrapper = box(235, 35, 'overflow: visible')
+    const fixed = box(250, 15, 'position: fixed; background: rgb(1, 2, 3)')
+    const sticky = box(150, 15, 'position: sticky; background: rgb(4, 5, 6)')
+    const inside = box(120, 10, 'position: absolute; background: rgb(7, 8, 9)')
+    const clipped = box(250, 10, 'position: absolute; background: rgb(10, 11, 12)')
+    const offscreen = box(670, 35, 'position: sticky; background: rgb(13, 14, 15)')
+    wrapper.append(fixed, sticky, inside, clipped)
+    row.append(wrapper)
+    scroller.append(row)
+    root.append(scroller, offscreen)
+    document.body.append(root)
+
+    const ctx = createMockCanvas2D(document.createElement('canvas'), ctx2dCounts)
+    const painted: string[] = []
+    ctx.fill = () => { painted.push(String(ctx.fillStyle)) }
+    const found = { pinned: [] as Element[], touched: false, loose: false }
+    const region = { left: 0, top: 0, right: 500, bottom: 450 }
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region, pinnedIn: region, found })
+    expect(painted).toContain('rgb(1, 2, 3)')
+    expect(painted).toContain('rgb(4, 5, 6)')
+    expect(painted).toContain('rgb(7, 8, 9)')
+    expect(painted).not.toContain('rgb(10, 11, 12)')
+    expect(painted).not.toContain('rgb(13, 14, 15)')
+    expect(found.pinned).toEqual(expect.arrayContaining([fixed, sticky, offscreen]))
+    expect(found.touched).toBe(true)
+
+    // The cache can be narrower than the overflowing wrapper itself.
+    painted.length = 0
+    const narrow = { ...region, top: 100, bottom: 200 }
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region: narrow })
+    expect(painted).toContain('rgb(4, 5, 6)')
+    expect(painted).toContain('rgb(7, 8, 9)')
+    expect(painted).not.toContain('rgb(1, 2, 3)')
+
+    // Disjoint overflow clips hide ordinary children, even one spanning both
+    // rectangles. The viewport pin must still be painted outside both clips.
+    painted.length = 0
+    row.style.overflow = 'hidden'
+    inside.getBoundingClientRect = () => makeRect(0, 120, 100, 150)
+    drawDom(ctx, root, { origin: { left: 0, top: 0 }, region })
+    expect(painted).toContain('rgb(1, 2, 3)')
+    expect(painted).not.toContain('rgb(7, 8, 9)')
+    root.remove()
+  })
+
   it('Harsh condition 1 (2,000-node DOM): drawDom prunes off-screen siblings before getComputedStyle', () => {
     const root = document.createElement('div')
     root.getBoundingClientRect = () => makeRect(0, 0, 1280, 40000)
