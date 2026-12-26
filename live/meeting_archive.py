@@ -17,7 +17,7 @@ from live.meeting_references import has_local_material
 from live.recording_archive import RecordingArchive, identity
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.transcript_reading_archive import TranscriptReadingArchive, public_reading, reading_source_signature
-from live.store import LiveError, encode, require, uid
+from live.store import LiveError, WB_MEETING_SUMMARY_ACTIVE_WHERE, encode, require, uid
 from live import summary_revision_export as rev_export
 from live.workbench_contracts import MeetingSummary, SUMMARY_SECTIONS
 
@@ -1250,12 +1250,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, pid, {"agent"})
             has_pending = db.execute(
-                """SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state
-                   WHERE kind='wb_meeting'
-                     AND json_extract(data,'$.summary.state')='pending'
-                     AND json_extract(data,'$.state')='ended'
-                     AND json_extract(data,'$.project_id')=?
-                   LIMIT 1""",
+                f"""SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state_v2
+                    WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}
+                      AND json_extract(data,'$.summary.state')='pending'
+                      AND json_extract(data,'$.state')='ended'
+                      AND json_extract(data,'$.project_id')=?
+                    LIMIT 1""",
                 (pid,),
             ).fetchone()
             if not has_pending:
@@ -1264,11 +1264,11 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             self.store._acl(db, principal, pid, {"agent"})
             pending_meetings = sorted(
                 (json.loads(r[0]) for r in db.execute(
-                    """SELECT data FROM records INDEXED BY idx_wb_m_summary_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.summary.state')='pending'
-                         AND json_extract(data,'$.state')='ended'
-                         AND json_extract(data,'$.project_id')=?""",
+                    f"""SELECT data FROM records INDEXED BY idx_wb_m_summary_state_v2
+                        WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}
+                          AND json_extract(data,'$.summary.state')='pending'
+                          AND json_extract(data,'$.state')='ended'
+                          AND json_extract(data,'$.project_id')=?""",
                     (pid,),
                 )),
                 key=lambda m: (m.get("created_at", 0), m["id"]),

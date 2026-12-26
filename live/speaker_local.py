@@ -35,7 +35,7 @@ from pydantic import Field, model_validator
 from live.contracts import Contract
 from live.recording_archive import audio_file_identity, merged_audio_fallback_track, same_persisted_identity
 from live.speaker_attribution import LOCAL_CLIENTS, _get
-from live.store import LiveError, require
+from live.store import LiveError, match_if_none_match, require
 
 _LOG = logging.getLogger(__name__)
 
@@ -1729,8 +1729,10 @@ class SpeakerLocalService:
         owner_id: str,
         *,
         cache_version: int | None = None,
+        now: float | None = None,
     ) -> dict:
-        now = self.now()
+        if now is None:
+            now = self.now()
         # The caller captures the generation before establishing the SQLite
         # snapshot. A concurrent revocation must not label old samples as new.
         data_version = None
@@ -1917,6 +1919,10 @@ class SpeakerLocalService:
             "colliding_profiles": req.colliding_profiles,
         }
         return {"ok": True}
+
+    def vault_health_signature(self, project_id: str, owner_id: str) -> str:
+        health = self._vault_health.get((project_id, owner_id))
+        return _sha256_json(health)[:12] if health else "none"
 
     def _resolve_vault_warning(
         self,
@@ -3018,6 +3024,7 @@ class SpeakerLocalService:
         selected_tracks: dict | None = None,
         cache_version: int | None = None,
         cache_deadlines: list[float] | None = None,
+        cache_meta: dict | None = None,
         out_ctx: dict | None = None,
     ) -> dict:
         if mstate is None:
@@ -3037,7 +3044,7 @@ class SpeakerLocalService:
         self._reconcile_segment_basis(mstate, segs_by_id)
         enabled = settings["enabled"] and mstate["enabled"]
         now = self.now()
-        cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=cache_version)
+        cohort = self._load_active_cohort(db, owner["project_id"], owner["id"], cache_version=cache_version, now=now)
         profiles_by_id = cohort["profiles_by_id"]
         current_digest, active_samples = self._digest_from_cohort(
             cohort, settings, include_meeting_gen=True, mstate=mstate,
@@ -3050,9 +3057,18 @@ class SpeakerLocalService:
 
         # Project expired job state cleanly even in read transactions.
         job_view = dict(mstate.get("analysis_job") or {"state": "idle"})
+        if cache_meta is not None and cache_deadlines is None:
+            cache_deadlines = []
         expired, exp_msg = self._is_job_expired(job_view, now, cache_deadlines=cache_deadlines)
         if cache_deadlines is not None:
             cache_deadlines.append(cohort["valid_until"])
+        if cache_meta is not None:
+            # Keep cache metadata separate from the private label/track context.
+            # A clock rollback must never reuse an expired sample or job view.
+            cache_meta.update(
+                valid_from=now, min_next_expiry_ts=min(cache_deadlines),
+                meeting_version=int(mstate.get("version", 0)), now=now,
+            )
         if expired:
             job_view = {
                 "job_id": job_view.get("job_id"),
@@ -3533,8 +3549,10 @@ class SpeakerLocalService:
         view["suggestions_stale"] = has_stale_raw_sugg
         return view
 
-    def meeting_view(self, actor: dict, mid: str, *, cache_deadlines: list[float] | None = None) -> dict:
-        version = self.wb.store.write_version
+    def meeting_view(
+        self, actor: dict, mid: str, *, cache_deadlines: list[float] | None = None, meta_out: dict | None = None,
+    ) -> dict:
+        version = self.wb.store.sync_external_version()
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -3543,7 +3561,8 @@ class SpeakerLocalService:
             if settings["enabled"] and state["enabled"] and meeting.get("input_kind") == "audio_file":
                 self._verify_import(meeting, self.wb.writer_for(meeting).root)
             return self._project_meeting_view(
-                db, owner, meeting, settings, mstate=state, cache_version=version, cache_deadlines=cache_deadlines,
+                db, owner, meeting, settings, mstate=state, cache_version=version,
+                cache_deadlines=cache_deadlines, cache_meta=meta_out,
             )
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
@@ -3927,7 +3946,7 @@ class SpeakerLocalService:
         return delta
 
     def named_export(self, actor: dict, mid: str) -> dict:
-        version = self.wb.store.write_version
+        version = self.wb.store.sync_external_version()
         with self.wb.store.read_transaction() as db:
             owner = self._owner_member(db, actor)
             settings = self._settings_in(db)
@@ -3979,7 +3998,7 @@ class SpeakerLocalService:
     ) -> dict:
         # Fast read-only path: avoid write-lock contention and skip ended historical meetings
         # whenever no sample expiry/freeze, removal rotation, stale job sweep, or heartbeat write is due.
-        version = self.wb.store.write_version
+        version = self.wb.store.sync_external_version()
         with self.wb.store.read_transaction() as db:
             agent = self._agent_member(db, actor)
             owner = self._project_owner(db, agent["project_id"])
@@ -5295,34 +5314,50 @@ def register_speaker_local(app, wb, body):
     etag_lock = threading.Lock()
     etag_cache = {}
 
+    def clear_speaker_etags(external=False):
+        if external:
+            with etag_lock:
+                etag_cache.clear()
+
+    wb.store.add_invalidation_listener(clear_speaker_etags)
+
     @app.get("/live/v2/meetings/<mid>/speaker-local")
     def speaker_local_meeting_view(mid):
         actor = owner()
+        wb.store.sync_external_version()
         version = wb._home_version
-        key = (version, actor["project_id"], actor["id"], mid)
+        health = service.vault_health_signature(actor["project_id"], actor["id"])
+        key = (version, actor["project_id"], actor["id"], mid, health)
         now = service.now()
         validator = request.headers.get("If-None-Match")
         if validator:
             with etag_lock:
                 cached = etag_cache.get(key)
-            if cached and cached[0] == validator and cached[1] <= now < cached[2]:
-                return "", 304, {"ETag": validator, "Cache-Control": "no-store"}
+            if cached and cached[1] <= now < cached[2]:
+                matched = match_if_none_match(validator, cached[0])
+                if matched is not None:
+                    return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
 
         # Sample and job expiry can change the projection without a DB write.
         # Capture their deadlines in the very same snapshot as the response.
-        deadlines = []
-        data = service.meeting_view(actor, mid, cache_deadlines=deadlines)
+        meta = {}
+        data = service.meeting_view(actor, mid, meta_out=meta)
         response = jsonify(data)
         response.headers["Cache-Control"] = "no-store"
-        if version == wb._home_version:
+        wb.store.sync_external_version()
+        if (version == wb._home_version
+                and health == service.vault_health_signature(actor["project_id"], actor["id"])):
             ttl = 10.0 if data["analysis"]["state"] in {"queued", "running"} else 60.0
             digest = hashlib.sha256(response.get_data()).hexdigest()[:24]
-            etag = f'"sl:{wb.boot_id}:{version}:{actor["id"]}:{mid}:{digest}"'
+            etag = (
+                f'"sl:{wb.boot_id}:{version}:{actor["id"]}:{mid}:'
+                f'{meta["meeting_version"]}:{meta["min_next_expiry_ts"]}:{health}:{digest}"'
+            )
             response.headers["ETag"] = etag
             with etag_lock:
                 if len(etag_cache) >= 64:
                     etag_cache.clear()
-                etag_cache[key] = (etag, now, min([now + ttl, *deadlines]))
+                etag_cache[key] = (etag, meta["valid_from"], min(meta["now"] + ttl, meta["min_next_expiry_ts"]))
         return response
 
     @app.post("/live/v2/meetings/<mid>/speaker-local/consent")

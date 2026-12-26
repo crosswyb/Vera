@@ -307,6 +307,20 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
             self.store.authenticate(self.member_token)
         self.assertEqual(self.store.authenticate(self.owner_token)["id"], self.owner["id"])
 
+    def test_old_writer_without_auth_metadata_refreshes_the_cached_member(self):
+        self.assertEqual(self.store.authenticate(self.member_token)["id"], self.member["id"])
+        # Simulate the schema of a legacy writer after an older-version reopen.
+        with sqlite3.connect(self.db_path) as other:
+            other.execute("DROP TRIGGER trg_wb_auth_meta_upd")
+            other.execute(
+                "UPDATE records SET data=json_set(data, '$.enabled', 0) WHERE kind='member' AND id=?",
+                (self.member["id"],),
+            )
+        with self.assertRaises(LiveError) as denied:
+            self.store.authenticate(self.member_token)
+        self.assertEqual(denied.exception.status, 401)
+        self.assertIsNone(self.store.cached_member(self.member["id"]))
+
     def test_schema_refresh_removes_coexisting_legacy_segment_trigger(self):
         with self.store.transaction() as db:
             db.execute("""CREATE TRIGGER trg_wb_seg_meta_upd_v4 AFTER UPDATE ON records

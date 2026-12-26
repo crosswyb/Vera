@@ -6,26 +6,23 @@ are sent. No fallback to a generic completion or public search.
 """
 
 from collections import OrderedDict
+from contextlib import contextmanager, nullcontext, suppress
 from dataclasses import dataclass
 from threading import RLock
 import json
 import re
 import secrets
+import select
 import time
 import http.client
+import weakref
 from urllib.parse import urlsplit
 
-import requests
-
-from live.model_transport import ModelSessions
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_query import body_lines
 from live.obsidian_render import opaque
 from live.obsidian_vault import ART, EXCLUDE, USE, scoped
 from live.store import LiveError, require
-
-_ORIG_HTTP_CONN = http.client.HTTPConnection
-_ORIG_HTTPS_CONN = http.client.HTTPSConnection
 
 
 @dataclass(frozen=True)
@@ -36,13 +33,83 @@ class Pick:
     digest: str
 
 
+class _ShareConnection:
+    """Keep a transport, never request data or approval, between sends."""
+
+    def __init__(self):
+        self.conn = None
+        self.key = None
+
+    def close(self):
+        if self.conn is not None:
+            with suppress(OSError):
+                self.conn.close()
+            self.conn = None
+
+    def connect(self, remote, recipient):
+        key = (remote.scheme, remote.hostname, remote.port, recipient)
+        if self.conn is not None:
+            sock = self.conn.sock
+            if sock is not None and self.key == key:
+                # A readable idle socket has either closed or has unread bytes.
+                with suppress(OSError, ValueError):
+                    if not select.select([sock], [], [], 0)[0]:
+                        return self.conn
+            self.close()
+        cls = http.client.HTTPSConnection if remote.scheme == "https" else http.client.HTTPConnection
+        self.conn = cls(remote.hostname, remote.port, timeout=8)
+        self.conn.connect()
+        # No implicit reconnect during the locked request, and no POST replay.
+        self.conn.auto_open = 0
+        self.key = key
+        return self.conn
+
+
+class _ShareSessions:
+    """At most one idle socket. Concurrent calls each own their connection."""
+
+    def __init__(self):
+        self.lock = RLock()
+        self.idle = None
+        self.retired = False
+
+    @contextmanager
+    def acquire(self):
+        with self.lock:
+            require(not self.retired, "分享服务已关闭", 409)
+            slot, self.idle = self.idle or _ShareConnection(), None
+        try:
+            yield slot
+            with self.lock:
+                if not self.retired and self.idle is None and slot.conn is not None and slot.conn.sock is not None:
+                    self.idle, slot = slot, None
+        finally:
+            if slot is not None:
+                slot.close()
+
+    def close(self):
+        with self.lock:
+            self.retired = True
+            slot, self.idle = self.idle, None
+        if slot is not None:
+            slot.close()
+
+
 class Shares:
     def __init__(self, service):
         self.s = service
         self.lock = RLock()
         self.hits = OrderedDict()
         self.tickets = OrderedDict()
-        self._sessions = ModelSessions()
+        sessions = _ShareSessions()
+        self._sessions = sessions
+        self._sessions_finalizer = weakref.finalize(self, sessions.close)
+
+    def close(self):
+        self._sessions_finalizer()
+        with self.lock:
+            self.hits.clear()
+            self.tickets.clear()
 
     @staticmethod
     def _set(cache, key, value, cap):
@@ -82,7 +149,7 @@ class Shares:
                 512,
             )
 
-    def _live(self, p, mid, vid, purpose):
+    def _live(self, p, mid, vid, purpose, *, db=None):
         w = self.s.wb
         runtime = getattr(w, "runtime", None)
         client = getattr(runtime, "model", None)
@@ -104,14 +171,14 @@ class Shares:
         from live.provider_settings import normalize_base_url
 
         endpoint = normalize_base_url(config.base_url) + "/chat/completions"
-        with self.s.store.read_transaction(fenced=True) as db:
-            v = self.s.grant(db, p, vid)
-            m = w._meeting(db, p, mid)
-            recipient = w.meeting_ask._recipient(db, allow_write=False)
+        with (nullcontext(db) if db is not None else self.s.store.read_transaction(fenced=True)) as conn_db:
+            v = self.s.grant(conn_db, p, vid)
+            m = w._meeting(conn_db, p, mid)
+            recipient = w.meeting_ask._recipient(conn_db, allow_write=False)
             perms = m.get("permissions") or {}
             require(
                 recipient
-                and w.meeting_model_allowed(db, m)
+                and w.meeting_model_allowed(conn_db, m)
                 and perms.get("model") is True
                 and perms.get("model_recipient") == recipient["recipient_id"],
                 "本场没有授予当前模型独立访问权",
@@ -134,15 +201,15 @@ class Shares:
                 "本用途只允许会后主动使用",
                 403,
             )
-            ex = db.execute(
+            ex = conn_db.execute(
                 "SELECT data FROM records WHERE kind=? AND id=?",
                 (EXCLUDE, opaque(vid, mid)),
             ).fetchone()
             require(not (ex and json.loads(ex[0]).get("excluded")), "本场已排除", 403)
-            known = scoped(db, ART, p, vid)
+            known = scoped(conn_db, ART, p, vid)
             from live.obsidian_suppression import load
 
-            v = {**v, "_denied": load(db, p, v, known)}
+            v = {**v, "_denied": load(conn_db, p, v, known)}
         grant = perms.get("model_granted_at") or perms.get("updated_at")
         require(grant is not None, "无法核实本场授权代次", 403)
         seal = (
@@ -277,17 +344,20 @@ class Shares:
         key = (p["project_id"], p["id"], mid, vid, v["ticket"])
         with self.lock:
             seal, picks, question = self._get(self.tickets, key)
-            del self.tickets[key]
+            expires_at, _ = self.tickets.pop(key)
 
-        def recheck():
-            client, grant, live, known, knownlines = self._live(p, mid, vid, seal[-1])
+        def recheck(db=None):
+            client, grant, live, known, knownlines = self._live(
+                p, mid, vid, seal[-1], db=db
+            )
             require(live == seal, "目标、授权或用途已变，请重新预览", 409)
             return client, self._read(grant, picks, known, knownlines)
 
         from live.workbench_runtime import BACKGROUND_MODEL_SLOTS, MODEL_SLOTS
         from live.model_transport import model_headers
+        from live.search_providers import _KEEPALIVE_SOCKET_OPTIONS
 
-        with BACKGROUND_MODEL_SLOTS, MODEL_SLOTS:
+        with BACKGROUND_MODEL_SLOTS, MODEL_SLOTS, self._sessions.acquire() as slot:
             client, rows = recheck()
             request_body = {
                 "purpose": seal[-1],
@@ -307,87 +377,62 @@ class Shares:
                     "Content-Type": "application/json",
                     "Accept": "application/json",
                     "Accept-Encoding": "identity",
+                    "Connection": "keep-alive",
                 }
             )
             rid = client.budget.reserve()
             dispatched = False
-            conn = None
             try:
-                # Linearize grant/vault/settings validation under provider_settings.lock
-                # using a short read transaction only. Release BOTH locks before any
-                # outbound TCP/TLS/HTTP I/O so a stalled remote peer can never block
-                # SQLite writers or settings readers.
-                with self.s.wb.provider_settings.lock:
-                    current, _ = recheck()
-                    require(current is client, "模型连接已切换", 409)
-                    dispatched = True
-
                 read_budget = min(60.0, float(client.config.timeout_seconds))
                 idle_timeout = min(35.0, read_budget)
-                deadline = time.monotonic() + read_budget
-                conn_cls = (
-                    http.client.HTTPSConnection
-                    if remote.scheme == "https"
-                    else http.client.HTTPConnection
+                request_target = (remote.path or "/") + (
+                    f"?{remote.query}" if remote.query else ""
                 )
-                orig_cls = (
-                    _ORIG_HTTPS_CONN if remote.scheme == "https" else _ORIG_HTTP_CONN
+                # DNS/TCP/TLS pre-connect runs OUTSIDE provider_settings.lock and SQLite
+                # write transactions so slow peers never block local writers or settings.
+                # Zero application bytes are sent and dispatched remains False on failure.
+                conn = slot.connect(remote, seal[1])
+                if conn.sock is not None:
+                    if hasattr(conn.sock, "setsockopt"):
+                        for level, optname, optval in _KEEPALIVE_SOCKET_OPTIONS:
+                            try:
+                                conn.sock.setsockopt(level, optname, optval)
+                            except OSError:
+                                pass
+                    conn.sock.settimeout(2.0)
+
+                # Strict pre-send serialization gate: re-verify live grant/vault/settings
+                # under BOTH provider_settings.lock and SQLite BEGIN IMMEDIATE, then write
+                # pre-serialized request bytes onto the already-connected socket before
+                # releasing both locks to wait for the response.
+                with self.s.wb.provider_settings.lock, self.s.store.transaction() as tx_db:
+                    current, _ = recheck(db=tx_db)
+                    require(current is client, "模型连接已切换", 409)
+                    require(not self._sessions.retired and time.monotonic() < expires_at,
+                            "授权预览已过期，请重新操作", 409)
+                    dispatched = True
+                    conn.request("POST", request_target, body=wire, headers=headers)
+
+                deadline = time.monotonic() + read_budget
+                if conn.sock is not None:
+                    conn.sock.settimeout(idle_timeout)
+                response = conn.getresponse()
+                require(
+                    response.status == 200,
+                    "模型未接受请求；未跳转或自动重试",
+                    502,
                 )
                 buf = bytearray()
-                if conn_cls is not orig_cls:
-                    # Compatibility path for tests patching http.client connections.
-                    conn = conn_cls(remote.hostname, remote.port, timeout=8)
-                    conn.connect()
-                    if conn.sock:
-                        conn.sock.settimeout(idle_timeout)
-                    conn.request("POST", remote.path or "/", body=wire, headers=headers)
-                    response = conn.getresponse()
+                while chunk := response.read(16384):
+                    remaining = deadline - time.monotonic()
                     require(
-                        response.status == 200,
-                        "模型未接受请求；未跳转或自动重试",
+                        len(buf) + len(chunk) <= 262144 and remaining > 0,
+                        "模型回应超出限制",
                         502,
                     )
-                    while chunk := response.read(16384):
-                        require(
-                            len(buf) + len(chunk) <= 262144
-                            and time.monotonic() < deadline,
-                            "模型回应超出限制",
-                            502,
-                        )
-                        buf.extend(chunk)
-                else:
-                    from live.search_providers import (
-                        install_keepalive_adapter,
-                        set_response_socket_timeout,
-                    )
-
-                    pool = getattr(client, "sessions", None) or self._sessions
-                    with pool.acquire() as session:
-                        install_keepalive_adapter(session)
-                        with session.post(
-                            seal[5],
-                            data=wire,
-                            headers=headers,
-                            timeout=(8.0, idle_timeout),
-                            stream=True,
-                            allow_redirects=False,
-                        ) as response:
-                            require(
-                                response.status_code == 200,
-                                "模型未接受请求；未跳转或自动重试",
-                                502,
-                            )
-                            for chunk in response.iter_content(16384):
-                                remaining = deadline - time.monotonic()
-                                require(
-                                    len(buf) + len(chunk) <= 262144 and remaining > 0,
-                                    "模型回应超出限制",
-                                    502,
-                                )
-                                buf.extend(chunk)
-                                set_response_socket_timeout(
-                                    response, max(0.05, min(idle_timeout, remaining))
-                                )
+                    buf.extend(chunk)
+                    if conn.sock is not None:
+                        conn.sock.settimeout(max(0.05, min(idle_timeout, remaining)))
                 result = json.loads(buf)["choices"][0]["message"]["content"]
                 cleaned = result.strip() if isinstance(result, str) else ""
                 if cleaned.startswith("```"):
@@ -409,12 +454,9 @@ class Shares:
                 IndexError,
                 OSError,
                 http.client.HTTPException,
-                requests.RequestException,
             ):
                 raise LiveError("模型响应未能确认，未重试也未保存", 502) from None
             finally:
-                if conn is not None:
-                    conn.close()
                 if dispatched:
                     client.budget.record(rid, {"stage": "vault_explicit", "sent": True})
                 else:

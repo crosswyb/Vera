@@ -127,8 +127,12 @@ def register_feishu(app, wb):
 
     @api.get('/pending')
     def pending():
-        offset = request.args.get('offset', 0, type=int)
-        require(0 <= offset <= 2**31 - 1, '页码无效', 400)
+        cursor = request.args.get('cursor')
+        if cursor is not None and cursor != '':
+            require(len(cursor) <= 256, '页码无效', 400)
+            return jsonify(sync.pending(g.member, 0, cursor=cursor))
+        offset = request.args.get('offset', type=int) if 'offset' in request.args else 0
+        require(offset is not None and 0 <= offset <= 2**31 - 1, '页码无效', 400)
         return jsonify(sync.pending(g.member, offset))
 
     @api.post('/jobs/<job_id>/preview')

@@ -3,6 +3,7 @@
 import copy
 import gzip
 import os
+import re
 from pathlib import Path
 import threading
 
@@ -25,6 +26,10 @@ _COMPRESSIBLE_MIMETYPES = frozenset({
 _GZIP_MIN_BYTES = 4096
 
 
+_QVALUE_RE = re.compile(r"q\s*=\s*([0-9.]+)")
+_QPARAM_PREFIX_RE = re.compile(r"q\s*=")
+
+
 def _accepts_gzip(header_value):
     if not header_value or "gzip" not in header_value.lower():
         return False
@@ -32,12 +37,15 @@ def _accepts_gzip(header_value):
         tokens = [t.strip() for t in part.split(";")]
         if tokens and tokens[0] == "gzip":
             for param in tokens[1:]:
-                if param.startswith("q="):
+                match = _QVALUE_RE.fullmatch(param)
+                if match:
                     try:
-                        if float(param[2:]) <= 0.0:
+                        if float(match.group(1)) <= 0.0:
                             return False
                     except ValueError:
                         return False
+                elif _QPARAM_PREFIX_RE.match(param):
+                    return False
             return True
     return False
 
@@ -197,7 +205,8 @@ def create_app(database=None, config=None):
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
                                  "Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
         if (
-            response.status_code == 200
+            request.method != "HEAD"
+            and response.status_code == 200
             and not response.direct_passthrough
             and not response.is_streamed
             and "Content-Encoding" not in response.headers
@@ -214,6 +223,10 @@ def create_app(database=None, config=None):
                     response.set_data(compressed)
                     response.headers["Content-Encoding"] = "gzip"
                     response.vary.add("Accept-Encoding")
+                    etag = response.headers.get("ETag")
+                    if etag and etag.startswith('"'):
+                        # RFC 9110 §8.8.3.3: content-coded transform weakens strong ETag.
+                        response.headers["ETag"] = "W/" + etag
         return response
 
     @app.errorhandler(Exception)

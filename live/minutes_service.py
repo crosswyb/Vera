@@ -23,7 +23,7 @@ from live.minutes_pipeline import (
     stable,
     width,
 )
-from live.store import LiveError, database_files_signature, encode, require
+from live.store import LiveError, database_files_signature, encode, match_if_none_match, require
 from live.minutes_restore import check_current
 from live import minutes_budget as fees
 
@@ -1591,6 +1591,7 @@ def register_minutes(app, wb):
     def minutes_section(mid):
         local_only()
         # Read before the snapshot. A concurrent commit must never label old rows as current.
+        wb.store.sync_external_version()
         ver_before = getattr(wb, "_home_version", wb.store.write_version)
         with wb.store.read_transaction(fenced=True) as db:
             m = select_meeting(wb, db, g.member, mid)
@@ -1622,6 +1623,7 @@ def register_minutes(app, wb):
             disk_sig = probe[-1] if probe is not None else None
 
             def representation_is_current():
+                wb.store.sync_external_version()
                 if probe is None or getattr(wb, "_home_version", wb.store.write_version) != ver_before:
                     return False
                 _, db_path, _, write_version, signature = probe
@@ -1650,11 +1652,9 @@ def register_minutes(app, wb):
                 )[:32]
                 + '"'
             )
-            if (
-                request.headers.get("If-None-Match") == etag_before
-                and representation_is_current()
-            ):
-                return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+            matched = match_if_none_match(request.headers.get("If-None-Match"), etag_before)
+            if matched and representation_is_current():
+                return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             obj, cur_digest = make_projection(
                 wb,
                 db,

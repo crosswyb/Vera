@@ -408,6 +408,33 @@ class BusinessMemory50WHTest(unittest.TestCase):
     # ------------------------------------------------------------------
     # 6. collect_speech_hotwords() Byte-Cap Exactness, Live Cache & Rollback Safety
     # ------------------------------------------------------------------
+    def test_hotwords_across_pooled_connections_and_an_older_snapshot(self):
+        active = self._add_meeting("m-pooled", "2026-08-05", state="active")
+        entry = {"id": "late", "project_id": self.project, "status": "active",
+                 "origin": "manual", "pinned": True, "subject": "PooledFreshTerm",
+                 "key": "说明", "text": "合成数据", "aliases": [], "groups": []}
+        read = lambda db: collect_speech_hotwords(self.wb, db, active)
+        with self.store.read_transaction() as old:
+            epoch = self.memory._hotwords_epoch(old)
+            self.assertNotIn("PooledFreshTerm", read(old))
+            # Another supported writer may not maintain the new epoch yet.
+            ext = sqlite3.connect(str(self.db_path))
+            try:
+                ext.execute("DROP TRIGGER trg_bm_seg_ref_dirty_ins")
+                ext.execute("INSERT INTO records VALUES ('wb_business_memory_entry', ?, ?)",
+                            (self.project + ":late", json.dumps(entry)))
+                ext.commit()
+            finally:
+                ext.close()
+            with self.store.read_transaction() as current:
+                self.assertIsNot(old, current)
+                self.assertEqual(self.memory._hotwords_epoch(current), epoch)
+                self.assertIn("PooledFreshTerm", read(current))
+                self.assertNotIn("PooledFreshTerm", read(old))
+                self.assertIn("PooledFreshTerm", read(current))
+        with self.store.read_transaction() as reopened:
+            self.assertIn("PooledFreshTerm", read(reopened))
+
     def test_hotwords_cache_invalidation_exact_byte_cap_and_rollback_isolation(self):
         self._add_meeting("m-hw1", "2026-08-01", "苍穹平台支持Go语言插件扩展")
         self._learn("m-hw1", self._make_learned("苍穹平台", "插件", "苍穹平台支持Go语言插件扩展"))

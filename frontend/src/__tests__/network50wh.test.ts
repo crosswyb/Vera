@@ -165,6 +165,46 @@ describe('50WH Network, ETag LRU, Timeout & Single-Flight Hardening', () => {
     }
   })
 
+  it('does not allow /minutes/search or /speaker-local subpaths to bypass skipMemoryEtag, applies 45s timeout to slow reads, and accepts weak gzip ETags', async () => {
+    const api = createApiClient({ getToken: () => 'synth-token', getAuthGeneration: () => 1 })
+
+    // Subpaths like /minutes/search must NOT enter in-memory etagCache
+    const searchFetch = vi.fn(async () =>
+      Response.json({ items: [{ id: 'f1', text: '合成结果' }] }, { headers: { ETag: '"should-not-cache"' } }),
+    )
+    vi.stubGlobal('fetch', searchFetch)
+    await api('/live/v2/meetings/m-priv/minutes/search?q=test')
+    expect(getApiEtagCacheStats()).toEqual({ entries: 0, bytes: 0 })
+
+    // Weak ETag (RFC 9110 gzip transform W/"...") revalidates cleanly on 304
+    const weakFetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ version: 2 }, { headers: { ETag: 'W/"snap-2"' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { ETag: 'W/"snap-2"' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 304, headers: { ETag: '"snap-2"' } }))
+    vi.stubGlobal('fetch', weakFetch)
+    expect(await api('/live/v2/meetings/m-priv/snapshot')).toEqual({ version: 2 })
+    expect(await api('/live/v2/meetings/m-priv/snapshot')).toEqual({ version: 2 })
+    expect(await api('/live/v2/meetings/m-priv/snapshot')).toEqual({ version: 2 })
+    expect((weakFetch.mock.calls[1][1]?.headers as Record<string, string>)['If-None-Match']).toBe('W/"snap-2"')
+
+    // Slow read paths (/deletion, /minutes/search) get 45_000ms timeout while normal /snapshot keeps 15_000ms
+    const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout')
+    const okFetch = vi.fn(async () => Response.json({ ok: true }))
+    vi.stubGlobal('fetch', okFetch)
+
+    setTimeoutSpy.mockClear()
+    await api('/live/v2/meetings/m-priv/deletion')
+    expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 45_000)).toBe(true)
+
+    setTimeoutSpy.mockClear()
+    await api('/live/v2/meetings/m-priv/minutes/search?q=gateway')
+    expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 45_000)).toBe(true)
+
+    setTimeoutSpy.mockClear()
+    await api('/live/v2/meetings/m-priv/snapshot')
+    expect(setTimeoutSpy.mock.calls.some((call) => call[1] === 15_000)).toBe(true)
+  })
+
   // ------------------------------------------------------------------
   // 3. Slow network: useSpeakerLocalMeeting single-flight, AbortController & interim ignore
   // ------------------------------------------------------------------

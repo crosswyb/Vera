@@ -18,7 +18,7 @@ from live.model_transport import ModelRequestError
 from live.provider_settings import ProviderSettings, SettingsUpdate
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS, SpeechSettingsUpdate, SpeechTestRequest, SpeechTestResult, SpeechTests
 from live.speaker_attribution import LOCAL_CLIENTS, register_speaker_attribution
-from live.store import LiveError, require
+from live.store import LiveError, match_if_none_match, require
 from live.workbench import Workbench
 from live.workbench_contracts import (AudioEvent, AudioImport, AudioImportFinish, CaptureFinish, ClaimAuditItemAction,
     ClaimAuditPromoteRequest, ClaimAuditRunRequest, Contract, DeleteMeeting,
@@ -404,8 +404,10 @@ def register_workbench(app, store):
     def workbench_business_memory():
         settings_owner()
         with settings.lock:
-            recipient = memory_recipient()
             is_get = request.method == "GET"
+            if is_get:
+                store.sync_external_version()
+            recipient = memory_recipient()
             ver_before = None
             etag_before = None
             if is_get:
@@ -422,13 +424,16 @@ def register_workbench(app, store):
                     f'{int(bool(wb.business_memory._quality_trial()))}:'
                     f'{int(bool(ask_available))}:{_today()}"'
                 )
-                if request.headers.get("If-None-Match") == etag_before:
-                    return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+                if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+                    return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
             value = wb.business_memory.settings(g.member, recipient["recipient_id"])
             response = jsonify(**value, recipient=recipient, model_enabled=bool(caps["model_enabled"]))
-            if (is_get and etag_before and wb._home_version == ver_before
-                    and value["artifact_ask_available"] == ask_available):
-                response.headers["ETag"] = etag_before
+            if is_get and etag_before:
+                store.sync_external_version()
+                if (wb._home_version == ver_before
+                        and value["artifact_ask_available"] == ask_available
+                        and wb.business_memory._artifact_ask_available() == ask_available):
+                    response.headers["ETag"] = etag_before
             return response
 
     @app.put("/live/v2/settings/business-memory")
@@ -597,8 +602,8 @@ def register_workbench(app, store):
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "home")
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
         payload = wb.home(g.member)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
@@ -701,8 +706,8 @@ def register_workbench(app, store):
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
         etag_base = wb.state_etag(g.member, "snapshot", mid)
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
-        if request.headers.get("If-None-Match") == etag_before:
-            return "", 304, {"ETag": etag_before, "Cache-Control": "no-store"}
+        if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
+            return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
         payload = wb.snapshot(g.member, mid, include_document_content=False)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True

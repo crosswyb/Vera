@@ -12,7 +12,12 @@ import time
 from collections import OrderedDict
 from pathlib import Path
 
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE,
+    WB_MEETING_MERGED_ACTIVE_WHERE,
+    require,
+)
 from live.workbench_audio_codec import AudioCodecError, encode_caf, merge_audio_tracks, verify_caf_archive
 
 
@@ -262,12 +267,8 @@ class RecordingArchive:
     def next_audio_archive(self):
         with self.store.read_transaction() as db:
             rows = db.execute(
-                """SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend
-                   WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending')=1
-                   UNION ALL
-                   SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend
-                   WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending') IS NULL
-                     AND json_extract(data,'$.state')='ended'"""
+                f"""SELECT data FROM records INDEXED BY idx_wb_m_audio_arch_pend_v2
+                    WHERE {WB_MEETING_AUDIO_ARCHIVE_PENDING_WHERE}"""
             )
             for (raw,) in rows:
                 meeting = json.loads(raw)
@@ -312,10 +313,9 @@ class RecordingArchive:
     def next_audio_merge(self):
         with self.store.read_transaction() as db:
             rows = db.execute(
-                """SELECT data FROM records INDEXED BY idx_wb_m_merged_state
-                   WHERE kind='wb_meeting'
-                     AND json_extract(data,'$.merged_audio.state') IN ('pending','merging')
-                     AND json_extract(data,'$.state')='ended'"""
+                f"""SELECT data FROM records INDEXED BY idx_wb_m_merged_state_v2
+                    WHERE {WB_MEETING_MERGED_ACTIVE_WHERE}
+                      AND json_extract(data,'$.state')='ended'"""
             )
             for (raw,) in rows:
                 meeting = json.loads(raw)

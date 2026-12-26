@@ -139,6 +139,7 @@ class VaultService:
         self.index_monitor = IndexMonitor(self)
 
     def close(self):
+        self.shares.close()
         self.index_monitor.close()
         self.indexes.close()
 

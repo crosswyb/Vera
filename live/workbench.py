@@ -47,8 +47,12 @@ from live.transcript_reading_archive import (LIVE_RECORDING_TAIL_SECONDS, LIVE_T
     enroll_reading, invalidate_reading, public_reading)
 from live.store import (
     LiveError,
+    WB_MEETING_AUDIT_ACTIVE_WHERE,
+    WB_MEETING_COORD_ACTIVE_WHERE,
+    WB_MEETING_MERGED_ACTIVE_WHERE,
     WB_MEETING_NESTED_PATH_WHERE,
     WB_MEETING_RECOVER_EXTRA_WHERE,
+    WB_MEETING_SUMMARY_ACTIVE_WHERE,
     _FTS_ASCII_WORD_RE,
     _FTS_CJK_RUN_RE,
     encode,
@@ -255,15 +259,16 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         self._retrans_token_cache = {}
         self._home_version = store.write_version
         self._interim_write_local = threading.local()
-        _orig_bump_write_version = store.bump_write_version
 
-        def _tracked_bump_write_version():
-            _orig_bump_write_version()
-            if not getattr(self._interim_write_local, "active", False):
+        def _on_store_invalidate(external=False):
+            if external or not getattr(self._interim_write_local, "active", False):
                 with self._ephemeral_lock:
                     self._home_version += 1
+                    if external:
+                        self._etag_cache_version = -1
+                        self._etag_meetings.clear()
 
-        store.bump_write_version = _tracked_bump_write_version
+        store.add_invalidation_listener(_on_store_invalidate)
         configured_root = str(Path(root).expanduser().resolve())
         with store.transaction() as db:
             row = db.execute("SELECT data FROM records WHERE kind='wb_schema' AND id='version'").fetchone()
@@ -271,20 +276,6 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if prev_ver < 2:
                 self._migrate_workbench_v2(db, configured_root)
                 store._put(db, "wb_schema", "version", {"version": 2})
-            self._backfill_audio_archive_pending(db)
-
-    def _backfill_audio_archive_pending(self, db):
-        rows = db.execute(
-            """SELECT id, data FROM records INDEXED BY idx_wb_m_audio_arch_pend
-               WHERE kind='wb_meeting' AND json_extract(data,'$.audio_archive_pending') IS NULL"""
-        ).fetchall()
-        for mid, raw in rows:
-            m = json.loads(raw)
-            m["audio_archive_pending"] = bool(
-                m.get("state") == "ended"
-                and any(self._eligible_track(r) for r in m.get("recordings", ()))
-            )
-            self.store._put(db, "wb_meeting", mid, m)
 
     @staticmethod
     def _fetch_meetings_by_ids(db, mids):
@@ -504,10 +495,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lvl = None
         if lvl and lvl[0] >= m["capture"].get("updated_at", 0):
             m["capture"].update(updated_at=lvl[0], level=lvl[1])
-        m["audio_archive_pending"] = bool(
-            m.get("state") == "ended"
-            and any(self._eligible_track(r) for r in m.get("recordings", ()))
-        )
+        m.pop("audio_archive_pending", None)
         to_store = m
         summary = m.get("summary")
         if isinstance(summary, dict):
@@ -694,29 +682,26 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 reason = "本机发言人分析或声纹样本清理尚未完成，请稍候再安装更新。"
             elif (
                 db.execute(
-                    """SELECT 1 FROM records INDEXED BY idx_wb_m_coord_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.coordinator_state') IN ('running','pending','retry_wait')
-                         AND json_extract(data,'$.project_id')=?
-                         AND (json_extract(data,'$.coordinator_state')='running'
-                              OR COALESCE(json_extract(data,'$.research_paused'),0)=0)
-                       LIMIT 1""",
+                    f"""SELECT 1 FROM records INDEXED BY idx_wb_m_coord_state_v2
+                        WHERE {WB_MEETING_COORD_ACTIVE_WHERE}
+                          AND json_extract(data,'$.project_id')=?
+                          AND (json_extract(data,'$.coordinator_state')='running'
+                               OR COALESCE(json_extract(data,'$.research_paused'),0)=0)
+                        LIMIT 1""",
                     (pid,),
                 ).fetchone()
                 or db.execute(
-                    """SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.summary.state') IN ('pending','running')
-                         AND json_extract(data,'$.project_id')=?
-                       LIMIT 1""",
+                    f"""SELECT 1 FROM records INDEXED BY idx_wb_m_summary_state_v2
+                        WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE}
+                          AND json_extract(data,'$.project_id')=?
+                        LIMIT 1""",
                     (pid,),
                 ).fetchone()
                 or db.execute(
-                    """SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.claim_audit.state') IN ('pending','running')
-                         AND json_extract(data,'$.project_id')=?
-                       LIMIT 1""",
+                    f"""SELECT 1 FROM records INDEXED BY idx_wb_m_audit_state_v2
+                        WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}
+                          AND json_extract(data,'$.project_id')=?
+                        LIMIT 1""",
                     (pid,),
                 ).fetchone()
             ):
@@ -758,7 +743,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             return {'can_install': not reason, 'reason': reason}
 
     def state_etag(self, principal, scope, mid=None):
-        store_ver = self.store.write_version
+        store_ver = self.store.sync_external_version()
         home_ver = self._home_version
         if mid is not None:
             cached_proj = None
@@ -771,13 +756,14 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             else:
                 with self.store.read_transaction() as db:
                     m = self._meeting(db, principal, mid)
-                    if home_ver == self._home_version:
+                    if (store_ver == self.store.sync_external_version()
+                            and home_ver == self._home_version):
                         with self._ephemeral_lock:
                             if self._etag_cache_version != home_ver:
                                 self._etag_meetings.clear()
                                 self._etag_cache_version = home_ver
                             self._etag_meetings[mid] = m["project_id"]
-        ver = self._home_version if scope == "home" else store_ver
+        ver = home_ver if scope == "home" else store_ver
         ephem = 0
         if mid is not None and scope == "snapshot":
             with self._ephemeral_lock:
@@ -917,7 +903,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                   AND id!=?
                 UNION ALL
                 SELECT json_extract(data,'$.output_root'), json_extract(data,'$.directory')
-                FROM records INDEXED BY idx_wb_m_nested_path
+                FROM records INDEXED BY idx_wb_m_nested_path_v2
                 WHERE {WB_MEETING_NESTED_PATH_WHERE} AND id!=?""",
             (relative, meeting["id"], dir_str, meeting["id"], dir_prefix, dir_prefix_hi, meeting["id"], meeting["id"]),
         ).fetchall()
@@ -2606,7 +2592,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             target = self.store._get(db, "wb_segment", mid + ":" + sid)
             for seg in _window_segments_for_ref(db, mid, target, include_disputed=False):
                 by_id[seg["id"]] = seg
-        return sorted(by_id.values(), key=_segment_sort_key)
+        return sorted(by_id.values(), key=lambda seg: (*_segment_sort_key(seg), seg["id"]))
 
     def _related_utterances(self, question, segments, context):
         terms = relevance_terms(question['title'] + ' ' + (question.get('grounding_quote') or ''))
@@ -3948,10 +3934,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             for sql in (
                 "SELECT id FROM records INDEXED BY idx_wb_m_active_del WHERE kind='wb_meeting' AND json_extract(data,'$.state') IN ('active','deleting')",
                 "SELECT id FROM records INDEXED BY idx_records_state WHERE kind='wb_meeting' AND json_extract(data,'$.state')='delete_failed'",
-                "SELECT id FROM records INDEXED BY idx_wb_m_summary_state WHERE kind='wb_meeting' AND json_extract(data,'$.summary.state')='running'",
-                "SELECT id FROM records INDEXED BY idx_wb_m_audit_state WHERE kind='wb_meeting' AND json_extract(data,'$.claim_audit.state')='running'",
-                "SELECT id FROM records INDEXED BY idx_wb_m_coord_state WHERE kind='wb_meeting' AND json_extract(data,'$.coordinator_state') IN ('running','pending','retry_wait')",
-                "SELECT id FROM records INDEXED BY idx_wb_m_merged_state WHERE kind='wb_meeting' AND json_extract(data,'$.merged_audio.state')='merging'",
+                f"SELECT id FROM records INDEXED BY idx_wb_m_summary_state_v2 WHERE {WB_MEETING_SUMMARY_ACTIVE_WHERE} AND json_extract(data,'$.summary.state')='running'",
+                f"SELECT id FROM records INDEXED BY idx_wb_m_audit_state_v2 WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE} AND json_extract(data,'$.claim_audit.state')='running'",
+                f"SELECT id FROM records INDEXED BY idx_wb_m_coord_state_v2 WHERE {WB_MEETING_COORD_ACTIVE_WHERE}",
+                f"SELECT id FROM records INDEXED BY idx_wb_m_merged_state_v2 WHERE {WB_MEETING_MERGED_ACTIVE_WHERE} AND json_extract(data,'$.merged_audio.state')='merging'",
                 "SELECT id FROM records INDEXED BY idx_records_reading_due WHERE kind='wb_meeting' AND json_extract(data,'$.transcript_reading.state')='pending'",
                 f"SELECT id FROM records INDEXED BY idx_wb_m_recover_extra WHERE {WB_MEETING_RECOVER_EXTRA_WHERE}",
             ):
@@ -4095,12 +4081,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
     def coordinator_work(self, principal, lane=None):
         pid = principal["project_id"]
         now = time.time()
-        coord_sql = """SELECT data FROM records INDEXED BY idx_wb_m_coord_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait')
-                         AND json_extract(data,'$.state') IN ('active','ended')
-                         AND json_extract(data,'$.project_id')=?
-                         AND COALESCE(json_extract(data,'$.research_paused'),0)=0"""
+        coord_sql = f"""SELECT data FROM records INDEXED BY idx_wb_m_coord_state_v2
+                        WHERE {WB_MEETING_COORD_ACTIVE_WHERE}
+                          AND json_extract(data,'$.coordinator_state') IN ('pending','retry_wait')
+                          AND json_extract(data,'$.state') IN ('active','ended')
+                          AND json_extract(data,'$.project_id')=?
+                          AND COALESCE(json_extract(data,'$.research_paused'),0)=0"""
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, pid, {"agent"})
             rows = db.execute(coord_sql, (pid,)).fetchall()
@@ -5430,12 +5416,12 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     def claim_audit_work(self, principal):
         pid = principal["project_id"]
-        audit_sql = """SELECT {cols} FROM records INDEXED BY idx_wb_m_audit_state
-                       WHERE kind='wb_meeting'
-                         AND json_extract(data,'$.claim_audit.state')='pending'
-                         AND json_extract(data,'$.state')='ended'
-                         AND json_extract(data,'$.project_id')=?
-                         AND COALESCE(json_extract(data,'$.summary.state'), '') NOT IN ('pending','running')"""
+        audit_sql = f"""SELECT {{cols}} FROM records INDEXED BY idx_wb_m_audit_state_v2
+                        WHERE {WB_MEETING_AUDIT_ACTIVE_WHERE}
+                          AND json_extract(data,'$.claim_audit.state')='pending'
+                          AND json_extract(data,'$.state')='ended'
+                          AND json_extract(data,'$.project_id')=?
+                          AND COALESCE(json_extract(data,'$.summary.state'), '') NOT IN ('pending','running')"""
         with self.store.read_transaction() as db:
             self.store._acl(db, principal, pid, {"agent"})
             has_pending = db.execute(audit_sql.format(cols="1") + " LIMIT 1", (pid,)).fetchone()

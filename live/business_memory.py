@@ -507,8 +507,6 @@ class BusinessMemory:
         self._view_cache = {}
         self._hotwords_cache_lock = threading.Lock()
         self._hotwords_cache = {}
-        self._hotwords_conn_obs = {}
-        self._hotwords_ext_gen = 0
         with self.store.transaction() as db:
             existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             expected_indexes = {
@@ -732,7 +730,7 @@ class BusinessMemory:
             self._migrate_artifact_sources(db)
             self._migrate_seg_refs(db)
             if not expected_indexes <= existing_indexes:
-                db.execute("ANALYZE")
+                self.store._analyze_if_populated(db)
 
     @staticmethod
     def _entry_seg_refs(entry):
@@ -4116,7 +4114,9 @@ class BusinessMemory:
         quality_view = self._quality_trial()
         today = _today()
         artifact_ask_available = self._artifact_ask_available()
-        cache_key = (project, recipient_id, quality_view, today)
+        # PRAGMA data_version is only comparable on the same SQLite connection.
+        # A new pooled reader can start at the same counter after a revocation.
+        cache_key = (db, project, recipient_id, quality_view, today)
         cache_ver = None
         if expected_version is not None:
             bm_epoch = self._hotwords_epoch(db)
@@ -4280,20 +4280,17 @@ class BusinessMemory:
                    "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
                    "entries": entries, "sources": sources}
         if (cache_ver is not None
-                and self.store.write_version == cache_ver[1]
+                and self.store.sync_external_version() == expected_version
                 and self._artifact_ask_available() == cache_ver[3]
                 and self._quality_trial() == quality_view
                 and _today() == today):
             raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             with self._view_cache_lock:
-                if (self.store.write_version == cache_ver[1]
-                        and self._artifact_ask_available() == cache_ver[3]
-                        and not any(
-                            (v[0][1], v[0][0]) > (cache_ver[1], cache_ver[0])
-                            for v in self._view_cache.values()
-                        )):
-                    for stale_k in [k for k, v in self._view_cache.items() if v[0] != cache_ver]:
-                        self._view_cache.pop(stale_k, None)
+                if (self.store.write_version == expected_version
+                        and self._artifact_ask_available() == artifact_ask_available):
+                    for key, (version, _) in list(self._view_cache.items()):
+                        if version[1:] != cache_ver[1:] or (key[0] is db and version[0] != data_ver):
+                            self._view_cache.pop(key, None)
                     self._view_cache.pop(cache_key, None)
                     while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:
                         self._view_cache.pop(next(iter(self._view_cache)))
@@ -4301,8 +4298,8 @@ class BusinessMemory:
         return payload
 
     def settings(self, principal, recipient_id):
+        expected_version = self.store.sync_external_version()
         with self.store.read_transaction() as db:
-            expected_version = self.store.write_version
             project = self._owner(db, principal)
             return self._view(db, project, recipient_id, expected_version=expected_version)
 
