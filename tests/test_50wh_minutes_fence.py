@@ -732,7 +732,8 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
             res_search = VaultQuery(wb.obsidian).search(owner, vid, "联调", "ask", True)
             self.assertEqual(1, len(res_search["results"]))
             self.assertFalse(retry.pending(wb.obsidian, owner, mid, vid, "minutes", None, 1))
-        # EVERY DB read inside VaultQuery.search and retry.pending MUST have fenced=True!
+            self.assertFalse(retry.step(wb.obsidian))
+        # Idle polling also reads the protected vault retry journal.
         self.assertTrue(seen_fenced)
         self.assertTrue(all(seen_fenced), f"Expected all fenced=True, got {seen_fenced}")
 
@@ -754,6 +755,9 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
             with self.assertRaises(LiveError) as ctx_retry:
                 retry.pending(wb.obsidian, owner, mid, vid, "minutes", None, 1)
             self.assertEqual(409, ctx_retry.exception.status)
+            with self.assertRaises(LiveError) as ctx_poll:
+                retry.step(wb.obsidian)
+            self.assertEqual(409, ctx_poll.exception.status)
 
             # AudioOutput.write preview path also fails closed 409 before returning anything.
             with self.assertRaises(LiveError) as ctx_audio:
