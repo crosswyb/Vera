@@ -1782,7 +1782,7 @@ class BusinessMemory:
             result = self._meeting_learning(db, project, mid)
             require(result["state"] in {"queued", "waiting_live"}, "学习未能重新排队", 409)
         if hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work()
+            self.wb._notify_work("learning")
         return result
 
     @staticmethod
@@ -2020,7 +2020,7 @@ class BusinessMemory:
                     self.store._put(db, _JOB, key, job)
             view = self._view(db, project, recipient_id) if include_view else None
         if hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work()
+            self.wb._notify_work("learning")
         return view
 
     def exclude(self, principal, meeting_id, excluded):
@@ -2150,7 +2150,7 @@ class BusinessMemory:
                             "未能为当前接收方建立补学任务，请刷新后核对", 409)
             view = self._view(db, project, recipient_id) if include_view else None
         if hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work()
+            self.wb._notify_work("learning")
         return view
 
     def control_learning(self, principal, recipient_id, action, *, include_view=True):
@@ -2200,7 +2200,7 @@ class BusinessMemory:
                     # Only the per-meeting, current-scope retry receipt may restart it.
             view = self._view(db, project, recipient_id) if include_view else None
         if not paused and hasattr(self.wb, "_notify_work"):
-            self.wb._notify_work()
+            self.wb._notify_work("learning")
         return view
 
     def _authorize_source(self, db, key, meeting, config, *, automatic=False, allow_archive_sources=False,
