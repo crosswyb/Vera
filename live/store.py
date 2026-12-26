@@ -308,6 +308,14 @@ class LiveStore:
                     WHERE {WB_SEG_REORDERED_WHERE}""")
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_legacy
                     ON records(id) WHERE {WB_SEG_LEGACY_STREAM_WHERE}""")
+                # The early stream index had the same name but did not cover
+                # the record id used to enforce the original stream boundary.
+                stream_index = "idx_wb_seg_stream_audio_end"
+                if stream_index in existing_indexes:
+                    columns = db.execute("PRAGMA index_info(idx_wb_seg_stream_audio_end)").fetchall()
+                    if len(columns) != 8 or columns[-1][2] != "id":
+                        db.execute("DROP INDEX idx_wb_seg_stream_audio_end")
+                        existing_indexes.discard(stream_index)
                 db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_audio_end
                     ON records(
                         kind,

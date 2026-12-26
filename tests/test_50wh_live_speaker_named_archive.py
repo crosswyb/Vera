@@ -12,6 +12,7 @@ Covers:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import copy
 import hashlib
 import json
@@ -19,6 +20,7 @@ import os
 import random
 import secrets
 import shutil
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -284,6 +286,29 @@ class Test50WHLiveSpeakerNamedArchive(unittest.TestCase):
     # ------------------------------------------------------------------
     # Target 2: MAX(audio_end_ms) covering One-Row B-Tree index
     # ------------------------------------------------------------------
+    def test_preview_stream_index_upgrade_restores_coverage_only_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "synthetic.sqlite3"
+            LiveStore(path).close()
+            with closing(sqlite3.connect(path)) as db:
+                name = "idx_wb_seg_stream_audio_end"
+                db.execute("DROP INDEX idx_wb_seg_stream_audio_end")
+                db.execute("""CREATE INDEX idx_wb_seg_stream_audio_end ON records(
+                    kind, json_extract(data,'$.meeting_id'), json_extract(data,'$.capture_epoch'),
+                    json_extract(data,'$.stream_id'), json_extract(data,'$.audio_end_ms'),
+                    json_extract(data,'$.type'), json_extract(data,'$.transcript_disputed')
+                ) WHERE kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL""")
+                db.execute("INSERT INTO records VALUES('wb_segment','m:t:s:1',?)",
+                           (json.dumps({"meeting_id": "m", "audio_end_ms": 41}),))
+                db.commit()
+                LiveStore(path).close()
+                fields = db.execute(f"PRAGMA index_info({name})").fetchall()
+                self.assertEqual((len(fields), fields[-1][2]), (8, "id"))
+                self.assertEqual(db.execute("SELECT id FROM records WHERE kind='wb_segment'").fetchone(), ("m:t:s:1",))
+                version = db.execute("PRAGMA schema_version").fetchone()
+                LiveStore(path).close()
+                self.assertEqual(db.execute("PRAGMA schema_version").fetchone(), version)
+
     def test_named_reading_dependency_matches_record_keys_and_rebuilds_invalidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = LiveStore(Path(tmp) / "synthetic.sqlite3")
