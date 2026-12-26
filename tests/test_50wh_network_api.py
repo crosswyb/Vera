@@ -533,6 +533,22 @@ class Network50WHTests(unittest.TestCase):
             self.assertEqual(cold.json, search_r.json)
             self.assertEqual(snap_calls, 2, "Cold search must read the snapshot index only once")
 
+        # An installed snapshot provider must still observe both queries, even
+        # when the standard projection was just cached by the preceding reads.
+        with patch.object(minutes_service, "snapshot", wraps=minutes_service.snapshot) as provider:
+            minutes_url = f"/live/v2/meetings/{mid}/minutes?section=focus"
+            first = self.client.get(minutes_url, headers=self.owner_h)
+            self.assertEqual(first.status_code, 200)
+            self.assertEqual(first.json, min1.json)
+            self.assertEqual(provider.call_count, 1)
+            current = self.client.get(minutes_url, headers={**self.owner_h, "If-None-Match": first.headers["ETag"]})
+            self.assertEqual(current.status_code, 304)
+            self.assertEqual(provider.call_count, 1)
+            lookup = self.client.get(f"/live/v2/meetings/{mid}/minutes/search?q=网关", headers=self.owner_h)
+            self.assertEqual(lookup.status_code, 200)
+            self.assertEqual(lookup.json, cold.json)
+            self.assertEqual(provider.call_count, 2)
+
         # Stale run parameter must NOT match ETag from run=""
         bad_run = self.client.get(
             f"/live/v2/meetings/{mid}/minutes?section=focus&run=run-stale",

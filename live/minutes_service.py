@@ -496,7 +496,20 @@ def snapshot(wb, db, m):
     return _snapshot_cached(wb, db, m, mode="full")
 
 
+_DEFAULT_SNAPSHOT = snapshot
+
+
+def _snapshot_index_for_query(wb, db, m):
+    if snapshot is not _DEFAULT_SNAPSHOT:
+        cur_segments, cur_cards, cur_digest = snapshot(wb, db, m)
+        seg_rev, card_ver = _snapshot_index(cur_segments, cur_cards)
+        return seg_rev, card_ver, cur_digest
+    return _snapshot_cached(wb, db, m, mode="index")
+
+
 def snapshot_digest(wb, db, m):
+    if snapshot is not _DEFAULT_SNAPSHOT:
+        return snapshot(wb, db, m)[2]
     return _snapshot_cached(wb, db, m, mode="digest")
 
 
@@ -1289,7 +1302,7 @@ def make_projection(
     h = head(db, m)
     head_run, head_rev = (h[0], h[1]) if h else (None, 0)
     speaker_fence_ok = _speaker_fence_ok(wb, db)
-    probe = _cache_probe(wb, db)
+    probe = None if snapshot is not _DEFAULT_SNAPSHOT else _cache_probe(wb, db)
     cache_key = None
     if probe is not None:
         cache, db_path, data_version, write_version, disk_sig = probe
@@ -1356,8 +1369,8 @@ def make_projection(
             result = _projection_base(m)
             cur_digest = ""
         else:
-            seg_rev_map, card_ver_map, cur_digest = _snapshot_cached(
-                wb, db, m, mode="index"
+            seg_rev_map, card_ver_map, cur_digest = _snapshot_index_for_query(
+                wb, db, m
             )
             raw_facts = [
                 r[0]
@@ -1903,8 +1916,8 @@ def register_minutes(app, wb):
                 (p, mid, h[0]),
             ).fetchone()
             require(item is not None, "会议原文或纪要已更改，请重新核对", 409)
-            seg_rev_map, card_ver_map, cur_digest = _snapshot_cached(
-                wb, db, m, mode="index"
+            seg_rev_map, card_ver_map, cur_digest = _snapshot_index_for_query(
+                wb, db, m
             )
             require(cur_digest == item[0], "会议原文或纪要已更改，请重新核对", 409)
             raw_facts = [
