@@ -2,6 +2,7 @@
 """Publish verified Vera packages to the official repository or a private repository."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 from pathlib import Path
@@ -29,6 +30,44 @@ def run(arguments):
     except subprocess.CalledProcessError as error:
         tool = Path(str(arguments[0])).name
         raise RuntimeError(f"Verification command {tool} failed (exit {error.returncode})") from None
+
+
+def _sha256_file(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _hash_files_parallel(paths):
+    if len(paths) <= 1:
+        return [_sha256_file(path) for path in paths]
+    with ThreadPoolExecutor(max_workers=min(4, len(paths))) as executor:
+        return list(executor.map(_sha256_file, paths))
+
+
+def _run_parallel(tasks):
+    """Run independent read-only verification tasks in parallel, preserving order and first exception."""
+    if len(tasks) <= 1:
+        return [task() for task in tasks]
+    results = [None] * len(tasks)
+    executor = ThreadPoolExecutor(max_workers=len(tasks))
+    futures = {executor.submit(task): index for index, task in enumerate(tasks)}
+    first_error = None
+    try:
+        for future in as_completed(futures):
+            exc = future.exception()
+            if exc is not None:
+                if first_error is None:
+                    first_error = exc
+                    for pending in futures:
+                        pending.cancel()
+                    break
+            else:
+                results[futures[future]] = future.result()
+    finally:
+        executor.shutdown(wait=True, cancel_futures=first_error is not None)
+    if first_error is not None:
+        raise first_error
+    return results
 
 
 def release_assets(directory):
@@ -64,11 +103,8 @@ def release_assets(directory):
     prefix = f"Vera-{version}-build{build}-apple-silicon"
     artifacts = [directory / f"{prefix}.{suffix}" for suffix in ("dmg", "zip")]
     checksums = directory / f"{prefix}.SHA256SUMS.txt"
-    expected = []
-    for artifact in artifacts:
-        with artifact.open("rb") as stream:
-            digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        expected.append(f"{digest}  {artifact.name}")
+    digests = _hash_files_parallel(artifacts)
+    expected = [f"{digest}  {artifact.name}" for artifact, digest in zip(artifacts, digests)]
     if checksums.read_text().splitlines() != expected:
         raise ValueError("The release checksums do not match its two archives")
     return receipt, [*artifacts, checksums, directory / "release-verification.json"]
@@ -122,27 +158,43 @@ def main():
     if any(not path.startswith("docs/") for path in changed):
         parser.error("Runtime or packaging source changed after the app was built; rebuild it")
     privacy = [sys.executable, project / "tools/release_privacy.py"]
-    run([
-        *privacy, "--source-root", project, "--git-ref", "HEAD",
-        "--output", directory / "privacy-before-publish-source.json",
-    ])
-    for artifact in assets[:2]:
+
+    # Phase 1: run disjoint read-only local checks in parallel (DMG checks stay serialized on the DMG file).
+    def verify_dmg_track():
+        run(["xcrun", "stapler", "validate", assets[0]])
+        run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", assets[0]])
         run([
-            *privacy, "--archive", artifact,
-            "--output", directory / f"privacy-before-publish-{artifact.suffix[1:]}.json",
+            *privacy, "--archive", assets[0],
+            "--output", directory / f"privacy-before-publish-{assets[0].suffix[1:]}.json",
         ])
-    verify_archived_app(assets[1], receipt)
-    run(["xcrun", "stapler", "validate", assets[0]])
-    run(["spctl", "--assess", "--type", "open", "--context", "context:primary-signature", "--verbose=2", assets[0]])
-    repository = json.loads(run(["gh", "repo", "view", arguments.repo, "--json", "visibility"]))
+
+    _run_parallel([
+        lambda: run([
+            *privacy, "--source-root", project, "--git-ref", "HEAD",
+            "--output", directory / "privacy-before-publish-source.json",
+        ]),
+        verify_dmg_track,
+        lambda: run([
+            *privacy, "--archive", assets[1],
+            "--output", directory / f"privacy-before-publish-{assets[1].suffix[1:]}.json",
+        ]),
+        lambda: verify_archived_app(assets[1], receipt),
+    ])
+
+    # Phase 2: run read-only remote GitHub checks in parallel before atomic release creation.
+    tag = f"v{receipt['version']}-build{receipt['build']}"
+    repo_raw, remote_tag_sha, remote_main_sha = _run_parallel([
+        lambda: run(["gh", "repo", "view", arguments.repo, "--json", "visibility"]),
+        lambda: run(["gh", "api", f"repos/{arguments.repo}/commits/{tag}", "--jq", ".sha"]),
+        lambda: run(["gh", "api", f"repos/{arguments.repo}/commits/main", "--jq", ".sha"]),
+    ])
+    repository = json.loads(repo_raw)
     visibility = repository.get("visibility")
     if visibility != "PRIVATE" and not (visibility == "PUBLIC" and arguments.repo.lower() == "crosswyb/vera"):
         parser.error("Public distribution is limited to the official Vera repository")
-    tag = f"v{receipt['version']}-build{receipt['build']}"
-    for ref in (tag, "main"):
-        remote = run(["gh", "api", f"repos/{arguments.repo}/commits/{ref}", "--jq", ".sha"])
-        if remote != head:
-            parser.error("Push the verified source and release tag before uploading")
+    if remote_tag_sha != head or remote_main_sha != head:
+        parser.error("Push the verified source and release tag before uploading")
+
     run([
         "gh", "release", "create", tag, "--repo", arguments.repo, "--verify-tag",
         "--title", f"Vera · 真实交互 {receipt['version']} · build {receipt['build']}",
@@ -154,10 +206,9 @@ def main():
     remote_assets = {asset["name"]: asset for asset in uploaded["assets"]}
     if set(remote_assets) != {asset.name for asset in assets}:
         raise RuntimeError("The uploaded release asset list does not match its allowlist")
-    for asset in assets:
-        with asset.open("rb") as stream:
-            digest = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
-        if remote_assets[asset.name].get("digest") != digest:
+    local_digests = _hash_files_parallel(assets)
+    for asset, raw_digest in zip(assets, local_digests):
+        if remote_assets[asset.name].get("digest") != "sha256:" + raw_digest:
             raise RuntimeError("An uploaded release asset digest does not match")
     (directory / "delivery-verification.json").write_text(
         json.dumps({"tag": tag, "commit": head, "private": visibility == "PRIVATE",

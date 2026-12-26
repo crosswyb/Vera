@@ -2,6 +2,7 @@
 """Verify the frozen local backend without Python on PATH or external requests."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,35 @@ import time
 import urllib.request
 
 
-def probe(backend, expected_filelock):
+def _finish_subprocess(process, label, timeout=30):
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.communicate(timeout=3)
+        raise RuntimeError(label + " timed out; private child output intentionally omitted") from None
+    if process.returncode:
+        raise RuntimeError(label + " failed; private child output intentionally omitted")
+    return stdout
+
+
+def _cleanup_subprocess(process):
+    if process is None:
+        return
+    try:
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+    finally:
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def probe(backend, expected_filelock, *, poll_initial=0.015, poll_max=0.10):
     result = {}
     environment = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
     environment["PATH"] = "/usr/bin:/bin"
@@ -21,25 +50,30 @@ def probe(backend, expected_filelock):
         root = Path(directory)
         args = ["--state-dir", str(root / "state"), "--env-file", str(root / "absent.env"),
                 "--output-root", str(root / "meetings")]
-        for command in ("init", "doctor"):
-            completed = subprocess.run([str(backend), command, *args], env=environment,
-                                       capture_output=True, text=True, timeout=30)
-            if completed.returncode:
-                raise RuntimeError(command + " failed; private child output intentionally omitted")
-            result[command + "_exit"] = completed.returncode
-            if command == "doctor":
-                doctor = json.loads(completed.stdout)
-                assert doctor["tls_context"] == "ready"
-                result["tls_context"] = doctor["tls_context"]
-                if doctor.get("filelock_version") != expected_filelock:
-                    raise RuntimeError("Frozen filelock does not match the build lock.")
-                result["filelock_version"] = doctor["filelock_version"]
-                caps = doctor["capabilities"]
-                assert not caps["model_enabled"] and not caps["search_enabled"] and not caps["audio_enabled"]
+        init_completed = subprocess.run([str(backend), "init", *args], env=environment,
+                                        capture_output=True, text=True, timeout=30)
+        if init_completed.returncode:
+            raise RuntimeError("init failed; private child output intentionally omitted")
+        result["init_exit"] = init_completed.returncode
         result["credential_mode"] = oct(stat.S_IMODE((root / "state/credentials.json").stat().st_mode))
         assert result["credential_mode"] == "0o600"
-        process = subprocess.Popen([str(backend), "serve", *args, "--port", "0", "--desktop", "--audio"],
-                                   env=environment, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+
+        # Overlap read-only initial doctor check with backend serve boot before any mutation.
+        doctor_process = subprocess.Popen(
+            [str(backend), "doctor", *args],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        process = subprocess.Popen(
+            [str(backend), "serve", *args, "--port", "0", "--desktop", "--audio"],
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        mid_doctor = None
         try:
             if not select.select([process.stdout], [], [], 30)[0]:
                 raise TimeoutError("private backend handshake timeout")
@@ -58,18 +92,50 @@ def probe(backend, expected_filelock):
                 with opener.open(urllib.request.Request(base + path, data=payload, headers=headers, method=method), timeout=4) as response:
                     return response.status, response.read()
 
-            for path, kind in [("/workbench", "html"), ("/static/app/workbench.css", "css"), ("/static/app/workbench.js", "js")]:
-                status, data = request(path, authenticated=False)
+            # Run the initial read-only checks concurrently and reuse the single workbench.js download.
+            initial_specs = [
+                ("html", "/workbench", False),
+                ("css", "/static/app/workbench.css", False),
+                ("js", "/static/app/workbench.js", False),
+                ("home", "/live/v2/home", True),
+                ("settings", "/live/v2/settings", True),
+                ("feishu", "/live/v2/feishu/settings", True),
+            ]
+            with ThreadPoolExecutor(max_workers=len(initial_specs)) as pool:
+                initial_futures = {
+                    key: pool.submit(request, path, authenticated=auth)
+                    for key, path, auth in initial_specs
+                }
+                initial_responses = {key: future.result() for key, future in initial_futures.items()}
+
+            # Collect initial read-only doctor result before any state mutation.
+            doctor_stdout = _finish_subprocess(doctor_process, "doctor", timeout=30)
+            doctor_process = None
+            result["doctor_exit"] = 0
+            doctor = json.loads(doctor_stdout)
+            assert doctor["tls_context"] == "ready"
+            result["tls_context"] = doctor["tls_context"]
+            if doctor.get("filelock_version") != expected_filelock:
+                raise RuntimeError("Frozen filelock does not match the build lock.")
+            result["filelock_version"] = doctor["filelock_version"]
+            caps = doctor["capabilities"]
+            assert not caps["model_enabled"] and not caps["search_enabled"] and not caps["audio_enabled"]
+
+            for kind in ("html", "css", "js"):
+                status, data = initial_responses[kind]
                 assert status == 200 and len(data) > 200
                 result[kind] = {"status": status, "bytes": len(data)}
-            status, data = request("/live/v2/home")
+            js_bundle = initial_responses["js"][1]
+
+            status, data = initial_responses["home"]
             caps = json.loads(data)["capabilities"]
             assert not caps["model_enabled"] and not caps["search_enabled"] and caps["audio_enabled"]
             result["authenticated_home"] = status
             result["model_enabled"] = caps["model_enabled"]
             result["search_enabled"] = caps["search_enabled"]
             result["audio_api_enabled_without_capture"] = caps["audio_enabled"]
-            status, data = request("/live/v2/settings")
+
+            status, data = initial_responses["settings"]
             settings = json.loads(data)
             assert status == 200 and settings["editable"] and "api_key" not in settings["model"]
             assert settings["model"]["max_tokens"] is None and settings["model"]["token_parameter"] == "auto"
@@ -82,15 +148,15 @@ def probe(backend, expected_filelock):
             assert all(receipt["status"] == "not_tested" for kinds in speech["verification"].values()
                        for receipt in kinds.values())
             assert handshake.get("speech_token") and handshake["speech_token"] != handshake["owner_token"]
-            status, data = request("/static/app/workbench.js", authenticated=False)
-            assert status == 200 and b"/live/v2/settings/speech" in data
+            assert b"/live/v2/settings/speech" in js_bundle
             result["speech_settings"] = "Apple defaults, cloud services awaiting tests, bundled speech UI, private native token"
-            status, data = request("/live/v2/feishu/settings")
+
+            status, data = initial_responses["feishu"]
             sync = json.loads(data)
             assert status == 200 and not sync["settings"]["enabled"] and sync["jobs"] == []
-            status, data = request("/static/app/workbench.js", authenticated=False)
-            assert status == 200 and b"/live/v2/feishu/settings" in data
+            assert b"/live/v2/feishu/settings" in js_bundle
             result["feishu"] = "new workspace starts disabled, settings API and bundled frontend available"
+
             draft = {"revision": settings["revision"],
                      "model": {k: v for k, v in settings["model"].items() if k != "api_key_configured"},
                      "search": {k: v for k, v in settings["search"].items() if k not in {"api_key_configured", "effective_key_configured"}}}
@@ -102,12 +168,51 @@ def probe(backend, expected_filelock):
             assert status == 200 and b"fixture-only" not in data
             result["settings_save"] = status
             assert stat.S_IMODE((root / "state/providers.json").stat().st_mode) == 0o600
-            reopened = subprocess.run([str(backend), "doctor", *args], env=environment, capture_output=True, text=True, timeout=30)
-            assert reopened.returncode == 0
-            saved_caps = json.loads(reopened.stdout)["capabilities"]
+
+            # Start restart-persistence doctor check while executing provider-independent storage + demo checks.
+            mid_doctor = subprocess.Popen(
+                [str(backend), "doctor", *args],
+                env=environment,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+
+            status, storage_raw = request("/live/v2/storage")
+            storage = json.loads(storage_raw)
+            assert status == 200 and storage["output_root"] == str((root / "meetings").resolve())
+            first_root, second_root = root / "chosen meetings", root / "next meetings"
+            status, storage_put = request("/live/v2/storage", {"output_root": str(first_root)}, method="PUT")
+            assert status == 200 and json.loads(storage_put)["output_root"] == str(first_root.resolve())
+            status, meeting_raw = request("/live/v2/meetings", {"title": "Frozen local smoke", "data_scope": "synthetic"})
+            meeting = json.loads(meeting_raw)
+            assert meeting["output_root"] == str(first_root.resolve())
+            status, _ = request("/live/v2/meetings/" + meeting["id"] + "/demo", {})
+            result["offline_demo"] = status
+            deadline = time.monotonic() + 8
+            answer = None
+            interval = poll_initial
+            while time.monotonic() < deadline:
+                status, snap_raw = request("/live/v2/meetings/" + meeting["id"] + "/snapshot")
+                questions = json.loads(snap_raw)["questions"]
+                answer = questions[0].get("result") if questions else None
+                if answer:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(interval, remaining))
+                interval = min(interval * 1.5, poll_max)
+            assert answer, "offline reference answer did not finish"
+
+            # Verify mid-run doctor before mutating settings again for the model profile round-trip.
+            mid_stdout = _finish_subprocess(mid_doctor, "doctor", timeout=30)
+            mid_doctor = None
+            saved_caps = json.loads(mid_stdout)["capabilities"]
             assert saved_caps["model_name"] == "frozen-provider-fixture" and saved_caps["search_provider"] == "tavily"
             assert not saved_caps["model_enabled"] and not saved_caps["search_enabled"]
             result["settings_restart_persistence"] = True
+
             saved = json.loads(data)
             compatible = next(p for p in saved["model_profiles"] if p["name"] == "frozen-provider-fixture")
             assert compatible["api_key_configured"] and "api_key" not in compatible
@@ -126,51 +231,44 @@ def probe(backend, expected_filelock):
             assert restored["max_tokens"] == 4200 and restored["token_parameter"] == "max_tokens"
             result["saved_model_round_trip"] = True
             result["generation_budget_profile_round_trip"] = True
-            status, data = request("/live/v2/storage")
-            storage = json.loads(data)
-            assert status == 200 and storage["output_root"] == str((root / "meetings").resolve())
-            first_root, second_root = root / "chosen meetings", root / "next meetings"
-            status, data = request("/live/v2/storage", {"output_root": str(first_root)}, method="PUT")
-            assert status == 200 and json.loads(data)["output_root"] == str(first_root.resolve())
-            status, data = request("/live/v2/meetings", {"title": "Frozen local smoke", "data_scope": "synthetic"})
-            meeting = json.loads(data)
-            assert meeting["output_root"] == str(first_root.resolve())
-            status, _ = request("/live/v2/meetings/" + meeting["id"] + "/demo", {})
-            result["offline_demo"] = status
-            deadline = time.monotonic() + 8
-            answer = None
-            while time.monotonic() < deadline:
-                status, data = request("/live/v2/meetings/" + meeting["id"] + "/snapshot")
-                questions = json.loads(data)["questions"]
-                answer = questions[0].get("result") if questions else None
-                if answer:
-                    break
-                time.sleep(0.1)
-            assert answer, "offline reference answer did not finish"
-            result["created_markdown_files"] = len(list(first_root.rglob("*.md")))
+
+            md_paths = list(first_root.rglob("*.md"))
+            result["created_markdown_files"] = len(md_paths)
             assert result["created_markdown_files"] > 0
             assert answer["brief"]["short_answer"] and answer["brief"]["caveat"]
             assert 1 <= len(answer["brief"]["key_points"]) <= 3
-            document = next(path.read_text() for path in first_root.rglob("*.md")
-                            if "## 结论摘要" in path.read_text())
+            document = None
+            for path in md_paths:
+                content = path.read_text()
+                if "## 结论摘要" in content:
+                    document = content
+                    break
+            assert document is not None
             assert document.index("## 结论摘要") < document.index("## 完整分析") < document.index("## 关键依据")
             assert answer["brief"]["caveat"] in document
             result["structured_brief_and_markdown"] = "short answer, full analysis, caveat, original evidence"
-            status, data = request("/live/v2/storage", {"output_root": str(second_root)}, method="PUT")
-            assert status == 200 and json.loads(data)["output_root"] == str(second_root.resolve())
+
+            status, storage_second = request("/live/v2/storage", {"output_root": str(second_root)}, method="PUT")
+            assert status == 200 and json.loads(storage_second)["output_root"] == str(second_root.resolve())
             status, _ = request("/live/v2/meetings/" + meeting["id"] + "/controls", {"action": "end"})
             assert status == 200
             result["base_files"] = {}
-            for kind in ("transcript", "summary"):
-                status, data = request("/live/v2/meetings/" + meeting["id"] + "/files/" + kind)
-                saved = json.loads(data)
-                assert status == 200 and Path(saved["path"]).is_file() and saved["content"].strip()
-                assert Path(saved["path"]).is_relative_to(first_root.resolve())
-                result["base_files"][kind] = saved["filename"]
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                file_futures = {
+                    kind: pool.submit(request, "/live/v2/meetings/" + meeting["id"] + "/files/" + kind)
+                    for kind in ("transcript", "summary")
+                }
+                for kind, future in file_futures.items():
+                    status, file_raw = future.result()
+                    saved_file = json.loads(file_raw)
+                    assert status == 200 and Path(saved_file["path"]).is_file() and saved_file["content"].strip()
+                    assert Path(saved_file["path"]).is_relative_to(first_root.resolve())
+                    result["base_files"][kind] = saved_file["filename"]
             assert result["base_files"]["transcript"] == "02-全量转录.md"
             # This offline probe has no model. Do not label raw excerpts as an
             # AI summary or claim there is an audio recording without capture.
             assert result["base_files"]["summary"] == "03-会议纪要-状态.md"
+
             meeting_url = "/live/v2/meetings/" + meeting["id"]
             status, data = request(meeting_url, {"title": "Renamed frozen smoke"}, method="PATCH")
             renamed = json.loads(data)
@@ -193,12 +291,9 @@ def probe(backend, expected_filelock):
             result["meeting_management"] = "rename, read-only deletion preview, owned files and records removed, other meeting preserved"
             result["storage_switch_isolation"] = "old meeting saves/reads/deletes in its bound root; new meeting uses selected root"
         finally:
-            process.terminate()
-            try:
-                process.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=3)
+            _cleanup_subprocess(mid_doctor)
+            _cleanup_subprocess(doctor_process)
+            _cleanup_subprocess(process)
         result["serve_exit"] = process.returncode
         assert process.returncode == 0
         reopened = subprocess.run([str(backend), "doctor", *args], env=environment, capture_output=True, text=True, timeout=30)
