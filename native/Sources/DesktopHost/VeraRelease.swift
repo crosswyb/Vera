@@ -89,6 +89,53 @@ struct VeraRelease: Decodable {
     }
 }
 
+/// Thread-safe download progress throttle (>=120ms default) that always emits
+/// the initial reset, first non-zero packet, and final completion immediately.
+final class VeraDownloadProgressThrottle: @unchecked Sendable {
+    private let lock = NSLock()
+    private let interval: Duration
+    private var lastEmit: ContinuousClock.Instant?
+    private var emittedFirstBytes = false
+
+    init(interval: Duration = .milliseconds(120)) {
+        self.interval = interval
+    }
+
+    func reset() {
+        lock.lock()
+        lastEmit = nil
+        emittedFirstBytes = false
+        lock.unlock()
+    }
+
+    func shouldEmit(received: Int64, total: Int64, now: ContinuousClock.Instant = .now) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if received <= 0 {
+            if lastEmit == nil || emittedFirstBytes {
+                emittedFirstBytes = false
+                lastEmit = now
+                return true
+            }
+            return false
+        }
+        if !emittedFirstBytes {
+            emittedFirstBytes = true
+            lastEmit = now
+            return true
+        }
+        if total > 0 && received >= total {
+            lastEmit = now
+            return true
+        }
+        if let lastEmit, lastEmit.duration(to: now) < interval {
+            return false
+        }
+        lastEmit = now
+        return true
+    }
+}
+
 /// The menu and workbench share one result and one in-flight request.
 @MainActor
 final class VeraUpdateChecker {
@@ -97,6 +144,7 @@ final class VeraUpdateChecker {
     }
 
     static let automaticInterval: TimeInterval = 6 * 60 * 60
+    nonisolated static let progressThrottleInterval: Duration = .milliseconds(120)
     let currentVersion: String
     let currentBuild: Int?
     private(set) var checking = false
@@ -115,15 +163,19 @@ final class VeraUpdateChecker {
     private var rejectedArchiveMessage: String?
     private let fetchLatest: () async throws -> VeraRelease
     private let prepareUpdate: (VeraRelease, @escaping (Int64, Int64) -> Void, @MainActor (VeraUpdatePreparationStage) -> Void) async throws -> URL
+    private let progressThrottle: VeraDownloadProgressThrottle
     var didChange: (() -> Void)?
     var didPrepare: (() -> Void)?
 
-    init(version: String, build: Int?, fetchLatest: @escaping () async throws -> VeraRelease = { try await VeraRelease.latest() },
+    init(version: String, build: Int?,
+         progressThrottleInterval: Duration = VeraUpdateChecker.progressThrottleInterval,
+         fetchLatest: @escaping () async throws -> VeraRelease = { try await VeraRelease.latest() },
          prepareUpdate: @escaping (VeraRelease, @escaping (Int64, Int64) -> Void, @MainActor (VeraUpdatePreparationStage) -> Void) async throws -> URL = { release, progress, stageChanged in
              try await VeraUpdatePackage.prepare(release, progress: progress, stageChanged: stageChanged)
          }) {
         currentVersion = version
         currentBuild = build
+        self.progressThrottle = VeraDownloadProgressThrottle(interval: progressThrottleInterval)
         self.fetchLatest = fetchLatest
         self.prepareUpdate = prepareUpdate
     }
@@ -202,9 +254,12 @@ final class VeraUpdateChecker {
         failureStage = nil
         downloadedBytes = 0
         totalBytes = release.archive.size ?? 0
+        progressThrottle.reset()
         didChange?()
         do {
+            let throttle = progressThrottle
             prepared = try await prepareUpdate(release, { [weak self] received, total in
+                guard throttle.shouldEmit(received: received, total: total) else { return }
                 Task { @MainActor in
                     guard let self, self.prepareStage == .downloading else { return }
                     self.downloadedBytes = received
@@ -213,6 +268,7 @@ final class VeraUpdateChecker {
                 }
             }, { stage in
                 prepareStage = stage
+                progressThrottle.reset()
                 if stage == .verifying { downloadedBytes = totalBytes }
                 didChange?()
             })

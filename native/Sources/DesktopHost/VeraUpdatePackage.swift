@@ -164,6 +164,7 @@ final class VeraArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecke
     let destination: URL
     let expectedSize: Int64
     let progress: (Int64, Int64) -> Void
+    private let progressThrottle = VeraDownloadProgressThrottle(interval: .milliseconds(125))
     var continuation: CheckedContinuation<Void, Error>?
     var failure: Error?
     var saved = false
@@ -211,8 +212,12 @@ final class VeraArchiveDownload: NSObject, URLSessionDownloadDelegate, @unchecke
         if totalBytesWritten > expectedSize {
             failure = VeraUpdateError(message: "下载文件大小超出发布信息。")
             downloadTask.cancel()
+            return
         }
-        progress(min(totalBytesWritten, expectedSize), expectedSize)
+        let clamped = min(totalBytesWritten, expectedSize)
+        if progressThrottle.shouldEmit(received: clamped, total: expectedSize) {
+            progress(clamped, expectedSize)
+        }
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {

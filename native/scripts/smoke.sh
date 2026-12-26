@@ -17,6 +17,9 @@ fi
 swiftc -parse-as-library -swift-version 5 -I "$task_bin_dir" -I "$task_bin_dir/Modules" "${task_link_inputs[@]}" \
   "$task_native_dir/scripts/CoreSmoke.swift" -o "$task_native_dir/build/AudioCoreSmoke"
 "$task_native_dir/build/AudioCoreSmoke"
+swiftc -parse-as-library -swift-version 5 -I "$task_bin_dir" -I "$task_bin_dir/Modules" "${task_link_inputs[@]}" \
+  "$task_native_dir/scripts/NativePerfR2Smoke.swift" -o "$task_native_dir/build/NativePerfR2Smoke"
+"$task_native_dir/build/NativePerfR2Smoke"
 swiftc -parse-as-library -swift-version 5 "$task_native_dir/Sources/AudioCore/AudioEvent.swift" \
   "$task_native_dir/Sources/AudioCore/CaptureRecording.swift" "$task_native_dir/scripts/RecordingSmoke.swift" \
   -o "$task_native_dir/build/RecordingSmoke"

@@ -1973,14 +1973,11 @@ actor SpeakerLocalCoordinator {
                 let capturedSource = source
                 DispatchQueue.global(qos: .utility).async { [weak self] in
                     let fh = stdoutPipe.fileHandleForReading
-                    var acc = Data()
+                    var splitter = ByteLineSplitter(maxLineBytes: nil, initialCapacity: 8_192)
                     while true {
                         let chunk = fh.availableData
                         if chunk.isEmpty { break }
-                        acc.append(chunk)
-                        while let nl = acc.firstIndex(of: 10) {
-                            let line = Data(acc.prefix(upTo: nl))
-                            acc.removeSubrange(...nl)
+                        splitter.append(chunk) { line in
                             if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
                                obj["type"] as? String == "segment_result",
                                let res = obj["result"] as? [String: Any] {

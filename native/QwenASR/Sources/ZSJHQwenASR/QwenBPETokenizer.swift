@@ -3,10 +3,8 @@ import Foundation
 /// Pure Foundation Byte-Level BPE tokenizer for Qwen2 / Qwen3-ASR checkpoints.
 /// Loads vocab.json, merges.txt, and tokenizer_config.json read-only without mutating disk.
 final class QwenBPETokenizer {
-    private struct Pair: Hashable {
-        let first: String
-        let second: String
-    }
+    private static let unknownSymbolID: UInt32 = UInt32.max
+    private static let extraSymbolBase: UInt32 = 0x8000_0000
 
     private struct AddedToken {
         let id: Int
@@ -15,12 +13,15 @@ final class QwenBPETokenizer {
     }
 
     private let vocab: [String: Int]
-    private let idToVocab: [Int: String]
-    private let mergeRanks: [Pair: Int]
+    private let idToVocabDense: [String?]
+    private let idToVocabOverflow: [Int: String]
+    private let extraSymbolIDs: [String: UInt32]
+    private let mergeRanks: [UInt64: Int]
     private let addedByContent: [String: AddedToken]
     private let addedByID: [Int: AddedToken]
     private let sortedAddedContents: [String]
     private let byteToUnicode: [String]
+    private let byteToSymbolID: [UInt32]
     private let unicodeToByte: [UnicodeScalar: UInt8]
     private let preTokenizerRegex: NSRegularExpression
     let eosTokenIDs: Set<Int>
@@ -28,36 +29,95 @@ final class QwenBPETokenizer {
     private static let qwen2Pattern =
         "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}{1,3}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"
 
+    @inline(__always)
+    private static func packPair(_ first: UInt32, _ second: UInt32) -> UInt64 {
+        (UInt64(first) << 32) | UInt64(second)
+    }
+
     init(modelDirectory: URL) throws {
         let vocabURL = modelDirectory.appendingPathComponent("vocab.json")
         let mergesURL = modelDirectory.appendingPathComponent("merges.txt")
         let configURL = modelDirectory.appendingPathComponent("tokenizer_config.json")
 
         let vocabData = try Data(contentsOf: vocabURL)
-        guard let rawVocab = try JSONSerialization.jsonObject(with: vocabData) as? [String: Int] else {
+        let rawVocab: [String: Int]
+        if let fastParsed = Self.parseFlatStringIntJSON(vocabData) {
+            rawVocab = fastParsed
+        } else if let fallback = try JSONSerialization.jsonObject(with: vocabData) as? [String: Int] {
+            rawVocab = fallback
+        } else {
             throw NSError(domain: "QwenBPETokenizer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid vocab.json"])
         }
         self.vocab = rawVocab
-        var reverseVocab: [Int: String] = [:]
-        reverseVocab.reserveCapacity(rawVocab.count)
-        for (token, id) in rawVocab {
-            reverseVocab[id] = token
-        }
-        self.idToVocab = reverseVocab
 
-        let mergesText = try String(contentsOf: mergesURL, encoding: .utf8)
-        var ranks: [Pair: Int] = [:]
-        var rankIndex = 0
-        mergesText.enumerateLines { line, _ in
-            if line.isEmpty || line.hasPrefix("#") { return }
-            guard let space = line.firstIndex(of: " ") else { return }
-            let first = String(line[..<space])
-            let second = String(line[line.index(after: space)...])
-            if !first.isEmpty && !second.isEmpty {
-                ranks[Pair(first: first, second: second)] = rankIndex
-                rankIndex += 1
+        var maxDenseID = -1
+        for (_, id) in rawVocab where id >= 0 && id < 2_000_000 {
+            if id > maxDenseID { maxDenseID = id }
+        }
+        var dense = [String?](repeating: nil, count: maxDenseID >= 0 ? (maxDenseID + 1) : 0)
+        var overflow: [Int: String] = [:]
+        for (token, id) in rawVocab {
+            if id >= 0 && id < dense.count {
+                dense[id] = token
+            } else {
+                overflow[id] = token
             }
         }
+        self.idToVocabDense = dense
+        self.idToVocabOverflow = overflow
+
+        let mergesData = try Data(contentsOf: mergesURL)
+        var extraIDs: [String: UInt32] = [:]
+        var nextExtraID = Self.extraSymbolBase
+        @inline(__always)
+        func internSymbolID(_ token: String) -> UInt32 {
+            if let id = rawVocab[token], id >= 0 && id < Int(Self.extraSymbolBase) {
+                return UInt32(id)
+            }
+            if let existing = extraIDs[token] {
+                return existing
+            }
+            let assigned = nextExtraID
+            extraIDs[token] = assigned
+            nextExtraID &+= 1
+            return assigned
+        }
+
+        let estimatedLines = Self.countNewlines(in: mergesData) + 1
+        var ranks: [UInt64: Int] = [:]
+        ranks.reserveCapacity(estimatedLines)
+        var rankIndex = 0
+        mergesData.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            let count = raw.count
+            var pos = 0
+            while pos < count {
+                let lineStart = pos
+                var lineEnd = pos
+                while lineEnd < count && base[lineEnd] != 0x0A && base[lineEnd] != 0x0D {
+                    lineEnd += 1
+                }
+                pos = lineEnd
+                if pos < count && base[pos] == 0x0D { pos += 1 }
+                if pos < count && base[pos] == 0x0A { pos += 1 }
+
+                let lineLen = lineEnd - lineStart
+                if lineLen == 0 || base[lineStart] == 0x23 { continue } // empty or '#'
+                var spacePos = lineStart
+                while spacePos < lineEnd && base[spacePos] != 0x20 {
+                    spacePos += 1
+                }
+                if spacePos <= lineStart || spacePos + 1 >= lineEnd { continue }
+                let first = String(decoding: UnsafeBufferPointer(start: base.advanced(by: lineStart), count: spacePos - lineStart), as: UTF8.self)
+                let second = String(decoding: UnsafeBufferPointer(start: base.advanced(by: spacePos + 1), count: lineEnd - (spacePos + 1)), as: UTF8.self)
+                if !first.isEmpty && !second.isEmpty {
+                    let key = Self.packPair(internSymbolID(first), internSymbolID(second))
+                    ranks[key] = rankIndex
+                    rankIndex += 1
+                }
+            }
+        }
+        self.extraSymbolIDs = extraIDs
         self.mergeRanks = ranks
 
         var byContent: [String: AddedToken] = [:]
@@ -90,7 +150,29 @@ final class QwenBPETokenizer {
         let (b2u, u2b) = Self.buildByteTables()
         self.byteToUnicode = b2u
         self.unicodeToByte = u2b
+        self.byteToSymbolID = b2u.map { sym in
+            if let id = rawVocab[sym], id >= 0 && id < Int(Self.extraSymbolBase) {
+                return UInt32(id)
+            }
+            return extraIDs[sym] ?? Self.unknownSymbolID
+        }
         self.preTokenizerRegex = try NSRegularExpression(pattern: Self.qwen2Pattern, options: [])
+    }
+
+    @inline(__always)
+    private func lookupSymbolID(_ symbol: String) -> UInt32 {
+        if let id = vocab[symbol], id >= 0 && id < Int(Self.extraSymbolBase) {
+            return UInt32(id)
+        }
+        return extraSymbolIDs[symbol] ?? Self.unknownSymbolID
+    }
+
+    @inline(__always)
+    private func vocabString(for id: Int) -> String? {
+        if id >= 0 && id < idToVocabDense.count {
+            return idToVocabDense[id]
+        }
+        return idToVocabOverflow[id]
     }
 
     func encodePrompt(
@@ -184,7 +266,7 @@ final class QwenBPETokenizer {
                 }
                 continue
             }
-            guard let symbol = idToVocab[id] else { continue }
+            guard let symbol = vocabString(for: id) else { continue }
             for scalar in symbol.unicodeScalars {
                 if let byte = unicodeToByte[scalar] {
                     byteBuffer.append(byte)
@@ -207,12 +289,17 @@ final class QwenBPETokenizer {
         var result: [Int] = []
         for match in matches where match.range.length > 0 {
             let piece = nsString.substring(with: match.range)
+            let utf8Count = piece.utf8.count
             var symbols: [String] = []
-            symbols.reserveCapacity(piece.utf8.count)
+            var symbolIDs: [UInt32] = []
+            symbols.reserveCapacity(utf8Count)
+            symbolIDs.reserveCapacity(utf8Count)
             for byte in piece.utf8 {
-                symbols.append(byteToUnicode[Int(byte)])
+                let idx = Int(byte)
+                symbols.append(byteToUnicode[idx])
+                symbolIDs.append(byteToSymbolID[idx])
             }
-            for merged in applyBPE(symbols) {
+            for merged in applyBPE(symbols, ids: symbolIDs) {
                 if let id = vocab[merged] {
                     result.append(id)
                 }
@@ -221,35 +308,243 @@ final class QwenBPETokenizer {
         return result
     }
 
-    private func applyBPE(_ initial: [String]) -> [String] {
+    private func applyBPE(_ initial: [String], ids initialIDs: [UInt32]) -> [String] {
         guard initial.count > 1 else { return initial }
         var word = initial
+        var wordIDs = initialIDs
+        var nextWord: [String] = []
+        var nextIDs: [UInt32] = []
+        nextWord.reserveCapacity(word.count)
+        nextIDs.reserveCapacity(word.count)
         while word.count > 1 {
             var bestRank = Int.max
-            var bestPair: Pair?
-            for i in 0..<(word.count - 1) {
-                let candidate = Pair(first: word[i], second: word[i + 1])
-                if let rank = mergeRanks[candidate], rank < bestRank {
+            var bestFirstID: UInt32 = Self.unknownSymbolID
+            var bestSecondID: UInt32 = Self.unknownSymbolID
+            var bestAt = -1
+            let limit = wordIDs.count - 1
+            for i in 0..<limit {
+                let firstID = wordIDs[i]
+                let secondID = wordIDs[i + 1]
+                if firstID == Self.unknownSymbolID || secondID == Self.unknownSymbolID { continue }
+                let key = Self.packPair(firstID, secondID)
+                if let rank = mergeRanks[key], rank < bestRank {
                     bestRank = rank
-                    bestPair = candidate
+                    bestFirstID = firstID
+                    bestSecondID = secondID
+                    bestAt = i
                 }
             }
-            guard let pair = bestPair else { break }
-            var nextWord: [String] = []
-            nextWord.reserveCapacity(word.count)
+            guard bestAt >= 0 else { break }
+            let mergedString = word[bestAt] + word[bestAt + 1]
+            let mergedID = lookupSymbolID(mergedString)
+
+            nextWord.removeAll(keepingCapacity: true)
+            nextIDs.removeAll(keepingCapacity: true)
             var index = 0
             while index < word.count {
-                if index < word.count - 1 && word[index] == pair.first && word[index + 1] == pair.second {
-                    nextWord.append(pair.first + pair.second)
+                if index < word.count - 1 && wordIDs[index] == bestFirstID && wordIDs[index + 1] == bestSecondID {
+                    nextWord.append(mergedString)
+                    nextIDs.append(mergedID)
                     index += 2
                 } else {
                     nextWord.append(word[index])
+                    nextIDs.append(wordIDs[index])
                     index += 1
                 }
             }
-            word = nextWord
+            swap(&word, &nextWord)
+            swap(&wordIDs, &nextIDs)
         }
         return word
+    }
+
+    private static func countNewlines(in data: Data) -> Int {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            let n = raw.count
+            var c = 0
+            for i in 0..<n where base[i] == 0x0A { c += 1 }
+            return c
+        }
+    }
+
+    /// Fast RFC-8259 UTF-8 parser for flat `[String: Int]` vocab.json maps,
+    /// avoiding `JSONSerialization` NSDictionary/NSString bridging overhead.
+    /// Returns `nil` on any unexpected syntax so callers fall back to `JSONSerialization`.
+    private static func parseFlatStringIntJSON(_ data: Data) -> [String: Int]? {
+        data.withUnsafeBytes { raw -> [String: Int]? in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            let count = raw.count
+            var pos = 0
+
+            @inline(__always)
+            func skipWS() {
+                while pos < count {
+                    let b = base[pos]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D {
+                        pos += 1
+                    } else {
+                        break
+                    }
+                }
+            }
+
+            @inline(__always)
+            func hexNibble(_ b: UInt8) -> UInt32? {
+                if b >= 0x30 && b <= 0x39 { return UInt32(b - 0x30) }
+                if b >= 0x41 && b <= 0x46 { return UInt32(b - 0x37) }
+                if b >= 0x61 && b <= 0x66 { return UInt32(b - 0x57) }
+                return nil
+            }
+
+            func parseHex4() -> UInt32? {
+                guard pos + 4 <= count,
+                      let h0 = hexNibble(base[pos]),
+                      let h1 = hexNibble(base[pos + 1]),
+                      let h2 = hexNibble(base[pos + 2]),
+                      let h3 = hexNibble(base[pos + 3]) else { return nil }
+                pos += 4
+                return (h0 << 12) | (h1 << 8) | (h2 << 4) | h3
+            }
+
+            var escapeBuf: [UInt8] = []
+            escapeBuf.reserveCapacity(64)
+
+            func parseString() -> String? {
+                guard pos < count && base[pos] == 0x22 else { return nil } // '"'
+                pos += 1
+                let start = pos
+                var hasEscape = false
+                while pos < count {
+                    let b = base[pos]
+                    if b == 0x22 {
+                        let end = pos
+                        pos += 1
+                        if !hasEscape {
+                            return String(decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: end - start), as: UTF8.self)
+                        }
+                        return String(decoding: escapeBuf, as: UTF8.self)
+                    } else if b == 0x5C { // '\'
+                        if !hasEscape {
+                            hasEscape = true
+                            escapeBuf.removeAll(keepingCapacity: true)
+                            if pos > start {
+                                escapeBuf.append(contentsOf: UnsafeBufferPointer(start: base.advanced(by: start), count: pos - start))
+                            }
+                        }
+                        pos += 1
+                        guard pos < count else { return nil }
+                        let esc = base[pos]
+                        pos += 1
+                        switch esc {
+                        case 0x22: escapeBuf.append(0x22)
+                        case 0x5C: escapeBuf.append(0x5C)
+                        case 0x2F: escapeBuf.append(0x2F)
+                        case 0x62: escapeBuf.append(0x08)
+                        case 0x66: escapeBuf.append(0x0C)
+                        case 0x6E: escapeBuf.append(0x0A)
+                        case 0x72: escapeBuf.append(0x0D)
+                        case 0x74: escapeBuf.append(0x09)
+                        case 0x75: // \uXXXX
+                            guard let u1 = parseHex4() else { return nil }
+                            let scalarVal: UInt32
+                            if u1 >= 0xD800 && u1 <= 0xDBFF {
+                                guard pos + 2 <= count && base[pos] == 0x5C && base[pos + 1] == 0x75 else { return nil }
+                                pos += 2
+                                guard let u2 = parseHex4(), u2 >= 0xDC00 && u2 <= 0xDFFF else { return nil }
+                                scalarVal = 0x10000 + (((u1 - 0xD800) << 10) | (u2 - 0xDC00))
+                            } else if u1 >= 0xDC00 && u1 <= 0xDFFF {
+                                return nil
+                            } else {
+                                scalarVal = u1
+                            }
+                            guard let scalar = UnicodeScalar(scalarVal) else { return nil }
+                            for byte in scalar.utf8 { escapeBuf.append(byte) }
+                        default:
+                            return nil
+                        }
+                    } else if b < 0x20 {
+                        return nil
+                    } else {
+                        if hasEscape { escapeBuf.append(b) }
+                        pos += 1
+                    }
+                }
+                return nil
+            }
+
+            func parseInt() -> Int? {
+                guard pos < count else { return nil }
+                var neg = false
+                if base[pos] == 0x2D { // '-'
+                    neg = true
+                    pos += 1
+                }
+                guard pos < count else { return nil }
+                let first = base[pos]
+                guard first >= 0x30 && first <= 0x39 else { return nil }
+                var val: Int64 = 0
+                while pos < count {
+                    let b = base[pos]
+                    if b >= 0x30 && b <= 0x39 {
+                        let digit = Int64(b - 0x30)
+                        let (mul, ov1) = val.multipliedReportingOverflow(by: 10)
+                        let (sum, ov2) = mul.addingReportingOverflow(digit)
+                        if ov1 || ov2 { return nil }
+                        val = sum
+                        pos += 1
+                    } else if b == 0x2E || b == 0x65 || b == 0x45 {
+                        return nil // float/exponent -> fall back
+                    } else {
+                        break
+                    }
+                }
+                if neg {
+                    guard val <= Int64(Int.max) else { return nil }
+                    return -Int(val)
+                }
+                guard val <= Int64(Int.max) else { return nil }
+                return Int(val)
+            }
+
+            skipWS()
+            guard pos < count && base[pos] == 0x7B else { return nil } // '{'
+            pos += 1
+            skipWS()
+
+            var result: [String: Int] = [:]
+            result.reserveCapacity(max(64, count / 16))
+            if pos < count && base[pos] == 0x7D { // empty {}
+                pos += 1
+                skipWS()
+                return pos == count ? result : nil
+            }
+
+            while pos < count {
+                skipWS()
+                guard let key = parseString() else { return nil }
+                skipWS()
+                guard pos < count && base[pos] == 0x3A else { return nil } // ':'
+                pos += 1
+                skipWS()
+                guard let value = parseInt() else { return nil }
+                result[key] = value
+                skipWS()
+                guard pos < count else { return nil }
+                let sep = base[pos]
+                if sep == 0x2C { // ','
+                    pos += 1
+                    continue
+                } else if sep == 0x7D { // '}'
+                    pos += 1
+                    skipWS()
+                    return pos == count ? result : nil
+                } else {
+                    return nil
+                }
+            }
+            return nil
+        }
     }
 
     private static func buildByteTables() -> ([String], [UnicodeScalar: UInt8]) {
