@@ -1217,7 +1217,8 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     continue
                 if self.capabilities.get("minutes_v2") and (summary.get("minutes_v2_requested") or summary.get("attempt",{}).get("trigger")=="automatic"):
                     from live.minutes_budget import status as cost_status
-                    cost = cost_status(db,m,self.provider_settings.current.model,segments)
+                    v2_segments = final_segments(self, db, m, include_disputed=True)
+                    cost = cost_status(db,m,self.provider_settings.current.model,v2_segments)
                     if cost["paused_reason"]:
                         self._end_attempt(db,m,"failed","budget_exhausted",{"category":"request","stage":"summarizing","code":"minutes_cost_paused","message":cost["paused_reason"]})
                         self._save(db,m)
@@ -1225,8 +1226,9 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     limit = self.capabilities.get("model_request_limit")
                     if isinstance(limit, int) and not isinstance(limit, bool):
                         from live.minutes_pipeline import batches, catalog
-                        min_calls = 2 * len(list(batches(catalog(segments)))) + 1
-                        if segments and min_calls > limit:
+                        catalogue = catalog(v2_segments)
+                        min_calls = 2 * len(list(batches(catalogue))) + 1
+                        if catalogue and min_calls > limit:
                             self._end_attempt(db, m, "failed", "budget_exhausted", {
                                 "category": "request",
                                 "stage": "summarizing",

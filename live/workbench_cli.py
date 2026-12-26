@@ -393,6 +393,8 @@ def _main():
     require_private_state_directory(selected_state_dir)
     args.state_dir = selected_state_dir.resolve()
     if not args.existing_speaker_cleanup:
+        if "VERA_MINUTES_V2" in os.environ and not os.environ["VERA_MINUTES_V2"].strip():
+            os.environ.pop("VERA_MINUTES_V2", None)
         load_dotenv(args.env_file, override=False)
     validate_finished_memory_ask_env(os.environ)
     os.environ["ZSJH_LIVE_MODEL_USAGE_DB"] = str(args.state_dir / "model-usage.sqlite3")

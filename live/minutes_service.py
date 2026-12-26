@@ -438,8 +438,6 @@ def carry_compatible(db, m, old_run, new_run, facts):
                 continue
             data["source_index"] = ids[0]
         if ev in ("choose_variant", "keep_variants"):
-            if old.get("variants", {}).get(field) != f.get("variants", {}).get(field):
-                continue
             choices = old.get("variants", {}).get(field) or []
             if ev == "choose_variant":
                 ci = data.get("variant_index")
@@ -447,6 +445,8 @@ def carry_compatible(db, m, old_run, new_run, facts):
                     g_old["fields"][field] = choices[ci]["value"]
             else:
                 g_old["fields"].pop(field, None)
+            if old.get("variants", {}).get(field) != f.get("variants", {}).get(field):
+                continue
         elif ev == "confirm" and field != "speaker" and "prior_grounded_value" not in data:
             if field in ("text", "status"):
                 data["prior_grounded_value"] = g_old.get(field)

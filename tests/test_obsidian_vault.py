@@ -78,7 +78,8 @@ class VaultFileTests(unittest.TestCase):
         self.assertEqual(text(readable), readable)
 
         hazards = (
-            ("<img src=x onerror=1>", "&lt;img", "<img"),
+            ("<img src=x onerror=1>", "&#60;img", "<img"),
+            ("延迟 < 50ms 且覆盖率 > 80%", "&#60; 50ms 且覆盖率 &#62; 80%", "&lt;"),
             ("关联 [[内部页]] 与 ![[嵌入图]]", "&#91;&#91;内部页&#93;&#93;", "[[内部页]]"),
             ("- [ ] 伪造待办 ^blk", "&#45; &#91; &#93; 伪造待办 &#94;blk", "- [ ]"),
             ("#标签注入", "&#35;标签注入", "#标签"),
@@ -1140,3 +1141,54 @@ class SyntheticVaultServiceTests(unittest.TestCase):
         self.assertTrue(path2.startswith("AudioB/"))
         self.assertTrue((self.vault / path1).is_file())
         self.assertTrue((self.vault / path2).is_file())
+
+    def test_preview_and_publish_expose_edited_and_source_revision_after_manual_edit(self):
+        self.configure(enabled=True, outputs=["minutes"], ack_local_visibility=True)
+        url = "/live/v2/meetings/" + self.mid + "/exports"
+        base = {"vault_id": self.vid, "kinds": ["minutes"]}
+
+        p1 = self.client.post(url, json={**base, "mode": "preview"})
+        self.assertEqual(p1.status_code, 200, p1.json)
+        self.assertEqual(p1.json["items"][0]["state"], "preview")
+        self.assertIs(p1.json["items"][0]["edited"], False)
+        self.assertEqual(p1.json["items"][0]["source_revision"], self.rev)
+
+        w1 = self.client.post(
+            url, json={**base, "mode": "publish", "receipt": p1.json["receipt"]}
+        )
+        self.assertEqual(w1.status_code, 200, w1.json)
+        item1 = w1.json["items"][0]
+        self.assertEqual(item1["state"], "written")
+        self.assertIs(item1["edited"], False)
+        self.assertEqual(item1["source_revision"], self.rev)
+
+        # User edits r1.md in Obsidian, then revises minutes in Vera -> preview & written MUST report edited=True and new source_revision.
+        note_path = self.vault / item1["path"]
+        original_edited = note_path.read_text() + "\n用户库内手写备注。\n"
+        note_path.write_text(original_edited)
+        self.fact["text"] = "试点须双人现场复现，限甲区。"
+        self.rev += 1
+
+        p2 = self.client.post(url, json={**base, "mode": "preview"})
+        self.assertEqual(p2.status_code, 200, p2.json)
+        p2_item = p2.json["items"][0]
+        self.assertEqual(p2_item["state"], "preview")
+        self.assertIs(p2_item["edited"], True)
+        self.assertEqual(p2_item["source_revision"], self.rev)
+
+        w2 = self.client.post(
+            url, json={**base, "mode": "publish", "receipt": p2.json["receipt"]}
+        )
+        self.assertEqual(w2.status_code, 200, w2.json)
+        w2_item = w2.json["items"][0]
+        self.assertEqual(w2_item["state"], "written")
+        self.assertIs(w2_item["edited"], True)
+        self.assertEqual(w2_item["source_revision"], self.rev)
+        self.assertEqual(note_path.read_text(), original_edited)
+
+        # Re-previewing without further changes returns unchanged with source_revision preserved.
+        p3 = self.client.post(url, json={**base, "mode": "preview"})
+        self.assertEqual(p3.status_code, 200, p3.json)
+        self.assertEqual(p3.json["items"][0]["state"], "unchanged")
+        self.assertIs(p3.json["items"][0]["edited"], False)
+        self.assertEqual(p3.json["items"][0]["source_revision"], self.rev)

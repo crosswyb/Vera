@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -30,22 +31,41 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
             self.assertTrue(resolve_minutes_v2_enabled({"VERA_MINUTES_V2": on}, testing=True))
 
         # --existing-speaker-cleanup must isolate minutes_v2=False even if VERA_MINUTES_V2=1.
-        tmp_ws = Path("/private/tmp") / ("vera-speaker-app-qa-" + __import__("uuid").uuid4().hex[:12])
-        tmp_ws.mkdir(mode=0o700)
-        self.addCleanup(lambda: __import__("shutil").rmtree(tmp_ws, ignore_errors=True))
-        st_dir = tmp_ws / "state"
-        out_dir = tmp_ws / "meetings"
-        st_dir.mkdir(mode=0o700)
-        out_dir.mkdir(mode=0o700)
-        marker = tmp_ws / ".vera-speaker-qa-v1"
-        marker.write_bytes(b"a" * 40 + b"\n")
-        marker.chmod(0o600)
-        db_file = st_dir / "workbench.sqlite3"
-        db_file.write_bytes(b"")
-        db_file.chmod(0o600)
-        args = SimpleNamespace(state_dir=st_dir, output_root=out_dir)
-        cleanup_cfg = _existing_speaker_cleanup_config(args, db_file)
-        self.assertIs(cleanup_cfg["WORKBENCH_CAPABILITIES"]["minutes_v2"], False)
+        if sys.platform == "darwin":
+            tmp_ws = Path("/private/tmp") / (
+                "vera-speaker-app-qa-" + __import__("uuid").uuid4().hex[:12]
+            )
+            tmp_ws.mkdir(mode=0o700)
+            self.addCleanup(
+                lambda: __import__("shutil").rmtree(tmp_ws, ignore_errors=True)
+            )
+            st_dir = tmp_ws / "state"
+            out_dir = tmp_ws / "meetings"
+            st_dir.mkdir(mode=0o700)
+            out_dir.mkdir(mode=0o700)
+            marker = tmp_ws / ".vera-speaker-qa-v1"
+            marker.write_bytes(b"a" * 40 + b"\n")
+            marker.chmod(0o600)
+            db_file = st_dir / "workbench.sqlite3"
+            db_file.write_bytes(b"")
+            db_file.chmod(0o600)
+            args = SimpleNamespace(state_dir=st_dir, output_root=out_dir)
+            cleanup_cfg = _existing_speaker_cleanup_config(args, db_file)
+            self.assertIs(cleanup_cfg["WORKBENCH_CAPABILITIES"]["minutes_v2"], False)
+            with patch.dict(os.environ, {"VERA_MINUTES_V2": "1"}, clear=False):
+                cleanup_app = create_app(
+                    db_file,
+                    {
+                        "WORKBENCH_ROOT": out_dir,
+                        **_minutes_authority_config(db_file),
+                        **cleanup_cfg,
+                    },
+                )
+                cleanup_wb = cleanup_app.extensions["workbench"]
+                self.addCleanup(cleanup_wb.store.close)
+                self.assertFalse(cleanup_wb.capabilities["minutes_v2"])
+                self.assertFalse(hasattr(cleanup_wb, "obsidian"))
+                self.assertFalse((tmp_ws / "state-minutes-restore-authority").exists())
 
     def test_non_testing_default_on_v2_zero_readonly_fallback_call_limit_and_v1_continuity(self):
         tmp = tempfile.TemporaryDirectory()
@@ -253,6 +273,36 @@ class CandidateGateAndIsolation1226Tests(unittest.TestCase):
             self.assertEqual(lim_page["state"], "failed")
             self.assertEqual(
                 lim_page["generation_issue"]["code"],
+                "minutes_call_limit_insufficient",
+            )
+
+            # 5. Disputed segments must be counted in V2 finite call-limit pre-check too.
+            mid_disp = wb_lim.create(
+                owner, NewMeeting(title="含争议段长会议额度拦截", data_scope="synthetic")
+            )["id"]
+            wb_lim.utterance(
+                owner, mid_disp, Utterance(text="正常首段用于锚定。", segment_id="ok-1")
+            )
+            for idx in range(1, 40):
+                wb_lim.utterance(
+                    owner,
+                    mid_disp,
+                    Utterance(text=f"争议第{idx}段：{chunk}", segment_id=f"dp-{idx}"),
+                )
+            with wb_lim.store.transaction() as db:
+                for idx in range(1, 40):
+                    key = f"{mid_disp}:manual:{owner['id']}:dp-{idx}"
+                    seg = wb_lim.store._get(db, "wb_segment", key)
+                    seg["transcript_disputed"] = True
+                    wb_lim.store._put(db, "wb_segment", key, seg)
+            wb_lim.control(owner, mid_disp, "end")
+            self.assertIsNone(wb_lim.summary_work(agent))
+            disp_page = c_lim.get(
+                f"/live/v2/meetings/{mid_disp}/minutes?section=focus", headers=h
+            ).json
+            self.assertEqual(disp_page["state"], "failed")
+            self.assertEqual(
+                disp_page["generation_issue"]["code"],
                 "minutes_call_limit_insufficient",
             )
 
@@ -817,7 +867,7 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertEqual(item3["field_revisions"]["status"]["original_value"], "assigned")
         self.assertEqual(item3["field_revisions"]["text"]["original_value"], "提交巡检方案")
 
-        # 4. Undo all three confirm edits -> symmetric restoration back to grounded baseline.
+        # 3b. Verify undo on run 3 (where choose_variant was carried) restores grounded "周五".
         confirm_events = [
             e["id"]
             for e in item3["revisions"]
@@ -845,6 +895,78 @@ class MinutesObsidianSpecs1226Tests(unittest.TestCase):
         self.assertEqual(item4["status"], "assigned")
         self.assertEqual(item4["text"], "提交巡检方案")
         self.assertNotIn("含会后修订", item4.get("display_text", ""))
+
+        # 5. Re-confirm due="下周一" (after prior choose_variant="周五"), then regenerate where the model resolves/drops
+        # 'due' variants -> carry_compatible MUST update g_old BEFORE skipping variant carry so prior_grounded_value="周五" (not None!).
+        reconfirm = self.client.post(
+            f"/live/v2/meetings/{mid}/minutes/events",
+            headers=self.h,
+            json={
+                "key": "rev-due-before-variant-drop",
+                "action": "confirm",
+                "expected_revision": p4["revision"],
+                "fact_id": fid,
+                "field": "due",
+                "value": "下周一",
+            },
+        )
+        self.assertEqual(reconfirm.status_code, 200, reconfirm.json)
+
+        def run_generation_resolved_variants():
+            w = self.wb.summary_work(self.agent)
+            self.assertIsNotNone(w)
+
+            def model_single_due(system, data, contract, validate, **kw):
+                q1 = {"span": 1, "quote": "提交巡检方案，初步定在周三。"}
+                if contract is ScanPage:
+                    return validate(
+                        contract.model_validate(
+                            {
+                                "coverage": [1, 2],
+                                "claims": [
+                                    {
+                                        "kind": "action",
+                                        "text": "提交巡检方案",
+                                        "state": "assigned",
+                                        "topic": "巡检",
+                                        "refs": [q1],
+                                        "fields": [
+                                            {"field": "deliverable", "value": "提交巡检方案", "refs": [q1]},
+                                            {"field": "due", "value": "周三", "refs": [q1]},
+                                        ],
+                                    }
+                                ],
+                            }
+                        )
+                    )
+                return validate(
+                    contract.model_validate(
+                        {
+                            "verdicts": [
+                                {
+                                    "candidate": 1,
+                                    "disposition": "retain",
+                                    "supported_text": "提交巡检方案",
+                                    "supported_fields": ["deliverable", "due"],
+                                    "verified_state": "assigned",
+                                    "evidence": [q1],
+                                    "emphasis": True,
+                                }
+                            ]
+                        }
+                    )
+                )
+
+            self.wb.finish_summary(self.agent, w, generate(model_single_due, w))
+
+        self.wb.retry_summary(self.owner, mid, regenerate=True, v2=True)
+        run_generation_resolved_variants()
+        p5 = self.client.get(
+            f"/live/v2/meetings/{mid}/minutes?section=actions", headers=self.h
+        ).json
+        item5 = p5["items"][0]
+        self.assertEqual(item5["fields"]["due"], "下周一")
+        self.assertEqual(item5["field_revisions"]["due"]["original_value"], "周五")
 
     def test_issue_13_plain_then_checkbox_then_revision_task_anchor_lifecycle(self):
         mid = self.wb.create(

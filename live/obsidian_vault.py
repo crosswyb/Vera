@@ -1339,6 +1339,7 @@ class VaultService:
                     "path": latest["path"],
                     "rev": latest["rev"],
                     "edited": edited,
+                    "source_revision": latest.get("source_revision"),
                 }
             content, newanchors, links = render(
                 note,
@@ -1383,6 +1384,8 @@ class VaultService:
                     "content": content,
                     "rev": rev,
                     "bytes": len(data),
+                    "edited": edited,
+                    "source_revision": note["revision"],
                 }
             rec = pending or {
                 **tags(p),
@@ -1495,6 +1498,8 @@ class VaultService:
                 "id": r["id"],
                 "path": r["path"],
                 "rev": r["rev"],
+                "edited": edited,
+                "source_revision": r["source_revision"],
                 "local_only": True,
             }
 
@@ -1617,5 +1622,7 @@ class VaultService:
             "path": r["path"],
             "rev": r["rev"],
             "bytes": len(data),
+            "edited": edited,
+            "source_revision": r["source_revision"],
             "local_only": True,
         }
