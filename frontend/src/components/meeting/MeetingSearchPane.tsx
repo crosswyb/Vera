@@ -154,7 +154,6 @@ export const MeetingSearchPane = memo(function MeetingSearchPane({
 
       <div className="px-5 py-2.5 border-b border-[var(--line)] flex items-center justify-between gap-3 shrink-0">
         <GlassTabs
-          key={`search-filter-${effectiveTheme}`}
           aria-label="结果类型"
           size="sm"
           value={filter}
