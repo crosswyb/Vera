@@ -678,13 +678,30 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
   const { origin, region, pinnedIn, skip, onStale, cacheKey = document.documentElement.className, found } = options
   const originX = origin.left
   const originY = origin.top
-  const deferred: { element: Element; opacity: number }[] = []
   type RectLike = { left: number; top: number; right: number; bottom: number }
+  type PinLayer = { clip?: RectLike; bounds?: RectLike; paint: Array<() => void> }
+  const viewportPins: PinLayer = { clip: region, paint: [] }
+  const viewport =
+    found && typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0
+      ? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }
+      : undefined
   const hits = (rect: DOMRect, clip: RectLike | undefined) =>
     !clip || (clip.left < clip.right && clip.top < clip.bottom &&
       rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
   const isClippingOverflow = (value: string) =>
     value === 'hidden' || value === 'auto' || value === 'scroll' || value === 'clip' || value === 'overlay'
+  const establishesFixedContainingBlock = (style: CSSStyleDeclaration) => {
+    if (style.transform && style.transform !== 'none') return true
+    if (style.perspective && style.perspective !== 'none') return true
+    if (style.filter && style.filter !== 'none') return true
+    if (style.backdropFilter && style.backdropFilter !== 'none') return true
+    if (style.translate && style.translate !== 'none') return true
+    if (style.rotate && style.rotate !== 'none') return true
+    if (style.scale && style.scale !== 'none') return true
+    if (style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain)) return true
+    if (style.contentVisibility === 'auto') return true
+    return !!style.willChange && /\b(transform|perspective|filter|backdrop-filter|contain|translate|rotate|scale)\b/.test(style.willChange)
+  }
   // Off-screen wrappers can have positioned descendants inside the region.
   // Index Vera's positioning utilities and inline anchors once per snapshot,
   // keeping ordinary rows out of style inspection even when tracking pins.
@@ -729,17 +746,39 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     style = getComputedStyle(element),
     measured?: DOMRect,
     clip: RectLike | undefined = region,
+    scrollPins = viewportPins,
+    fixedPins = viewportPins,
   ) => {
     if (skip?.(element)) return
     if (style.display === 'none' || style.visibility === 'hidden') return
     const opacity = parentOpacity * (style.opacity === '' ? 1 : Number(style.opacity))
     if (opacity < 0.01) return
     if (!isDeferred && element !== root && (style.position === 'fixed' || style.position === 'sticky')) {
-      deferred.push({ element, opacity: parentOpacity })
+      // A viewport-fixed element can escape intervening overflow clips. A
+      // transformed containing block keeps its fixed descendants inside the
+      // clip in effect there, including when several wrappers intervene.
+      const layer = style.position === 'fixed' ? fixedPins : scrollPins
+      const rect = measured ?? element.getBoundingClientRect()
+      // Track pins in the real scrollport even when the current sample is
+      // narrower. A scroll may move them over the next piece of glass.
+      if (!hits(rect, layer.bounds)) return
       found?.pinned.push(element)
+      if (hits(rect, pinnedIn ?? region)) {
+        layer.paint.push(() => walk(element, parentOpacity, true, style, rect, layer.clip, layer, fixedPins))
+      }
       return
     }
     const drawChildren = (childClip: RectLike | undefined) => {
+      // Flush locally pinned content before restoring the actual canvas clip,
+      // preserving partially visible pins and rounded corners as well.
+      const localPins: PinLayer = childClip === clip ? scrollPins : {
+        clip: childClip,
+        bounds: region ? clipChildren(element, style, rect, scrollPins.bounds) : childClip,
+        paint: [],
+      }
+      const childFixed = element.childElementCount && localPins !== fixedPins && establishesFixedContainingBlock(style)
+        ? localPins
+        : fixedPins
       const inFlexOrGrid = /flex|grid/.test(style.display)
       const children: { node: ChildNode; childStyle: CSSStyleDeclaration | null; layer: number; z: number; rect?: DOMRect }[] = []
       for (const node of element.childNodes) {
@@ -751,11 +790,18 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         // Prune outside the sampled region before reading styles. The narrower
         // overflow clip may still contain descendants of an off-clip wrapper.
         const rect = node.getBoundingClientRect()
-        if (!isEmpty(rect) && !hits(rect, region ?? childClip) && !mayEscape(node)) continue
+        const empty = isEmpty(rect)
+        const outside = !empty && !hits(rect, region ?? childClip)
+        // A CSS-only sticky header in the viewport must still be tracked for
+        // later scrolls. Rows beyond the viewport keep the cheap bounds check.
+        if (outside && !(viewport && hits(rect, viewport)) && !mayEscape(node)) continue
+        // A clipped leaf explicitly positioned in normal flow cannot host
+        // escaping descendants. Keep visible wrappers for CSS-only pins.
+        if (!empty && !node.childElementCount && !hits(rect, childClip) && (node as HTMLElement).style?.position === 'relative') continue
         const childStyle = getComputedStyle(node)
         if (childStyle.display === 'none' || childStyle.visibility === 'hidden') continue
         if (childStyle.position !== 'fixed' && childStyle.position !== 'sticky' && childStyle.display !== 'contents') {
-          if (isEmpty(rect) || (!hits(rect, childClip) && !node.childElementCount)) continue
+          if (empty || (!hits(rect, childClip) && !node.childElementCount)) continue
         }
         const [layer, z] = layerOf(childStyle, inFlexOrGrid)
         children.push({ node, childStyle, layer, z, rect: childStyle.display === 'contents' ? undefined : rect })
@@ -764,11 +810,14 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       if (children.length > 1) children.sort((a, b) => a.layer - b.layer || a.z - b.z)
       const isVisible = (r: DOMRect) => hits(r, childClip)
       for (const { node, childStyle, rect } of children) {
-        if (childStyle) walk(node as Element, opacity, false, childStyle, rect, childClip)
+        if (childStyle) walk(node as Element, opacity, false, childStyle, rect, childClip, localPins, childFixed)
         else if (node.nodeType === Node.TEXT_NODE) {
           ctx.globalAlpha = opacity
           drawText(ctx, node as Text, style, originX, originY, lang, isVisible, range)
         }
+      }
+      if (localPins !== scrollPins) {
+        for (const paint of localPins.paint) paint()
       }
     }
     if (style.display === 'contents') {
@@ -894,13 +943,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     if (clips) ctx.restore()
   }
   walk(root, 1)
-  for (let i = 0; i < deferred.length; i++) {
-    if (pinnedIn) {
-      const rect = deferred[i].element.getBoundingClientRect()
-      if (!(rect.right > pinnedIn.left && rect.left < pinnedIn.right && rect.bottom > pinnedIn.top && rect.top < pinnedIn.bottom)) continue
-    }
-    walk(deferred[i].element, deferred[i].opacity, true)
-  }
+  for (const paint of viewportPins.paint) paint()
   ctx.globalAlpha = 1
 }
 
