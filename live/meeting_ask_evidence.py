@@ -645,7 +645,10 @@ class MeetingAskEvidence:
             ]
             token_dfs = self._probe_fts_token_df(db, ordered_probe)
             selective = [(cnt, tok) for tok, cnt in token_dfs if 0 < cnt <= _FTS_RARE_DF_CAP]
-            has_high_df = any(cnt > _FTS_RARE_DF_CAP for _, cnt in token_dfs) or len(ordered_probe) > _FTS_DF_PROBE_MAX_TOKENS
+            has_overflow = (
+                any(cnt > _FTS_RARE_DF_CAP for _, cnt in token_dfs)
+                or len(ordered_probe) > _FTS_DF_PROBE_MAX_TOKENS
+            )
 
             hits_by_mid = {}
             seen_keys = set()
@@ -662,13 +665,21 @@ class MeetingAskEvidence:
                 return new_keys
 
             # Phase 1A: DF-selective tokens (union stays tiny; skips 50k-row noise postings).
+            literal_tokens = set(_fts_needle_tokens((needles[0], (), (), ())) or ())
+            non_common_literal_tokens = {t for t in literal_tokens if t not in _COMMON_TERMS}
+            required_primary_tokens = non_common_literal_tokens or literal_tokens
+            primary_needles = (needles[0], (), needles[2], ())
+
             phase1_matched_meaningful = False
+            selective_truncated = False
             if selective:
                 selective.sort()
                 chosen_sel = []
                 budget = 0
                 for cnt, tok in selective:
                     if chosen_sel and budget + cnt > _FTS_SELECTIVE_DF_BUDGET:
+                        selective_truncated = True
+                        has_overflow = True
                         break
                     chosen_sel.append(tok)
                     budget += cnt
@@ -676,15 +687,28 @@ class MeetingAskEvidence:
                 new_keys = absorb(self._run_fts_query(db, sel_query, allowed_mids, _FTS_PHASE2_LIMIT))
                 if new_keys:
                     self._fetch_segments_batch(db, new_keys, segments_by_key, confirmed_nonempty)
-                    phase1_matched_meaningful = any(
-                        _match(segments_by_key[k]["text"], needles)[0] > 0
-                        for k in new_keys
-                        if k in segments_by_key
-                    )
+                    if required_primary_tokens:
+                        dropped_primary = selective_truncated and any(
+                            tok in required_primary_tokens for _, tok in selective[len(chosen_sel):]
+                        )
+                        if not dropped_primary and required_primary_tokens.intersection(chosen_sel):
+                            phase1_matched_meaningful = any(
+                                _match(segments_by_key[k]["text"], primary_needles)[0] > 0
+                                for k in new_keys
+                                if k in segments_by_key
+                            )
+                    else:
+                        prior_word_tokens = set(_fts_needle_tokens((needles[1], (), (), ())) or ())
+                        if not prior_word_tokens or prior_word_tokens.intersection(chosen_sel):
+                            phase1_matched_meaningful = any(
+                                _match(segments_by_key[k]["text"], needles)[0] > 0
+                                for k in new_keys
+                                if k in segments_by_key
+                            )
 
-            # Phase 1B + Phase 2 fallback when no selective hits produced a real match
-            # and high-DF tokens remain in the query.
-            if not phase1_matched_meaningful and has_high_df:
+            # Phase 1B + Phase 2 fallback when no selective hits produced a real primary match
+            # and high-DF or budget-truncated tokens remain in the query.
+            if not phase1_matched_meaningful and has_overflow:
                 phase1_conj = _fts_strict_conjunction(needles)
                 if phase1_conj is not None:
                     absorb(self._run_fts_query(db, phase1_conj, allowed_mids, _FTS_PHASE1_LIMIT))
@@ -692,7 +716,7 @@ class MeetingAskEvidence:
                     phase2 = " OR ".join(f'"{tok}"' for tok in tokens)
                     rows = self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=False)
                     added = absorb(rows)
-                    if not added and rows:
+                    if len(added) < min(32, len(rows)) and len(rows) == _FTS_PHASE2_LIMIT:
                         absorb(self._run_fts_query(db, phase2, allowed_mids, _FTS_PHASE2_LIMIT, filter_mid_in_sql=True))
 
             fetch_keys = list(seen_keys)

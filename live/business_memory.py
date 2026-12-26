@@ -65,7 +65,7 @@ _ENTRY = "wb_business_memory_entry"
 _MEETING_REF_SENTINEL = "\x00meeting"
 _MAX_VIEW_CACHE_ENTRIES = 4
 _MAX_HOTWORDS_CACHE_ENTRIES = 32
-_FULLWIDTH_ASCII_RE = re.compile(r"[\uff10-\uff19\uff21-\uff3a\uff41-\uff5a]")
+_NON_ASCII_NON_CJK_RE = re.compile(r"[^\x00-\x7f\u4e00-\u9fff]")
 # Non-content receipts for finished artifacts. These never grant access to original meetings.
 _ARTIFACT_SOURCE = "wb_memory_artifact_source"
 _ARTIFACT_REVOKED = "wb_memory_artifact_revoked"
@@ -525,6 +525,8 @@ class BusinessMemory:
         self._view_cache = {}
         self._hotwords_cache_lock = threading.Lock()
         self._hotwords_cache = {}
+        self._hotwords_conn_obs = {}
+        self._hotwords_ext_gen = 0
         with self.store.transaction() as db:
             existing_indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
             expected_indexes = {
@@ -672,6 +674,78 @@ class BusinessMemory:
                     )
                   );
                 END""")
+            # V2 additive epoch triggers (1 per DML event to keep SQLite trigger overhead O(1))
+            # close remaining cache invalidation blind spots: summary revisions, jobs, forgotten
+            # tombstones, non-ended meeting metadata, and segment mutations while any dirty entry
+            # may reference segments (deleted or has groups/meeting_id).
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_v2_ins
+                AFTER INSERT ON records WHEN
+                    NEW.kind IN (
+                        'wb_summary_memory_revision','wb_summary_revision','wb_summary_revision_export',
+                        'wb_business_memory_job','wb_business_memory_forgotten'
+                    )
+                    OR (NEW.kind='wb_meeting' AND coalesce(json_extract(NEW.data,'$.state'),'')<>'ended')
+                    OR (NEW.kind='wb_segment' AND EXISTS (
+                        SELECT 1 FROM wb_business_memory_seg_ref_dirty d
+                        LEFT JOIN records r ON r.kind='wb_business_memory_entry' AND r.id=d.record_id
+                        WHERE r.id IS NULL
+                           OR coalesce(json_array_length(r.data,'$.groups'),0)>0
+                           OR json_extract(r.data,'$.meeting_id') IS NOT NULL
+                        LIMIT 1
+                    ))
+                BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_v2_upd
+                AFTER UPDATE ON records WHEN
+                    OLD.kind IN (
+                        'wb_summary_memory_revision','wb_summary_revision','wb_summary_revision_export',
+                        'wb_business_memory_job','wb_business_memory_forgotten'
+                    )
+                    OR NEW.kind IN (
+                        'wb_summary_memory_revision','wb_summary_revision','wb_summary_revision_export',
+                        'wb_business_memory_job','wb_business_memory_forgotten'
+                    )
+                    OR (NEW.kind='wb_meeting'
+                        AND coalesce(json_extract(OLD.data,'$.state'),'')<>'ended'
+                        AND coalesce(json_extract(NEW.data,'$.state'),'')<>'ended'
+                        AND (
+                            json_extract(OLD.data,'$.state') IS NOT json_extract(NEW.data,'$.state')
+                            OR json_extract(OLD.data,'$.title') IS NOT json_extract(NEW.data,'$.title')
+                            OR json_extract(OLD.data,'$.mode') IS NOT json_extract(NEW.data,'$.mode')
+                            OR json_extract(OLD.data,'$.transcript_revision_epoch') IS NOT json_extract(NEW.data,'$.transcript_revision_epoch')
+                            OR json_extract(OLD.data,'$.permissions') IS NOT json_extract(NEW.data,'$.permissions')
+                            OR json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')
+                        ))
+                    OR (NEW.kind='wb_segment' AND EXISTS (
+                        SELECT 1 FROM wb_business_memory_seg_ref_dirty d
+                        LEFT JOIN records r ON r.kind='wb_business_memory_entry' AND r.id=d.record_id
+                        WHERE r.id IS NULL
+                           OR coalesce(json_array_length(r.data,'$.groups'),0)>0
+                           OR json_extract(r.data,'$.meeting_id') IS NOT NULL
+                        LIMIT 1
+                    ))
+                BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
+            db.execute("""CREATE TRIGGER IF NOT EXISTS trg_bm_epoch_v2_del
+                AFTER DELETE ON records WHEN
+                    OLD.kind IN (
+                        'wb_summary_memory_revision','wb_summary_revision','wb_summary_revision_export',
+                        'wb_business_memory_job','wb_business_memory_forgotten'
+                    )
+                    OR (OLD.kind='wb_meeting' AND coalesce(json_extract(OLD.data,'$.state'),'')<>'ended')
+                    OR (OLD.kind='wb_segment' AND EXISTS (
+                        SELECT 1 FROM wb_business_memory_seg_ref_dirty d
+                        LEFT JOIN records r ON r.kind='wb_business_memory_entry' AND r.id=d.record_id
+                        WHERE r.id IS NULL
+                           OR coalesce(json_array_length(r.data,'$.groups'),0)>0
+                           OR json_extract(r.data,'$.meeting_id') IS NOT NULL
+                        LIMIT 1
+                    ))
+                BEGIN
+                  UPDATE wb_business_memory_epoch SET token=lower(hex(randomblob(8))) WHERE id=1;
+                END""")
             self._fence_legacy_auto_sources(db)
             self._migrate_artifact_sources(db)
             self._migrate_seg_refs(db)
@@ -707,7 +781,7 @@ class BusinessMemory:
                     refs.add((gmid, sid))
         return refs
 
-    def _sync_seg_ref(self, db, project, entry_id, entry):
+    def _sync_seg_ref(self, db, project, entry_id, entry, *, record_id=None):
         db.execute("DELETE FROM wb_business_memory_seg_ref WHERE project=? AND entry_id=?", (project, entry_id))
         if entry is not None:
             refs = self._entry_seg_refs(entry)
@@ -716,32 +790,56 @@ class BusinessMemory:
                     "INSERT OR IGNORE INTO wb_business_memory_seg_ref VALUES (?,?,?,?)",
                     [(project, mid, sid, entry_id) for mid, sid in refs],
                 )
-        db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (_entry_key(project, entry_id),))
+        dirty_key = _entry_key(project, entry_id) if record_id is None else record_id
+        db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (dirty_key,))
 
     def _sync_dirty_seg_refs(self, db):
         dirty = db.execute("SELECT record_id FROM wb_business_memory_seg_ref_dirty").fetchall()
         if not dirty:
             return
         for (record_id,) in dirty:
-            if ":" not in record_id:
-                db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (record_id,))
-                continue
-            project, entry_id = record_id.split(":", 1)
             entry = self._read(db, _ENTRY, record_id)
-            self._sync_seg_ref(db, project, entry_id, entry)
+            if ":" in record_id:
+                project, entry_id = record_id.split(":", 1)
+                self._sync_seg_ref(db, project, entry_id, entry, record_id=record_id)
+            elif entry is not None:
+                project = entry.get("project_id") or ""
+                entry_id = entry.get("id") or record_id
+                if project:
+                    self._sync_seg_ref(db, project, entry_id, entry, record_id=record_id)
+                else:
+                    db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (record_id,))
+            else:
+                db.execute("DELETE FROM wb_business_memory_seg_ref WHERE entry_id=?", (record_id,))
+                db.execute("DELETE FROM wb_business_memory_seg_ref_dirty WHERE record_id=?", (record_id,))
 
-    def _migrate_seg_refs(self, db):
-        marker = "business_memory_seg_ref_v1"
-        if self._read(db, "wb_schema", marker):
-            self._sync_dirty_seg_refs(db)
-            return
+    @staticmethod
+    def _needs_seg_ref_rebuild(db):
+        if db.execute("SELECT 1 FROM wb_business_memory_seg_ref LIMIT 1").fetchone() is not None:
+            return False
+        return db.execute(
+            """SELECT 1 FROM records
+               WHERE kind='wb_business_memory_entry'
+                 AND coalesce(json_extract(data,'$.status'), 'active')='active'
+                 AND (
+                     json_array_length(data,'$.groups') > 0
+                     OR json_extract(data,'$.meeting_id') IS NOT NULL
+                 )
+               LIMIT 1"""
+        ).fetchone() is not None
+
+    def _rebuild_seg_refs(self, db):
         db.execute("DELETE FROM wb_business_memory_seg_ref")
         batch = []
         for row_id, raw in db.execute("SELECT id, data FROM records WHERE kind='wb_business_memory_entry'"):
-            if ":" not in row_id:
-                continue
-            project, entry_id = row_id.split(":", 1)
             entry = json.loads(raw)
+            if ":" in row_id:
+                project, entry_id = row_id.split(":", 1)
+            else:
+                project = entry.get("project_id") or ""
+                entry_id = entry.get("id") or row_id
+                if not project:
+                    continue
             for mid, sid in self._entry_seg_refs(entry):
                 batch.append((project, mid, sid, entry_id))
             if len(batch) >= 2000:
@@ -750,37 +848,62 @@ class BusinessMemory:
         if batch:
             db.executemany("INSERT OR IGNORE INTO wb_business_memory_seg_ref VALUES (?,?,?,?)", batch)
         db.execute("DELETE FROM wb_business_memory_seg_ref_dirty")
+
+    def _migrate_seg_refs(self, db):
+        marker = "business_memory_seg_ref_v1"
+        if self._read(db, "wb_schema", marker):
+            self._sync_dirty_seg_refs(db)
+            if self._needs_seg_ref_rebuild(db):
+                self._rebuild_seg_refs(db)
+            return
+        self._rebuild_seg_refs(db)
         self.store._put(db, "wb_schema", marker, {"complete": True})
 
     def _seg_ref_entry_ids(self, db, project, meeting_id, segment_ids=None):
         self._sync_dirty_seg_refs(db)
         if segment_ids is None:
-            return [r[0] for r in db.execute(
+            found = [r[0] for r in db.execute(
                 "SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=?",
                 (project, meeting_id),
             ).fetchall()]
+            if not found and self._needs_seg_ref_rebuild(db):
+                self._rebuild_seg_refs(db)
+                found = [r[0] for r in db.execute(
+                    "SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=?",
+                    (project, meeting_id),
+                ).fetchall()]
+            return found
         sids = list(dict.fromkeys(segment_ids))
         if not sids:
             return []
-        found, seen = [], set()
-        for offset in range(0, len(sids), 400):
-            chunk = sids[offset:offset + 400]
-            placeholders = ",".join("?" for _ in chunk)
-            for (eid,) in db.execute(
-                f"SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=? AND segment_id IN ({placeholders})",
-                [project, meeting_id, *chunk],
-            ).fetchall():
-                if eid not in seen:
-                    seen.add(eid)
-                    found.append(eid)
+
+        def _query():
+            res, seen = [], set()
+            for offset in range(0, len(sids), 400):
+                chunk = sids[offset:offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for (eid,) in db.execute(
+                    f"SELECT DISTINCT entry_id FROM wb_business_memory_seg_ref WHERE project=? AND meeting_id=? AND segment_id IN ({placeholders})",
+                    [project, meeting_id, *chunk],
+                ).fetchall():
+                    if eid not in seen:
+                        seen.add(eid)
+                        res.append(eid)
+            return res
+
+        found = _query()
+        if not found and self._needs_seg_ref_rebuild(db):
+            self._rebuild_seg_refs(db)
+            found = _query()
         return found
 
     @staticmethod
     def _read_entries(db, project, entry_ids):
         if not entry_ids:
             return []
-        keys = [_entry_key(project, eid) for eid in dict.fromkeys(entry_ids)]
-        by_key = {}
+        unique_ids = list(dict.fromkeys(entry_ids))
+        keys = [_entry_key(project, eid) for eid in unique_ids]
+        by_eid = {}
         for offset in range(0, len(keys), 400):
             chunk = keys[offset:offset + 400]
             placeholders = ",".join("?" for _ in chunk)
@@ -788,19 +911,39 @@ class BusinessMemory:
                 f"SELECT id, data FROM records WHERE kind='wb_business_memory_entry' AND id IN ({placeholders})",
                 chunk,
             ):
-                by_key[row_id] = json.loads(raw)
-        return [by_key[k] for k in keys if k in by_key]
+                by_eid[row_id.split(":", 1)[1]] = json.loads(raw)
+        missing = [eid for eid in unique_ids if eid not in by_eid]
+        if missing:
+            for offset in range(0, len(missing), 400):
+                chunk = missing[offset:offset + 400]
+                placeholders = ",".join("?" for _ in chunk)
+                for row_id, raw in db.execute(
+                    f"SELECT id, data FROM records WHERE kind='wb_business_memory_entry' "
+                    f"AND id IN ({placeholders}) AND json_extract(data,'$.project_id')=?",
+                    [*chunk, project],
+                ):
+                    by_eid[row_id] = json.loads(raw)
+        return [by_eid[eid] for eid in unique_ids if eid in by_eid]
 
     @staticmethod
     def _family_entries(db, project, family_digest, scope_digest):
         prefix = project + ":"
-        rows = db.execute(
-            """SELECT id, data FROM records
-               WHERE kind='wb_business_memory_entry'
-                 AND json_extract(data,'$.family_digest')=?
-                 AND json_extract(data,'$.scope_digest')=?""",
-            (family_digest, scope_digest),
-        ).fetchall()
+        if family_digest is None or scope_digest is None:
+            rows = db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_business_memory_entry'
+                     AND json_extract(data,'$.family_digest') IS ?
+                     AND json_extract(data,'$.scope_digest') IS ?""",
+                (family_digest, scope_digest),
+            ).fetchall()
+        else:
+            rows = db.execute(
+                """SELECT id, data FROM records
+                   WHERE kind='wb_business_memory_entry'
+                     AND json_extract(data,'$.family_digest')=?
+                     AND json_extract(data,'$.scope_digest')=?""",
+                (family_digest, scope_digest),
+            ).fetchall()
         return [json.loads(raw) for row_id, raw in rows if row_id.startswith(prefix)]
 
     @staticmethod
@@ -1619,6 +1762,9 @@ class BusinessMemory:
             self.store._put(db, _JOB, key, job)
 
     def recover(self, db):
+        self._sync_dirty_seg_refs(db)
+        if self._needs_seg_ref_rebuild(db):
+            self._rebuild_seg_refs(db)
         for key, data in db.execute(
             "SELECT id,data FROM records WHERE kind='wb_business_memory_job' AND json_extract(data,'$.status')='running'"
         ).fetchall():
@@ -3986,14 +4132,20 @@ class BusinessMemory:
         quality_view = self._quality_trial()
         today = _today()
         cache_key = (project, recipient_id, quality_view, today)
-        if expected_version is not None and self.store.write_version == expected_version:
-            raw_json = None
-            with self._view_cache_lock:
-                cached = self._view_cache.get(cache_key)
-                if cached is not None and cached[0] == expected_version:
-                    raw_json = cached[1]
-            if raw_json is not None:
-                return json.loads(raw_json)
+        cache_ver = None
+        if expected_version is not None:
+            bm_epoch = self._hotwords_epoch(db)
+            data_ver = db.execute("PRAGMA data_version").fetchone()[0]
+            art_avail = self._artifact_ask_available()
+            if self.store.write_version == expected_version:
+                cache_ver = (data_ver, expected_version, bm_epoch, art_avail)
+                raw_json = None
+                with self._view_cache_lock:
+                    cached = self._view_cache.get(cache_key)
+                    if cached is not None and cached[0] == cache_ver:
+                        raw_json = cached[1]
+                if raw_json is not None:
+                    return json.loads(raw_json)
         config = self._config(db, project)
         prefix, upper = project + ":", project + ";"
         memo = self._new_memo()
@@ -4143,21 +4295,32 @@ class BusinessMemory:
                    "scanning_history": bool(config.get("learn_completed") and config.get("scan_after") is not None),
                    "recipient_match": bool(recipient_id and config["recipient_id"] == recipient_id),
                    "entries": entries, "sources": sources}
-        if expected_version is not None and expected_version == self.store.write_version:
+        if (cache_ver is not None
+                and self.store.write_version == cache_ver[1]
+                and self._artifact_ask_available() == cache_ver[3]
+                and self._quality_trial() == quality_view
+                and _today() == today):
             raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             with self._view_cache_lock:
-                for stale_k in [k for k, v in self._view_cache.items() if v[0] != expected_version]:
-                    self._view_cache.pop(stale_k, None)
-                self._view_cache.pop(cache_key, None)
-                while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:
-                    self._view_cache.pop(next(iter(self._view_cache)))
-                self._view_cache[cache_key] = (expected_version, raw_json)
+                if (self.store.write_version == cache_ver[1]
+                        and self._artifact_ask_available() == cache_ver[3]
+                        and not any(
+                            (v[0][1], v[0][0]) > (cache_ver[1], cache_ver[0])
+                            for v in self._view_cache.values()
+                        )):
+                    for stale_k in [k for k, v in self._view_cache.items() if v[0] != cache_ver]:
+                        self._view_cache.pop(stale_k, None)
+                    self._view_cache.pop(cache_key, None)
+                    while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:
+                        self._view_cache.pop(next(iter(self._view_cache)))
+                    self._view_cache[cache_key] = (cache_ver, raw_json)
         return payload
 
     def settings(self, principal, recipient_id):
-        expected_version = self.store.write_version
         with self.store.read_transaction() as db:
-            return self._view(db, self._owner(db, principal), recipient_id, expected_version=expected_version)
+            expected_version = self.store.write_version
+            project = self._owner(db, principal)
+            return self._view(db, project, recipient_id, expected_version=expected_version)
 
     @staticmethod
     def _artifact_claim(entry):
@@ -4222,10 +4385,10 @@ class BusinessMemory:
         quality_view = self._quality_trial()
         prefix, upper = project + ":", project + ";"
         raw_sql = "SELECT data FROM records WHERE kind='wb_business_memory_entry' AND id>=? AND id<?"
-        scan_sql = """SELECT json_extract(data,
-            '$.subject','$.key','$.aliases','$.status','$.meeting_id',
-            '$.effective_on','$.superseded_on','$.origin','$.quality_only',
-            '$.family_digest','$.scope_digest'),
+        scan_sql = """SELECT json_extract(data, '$.subject', '$.key', '$.aliases'),
+            json_extract(data,
+                '$.status','$.meeting_id','$.effective_on','$.superseded_on',
+                '$.origin','$.quality_only','$.family_digest','$.scope_digest'),
             CASE WHEN json_array_length(data,'$.groups')>1
                       OR coalesce(json_extract(data,'$.groups[0].aliases'),'[]')!=coalesce(json_extract(data,'$.aliases'),'[]')
                  THEN data END
@@ -4233,11 +4396,13 @@ class BusinessMemory:
         cjk_terms = tuple(t for t in query_terms if not t.isascii())
         ascii_terms = tuple(t for t in query_terms if t.isascii())
         topical_families = set()
-        for meta_json, extra_raw in db.execute(scan_sql, (prefix, upper)):
+        for search_json, rest_json, extra_raw in db.execute(scan_sql, (prefix, upper)):
             if extra_raw is None:
-                # Fast precheck on tiny (~180-char) metadata JSON before json.loads
-                # Only subject/key/aliases sit before the digests; digests are pure hex.
-                head = meta_json[:-132] if len(meta_json) > 132 else meta_json
+                # Fast precheck on projected [subject, key, aliases] JSON before json.loads.
+                # Any backslash escape or non-ASCII non-basic-CJK char (fullwidth dot `．`,
+                # `℃`, `Ⅱ`, fullwidth ASCII, compatibility forms) bypasses straight to
+                # json.loads + NFKC folded() matching for zero false negatives.
+                head = search_json or ""
                 hit = False
                 for term in cjk_terms:
                     if term in head:
@@ -4249,11 +4414,12 @@ class BusinessMemory:
                         if term in lowered:
                             hit = True
                             break
-                    if not hit and _FULLWIDTH_ASCII_RE.search(head):
-                        hit = True
-                if not hit and "\\u" not in head:
+                if not hit and ("\\" in head or _NON_ASCII_NON_CJK_RE.search(head)):
+                    hit = True
+                if not hit:
                     continue
-            subj, key, aliases, status, mid, eff_on, sup_on, origin, q_only, fam_d, scope_d = json.loads(meta_json)
+            subj, key, aliases = json.loads(search_json)
+            status, mid, eff_on, sup_on, origin, q_only, fam_d, scope_d = json.loads(rest_json)
             if (status != "active" or mid is not None
                     or eff_on > today
                     or sup_on and sup_on <= today):
@@ -4265,10 +4431,10 @@ class BusinessMemory:
                 continue
             if extra_raw is not None:
                 entry = json.loads(extra_raw)
-                coarse_terms = " ".join([subj, key, *(aliases or ()),
+                coarse_terms = " ".join([subj or "", key or "", *(aliases or ()),
                                         *(alias for group in entry["groups"] for alias in group.get("aliases", ()))])
             else:
-                coarse_terms = " ".join([subj, key, *(aliases or ())])
+                coarse_terms = " ".join([subj or "", key or "", *(aliases or ())])
             if query_terms.intersection(_recall_query_terms(folded(coarse_terms))):
                 topical_families.add(pair)
         if not topical_families:
