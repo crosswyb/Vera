@@ -5587,13 +5587,17 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 409,
                 code="claim_audit_permission_revoked",
             )
-            segments = final_segments(self, db, m, include_disputed=False)
             require(
                 m["state"] == "ended"
                 and audit.get("state") == "running"
                 and audit.get("lease_id") == work["lease_id"]
-                and audit.get("target") == work["fingerprint"]
-                and transcript_fingerprint(segments) == work["fingerprint"],
+                and audit.get("target") == work["fingerprint"],
+                "风险审校上下文已变化，已停止后续请求",
+                409,
+            )
+            fp, _ = self._cached_transcript_basis(db, m, include_v2_digest=False)
+            require(
+                fp == work["fingerprint"],
                 "风险审校上下文已变化，已停止后续请求",
                 409,
             )

@@ -94,31 +94,48 @@ class DetectionRecovery:
     def _detection_tasks(self, db, mid):
         return self._items(db, 'wb_detection_task', mid)
 
-    def _dismissal_context(self, db, mid, segments, dismissed):
+    def _dismissal_context(self, db, mid, segments, dismissed, *, prefetched_current=None):
         if not dismissed:
             return segments
-        current = {(s['id'], s['revision']): s for s in self._items(db, 'wb_segment', mid)
-            if s['type'] == 'transcript.final'}
-        segments = [s for s in segments if (s['id'], s['revision']) in current]
-        visible = {(segment['id'], segment['revision']) for segment in segments}
         pinned = set()
         for task in dismissed:
             pinned.update(proposal_refs(task.get('proposal')) or set())
             pinned.update(proposal_refs({'source_refs': task['source_refs']}) or set())
+        if prefetched_current is not None:
+            current = prefetched_current
+        else:
+            needed = [
+                *[{'segment_id': s['id']} for s in segments],
+                *[{'segment_id': sid} for sid, _ in pinned],
+            ]
+            current = self._fetch_segments_by_refs(db, mid, needed, final_only=True)
+        segments = [s for s in segments if (s['id'], s['revision']) in current]
+        visible = {(segment['id'], segment['revision']) for segment in segments}
         missing = pinned - visible
         # Matching may need an ignored proposal's clipped context. Supplement
         # only its unchanged revisions, without expanding the scan's new input.
         supplement = [{**current[key], 'is_new': False} for key in missing if key in current]
         return [*segments, *supplement]
 
-    def _scan_batch_scope(self, db, mid, family):
+    def _scan_batch_scope(self, db, mid, family, *, tasks=None, candidate_refs=None, prefetched_current=None):
         # Families split one batch's new input into task ranges. Only verified
         # earlier utterances can be context; unknown or later refs stay active.
-        tasks = [task for task in self._detection_tasks(db, mid) if task['family'] == family]
+        if tasks is None:
+            tasks = [task for task in self._detection_tasks(db, mid) if task['family'] == family]
         batch_refs = {(ref['segment_id'], ref['revision']) for task in tasks
             for ref in [*task['source_refs'], *task.get('original_source_refs', [])]}
-        current = {(segment['id'], segment['revision']): segment['event_seq']
-            for segment in self._items(db, 'wb_segment', mid) if segment['type'] == 'transcript.final'}
+        if prefetched_current is not None:
+            current = {key: seg['event_seq'] for key, seg in prefetched_current.items()}
+        elif candidate_refs is not None:
+            needed = [
+                *[{'segment_id': sid} for sid, _ in batch_refs],
+                *[{'segment_id': sid} for sid, _ in candidate_refs],
+            ]
+            fetched = self._fetch_segments_by_refs(db, mid, needed, final_only=True)
+            current = {key: seg['event_seq'] for key, seg in fetched.items()}
+        else:
+            current = {(segment['id'], segment['revision']): segment['event_seq']
+                for segment in self._items(db, 'wb_segment', mid) if segment['type'] == 'transcript.final'}
         batch_refs.intersection_update(current)
         first_event = min((current[key] for key in batch_refs), default=None)
         older_context = {key for key, event in current.items() if first_event is not None and event < first_event}
@@ -221,7 +238,8 @@ class DetectionRecovery:
         return True
 
     @staticmethod
-    def _dismissed_proposal_relation(proposal, task, questions, segments, scan_scope=None):
+    def _dismissed_proposal_relation(proposal, task, questions, segments, scan_scope=None,
+                                     *, _current=None, _new_refs=None, _question_ids=None):
         if not isinstance(proposal, dict):
             return None
         proposal = normalize_question_reference(proposal, questions)
@@ -256,7 +274,7 @@ class DetectionRecovery:
         public_intent = any(value.get('evidence_need') in ('public', 'mixed') for value in (proposal, original))
         if public_intent:
             fields.extend(('external_fact', 'public_query', 'original_target'))
-        question_ids = {question['id'] for question in questions}
+        question_ids = _question_ids if _question_ids is not None else {question['id'] for question in questions}
         for name in fields:
             previous = original.get(name)
             if name not in original and name in ('expected_version', 'scope_changed') and targeted:
@@ -288,10 +306,10 @@ class DetectionRecovery:
         question_id = proposal.get('question_id')
         if (proposal.get('kind') == original.get('kind') == 'cancel_candidate'
                 and question_id and question_id == original.get('question_id')
-                and any(q['id'] == question_id for q in questions)):
+                and question_id in question_ids):
             return 'same'
-        current = {(s['id'], s['revision']): s for s in segments}
-        new_refs = {key for key, segment in current.items()
+        current = _current if _current is not None else {(s['id'], s['revision']): s for s in segments}
+        new_refs = _new_refs if _new_refs is not None else {key for key, segment in current.items()
             if segment.get('is_new', scan_scope is None or key in scan_scope[0])}
         spans = grounding_spans(proposal, refs, new_refs, current)
         original_spans = grounding_spans(original, original_refs, dismissed_refs, current)
@@ -310,10 +328,15 @@ class DetectionRecovery:
         return 'fallback' if refs == original_refs and same_title else None
 
     @classmethod
-    def _matches_dismissed_task(cls, proposal, task, questions, segments, scan_scope=None):
-        return cls._dismissed_proposal_relation(proposal, task, questions, segments, scan_scope) in {'same', 'fallback'}
+    def _matches_dismissed_task(cls, proposal, task, questions, segments, scan_scope=None,
+                                *, _current=None, _new_refs=None, _question_ids=None):
+        return cls._dismissed_proposal_relation(
+            proposal, task, questions, segments, scan_scope,
+            _current=_current, _new_refs=_new_refs, _question_ids=_question_ids,
+        ) in {'same', 'fallback'}
 
-    def _supersede_dismissed_correction(self, db, meeting, work, task, dismissed, returned=(), scan_scope=None):
+    def _supersede_dismissed_correction(self, db, meeting, work, task, dismissed, returned=(), scan_scope=None,
+                                        *, _current=None, _new_refs=None, _question_ids=None):
         if task['kind'] != 'correction' or not dismissed:
             return False
         original = normalize_question_reference(task.get('proposal'), work['questions'])
@@ -330,15 +353,22 @@ class DetectionRecovery:
                     raise
                 continue
             proposals.append(candidate.model_dump())
-        current = {(segment['id'], segment['revision']): segment for segment in work['segments']}
-        new_refs = {key for key, segment in current.items()
+        current = _current if _current is not None else {(segment['id'], segment['revision']): segment for segment in work['segments']}
+        new_refs = _new_refs if _new_refs is not None else {key for key, segment in current.items()
             if segment.get('is_new', scan_scope is None or key in scan_scope[0])}
+        question_ids = _question_ids if _question_ids is not None else {q['id'] for q in work['questions']}
         previous = None
         for other in dismissed:
-            original_relation = self._dismissed_proposal_relation(original, other, work['questions'], work['segments'], scan_scope)
+            original_relation = self._dismissed_proposal_relation(
+                original, other, work['questions'], work['segments'], scan_scope,
+                _current=current, _new_refs=new_refs, _question_ids=question_ids,
+            )
             returned_relations = []
             for proposal in proposals:
-                relation = self._dismissed_proposal_relation(proposal, other, work['questions'], work['segments'], scan_scope)
+                relation = self._dismissed_proposal_relation(
+                    proposal, other, work['questions'], work['segments'], scan_scope,
+                    _current=current, _new_refs=new_refs, _question_ids=question_ids,
+                )
                 if original_relation == 'fallback' and relation is None:
                     refs = proposal_refs(proposal)
                     dismissed_refs = {(ref['segment_id'], ref['revision']) for ref in other['source_refs']}
@@ -574,17 +604,57 @@ class DetectionRecovery:
             if task:
                 # Read dismissals in this transaction: a sibling may be ignored
                 # after this recovery was claimed or while its model call ran.
-                dismissed = [other for other in self._detection_tasks(db, m['id'])
-                    if other['family'] == task['family'] and other['state'] == 'dismissed']
-                scan_scope = self._scan_batch_scope(db, m['id'], task['family']) if dismissed else None
-                dismissal_segments = self._dismissal_context(db, m['id'], work['segments'], dismissed)
-                dismissal_work = {**work, 'segments': dismissal_segments}
+                family_tasks = [other for other in self._detection_tasks(db, m['id'])
+                    if other['family'] == task['family']]
+                dismissed = [other for other in family_tasks if other['state'] == 'dismissed']
                 returned = [result.dismissal_proposal(action) for action in result.actions]
-                if self._supersede_dismissed_correction(db, m, dismissal_work, task, dismissed, returned, scan_scope):
+                if dismissed:
+                    needed_ids = {s['id'] for s in work['segments']}
+                    for other in family_tasks:
+                        for ref in (*other.get('source_refs', ()), *other.get('original_source_refs', ())):
+                            if isinstance(ref, dict) and ref.get('segment_id'):
+                                needed_ids.add(ref['segment_id'])
+                    for other in dismissed:
+                        for sid, _ in (proposal_refs(other.get('proposal')) or ()):
+                            needed_ids.add(sid)
+                    for sid, _ in (proposal_refs(task.get('proposal')) or ()):
+                        needed_ids.add(sid)
+                    for failure in (*task.get('known_failures', ()), *result.failures):
+                        for sid, _ in (proposal_refs(failure.get('proposal')) or ()):
+                            needed_ids.add(sid)
+                    for prop in returned:
+                        for sid, _ in (proposal_refs(prop) or ()):
+                            needed_ids.add(sid)
+                    prefetched = self._fetch_segments_by_refs(
+                        db, m['id'], [{'segment_id': sid} for sid in needed_ids], final_only=True
+                    )
+                    scan_scope = self._scan_batch_scope(
+                        db, m['id'], task['family'], tasks=family_tasks, prefetched_current=prefetched
+                    )
+                    dismissal_segments = self._dismissal_context(
+                        db, m['id'], work['segments'], dismissed, prefetched_current=prefetched
+                    )
+                    dismissal_current = {(s['id'], s['revision']): s for s in dismissal_segments}
+                    dismissal_new_refs = {key for key, seg in dismissal_current.items()
+                        if seg.get('is_new', scan_scope is None or key in scan_scope[0])}
+                    question_ids = {q['id'] for q in work['questions']}
+                else:
+                    scan_scope = None
+                    dismissal_segments = work['segments']
+                    dismissal_current = None
+                    dismissal_new_refs = None
+                    question_ids = None
+                dismissal_work = {**work, 'segments': dismissal_segments}
+                if self._supersede_dismissed_correction(
+                    db, m, dismissal_work, task, dismissed, returned, scan_scope,
+                    _current=dismissal_current, _new_refs=dismissal_new_refs, _question_ids=question_ids,
+                ):
                     return
                 def ignored(proposal):
                     return next((other for other in dismissed if self._matches_dismissed_task(
-                        proposal, other, work['questions'], dismissal_segments, scan_scope)), None)
+                        proposal, other, work['questions'], dismissal_segments, scan_scope,
+                        _current=dismissal_current, _new_refs=dismissal_new_refs, _question_ids=question_ids,
+                    )), None)
                 if task['kind'] == 'scan':
                     result = DetectionBatch([action for action in result.actions if not ignored(result.dismissal_proposal(action))],
                         [failure for failure in result.failures if not ignored(failure.get('proposal'))],
@@ -601,14 +671,18 @@ class DetectionRecovery:
             blocked_count = 0
             if task and task['kind'] == 'correction' and not result.actions and not rejected:
                 rejected.append({'issues': [{'field': 'actions', 'code': 'missing_proposal'}], 'proposal': task['proposal']})
+            prior_detection_actions = None
             for index, action in enumerate(result.actions):
                 proposal = result.dismissal_proposal(action)
-                dismissal_relations = [(other, self._dismissed_proposal_relation(proposal, other,
-                    work['questions'], dismissal_segments, scan_scope)) for other in dismissed] if task else []
+                dismissal_relations = [(other, self._dismissed_proposal_relation(
+                    proposal, other, work['questions'], dismissal_segments, scan_scope,
+                    _current=dismissal_current, _new_refs=dismissal_new_refs, _question_ids=question_ids,
+                )) for other in dismissed] if task and dismissed else []
                 if task and task['kind'] == 'correction':
-                    original_relations = [(other, self._dismissed_proposal_relation(task['proposal'], other,
-                        work['questions'], dismissal_segments, scan_scope))
-                        for other, relation in dismissal_relations if relation == 'same']
+                    original_relations = [(other, self._dismissed_proposal_relation(
+                        task['proposal'], other, work['questions'], dismissal_segments, scan_scope,
+                        _current=dismissal_current, _new_refs=dismissal_new_refs, _question_ids=question_ids,
+                    )) for other, relation in dismissal_relations if relation == 'same']
                     if any(original_relation == 'different'
                             or other['kind'] == 'scan' and original_relation != 'same'
                             for other, original_relation in original_relations):
@@ -635,11 +709,17 @@ class DetectionRecovery:
                 if task and task['kind'] == 'scan' and action.kind in {'candidate', 'create_question'}:
                     # A rephrased title over the same literal span is ambiguous:
                     # don't silently merge two questions, or run a duplicate.
-                    prior = [a for a in self._items(db, 'wb_detection_action', m['id'])
+                    if prior_detection_actions is None:
+                        prior_detection_actions = [
+                            (a, {(r['segment_id'], r['revision']) for r in a.get('source_refs', [])})
+                            for a in self._items(db, 'wb_detection_action', m['id'])
+                        ]
+                    action_ref_keys = {(r.segment_id, r.revision) for r in action.source_refs}
+                    prior = [
+                        a for a, a_refs in prior_detection_actions
                         if (action.grounding_quote_id and a.get('grounding_quote_id') == action.grounding_quote_id)
-                        or (a.get('grounding_quote') == action.grounding_quote and
-                            {(r['segment_id'], r['revision']) for r in a.get('source_refs', [])}.intersection(
-                                (r.segment_id, r.revision) for r in action.source_refs))]
+                        or (a.get('grounding_quote') == action.grounding_quote and a_refs.intersection(action_ref_keys))
+                    ]
                     if any(a['title'].strip() == action.title.strip() for a in prior):
                         continue
                     if prior:
@@ -673,11 +753,16 @@ class DetectionRecovery:
                         blocked_count += len(blocked_actions)
                     else:
                         refresh |= changed
-                        self.store._put(db, 'wb_detection_action', key, {'id': key, 'meeting_id': m['id'],
+                        action_record = {'id': key, 'meeting_id': m['id'],
                             'source_refs': [r.model_dump() for r in action.source_refs], 'title': action.title,
                             'kind': action.kind, 'grounding_quote_id': action.grounding_quote_id,
                             'grounding_quote': action.grounding_quote, 'bounded_context': True,
-                            **({'memory_inputs': memory_inputs['entries']} if memory_inputs else {})})
+                            **({'memory_inputs': memory_inputs['entries']} if memory_inputs else {})}
+                        self.store._put(db, 'wb_detection_action', key, action_record)
+                        if prior_detection_actions is not None:
+                            prior_detection_actions.append(
+                                (action_record, {(r['segment_id'], r['revision']) for r in action_record['source_refs']})
+                            )
                 finally:
                     db.execute('RELEASE detection_item')
             effective_saturated = result.saturated and (
@@ -725,12 +810,39 @@ class DetectionRecovery:
                 raise
             if task['state'] != 'running' or task['lease'] != work['detection_task']['lease']:
                 return
-            dismissed = [other for other in self._detection_tasks(db, m['id'])
-                if other['family'] == task['family'] and other['state'] == 'dismissed']
-            scan_scope = self._scan_batch_scope(db, m['id'], task['family']) if dismissed else None
-            dismissal_work = {**work, 'segments': self._dismissal_context(db, m['id'], work['segments'], dismissed)}
-            if self._supersede_dismissed_correction(db, m, dismissal_work, task, dismissed, scan_scope=scan_scope):
-                return
+            family_tasks = [other for other in self._detection_tasks(db, m['id'])
+                if other['family'] == task['family']]
+            dismissed = [other for other in family_tasks if other['state'] == 'dismissed']
+            if dismissed:
+                needed_ids = {s['id'] for s in work['segments']}
+                for other in family_tasks:
+                    for ref in (*other.get('source_refs', ()), *other.get('original_source_refs', ())):
+                        if isinstance(ref, dict) and ref.get('segment_id'):
+                            needed_ids.add(ref['segment_id'])
+                for other in dismissed:
+                    for sid, _ in (proposal_refs(other.get('proposal')) or ()):
+                        needed_ids.add(sid)
+                for sid, _ in (proposal_refs(task.get('proposal')) or ()):
+                    needed_ids.add(sid)
+                prefetched = self._fetch_segments_by_refs(
+                    db, m['id'], [{'segment_id': sid} for sid in needed_ids], final_only=True
+                )
+                scan_scope = self._scan_batch_scope(
+                    db, m['id'], task['family'], tasks=family_tasks, prefetched_current=prefetched
+                )
+                dismissal_segments = self._dismissal_context(
+                    db, m['id'], work['segments'], dismissed, prefetched_current=prefetched
+                )
+                dismissal_current = {(s['id'], s['revision']): s for s in dismissal_segments}
+                dismissal_new_refs = {key for key, seg in dismissal_current.items()
+                    if seg.get('is_new', scan_scope is None or key in scan_scope[0])}
+                question_ids = {q['id'] for q in work['questions']}
+                dismissal_work = {**work, 'segments': dismissal_segments}
+                if self._supersede_dismissed_correction(
+                    db, m, dismissal_work, task, dismissed, scan_scope=scan_scope,
+                    _current=dismissal_current, _new_refs=dismissal_new_refs, _question_ids=question_ids,
+                ):
+                    return
             interrupted = m['research_paused'] or m['generation'] != work['meeting']['generation']
             transient = transient_detection_failure(details)
             attempts = m.get('detection_service_retry', {}).get('attempts', 0)
@@ -816,34 +928,58 @@ class DetectionRecovery:
             task.update(state='dismissed', lease=None, dismissed_by=principal['id'], dismissed_at=now, updated_at=now)
             self.store._put(db, 'wb_detection_task', tid, task)
             self._event(db, m, 'detection.dismissed', {'task_id': tid, 'actor_id': principal['id']})
-            questions = self._items(db, 'wb_question', mid)
-            segments = [s for s in self._items(db, 'wb_segment', mid) if s['type'] == 'transcript.final']
-            scan_scope = self._scan_batch_scope(db, mid, task['family'])
-            for sibling in self._detection_tasks(db, mid):
-                if sibling['family'] != task['family'] or sibling['state'] in DETECTION_TERMINAL_STATES:
-                    continue
-                if sibling['kind'] == 'correction':
-                    relation = self._dismissed_proposal_relation(sibling.get('proposal'), task, questions, segments, scan_scope)
-                    if relation == 'same' and (task['kind'] == 'scan' or sibling['state'] == 'needs_review'):
-                        sibling.update(state='superseded', superseded_by=tid, lease=None, updated_at=now)
-                        self.store._put(db, 'wb_detection_task', sibling['id'], sibling)
-                        self._event(db, m, 'detection.superseded', {'task_id': sibling['id'], 'superseded_by': tid})
-                    continue
-                if sibling['kind'] != 'scan':
-                    continue
-                known = sibling.get('known_failures', [])
-                remaining = [failure for failure in known if not self._matches_dismissed_task(
-                    failure.get('proposal'), task, questions, segments, scan_scope)]
-                if remaining == known:
-                    continue
-                sibling['known_failures'] = remaining
-                if sibling.get('scan_coverage_complete') and sibling['state'] != 'running':
-                    sibling['issues'] = [issue for failure in remaining for issue in failure['issues']]
-                    if not remaining:
-                        sibling.update(state='completed', lease=None)
-                        self._event(db, m, 'detection.completed', {'task_id': sibling['id']})
-                sibling['updated_at'] = now
-                self.store._put(db, 'wb_detection_task', sibling['id'], sibling)
+            family_tasks = [other for other in self._detection_tasks(db, mid) if other['family'] == task['family']]
+            active_siblings = [other for other in family_tasks if other['state'] not in DETECTION_TERMINAL_STATES]
+            if active_siblings:
+                questions = self._items(db, 'wb_question', mid)
+                needed_ids = set()
+                for other in family_tasks:
+                    for ref in (*other.get('source_refs', ()), *other.get('original_source_refs', ())):
+                        if isinstance(ref, dict) and ref.get('segment_id'):
+                            needed_ids.add(ref['segment_id'])
+                    for sid, _ in (proposal_refs(other.get('proposal')) or ()):
+                        needed_ids.add(sid)
+                    for failure in other.get('known_failures', ()):
+                        for sid, _ in (proposal_refs(failure.get('proposal')) or ()):
+                            needed_ids.add(sid)
+                prefetched = self._fetch_segments_by_refs(
+                    db, mid, [{'segment_id': sid} for sid in needed_ids], final_only=True
+                )
+                segments = list(prefetched.values())
+                scan_scope = self._scan_batch_scope(
+                    db, mid, task['family'], tasks=family_tasks, prefetched_current=prefetched
+                )
+                question_ids = {q['id'] for q in questions}
+                new_refs = {key for key, seg in prefetched.items()
+                    if seg.get('is_new', scan_scope is None or key in scan_scope[0])}
+                for sibling in active_siblings:
+                    if sibling['kind'] == 'correction':
+                        relation = self._dismissed_proposal_relation(
+                            sibling.get('proposal'), task, questions, segments, scan_scope,
+                            _current=prefetched, _new_refs=new_refs, _question_ids=question_ids,
+                        )
+                        if relation == 'same' and (task['kind'] == 'scan' or sibling['state'] == 'needs_review'):
+                            sibling.update(state='superseded', superseded_by=tid, lease=None, updated_at=now)
+                            self.store._put(db, 'wb_detection_task', sibling['id'], sibling)
+                            self._event(db, m, 'detection.superseded', {'task_id': sibling['id'], 'superseded_by': tid})
+                        continue
+                    if sibling['kind'] != 'scan':
+                        continue
+                    known = sibling.get('known_failures', [])
+                    remaining = [failure for failure in known if not self._matches_dismissed_task(
+                        failure.get('proposal'), task, questions, segments, scan_scope,
+                        _current=prefetched, _new_refs=new_refs, _question_ids=question_ids,
+                    )]
+                    if remaining == known:
+                        continue
+                    sibling['known_failures'] = remaining
+                    if sibling.get('scan_coverage_complete') and sibling['state'] != 'running':
+                        sibling['issues'] = [issue for failure in remaining for issue in failure['issues']]
+                        if not remaining:
+                            sibling.update(state='completed', lease=None)
+                            self._event(db, m, 'detection.completed', {'task_id': sibling['id']})
+                    sibling['updated_at'] = now
+                    self.store._put(db, 'wb_detection_task', sibling['id'], sibling)
             self._save(db, m)
             return {'id': tid, 'state': task['state']}
 

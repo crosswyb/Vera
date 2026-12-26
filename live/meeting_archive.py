@@ -6,8 +6,11 @@ import heapq
 import json
 import os
 import re
+import sqlite3
 import sys
+import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from datetime import datetime
 from difflib import SequenceMatcher
@@ -299,6 +302,46 @@ _GIT_SHA_RE = re.compile(r"[0-9a-f]{40}")
 _BACKEND_REV_RE = re.compile(r"[0-9a-f]{40}(?:-dirty)?")
 _SUMMARY_REQUEST_PHASES = {"extract", "review", "overview"}
 MAX_SUMMARY_TERM_CORRECTIONS = 12
+_TRANSCRIPT_BASIS_CACHE_MAXSIZE = 64
+
+
+class _TranscriptBasisCache:
+    """Thread-safe bounded LRU cache for verified transcript fingerprints & V2 digests."""
+
+    def __init__(self, maxsize=_TRANSCRIPT_BASIS_CACHE_MAXSIZE):
+        self._maxsize = maxsize
+        self._lock = threading.Lock()
+        self._entries = OrderedDict()
+
+    def get(self, key):
+        with self._lock:
+            if key not in self._entries:
+                return None
+            self._entries.move_to_end(key)
+            return self._entries[key]
+
+    def put(self, key, value):
+        with self._lock:
+            self._entries[key] = value
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._maxsize:
+                self._entries.popitem(last=False)
+
+    def clear(self):
+        with self._lock:
+            self._entries.clear()
+
+
+def _store_transcript_basis_cache(store):
+    cache = getattr(store, "_transcript_basis_cache", None)
+    if cache is not None:
+        return cache
+    cache = _TranscriptBasisCache()
+    try:
+        store._transcript_basis_cache = cache
+    except (AttributeError, TypeError):
+        return None
+    return cache
 
 
 def _bounded_term_diff_pair(from_title, confirmed_title, limit=120):
@@ -1164,11 +1207,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self._notify_work()
         return m
 
-    def _summary_term_corrections(self, db, meeting, segments):
+    def _summary_term_corrections(self, db, meeting, segments, *, questions=None):
         """Full ordered set of owner-confirmed term corrections valid for this meeting."""
         current = {s["id"]: s for s in segments}
         term_corrections = []
-        questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
+        if questions is None:
+            questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
         for question in questions:
             if len(term_corrections) >= MAX_SUMMARY_TERM_CORRECTIONS:
                 break
@@ -1197,11 +1241,12 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             })
         return term_corrections
 
-    def _summary_card_hints(self, db, meeting, segments, selected=None):
+    def _summary_card_hints(self, db, meeting, segments, selected=None, *, questions=None):
         """Hints from this meeting only; freeze the exact inputs across requests."""
         current = {s["id"]: s for s in segments}
         references, follow_ups, inputs = [], [], {}
-        questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
+        if questions is None:
+            questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
         for question in questions:
             qid = question["id"]
             if selected is not None and qid not in selected:
@@ -1232,19 +1277,132 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                     contributed = True
             if contributed:
                 inputs[qid] = [question["version"], question["generation"]]
-        term_corrections = self._summary_term_corrections(db, meeting, segments)
+        term_corrections = self._summary_term_corrections(db, meeting, segments, questions=questions)
         return {"verified_references": references, "follow_ups": follow_ups,
                 "owner_term_corrections": term_corrections, "summary_card_inputs": inputs}
 
-    def _summary_card_hints_current(self, db, meeting, work, segments):
-        if "owner_term_corrections" in work:
-            if self._summary_term_corrections(db, meeting, segments) != work.get("owner_term_corrections"):
-                return False
+    def _fetch_summary_hint_segments(self, db, meeting, questions):
+        needed_ids = set()
+        mid = meeting["id"]
+        pid = meeting["project_id"]
+        for q in questions:
+            if q.get("project_id") != pid or q.get("meeting_id") != mid or q.get("basis_stale"):
+                continue
+            for ref in (*q.get("source_refs", ()), *q.get("transcript_dependencies", ())):
+                if isinstance(ref, dict) and ref.get("segment_id"):
+                    needed_ids.add(ref["segment_id"])
+            for ref in ((q.get("result") or {}).get("meeting_evidence") or ()):
+                if isinstance(ref, dict) and ref.get("segment_id"):
+                    needed_ids.add(ref["segment_id"])
+        if not needed_ids:
+            return []
+        keys = sorted(f"{mid}:{sid}" for sid in needed_ids)
+        segments = []
+        for offset in range(0, len(keys), 200):
+            chunk = keys[offset:offset + 200]
+            placeholders = ",".join("?" for _ in chunk)
+            for (raw,) in db.execute(
+                f"SELECT data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                chunk,
+            ):
+                seg = json.loads(raw)
+                if seg.get("type") == "transcript.final" and not seg.get("transcript_disputed"):
+                    segments.append(seg)
+        return segments
+
+    def _summary_card_hints_current(self, db, meeting, work, segments=None):
+        check_terms = "owner_term_corrections" in work
         selected = work.get("summary_card_inputs", {})
+        if not check_terms and not selected:
+            return True
+        questions = None
+        if segments is None:
+            questions = sorted(self._items(db, "wb_question", meeting["id"]), key=lambda q: q["id"])
+            if not questions:
+                return (not check_terms or not work.get("owner_term_corrections")) and not selected
+            segments = self._fetch_summary_hint_segments(db, meeting, questions)
+        if check_terms:
+            if self._summary_term_corrections(db, meeting, segments, questions=questions) != work.get("owner_term_corrections"):
+                return False
         if not selected:
             return True
-        fresh = self._summary_card_hints(db, meeting, segments, selected)
+        fresh = self._summary_card_hints(db, meeting, segments, selected, questions=questions)
         return all(fresh[key] == work.get(key) for key in ("verified_references", "follow_ups", "summary_card_inputs"))
+
+    def _cached_transcript_basis(self, db, meeting, *, include_v2_digest=False):
+        """Return (transcript_fingerprint, v2_transcript_digest_or_none) with trigger-backed invalidation."""
+        if include_v2_digest:
+            from live.minutes_restore import check_current
+            check_current(self.store, db)
+        cache = _store_transcript_basis_cache(self.store)
+        cache_key = None
+        external_version = None
+        db_path = None
+        stat_id = None
+        if cache is not None:
+            tx = getattr(self.store._tx_local, "active", {}).get(db)
+            if tx is not None:
+                is_read_only, before_changes, _entry_wv, _entry_files = tx
+                if is_read_only or db.total_changes == before_changes:
+                    external_version = self.store.snapshot_external_version(db)
+                    if external_version is not None:
+                        db_path = self.store._resolved_path
+                        try:
+                            st = os.stat(db_path)
+                            stat_id = (st.st_dev, st.st_ino)
+                        except OSError:
+                            stat_id = None
+                        if stat_id is not None:
+                            try:
+                                row = db.execute(
+                                    "SELECT seq FROM wb_speaker_dep_seq WHERE scope=?",
+                                    (f"seg:{meeting['id']}",),
+                                ).fetchone()
+                                seg_seq = int(row[0]) if row else 0
+                            except sqlite3.Error:
+                                seg_seq = None
+                            if seg_seq is not None:
+                                fence = getattr(self.store, "_minutes_restore_fence", None) if include_v2_digest else None
+                                fence_token = fence.token(db) if fence is not None else None
+                                recordings_sig = tuple(
+                                    (r.get("id"), r.get("started_at"))
+                                    for r in (meeting.get("recordings") or ())
+                                )
+                                cache_key = (
+                                    db_path,
+                                    stat_id[0],
+                                    stat_id[1],
+                                    external_version,
+                                    fence_token,
+                                    meeting["id"],
+                                    seg_seq,
+                                    recordings_sig,
+                                )
+                                hit = cache.get(cache_key)
+                                if hit is not None and (not include_v2_digest or hit[1] is not None):
+                                    return hit
+
+        if include_v2_digest:
+            from live.minutes_service import _basis_digest
+            all_segments = final_segments(self, db, meeting, include_disputed=True)
+            non_disputed = [s for s in all_segments if not s.get("transcript_disputed")]
+            fp = transcript_fingerprint(non_disputed)
+            v2_digest = _basis_digest(all_segments, [])
+        else:
+            segments = final_segments(self, db, meeting, include_disputed=False)
+            fp = transcript_fingerprint(segments)
+            v2_digest = None
+
+        value = (fp, v2_digest)
+        if cache_key is not None and cache is not None:
+            try:
+                st_after = os.stat(db_path)
+                if ((st_after.st_dev, st_after.st_ino) == stat_id
+                        and self.store.snapshot_external_version(db) == external_version):
+                    cache.put(cache_key, value)
+            except OSError:
+                pass
+        return value
 
     def summary_work(self, principal):
         pid = principal["project_id"]
@@ -1359,24 +1517,29 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
     def check_summary_work(self, principal, work, *, dispatch=None, model=None,
                            request_phase=None, is_correction=None):
         """Recheck immediately before every outbound summary request."""
-        with self.store.transaction() as db:
+        is_v2 = bool(work.get("minutes_v2_requested"))
+        ctx = self.store.transaction() if dispatch else self.store.read_transaction(fenced=is_v2)
+        with ctx as db:
             m = self._meeting(db, principal, work["meeting"]["id"], True)
             self.store._acl(db, principal, m["project_id"], {"agent"})
             summary = m.get("summary", {})
             require(self._grant_current(db, m, work["meeting"]),
                     "本场模型授权已关闭，已停止后续总结请求", 409, code="summary_permission_revoked")
-            segments = final_segments(self, db, m)
+            if is_v2:
+                from live.minutes_restore import check_current
+                check_current(self.store, db)
             require(m["state"] == "ended" and summary.get("state") == "running"
                     and summary.get("lease_id") == work["lease_id"]
-                    and summary.get("target", summary.get("fingerprint")) == work["fingerprint"]
-                    and transcript_fingerprint(segments) == work["fingerprint"],
+                    and summary.get("target", summary.get("fingerprint")) == work["fingerprint"],
+                    "纪要上下文已变化，已停止后续总结请求", 409)
+            fp, v2_digest = self._cached_transcript_basis(db, m, include_v2_digest=is_v2)
+            require(fp == work["fingerprint"],
                     "纪要上下文已变化，已停止后续总结请求", 409)
 
-            if work.get("minutes_v2_requested"):
-                from live.minutes_service import transcript_digest
-                require(transcript_digest(self, db, m) == work["minutes_transcript"], "会议原始依据已变更", 409)
+            if is_v2:
+                require(v2_digest == work["minutes_transcript"], "会议原始依据已变更", 409)
             if dispatch != "dispatched":
-                require(self._summary_card_hints_current(db, m, work, segments),
+                require(self._summary_card_hints_current(db, m, work),
                         "纪要辅助依据已变更，未采用旧结果。请重试生成。", 409, code="summary_reference_changed")
 
             if dispatch:
@@ -1629,20 +1792,26 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
             if not force_reading and (reading["state"] != "pending" or time.time() <= reading["not_before"]):
                 return False  # A newer edit restarted the debounce window.
             deferred = self._deferred_transcript_archive(meeting)
-            imported = meeting.get("input_kind") == "audio_file"
-            if not deferred and not (force_reading and self._pending_import_reading(meeting)):
+            reading_refresh = bool(meeting.get("transcript_archive_reading_refresh")) and meeting["state"] == "active"
+            imported_reading = force_reading and self._pending_import_reading(meeting)
+            if not deferred and not imported_reading:
                 return False
-            if imported:
+            if deferred and not reading_refresh:
+                if force_reading and meeting.get("input_kind") == "audio_file":
+                    reading["not_before"] = 0.0
+                    self._save(db, meeting)
+            elif deferred:
                 if force_reading:
                     reading["not_before"] = 0.0
-                if deferred:
-                    saved = self._refresh_original_in(db, meeting)
-                    if saved is None:
-                        return False
-                else:
-                    # End or recovery may already have saved the original.
-                    self._save(db, meeting)
-        if not imported:
+                saved = self._refresh_original_in(db, meeting)
+                if saved is None:
+                    return False
+            else:
+                if force_reading:
+                    reading["not_before"] = 0.0
+                # End or recovery may already have saved the original.
+                self._save(db, meeting)
+        if deferred and not reading_refresh:
             self.archive_meeting(mid)  # The live HTML tail fence stays in force.
         elif deferred:
             self._publish_original_reading_refresh(mid, original_saved=saved)
