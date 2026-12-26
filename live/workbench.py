@@ -1158,7 +1158,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 if question["state"] in UNSTARTED | {"running", "waiting_dependency"}:
                     question.update(state="cancelled", stage="会议正在删除", generation=question["generation"] + 1)
                     self.store._put(db, "wb_question", question["id"], question)
-            self._clear_ephemeral_meeting(mid, deleted_qids)
+            self.store.notify_after_commit(db, lambda qids=tuple(deleted_qids): self._clear_ephemeral_meeting(mid, qids))
             if m.get("summary", {}).get("state") in {"pending", "running"}:
                 m["summary"]["state"] = "cancelled"
             if m.get("claim_audit", {}).get("state") in {"pending", "running"}:
@@ -1210,8 +1210,8 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self.store.optimize_segment_fts(db, incremental=True)
                 db.execute("DELETE FROM events WHERE meeting=?", (mid,))
                 db.execute("DELETE FROM records WHERE kind IN ('wb_meeting', 'wb_meeting_summary', 'wb_summary_revision_export') AND id=?", (mid,))
-                self._clear_ephemeral_meeting(mid)
                 self._drop_retrans_token_cache(mid)
+            self.store.notify_after_commit(db, lambda qids=tuple(deleted_qids): self._clear_ephemeral_meeting(mid, qids))
         require(error is None,
                 (error or "") + " 部分文件可能已清理；会议内容已停止访问，剩余文件可重试清理。",
                 409, code="meeting_deletion_fenced", deletion_state="delete_failed", **speaker_detail)
@@ -1820,9 +1820,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if since_ev_seq is None:
                 since_ev_seq = since_seq
             new_activity = [json.loads(r[0]) for r in db.execute(
-                "SELECT data FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq ASC LIMIT 40",
+                "SELECT data FROM events WHERE meeting=? AND seq>? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40",
                 (mid, since_ev_seq),
-            )]
+            )][::-1]
             if actor["role"] != "owner":
                 new_activity = [ev for ev in new_activity if not str(ev.get("type", "")).startswith("claim_audit.")]
             if new_activity:

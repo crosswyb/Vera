@@ -892,6 +892,271 @@ class FiftyWinHuntRound5LivePollingInterimTest(unittest.TestCase):
         self.assertEqual(r_restart.json["segment_count"], 5002)
         self.assertFalse(any(s["type"] == "transcript.interim" for s in r_restart.json["segments"]))
 
+    # ------------------------------------------------------------------
+    # 6. Regression: >40 transcript.final burst between delta polls keeps newest 40 activity items
+    # ------------------------------------------------------------------
+    def test_06_snapshot_delta_activity_burst_60_keeps_newest_40(self):
+        mid = self._new_live_meeting("突发活动增量截断回归测试")
+        # Initial transcript.final flips coordinator_state idle -> pending so
+        # subsequent burst finals stay on the lightweight transcript_final_only delta path.
+        self.wb.audio(
+            self.agent,
+            mid,
+            AudioEvent(
+                meeting_id=mid, capture_epoch="ep1", stream_id="microphone",
+                seq=1, type="transcript.final", source="microphone",
+                occurred_at="2026-12-26T10:20:00Z", segment_id="burst-0",
+                revision=1, audio_start_ms=0, audio_end_ms=500,
+                text="初始定稿触发待识别状态。", provider="apple_local",
+            ),
+        )
+
+        r0 = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_h)
+        self.assertEqual(r0.status_code, 200)
+        held = r0.json
+        cursor_hdr = r0.headers["X-Vera-Delta-Cursor"]
+        etag = r0.headers["ETag"]
+
+        # Burst of 60 transcript.final events (>40 activity window, <=120 segment window)
+        for i in range(1, 61):
+            self.wb.audio(
+                self.agent,
+                mid,
+                AudioEvent(
+                    meeting_id=mid, capture_epoch="ep1", stream_id="microphone",
+                    seq=1 + i, type="transcript.final", source="microphone",
+                    occurred_at="2026-12-26T10:20:05Z", segment_id=f"burst-{i}",
+                    revision=1, audio_start_ms=i * 1000, audio_end_ms=i * 1000 + 600,
+                    text=f"突发定稿发言第 {i} 句。", provider="apple_local",
+                ),
+            )
+
+        r_delta = self.client.get(
+            f"/live/v2/meetings/{mid}/snapshot?delta=1&{cursor_hdr}",
+            headers={**self.owner_h, "If-None-Match": etag, "X-Vera-Snapshot-Poll": "1"},
+        )
+        self.assertEqual(r_delta.status_code, 200)
+        self.assertTrue(r_delta.json["delta"])
+        # Confirm lightweight transcript_final_only incremental path (activity_append, not full activity)
+        self.assertNotIn("activity", r_delta.json)
+        appended = r_delta.json.get("activity_append") or []
+        self.assertEqual(len(appended), 40)
+        seqs = [ev["seq"] for ev in appended]
+        self.assertEqual(seqs, sorted(seqs))
+
+        held = _apply_delta_python(held, r_delta.json)
+        full = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_h).json
+        self._assert_snap_equal(held, full)
+        self.assertEqual(len(held["activity"]), 40)
+        self.assertEqual(held["activity"], full["activity"])
+        self.assertEqual(held["activity"][0]["payload"]["segment_id"], "burst-21")
+        self.assertEqual(held["activity"][-1]["payload"]["segment_id"], "burst-60")
+
+        # Follow-up transcript.final continues seamlessly without gap
+        cursor_hdr = r_delta.headers["X-Vera-Delta-Cursor"]
+        etag = r_delta.headers["ETag"]
+        self.wb.audio(
+            self.agent,
+            mid,
+            AudioEvent(
+                meeting_id=mid, capture_epoch="ep1", stream_id="microphone",
+                seq=62, type="transcript.final", source="microphone",
+                occurred_at="2026-12-26T10:21:05Z", segment_id="burst-61",
+                revision=1, audio_start_ms=61_000, audio_end_ms=61_600,
+                text="突发之后新增定稿第 61 句。", provider="apple_local",
+            ),
+        )
+        r_next = self.client.get(
+            f"/live/v2/meetings/{mid}/snapshot?delta=1&{cursor_hdr}",
+            headers={**self.owner_h, "If-None-Match": etag, "X-Vera-Snapshot-Poll": "1"},
+        )
+        self.assertEqual(r_next.status_code, 200)
+        self.assertTrue(r_next.json["delta"])
+        self.assertEqual(len(r_next.json.get("activity_append") or []), 1)
+        held = _apply_delta_python(held, r_next.json)
+        full_next = self.client.get(f"/live/v2/meetings/{mid}/snapshot", headers=self.owner_h).json
+        self._assert_snap_equal(held, full_next)
+        self.assertEqual(held["activity"][-1]["payload"]["segment_id"], "burst-61")
+
+    # ------------------------------------------------------------------
+    # 7. Regression: delete_meeting() clears ephemeral interims strictly after commit
+    # ------------------------------------------------------------------
+    def test_07_delete_meeting_concurrent_interim_zero_ephemeral_leak(self):
+        # (a) Deterministic pre-commit race window on delete_failed path (Tx1 commits, Tx2 rmtree fails)
+        mid1 = self._new_live_meeting("删除失败竞态防泄漏")
+        with self.store.read_transaction() as db:
+            mm1 = self.store._get(db, "wb_meeting", mid1)
+            (Path(mm1["output_root"]) / mm1["directory"]).mkdir(parents=True, exist_ok=True)
+        self.wb.audio(
+            self.agent,
+            mid1,
+            AudioEvent(
+                meeting_id=mid1, capture_epoch="ep1", stream_id="microphone",
+                seq=1, type="transcript.interim", source="microphone",
+                occurred_at="2026-12-26T10:25:00Z", segment_id="pre-del-1",
+                revision=1, audio_start_ms=0, audio_end_ms=400,
+                text="删除前已有临时转写", provider="apple_local",
+            ),
+        )
+        self.assertIn(mid1, self.wb._ephemeral_interims)
+
+        in_delete_tx1 = threading.Event()
+        interim_sneak_done = threading.Event()
+        sneak1 = {}
+
+        def _sneak_interim(target_mid, seq_num, seg_id, start_ev, done_ev, box):
+            try:
+                if not start_ev.wait(timeout=5):
+                    box["error"] = TimeoutError("timed out waiting for delete tx1")
+                    return
+                self.wb.audio(
+                    self.agent,
+                    target_mid,
+                    AudioEvent(
+                        meeting_id=target_mid, capture_epoch="ep1", stream_id="microphone",
+                        seq=seq_num, type="transcript.interim", source="microphone",
+                        occurred_at="2026-12-26T10:25:01Z", segment_id=seg_id,
+                        revision=1, audio_start_ms=500, audio_end_ms=900,
+                        text="提交前窗口挤入的临时转写", provider="apple_local",
+                    ),
+                )
+                with self.wb._ephemeral_lock:
+                    box["present_before_commit"] = target_mid in self.wb._ephemeral_interims
+            except Exception as exc:
+                box["error"] = exc
+            finally:
+                done_ev.set()
+
+        orig_save = self.wb._save
+        tx1_hooked = [False]
+
+        def _save_hook_fail(db, m, *args, **kwargs):
+            orig_save(db, m, *args, **kwargs)
+            if m.get("id") == mid1 and m.get("state") == "deleting" and not tx1_hooked[0]:
+                tx1_hooked[0] = True
+                in_delete_tx1.set()
+                self.assertTrue(interim_sneak_done.wait(timeout=5))
+
+        t1 = threading.Thread(
+            target=_sneak_interim,
+            args=(mid1, 900, "race-seg-fail", in_delete_tx1, interim_sneak_done, sneak1),
+        )
+        t1.start()
+        with patch.object(self.wb, "_save", side_effect=_save_hook_fail), \
+             patch("live.workbench.shutil.rmtree", side_effect=PermissionError("模拟目录占用")):
+            with self.assertRaises(Exception) as del_err:
+                self.wb.delete_meeting(self.owner, mid1, mid1)
+            self.assertEqual(getattr(del_err.exception, "status", None), 409)
+        t1.join(timeout=5)
+        self.assertIsNone(sneak1.get("error"))
+        self.assertTrue(sneak1.get("present_before_commit"))
+        with self.wb._ephemeral_lock:
+            self.assertNotIn(mid1, self.wb._ephemeral_interims)
+            self.assertNotIn(mid1, self.wb._ephemeral_levels)
+            self.assertNotIn(mid1, self.wb._interim_seq)
+            self.assertNotIn(mid1, self.wb._ephemeral_seq)
+            self.assertNotIn(mid1, self.wb._ended_interim_tails)
+
+        # (b) Deterministic pre-commit race window on full delete path; verify cleared right after Tx1 commit AND after Tx2 commit
+        mid2 = self._new_live_meeting("正常删除竞态防泄漏")
+        in_delete_tx1_b = threading.Event()
+        interim_sneak_done_b = threading.Event()
+        sneak2 = {}
+        tx2_entry_seen = []
+
+        orig_mfd = self.wb._meeting_for_deletion
+        tx1_hooked_b = [False]
+
+        def _save_hook_ok(db, m, *args, **kwargs):
+            orig_save(db, m, *args, **kwargs)
+            if m.get("id") == mid2 and m.get("state") == "deleting" and not tx1_hooked_b[0]:
+                tx1_hooked_b[0] = True
+                in_delete_tx1_b.set()
+                self.assertTrue(interim_sneak_done_b.wait(timeout=5))
+
+        def _mfd_hook(db, principal, target_mid):
+            res = orig_mfd(db, principal, target_mid)
+            if target_mid == mid2 and res.get("state") == "deleting":
+                with self.wb._ephemeral_lock:
+                    tx2_entry_seen.append(mid2 in self.wb._ephemeral_interims)
+            return res
+
+        t2 = threading.Thread(
+            target=_sneak_interim,
+            args=(mid2, 901, "race-seg-ok", in_delete_tx1_b, interim_sneak_done_b, sneak2),
+        )
+        t2.start()
+        with patch.object(self.wb, "_save", side_effect=_save_hook_ok), \
+             patch.object(self.wb, "_meeting_for_deletion", side_effect=_mfd_hook):
+            del_res = self.wb.delete_meeting(self.owner, mid2, mid2)
+        t2.join(timeout=5)
+        self.assertTrue(del_res["deleted"])
+        self.assertIsNone(sneak2.get("error"))
+        self.assertTrue(sneak2.get("present_before_commit"))
+        self.assertEqual(tx2_entry_seen, [False])
+        with self.wb._ephemeral_lock:
+            self.assertNotIn(mid2, self.wb._ephemeral_interims)
+            self.assertNotIn(mid2, self.wb._ephemeral_levels)
+            self.assertNotIn(mid2, self.wb._interim_seq)
+            self.assertNotIn(mid2, self.wb._ephemeral_seq)
+
+        # Late interim after delete_meeting must be rejected and leave zero RAM entry
+        with self.assertRaises(Exception) as late_err:
+            self.wb.audio(
+                self.agent,
+                mid2,
+                AudioEvent(
+                    meeting_id=mid2, capture_epoch="ep1", stream_id="microphone",
+                    seq=902, type="transcript.interim", source="microphone",
+                    occurred_at="2026-12-26T10:25:05Z", segment_id="late-after-del",
+                    revision=1, audio_start_ms=1000, audio_end_ms=1200,
+                    text="删除后迟到临时转写", provider="apple_local",
+                ),
+            )
+        self.assertIn(getattr(late_err.exception, "status", None), (404, 409))
+        with self.wb._ephemeral_lock:
+            self.assertNotIn(mid2, self.wb._ephemeral_interims)
+
+        # (c) Concurrent multi-threaded interim flood racing delete_meeting()
+        mid3 = self._new_live_meeting("并发高频临时转写删除压测")
+        flood_started = threading.Event()
+        unexpected_errors = []
+
+        def _interim_flood():
+            for rev in range(1, 50):
+                try:
+                    self.wb.audio(
+                        self.agent,
+                        mid3,
+                        AudioEvent(
+                            meeting_id=mid3, capture_epoch="ep1", stream_id="microphone",
+                            seq=1000 + rev, type="transcript.interim", source="microphone",
+                            occurred_at="2026-12-26T10:26:00Z", segment_id="flood-seg",
+                            revision=rev, audio_start_ms=1000, audio_end_ms=1000 + rev * 20,
+                            text=f"并发删除洪泛修订 {rev}", provider="apple_local",
+                        ),
+                    )
+                    flood_started.set()
+                except Exception as exc:
+                    if getattr(exc, "status", None) in (404, 409):
+                        flood_started.set()
+                        break
+                    unexpected_errors.append(exc)
+                    flood_started.set()
+                    break
+
+        t3 = threading.Thread(target=_interim_flood)
+        t3.start()
+        self.assertTrue(flood_started.wait(timeout=5))
+        del_res3 = self.wb.delete_meeting(self.owner, mid3, mid3)
+        t3.join(timeout=10)
+        self.assertTrue(del_res3["deleted"])
+        self.assertEqual(unexpected_errors, [])
+        with self.wb._ephemeral_lock:
+            self.assertNotIn(mid3, self.wb._ephemeral_interims)
+            self.assertNotIn(mid3, self.wb._interim_seq)
+            self.assertNotIn(mid3, self.wb._ephemeral_seq)
+
 
 if __name__ == "__main__":
     unittest.main()
