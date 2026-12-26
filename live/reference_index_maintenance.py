@@ -20,6 +20,22 @@ def _result(state, pending=True):
     return {"state": state, "attachment_index_maintenance_pending": pending}
 
 
+def ensure_maintenance_guard(db):
+    """Guard material invalidations while allowing offline FTS bookkeeping."""
+    maint_trigger_sql = (
+        "CREATE TRIGGER wm_guard_local_material_maint_update"
+        " AFTER UPDATE ON wb_local_material_maintenance"
+        " WHEN OLD.generation IS NOT NEW.generation"
+        " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
+    )
+    cur_maint = db.execute(
+        "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
+    ).fetchone()
+    if not cur_maint or cur_maint[0] != maint_trigger_sql:
+        db.execute("DROP TRIGGER IF EXISTS wm_guard_local_material_maint_update")
+        db.execute(maint_trigger_sql)
+
+
 def _startup_files(database):
     database = Path(database).absolute()
     if database.parent.resolve() != database.parent:
@@ -258,9 +274,23 @@ def maintain_locked(database, *, dry_run=False, startup_files=None):
             busy, frames, written = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
             if busy or frames != written or time.monotonic() >= deadline:
                 return _result("checkpoint_pending")
+            # The offline CLI can precede the first app launch after an upgrade.
+            # Migrate an existing guard atomically with the marker write. Only
+            # minutes provisioning may install a guard on an unprotected store.
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
+                " AND tbl_name='wb_local_material_maintenance'"
+            ).fetchone():
+                if not db.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='wb_minutes_witness'"
+                ).fetchone():
+                    return _result("pending")
+                ensure_maintenance_guard(db)
             # Do not clear a newer deletion that committed after our rebuild.
             db.execute("""UPDATE wb_local_material_maintenance SET maintained_generation=?
                           WHERE id=1 AND generation=?""", (generation, generation))
+            db.commit()
             pending = LiveStore.local_material_maintenance_pending(db)
             return _result("pending" if pending else "maintained", pending)
         except sqlite3.OperationalError as exc:

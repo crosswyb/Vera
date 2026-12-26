@@ -1683,7 +1683,7 @@ def register_minutes(app, wb):
 
                     passage_table = (
                         "wb_local_passage_meta"
-                        if _passage_meta_synced(db)
+                        if _passage_meta_synced(db, meeting_id=mid)
                         else "wb_local_passage"
                     )
                     for doc in db.execute(

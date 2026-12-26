@@ -1447,7 +1447,7 @@ class MinutesFence50WHSecurityTests(unittest.TestCase):
                     return sorted(hits)
 
                 base_name = Path(rel).name
-                in_protected_domain = base_name.startswith(("minutes_", "obsidian_"))
+                in_protected_domain = base_name.startswith(("minutes_", "obsidian_")) or base_name == "meeting_references.py"
 
                 # Map each read_transaction call inside a With's context_expr (or assigned
                 # to a local variable and entered via `with var as db:`) to its With node(s).

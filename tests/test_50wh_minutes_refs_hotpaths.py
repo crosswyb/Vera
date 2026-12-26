@@ -991,10 +991,11 @@ class HarshConditions50WHTests(unittest.TestCase):
                 "INSERT INTO wb_local_passage(rowid,meeting_id,doc_id,chunk_id,ordinal,locator_label,text) VALUES(?,?,?,?,?,?,?)",
                 p_rows,
             )
-            db.executemany(
-                "INSERT INTO wb_local_passage_meta(passage_rowid,meeting_id,doc_id,chunk_id,ordinal,locator_label,text) VALUES(?,?,?,?,?,?,?)",
-                p_rows,
-            )
+            # Legacy bulk inserts mark the index dirty. Build the companion rows
+            # via the upgrade path before measuring the already-indexed reads.
+            self.assertTrue(refs_mod._is_passage_meta_dirty(db))
+            refs_mod._ensure_passage_meta(db)
+            self.assertFalse(refs_mod._is_passage_meta_dirty(db))
             db.execute("UPDATE wb_local_material_maintenance SET generation=2, maintained_generation=1 WHERE id=1")
             db.execute("ANALYZE")
 

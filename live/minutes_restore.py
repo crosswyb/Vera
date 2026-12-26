@@ -473,7 +473,8 @@ class MinutesFence(SpeakerRestoreFence):
         existing_tables = {
             row[0]
             for row in db.execute(
-                "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('wb_local_material','wb_local_material_maintenance','wb_local_passage_meta')"
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('wb_local_material','wb_local_material_maintenance','wb_local_passage_meta')"
             )
         }
         if "wb_local_material" in existing_tables:
@@ -489,21 +490,9 @@ class MinutesFence(SpeakerRestoreFence):
                     " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
                 )
         if "wb_local_material_maintenance" in existing_tables:
-            # Only rotate witness when generation changes (material deletion/invalidation);
-            # offline FTS compaction updates maintained_generation outside LiveStore and
-            # must not self-quarantine the witness. Upgrade existing triggers safely.
-            maint_trigger_sql = (
-                "CREATE TRIGGER wm_guard_local_material_maint_update"
-                " AFTER UPDATE ON wb_local_material_maintenance"
-                " WHEN OLD.generation IS NOT NEW.generation"
-                " BEGIN UPDATE wb_minutes_witness SET token=lower(hex(randomblob(32))) WHERE singleton=1; END"
-            )
-            cur_maint = db.execute(
-                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='wm_guard_local_material_maint_update'"
-            ).fetchone()
-            if not cur_maint or cur_maint[0] != maint_trigger_sql:
-                db.execute("DROP TRIGGER IF EXISTS wm_guard_local_material_maint_update")
-                db.execute(maint_trigger_sql)
+            from live.reference_index_maintenance import ensure_maintenance_guard
+
+            ensure_maintenance_guard(db)
 
     def begin(self, db):
         tid = threading.get_ident()
@@ -752,6 +741,14 @@ def install(app, wb, init):
     except (OSError, sqlite3.DatabaseError, LiveError):
         fence.bootstrap_error = True
     wb.store._minutes_restore_fence = fence
+    if not fence.bootstrap_error and getattr(wb, "local_materials", None) is not None:
+        try:
+            wb.local_materials.finish_startup()
+        except LiveError as exc:
+            # An inconsistent or temporarily unavailable witness blocks this
+            # repair, while unrelated meeting functions remain available.
+            if exc.status not in (409, 503):
+                raise
     return fence
 
 

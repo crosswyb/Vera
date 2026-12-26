@@ -210,15 +210,43 @@ def collect_speech_hotwords(wb, db, meeting, *, limit=40, max_bytes=400, on_devi
     cache_key = None
     if bm is not None and hasattr(bm, "_hotwords_cache") and hasattr(bm, "_hotwords_cache_lock"):
         try:
-            bm_epoch = bm._hotwords_epoch(db) if (on_device and is_real_scope) else ""
-            cache_key = (
-                project_id, meeting_id, title, is_real_scope,
-                limit, max_bytes, on_device, custom_hotwords, today, bm_epoch,
-            )
-            with bm._hotwords_cache_lock:
-                cached = bm._hotwords_cache.get(cache_key)
-                if cached is not None:
-                    return list(cached)
+            if on_device and is_real_scope:
+                bm_epoch = bm._hotwords_epoch(db)
+                data_ver = db.execute("PRAGMA data_version").fetchone()[0]
+                write_ver = getattr(getattr(bm, "store", None), "write_version", None)
+                conn_id = id(db)
+                with bm._hotwords_cache_lock:
+                    obs_map = getattr(bm, "_hotwords_conn_obs", None)
+                    if obs_map is None:
+                        obs_map = {}
+                        bm._hotwords_conn_obs = obs_map
+                    ext_gen = getattr(bm, "_hotwords_ext_gen", 0)
+                    prev_obs = obs_map.get(conn_id)
+                    if prev_obs is not None:
+                        last_dv, last_wv = prev_obs
+                        if data_ver != last_dv and (write_ver is None or write_ver == last_wv):
+                            ext_gen += 1
+                            bm._hotwords_ext_gen = ext_gen
+                            bm._hotwords_cache.clear()
+                    if len(obs_map) >= 32 and conn_id not in obs_map:
+                        obs_map.clear()
+                    obs_map[conn_id] = (data_ver, write_ver)
+                    cache_key = (
+                        project_id, meeting_id, title, is_real_scope,
+                        limit, max_bytes, on_device, custom_hotwords, today, bm_epoch, ext_gen,
+                    )
+                    cached = bm._hotwords_cache.get(cache_key)
+                    if cached is not None:
+                        return list(cached)
+            else:
+                cache_key = (
+                    project_id, meeting_id, title, is_real_scope,
+                    limit, max_bytes, on_device, custom_hotwords, today, "", 0,
+                )
+                with bm._hotwords_cache_lock:
+                    cached = bm._hotwords_cache.get(cache_key)
+                    if cached is not None:
+                        return list(cached)
         except Exception:
             cache_key = None
 
