@@ -459,11 +459,12 @@ final class Qwen3ASRAudioEncoderLayer: Module {
 }
 
 /// Fast `im2col + Steel GEMM` path for `3x3 stride 2 pad 1 dilation 1 groups 1` Conv2d.
-/// Uses a zero-copy reshaped transpose view of `conv.weight` (`[Cout, 3, 3, Cin]` -> `[9 * Cin, Cout]`)
-/// so persistent VRAM overhead is 0 bytes and dynamic weight reloads stay coherent automatically.
+/// Read the current weights on every invocation so reloading a model cannot leave a stale projection.
 /// Safely falls back to standard `Conv2d` whenever kernel/stride/padding/dilation/groups or
 /// spatial dimensions do not match the fast path.
-func conv2d3x3Stride2Pad1Im2Col(_ x: MLXArray, conv: Conv2d) -> MLXArray {
+func conv2d3x3Stride2Pad1Im2Col(
+    _ x: MLXArray, conv: Conv2d, preserveReductionOrder: Bool = false
+) -> MLXArray {
     let w = conv.weight
     guard x.ndim == 4,
           w.ndim == 4,
@@ -491,6 +492,13 @@ func conv2d3x3Stride2Pad1Im2Col(_ x: MLXArray, conv: Conv2d) -> MLXArray {
         widths: [IntOrPair((0, 0)), IntOrPair((1, 1)), IntOrPair((1, 1)), IntOrPair((0, 0))]
     )
 
+    // For small output matrices MLX can split the reduction across GPU
+    // partitions. A different sum in *either* stage can change the decoded
+    // words. Keep the implicit convolution's 16-channel order in this case.
+    let stable = preserveReductionOrder && w.dtype == .bfloat16 && cIn.isMultiple(of: 16)
+    let packed = w.dtype == .bfloat16 && cIn.isMultiple(of: 32)
+    let tile = stable ? 16 : (packed ? 32 : cIn)
+    let blocks = cIn / tile
     var taps: [MLXArray] = []
     taps.reserveCapacity(9)
     for kh in 0..<3 {
@@ -499,19 +507,39 @@ func conv2d3x3Stride2Pad1Im2Col(_ x: MLXArray, conv: Conv2d) -> MLXArray {
         for kw in 0..<3 {
             let wEnd = kw + (outW - 1) * 2 + 1
             let wSlice: MLXArrayIndex = .stride(from: kw, to: wEnd, by: 2)
-            taps.append(xp[0..., hSlice, wSlice, 0...])
+            taps.append(xp[0..., hSlice, wSlice, 0...].reshaped(b, outH, outW, blocks, tile))
         }
     }
 
     let cols = MLX.concatenated(taps, axis: -1).reshaped(b * outH * outW, 9 * cIn)
-    let weightT = w.reshaped(cOut, 9 * cIn).transposed(1, 0)
-    let out2D: MLXArray
-    if let bias = conv.bias {
-        out2D = MLX.addMM(bias, cols, weightT)
+    let weightT = w.reshaped(cOut, 9, blocks, tile).transposed(0, 2, 1, 3)
+        .reshaped(cOut, 9 * cIn).transposed(1, 0)
+    // Match Conv2d's rounding between the convolution and bias addition.
+    // A fused addMM can change BF16 logits enough to change the transcript.
+    let out: MLXArray
+    if stable {
+        // A single matrix pair selects the non-split Steel gather kernel.
+        let only = MLXArray([UInt32(0)])
+        out = MLX.gatherMM(cols, weightT, lhsIndices: only, rhsIndices: only)
+            .reshaped(b, outH, outW, cOut)
     } else {
-        out2D = MLX.matmul(cols, weightT)
+        out = MLX.matmul(cols, weightT).reshaped(b, outH, outW, cOut)
     }
-    return out2D.reshaped(b, outH, outW, cOut)
+    if let bias = conv.bias {
+        return out + bias
+    }
+    return out
+}
+
+/// Use the same accumulation policy for the two acoustic projections.
+/// MLX may split the last projection along K when K >= 3 * max(M, N).
+/// Choose once for both layers so rounding at the first GELU is consistent.
+func qwenDownsampleStem(_ x: MLXArray, second: Conv2d, third: Conv2d) -> MLXArray {
+    let finalRows = x.dim(0) * ((x.dim(1) + 3) / 4) * ((x.dim(2) + 3) / 4)
+    let reduction = 9 * third.weight.dim(3)
+    let preserveOrder = reduction >= 3 * max(finalRows, third.weight.dim(0))
+    let hidden = gelu(conv2d3x3Stride2Pad1Im2Col(x, conv: second, preserveReductionOrder: preserveOrder))
+    return gelu(conv2d3x3Stride2Pad1Im2Col(hidden, conv: third, preserveReductionOrder: preserveOrder))
 }
 
 final class Qwen3ASRAudioEncoder: Module {
@@ -618,8 +646,7 @@ final class Qwen3ASRAudioEncoder: Module {
             let batchLen = slice.count
             var x = MLX.stacked(slice, axis: 0).expandedDimensions(axis: -1)
             x = gelu(conv2d1(x))
-            x = gelu(conv2d3x3Stride2Pad1Im2Col(x, conv: conv2d2))
-            x = gelu(conv2d3x3Stride2Pad1Im2Col(x, conv: conv2d3))
+            x = qwenDownsampleStem(x, second: conv2d2, third: conv2d3)
             let f = x.dim(1), t = x.dim(2), c = x.dim(3)
             x = convOut(x.transposed(0, 2, 3, 1).reshaped(batchLen, t, c * f))
             let pe = x.dim(1) == chunkPeLen

@@ -230,7 +230,7 @@ struct QwenASRMLXPerfR5Smoke {
                         padding: 1,
                         bias: useBias
                     )
-                    // Give non-zero bias to exercise addMM epilogue
+                    // Exercise the rounding boundary before bias addition.
                     var params = Dictionary(uniqueKeysWithValues: conv.parameters().flattened().map { ($0.0, $0.1.asType(dtype)) })
                     if useBias {
                         params["bias"] = (MLXRandom.normal([s.cOut]) * Float(0.1)).asType(dtype)
@@ -354,8 +354,7 @@ struct QwenASRMLXPerfR5Smoke {
                     var outs: [MLXArray] = []
                     for s in stride(from: 0, to: chunks, by: bs) {
                         let e = min(s + bs, chunks)
-                        let y2 = gelu(conv2d3x3Stride2Pad1Im2Col(xIn[s..<e], conv: c2))
-                        let y3 = gelu(conv2d3x3Stride2Pad1Im2Col(y2, conv: c3))
+                        let y3 = qwenDownsampleStem(xIn[s..<e], second: c2, third: c3)
                         eval(y3)
                         outs.append(y3)
                     }
@@ -436,6 +435,27 @@ struct QwenASRMLXPerfR5Smoke {
                 format: "[4/4 24L BF16 AudioEncoder %-18s] Before=%.1fms -> After=%.1fms (%.2fx) | workVRAM: %.1fMB -> %.1fMB",
                 (c.label as NSString).utf8String!, bm, om, bm / max(0.01, om), baseWorkMB, optWorkMB
             ))
+        }
+        // A fused bias or a split reduction can move BF16 activations across
+        // a rounding boundary even when the usual maximum-error test passes.
+        do {
+            let small = (MLXRandom.normal([6, 64, 50, 480]) * Float(0.2)).asType(.bfloat16)
+            let layers = (0..<2).map { _ in
+                Conv2d(inputChannels: 480, outputChannels: 480, kernelSize: 3, stride: 2, padding: 1)
+            }
+            for layer in layers {
+                var params = Dictionary(uniqueKeysWithValues: layer.parameters().flattened().map {
+                    ($0.0, $0.1.asType(.bfloat16))
+                })
+                params["bias"] = (MLXRandom.normal([480]) * Float(0.1)).asType(.bfloat16)
+                try layer.update(parameters: ModuleParameters.unflattened(params), verify: .none)
+            }
+            let ref = gelu(layers[1](gelu(layers[0](small))))
+            let actual = qwenDownsampleStem(small, second: layers[0], third: layers[1])
+            eval(ref, actual)
+            let diff = maxAbsDiff(ref, actual)
+            try require(diff == 0, "Short BF16 stem changed with nonzero bias: \(diff)")
+            print("[BF16 short stem] PASS: 6 chunks, nonzero bias, exact output")
         }
         print("QwenASRMLXPerfR5Smoke: ALL EQUIVALENCE + FALLBACK + BENCHMARK CHECKS VERIFIED PASS")
     }
