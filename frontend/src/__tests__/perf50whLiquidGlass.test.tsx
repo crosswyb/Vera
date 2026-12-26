@@ -1002,4 +1002,167 @@ describe('50WH Round-3 Liquid Glass Engine, Controls Runtime & DOM Snapshot Spee
     expect(rafQueue.size).toBe(0)
     expect(rafCancelledCount).toBeGreaterThanOrEqual(0)
   })
+
+  it('dom-snapshot.ts: preserves found.pinned for off-region fixed/sticky siblings & fixed descendants escaping overflow containers', () => {
+    const styleEl = document.createElement('style')
+    styleEl.textContent = '.r4-sticky-hdr { position: sticky; top: 0; }'
+    document.head.appendChild(styleEl)
+
+    const root = document.createElement('div')
+    root.getBoundingClientRect = () => makeRect(0, 0, 1000, 15000)
+
+    // 1. Sticky header outside region (y: 0..56, inside viewport) styled via CSS rule only (no inline style)
+    const stickyHeader = document.createElement('header')
+    stickyHeader.className = 'r4-sticky-hdr'
+    stickyHeader.getBoundingClientRect = () => makeRect(0, 0, 800, 56)
+
+    // 2. Fixed toolbar outside region (y: 680..728, inside viewport)
+    const fixedBar = document.createElement('div')
+    fixedBar.style.position = 'fixed'
+    fixedBar.getBoundingClientRect = () => makeRect(0, 680, 800, 48)
+
+    // 3. Inline fixed element outside viewport (y: 1400..1440)
+    const offscreenInlineFixed = document.createElement('div')
+    offscreenInlineFixed.style.position = 'fixed'
+    offscreenInlineFixed.getBoundingClientRect = () => makeRect(0, 1400, 200, 40)
+
+    // 4. data-glass-skip subtree hosting a fixed child -> MUST NOT be scanned or added to found.pinned
+    const skippedBox = document.createElement('div')
+    skippedBox.setAttribute('data-glass-skip', '')
+    skippedBox.getBoundingClientRect = () => makeRect(0, 10, 200, 40)
+    const skippedFixed = document.createElement('div')
+    skippedFixed.style.position = 'fixed'
+    skippedFixed.getBoundingClientRect = () => makeRect(0, 10, 200, 40)
+    skippedBox.appendChild(skippedFixed)
+
+    // 5. Overflow:hidden container (NO fixed containing block) with a clipped-out wrapper hosting a fixed grandchild
+    const overflowNoCB = document.createElement('div')
+    overflowNoCB.style.overflow = 'hidden'
+    overflowNoCB.getBoundingClientRect = () => makeRect(0, 280, 400, 40) // Clips to y: 280..320
+
+    const clippedWrapper = document.createElement('div')
+    clippedWrapper.getBoundingClientRect = () => makeRect(0, 340, 400, 50) // Outside nextClip (280..320), inside region (300..420)
+    const escapingGrandchild = document.createElement('div')
+    escapingGrandchild.style.position = 'fixed'
+    escapingGrandchild.style.backgroundColor = 'rgb(11, 222, 33)'
+    escapingGrandchild.getBoundingClientRect = () => makeRect(20, 350, 80, 30)
+    clippedWrapper.appendChild(escapingGrandchild)
+    overflowNoCB.appendChild(clippedWrapper)
+
+    // 6. Overflow:hidden container WITH transform (establishes fixed containing block) -> fixed grandchild stays clipped out
+    const overflowWithCB = document.createElement('div')
+    overflowWithCB.style.overflow = 'hidden'
+    overflowWithCB.style.transform = 'translateZ(0)'
+    overflowWithCB.getBoundingClientRect = () => makeRect(420, 280, 300, 40)
+
+    const trappedWrapper = document.createElement('div')
+    trappedWrapper.getBoundingClientRect = () => makeRect(420, 340, 300, 50)
+    const trappedFixed = document.createElement('div')
+    trappedFixed.style.position = 'fixed'
+    trappedFixed.style.backgroundColor = 'rgb(222, 33, 44)'
+    trappedFixed.getBoundingClientRect = () => makeRect(440, 350, 80, 30)
+    trappedWrapper.appendChild(trappedFixed)
+    overflowWithCB.appendChild(trappedWrapper)
+
+    // 7. 500 off-viewport list rows below innerHeight -> still pruned before getComputedStyle even when found is passed!
+    const offscreenRows: HTMLDivElement[] = []
+    for (let i = 0; i < 500; i++) {
+      const row = document.createElement('div')
+      row.getBoundingClientRect = () => makeRect(0, 2000 + i * 24, 600, 20)
+      offscreenRows.push(row)
+    }
+
+    root.append(stickyHeader, fixedBar, offscreenInlineFixed, skippedBox, overflowNoCB, overflowWithCB, ...offscreenRows)
+    document.body.appendChild(root)
+
+    const paintedColors: string[] = []
+    const canvas = document.createElement('canvas')
+    const baseCtx = createMockCanvas2D(canvas, ctx2dCounts)
+    const ctx = new Proxy(baseCtx, {
+      get(target, prop, receiver) {
+        if (prop === 'fill') {
+          return () => {
+            paintedColors.push(String(target.fillStyle))
+          }
+        }
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+
+    const gcsSpy = vi.spyOn(window, 'getComputedStyle')
+    const found = { pinned: [] as Element[], touched: false, loose: false }
+    const region = { left: 0, top: 300, right: 800, bottom: 420 }
+    drawDom(ctx, root, {
+      origin: { left: 0, top: 300 },
+      region,
+      pinnedIn: region,
+      skip: (el) => el.hasAttribute('data-glass-skip'),
+      found,
+    })
+
+    expect(found.pinned).toContain(stickyHeader)
+    expect(found.pinned).toContain(fixedBar)
+    expect(found.pinned).toContain(offscreenInlineFixed)
+    expect(found.pinned).toContain(escapingGrandchild)
+    expect(found.pinned).not.toContain(skippedFixed)
+    expect(found.pinned).not.toContain(trappedFixed)
+    expect(found.touched).toBe(true) // escapingGrandchild painted inside region
+
+    expect(paintedColors).toContain('rgb(11, 222, 33)')
+    expect(paintedColors).not.toContain('rgb(222, 33, 44)')
+
+    // 500 off-viewport rows must NOT trigger getComputedStyle!
+    expect(gcsSpy.mock.calls.length).toBeLessThan(30)
+
+    root.remove()
+    styleEl.remove()
+  })
+
+  it('TranscriptPane bottom GlassInput preserves full-page refraction through top 32% transparent veil (no backdrop=".vera-bottom-veil")', async () => {
+    const { getGlassEngine } = await import('../components/liquid-glass/engine')
+    const engine = getGlassEngine()!
+    const meeting: MeetingRecord = { id: 'syn-m-veil', title: 'Synthetic Veil Meeting', state: 'active' }
+
+    const { container, unmount } = render(
+      <TranscriptPane
+        meeting={meeting}
+        effectiveTheme="light"
+        segments={[]}
+        questions={[]}
+        hasMoreOlder={false}
+        showingOlderPage={false}
+        loadingOlder={false}
+        followLatest={true}
+        focusedSegmentId={null}
+        selectedQuestionId={null}
+        isListening={false}
+        onFollowLatestChange={() => {}}
+        onLoadOlder={() => {}}
+        onReturnToLatest={() => {}}
+        onInspectSegment={() => {}}
+        onSelectQuestion={() => {}}
+        onAddUtterance={async () => {}}
+        onOpenQuestionFromComposer={() => {}}
+      />,
+    )
+
+    const scroller = container.querySelector('#transcript-scroller') as HTMLElement | null
+    const veil = container.querySelector('.vera-bottom-veil') as HTMLElement | null
+    const composerCanvas = veil?.querySelector('canvas') as HTMLCanvasElement | null
+    expect(veil).not.toBeNull()
+    expect(composerCanvas).not.toBeNull()
+
+    if (scroller && composerCanvas) {
+      scroller.getBoundingClientRect = () => makeRect(0, 60, 600, 700)
+      composerCanvas.getBoundingClientRect = () => makeRect(20, 680, 420, 56)
+      flushRaf(100)
+      const wakeSpy = vi.spyOn(engine, 'wake')
+      scroller.dispatchEvent(new Event('scroll', { bubbles: false }))
+      // Because composer GlassInput is NOT restricted to backdrop=".vera-bottom-veil",
+      // scrolling the underlying transcript scroller wakes the glass to refresh refraction!
+      expect(wakeSpy).toHaveBeenCalledTimes(1)
+    }
+
+    unmount()
+  })
 })

@@ -680,10 +680,46 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
   const originY = origin.top
   const deferred: { element: Element; opacity: number }[] = []
   type RectLike = { left: number; top: number; right: number; bottom: number }
+  const isEmptyRect = (r: RectLike) => r.right <= r.left || r.bottom <= r.top
   const hits = (rect: DOMRect, clip: RectLike | undefined) =>
-    !clip || (rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
+    !clip || (!isEmptyRect(clip) && rect.right > clip.left && rect.left < clip.right && rect.bottom > clip.top && rect.top < clip.bottom)
   const isClippingOverflow = (value: string) =>
     value === 'hidden' || value === 'auto' || value === 'scroll' || value === 'clip' || value === 'overlay'
+  const establishesFixedContainingBlock = (style: CSSStyleDeclaration) => {
+    if (style.transform && style.transform !== 'none') return true
+    if (style.perspective && style.perspective !== 'none') return true
+    if (style.filter && style.filter !== 'none') return true
+    if (style.backdropFilter && style.backdropFilter !== 'none') return true
+    const s = style as CSSStyleDeclaration & { translate?: string; rotate?: string; scale?: string }
+    if (s.translate && s.translate !== 'none') return true
+    if (s.rotate && s.rotate !== 'none') return true
+    if (s.scale && s.scale !== 'none') return true
+    if (style.contain && /\b(paint|layout|strict|content)\b/.test(style.contain)) return true
+    if (style.contentVisibility === 'auto') return true
+    if (style.willChange && /\b(transform|perspective|filter|backdrop-filter|contain)\b/.test(style.willChange)) return true
+    return false
+  }
+  const viewport: RectLike | undefined =
+    typeof window !== 'undefined' && window.innerWidth > 0 && window.innerHeight > 0
+      ? { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight }
+      : undefined
+  const collectFixed = (parent: Element, parentOpacity: number) => {
+    if (parentOpacity < 0.01) return
+    for (let node = parent.firstElementChild; node; node = node.nextElementSibling) {
+      if (skip?.(node)) continue
+      const childStyle = getComputedStyle(node)
+      if (childStyle.display === 'none' || childStyle.visibility === 'hidden') continue
+      const childOpacity = parentOpacity * (childStyle.opacity === '' ? 1 : Number(childStyle.opacity))
+      if (childOpacity < 0.01) continue
+      if (childStyle.position === 'fixed') {
+        deferred.push({ element: node, opacity: parentOpacity })
+        found?.pinned.push(node)
+        continue
+      }
+      if (establishesFixedContainingBlock(childStyle)) continue
+      if (node.childElementCount > 0) collectFixed(node, childOpacity)
+    }
+  }
   const lang = localeOf(document.documentElement.lang)
   const range = document.createRange()
 
@@ -704,7 +740,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       found?.pinned.push(element)
       return
     }
-    const drawChildren = (childClip: RectLike | undefined) => {
+    const drawChildren = (childClip: RectLike | undefined, clipsFixed = false) => {
       const inFlexOrGrid = /flex|grid/.test(style.display)
       const children: { node: ChildNode; childStyle: CSSStyleDeclaration | null; layer: number; z: number; rect?: DOMRect }[] = []
       for (const node of element.childNodes) {
@@ -718,11 +754,41 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         // `region` (so `position: fixed` / `sticky` descendants inside an overflow container stay
         // deferred and unclipped) still proceed to style inspection.
         const rect = node.getBoundingClientRect()
-        if (!isEmpty(rect) && !hits(rect, childClip) && (!region || !hits(rect, region))) continue
+        const empty = isEmpty(rect)
+        const inClip = !empty && hits(rect, childClip)
+        const inRegion = !empty && (!region || hits(rect, region))
+        if (!empty && !inClip && !inRegion) {
+          // Keep discovering `position: fixed` / `sticky` siblings inside the viewport (or
+          // explicitly styled as pinned) when `found` is requested so scroll-ride invalidation
+          // never misses a sticky header or fixed bar outside `region`, while still pruning
+          // thousands of off-viewport list rows before getComputedStyle.
+          if (!found) continue
+          const inlinePos = (node as HTMLElement).style?.position
+          if (inlinePos !== 'fixed' && inlinePos !== 'sticky' && (!viewport || !hits(rect, viewport))) continue
+          const pinnedStyle = getComputedStyle(node)
+          if (pinnedStyle.display === 'none' || pinnedStyle.visibility === 'hidden') continue
+          const childOpacity = opacity * (pinnedStyle.opacity === '' ? 1 : Number(pinnedStyle.opacity))
+          if (childOpacity < 0.01) continue
+          if (pinnedStyle.position === 'fixed' || pinnedStyle.position === 'sticky') {
+            deferred.push({ element: node, opacity })
+            found.pinned.push(node)
+          }
+          continue
+        }
         const childStyle = getComputedStyle(node)
         if (childStyle.display === 'none' || childStyle.visibility === 'hidden') continue
         if (childStyle.position !== 'fixed' && childStyle.position !== 'sticky' && childStyle.display !== 'contents') {
-          if (isEmpty(rect) || !hits(rect, childClip)) continue
+          if (empty || !inClip) {
+            // A clipped-out child inside an overflow container that does not establish a fixed
+            // containing block can still host `position: fixed` descendants that escape the clip.
+            if (!empty && inRegion && !clipsFixed && node.childElementCount > 0) {
+              const childOpacity = opacity * (childStyle.opacity === '' ? 1 : Number(childStyle.opacity))
+              if (childOpacity >= 0.01 && !establishesFixedContainingBlock(childStyle)) {
+                collectFixed(node, childOpacity)
+              }
+            }
+            continue
+          }
         }
         const [layer, z] = layerOf(childStyle, inFlexOrGrid)
         children.push({ node, childStyle, layer, z, rect: childStyle.display === 'contents' ? undefined : rect })
@@ -777,7 +843,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
     rect: DOMRect,
     box: Box,
     opacity: number,
-    drawChildren: (childClip: RectLike | undefined) => void,
+    drawChildren: (childClip: RectLike | undefined, clipsFixed?: boolean) => void,
     clip: RectLike | undefined,
   ) => {
     const radius = Math.min(parseFloat(style.borderTopLeftRadius) || 0, rect.width / 2, rect.height / 2)
@@ -852,6 +918,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       element !== document.documentElement &&
       (clipsX || clipsY)
     let nextClip = clip
+    const clipsFixed = clips && establishesFixedContainingBlock(style)
     if (clips) {
       ctx.save()
       ctx.beginPath()
@@ -862,12 +929,13 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       const top = clipsY ? (clip ? Math.max(clip.top, rect.top) : rect.top) : (clip?.top ?? -Infinity)
       const bottom = clipsY ? (clip ? Math.min(clip.bottom, rect.bottom) : rect.bottom) : (clip?.bottom ?? Infinity)
       nextClip = { left, top, right, bottom }
-      if (nextClip.right <= nextClip.left || nextClip.bottom <= nextClip.top) {
+      if (isEmptyRect(nextClip)) {
         ctx.restore()
+        if (!clipsFixed) collectFixed(element, opacity)
         return
       }
     }
-    drawChildren(nextClip)
+    drawChildren(nextClip, clipsFixed)
     if (clips) ctx.restore()
   }
   walk(root, 1)
