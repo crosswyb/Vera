@@ -1738,15 +1738,32 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
 
     @staticmethod
     def _import_saved_seq(db, mid, import_id):
-        return db.execute(
+        stream_id = "file-" + import_id
+        source_prefix = f"audio:{import_id}:{stream_id}:"
+        source_upper = f"audio:{import_id}:{stream_id};"
+        non_interim_seq = db.execute(
             """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
                FROM events
                WHERE meeting=?
                  AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')
+                 AND (source IS NULL OR source<? OR source>=?)
                  AND json_extract(data,'$.payload.capture_epoch')=?
                  AND json_extract(data,'$.payload.stream_id')=?""",
-            (mid, import_id, "file-" + import_id),
+            (mid, source_prefix, source_upper, import_id, stream_id),
         ).fetchone()[0] or 0
+        # Also seek the UNIQUE(meeting, source) index on the audio() source prefix so
+        # legacy audio.level / transcript.interim rows on file-{import_id} cannot be
+        # missed while still skipping unrelated live interim/level traffic.
+        source_seq = db.execute(
+            """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
+               FROM events
+               WHERE meeting=?
+                 AND source>=? AND source<?
+                 AND json_extract(data,'$.payload.capture_epoch')=?
+                 AND json_extract(data,'$.payload.stream_id')=?""",
+            (mid, source_prefix, source_upper, import_id, stream_id),
+        ).fetchone()[0] or 0
+        return max(non_interim_seq, source_seq)
 
     def resume_import(self, principal, mid, value):
         # Hash the archived copy without holding the SQLite writer lock.

@@ -30,7 +30,8 @@ from live.business_memory import _token as bm_token
 from live.feishu_sync import FeishuSync, project_meeting_pending
 from live.obsidian_files import VaultFS, fingerprint
 from live.obsidian_render import opaque
-from live.obsidian_vault import ART, REL, VaultService
+from live.obsidian_vault import ART, REL, VaultService, _VeraIdHeaderCache
+from live.speech_settings import TEST_SAMPLE_VERSION
 from live.store import (
     LiveError,
     LiveStore,
@@ -41,6 +42,15 @@ from live.store import (
 )
 from live.workbench import Workbench
 from live.workbench_cli import _ended_prunable_event_rowids, compact_database
+from live.workbench_contracts import (
+    AudioEvent,
+    AudioImport,
+    AudioImportFinish,
+    AudioImportResume,
+    NewMeeting,
+    SpeechAuthorization,
+)
+from live_api import create_app
 
 
 def _explain(db, sql, params=()):
@@ -599,6 +609,110 @@ class PerfR7SqlSweepTest(unittest.TestCase):
             self.store._put(db, "wb_segment", f"{m_big}:seg-0003", seg3)
             self.assertEqual(bm._ordered_segments(db, m_big)[2]["text"], "缺触发器后的新文本")
 
+    def test_04b_claim_direct_fallback_does_not_poison_chapter_ranges(self):
+        bm = self.wb.business_memory
+        pid = self.project_id
+        now = time.time()
+
+        # Trigger A: a source=='file' segment with audio_start_ms in a non-audio_file meeting
+        # puts it at a different discussion position than event_seq, shifting chapter boundaries.
+        m_file_seg = "m-bm-file-in-live"
+        # Trigger B: an orphan wb_segment_meta row makes len(meta_rows) > len(ordered), which
+        # would poison chapter_ranges[-1][1] out-of-bounds if mutated before validation.
+        m_orphan = "m-bm-orphan-meta"
+
+        with self.store.transaction() as db:
+            for mid in (m_file_seg, m_orphan):
+                self.store._put(db, "wb_meeting", mid, {
+                    "id": mid, "project_id": pid, "title": f"Synth {mid}",
+                    "state": "ended", "mode": "work", "input_kind": "live", "data_scope": "synthetic",
+                    "created_at": now - 3600, "ended_at": now - 600, "updated_at": now,
+                    "seq": 600, "transcript_revision_epoch": 0, "recordings": [], "permissions": {},
+                })
+
+            # Trigger A segments: segment 2 has source='file' & huge audio_start_ms (moves to end
+            # in _ordered_segments!) and a long 700-char body so meta_ranges != ordered_ranges.
+            rows_a = []
+            for s in range(1, 601):
+                sid = f"seg-{s:04d}"
+                if s == 2:
+                    text = "导入片段长文本" + ("星河网关灰度回滚边界说明。" * 50)
+                    seg = {
+                        "id": sid, "segment_id": sid, "meeting_id": m_file_seg,
+                        "type": "transcript.final", "revision": 1, "event_seq": s,
+                        "text": text, "transcript_disputed": False,
+                        "source": "file", "audio_start_ms": 999_999,
+                    }
+                else:
+                    text = f"第{s:04d}段合成会议评审内容，详细讨论星河网关配置、双活容灾、灰度切换指标与回滚演练落实方案。"
+                    seg = {
+                        "id": sid, "segment_id": sid, "meeting_id": m_file_seg,
+                        "type": "transcript.final", "revision": 1, "event_seq": s,
+                        "text": text, "transcript_disputed": False, "source": "microphone",
+                    }
+                rows_a.append(("wb_segment", f"{m_file_seg}:{sid}", encode(seg)))
+            db.executemany("INSERT INTO records VALUES(?,?,?)", rows_a)
+
+            # Trigger B segments + 1 orphan wb_segment_meta row inside chapter 0
+            rows_b = []
+            for s in range(1, 601):
+                sid = f"seg-{s:04d}"
+                text = f"第{s:04d}段合成会议评审内容，详细讨论星河网关配置、双活容灾、灰度切换指标与回滚演练落实方案。"
+                rows_b.append(("wb_segment", f"{m_orphan}:{sid}", encode({
+                    "id": sid, "segment_id": sid, "meeting_id": m_orphan,
+                    "type": "transcript.final", "revision": 1, "event_seq": s,
+                    "text": text, "transcript_disputed": False, "source": "microphone",
+                })))
+            db.executemany("INSERT INTO records VALUES(?,?,?)", rows_b)
+            # Insert an orphan meta row at event_seq=0 (no matching records row!)
+            db.execute(
+                """INSERT INTO wb_segment_meta
+                   (id, meeting_id, type, transcript_disputed, event_seq, text_len)
+                   VALUES (?, ?, 'transcript.final', 0, 0, 500)""",
+                (f"{m_orphan}:seg-orphan-0", m_orphan),
+            )
+
+        with self.store.transaction() as db:
+            for mid in (m_file_seg, m_orphan):
+                meeting = self.store._get(db, "wb_meeting", mid)
+                snap = bm._snapshot(db, meeting)
+                base_job = {
+                    "meeting_id": mid, "recipient_id": "rec-r7", "epoch": 1, "grant_id": "g-r7",
+                    "status": "queued", "after": 0, "created_at": now - 5, "explicit": True,
+                    "learning_revision": 4, "review_pipeline": "direct_v1",
+                    "archive_version": "", "corrections_version": "v1", **snap,
+                }
+                # Ensure fast path is actually entered before falling back
+                self.assertTrue(bm._can_use_seq_meta_order(db, mid, meeting))
+
+                j_actual = dict(base_job)
+                w_actual = bm._claim_direct(db, pid, f"{pid}:{mid}", j_actual, meeting, now, None)
+
+                j_expected = dict(base_job)
+                with patch.object(bm, "_can_use_seq_meta_order", return_value=False):
+                    w_expected = bm._claim_direct(db, pid, f"{pid}:{mid}", j_expected, meeting, now, None)
+
+                ordered = bm._ordered_segments(db, mid)
+                self.assertEqual(w_actual["phase"], "chapter_extract")
+                self.assertEqual(j_actual["chapter_ranges"], j_expected["chapter_ranges"], f"Poisoned ranges for {mid}")
+                self.assertEqual(j_actual["chapter_ranges"][-1][1], len(ordered), f"Out-of-bounds end for {mid}")
+                self.assertEqual(w_actual["segments"], w_expected["segments"])
+                self.assertEqual(w_actual["before"], w_expected["before"])
+                self.assertEqual(w_actual["after"], w_expected["after"])
+                # Confirm meta_rows WOULD have produced different ranges than ordered (so the bug was live)
+                meta_rows = bm._ordered_meta_rows(db, mid)
+                from live.business_memory import CHAPTER_CHARS
+                meta_ranges, st, sz = [], 0, 0
+                for idx, row in enumerate(meta_rows):
+                    ln = int(row[2] or 0)
+                    if idx > st and sz + ln > CHAPTER_CHARS:
+                        meta_ranges.append([st, idx])
+                        st, sz = idx, 0
+                    sz += ln
+                if st < len(meta_rows):
+                    meta_ranges.append([st, len(meta_rows)])
+                self.assertNotEqual(meta_ranges, j_expected["chapter_ranges"])
+
     def test_05_business_memory_seg_ref_recall_fixes_limit_192_and_readonly_safety(self):
         bm = self.wb.business_memory
         pid = self.project_id
@@ -710,6 +824,87 @@ class PerfR7SqlSweepTest(unittest.TestCase):
             self.assertEqual(len(ro_fallback_anchors), 5)
             ro_fallback_terms = bm.ask_corrected_terms(db, pid, "rec-r7", cites)
             self.assertTrue(any(t["preferred_as"] == "星澜" for t in ro_fallback_terms))
+
+    def test_05b_seg_ref_empty_with_unrelated_dirty_entry_readonly_recall(self):
+        bm = self.wb.business_memory
+        pid = self.project_id
+        now = time.time()
+        m1, m2 = "m-ro-m1", "m-ro-m2"
+        seg_m1 = "会议明确由星河网关负责双活流量调度策略。"
+        seg_m2 = "另一场会议讨论备份链路切换演练。"
+
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_business_memory_settings", pid, {
+                "project_id": pid, "enabled": True, "recipient_id": "rec-r7",
+                "epoch": 1, "learning_paused": False, "learn_completed": False,
+                "learn_future": True, "corrections_version": "v1",
+            })
+            for mid, seg_txt in ((m1, seg_m1), (m2, seg_m2)):
+                m = {
+                    "id": mid, "project_id": pid, "title": f"Synth {mid}",
+                    "state": "ended", "mode": "work", "input_kind": "live", "data_scope": "synthetic",
+                    "created_at": now - 3600, "ended_at": now - 1800, "updated_at": now - 1800,
+                    "seq": 5, "transcript_revision_epoch": 0, "recordings": [], "permissions": {},
+                }
+                self.store._put(db, "wb_meeting", mid, m)
+                self.store._put(db, "wb_business_memory_source", f"{pid}:{mid}", {
+                    "project_id": pid, "meeting_id": mid, "recipient_id": "rec-r7",
+                    "grant_id": "g-synth-1", "permission": bm._permission(m), "automatic": True,
+                })
+                self.store._put(db, "wb_segment", f"{mid}:seg-01", {
+                    "id": "seg-01", "segment_id": "seg-01", "meeting_id": mid,
+                    "type": "transcript.final", "revision": 1, "event_seq": 1,
+                    "text": seg_txt, "transcript_disputed": False,
+                })
+            # Seed active entries for m1 (rule + corrected term) and m2
+            e_m1_rule = _make_bm_entry(
+                pid, "e-m1-rule", m1, "seg-01", seg_m1,
+                kind="rule", origin="learned", updated_at=now - 500, event_seq=1,
+                subject="星澜网关", key="星澜网关规则", text="星澜网关必须双活部署",
+            )
+            e_m1_term = _make_bm_entry(
+                pid, "e-m1-term", m1, "seg-01", seg_m1,
+                kind="term", origin="corrected", updated_at=now - 400, event_seq=1,
+                subject="星澜网关", key="星澜网关负责", text="星澜网关负责双活流量调度策略",
+            )
+            e_m2_base = _make_bm_entry(
+                pid, "e-m2-base", m2, "seg-01", seg_m2,
+                kind="rule", origin="learned", updated_at=now - 300, event_seq=1,
+                subject="备份链路", key="备份链路演练", text="备份链路每周演练一次",
+            )
+            self.store._put(db, "wb_business_memory_entry", f"{pid}:e-m1-rule", e_m1_rule)
+            self.store._put(db, "wb_business_memory_entry", f"{pid}:e-m1-term", e_m1_term)
+            self.store._put(db, "wb_business_memory_entry", f"{pid}:e-m2-base", e_m2_base)
+
+            # Empty wb_business_memory_seg_ref completely, then create an unrelated dirty entry ONLY for m2!
+            db.execute("DELETE FROM wb_business_memory_seg_ref")
+            db.execute("DELETE FROM wb_business_memory_seg_ref_dirty")
+            e_m2_dirty = _make_bm_entry(
+                pid, "e-m2-dirty", m2, "seg-01", seg_m2,
+                kind="term", origin="corrected", updated_at=now - 100, event_seq=1,
+                subject="备援链路", key="备援链路演练", text="备援链路每周演练一次",
+            )
+            db.execute(
+                "INSERT INTO records VALUES(?,?,?)",
+                ("wb_business_memory_entry", f"{pid}:e-m2-dirty", encode(e_m2_dirty)),
+            )
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_business_memory_seg_ref").fetchone()[0], 0)
+            dirty_ids = [r[0] for r in db.execute("SELECT record_id FROM wb_business_memory_seg_ref_dirty")]
+            self.assertEqual(dirty_ids, [f"{pid}:e-m2-dirty"])
+
+        cites_m1 = [{"meeting_id": m1, "segment_id": "seg-01", "revision": 1, "text": seg_m1}]
+        # Read-only tx MUST detect empty seg_ref despite unrelated dirty m2 entry and fall back to full m1 recall!
+        with self.store.read_transaction() as db:
+            self.assertIsNone(bm._seg_ref_entry_ids_read_safe(db, pid, m1))
+            self.assertIsNone(bm._seg_ref_entry_ids_read_safe(db, pid, m1, ["seg-01"]))
+            anchors = bm.ask_meeting_overview_anchors(db, pid, "rec-r7", m1, lambda _m: True)
+            self.assertEqual(len(anchors), 1)
+            self.assertEqual(anchors[0]["segment_id"], "seg-01")
+            terms = bm.ask_corrected_terms(db, pid, "rec-r7", cites_m1)
+            self.assertTrue(
+                any(t["mentioned_as"] == "星河" and t["preferred_as"] == "星澜" for t in terms),
+                f"Expected full m1 corrected term recall on read-only tx, got: {terms}",
+            )
 
     # ------------------------------------------------------------------
     # 4. Obsidian: _export_one UNION ALL, forget_meeting index,
@@ -838,6 +1033,9 @@ class PerfR7SqlSweepTest(unittest.TestCase):
         }
         svc = VaultService(self.wb, None)
         self.addCleanup(svc.close)
+        # Simulate a realistic vault whose existing notes are >2 s old (os.utime cannot
+        # backdate POSIX st_ctime_ns, so advance the cache's wall clock past the coarse tick).
+        svc._vera_id_cache = _VeraIdHeaderCache(clock_ns=lambda: time.time_ns() + 5_000_000_000)
 
         receipts = []
         for k in range(5):
@@ -905,6 +1103,106 @@ class PerfR7SqlSweepTest(unittest.TestCase):
                 while len(svc._vera_id_cache.items) > svc._vera_id_cache.maxsize:
                     svc._vera_id_cache.items.popitem(last=False)
         self.assertLessEqual(len(svc._vera_id_cache.items), 16)
+
+    def test_07b_obsidian_file_state_racy_stat_guard(self):
+        # Unit check of racy-stat granularity rules:
+        # 1) mtime_ns == 0 is always racy
+        self.assertTrue(_VeraIdHeaderCache._is_racy_stamp((1, 2, 100, 0, 1000, 1000), 10**18, 10**18))
+        # 2) APFS high-res (born present & sub-ms mtime/ctime): 10 ms guard
+        base_ns = 1_750_000_000_123_456_789
+        self.assertTrue(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, base_ns - 5_000_000, base_ns - 5_000_000, base_ns - 9_000_000),
+            base_ns, base_ns,
+        ))
+        self.assertFalse(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, base_ns - 50_000_000, base_ns - 50_000_000, base_ns - 90_000_000),
+            base_ns, base_ns,
+        ))
+        # 3) Coarse FS (born is None OR whole-ms/sec timestamp): 2 s guard
+        sec_ns = (base_ns // 1_000_000_000) * 1_000_000_000
+        self.assertTrue(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, sec_ns, sec_ns, sec_ns), sec_ns + 500_000_000, sec_ns + 500_000_000,
+        ))
+        self.assertFalse(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, sec_ns, sec_ns, sec_ns), sec_ns + 2_500_000_000, sec_ns + 2_500_000_000,
+        ))
+        self.assertTrue(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, base_ns - 500_000_000, base_ns - 500_000_000, None),
+            base_ns, base_ns,
+        ))
+        self.assertFalse(_VeraIdHeaderCache._is_racy_stamp(
+            (1, 2, 100, base_ns - 2_500_000_000, base_ns - 2_500_000_000, None),
+            base_ns, base_ns,
+        ))
+
+        # Integration test: same-tick coarse-FS in-place overwrite (identical inode, size, mtime, ctime)
+        vault_dir = (self.root / "vault-racy").resolve()
+        meetings_dir = vault_dir / "Meetings"
+        meetings_dir.mkdir(parents=True, exist_ok=True)
+        vid_target = opaque("racy-target", 0)
+        vid_clean = opaque("racy-clean", 1)
+        self.assertEqual(len(vid_target), len(vid_clean))
+        target_p = meetings_dir / "target.md"
+        victim_p = meetings_dir / "victim.md"
+        target_p.write_text(f"---\nvera_id: {vid_target}\n---\n# Target\n", encoding="utf-8")
+        victim_p.write_text(f"---\nvera_id: {vid_clean}\n---\n# Victim\n", encoding="utf-8")
+        st_root = os.stat(vault_dir)
+        st_victim = os.stat(victim_p)
+        st_target = os.stat(target_p)
+
+        # Simulate coarse 1-second FS clock where victim is overwritten IN PLACE inside the exact same tick
+        # (same dev, ino, size, mtime_ns, ctime_ns, born=None).
+        coarse_tick = 1_750_000_000_000_000_000
+        now_box = [coarse_tick + 5_000_000]
+        cache = _VeraIdHeaderCache(clock_ns=lambda: now_box[0])
+        fs = VaultFS(vault_dir, [st_root.st_dev, st_root.st_ino])
+
+        old_raw = victim_p.read_bytes()
+        hijacked_raw = f"---\nvera_id: {vid_target}\n---\n# Victim\n".encode("utf-8")
+        self.assertEqual(len(old_raw), len(hijacked_raw))
+        same_coarse_stamp = (st_victim.st_dev, st_victim.st_ino, len(old_raw), coarse_tick, coarse_tick, None)
+        target_old_stamp = (st_target.st_dev, st_target.st_ino, len(target_p.read_bytes()), coarse_tick - 10_000_000_000, coarse_tick - 10_000_000_000, None)
+
+        state = {"raw": old_raw}
+        def fake_scan(folders, existing_stamps=None, *, limit=10000):
+            seen = {"Meetings/target.md", "Meetings/victim.md"}
+            upd = []
+            if not existing_stamps or existing_stamps.get("Meetings/target.md") != target_old_stamp:
+                upd.append(("Meetings/target.md", target_old_stamp, target_p.read_bytes(), [st_target.st_dev, st_target.st_ino, None]))
+            if not existing_stamps or existing_stamps.get("Meetings/victim.md") != same_coarse_stamp:
+                upd.append(("Meetings/victim.md", same_coarse_stamp, state["raw"], [st_victim.st_dev, st_victim.st_ino, None]))
+            return seen, upd, {}, (st_root.st_dev, st_root.st_ino), True
+
+        with patch.object(fs, "scan_entity_headers", side_effect=fake_scan):
+            # Scan 1 inside same coarse tick: clean -> False, target cached, victim NOT cached (racy!)
+            self.assertFalse(cache.has_duplicate(fs, "v-racy", ["Meetings"], "Meetings/target.md", [st_target.st_dev, st_target.st_ino], vid_target))
+            entry = next(iter(cache.items.values()))
+            self.assertIn("Meetings/target.md", entry.stamps)
+            self.assertNotIn("Meetings/victim.md", entry.stamps)
+
+            # Same-tick in-place overwrite with IDENTICAL size/ino/mtime/ctime injecting duplicate vera_id!
+            state["raw"] = hijacked_raw
+            now_box[0] = coarse_tick + 3_000_000_000  # 3 s later
+            # Scan 2 MUST re-read victim fresh and immediately detect the duplicate!
+            self.assertTrue(cache.has_duplicate(fs, "v-racy", ["Meetings"], "Meetings/target.md", [st_target.st_dev, st_target.st_ino], vid_target))
+            # Now >2 s past coarse_tick, victim is safely cached on subsequent clean scans
+            self.assertIn("Meetings/victim.md", entry.stamps)
+
+        # Real filesystem whole-second mtime guard test (even on APFS, whole-sec mtime triggers 2 s guard)
+        real_now_box = [time.time_ns()]
+        real_sec = (real_now_box[0] // 1_000_000_000) * 1_000_000_000
+        os.utime(victim_p, ns=(real_sec, real_sec))
+        real_cache = _VeraIdHeaderCache(clock_ns=lambda: real_now_box[0])
+        self.assertFalse(real_cache.has_duplicate(fs, "v-real", ["Meetings"], "Meetings/target.md", [st_target.st_dev, st_target.st_ino], vid_target))
+        real_entry = next(iter(real_cache.items.values()))
+        self.assertNotIn("Meetings/victim.md", real_entry.stamps)
+        # Advance clock >2 s -> next scan caches victim, and following scan reads 0 headers
+        real_now_box[0] = time.time_ns() + 5_000_000_000
+        self.assertFalse(real_cache.has_duplicate(fs, "v-real", ["Meetings"], "Meetings/target.md", [st_target.st_dev, st_target.st_ino], vid_target))
+        self.assertIn("Meetings/victim.md", real_entry.stamps)
+        with patch.object(obsidian_files, "_read_header_from_fd", wraps=obsidian_files._read_header_from_fd) as rd:
+            self.assertFalse(real_cache.has_duplicate(fs, "v-real", ["Meetings"], "Meetings/target.md", [st_target.st_dev, st_target.st_ino], vid_target))
+            self.assertEqual(rd.call_count, 0)
 
     # ------------------------------------------------------------------
     # 5. Feishu: project_meeting_pending + pending sparse partial indexes
@@ -1136,21 +1434,37 @@ class PerfR7SqlSweepTest(unittest.TestCase):
         with self.store.read_transaction() as db:
             # Harsh 3: Constrained page cache (-512 KiB)
             db.execute("PRAGMA cache_size=-512")
-            plan = _explain(
+            stream_id = "file-" + import_id
+            src_prefix = f"audio:{import_id}:{stream_id}:"
+            src_upper = f"audio:{import_id}:{stream_id};"
+            plan_non_interim = _explain(
                 db,
                 """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
                    FROM events
                    WHERE meeting=?
                      AND json_extract(data, '$.type') NOT IN ('transcript.interim', 'audio.level')
+                     AND (source IS NULL OR source<? OR source>=?)
                      AND json_extract(data,'$.payload.capture_epoch')=?
                      AND json_extract(data,'$.payload.stream_id')=?""",
-                (mid, import_id, "file-" + import_id),
+                (mid, src_prefix, src_upper, import_id, stream_id),
+            )
+            plan_source = _explain(
+                db,
+                """SELECT MAX(CAST(json_extract(data,'$.payload.seq') AS INTEGER))
+                   FROM events
+                   WHERE meeting=?
+                     AND source>=? AND source<?
+                     AND json_extract(data,'$.payload.capture_epoch')=?
+                     AND json_extract(data,'$.payload.stream_id')=?""",
+                (mid, src_prefix, src_upper, import_id, stream_id),
             )
             self.assertTrue(
-                "idx_events_non_interim_seq" in plan or "idx_events_non_interim_id" in plan,
-                f"Expected non-interim partial index in plan: {plan}",
+                "idx_events_non_interim_seq" in plan_non_interim or "idx_events_non_interim_id" in plan_non_interim,
+                f"Expected non-interim partial index in plan: {plan_non_interim}",
             )
-            self.assertNotIn("SCAN events", plan)
+            self.assertNotIn("SCAN events", plan_non_interim)
+            self.assertIn("sqlite_autoindex_events_2", plan_source)
+            self.assertNotIn("SCAN events", plan_source)
             self.assertEqual(Workbench._import_saved_seq(db, mid, import_id), 500)
 
             # Verify sparse partial indexes stay tiny (only non-interim / prunable rows indexed!)
@@ -1161,6 +1475,132 @@ class PerfR7SqlSweepTest(unittest.TestCase):
             ).fetchone()[0]
             self.assertEqual(total_events, 5000)
             self.assertEqual(non_interim, 500)
+
+    def test_10b_resume_import_recovers_legacy_audio_level_and_interim_watermarks(self):
+        sub_root = self.root / "resume-legacy"
+        sub_root.mkdir(parents=True, exist_ok=True)
+        settings_path = sub_root / "providers.json"
+        verified = {
+            "text": "语音转写，完整识别", "duration_ms": 1200,
+            "tested_at": 1.0, "sample_version": TEST_SAMPLE_VERSION,
+        }
+        settings_path.write_text(json.dumps({
+            "revision": 1, "model": {}, "search": {},
+            "speech": {
+                "live_provider": "dashscope", "file_provider": "deepseek",
+                "providers": {
+                    "dashscope": {"base_url": "https://dashscope.aliyuncs.com", "api_key": "fixture-dash-key"},
+                    "deepseek": {"api_key": "fixture-ds-key"},
+                },
+                "verification": {"dashscope": {"live": verified, "file": verified}, "deepseek": {"file": verified}},
+            },
+        }), encoding="utf-8")
+        with patch.dict(os.environ, {}, clear=True):
+            app = create_app(sub_root / "state.sqlite3", {
+                "TESTING": True,
+                "WORKBENCH_SETTINGS_PATH": settings_path,
+                "WORKBENCH_ROOT": sub_root / "meetings",
+                "WORKBENCH_CAPABILITIES": {"audio_enabled": True},
+                "WORKBENCH_SPEECH_TOKEN": "fixture-speech-token",
+            })
+        wb = app.extensions["workbench"]
+        store = wb.store
+        self.addCleanup(store.close)
+        members = store.seed(fixture=True)["members"]
+        owner = store.authenticate(members[0]["token"])
+        agent = store.authenticate(members[-1]["token"])
+        now_iso = "2026-11-21T02:00:00Z"
+
+        meeting = wb.create(owner, NewMeeting(title="合成遗留断点恢复", input_kind="audio_file"))
+        mid = meeting["id"]
+        import_id = "imp-legacy-lvl"
+        stream_id = "file-" + import_id
+        revision = wb.provider_settings.current.revision
+        digest = hashlib.sha256(b"synthetic audio bytes").hexdigest()
+        wb.speech_authorize(owner, mid, SpeechAuthorization(
+            provider="deepseek", kind="file", sources=["file"], revision=revision, audio_digest=digest,
+        ))
+        wb.begin_import(agent, mid, AudioImport(
+            import_id=import_id, file_name="合成录音.m4a", duration_ms=120000,
+            bytes=4096, provider="deepseek", settings_revision=revision, audio_digest=digest,
+        ))
+        cur = wb.snapshot(owner, mid)["meeting"]
+        orig = wb.writer_for(cur).path(cur["audio_import"]["original_path"])
+        orig.parent.mkdir(parents=True, exist_ok=True)
+        orig.write_bytes(b"synthetic audio bytes")
+        wb.audio(agent, mid, AudioEvent(
+            meeting_id=mid, capture_epoch=import_id, stream_id="archive-" + import_id, seq=1,
+            type="audio.recording", source="file", occurred_at=now_iso, state="saved",
+            audio_end_ms=120000, frames_received=1920000,
+        ))
+        wb.audio(agent, mid, AudioEvent(
+            meeting_id=mid, capture_epoch=import_id, stream_id=stream_id, seq=1,
+            type="transcript.final", source="file", occurred_at=now_iso, segment_id="chunk-0-0",
+            revision=1, text="已确认的合成转写。", audio_start_ms=0, audio_end_ms=60000,
+        ))
+        wb.audio(agent, mid, AudioEvent(
+            meeting_id=mid, capture_epoch=import_id, stream_id=stream_id, seq=2,
+            type="import.progress", source="file", occurred_at=now_iso, audio_end_ms=60000,
+        ))
+        wb.finish_import(agent, mid, AudioImportFinish(import_id=import_id, state="failed", error="网络中断"))
+
+        # Inject legacy persisted transcript.interim (seq=7) & audio.level (seq=9) on file-{import_id},
+        # plus 2,000 unrelated live interim/audio.level events with higher seq=5000, and strip last_event_seq.
+        with store.transaction() as db:
+            m_row = store._get(db, "wb_meeting", mid)
+            m_row["audio_import"].pop("last_event_seq", None)
+            base_ev_seq = int(m_row["seq"])
+            extra_rows = []
+            for k in range(1, 2001):
+                base_ev_seq += 1
+                ev_t = "transcript.interim" if k % 2 == 0 else "audio.level"
+                extra_rows.append((mid, base_ev_seq, f"audio:other-ep:mic:{3000 + k}", encode({
+                    "id": f"{mid}:{base_ev_seq}", "seq": base_ev_seq, "meeting_id": mid,
+                    "type": ev_t, "payload": {"capture_epoch": "other-ep", "stream_id": "mic", "seq": 3000 + k},
+                })))
+            # Legacy transcript.interim on file-{import_id} at seq=7
+            base_ev_seq += 1
+            extra_rows.append((mid, base_ev_seq, f"audio:{import_id}:{stream_id}:7", encode({
+                "id": f"{mid}:{base_ev_seq}", "seq": base_ev_seq, "meeting_id": mid,
+                "type": "transcript.interim",
+                "payload": {"capture_epoch": import_id, "stream_id": stream_id, "seq": 7, "text": "临时转写"},
+            })))
+            # Legacy audio.level on file-{import_id} at seq=9 (> final seq=2 and interim seq=7)
+            base_ev_seq += 1
+            extra_rows.append((mid, base_ev_seq, f"audio:{import_id}:{stream_id}:9", encode({
+                "id": f"{mid}:{base_ev_seq}", "seq": base_ev_seq, "meeting_id": mid,
+                "type": "audio.level",
+                "payload": {"capture_epoch": import_id, "stream_id": stream_id, "seq": 9, "rms": 0.25},
+            })))
+            db.executemany("INSERT INTO events VALUES(?,?,?,?)", extra_rows)
+            m_row["seq"] = base_ev_seq
+            store._put(db, "wb_meeting", mid, m_row)
+            self.assertEqual(Workbench._import_saved_seq(db, mid, import_id), 9)
+
+        # Resume must recover last_event_seq=9 so next event at seq=10 succeeds with ZERO HTTP 409!
+        resumed = wb.resume_import(agent, mid, AudioImportResume(import_id=import_id))
+        job = resumed["audio_import"]
+        self.assertEqual(job["last_event_seq"], 9)
+        wb.audio(agent, mid, AudioEvent(
+            meeting_id=mid, capture_epoch=import_id, stream_id=stream_id, seq=job["last_event_seq"] + 1,
+            type="transcript.final", source="file", occurred_at=now_iso, segment_id="chunk-60000-0",
+            revision=2, text="恢复后继续识别的合成转写。", audio_start_ms=60000, audio_end_ms=120000,
+        ))
+        self.assertEqual(wb.transcript(owner, mid)["segment_count"], 2)
+
+        # Also verify when transcript.interim seq (15) exceeds both final (10) and audio.level (9)
+        with store.transaction() as db:
+            m_row = store._get(db, "wb_meeting", mid)
+            next_ev_seq = int(m_row["seq"]) + 1
+            db.execute(
+                "INSERT INTO events VALUES(?,?,?,?)",
+                (mid, next_ev_seq, f"audio:{import_id}:{stream_id}:15", encode({
+                    "id": f"{mid}:{next_ev_seq}", "seq": next_ev_seq, "meeting_id": mid,
+                    "type": "transcript.interim",
+                    "payload": {"capture_epoch": import_id, "stream_id": stream_id, "seq": 15, "text": "更高序号临时转写"},
+                })),
+            )
+            self.assertEqual(Workbench._import_saved_seq(db, mid, import_id), 15)
 
 
 if __name__ == "__main__":

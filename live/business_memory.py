@@ -967,7 +967,7 @@ class BusinessMemory:
             return res
 
         found = _query()
-        if not found and not extra_dirty and self._needs_seg_ref_rebuild(db):
+        if not found and self._needs_seg_ref_rebuild(db):
             if _is_readonly():
                 return None
             try:
@@ -2697,57 +2697,60 @@ class BusinessMemory:
                 summary_hints, verification_hints = self._direct_hints(archive, use_archive)
                 total_chars = sum(int(r[2] or 0) for r in meta_rows) + sum(len(r["text"]) for r in revisions)
                 if total_chars > DIRECT_MEETING_CHARS:
-                    ranges = job.get("chapter_ranges")
-                    if not ranges:
-                        ranges, start, size = [], 0, 0
+                    meta_ranges = job.get("chapter_ranges")
+                    computed_meta_ranges = not meta_ranges
+                    if computed_meta_ranges:
+                        meta_ranges, start, size = [], 0, 0
                         for idx, row in enumerate(meta_rows):
                             length = int(row[2] or 0)
                             if idx > start and size + length > CHAPTER_CHARS:
-                                ranges.append([start, idx])
+                                meta_ranges.append([start, idx])
                                 start, size = idx, 0
                             size += length
                         if start < len(meta_rows):
-                            ranges.append([start, len(meta_rows)])
-                        job["chapter_ranges"] = ranges
-                        job.setdefault("chapter_index", 0)
-                        job.setdefault("chapter_drafts", [])
-                    chapter_index = job.get("chapter_index", 0)
-                    if chapter_index < len(ranges):
-                        start, end = ranges[chapter_index]
-                        b_start = max(0, start - _LEARNING_CONTEXT_SEGMENTS)
-                        a_end = min(len(meta_rows), end + _LEARNING_CONTEXT_SEGMENTS)
-                        slice_ids = [r[0] for r in meta_rows[b_start:a_end]]
-                        loaded = self._fetch_segments_by_ids(db, slice_ids)
-                        if (
-                            len(loaded) == len(slice_ids)
-                            and not any(
-                                s.get("source") == "file" and s.get("audio_start_ms") is not None
-                                for s in loaded
-                            )
-                        ):
-                            before_raw = loaded[:start - b_start]
-                            chapter = loaded[start - b_start:end - b_start]
-                            after_raw = loaded[end - b_start:]
-                            segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
-                            next_id = len(segments) + 1
-                            before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
-                            after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
-                            job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
-                                       dispatched=False, deadline=now + _LEASE_SECONDS)
-                            self.store._put(db, _JOB, key, job)
-                            return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
-                                    "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
-                                    "before": before, "segments": segments, "after": after,
-                                    "chapter_index": chapter_index, "chapter_total": len(ranges),
-                                    "summary_hints": summary_hints,
-                                    "verification_hints": verification_hints if chapter_index == 0 else []}
+                            meta_ranges.append([start, len(meta_rows)])
+                    meta_chapter_index = job.get("chapter_index", 0)
+                    meta_chapter_drafts = job.get("chapter_drafts", [])
+                    if meta_chapter_index < len(meta_ranges):
+                        start, end = meta_ranges[meta_chapter_index]
+                        if end <= len(meta_rows):
+                            b_start = max(0, start - _LEARNING_CONTEXT_SEGMENTS)
+                            a_end = min(len(meta_rows), end + _LEARNING_CONTEXT_SEGMENTS)
+                            slice_ids = [r[0] for r in meta_rows[b_start:a_end]]
+                            loaded = self._fetch_segments_by_ids(db, slice_ids)
+                            if (
+                                len(loaded) == len(slice_ids)
+                                and not any(
+                                    s.get("source") == "file" and s.get("audio_start_ms") is not None
+                                    for s in loaded
+                                )
+                            ):
+                                if computed_meta_ranges:
+                                    job["chapter_ranges"] = meta_ranges
+                                    job.setdefault("chapter_index", 0)
+                                    job.setdefault("chapter_drafts", [])
+                                before_raw = loaded[:start - b_start]
+                                chapter = loaded[start - b_start:end - b_start]
+                                after_raw = loaded[end - b_start:]
+                                segments = [{**seg, "id": n} for n, seg in enumerate(chapter, 1)]
+                                next_id = len(segments) + 1
+                                before = [{**seg, "id": next_id + i} for i, seg in enumerate(before_raw)]
+                                after = [{**seg, "id": next_id + len(before) + i} for i, seg in enumerate(after_raw)]
+                                job.update(status="running", leased_phase="chapter_extract", lease=uuid4().hex,
+                                           dispatched=False, deadline=now + _LEASE_SECONDS)
+                                self.store._put(db, _JOB, key, job)
+                                return {"phase": "chapter_extract", "meeting_id": mid, "recipient_id": job["recipient_id"],
+                                        "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
+                                        "before": before, "segments": segments, "after": after,
+                                        "chapter_index": meta_chapter_index, "chapter_total": len(meta_ranges),
+                                        "summary_hints": summary_hints,
+                                        "verification_hints": verification_hints if meta_chapter_index == 0 else []}
                     else:
-                        chapter_drafts = job.get("chapter_drafts", [])
-                        if not chapter_drafts and not revisions:
+                        if not meta_chapter_drafts and not revisions:
                             job.update(direct_done=True, direct_results=[], direct_rejected=[])
                             self._publish_direct(db, project, key, job, meeting)
                             return None
-                        cited_ids = {sid for draft in chapter_drafts for sid in draft.get("segment_ids", ())}
+                        cited_ids = {sid for draft in meta_chapter_drafts for sid in draft.get("segment_ids", ())}
                         prefix_len = len(mid) + 1
                         primary_pos = [i for i, r in enumerate(meta_rows) if r[0][prefix_len:] in cited_ids]
                         neighbor_pos = sorted({
@@ -2776,6 +2779,10 @@ class BusinessMemory:
                                 for k in range(len(loaded))
                             )
                         ):
+                            if computed_meta_ranges:
+                                job["chapter_ranges"] = meta_ranges
+                                job.setdefault("chapter_index", 0)
+                                job.setdefault("chapter_drafts", [])
                             segments = [{**seg, "id": n} for n, seg in enumerate(loaded, 1)]
                             segments.extend(self._manual_segment(revision, n) for n, revision in enumerate(
                                 revisions, len(segments) + 1))
@@ -2786,7 +2793,7 @@ class BusinessMemory:
                                     "lease": job["lease"], "meeting_date": _today(meeting["created_at"]),
                                     "before": [], "segments": segments, "after": [],
                                     "summary_hints": summary_hints, "verification_hints": verification_hints,
-                                    "chapter_candidates": [d["draft"] for d in chapter_drafts[:24]]}
+                                    "chapter_candidates": [d["draft"] for d in meta_chapter_drafts[:24]]}
 
         ordered = self._ordered_segments(db, mid)
         if not ordered and not revisions:

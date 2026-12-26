@@ -263,10 +263,28 @@ class _VeraIdFolderIndex:
 class _VeraIdHeaderCache:
     """Bounded LRU cache reusing VaultFS.scan_entity_headers incremental stat verification."""
 
-    def __init__(self, *, maxsize=16):
+    _APFS_RACY_NS = 10_000_000       # 10 ms on high-res birthtime FS (e.g. macOS APFS)
+    _COARSE_RACY_NS = 2_000_000_000  # 2 s on coarse-tick FS (Linux jiffy / FAT / exFAT / NFS / SMB)
+
+    def __init__(self, *, maxsize=16, clock_ns=time.time_ns):
         self.lock = threading.Lock()
         self.items = collections.OrderedDict()
         self.maxsize = maxsize
+        self._clock_ns = clock_ns
+
+    @classmethod
+    def _is_racy_stamp(cls, stamp, scan_start_ns, scan_end_ns):
+        if stamp is None:
+            return True
+        mtime_ns, ctime_ns, born = stamp[3], stamp[4], stamp[5]
+        if mtime_ns == 0:
+            return True
+        latest_ns = mtime_ns if mtime_ns >= ctime_ns else ctime_ns
+        if born is not None and (mtime_ns % 1_000_000) != 0 and (ctime_ns % 1_000_000) != 0:
+            tick_ns = cls._APFS_RACY_NS
+        else:
+            tick_ns = cls._COARSE_RACY_NS
+        return (scan_start_ns - tick_ns) <= latest_ns <= (scan_end_ns + tick_ns)
 
     def drop(self, vault_id):
         with self.lock:
@@ -291,6 +309,7 @@ class _VeraIdHeaderCache:
             else:
                 self.items.move_to_end(key)
         with entry.lock:
+            scan_start_ns = self._clock_ns()
             try:
                 seen_valid, updated, _dirs, _root_dev_ino, _all = fs.scan_entity_headers(
                     existing_roots, entry.stamps if entry.stamps else None
@@ -304,6 +323,7 @@ class _VeraIdHeaderCache:
                     if self.items.get(key) is entry:
                         self.items.pop(key, None)
                 raise
+            scan_end_ns = self._clock_ns()
             gone = entry.stamps.keys() - seen_valid
             for path in gone:
                 entry._remove(path)
@@ -311,7 +331,7 @@ class _VeraIdHeaderCache:
             for path, stamp, raw, seal in updated:
                 ids = frozenset(frontmatter_all_vera_ids(raw))
                 dev_ino = list(seal[:2])
-                if stamp is None:
+                if stamp is None or self._is_racy_stamp(stamp, scan_start_ns, scan_end_ns):
                     entry._remove(path)
                     if path != receipt_path and dev_ino != identity and target_id in ids:
                         unstable_dup = True
