@@ -344,6 +344,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   native,
   forceReadOnly = false,
   onOpenObsidianSettings,
+  consumeBootPrefetch,
 }: {
   forceReadOnly?: boolean
   api: LocalApi
@@ -351,6 +352,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onLocate: (id: string, revision?: number) => void
   native: boolean
   onOpenObsidianSettings?: () => void
+  consumeBootPrefetch?: (path: string) => Promise<unknown> | null
 }) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const [section, setSection] = useState<Section>('focus')
@@ -388,6 +390,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const preserveErrorNextReloadRef = useRef(false)
+  const forceFreshNextRef = useRef(false)
   const active = useRef(false)
   const lastPath = useRef('')
   const dispatch = useRef(false)
@@ -451,7 +454,18 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     lastPath.current = path
     setBusy(false)
     let settled = false
-    api<Page>(path, { fresh: true, signal: ctrl.signal })
+    const forceFresh = forceFreshNextRef.current
+    forceFreshNextRef.current = false
+    const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
+    const requestPromise = prefetched
+      ? (prefetched as Promise<Page>).catch((err) => {
+          if (err instanceof DOMException && err.name === 'AbortError' && !ctrl.signal.aborted) {
+            return api<Page>(path, { signal: ctrl.signal })
+          }
+          throw err
+        })
+      : api<Page>(path, forceFresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
+    requestPromise
       .then((data) => {
         settled = true
         if (id !== seq.current || ctrl.signal.aborted || !active.current) return
@@ -589,7 +603,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       return editor
     }
   }, [path, page?.run, page?.revision, page?.read_only, forceReadOnly])
-  const handleCardChange = useCallback(() => setReload((n) => n + 1), [])
+  const handleCardChange = useCallback(() => {
+    forceFreshNextRef.current = true
+    setReload((n) => n + 1)
+  }, [])
   const items = page?.items ?? []
   const clipped = section === 'focus' && !expanded
   const displayItems = useMemo(
@@ -631,7 +648,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     setError('')
     try {
       await work()
-      if (active.current && id === seq.current && refresh) setReload((x) => x + 1)
+      if (active.current && id === seq.current && refresh) {
+        forceFreshNextRef.current = true
+        setReload((x) => x + 1)
+      }
     } catch (e) {
       if (active.current && id === seq.current) setError(errorMessage(e))
     } finally {
@@ -701,6 +721,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (active.current && thisView === seq.current) {
         clearPollTimer()
         setPage((prev) => (prev ? { ...prev, state: r.state, generation_issue: undefined } : prev))
+        forceFreshNextRef.current = true
         setReload((n) => n + 1)
       }
     } catch (e) {
@@ -1136,7 +1157,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           <button
             type="button"
             className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-            onClick={() => setReload((n) => n + 1)}
+            onClick={() => {
+              forceFreshNextRef.current = true
+              setReload((n) => n + 1)
+            }}
           >
             刷新纪要
           </button>

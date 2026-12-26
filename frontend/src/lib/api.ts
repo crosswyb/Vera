@@ -17,6 +17,7 @@ export interface ApiRequestOptions {
   etag?: string
   fresh?: boolean
   snapshotPoll?: boolean
+  suppressUnauthorized?: boolean
   isCurrent?: () => boolean
   onAccessDenied?: () => void
   onServerTime?: (seconds: number) => void
@@ -53,7 +54,7 @@ function isPolledEtagPath(path: string): boolean {
   return (
     path === '/live/v2/home' ||
     path === '/live/v2/settings/business-memory' ||
-    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes)(?:[?]|$)/.test(path)
+    /^\/live\/v2\/meetings\/[^/]+\/(?:snapshot|speaker-local|minutes|claim-audit)(?:[?]|$)/.test(path)
   )
 }
 
@@ -139,7 +140,8 @@ export function createApiClient(config: ApiClientConfig) {
     const meetingLearning = /^\/live\/v2\/meetings\/[^/]+\/memory-learning(?:\/retry)?$/.test(path)
     const speakerLocalMeetingRead = /^\/live\/v2\/meetings\/[^/]+\/speaker-local(?:[?]|$)/.test(path)
     const minutesSectionRead = /^\/live\/v2\/meetings\/[^/]+\/minutes(?:[?]|$)/.test(path)
-    const noDiskCache = localMaterial || speakerReview || privateMinutes || opts.fresh === true
+    const claimAuditRead = /^\/live\/v2\/meetings\/[^/]+\/claim-audit$/.test(path)
+    const noDiskCache = localMaterial || speakerReview || privateMinutes || claimAuditRead || opts.fresh === true
     const skipMemoryEtag =
       opts.fresh === true ||
       localMaterial ||
@@ -227,7 +229,7 @@ export function createApiClient(config: ApiClientConfig) {
       if ((res.status === 401 || res.status === 403) && !opts.signal?.aborted &&
           config.getAuthGeneration() === generation && (!opts.isCurrent || opts.isCurrent())) {
         opts.onAccessDenied?.()
-        if (res.status === 401) config.onUnauthorized?.(generation)
+        if (res.status === 401 && !opts.suppressUnauthorized) config.onUnauthorized?.(generation)
       }
       if (res.status === 401) {
         let message = '访问凭证无效或已过期'

@@ -1,7 +1,9 @@
-import {useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {useCallback,useDeferredValue,useLayoutEffect,useMemo,useRef,useState} from 'react'
+import {useVirtualWindow} from '../../hooks/useVirtualWindow'
 
 export type ReadingBlock={kind:'speech'|'note'|'review';name?:string;label?:string;time?:string;paragraphs:{ordinal:number;text:string}[]}
 export type NamedDoc={title:string;sha256:string;filename:string;authorization_version:number;blocks:ReadingBlock[];notice:string}
+type FlatRow={ordinal:number;text:string;blockLabel:string;blockTime?:string;isBlockStart:boolean;isBlockEnd:boolean}
 const secondary='mac-btn-secondary !h-8 !px-3 text-xs'
 const fold=(text:string)=>text.normalize('NFKC').toLowerCase()
 function label(b:ReadingBlock){return b.kind==='speech'?(b.name||'未署名'):(b.label||(b.kind==='note'?'文字补充':'待核对'))}
@@ -9,29 +11,109 @@ function label(b:ReadingBlock){return b.kind==='speech'?(b.name||'未署名'):(b
 // All names, search text and matches live only in this mounted, authorized native dialog.
 // Only an in-memory scroll offset goes back to the caller. No navigation, HTML reader or external search.
 export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedDoc;startAt:number;close:(position:number)=>void;unavailable:()=>void}) {
-  const dialog=useRef<HTMLDialogElement>(null), area=useRef<HTMLDivElement>(null), search=useRef<HTMLInputElement>(null)
+  const dialog=useRef<HTMLDialogElement>(null), area=useRef<HTMLDivElement>(null), listRef=useRef<HTMLDivElement>(null), search=useRef<HTMLInputElement>(null)
   const [input,setInput]=useState(''),[index,setIndex]=useState(0)
+  const [canScroll,setCanScroll]=useState(true)
+  const deferredInput=useDeferredValue(input)
   const origin=useRef(0)
-  const words=fold(input.trim()), lines=useMemo(()=>doc.blocks.flatMap(b=>b.paragraphs.map(p=>({n:p.ordinal,t:fold(label(b)+' '+(b.time||'')+' '+p.text)}))),[doc])
-  const hits=useMemo(()=>words?lines.filter(p=>p.t.includes(words)).map(p=>p.n):[],[lines,words])
-  const matches=useMemo(()=>new Set(hits),[hits]),active=hits[index]
+
+  const {rows,ordinalToIndex}=useMemo(()=>{
+    const flat:FlatRow[]=[]
+    const map=new Map<number,number>()
+    for(let bi=0;bi<doc.blocks.length;bi++){
+      const b=doc.blocks[bi], blkLabel=label(b), paras=b.paragraphs
+      for(let pi=0;pi<paras.length;pi++){
+        const p=paras[pi]
+        map.set(p.ordinal,flat.length)
+        flat.push({ordinal:p.ordinal,text:p.text,blockLabel:blkLabel,blockTime:b.time,isBlockStart:pi===0,isBlockEnd:pi===paras.length-1})
+      }
+    }
+    return {rows:flat,ordinalToIndex:map}
+  },[doc])
+
+  // Lazily build NFKC-folded search index only when the user actually enters a query.
+  const foldedCacheRef=useRef<{doc:NamedDoc;lines:{n:number;t:string}[]}|null>(null)
+  const words=fold(input.trim())
+  const deferredWords=fold(deferredInput.trim())
+  const hits=useMemo(()=>{
+    if(!deferredWords)return []
+    if(foldedCacheRef.current?.doc!==doc){
+      const lines=new Array<{n:number;t:string}>(rows.length)
+      for(let i=0;i<rows.length;i++){
+        const r=rows[i]
+        lines[i]={n:r.ordinal,t:fold(r.blockLabel+' '+(r.blockTime||'')+' '+r.text)}
+      }
+      foldedCacheRef.current={doc,lines}
+    }
+    const lines=foldedCacheRef.current.lines
+    const out:number[]=[]
+    for(let i=0;i<lines.length;i++){
+      if(lines[i].t.includes(deferredWords))out.push(lines[i].n)
+    }
+    return out
+  },[doc,rows,deferredWords])
+
+  const matches=useMemo(()=>new Set(hits),[hits])
+  const safeIndex=hits.length?Math.min(index,hits.length-1):0
+  const active=hits[safeIndex]
+  const locateIndex=active!==undefined?(ordinalToIndex.get(active)??null):null
+  const locateKey=active!==undefined?`${deferredWords}:${safeIndex}:${active}`:null
+
+  const getItemKey=useCallback((i:number)=>String(rows[i]?.ordinal??i),[rows])
+  const virtual=useVirtualWindow({
+    count:canScroll?rows.length:0,
+    estimateSize:44,
+    scrollRef:area,
+    listRef,
+    overscan:8,
+    threshold:80,
+    resetKey:doc.sha256,
+    resetScroll:false,
+    measureVariable:true,
+    getItemKey,
+    locateIndex,
+    locateKey,
+    locateAlign:'center',
+  })
+  const isVirtualized=canScroll&&virtual.isVirtualized
+  const startIndex=isVirtualized?virtual.startIndex:0
+  const endIndex=isVirtualized?virtual.endIndex:rows.length
+
   const fail=useRef(unavailable);fail.current=unavailable
   useLayoutEffect(()=>{
     const d=dialog.current
     if(!d?.showModal){fail.current();return}
     try{d.showModal()}catch{fail.current();return}
-    if(area.current)area.current.scrollTop=startAt
+    const el=area.current
+    if(el){
+      if(typeof window!=='undefined'&&typeof window.getComputedStyle==='function'){
+        const oy=window.getComputedStyle(el).overflowY
+        if(oy==='visible'||oy==='clip')setCanScroll(false)
+      }
+      if(startAt>0){
+        el.scrollTop=startAt
+        el.dispatchEvent(new Event('scroll'))
+      }
+    }
     return ()=>{if(d.open)d.close()}
   },[])
   useLayoutEffect(()=>{
     if(!active||!area.current)return
     const el=area.current.querySelector<HTMLElement>('[data-reading-line="'+active+'"]')
-    if(el){const a=area.current.getBoundingClientRect(),b=el.getBoundingClientRect()
-      if(b.top<a.top+12||b.bottom>a.bottom-12)area.current.scrollTop+=b.top-a.top-20}
-  },[active])
+    if(el){
+      const a=area.current.getBoundingClientRect(),b=el.getBoundingClientRect()
+      if(b.top<a.top+12||b.bottom>a.bottom-12){
+        area.current.scrollTop+=b.top-a.top-20
+        if(isVirtualized)area.current.dispatchEvent(new Event('scroll'))
+      }
+    }
+  },[active,isVirtualized])
   function change(v:string){
     if(!words&&v.trim())origin.current=area.current?.scrollTop||0
-    if(words&&!v.trim()&&area.current)area.current.scrollTop=origin.current
+    if(words&&!v.trim()&&area.current){
+      area.current.scrollTop=origin.current
+      area.current.dispatchEvent(new Event('scroll'))
+    }
     setInput(v);setIndex(0)
   }
   function jump(delta:number){if(hits.length)setIndex(i=>(i+delta+hits.length)%hits.length)}
@@ -55,20 +137,24 @@ export function SpeakerReadingDialog({doc,startAt,close,unavailable}:{doc:NamedD
             value={input} onChange={e=>change(e.target.value)} onKeyDown={e=>{
               if(e.key==='Enter'&&!e.nativeEvent.isComposing){e.preventDefault();jump(e.shiftKey?-1:1)}
             }}/>
-          {words&&<><span role="status" className="text-[var(--muted)]">{hits.length?'第 '+(index+1)+' / '+hits.length+' 段':'未找到匹配段落'}</span>
+          {words&&<><span role="status" className="text-[var(--muted)]">{deferredWords!==words?'正在查找…':hits.length?'第 '+(safeIndex+1)+' / '+hits.length+' 段':'未找到匹配段落'}</span>
             <button type="button" className={secondary} disabled={hits.length<2} onClick={()=>jump(-1)}>上一段</button>
             <button type="button" className={secondary} disabled={hits.length<2} onClick={()=>jump(1)}>下一段</button></>}
         </div>
       </header>
-      <div ref={area} role="region" aria-label="实名稿正文" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+      <div ref={virtual.scrollRef} role="region" aria-label="实名稿正文" tabIndex={0} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         <div className="mx-auto max-w-[45rem] px-5 py-5 sm:px-8">
           <p className="mb-6 border-l-2 border-[var(--accent)] pl-3 text-sm leading-6 text-[var(--muted)]">{doc.notice}</p>
-          {doc.blocks.map((b,i)=><section key={i} className="mb-5">
-            <div className="flex flex-wrap items-baseline gap-3"><h3 className="font-semibold text-[var(--accent-ink)]">{label(b)}</h3>
-              {b.time&&<span className="tabular-nums text-xs text-[var(--muted)]">{b.time}</span>}</div>
-            {b.paragraphs.map(p=><p key={p.ordinal} data-reading-line={p.ordinal} data-match={matches.has(p.ordinal)||undefined}
-              data-active={active===p.ordinal||undefined} className="mt-1 whitespace-pre-wrap break-words text-base leading-7 text-[var(--body-ink)]">{p.text}</p>)}
-          </section>)}
+          <div ref={listRef}>
+            {isVirtualized&&virtual.paddingTop>0&&<div aria-hidden="true" style={{height:virtual.paddingTop}}/>}
+            {rows.slice(startIndex,endIndex).map(row=><div key={row.ordinal} ref={isVirtualized?virtual.getItemRef(String(row.ordinal)):undefined} className={row.isBlockEnd?'pb-5':undefined}>
+              {row.isBlockStart&&<div className="flex flex-wrap items-baseline gap-3"><h3 className="font-semibold text-[var(--accent-ink)]">{row.blockLabel}</h3>
+                {row.blockTime&&<span className="tabular-nums text-xs text-[var(--muted)]">{row.blockTime}</span>}</div>}
+              <p data-reading-line={row.ordinal} data-match={matches.has(row.ordinal)||undefined}
+                data-active={active===row.ordinal||undefined} className="mt-1 whitespace-pre-wrap break-words text-base leading-7 text-[var(--body-ink)]">{row.text}</p>
+            </div>)}
+            {isVirtualized&&virtual.paddingBottom>0&&<div aria-hidden="true" style={{height:virtual.paddingBottom}}/>}
+          </div>
         </div>
       </div>
     </article>
