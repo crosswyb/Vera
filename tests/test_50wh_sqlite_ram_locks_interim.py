@@ -743,11 +743,59 @@ class FiftyWinHuntRound2Test(unittest.TestCase):
         }
         record = {"source": "file", "epoch": "imp1", "path": "legacy-dir/01-import.m4a", "state": "saved"}
 
+        def verify():
+            return audio_file_identity(meeting, record, self.root / "meetings", verify_legacy_import=True)
+
+        original = audio_path.stat()
+        receipt = [original.st_dev, original.st_ino, original.st_size, original.st_mtime_ns]
+
+        def rewrite_preserving_mtime():
+            if sys.platform.startswith("linux"):
+                time.sleep(0.02)  # Linux filesystems can stamp ctime on coarse clock ticks.
+            audio_path.write_bytes(b"synthetic-audio-v2" * 1024)
+            os.utime(audio_path, ns=(original.st_atime_ns, original.st_mtime_ns))
+            changed = audio_path.stat()
+            self.assertEqual([changed.st_dev, changed.st_ino, changed.st_size, changed.st_mtime_ns], receipt)
+
         with patch("live.recording_archive.hashlib.file_digest", wraps=hashlib.file_digest) as spy_hash:
             for _ in range(5):
-                ident = audio_file_identity(meeting, record, self.root / "meetings", verify_legacy_import=True)
-                self.assertIsNotNone(ident)
-            self.assertEqual(spy_hash.call_count, 1, "Cached (path, dev, ino, size, mtime_ns) must hash only once")
+                self.assertEqual(verify(), receipt)
+            self.assertEqual(spy_hash.call_count, 1, "Unchanged legacy audio must hash only once")
+
+            rewrite_preserving_mtime()
+            self.assertIsNone(verify(), "A restored mtime must not hide changed audio")
+
+        audio_path.write_bytes(b"synthetic-audio-v1" * 1024)
+        os.utime(audio_path, ns=(original.st_atime_ns, original.st_mtime_ns))
+        self.assertEqual(verify(), receipt)
+        if sys.platform.startswith("linux"):
+            time.sleep(0.02)
+        if sys.platform == "darwin":
+            subprocess.run(["xattr", "-w", "com.vera.synthetic.test", "1", str(audio_path)], check=True)
+        elif hasattr(os, "setxattr"):
+            try:
+                os.setxattr(audio_path, b"user.vera_synthetic", b"1")
+            except OSError:
+                audio_path.chmod(0o600)
+        else:
+            audio_path.chmod(0o600)
+        with patch("live.recording_archive.hashlib.file_digest", wraps=hashlib.file_digest) as spy_hash:
+            self.assertEqual(verify(), receipt, "Metadata-only changes must allow playback")
+            self.assertEqual(verify(), receipt)
+            self.assertEqual(spy_hash.call_count, 1, "Refresh once after metadata changes, then reuse")
+
+        real_hash = hashlib.file_digest
+
+        def rewrite_after_hash(stream, algorithm):
+            digest = real_hash(stream, algorithm)
+            rewrite_preserving_mtime()
+            return digest
+
+        with _LEGACY_IMPORT_DIGEST_LOCK:
+            _LEGACY_IMPORT_DIGEST_CACHE.clear()
+        with patch("live.recording_archive.hashlib.file_digest", side_effect=rewrite_after_hash):
+            self.assertIsNone(verify(), "A change during hashing must invalidate the result")
+        self.assertIsNone(verify())
 
         # Tampering with file size/content MUST miss cache and fail verification!
         audio_path.write_bytes(b"tampered-audio-v2" * 1200)

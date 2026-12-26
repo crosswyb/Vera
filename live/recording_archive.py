@@ -22,9 +22,42 @@ _LEGACY_IMPORT_DIGEST_LOCK = threading.Lock()
 _LEGACY_IMPORT_DIGEST_MAX = 256
 
 
-def identity(path):
-    st = path.lstat()
+def _identity_from_stat(st):
     return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def identity(path):
+    return _identity_from_stat(path.lstat())
+
+
+def _legacy_import_digest_matches(path, initial_stat, expected_digest):
+    # ctime invalidates only this process's cache. An xattr change must allow a
+    # fresh digest check without changing the four-field persisted receipt.
+    def stamp(st):
+        return (*_identity_from_stat(st), st.st_ctime_ns)
+
+    before = stamp(initial_stat)
+    cache_key = (str(path.resolve()), *before)
+    with _LEGACY_IMPORT_DIGEST_LOCK:
+        cached_digest = _LEGACY_IMPORT_DIGEST_CACHE.get(cache_key)
+        if cached_digest is not None:
+            _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
+            return cached_digest == expected_digest
+
+    with path.open("rb") as stream:
+        if stamp(os.fstat(stream.fileno())) != before:
+            return False
+        actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if actual_digest != expected_digest or stamp(os.fstat(stream.fileno())) != before:
+            return False
+    if stamp(path.lstat()) != before:
+        return False
+    with _LEGACY_IMPORT_DIGEST_LOCK:
+        _LEGACY_IMPORT_DIGEST_CACHE[cache_key] = actual_digest
+        _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
+        while len(_LEGACY_IMPORT_DIGEST_CACHE) > _LEGACY_IMPORT_DIGEST_MAX:
+            _LEGACY_IMPORT_DIGEST_CACHE.popitem(last=False)
+    return True
 
 
 def same_persisted_identity(expected, current) -> bool:
@@ -71,8 +104,9 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
             return None
         root_dev = root_resolved.lstat().st_dev
         folder_dev = folder.lstat().st_dev
-        current = identity(path)
-        if current[0] != folder_dev or folder_dev != root_dev:
+        current_stat = path.lstat()
+        current = _identity_from_stat(current_stat)
+        if not stat.S_ISREG(current_stat.st_mode) or current[0] != folder_dev or folder_dev != root_dev:
             return None
         stage = record.get("archive_stage")
         if stage and (not record.get("closed_identity")
@@ -118,28 +152,10 @@ def audio_file_identity(meeting, record, root, *, verify_legacy_import=False):
             original = meeting.get("audio_import") or {}
             if original.get("original_path") == relative and original.get("import_id") == record.get("epoch"):
                 if original.get("audio_digest"):
-                    if verify_legacy_import:
-                        expected_digest = original["audio_digest"]
-                        cache_key = (str(path.resolve()), current[0], current[1], current[2], current[3])
-                        with _LEGACY_IMPORT_DIGEST_LOCK:
-                            cached_digest = _LEGACY_IMPORT_DIGEST_CACHE.get(cache_key)
-                            if cached_digest is not None:
-                                _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
-                        if cached_digest is not None:
-                            if cached_digest == expected_digest:
-                                expected = current
-                        else:
-                            with path.open("rb") as stream:
-                                actual_digest = hashlib.file_digest(stream, "sha256").hexdigest()
-                            after = identity(path)
-                            if actual_digest == expected_digest:
-                                expected = after
-                                if after == current:
-                                    with _LEGACY_IMPORT_DIGEST_LOCK:
-                                        _LEGACY_IMPORT_DIGEST_CACHE[cache_key] = actual_digest
-                                        _LEGACY_IMPORT_DIGEST_CACHE.move_to_end(cache_key)
-                                        while len(_LEGACY_IMPORT_DIGEST_CACHE) > _LEGACY_IMPORT_DIGEST_MAX:
-                                            _LEGACY_IMPORT_DIGEST_CACHE.popitem(last=False)
+                    if verify_legacy_import and _legacy_import_digest_matches(
+                        path, current_stat, original["audio_digest"]
+                    ):
+                        expected = current
                 elif (
                     not has_explicit_receipt_key
                     and "closed_identity" not in record
