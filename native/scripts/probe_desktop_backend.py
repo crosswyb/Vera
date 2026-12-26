@@ -3,15 +3,58 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
+import posixpath
+import re
 import select
 import stat
 import subprocess
 import tempfile
 import time
 import urllib.request
+
+
+class _WorkbenchPage(HTMLParser):
+    has_entry = False
+
+    def handle_starttag(self, tag, attrs):
+        attr = dict(attrs)
+        if tag == "script" and attr.get("type") == "module" and attr.get("src") == "/static/app/workbench.js":
+            self.has_entry = True
+
+
+# Vite emits literal ESM imports. A filename in its preload hint table alone
+# does not make a chunk reachable, and old files can linger in a build tree.
+_JS_IMPORT = re.compile(
+    rb"""\b(?:import\s*(?:\(\s*)?|from\s*)["']((?:\.\.?/|/static/app/)[a-zA-Z0-9_./-]+\.js)["']"""
+)
+
+
+def _verify_settings_routes(entry, request):
+    """Check the served module graph, reusing the one entry download even across cycles."""
+    root = "/static/app/workbench.js"
+    seen = {root}
+    pending = [(root, entry)]
+    missing = {b"/live/v2/settings/speech", b"/live/v2/feishu/settings"}
+    while pending:
+        parent, script = pending.pop()
+        missing = {route for route in missing if route not in script}
+        for relative in _JS_IMPORT.findall(script):
+            path = posixpath.normpath(posixpath.join(posixpath.dirname(parent), relative.decode("ascii")))
+            if path in seen:
+                continue
+            if not re.fullmatch(r"/static/app/chunks/[a-zA-Z0-9_-]+\.js", path):
+                raise AssertionError("Unexpected workbench module location")
+            seen.add(path)
+            status, body = request(path, authenticated=False)
+            if status != 200 or not body.strip() or body.lstrip().startswith(b"<"):
+                raise AssertionError(f"Missing workbench module: {path}")
+            pending.append((path, body))
+    if missing:
+        raise AssertionError("Speech or Feishu settings route missing from the served workbench")
 
 
 def _finish_subprocess(process, label, timeout=30):
@@ -125,7 +168,11 @@ def probe(backend, expected_filelock, *, poll_initial=0.015, poll_max=0.10):
                 status, data = initial_responses[kind]
                 assert status == 200 and len(data) > 200
                 result[kind] = {"status": status, "bytes": len(data)}
-            js_bundle = initial_responses["js"][1]
+            page = _WorkbenchPage()
+            page.feed(initial_responses["html"][1].decode("utf-8"))
+            page.close()
+            assert page.has_entry, "Workbench page does not mount the checked module"
+            _verify_settings_routes(initial_responses["js"][1], request)
 
             status, data = initial_responses["home"]
             caps = json.loads(data)["capabilities"]
@@ -148,13 +195,11 @@ def probe(backend, expected_filelock, *, poll_initial=0.015, poll_max=0.10):
             assert all(receipt["status"] == "not_tested" for kinds in speech["verification"].values()
                        for receipt in kinds.values())
             assert handshake.get("speech_token") and handshake["speech_token"] != handshake["owner_token"]
-            assert b"/live/v2/settings/speech" in js_bundle
             result["speech_settings"] = "Apple defaults, cloud services awaiting tests, bundled speech UI, private native token"
 
             status, data = initial_responses["feishu"]
             sync = json.loads(data)
             assert status == 200 and not sync["settings"]["enabled"] and sync["jobs"] == []
-            assert b"/live/v2/feishu/settings" in js_bundle
             result["feishu"] = "new workspace starts disabled, settings API and bundled frontend available"
 
             draft = {"revision": settings["revision"],

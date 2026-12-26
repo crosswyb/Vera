@@ -54,6 +54,7 @@ import { MinutesWorkspace,LivePersonalNotes } from './MinutesWorkspace'
 import { ClaimAuditPane } from './ClaimAuditPane'
 import { MeetingFilesPane } from './MeetingFilesPane'
 import { MarkdownView } from '../common/MarkdownView'
+import { LazyDetails } from '../common/LazyDetails'
 import type { BackgroundLiveMeetingInfo } from '../../lib/navigation'
 import type {
   AuditPromoteContext,
@@ -69,6 +70,7 @@ import type {
   MeetingTabKey,
   NativeState,
   QuestionRecord,
+  RecordingInfo,
   SpeechGapRecord,
   TranscriptSegment,
 } from '../../lib/types'
@@ -231,6 +233,7 @@ export interface MeetingViewProps {
   speakerProfilesAvailable?: boolean
   speakerLocalAvailable?: boolean
   localApi?: LocalApi
+  consumeBootPrefetchedMinutes?: (path: string) => Promise<unknown> | null
   snapshot: MeetingSnapshot | null
   loading: boolean
   snapshotFailed?: boolean
@@ -851,6 +854,20 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
   const handleRetryClaimAuditLoad = useCallback(() => {
     claimAuditCallbacksRef.current.onRetryClaimAuditLoad?.()
   }, [])
+  const snapshotRecordings = snapshot?.meeting.recordings
+  const recordingsByEpochSource = useMemo(() => {
+    const map = new Map<string, RecordingInfo>()
+    const recs = snapshotRecordings ?? []
+    for (let i = 0; i < recs.length; i++) {
+      const r = recs[i]
+      const ep = r.epoch || r.capture_epoch
+      if (ep && r.source) {
+        const key = `${ep}\0${r.source}`
+        if (!map.has(key)) map.set(key, r)
+      }
+    }
+    return map
+  }, [snapshotRecordings])
 
   if (!snapshot) {
     if (props.snapshotFailed) {
@@ -1553,88 +1570,92 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         )}
 
         {speechGaps.length > 0 && (
-          <details className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px]">
-            <summary className="cursor-pointer font-medium text-[var(--warning)] select-none">
-              有 {speechGaps.length} 段音频未能完成实时转写（点击查看时段与原因）
-            </summary>
-            <ul className="mt-2 space-y-1.5 text-[var(--body-ink)]">
-              {speechGaps.map((gap, idx) => {
-                const startMs = gap.start_ms ?? gap.audio_start_ms
-                const endMs = gap.end_ms ?? gap.audio_end_ms
-                const hasRange = typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
-                const durationSec = hasRange ? Math.max(0.1, (endMs - startMs) / 1000) : null
-                const range = hasRange
-                  ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
-                  : ''
-                const matchedRec =
-                  gap.capture_epoch && gap.source
-                    ? (meeting.recordings ?? []).find(
-                        (r) => (r.epoch || r.capture_epoch) === gap.capture_epoch && r.source === gap.source,
-                      )
-                    : undefined
-                const recordingId =
-                  gap.recording_id ||
-                  (matchedRec && (matchedRec.state === 'saved' || matchedRec.state === 'partial')
-                    ? matchedRec.id
-                    : undefined)
-                const gapRecState = gap.recording_state || matchedRec?.state
-                const gapEpochState =
-                  gap.epoch_state ||
-                  (gap.capture_epoch ? meeting.capture_epochs?.[gap.capture_epoch]?.state : undefined)
-                const baseReasonText =
-                  gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
-                    ? '暂停或停止收听时，末尾音频尚未完成实时转写'
-                    : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
-                      gap.reason ||
-                      gap.detail ||
-                      '语音识别短暂中断'
-                const sleepSaveSuffix = gap.code === 'system_sleep'
-                  ? `（${sleepRecordingMessage(gapRecState, gapEpochState, recordingId)}）`
-                  : ''
-                const reasonText = `${baseReasonText}${sleepSaveSuffix}`
-                const formattedCauses = (gap.causes ?? [])
-                  .map(formatSpeechGapCause)
-                  .filter(Boolean)
-                return (
-                  <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
-                    <span>
-                      {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
-                      {range ? `${range} · ` : ''}
-                      {reasonText}
-                      {formattedCauses.length > 0 ? `（${formattedCauses.join(' → ')}）` : ''}
-                    </span>
-                    {recordingId && nativeAvailable && (
-                      <button
-                        type="button"
-                        onClick={() => props.onOpenRecording(recordingId)}
-                        className="text-[var(--accent-ink)] hover:underline font-medium shrink-0 cursor-pointer"
-                      >
-                        打开原录音
-                      </button>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-            <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
-              <button
-                type="button"
-                onClick={() => props.onMeetingTabChange('files')}
-                className="text-[var(--accent-ink)] hover:underline cursor-pointer"
-              >
-                前往「会议文件」查看或重新转写录音
-              </button>
-              {hasSpeechServiceError && (
-                <button
-                  type="button"
-                  onClick={props.onOpenAudioSettings}
-                  className="text-[var(--body-ink)] hover:underline cursor-pointer"
-                >
-                  检查语音设置
-                </button>
-              )}
-            </div>
-          </details>
+          <LazyDetails
+            eager={speechGaps.length <= 3}
+            className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px]"
+            summaryClassName="cursor-pointer font-medium text-[var(--warning)] select-none"
+            summary={`有 ${speechGaps.length} 段音频未能完成实时转写（点击查看时段与原因）`}
+          >
+            {() => (
+              <>
+                <ul className="mt-2 space-y-1.5 text-[var(--body-ink)]">
+                  {speechGaps.map((gap, idx) => {
+                    const startMs = gap.start_ms ?? gap.audio_start_ms
+                    const endMs = gap.end_ms ?? gap.audio_end_ms
+                    const hasRange = typeof startMs === 'number' && typeof endMs === 'number' && endMs >= startMs
+                    const durationSec = hasRange ? Math.max(0.1, (endMs - startMs) / 1000) : null
+                    const range = hasRange
+                      ? `${audioTime(startMs)} - ${audioTime(endMs)}${durationSec !== null ? `（约 ${durationSec < 10 ? durationSec.toFixed(1) : Math.round(durationSec)} 秒）` : ''}`
+                      : ''
+                    const matchedRec =
+                      gap.capture_epoch && gap.source
+                        ? recordingsByEpochSource.get(`${gap.capture_epoch}\0${gap.source}`)
+                        : undefined
+                    const recordingId =
+                      gap.recording_id ||
+                      (matchedRec && (matchedRec.state === 'saved' || matchedRec.state === 'partial')
+                        ? matchedRec.id
+                        : undefined)
+                    const gapRecState = gap.recording_state || matchedRec?.state
+                    const gapEpochState =
+                      gap.epoch_state ||
+                      (gap.capture_epoch ? meeting.capture_epochs?.[gap.capture_epoch]?.state : undefined)
+                    const baseReasonText =
+                      gap.code === 'speech_finalization_interrupted' && !gap.causes?.length
+                        ? '暂停或停止收听时，末尾音频尚未完成实时转写'
+                        : (gap.code && SPEECH_GAP_REASONS[gap.code]) ||
+                          gap.reason ||
+                          gap.detail ||
+                          '语音识别短暂中断'
+                    const sleepSaveSuffix = gap.code === 'system_sleep'
+                      ? `（${sleepRecordingMessage(gapRecState, gapEpochState, recordingId)}）`
+                      : ''
+                    const reasonText = `${baseReasonText}${sleepSaveSuffix}`
+                    const formattedCauses = (gap.causes ?? [])
+                      .map(formatSpeechGapCause)
+                      .filter(Boolean)
+                    return (
+                      <li key={gap.id || `${gap.capture_epoch || 'gap'}-${startMs ?? idx}-${idx}`} className="flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          {gap.source ? `[${SPEECH_SOURCE_LABELS[gap.source] || gap.source}] ` : ''}
+                          {range ? `${range} · ` : ''}
+                          {reasonText}
+                          {formattedCauses.length > 0 ? `（${formattedCauses.join(' → ')}）` : ''}
+                        </span>
+                        {recordingId && nativeAvailable && (
+                          <button
+                            type="button"
+                            onClick={() => props.onOpenRecording(recordingId)}
+                            className="text-[var(--accent-ink)] hover:underline font-medium shrink-0 cursor-pointer"
+                          >
+                            打开原录音
+                          </button>
+                        )}
+                      </li>
+                    )
+                  })}
+                </ul>
+                <div className="mt-2 flex flex-wrap items-center gap-3 text-[12px]">
+                  <button
+                    type="button"
+                    onClick={() => props.onMeetingTabChange('files')}
+                    className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                  >
+                    前往「会议文件」查看或重新转写录音
+                  </button>
+                  {hasSpeechServiceError && (
+                    <button
+                      type="button"
+                      onClick={props.onOpenAudioSettings}
+                      className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                    >
+                      检查语音设置
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </LazyDetails>
         )}
 
         {showResearchWarning && (
@@ -1688,89 +1709,93 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
         )}
 
         {detectionTasks.length > 0 && (
-          <details className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px]">
-            <summary className="cursor-pointer font-medium text-[var(--warning)] select-none">
-              有 {detectionTasks.length} 条问题识别待核查
-            </summary>
-            <div className="mt-2 space-y-2">
-              {detectionTasks.map((task) => {
-                const isTaskRunning = task.state === 'pending' || task.state === 'running'
-                const isThisRetrying = detectionBusy === `${task.id}:retry` || isTaskRunning
-                const isThisDismissing = detectionBusy === `${task.id}:dismiss`
-                const issueSummary = formatDetectionIssues(task.issues) || task.reason || ''
-                const locateSegmentId = task.segment_id || task.source_refs?.[0]?.segment_id || ''
-                const title =
-                  task.summary ||
-                  task.question_title ||
-                  task.proposal_title ||
-                  task.proposal_titles?.[0] ||
-                  '待核查识别片段'
-                return (
-                  <div
-                    key={task.id}
-                    className="rounded-lg bg-[var(--surface)]/80 border border-[var(--line)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                  >
-                    <div className="min-w-0 flex-1 space-y-0.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-[var(--text)] font-medium">{title}</span>
-                        {isTaskRunning ? (
-                          <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
-                            重试中…
-                          </span>
-                        ) : (
-                          typeof task.attempts === 'number' &&
-                          task.attempts > 1 && (
-                            <span className="inline-flex items-center rounded-full bg-[var(--panel)] border border-[var(--line)] px-2 py-0.5 text-[11px] text-[var(--muted)] mono-num">
-                              已尝试 {task.attempts} 次
+          <LazyDetails
+            eager={detectionTasks.length <= 3}
+            className="rounded-xl border border-[var(--warning-line)] bg-[var(--warning-bg)] px-3.5 py-2 text-[12.5px]"
+            summaryClassName="cursor-pointer font-medium text-[var(--warning)] select-none"
+            summary={`有 ${detectionTasks.length} 条问题识别待核查`}
+          >
+            {() => (
+              <div className="mt-2 space-y-2">
+                {detectionTasks.map((task) => {
+                  const isTaskRunning = task.state === 'pending' || task.state === 'running'
+                  const isThisRetrying = detectionBusy === `${task.id}:retry` || isTaskRunning
+                  const isThisDismissing = detectionBusy === `${task.id}:dismiss`
+                  const issueSummary = formatDetectionIssues(task.issues) || task.reason || ''
+                  const locateSegmentId = task.segment_id || task.source_refs?.[0]?.segment_id || ''
+                  const title =
+                    task.summary ||
+                    task.question_title ||
+                    task.proposal_title ||
+                    task.proposal_titles?.[0] ||
+                    '待核查识别片段'
+                  return (
+                    <div
+                      key={task.id}
+                      className="rounded-lg bg-[var(--surface)]/80 border border-[var(--line)] px-3 py-2 flex flex-wrap items-center justify-between gap-2"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[var(--text)] font-medium">{title}</span>
+                          {isTaskRunning ? (
+                            <span className="inline-flex items-center rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-ink)]">
+                              重试中…
                             </span>
-                          )
+                          ) : (
+                            typeof task.attempts === 'number' &&
+                            task.attempts > 1 && (
+                              <span className="inline-flex items-center rounded-full bg-[var(--panel)] border border-[var(--line)] px-2 py-0.5 text-[11px] text-[var(--muted)] mono-num">
+                                已尝试 {task.attempts} 次
+                              </span>
+                            )
+                          )}
+                        </div>
+                        {issueSummary && (
+                          <div className="text-[12px] text-[var(--muted)]">{issueSummary}</div>
                         )}
                       </div>
-                      {issueSummary && (
-                        <div className="text-[12px] text-[var(--muted)]">{issueSummary}</div>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2.5 shrink-0 text-[12px]">
-                      {task.question_id && (
+                      <div className="flex items-center gap-2.5 shrink-0 text-[12px]">
+                        {task.question_id && (
+                          <button
+                            type="button"
+                            onClick={() => props.onSelectQuestion(task.question_id!)}
+                            className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                          >
+                            查看相关问题
+                          </button>
+                        )}
+                        {locateSegmentId && (
+                          <button
+                            type="button"
+                            onClick={() => props.onLocateSegment(locateSegmentId)}
+                            className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                          >
+                            定位转写
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => props.onSelectQuestion(task.question_id!)}
-                          className="text-[var(--accent-ink)] hover:underline cursor-pointer"
+                          disabled={detectionBusy !== null || isTaskRunning}
+                          onClick={() => void handleDetectionAction(task.id, 'retry')}
+                          className="text-[var(--accent-ink)] hover:underline disabled:opacity-50 disabled:no-underline cursor-pointer disabled:cursor-default"
                         >
-                          查看相关问题
+                          {isThisRetrying ? '重试中…' : '重试'}
                         </button>
-                      )}
-                      {locateSegmentId && (
                         <button
                           type="button"
-                          onClick={() => props.onLocateSegment(locateSegmentId)}
-                          className="text-[var(--body-ink)] hover:underline cursor-pointer"
+                          disabled={detectionBusy !== null || isTaskRunning}
+                          onClick={() => void handleDetectionAction(task.id, 'dismiss')}
+                          className="text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
                         >
-                          定位转写
+                          {isThisDismissing ? '处理中…' : '忽略'}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={detectionBusy !== null || isTaskRunning}
-                        onClick={() => void handleDetectionAction(task.id, 'retry')}
-                        className="text-[var(--accent-ink)] hover:underline disabled:opacity-50 disabled:no-underline cursor-pointer disabled:cursor-default"
-                      >
-                        {isThisRetrying ? '重试中…' : '重试'}
-                      </button>
-                      <button
-                        type="button"
-                        disabled={detectionBusy !== null || isTaskRunning}
-                        onClick={() => void handleDetectionAction(task.id, 'dismiss')}
-                        className="text-[var(--muted)] hover:text-[var(--danger)] disabled:opacity-50 cursor-pointer disabled:cursor-default"
-                      >
-                        {isThisDismissing ? '处理中…' : '忽略'}
-                      </button>
+                      </div>
                     </div>
-                  </div>
-                )
-              })}
-            </div>
-          </details>
+                  )
+                })}
+              </div>
+            )}
+          </LazyDetails>
         )}
 
         {isSynthetic && (
@@ -2035,7 +2060,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                         : '可按需梳理本场高风险主张'
 
               return (
-                <div ref={summaryScrollRef} className="h-full min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-4">
+                <div ref={summaryScrollRef} data-glass-skip="" className="h-full min-h-0 overflow-y-auto vera-scroll px-6 py-5 space-y-4">
                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--line)] pb-3">
                     <div className="flex flex-wrap items-center gap-3 min-w-0">
                       <div className="min-w-[168px]">
@@ -2150,6 +2175,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                           onLocate={props.onInspectMinuteSource ?? props.onLocateSegment}
                           native={nativeAvailable}
                           onOpenObsidianSettings={props.onOpenObsidianSettings}
+                          consumeBootPrefetch={props.consumeBootPrefetchedMinutes}
                         />
                       )}
                       {summary.message && (
@@ -2181,9 +2207,13 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
                       {summaryLoading && !summaryContent ? (
                         <p className="text-[13px] text-[var(--muted)] py-8">正在加载会议纪要…</p>
                       ) : summaryContent ? (
-                        <MarkdownView content={summaryContent} generatedHeading={{
-                          titles: [meeting.title, meeting.summary?.visible_title], suffix: ' · 会议纪要',
-                        }} />
+                        <MarkdownView
+                          content={summaryContent}
+                          scrollContainerRef={summaryScrollRef}
+                          generatedHeading={{
+                            titles: [meeting.title, meeting.summary?.visible_title], suffix: ' · 会议纪要',
+                          }}
+                        />
                       ) : props.summaryLoadError ? (
                         <div
                           id="summary-load-error"
@@ -2319,7 +2349,7 @@ export const MeetingView = memo(function MeetingView(props: MeetingViewProps) {
           <DossierPane
             key={JSON.stringify([meeting.id, selectedQuestion?.id, selectedQuestion?.version])}
             question={selectedQuestion}
-            allQuestions={questions}
+            allQuestions={currentQuestions}
             meetingTitle={meeting.title}
             meetingSummary={meeting.summary}
             document={selectedDoc}

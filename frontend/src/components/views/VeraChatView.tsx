@@ -805,6 +805,7 @@ const VeraChatTurnCard = React.memo(function VeraChatTurnCard({
             content={turn.answer}
             literalRanges={turn.answer_literals}
             literalText={literalTitles}
+            virtualize={false}
           />
         )}
 

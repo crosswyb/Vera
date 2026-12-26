@@ -447,7 +447,8 @@ def main():
             def do_GET(self):
                 record({"event": "http", "method": "GET", "path": self.path})
                 if self.path == "/workbench":
-                    return self._send(200, b"<html>" + b"x" * 240 + b"</html>", "text/html")
+                    entry = b'<script type="module" src="/static/app/workbench.js"></script>'
+                    return self._send(200, b"<html>" + entry + b"x" * 240 + b"</html>", "text/html")
                 if self.path == "/static/app/workbench.css":
                     return self._send(200, b"body{}" + b" " * 240, "text/css")
                 if self.path == "/static/app/workbench.js":
@@ -642,6 +643,71 @@ def main():
 if __name__ == "__main__":
     main()
 """
+
+
+class ProbeSettingsBundleTests(unittest.TestCase):
+    def test_page_mounts_the_checked_module(self):
+        page = prober._WorkbenchPage()
+        page.feed((ROOT / "templates/workbench.html").read_text(encoding="utf-8"))
+        page.close()
+        self.assertTrue(page.has_entry)
+        stale = prober._WorkbenchPage()
+        stale.feed('<!-- <script type="module" src="/static/app/workbench.js"></script> -->')
+        stale.close()
+        self.assertFalse(stale.has_entry)
+
+    def test_built_settings_routes_are_reachable_from_the_published_entry(self):
+        entry = (ROOT / "static/app/workbench.js").read_bytes()
+        requests = []
+
+        def read_chunk(path, *, authenticated):
+            self.assertFalse(authenticated)
+            self.assertRegex(path, r"^/static/app/chunks/[A-Za-z0-9_-]+\.js$")
+            requests.append(path)
+            return 200, (ROOT / path.lstrip("/")).read_bytes()
+
+        prober._verify_settings_routes(entry, read_chunk)
+        self.assertEqual(len(requests), len(set(requests)))
+        self.assertTrue(any("/SettingsView-" in path for path in requests))
+
+    def test_uses_only_reachable_chunks_and_checks_their_transitive_imports_once(self):
+        entry = b'const hint = "chunks/SettingsView-old.js"; import("./chunks/SettingsView-new.js")'
+        modules = {
+            "/static/app/chunks/SettingsView-new.js": b'import {s} from "./shared-a.js"; import("../workbench.js")',
+            "/static/app/chunks/shared-a.js": b'const paths=["/live/v2/settings/speech","/live/v2/feishu/settings"]',
+            "/static/app/chunks/SettingsView-old.js": b'const stale=["/live/v2/settings/speech","/live/v2/feishu/settings"]',
+        }
+        reads = []
+
+        def read_chunk(path, *, authenticated):
+            self.assertFalse(authenticated)
+            reads.append(path)
+            return 200, modules[path]
+
+        prober._verify_settings_routes(entry, read_chunk)
+        self.assertEqual(reads, list(modules)[:2])
+        modules["/static/app/chunks/shared-a.js"] = b'export const s = "/live/v2/settings/speech"'
+        with self.assertRaises(AssertionError):
+            prober._verify_settings_routes(entry, read_chunk)
+        self.assertNotIn("/static/app/chunks/SettingsView-old.js", reads)
+
+    def test_broken_nested_import_fails_even_when_both_route_literals_are_present(self):
+        entry = b'import("./chunks/SettingsView-new.js")'
+        settings = b'const paths=["/live/v2/settings/speech","/live/v2/feishu/settings"]; import "./missing.js"'
+        with self.assertRaises(AssertionError):
+            prober._verify_settings_routes(
+                entry, lambda path, *, authenticated: (404, b"") if path.endswith("/missing.js") else (200, settings),
+            )
+
+    def test_legacy_bundle_needs_no_extra_request(self):
+        entry = b"const paths = ['/live/v2/settings/speech', '/live/v2/feishu/settings']"
+        prober._verify_settings_routes(entry, self.fail)
+
+    def test_missing_settings_chunk_or_missing_route_still_fails(self):
+        entry = b'const load = () => import("./chunks/SettingsView-demo.js")'
+        for response in ((404, b""), (200, b"const path = '/live/v2/settings/speech'")):
+            with self.subTest(status=response[0]), self.assertRaises(AssertionError):
+                prober._verify_settings_routes(entry, lambda path, *, authenticated: response)
 
 
 class ProbeDesktopBackendPerfTests(unittest.TestCase):

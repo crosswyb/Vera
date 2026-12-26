@@ -989,7 +989,7 @@ type QuestionTermCacheEntry = {
   titleTerms: Array<{ key: string; display: string }>
 }
 
-const MAX_QUESTION_TERM_CACHE = 1024
+const MAX_QUESTION_TERM_CACHE = 4096
 const questionTermCache = new Map<string, QuestionTermCacheEntry>()
 let questionTermCacheHits = 0
 let questionTermCacheMisses = 0
@@ -1408,7 +1408,7 @@ export function findRelatedDiscussionQuestions(
   const targetIndices = [...targetSegIds]
     .map((id) => segIndexById.get(id))
     .filter((idx): idx is number => idx !== undefined)
-  const targetTokens = questionTermTokens(target)
+  let targetTokens: Set<string> | null = null
   const targetCreated = typeof target.created_at === 'number' ? target.created_at : null
 
   const scored: Array<{ q: QuestionRecord; priority: number; distance: number }> = []
@@ -1432,9 +1432,14 @@ export function findRelatedDiscussionQuestions(
         ? Math.abs(q.created_at - targetCreated)
         : Number.POSITIVE_INFINITY
     const closeInTime = timeDelta <= 180
-    const sharesTerm = hasSharedTerm(targetTokens, questionTermTokens(q))
-    if (!sharesSegment && !(nearSegments && (closeInTime || sharesTerm)) && !(closeInTime && sharesTerm)) {
+    if (!sharesSegment && !nearSegments && !closeInTime) {
       continue
+    }
+    if (!sharesSegment && !(nearSegments && closeInTime)) {
+      if (targetTokens === null) targetTokens = questionTermTokens(target)
+      if (!hasSharedTerm(targetTokens, questionTermTokens(q))) {
+        continue
+      }
     }
     const needsAttention = ['insufficient', 'needs_query', 'failed'].includes(q.state)
     const priority = (needsAttention ? 0 : 1) * 10 + (sharesSegment ? 0 : nearSegments ? 1 : 2)

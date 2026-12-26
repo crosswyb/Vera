@@ -194,7 +194,12 @@ it('reports a failed native bootstrap only once and never falls through to a bro
   expect(postMessage.mock.calls.filter(([v]) => v.action === 'workbenchConnectionFailed')).toHaveLength(1)
   expect(postMessage.mock.calls.some(([v]) => v.action === 'workbenchConnected')).toBe(false)
   expect(screen.queryByLabelText('工作区访问码')).toBeNull()
-  expect(fetch).toHaveBeenCalledTimes(1)
+  const calls = vi.mocked(fetch).mock.calls
+  expect(calls.filter(([url]) => String(url).endsWith('/home'))).toHaveLength(1)
+  expect(
+    calls.every(([, init]) => (init?.headers as Record<string, string>)?.Authorization === 'Bearer rejected-desktop'),
+  ).toBe(true)
+  expect(screen.queryByText('示例甲')).toBeNull()
 })
 
 

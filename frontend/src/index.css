@@ -737,6 +737,39 @@ textarea.mac-field {
   font-weight: 500;
 }
 
+/* Virtualized Markdown blocks establish a BFC (flow-root) so child vertical
+   margins never collapse outside the measured wrapper (zero stride drift),
+   while split margins preserve non-virtualized collapsed block spacing. */
+.vera-md .vera-md-block {
+  display: flow-root;
+}
+.vera-md .vera-md-block > h1,
+.vera-md .vera-md-block > h2,
+.vera-md .vera-md-block > h3,
+.vera-md .vera-md-block > h4 {
+  margin-top: 0.95em;
+  margin-bottom: 0.25em;
+}
+.vera-md .vera-md-block > p {
+  margin: 0.3em 0;
+}
+.vera-md .vera-md-block > ul,
+.vera-md .vera-md-block > ol {
+  margin: 0.25em 0;
+}
+.vera-md .vera-md-block > blockquote,
+.vera-md .vera-md-block > pre {
+  margin: 0.375em 0;
+}
+.vera-md .vera-md-block > hr {
+  margin-top: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+.vera-md .vera-md-block > .overflow-x-auto {
+  margin-top: 0.375rem;
+  margin-bottom: 0.375rem;
+}
+
 /* Native top layer, not a wider file card. Keep draft names and search out of URLs. */
 .vera-named-reader {
   margin: auto; padding: 0; overflow: hidden;

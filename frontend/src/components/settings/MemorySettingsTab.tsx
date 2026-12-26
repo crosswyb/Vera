@@ -14,6 +14,33 @@ import { MAX_CUSTOM_HOTWORDS } from './AudioSettingsTab'
 import { MeetingLearning } from '../meeting/MeetingLearning'
 import { BusinessMemoryConfirmDialog, type MemoryConfirmMode } from '../dialogs/BusinessMemoryConfirmDialog'
 
+const EMPTY_MEMORY_SOURCES: NonNullable<BusinessMemorySnapshot['sources']> = []
+
+const MemorySourceMeetingSelect = memo(function MemorySourceMeetingSelect({
+  sources,
+  value,
+  onChange,
+}: {
+  sources: NonNullable<BusinessMemorySnapshot['sources']>
+  value: string
+  onChange: (meetingId: string) => void
+}) {
+  return (
+    <select
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+      className="vera-select"
+    >
+      <option value="">全部来源会议</option>
+      {sources.map((src) => (
+        <option key={src.meeting_id} value={src.meeting_id}>
+          {src.title}
+        </option>
+      ))}
+    </select>
+  )
+})
+
 type MemoryEntryKind = 'term' | 'rule' | 'verification'
 
 interface MemoryEditDraft {
@@ -1063,24 +1090,48 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
     return map
   }, [snap?.sources, snap?.meetings])
 
+  const indexedEntries = useMemo(() => {
+    const list = new Array<{
+      entry: BusinessMemoryEntry
+      meetingIds: Set<string>
+      hayLower: string
+    }>(entries.length)
+    for (let i = 0; i < entries.length; i++) {
+      const ent = entries[i]
+      const meetingIds = new Set<string>()
+      if (ent.meeting_id) meetingIds.add(ent.meeting_id)
+      const entrySources = getEntrySources(ent, meetingTitleMap)
+      for (let j = 0; j < entrySources.length; j++) {
+        meetingIds.add(entrySources[j].meeting_id)
+      }
+      list[i] = {
+        entry: ent,
+        meetingIds,
+        hayLower: `${ent.subject} ${ent.key} ${ent.text} ${(ent.aliases || []).join(' ')}`.toLowerCase(),
+      }
+    }
+    return list
+  }, [entries, meetingTitleMap])
+
   const filteredEntries = useMemo(() => {
     if (view !== 'library') return entries
     const q = dirQuery.trim().toLowerCase()
     if (!dirMeeting && !q) return entries
-    return entries.filter((ent) => {
-      if (dirMeeting) {
-        const entrySources = getEntrySources(ent, meetingTitleMap)
-        const matchesMeeting =
-          ent.meeting_id === dirMeeting || entrySources.some((src) => src.meeting_id === dirMeeting)
-        if (!matchesMeeting) return false
-      }
-      if (q) {
-        const hay = `${ent.subject} ${ent.key} ${ent.text} ${(ent.aliases || []).join(' ')}`.toLowerCase()
-        return hay.includes(q)
-      }
-      return true
-    })
-  }, [view, entries, dirMeeting, dirQuery, meetingTitleMap])
+    const out: BusinessMemoryEntry[] = []
+    for (let i = 0; i < indexedEntries.length; i++) {
+      const item = indexedEntries[i]
+      if (dirMeeting && !item.meetingIds.has(dirMeeting)) continue
+      if (q && !item.hayLower.includes(q)) continue
+      out.push(item.entry)
+    }
+    return out
+  }, [view, entries, indexedEntries, dirMeeting, dirQuery])
+
+  const memorySources = snap?.sources ?? EMPTY_MEMORY_SOURCES
+  const handleDirMeetingChange = useCallback((nextMeeting: string) => {
+    setLibraryLocateKey(null)
+    setDirMeeting(nextMeeting)
+  }, [])
 
   const selectedEntryIdx = useMemo(() => {
     if (filteredEntries.length === 0) return -1
@@ -1607,21 +1658,11 @@ export const MemorySettingsTab = memo(function MemorySettingsTab({
               placeholder="搜索术语、口径或关键词…"
               className="vera-field flex-1 min-w-[200px]"
             />
-            <select
+            <MemorySourceMeetingSelect
+              sources={memorySources}
               value={dirMeeting}
-              onChange={(e) => {
-                setLibraryLocateKey(null)
-                setDirMeeting(e.target.value)
-              }}
-              className="vera-select"
-            >
-              <option value="">全部来源会议</option>
-              {(snap?.sources ?? []).map((src) => (
-                <option key={src.meeting_id} value={src.meeting_id}>
-                  {src.title}
-                </option>
-              ))}
-            </select>
+              onChange={handleDirMeetingChange}
+            />
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-[260px_minmax(0,1fr)] gap-3 min-h-[300px]">

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ChevronDown, ExternalLink, Search, Upload } from 'lucide-react'
 import { MinutesBudget } from './MinutesBudget'
 import { MinuteLocalAttachment } from './MinuteLocalAttachment'
@@ -6,6 +6,7 @@ import { VaultMeetingTools } from './VaultMeetingTools'
 import { LazyDetails } from '../common/LazyDetails'
 import { createDraft } from '../../lib/viewDraft'
 import { useVirtualWindow } from '../../hooks/useVirtualWindow'
+import { findScrollableAncestor } from '../../lib/scrollAncestor'
 import { ApiError } from '../../lib/api'
 import { postNative } from '../../lib/nativeBridge'
 import type { Vault, VaultIndex } from '../../lib/vaultTypes'
@@ -344,6 +345,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   native,
   forceReadOnly = false,
   onOpenObsidianSettings,
+  consumeBootPrefetch,
 }: {
   forceReadOnly?: boolean
   api: LocalApi
@@ -351,6 +353,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   onLocate: (id: string, revision?: number) => void
   native: boolean
   onOpenObsidianSettings?: () => void
+  consumeBootPrefetch?: (path: string) => Promise<unknown> | null
 }) {
   const base = '/live/v2/meetings/' + encodeURIComponent(meetingId)
   const [section, setSection] = useState<Section>('focus')
@@ -388,6 +391,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
   }
   const pollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const preserveErrorNextReloadRef = useRef(false)
+  const forceFreshNextRef = useRef(false)
   const active = useRef(false)
   const lastPath = useRef('')
   const dispatch = useRef(false)
@@ -451,7 +455,21 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     lastPath.current = path
     setBusy(false)
     let settled = false
-    api<Page>(path, { fresh: true, signal: ctrl.signal })
+    const forceFresh = forceFreshNextRef.current
+    forceFreshNextRef.current = false
+    const prefetched = !forceFresh && consumeBootPrefetch ? consumeBootPrefetch(path) : null
+    const requestPromise = prefetched
+      ? (prefetched as Promise<Page>).catch((err) => {
+          const isAbort =
+            (err instanceof DOMException || err instanceof Error) && err.name === 'AbortError'
+          const isUnauthorized = err instanceof ApiError && err.status === 401
+          if ((isAbort || isUnauthorized) && !ctrl.signal.aborted && id === seq.current && active.current) {
+            return api<Page>(path, { signal: ctrl.signal })
+          }
+          throw err
+        })
+      : api<Page>(path, forceFresh ? { fresh: true, signal: ctrl.signal } : { signal: ctrl.signal })
+    requestPromise
       .then((data) => {
         settled = true
         if (id !== seq.current || ctrl.signal.aborted || !active.current) return
@@ -589,7 +607,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       return editor
     }
   }, [path, page?.run, page?.revision, page?.read_only, forceReadOnly])
-  const handleCardChange = useCallback(() => setReload((n) => n + 1), [])
+  const handleCardChange = useCallback(() => {
+    forceFreshNextRef.current = true
+    setReload((n) => n + 1)
+  }, [])
   const items = page?.items ?? []
   const clipped = section === 'focus' && !expanded
   const displayItems = useMemo(
@@ -631,7 +652,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
     setError('')
     try {
       await work()
-      if (active.current && id === seq.current && refresh) setReload((x) => x + 1)
+      if (active.current && id === seq.current && refresh) {
+        forceFreshNextRef.current = true
+        setReload((x) => x + 1)
+      }
     } catch (e) {
       if (active.current && id === seq.current) setError(errorMessage(e))
     } finally {
@@ -701,6 +725,7 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
       if (active.current && thisView === seq.current) {
         clearPollTimer()
         setPage((prev) => (prev ? { ...prev, state: r.state, generation_issue: undefined } : prev))
+        forceFreshNextRef.current = true
         setReload((n) => n + 1)
       }
     } catch (e) {
@@ -1136,7 +1161,10 @@ export const MinutesWorkspace = memo(function MinutesWorkspace({
           <button
             type="button"
             className="mac-btn-secondary !h-[28px] !px-2.5 text-[12px]"
-            onClick={() => setReload((n) => n + 1)}
+            onClick={() => {
+              forceFreshNextRef.current = true
+              setReload((n) => n + 1)
+            }}
           >
             刷新纪要
           </button>
@@ -2372,6 +2400,79 @@ export function LivePersonalNotes({ api, meetingId }: { api: LocalApi; meetingId
   )
 }
 
+const PERSONAL_BRIEF_VIRTUAL_THRESHOLD = 40
+
+const PersonalBriefSectionList = memo(function PersonalBriefSectionList({
+  sectionKey,
+  items,
+  onLocate,
+}: {
+  sectionKey: string
+  items: MinuteItem[]
+  onLocate: (sid: string, revision?: number) => void
+}) {
+  const listRef = useRef<HTMLDivElement | null>(null)
+  const [noScrollContainer, setNoScrollContainer] = useState(false)
+  const wantsVirtualization = items.length > PERSONAL_BRIEF_VIRTUAL_THRESHOLD
+  const getItemKey = useCallback((idx: number) => items[idx]?.id ?? String(idx), [items])
+  const virtual = useVirtualWindow({
+    count: wantsVirtualization && !noScrollContainer ? items.length : 0,
+    estimateSize: 34,
+    listRef,
+    overscan: 8,
+    threshold: PERSONAL_BRIEF_VIRTUAL_THRESHOLD,
+    resetKey: `${sectionKey}:${items.length}`,
+    resetScroll: false,
+    measureVariable: true,
+    getItemKey,
+  })
+  const bindScroll = virtual.scrollRef
+  useLayoutEffect(() => {
+    if (!wantsVirtualization) {
+      setNoScrollContainer(false)
+      return
+    }
+    const target = findScrollableAncestor(listRef.current)
+    bindScroll(target)
+    setNoScrollContainer(target === null)
+  }, [wantsVirtualization, bindScroll])
+
+  return (
+    <div ref={listRef} className="flex flex-col">
+      {virtual.paddingTop > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingTop }} />
+      )}
+      {(virtual.isVirtualized ? items.slice(virtual.startIndex, virtual.endIndex) : items).map(
+        (row) => (
+          <div
+            key={row.id}
+            ref={virtual.isVirtualized ? virtual.getItemRef(row.id) : undefined}
+            className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
+          >
+            <span>
+              {row.text}
+              {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
+            </span>
+            {row.basis_stale && <BasisStaleBadge />}
+            {row.source_refs?.[0] && (
+              <button
+                type="button"
+                className="text-[12px] text-[var(--accent-ink)] hover:underline"
+                onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
+              >
+                出处
+              </button>
+            )}
+          </div>
+        ),
+      )}
+      {virtual.paddingBottom > 0 && (
+        <div aria-hidden="true" className="shrink-0" style={{ height: virtual.paddingBottom }} />
+      )}
+    </div>
+  )
+})
+
 function PersonalBrief({
   api,
   base,
@@ -2431,29 +2532,9 @@ function PersonalBrief({
           summary={`${sections[k as Section] ?? (k === 'personal' ? '与我相关' : '其他')} · ${Array.isArray(items) ? items.length : 0} 项`}
         >
           {() =>
-            Array.isArray(items)
-              ? items.map((row) => (
-                  <div
-                    key={row.id}
-                    className="text-[13px] py-1 whitespace-pre-wrap text-[var(--body-ink)] flex flex-wrap items-center gap-2"
-                  >
-                    <span>
-                      {row.text}
-                      {row.status && states[row.status] ? ' · ' + states[row.status] : ''}
-                    </span>
-                    {row.basis_stale && <BasisStaleBadge />}
-                    {row.source_refs?.[0] && (
-                      <button
-                        type="button"
-                        className="text-[12px] text-[var(--accent-ink)] hover:underline"
-                        onClick={() => onLocate(row.source_refs![0].segment_id, row.source_refs![0].revision)}
-                      >
-                        出处
-                      </button>
-                    )}
-                  </div>
-                ))
-              : null
+            Array.isArray(items) ? (
+              <PersonalBriefSectionList sectionKey={k} items={items} onLocate={onLocate} />
+            ) : null
           }
         </LazyDetails>
       ))}
