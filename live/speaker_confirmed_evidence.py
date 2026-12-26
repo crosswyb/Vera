@@ -261,6 +261,41 @@ class SpeakerConfirmedEvidence:
             return (link["person_id"], person["version"], link["version"])
         return None
 
+    def named_subjects_batch(self, db, actor, meeting, confirmed_rows):
+        """Batch equivalent of named_subject() for SpeakerNamedReading._snapshot()."""
+        if not confirmed_rows:
+            return {}
+        mid = meeting["id"]
+        project = meeting["project_id"]
+        lower, upper = _meeting_range(mid)
+        links = {
+            lid: json.loads(lraw)
+            for lid, lraw in db.execute(
+                "SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?",
+                (LINK, lower, upper),
+            )
+        }
+        if not links:
+            return {}
+        person_cache = {}
+        out = {}
+        for current, raw in confirmed_rows:
+            sid = current["segment_id"]
+            link = links.get(mid + ":" + sid)
+            if (not self._owned(link, actor, project) or not link.get("active")
+                    or link["revision"] != current["revision"]
+                    or link["attribution_version"] != current["attribution_version"]
+                    or link["authorization_version"] != current["authorization_version"]
+                    or link["source_signature"] != _quote_signature(raw)):
+                continue
+            pid = link["person_id"]
+            if pid not in person_cache:
+                person_cache[pid] = self._person(db, actor, project, pid)
+            person = person_cache[pid]
+            if person:
+                out[sid] = (pid, person["version"], link["version"])
+        return out
+
     def history(self, actor, mid, change):
         with self.wb.store.transaction() as db:
             # Revocation need not read prior utterances or a live acoustic grant.

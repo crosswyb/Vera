@@ -4,7 +4,9 @@ This register neither accepts voice features nor writes to utterances, generic
 events, public snapshots, summary inputs or the existing export pipeline.
 """
 
+from bisect import bisect_left
 import hashlib
+import heapq
 import hmac
 import json
 import secrets
@@ -284,13 +286,16 @@ class SpeakerAttribution:
             # exact captured stream has already made durable in Workbench.
             # A worker arriving early must wait out of band or discard the gap;
             # the audio producer does not wait on this endpoint.
-            prefix = f"{mid}:{value.capture_epoch}:{value.stream_id}:"
             through = db.execute("""
                 SELECT MAX(json_extract(data,'$.audio_end_ms')) FROM records
-                WHERE kind='wb_segment' AND id>=? AND id<?
+                WHERE kind='wb_segment'
+                AND json_extract(data,'$.meeting_id')=?
+                AND json_extract(data,'$.capture_epoch')=?
+                AND json_extract(data,'$.stream_id')=?
+                AND json_extract(data,'$.audio_end_ms') IS NOT NULL
                 AND json_extract(data,'$.type')='transcript.final'
                 AND json_extract(data,'$.transcript_disputed') IS NOT 1
-            """, (prefix, prefix[:-1] + ";")).fetchone()[0]
+            """, (mid, value.capture_epoch, value.stream_id)).fetchone()[0]
             require(type(through) is int and value.end_ms <= through, "分人区间尚无本轨已保存的时间依据", 409)
             missing = value.window_number - session["last_window"] - 1
             if missing or value.start_ms > session["through_ms"]:
@@ -317,7 +322,7 @@ class SpeakerAttribution:
                 evidence.write_link_versions(db,actor,meeting,result["items"])
             return result
 
-    def _review_in(self, db, actor, meeting, grant, refs):
+    def _review_in(self, db, actor, meeting, grant, refs, *, prefetched_segments=None):
         mid = meeting["id"]
         if grant.get("owner_id") and grant["owner_id"] != actor["id"]:
             return {"authorization_version": 0, "state": "off", "items": []}
@@ -325,9 +330,17 @@ class SpeakerAttribution:
         if not grant["enabled"] or grant.get("owner_id") != actor["id"] or not refs:
             return result
         keys = tuple(mid + ":" + ref.segment_id for ref in refs)
-        placeholders = ",".join("?" for _ in keys)
-        originals = {row[0]: json.loads(row[1]) for row in db.execute(
-            f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", keys)}
+        if prefetched_segments is not None:
+            originals = prefetched_segments
+        else:
+            originals = {}
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                for row in db.execute(
+                    f"SELECT id,data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})", chunk
+                ):
+                    originals[row[0]] = json.loads(row[1])
         segments_by_scope = defaultdict(list)
         for key, ref in zip(keys, refs):
             row = originals.get(key) or {}
@@ -348,10 +361,30 @@ class SpeakerAttribution:
                 key = (segment["segment_id"], segment["revision"])
                 items[key] = {"segment_id": key[0], "revision": key[1],
                               "source": source, "epoch": epoch, **state}
+        project_id = meeting["project_id"]
+        labels_by_key = {}
+        if len(keys) <= 500:
+            unique_keys = tuple(dict.fromkeys(keys))
+            placeholders = ",".join("?" for _ in unique_keys)
+            for lid, lraw in db.execute(
+                f"SELECT id,data FROM records WHERE kind=? AND id IN ({placeholders})",
+                (SPEAKER_LABEL, *unique_keys),
+            ):
+                lrow = json.loads(lraw)
+                if lrow.get("project_id") == project_id:
+                    labels_by_key[lid] = lrow
+        else:
+            for lid, lraw in db.execute(
+                "SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?",
+                (SPEAKER_LABEL, mid + ":", mid + ";"),
+            ):
+                lrow = json.loads(lraw)
+                if lrow.get("project_id") == project_id:
+                    labels_by_key[lid] = lrow
         result["items"] = []
-        for ref in refs:
+        for key, ref in zip(keys, refs):
             item = items[ref.segment_id, ref.revision]
-            label = self._label(db, meeting, ref)
+            label = labels_by_key.get(key)
             item["attribution_version"] = label["version"] if label else 0
             if label and label["revision"] == ref.revision and label["authorization_version"] == grant["version"]:
                 if item["state"] == "anonymous" and label.get("acoustic_basis") == self._acoustic_basis(item):
@@ -365,26 +398,61 @@ class SpeakerAttribution:
         return result
 
     def _review_windows(self, db, meeting, grant, prefix, gaps, segments):
+        min_start = segments[0]["audio_start_ms"]
+        max_end = max(s["audio_end_ms"] for s in segments)
         windows = [json.loads(row[0]) for row in db.execute("""
             SELECT data FROM records WHERE kind=? AND id>=? AND id<?
             AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.authorization_version')=?
             AND json_extract(data,'$.end_ms')>?
             AND COALESCE(json_extract(data,'$.gap_begin_ms'),json_extract(data,'$.start_ms'))<?
-            ORDER BY id LIMIT ?
+            ORDER BY id
         """, (SPEAKER_WINDOW, prefix, prefix[:-1] + ";", meeting["project_id"], grant["version"],
-              segments[0]["audio_start_ms"], max(s["audio_end_ms"] for s in segments), MAX_WINDOWS_PER_PAGE + 1))]
-        if len(windows) <= MAX_WINDOWS_PER_PAGE:
+              min_start, max_end))]
+        n_win = len(windows)
+        if n_win == 0:
             for segment in segments:
-                yield segment, _display(segment, windows, gaps)
-        elif len(segments) == 1:
-            # A single ambiguous/oversize segment is still fail-closed.
-            yield segments[0], {"state": "unavailable"}
-        else:
-            # Distant chosen sentences should not consume each other's whole
-            # intervening window budget. Each half independently proves coverage.
-            midpoint = len(segments) // 2
-            yield from self._review_windows(db, meeting, grant, prefix, gaps, segments[:midpoint])
-            yield from self._review_windows(db, meeting, grant, prefix, gaps, segments[midpoint:])
+                yield segment, _display(segment, (), gaps)
+            return
+        w_los = [w["gap_begin_ms"] if w.get("gap_begin_ms") is not None else w["start_ms"] for w in windows]
+        w_his = [w["end_ms"] for w in windows]
+        # accept_window enforces monotonic non-overlapping windows, so w_los and w_his are
+        # normally already sorted. Handle arbitrary order/overlaps without losing O(N + W).
+        if any(w_los[i] > w_los[i + 1] for i in range(n_win - 1)):
+            order = sorted(range(n_win), key=w_los.__getitem__)
+            windows = [windows[i] for i in order]
+            w_los = [w_los[i] for i in order]
+            w_his = [w_his[i] for i in order]
+        monotonic_hi = all(w_his[i] <= w_his[i + 1] for i in range(n_win - 1))
+        if monotonic_hi:
+            left = 0
+            for segment in segments:
+                seg_start = segment["audio_start_ms"]
+                seg_end = segment["audio_end_ms"]
+                while left < n_win and w_his[left] <= seg_start:
+                    left += 1
+                right = bisect_left(w_los, seg_end, left)
+                if right - left > MAX_WINDOWS_PER_PAGE:
+                    yield segment, {"state": "unavailable"}
+                else:
+                    yield segment, _display(segment, windows[left:right], gaps)
+            return
+        # General sweep fallback for non-monotonic/nested synthetic window spans.
+        active_heap = []
+        wi = 0
+        for segment in segments:
+            seg_start = segment["audio_start_ms"]
+            seg_end = segment["audio_end_ms"]
+            while wi < n_win and w_los[wi] < seg_end:
+                if w_his[wi] > seg_start:
+                    heapq.heappush(active_heap, (w_his[wi], wi, w_los[wi], windows[wi]))
+                wi += 1
+            while active_heap and active_heap[0][0] <= seg_start:
+                heapq.heappop(active_heap)
+            matched = [w for _hi, _idx, lo, w in active_heap if lo < seg_end]
+            if len(matched) > MAX_WINDOWS_PER_PAGE:
+                yield segment, {"state": "unavailable"}
+            else:
+                yield segment, _display(segment, matched, gaps)
 
     def _owner_grant(self, db, actor, mid):
         meeting = self._meeting(db, actor, mid, "owner")

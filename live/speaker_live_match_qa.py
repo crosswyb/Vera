@@ -244,9 +244,13 @@ class SpeakerLiveMatchQA:
         return sorted(rows, key=lambda row:(row["profile_id"], row["sample_id"]))
 
     def _watermark(self, db, mid, scope, session):
-        key = f"{mid}:{scope.capture_epoch}:{scope.stream_id}:"
         row = db.execute("""SELECT MAX(json_extract(data,'$.audio_end_ms')) FROM records
-            WHERE kind='wb_segment' AND id>=? AND id<?""", (key, key[:-1]+";")).fetchone()
+            WHERE kind='wb_segment'
+              AND json_extract(data,'$.meeting_id')=?
+              AND json_extract(data,'$.capture_epoch')=?
+              AND json_extract(data,'$.stream_id')=?
+              AND json_extract(data,'$.audio_end_ms') IS NOT NULL""",
+            (mid, scope.capture_epoch, scope.stream_id)).fetchone()
         through = row[0] if row and type(row[0]) is int else 0
         return max(through, session["through_ms"]) * FRAMES_PER_MS
 

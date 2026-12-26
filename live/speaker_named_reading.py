@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import sqlite3
 import stat
 import threading
 
@@ -17,12 +18,15 @@ from pydantic import Field
 
 from live.contracts import Contract
 from live.meeting_archive import final_segments
+from live.recording_archive import same_persisted_dir_inode
 from live.speaker_attribution import AttributionReference, _get
 from live.speaker_restore_fence import speaker_state_current
 from live.store import LiveError, encode, require
 from live.speaker_reading_view import verified_named_text
 from live.transcript_reading import render_reading_html
-from live.transcript_reading_archive import _coverage_incomplete, _sound_offsets, reading_source_signature
+from live.transcript_reading_archive import (
+    _coverage_incomplete, _exact_name, _sound_offsets, reading_source_signature,
+)
 
 NAMED_READING = "wb_speaker_named_reading"
 NAMED_VERSION = "wb_speaker_named_version"
@@ -89,23 +93,38 @@ class SpeakerNamedReading:
                 and reading.get("last_saved", {}).get("original_source") == original_signature
                 and self.wb._reading_file_matches(db, meeting, reading), "当前原档尚未就绪", 409)
         records.sort(key=lambda row: (row.get("transcript_order", row["event_seq"]), row["event_seq"]))
+        mid = meeting["id"]
         refs = [AttributionReference(segment_id=row["segment_id"], revision=row["revision"]) for row in records]
-        items = []
-        for i in range(0, len(refs), 120):
-            items.extend(self.speaker._review_in(db, actor, meeting, grant, refs[i:i+120])["items"])
+        prefetched = {mid + ":" + row["segment_id"]: row for row in records}
+        items = self.speaker._review_in(db, actor, meeting, grant, refs, prefetched_segments=prefetched)["items"]
         tags, subjects = {}, []
         evidence = getattr(self.wb, "speaker_confirmed_evidence", None)
-        for i, (row, raw) in enumerate(zip(items, records)):
-            if row["state"] != "confirmed":
-                continue
-            validated = {**row, "authorization_version": grant["version"]}
-            subject = evidence.named_subject(db, actor, meeting, validated, raw) if evidence else None
-            subjects.append([row["segment_id"], row["attribution_version"], subject])
-            # Only adjacent independently confirmed rows of the same PERSON
-            # can share a block. No linkage is inferred from a name or voice group.
-            identity = subject[:2] if subject else ("single", row["segment_id"])
-            tags[i] = (row["epoch"], row["source"], row.get("manual_group") or row["group"],
-                       identity, row["attribution_version"], row["display_name"])
+        confirmed_pairs = [
+            (i, {**row, "authorization_version": grant["version"]}, raw)
+            for i, (row, raw) in enumerate(zip(items, records))
+            if row["state"] == "confirmed"
+        ]
+        if evidence and hasattr(evidence, "named_subjects_batch"):
+            batch_subjects = evidence.named_subjects_batch(
+                db, actor, meeting, [(validated, raw) for _, validated, raw in confirmed_pairs]
+            )
+            for i, validated, _raw in confirmed_pairs:
+                subject = batch_subjects.get(validated["segment_id"])
+                subjects.append([validated["segment_id"], validated["attribution_version"], subject])
+                # Only adjacent independently confirmed rows of the same PERSON
+                # can share a block. No linkage is inferred from a name or voice group.
+                identity = subject[:2] if subject else ("single", validated["segment_id"])
+                tags[i] = (validated["epoch"], validated["source"],
+                           validated.get("manual_group") or validated["group"],
+                           identity, validated["attribution_version"], validated["display_name"])
+        else:
+            for i, validated, raw in confirmed_pairs:
+                subject = evidence.named_subject(db, actor, meeting, validated, raw) if evidence else None
+                subjects.append([validated["segment_id"], validated["attribution_version"], subject])
+                identity = subject[:2] if subject else ("single", validated["segment_id"])
+                tags[i] = (validated["epoch"], validated["source"],
+                           validated.get("manual_group") or validated["group"],
+                           identity, validated["attribution_version"], validated["display_name"])
         offsets = _sound_offsets(meeting, records)
         incomplete = _coverage_incomplete(meeting)
         manifest = {
@@ -221,14 +240,183 @@ class SpeakerNamedReading:
         if entry["state"] != "retired":
             self.wb.store._put(db, NAMED_READING, key, {**entry, "state": "retired"})
 
-    def _currently_permitted(self, db, entry):
-        actor = _get(db, "member", entry["owner_id"])
+    @staticmethod
+    def _dep_seqs(db, mid, dep_seqs_map=None):
+        keys = (f"seg:{mid}", f"win:{mid}", f"lbl:{mid}", f"lnk:{mid}", "person:all")
+        if dep_seqs_map is not None:
+            return [int(dep_seqs_map.get(k, 0)) for k in keys]
+        try:
+            found = dict(db.execute(
+                "SELECT scope, seq FROM wb_speaker_dep_seq WHERE scope IN (?,?,?,?,?)",
+                keys,
+            ).fetchall())
+        except sqlite3.Error:
+            return None
+        return [int(found.get(k, 0)) for k in keys]
+
+    def _reading_file_stat(self, db, meeting, reading):
+        last_saved = (reading or {}).get("last_saved") or {}
+        if (reading or {}).get("state") != "ready" or not last_saved or not last_saved.get("filename"):
+            return None
+        try:
+            writer = self.wb.writer_for(meeting)
+            with self.wb._bound_reading_directory(db, meeting, writer) as directory:
+                if (not same_persisted_dir_inode(last_saved.get("directory_id"), directory.identity())
+                        or not directory.still_named()):
+                    return None
+                name = _exact_name(last_saved["filename"])
+                info = os.stat(name, dir_fd=directory.fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    return None
+                return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        except (OSError, LiveError, ValueError):
+            return None
+
+    def _named_file_stat(self, folder, entry):
+        try:
+            dir_info = os.fstat(folder)
+            if (_identity(dir_info) != entry["directory_id"]
+                    or not SAFE_FILENAME.fullmatch(entry["filename"])
+                    or not self._named_folder(dir_info)):
+                return None
+            info = os.stat(entry["filename"], dir_fd=folder, follow_symlinks=False)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                    or stat.S_IMODE(info.st_mode) != 0o600 or _identity(info) != entry["file_id"]
+                    or info.st_size > MAX_BYTES):
+                return None
+            return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
+        except OSError:
+            return None
+
+    def _compute_dep_fingerprint(self, db, actor, meeting, grant, *, reading_stat, named_stat=None, dep_seqs_map=None):
+        if reading_stat is None:
+            return None
+        dep_seqs = self._dep_seqs(db, meeting["id"], dep_seqs_map=dep_seqs_map)
+        if dep_seqs is None:
+            return None
+        reading = meeting.get("transcript_reading") or {}
+        last_saved = reading.get("last_saved") or {}
+        fp = {
+            "v": 1,
+            "render_version": RENDER_VERSION,
+            "meeting_id": meeting["id"],
+            "project_id": meeting["project_id"],
+            "owner_id": actor["id"],
+            "meeting_state": meeting["state"],
+            "title": meeting["title"],
+            "transcript_revision_epoch": int(meeting.get("transcript_revision_epoch", 0)),
+            "grant_version": grant["version"],
+            "grant_enabled": bool(grant.get("enabled")),
+            "reading_state": reading.get("state"),
+            "reading_hash": last_saved.get("hash"),
+            "reading_original_source": last_saved.get("original_source"),
+            "reading_filename": last_saved.get("filename"),
+            "reading_dir_id": last_saved.get("directory_id"),
+            "meeting_meta_hash": _sha(encode([
+                meeting.get("directory"),
+                meeting.get("output_root"),
+                meeting.get("recordings"),
+                meeting.get("capture_epochs"),
+                meeting.get("transcription"),
+            ]).encode()),
+            "dep_seqs": dep_seqs,
+            "has_evidence": bool(getattr(self.wb, "speaker_confirmed_evidence", None)),
+            "reading_file_stat": reading_stat,
+        }
+        if named_stat is not None:
+            fp["named_file_stat"] = named_stat
+        return fp
+
+    def _owner_grant_verified(self, db, actor, mid, *, member_cache=None, project_cache=None):
+        """Same authority check as speaker._owner_grant when restore fence is already verified in-tx."""
+        if not self.speaker.experimental or actor.get("role") != "owner":
+            return None, None
+        uid = actor["id"]
+        if member_cache is not None and uid in member_cache:
+            member = member_cache[uid]
+        else:
+            member = _get(db, "member", uid)
+            if member_cache is not None:
+                member_cache[uid] = member
+        if not member or not member.get("enabled") or member.get("role") != "owner":
+            return None, None
+        pid = member["project_id"]
+        if project_cache is not None and pid in project_cache:
+            project = project_cache[pid]
+        else:
+            project = _get(db, "project", pid)
+            if project_cache is not None:
+                project_cache[pid] = project
+        if not project or project.get("data_scope") != "synthetic":
+            return None, None
+        meeting = _get(db, "wb_meeting", mid)
+        if (not meeting or meeting["project_id"] != pid
+                or meeting["state"] not in {"active", "ended"}
+                or meeting.get("input_kind", "live") != "live"
+                or meeting.get("data_scope") != "synthetic"
+                or meeting.get("mode") == "demo"):
+            return None, None
+        grant = self.speaker._grant(db, meeting)
+        if not grant["enabled"] or grant.get("owner_id") != uid:
+            return None, None
+        return meeting, grant
+
+    def _currently_permitted(
+        self,
+        db,
+        entry,
+        *,
+        allow_fast=False,
+        folder=None,
+        dep_seqs_map=None,
+        state_verified=False,
+        member_cache=None,
+        project_cache=None,
+    ):
+        owner_id = entry.get("owner_id")
+        if member_cache is not None and owner_id in member_cache:
+            actor = member_cache[owner_id]
+        else:
+            actor = _get(db, "member", owner_id)
+            if member_cache is not None:
+                member_cache[owner_id] = actor
         try:
             if not actor or not actor.get("enabled") or entry["state"] != "ready":
                 return False
-            meeting, grant = self.speaker._owner_grant(db, actor, entry["meeting_id"])
+            if state_verified:
+                meeting, grant = self._owner_grant_verified(
+                    db, actor, entry["meeting_id"],
+                    member_cache=member_cache, project_cache=project_cache,
+                )
+                if meeting is None:
+                    return False
+            else:
+                meeting, grant = self.speaker._owner_grant(db, actor, entry["meeting_id"])
             if (meeting["project_id"] != entry["project_id"] or grant["version"] != entry["manifest"]["authorization_version"]):
                 return False
+            if allow_fast:
+                saved_fp = entry.get("dep_fingerprint")
+                if isinstance(saved_fp, dict) and saved_fp.get("v") == 1 and "named_file_stat" in saved_fp:
+                    reading_stat = self._reading_file_stat(db, meeting, meeting.get("transcript_reading"))
+                    if reading_stat is not None:
+                        named_stat = None
+                        if folder is not None:
+                            named_stat = self._named_file_stat(folder, entry)
+                        elif self.path is not None:
+                            try:
+                                with self._folder() as opened:
+                                    named_stat = self._named_file_stat(opened, entry)
+                            except OSError:
+                                named_stat = None
+                        if named_stat is not None:
+                            cur_fp = self._compute_dep_fingerprint(
+                                db, actor, meeting, grant,
+                                reading_stat=reading_stat,
+                                named_stat=named_stat,
+                                dep_seqs_map=dep_seqs_map,
+                            )
+                            if cur_fp is not None and cur_fp == saved_fp:
+                                return True
             manifest, *_ = self._snapshot(db, actor, meeting, grant)
             return manifest == entry["manifest"]
         except (LiveError, ValueError, OSError):
@@ -243,13 +431,56 @@ class SpeakerNamedReading:
         if self.path is None:
             return
         with self.lock:
-            with self.wb.store.transaction() as db:
+            stale_keys = []
+            with self.wb.store.read_transaction() as db:
                 if not speaker_state_current(self.wb.store, db):
                     return  # An untrusted registration can't authorize removal.
                 records = _records(db, mid)
-                cleanup = []
-                for key, entry in records:
-                    if not self._currently_permitted(db, entry):
+                if not records:
+                    return
+                dep_seqs_map = None
+                if mid is None and len(records) > 1:
+                    try:
+                        dep_seqs_map = dict(db.execute("SELECT scope, seq FROM wb_speaker_dep_seq").fetchall())
+                    except sqlite3.Error:
+                        dep_seqs_map = None
+                member_cache, project_cache = {}, {}
+                opened_folder = None
+                try:
+                    try:
+                        fd = os.open(self.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                        info = os.fstat(fd)
+                        if info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o700 and self._named_folder(info):
+                            opened_folder = fd
+                        else:
+                            os.close(fd)
+                    except OSError:
+                        opened_folder = None
+                    for key, entry in records:
+                        if not self._currently_permitted(
+                            db, entry,
+                            allow_fast=True,
+                            folder=opened_folder,
+                            dep_seqs_map=dep_seqs_map,
+                            state_verified=True,
+                            member_cache=member_cache,
+                            project_cache=project_cache,
+                        ):
+                            stale_keys.append(key)
+                finally:
+                    if opened_folder is not None:
+                        os.close(opened_folder)
+            if not stale_keys:
+                return
+            cleanup = []
+            with self.wb.store.transaction() as db:
+                if not speaker_state_current(self.wb.store, db):
+                    return  # An untrusted registration can't authorize removal.
+                for key in stale_keys:
+                    entry = _get(db, NAMED_READING, key)
+                    if entry is None:
+                        continue
+                    if not self._currently_permitted(db, entry, allow_fast=True, state_verified=True):
                         self._retire(db, key, entry)
                         cleanup.append((key, entry))
             for key, entry in cleanup:
@@ -303,7 +534,8 @@ class SpeakerNamedReading:
                 cleanup = any(entry["state"] == "retired" for entry in entries)
                 result = {"state": "cleanup_pending" if cleanup else "not_generated", "ready": False,
                           "cleanup_pending": cleanup, "notice": RESIDUAL_NOTE}
-                entry = next((e for e in entries if e["state"] == "ready" and self._currently_permitted(db, e)), None)
+                entry = next((e for e in entries if e["state"] == "ready"
+                              and self._currently_permitted(db, e, allow_fast=True)), None)
                 if entry:
                     try:
                         with self._folder() as folder:
@@ -355,6 +587,10 @@ class SpeakerNamedReading:
                 require(grant["version"] == request.expected_authorization_version, "授权已变更", 409)
                 manifest, records, tags, offsets, incomplete = self._snapshot(db, actor, meeting, grant)
                 require(tags, "还没有已确认的发言人称呼", 409)
+                base_fp = self._compute_dep_fingerprint(
+                    db, actor, meeting, grant,
+                    reading_stat=self._reading_file_stat(db, meeting, meeting.get("transcript_reading")),
+                )
                 previous = _records(db, mid)
                 require(len(previous) < MAX_REGISTRATIONS, "本机场次的实名稿存在清理待办", 409)
                 current = next((row for _, row in previous if row["state"] == "ready"
@@ -387,7 +623,12 @@ class SpeakerNamedReading:
                                  "directory_id": _identity(os.fstat(folder)), "file_id": _identity(created)}
                         with self.wb.store.transaction() as db:
                             current, grant = self.speaker._owner_grant(db, actor, mid)
-                            require(self._snapshot(db, actor, current, grant)[0] == manifest, "所选原话或标注已变更", 409)
+                            cur_fp = self._compute_dep_fingerprint(
+                                db, actor, current, grant,
+                                reading_stat=self._reading_file_stat(db, current, current.get("transcript_reading")),
+                            )
+                            if base_fp is None or cur_fp != base_fp:
+                                require(self._snapshot(db, actor, current, grant)[0] == manifest, "所选原话或标注已变更", 409)
                             old = _get(db, NAMED_VERSION, mid) or {}
                             require(old == counter, "本场版本已更新，请刷新", 409)
                             self.wb.store._put(db, NAMED_READING, key, entry)
@@ -398,18 +639,36 @@ class SpeakerNamedReading:
                         completed_stage = self._verify(folder, finished, stage=True)
                         with self.wb.store.transaction() as db:
                             current, grant = self.speaker._owner_grant(db, actor, mid)
-                            require(self._snapshot(db, actor, current, grant)[0] == manifest,
-                                    "所选原话或标注已变更", 409)
+                            commit_fp = self._compute_dep_fingerprint(
+                                db, actor, current, grant,
+                                reading_stat=self._reading_file_stat(db, current, current.get("transcript_reading")),
+                            )
+                            if base_fp is None or commit_fp != base_fp:
+                                require(self._snapshot(db, actor, current, grant)[0] == manifest,
+                                        "所选原话或标注已变更", 409)
+                                commit_fp = self._compute_dep_fingerprint(
+                                    db, actor, current, grant,
+                                    reading_stat=self._reading_file_stat(db, current, current.get("transcript_reading")),
+                                )
                             require((_get(db, NAMED_READING, key) or {}).get("state") == "pending",
                                     "实名稿发布已取消", 409)
                             os.link(stage, name, src_dir_fd=folder, dst_dir_fd=folder, follow_symlinks=False)
                             self._known_unlink(folder, stage, completed_stage, links=2)
-                            self._verify(folder, finished)
+                            final_stat = self._verify(folder, finished)
                             os.fsync(folder)
                             for old_key, old in _records(db, mid):
                                 if old_key != key and old["project_id"] == meeting["project_id"]:
                                     self._retire(db, old_key, old)
-                            self.wb.store._put(db, NAMED_READING, key, {**finished, "state": "ready"})
+                            ready_entry = {**finished, "state": "ready"}
+                            if commit_fp is not None:
+                                ready_entry["dep_fingerprint"] = {
+                                    **commit_fp,
+                                    "named_file_stat": [
+                                        final_stat.st_dev, final_stat.st_ino,
+                                        final_stat.st_size, final_stat.st_mtime_ns,
+                                    ],
+                                }
+                            self.wb.store._put(db, NAMED_READING, key, ready_entry)
                     finally:
                         os.close(fd)
                         if not registered:

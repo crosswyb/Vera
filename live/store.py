@@ -156,7 +156,8 @@ class LiveStore:
                     "idx_wb_m_summary_state", "idx_wb_m_audit_state", "idx_wb_m_coord_state",
                     "idx_wb_m_merged_state", "idx_wb_doc_meta_unsaved", "idx_wb_m_active_del",
                     "idx_wb_m_audio_arch_pend", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
-                    "idx_wb_seg_reordered", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path",
+                    "idx_wb_seg_reordered", "idx_wb_seg_stream_audio_end",
+                    "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                 }
@@ -181,6 +182,16 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered
                     ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), json_extract(data,'$.event_seq'))
                     WHERE {WB_SEG_REORDERED_WHERE}""")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_audio_end
+                    ON records(
+                        kind,
+                        json_extract(data,'$.meeting_id'),
+                        json_extract(data,'$.capture_epoch'),
+                        json_extract(data,'$.stream_id'),
+                        json_extract(data,'$.audio_end_ms'),
+                        json_extract(data,'$.type'),
+                        json_extract(data,'$.transcript_disputed')
+                    ) WHERE kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
@@ -354,6 +365,91 @@ class LiveStore:
             db.execute("DELETE FROM wb_segment_fts_state")
             db.execute("INSERT INTO wb_segment_fts_state(id, dirty) SELECT id, 1 FROM records WHERE kind='wb_segment'")
         LiveStore.sync_dirty_segment_fts(db)
+        LiveStore._init_speaker_dep_seq(db)
+
+    @staticmethod
+    def _init_speaker_dep_seq(db):
+        db.execute("CREATE TABLE IF NOT EXISTS wb_speaker_dep_seq(scope TEXT PRIMARY KEY, seq INTEGER NOT NULL)")
+        expected = {
+            "trg_wb_spk_dep_seg_ins_v1", "trg_wb_spk_dep_seg_upd_v1", "trg_wb_spk_dep_seg_del_v1",
+            "trg_wb_spk_dep_spk_ins_v1", "trg_wb_spk_dep_spk_upd_v1", "trg_wb_spk_dep_spk_del_v1",
+        }
+        existing = {
+            r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'trg_wb_spk_dep_*'"
+            )
+        }
+        if expected <= existing:
+            return
+        for name in existing | expected:
+            db.execute(f"DROP TRIGGER IF EXISTS {name}")
+
+        def _bump(scope_expr):
+            return (
+                f"INSERT INTO wb_speaker_dep_seq(scope, seq) VALUES ({scope_expr}, 1) "
+                "ON CONFLICT(scope) DO UPDATE SET seq = seq + 1;"
+            )
+
+        new_seg_mid = "coalesce(json_extract(NEW.data,'$.meeting_id'), CASE WHEN instr(NEW.id,':')>1 THEN substr(NEW.id,1,instr(NEW.id,':')-1) ELSE NEW.id END)"
+        old_seg_mid = "coalesce(json_extract(OLD.data,'$.meeting_id'), CASE WHEN instr(OLD.id,':')>1 THEN substr(OLD.id,1,instr(OLD.id,':')-1) ELSE OLD.id END)"
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_seg_ins_v1 AFTER INSERT ON records
+                WHEN NEW.kind='wb_segment' AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.interim'
+                BEGIN {_bump("'seg:' || " + new_seg_mid)} END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_seg_upd_v1 AFTER UPDATE ON records
+                WHEN (NEW.kind='wb_segment' AND coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.interim')
+                  OR (OLD.kind='wb_segment' AND coalesce(json_extract(OLD.data,'$.type'),'')!='transcript.interim')
+                BEGIN
+                    INSERT INTO wb_speaker_dep_seq(scope, seq)
+                    SELECT 'seg:' || ({new_seg_mid}), 1 WHERE NEW.kind='wb_segment'
+                    ON CONFLICT(scope) DO UPDATE SET seq = seq + 1;
+                    INSERT INTO wb_speaker_dep_seq(scope, seq)
+                    SELECT 'seg:' || ({old_seg_mid}), 1
+                    WHERE OLD.kind='wb_segment' AND (NEW.kind!='wb_segment' OR ({old_seg_mid})!=({new_seg_mid}))
+                    ON CONFLICT(scope) DO UPDATE SET seq = seq + 1;
+                END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_seg_del_v1 AFTER DELETE ON records
+                WHEN OLD.kind='wb_segment' AND coalesce(json_extract(OLD.data,'$.type'),'')!='transcript.interim'
+                BEGIN {_bump("'seg:' || " + old_seg_mid)} END"""
+        )
+
+        def _spk_scope(side):
+            return (
+                f"CASE {side}.kind "
+                f"WHEN 'wb_speaker_stable_window' THEN 'win:' || CASE WHEN instr({side}.id,':')>1 THEN substr({side}.id,1,instr({side}.id,':')-1) ELSE {side}.id END "
+                f"WHEN 'wb_speaker_local_label' THEN 'lbl:' || CASE WHEN instr({side}.id,':')>1 THEN substr({side}.id,1,instr({side}.id,':')-1) ELSE {side}.id END "
+                f"WHEN 'wb_speaker_evidence_link' THEN 'lnk:' || CASE WHEN instr({side}.id,':')>1 THEN substr({side}.id,1,instr({side}.id,':')-1) ELSE {side}.id END "
+                "ELSE 'person:all' END"
+            )
+
+        spk_kinds = "('wb_speaker_stable_window','wb_speaker_local_label','wb_speaker_evidence_link','wb_speaker_evidence_person')"
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_spk_ins_v1 AFTER INSERT ON records
+                WHEN NEW.kind IN {spk_kinds}
+                BEGIN {_bump(_spk_scope('NEW'))} END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_spk_upd_v1 AFTER UPDATE ON records
+                WHEN NEW.kind IN {spk_kinds} OR OLD.kind IN {spk_kinds}
+                BEGIN
+                    INSERT INTO wb_speaker_dep_seq(scope, seq)
+                    SELECT {_spk_scope('NEW')}, 1 WHERE NEW.kind IN {spk_kinds}
+                    ON CONFLICT(scope) DO UPDATE SET seq = seq + 1;
+                    INSERT INTO wb_speaker_dep_seq(scope, seq)
+                    SELECT {_spk_scope('OLD')}, 1
+                    WHERE OLD.kind IN {spk_kinds} AND (NEW.kind NOT IN {spk_kinds} OR ({_spk_scope('OLD')})!=({_spk_scope('NEW')}))
+                    ON CONFLICT(scope) DO UPDATE SET seq = seq + 1;
+                END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER trg_wb_spk_dep_spk_del_v1 AFTER DELETE ON records
+                WHEN OLD.kind IN {spk_kinds}
+                BEGIN {_bump(_spk_scope('OLD'))} END"""
+        )
 
     @staticmethod
     def sync_dirty_segment_fts(db):

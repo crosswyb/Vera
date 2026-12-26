@@ -1142,6 +1142,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if job := m.get("audio_import"):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                 m.pop("transcript_archive_pending", None)
+                m.pop("transcript_archive_reading_refresh", None)
                 self._save(db, m)
             if m["state"] == "ended":
                 if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
@@ -1508,6 +1509,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         if saved:
             if meeting.pop("transcript_archive_pending", None) and (job := meeting.get("audio_import")):
                 job.update(transcript_path=original["path"], transcript_state=original["state"])
+            meeting.pop("transcript_archive_reading_refresh", None)
             self._event(db, meeting, "transcript.local_archive_saved", {})
         else:
             meeting["transcript_reading"].update(state="save_failed", failure="original")
@@ -1580,6 +1582,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                     if transcript.get("state") == "saved":
                         m.pop("transcript_archive_pending", None)
+                        m.pop("transcript_archive_reading_refresh", None)
             self._save(db, m)
         if pending_minutes:
             if wake_recordings:
@@ -1612,8 +1615,33 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self._notify_work()
         return merged
 
+    def _flush_pending_transcript_archive(self, mid, *, force_reading=False):
+        with self.store.transaction() as db:
+            m = self.store._get(db, "wb_meeting", mid)
+            if not m or m["state"] not in {"active", "ended"} or not m.get("transcript_archive_pending"):
+                return False
+            reading_refresh = bool(m.get("transcript_archive_reading_refresh"))
+            reading = m.get("transcript_reading")
+            if reading_refresh and force_reading and reading and reading.get("state") == "pending":
+                reading["not_before"] = 0.0
+                self._save(db, m)
+        self.archive_meeting(mid, reading_refresh=reading_refresh)
+        return True
+
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)
+        if kind == "transcript":
+            flush_reading = False
+            needs_flush = False
+            with self.store.read_transaction() as db:
+                m = self._meeting(db, principal, mid)
+                require(m["state"] != "expired", "会议文件已清理", 409)
+                self.store._acl(db, principal, m["project_id"])
+                if m["state"] in {"active", "ended"} and m.get("transcript_archive_pending"):
+                    needs_flush = True
+                    flush_reading = bool(m.get("transcript_archive_reading_refresh"))
+            if needs_flush:
+                self._flush_pending_transcript_archive(mid, force_reading=flush_reading)
         with self.store.read_transaction() as db:
             m = self._meeting(db, principal, mid)
             require(m["state"] != "expired", "会议文件已清理", 409)

@@ -596,14 +596,21 @@ class SpeakerLocalService:
         store = getattr(self.wb, "store", None)
         if store is None or not hasattr(store, "read_transaction") or not hasattr(store, "transaction"):
             return
-        needed = {"idx_spk_active_mtgs", "idx_spk_sample_state", "idx_spk_active_profiles"}
+        needed = {
+            "idx_spk_active_mtgs",
+            "idx_spk_legacy_schema",
+            "idx_spk_live_seg",
+            "idx_spk_sample_state",
+            "idx_spk_active_profiles",
+        }
         try:
             with store.read_transaction() as db:
                 existing = {
                     row[0]
                     for row in db.execute(
                         "SELECT name FROM sqlite_master WHERE type='index' "
-                        "AND name IN ('idx_spk_active_mtgs', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
+                        "AND name IN ('idx_spk_active_mtgs', 'idx_spk_legacy_schema', "
+                        "'idx_spk_live_seg', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
                     )
                 }
                 has_stat1 = db.execute(
@@ -614,7 +621,8 @@ class SpeakerLocalService:
                         row[0]
                         for row in db.execute(
                             "SELECT idx FROM sqlite_stat1 "
-                            "WHERE idx IN ('idx_spk_active_mtgs', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
+                            "WHERE idx IN ('idx_spk_active_mtgs', 'idx_spk_legacy_schema', "
+                            "'idx_spk_live_seg', 'idx_spk_sample_state', 'idx_spk_active_profiles')"
                         )
                     }
                     if has_stat1
@@ -633,6 +641,17 @@ class SpeakerLocalService:
                          )"""
                 )
                 db.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_spk_legacy_schema
+                       ON records(id)
+                       WHERE kind='wb_voice_local_meeting'
+                         AND COALESCE(json_extract(data, '$.schema_version'), 0) < 3"""
+                )
+                db.execute(
+                    """CREATE INDEX IF NOT EXISTS idx_spk_live_seg
+                       ON records(id)
+                       WHERE kind='wb_voice_local_live_seg'"""
+                )
+                db.execute(
                     """CREATE INDEX IF NOT EXISTS idx_spk_sample_state
                        ON records(json_extract(data, '$.project_id'), json_extract(data, '$.state'), id)
                        WHERE kind='wb_voice_local_sample'
@@ -644,7 +663,13 @@ class SpeakerLocalService:
                        WHERE kind='wb_voice_local_profile'
                          AND json_extract(data, '$.state') != 'forgotten'"""
                 )
-                for idx_name in ("idx_spk_active_mtgs", "idx_spk_sample_state", "idx_spk_active_profiles"):
+                for idx_name in (
+                    "idx_spk_active_mtgs",
+                    "idx_spk_legacy_schema",
+                    "idx_spk_live_seg",
+                    "idx_spk_sample_state",
+                    "idx_spk_active_profiles",
+                ):
                     db.execute(f"ANALYZE {idx_name}")
         except Exception:
             pass
@@ -771,12 +796,55 @@ class SpeakerLocalService:
     def recover_in(self, db) -> None:
         """Called inside Workbench.recover() on cold process boot to clear interrupted analysis jobs."""
         now = self.now()
-        rows = db.execute("SELECT id, data FROM records WHERE kind=?", (MEETING_KIND,)).fetchall()
+        candidate_mids: set[str] = {
+            row[0]
+            for row in db.execute(
+                """SELECT id FROM records INDEXED BY idx_spk_active_mtgs
+                   WHERE kind='wb_voice_local_meeting'
+                     AND (
+                         json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
+                         OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
+                     )"""
+            )
+        }
+        candidate_mids.update(
+            row[0]
+            for row in db.execute(
+                """SELECT id FROM records INDEXED BY idx_spk_legacy_schema
+                   WHERE kind='wb_voice_local_meeting'
+                     AND COALESCE(json_extract(data, '$.schema_version'), 0) < 3"""
+            )
+        )
+        overlays_by_mid: dict[str, dict[str, dict]] = {}
+        for row_id, raw in db.execute(
+            "SELECT id, data FROM records INDEXED BY idx_spk_live_seg WHERE kind='wb_voice_local_live_seg'"
+        ):
+            doc = json.loads(raw)
+            sid = doc.get("segment_id")
+            info = doc.get("info")
+            if sid and isinstance(info, dict):
+                omid = doc.get("meeting_id") or (row_id.split(":", 1)[0] if ":" in row_id else "")
+                if omid:
+                    overlays_by_mid.setdefault(omid, {})[sid] = info
+        candidate_mids.update(overlays_by_mid)
+        if not candidate_mids:
+            return
+        ordered_mids = sorted(candidate_mids)
+        rows: list[tuple[str, str]] = []
+        for i in range(0, len(ordered_mids), 500):
+            chunk = ordered_mids[i:i + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            rows.extend(
+                db.execute(
+                    f"SELECT id, data FROM records WHERE kind=? AND id IN ({placeholders})",
+                    (MEETING_KIND, *chunk),
+                ).fetchall()
+            )
         for mid, raw in rows:
             mstate = json.loads(raw)
             mstate = self._ensure_schema_v3(db, mstate, persist=True)
             dirty = False
-            overlays = _load_live_seg_overlays(db, mid)
+            overlays = overlays_by_mid.get(mid)
             if overlays:
                 segs = mstate.setdefault("segments", {})
                 for sid, info in overlays.items():
@@ -4672,9 +4740,20 @@ class SpeakerLocalService:
             len(mstate.get("rejection_records") or ()),
         ]
 
-    def reconcile_changed_audio_in(self, db, meeting):
-        state = _get(db, MEETING_KIND, meeting["id"])
+    def reconcile_changed_audio_in(
+        self,
+        db,
+        meeting,
+        *,
+        segment_id: str | None = None,
+        segment: dict | None = None,
+    ):
+        mid = meeting["id"]
+        state = _get(db, MEETING_KIND, mid)
         if not state:
+            return
+        if segment_id is not None and int(state.get("schema_version", 1)) >= SCHEMA_VERSION:
+            self._reconcile_single_segment_in(db, meeting, state, segment_id, segment)
             return
         state = self._ensure_schema_v3(db, state, persist=False)
         overlay_sids = self._merge_live_overlays_into(db, state)
@@ -4683,16 +4762,233 @@ class SpeakerLocalService:
         if changed_groups:
             self._scrub_undo_suggestions_in(db, state, changed_groups)
         for sid, sample in _active_samples_by_project(db, meeting["project_id"]):
-            if sample.get("meeting_id") != meeting["id"] or sample.get("state") != "waiting_vault":
+            if sample.get("meeting_id") != mid or sample.get("state") != "waiting_vault":
                 continue
-            segment = current.get(sample.get("segment_id"))
-            if (not segment or segment.get("transcript_disputed") or _segment_basis(segment) != sample.get("basis")
-                    or segment.get("acoustic_revision", 0) != sample.get("acoustic_revision", 0)):
+            seg = current.get(sample.get("segment_id"))
+            if (not seg or seg.get("transcript_disputed") or _segment_basis(seg) != sample.get("basis")
+                    or seg.get("acoustic_revision", 0) != sample.get("acoustic_revision", 0)):
                 self._freeze_sample(db, sid, sample)
         state["reconcile_seq"] = int(state.get("reconcile_seq") or 0) + 1
         state.pop("last_reconciled_watermark", None)
         state["version"] += 1
-        self._save_meeting_state_in(db, meeting["id"], state, overlay_sids)
+        self._save_meeting_state_in(db, mid, state, overlay_sids)
+
+    def _reconcile_single_segment_in(
+        self,
+        db,
+        meeting: dict,
+        state: dict,
+        sid: str,
+        segment: dict | None,
+    ) -> None:
+        mid = meeting["id"]
+        if segment is None:
+            segment = _get(db, "wb_segment", f"{mid}:{sid}")
+        active_seg = (
+            segment
+            if (
+                segment is not None
+                and segment.get("meeting_id") == mid
+                and segment.get("segment_id") == sid
+                and segment.get("type") == "transcript.final"
+                and not segment.get("retracted")
+                and not segment.get("transcript_disputed")
+            )
+            else None
+        )
+        cur_basis = _segment_basis(active_seg)
+        cur_rev = (active_seg or {}).get("acoustic_revision", 0)
+
+        raw = state["segments"]
+        confirmed = state["confirmed_segments"]
+        overrides = state["segment_overrides"]
+        reviews = state["legacy_review_segments"]
+
+        base_info = raw.get(sid)
+        live_row = _get(db, LIVE_SEG_KIND, f"{mid}:{sid}")
+        from_overlay = bool(
+            live_row
+            and isinstance(live_row.get("info"), dict)
+            and (base_info is None or base_info.get("analysis_gen") is None)
+        )
+        info = live_row["info"] if from_overlay else (base_info or {})
+        override = overrides.get(sid) or {}
+        label = confirmed.get(sid) or {}
+
+        changed_groups: set[str] = set()
+        removed_raw = False
+        removed_group: str | None = None
+        removed_quality: str | None = None
+        if info and (
+            not cur_basis
+            or (info.get("basis") or _segment_basis(info)) != cur_basis
+            or info.get("acoustic_revision", 0) != cur_rev
+        ):
+            removed_raw = True
+            removed_group = info.get("group")
+            removed_quality = info.get("quality")
+            if removed_group:
+                changed_groups.add(removed_group)
+            if from_overlay:
+                db.execute("DELETE FROM records WHERE kind=? AND id=?", (LIVE_SEG_KIND, f"{mid}:{sid}"))
+                if base_info is not None and base_info.get("analysis_gen") is None:
+                    raw.pop(sid, None)
+            else:
+                raw.pop(sid, None)
+
+        stale_override = bool(
+            override
+            and (not cur_basis or override.get("basis") != cur_basis
+                 or override.get("acoustic_revision", 0) != cur_rev)
+        )
+        stale_label = bool(
+            label
+            and (not cur_basis or label.get("basis") != cur_basis
+                 or label.get("acoustic_revision", 0) != cur_rev)
+        )
+        if stale_override:
+            if override.get("manual_group"):
+                changed_groups.add(override["manual_group"])
+            overrides.pop(sid, None)
+        if stale_label:
+            confirmed.pop(sid, None)
+        if (stale_override and override.get("display_name")) or stale_label:
+            old = override if override.get("display_name") else label
+            confirmed.pop(sid, None)
+            if override.get("display_name"):
+                overrides.pop(sid, None)
+            reviews[sid] = {
+                "display_name": old["display_name"],
+                "profile_id": old.get("profile_id"),
+                "reason": "audio_window_changed",
+            }
+            if info.get("group"):
+                changed_groups.add(info["group"])
+
+        if changed_groups:
+            group_labels = state["group_labels"]
+            anchored: set[str] = set()
+            if any(g in group_labels for g in changed_groups):
+                for csid, cname in confirmed.items():
+                    cov = overrides.get(csid) or {}
+                    cgrp = cov.get("manual_group")
+                    if not cgrp:
+                        cbase = raw.get(csid)
+                        if cbase is not None and cbase.get("analysis_gen") is not None:
+                            cgrp = cbase.get("group")
+                        else:
+                            clr = _get(db, LIVE_SEG_KIND, f"{mid}:{csid}")
+                            if clr and isinstance(clr.get("info"), dict):
+                                cgrp = clr["info"].get("group")
+                            elif cbase is not None:
+                                cgrp = cbase.get("group")
+                    clbl = group_labels.get(cgrp)
+                    if clbl and not cov.get("cleared") and _same_stored_name(clbl, cname):
+                        anchored.add(cgrp)
+            for group in changed_groups:
+                state["group_suggestions"].pop(group, None)
+                if group not in anchored:
+                    group_labels.pop(group, None)
+            self._scrub_undo_suggestions_in(db, state, changed_groups)
+
+        overlay_sids: set[str] | None = None
+        if state.get("legacy_review_groups") and (removed_raw or stale_override or stale_label):
+            overlay_sids = self._merge_live_overlays_into(db, state)
+            self._prune_groups(state)
+        elif (
+            removed_raw
+            and removed_group
+            and removed_quality != "overlap"
+            and (
+                removed_group in state["group_labels"]
+                or removed_group in state["group_suggestions"]
+                or any(ov.get("manual_group") == removed_group for ov in overrides.values())
+            )
+        ):
+            still_exists = any(
+                v.get("group") == removed_group and v.get("quality") != "overlap"
+                for v in raw.values()
+            )
+            if not still_exists:
+                for (lraw,) in db.execute(
+                    """SELECT data FROM records INDEXED BY idx_spk_live_seg
+                       WHERE kind='wb_voice_local_live_seg' AND id>=? AND id<?
+                         AND json_extract(data,'$.info.group')=?
+                         AND coalesce(json_extract(data,'$.info.quality'),'')!='overlap'""",
+                    (mid + ":", mid + ";", removed_group),
+                ):
+                    doc = json.loads(lraw)
+                    lsid = doc.get("segment_id")
+                    binfo = raw.get(lsid) if lsid else None
+                    if binfo is None or binfo.get("analysis_gen") is None:
+                        still_exists = True
+                        break
+            if not still_exists:
+                for ov_sid, ov in list(overrides.items()):
+                    if ov.get("manual_group") == removed_group:
+                        updated_ov = {k: v for k, v in ov.items() if k != "manual_group"}
+                        if updated_ov.get("cleared") or updated_ov.get("display_name"):
+                            overrides[ov_sid] = updated_ov
+                        else:
+                            del overrides[ov_sid]
+                state["group_labels"].pop(removed_group, None)
+                state["group_suggestions"].pop(removed_group, None)
+
+        waiting_rows = db.execute(
+            """SELECT id, data FROM records INDEXED BY idx_spk_sample_state
+               WHERE kind='wb_voice_local_sample'
+                 AND json_extract(data, '$.project_id')=?
+                 AND json_extract(data, '$.state')='waiting_vault'
+                 AND json_extract(data, '$.state') IN ('waiting_vault', 'cleanup_pending', 'active')""",
+            (meeting["project_id"],),
+        ).fetchall()
+        for sample_id, raw_sample in waiting_rows:
+            sample = json.loads(raw_sample)
+            if sample.get("meeting_id") != mid:
+                continue
+            sample_sid = sample.get("segment_id")
+            if sample_sid == sid:
+                seg = active_seg
+            else:
+                other = _get(db, "wb_segment", f"{mid}:{sample_sid}") if sample_sid else None
+                seg = (
+                    other
+                    if (
+                        other is not None
+                        and other.get("meeting_id") == mid
+                        and other.get("segment_id") == sample_sid
+                        and other.get("type") == "transcript.final"
+                        and not other.get("retracted")
+                        and not other.get("transcript_disputed")
+                    )
+                    else None
+                )
+            if (not seg or seg.get("transcript_disputed") or _segment_basis(seg) != sample.get("basis")
+                    or seg.get("acoustic_revision", 0) != sample.get("acoustic_revision", 0)):
+                self._freeze_sample(db, sample_id, sample)
+
+        old_wm = state.get("last_reconciled_watermark")
+        state["reconcile_seq"] = int(state.get("reconcile_seq") or 0) + 1
+        active_sess = state.get("active_live_session")
+        if isinstance(old_wm, list) and active_sess:
+            new_wm = self._live_reconcile_watermark(db, meeting, state, active_sess)
+            if (
+                len(old_wm) == len(new_wm)
+                and old_wm[:6] == new_wm[:6]
+                and old_wm[6] == new_wm[6] - 1
+                and 0 <= new_wm[7] - old_wm[7] <= 1
+                and old_wm[8:] == new_wm[8:]
+            ):
+                state["last_reconciled_watermark"] = new_wm
+            else:
+                state.pop("last_reconciled_watermark", None)
+        else:
+            state.pop("last_reconciled_watermark", None)
+        state["version"] += 1
+        if overlay_sids is not None:
+            self._save_meeting_state_in(db, mid, state, overlay_sids)
+        else:
+            self.wb.store._put(db, MEETING_KIND, mid, state)
 
     def live_config(
         self,
