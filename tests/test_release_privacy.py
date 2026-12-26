@@ -327,6 +327,49 @@ class ReleasePrivacyTest(unittest.TestCase):
                 audit.scan_bytes(b"\x37\x7f\x06\x82synthetic-wal-frame", f"fixtures/{companion}")
                 self.assertIn("forbidden_file", self.categories(audit.findings))
 
+    def test_fast_pregate_parity_across_all_secret_and_email_patterns(self):
+        cases = [
+            ("sk-" + "Ab9q7x2P" * 3, "credential_pattern"),
+            ("ghp_" + "A1b2C3d4E5" * 3, "credential_pattern"),
+            ("github_pat_" + "A1b2C3d4E5" * 3, "credential_pattern"),
+            ("AKIA" + "0123456789ABCDEF", "credential_pattern"),
+            ("xoxb-" + "1234567890abcdef12", "credential_pattern"),
+            ("AIza" + "SyB1234567890abcdef1234567890abcd", "credential_pattern"),
+            ("-----BEGIN " + "RSA PRIVATE KEY-----\nabc", "credential_pattern"),
+            ("-----BEGIN PGP " + "PRIVATE KEY BLOCK-----\nabc", "credential_pattern"),
+            ("eyJ" + "hbGciOiJIUzI1NiJ9" + "." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0" + "." + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c", "credential_pattern"),
+            ("CUSTOM_" + "API_KEY" + ' = ' + repr("non-placeholder-val-123"), "credential_assignment"),
+            ("client-" + "secret" + ': ' + repr("non-placeholder-val-123"), "credential_assignment"),
+            ("prefix_a@b@real-person" + "@" + "private.test", "personal_email"),
+            ("noise" * 200 + self.private_path() + "tail", "local_home_path"),
+        ]
+        for payload, expected in cases:
+            with self.subTest(expected=expected, sample=payload[:24]):
+                audit = privacy._Audit(source=True)
+                audit.scan_bytes(payload.encode(), "live/sample.py")
+                self.assertIn(expected, self.categories(audit.findings))
+
+    def test_multiple_git_refs_deduplicate_shared_history_and_catch_both_branches(self):
+        self.repository()
+        self.write("shared.txt", "clean shared base")
+        self.commit("Base")
+        base_sha = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("checkout", "-q", "-b", "branch-a")
+        self.write("a.txt", self.private_path())
+        self.commit("Branch A private")
+        sha_a = self.git("rev-parse", "HEAD").decode().strip()
+        self.git("checkout", "-q", base_sha)
+        self.git("checkout", "-q", "-b", "branch-b")
+        self.write("b.txt", "sk-" + "Ab9q7x2P" * 3)
+        self.commit("Branch B secret")
+        sha_b = self.git("rev-parse", "HEAD").decode().strip()
+        findings = privacy.audit_source(self.root, [sha_a, sha_b])
+        self.assertTrue({"local_home_path", "credential_pattern"} <= self.categories(findings), findings)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            rc = privacy.main(["--source-root", str(self.root), "--git-ref", sha_a, "--git-ref", sha_b])
+        self.assertEqual(rc, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
