@@ -256,6 +256,7 @@ export const TopBar = React.memo(function TopBar({
           size="md"
           tint={controlTint}
           blur={6}
+          backdrop="header"
           optics={TOPBAR_GLASS_OPTICS}
           value={searchQuery}
           maxLength={200}
@@ -386,6 +387,7 @@ export const TopBar = React.memo(function TopBar({
               material="clear"
               tint={controlTint}
               blur={6}
+              backdrop="header"
               optics={TOPBAR_GLASS_OPTICS}
             />
             <Download className="w-3.5 h-3.5 relative z-10" strokeWidth={1.9} />
@@ -415,6 +417,7 @@ export const TopBar = React.memo(function TopBar({
                 material="clear"
                 tint={controlTint}
                 blur={6}
+                backdrop="header"
                 optics={TOPBAR_GLASS_OPTICS}
               />
               {isListening ? (
@@ -539,6 +542,7 @@ export const TopBar = React.memo(function TopBar({
             material="clear"
             tint={controlTint}
             blur={6}
+            backdrop="header"
             optics={TOPBAR_GLASS_OPTICS}
           />
           {effectiveTheme === 'dark' ? (

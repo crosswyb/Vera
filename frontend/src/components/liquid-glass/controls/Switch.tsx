@@ -117,7 +117,7 @@ export function Switch({
         frostEdge: '#e9ebef',
       }
     },
-  })
+  }, [on, theme, color, lensScale, refraction, knobBounce])
 
   const localX = (e: PointerEvent<HTMLButtonElement>) => e.clientX - e.currentTarget.getBoundingClientRect().left
   const onPointerDown = (e: PointerEvent<HTMLButtonElement>) => {

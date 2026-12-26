@@ -142,7 +142,20 @@ export function RangeSlider({
         frostEdge: '#e9ebef',
       }
     },
-  })
+  }, [
+    fraction,
+    theme,
+    color,
+    restFrost,
+    refraction,
+    dispersion,
+    rimIntensity,
+    magnification,
+    motionStretch,
+    motionSmoothing,
+    pressSpeed,
+    pressBounce,
+  ])
 
   const setFraction = (f: number) => {
     const raw = min + saturate(f) * (max - min)
