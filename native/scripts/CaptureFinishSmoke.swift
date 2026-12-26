@@ -149,6 +149,41 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifyWorkspacePreferences() {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let a = SpeakerQAWorkspace(root: root.appendingPathComponent("first"), cleanupOnly: false)
+        let b = SpeakerQAWorkspace(root: root.appendingPathComponent("second"), cleanupOnly: false)
+        let signed = workspacePreferences(stateDirectory: a.state, hasTeamID: true)
+        precondition(signed === UserDefaults.standard, "Signed hosts retain their original preference domain")
+        let first = DesktopController(speakerQA: a)
+        let other = DesktopController(speakerQA: b)
+        guard let prefs = first.preferences, let otherPrefs = other.preferences,
+              prefs !== UserDefaults.standard, otherPrefs !== UserDefaults.standard else {
+            preconditionFailure("A test workspace must never use the installed application preference domain")
+        }
+        defer {
+            prefs.removePersistentDomain(forName: workspacePreferenceDomain(a.state))
+            otherPrefs.removePersistentDomain(forName: workspacePreferenceDomain(b.state))
+        }
+        precondition(workspacePreferenceDomain(a.state) != workspacePreferenceDomain(b.state))
+        precondition(workspacePreferenceDomain(a.state) == workspacePreferenceDomain(a.root.appendingPathComponent("./state/")))
+        first.applyThemePreference("dark")
+        prefs.set("b", forKey: "layoutPreference")
+        prefs.set("compact", forKey: "densityPreference")
+        first.selectInput(.microphone)
+        first.selectInput(.system)
+        let restored = DesktopController(speakerQA: a)
+        precondition(restored.themePreference == "dark" && restored.layoutPreference == "b")
+        precondition(restored.densityPreference == "compact")
+        precondition(restored.liveInput.input == .system && restored.liveInput.revision == 2)
+        let independent = DesktopController(speakerQA: b)
+        precondition(independent.themePreference == "system" && independent.layoutPreference == "a")
+        precondition(independent.densityPreference == "comfortable")
+        precondition(independent.liveInput.input == .system && independent.liveInput.revision == 0)
+        NSApp.appearance = nil
+        print("Workspace preference isolation passed: signed default, two unsigned state roots, same-root reload.")
+    }
+
     @MainActor static func verifyLiveInputSelection() throws {
         let domain = "vera.source-test." + UUID().uuidString
         let preferences = UserDefaults(suiteName: domain)!
@@ -1993,6 +2028,7 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        DesktopController.verifyWorkspacePreferences()
         try DesktopController.verifyLiveInputSelection()
         try await DesktopController.verifySpeechSelectionIsolation()
         try await DesktopController.verifyAudioSelectionIsolation()

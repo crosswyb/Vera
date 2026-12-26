@@ -275,9 +275,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var captureState = "idle" { didSet { publishNativeState() } }
     private var modelState = "unknown" { didSet { publishNativeState() } }
     private var fileModelState = "unknown" { didSet { publishNativeState() } }
-    private var themePreference = UserDefaults.standard.string(forKey: "themePreference") ?? "system"
-    private var layoutPreference = UserDefaults.standard.string(forKey: "layoutPreference") == "b" ? "b" : "a"
-    private var densityPreference = UserDefaults.standard.string(forKey: "densityPreference") == "compact" ? "compact" : "comfortable"
+    private let preferences: UserDefaults?
+    private var themePreference: String
+    private var layoutPreference: String
+    private var densityPreference: String
     private var beginningCapture = false {
         didSet {
             if beginningCapture { interruptRelisten() }
@@ -290,14 +291,14 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var captureProblemCode: String?
     private struct LiveInputSelection {
         private static let maxRevision = 9_007_199_254_740_991 // Number.MAX_SAFE_INTEGER in the workbench
-        private let defaults: UserDefaults
+        private let defaults: UserDefaults?
         private(set) var input: LiveAudioInput
         private(set) var revision: Int
 
-        init(defaults: UserDefaults = .standard) {
+        init(defaults: UserDefaults?) {
             self.defaults = defaults
-            input = LiveAudioInput(rawValue: defaults.string(forKey: "liveAudioInput") ?? "system") ?? .system
-            revision = min(Self.maxRevision, max(0, defaults.integer(forKey: "liveAudioInputRevision")))
+            input = LiveAudioInput(rawValue: defaults?.string(forKey: "liveAudioInput") ?? "system") ?? .system
+            revision = min(Self.maxRevision, max(0, defaults?.integer(forKey: "liveAudioInputRevision") ?? 0))
         }
 
         func revision(for choice: LiveAudioInput) -> Int {
@@ -309,11 +310,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard choice != input else { return }
             revision = revision(for: choice)
             input = choice
-            defaults.set(revision, forKey: "liveAudioInputRevision")
-            defaults.set(input.rawValue, forKey: "liveAudioInput")
+            defaults?.set(revision, forKey: "liveAudioInputRevision")
+            defaults?.set(input.rawValue, forKey: "liveAudioInput")
         }
     }
-    private var liveInput = LiveInputSelection()
+    private var liveInput: LiveInputSelection
     private var sourceLevels: [String: Float] = [:]
     private var sourceFrames: [String: UInt64] = [:]
     private var pendingInterims: [String: (String, Data)] = [:]
@@ -423,7 +424,21 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var speakerQALiveEventFailure=false
     #endif
 
+    private static func workspacePreferenceDomain(_ stateDirectory: URL) -> String {
+        let path = stateDirectory.standardizedFileURL.resolvingSymlinksInPath().path
+        let digest = SHA256.hash(data: Data(path.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "dev.vera.workspace." + digest
+    }
+
+    private static func workspacePreferences(stateDirectory: URL, hasTeamID: Bool) -> UserDefaults? {
+        // A temporary HOME does not isolate the macOS preferences daemon.
+        // Never fall back to the installed app's domain for unsigned workspaces.
+        if hasTeamID { return .standard }
+        return UserDefaults(suiteName: workspacePreferenceDomain(stateDirectory))
+    }
+
     init(speakerQA: SpeakerQAWorkspace? = nil) {
+        let hasTeamID = speakerQA == nil && VeraWorkspaceIsolation.currentProcessHasTeamIdentifier()
         self.speakerQA = speakerQA
         if let qa = speakerQA {
             self.stateDirectory = qa.state
@@ -432,7 +447,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             self.outputRootIsCustom = true
             self.latchedMinutesV2Enabled = false
         } else {
-            let resolved = VeraWorkspaceIsolation.resolveWorkspaceDirectories(createUnsignedDirectories: true)
+            let resolved = VeraWorkspaceIsolation.resolveWorkspaceDirectories(hasTeamID: hasTeamID, createUnsignedDirectories: true)
             self.stateDirectory = resolved.stateDirectory
             self.stateDirectoryIsCustom = resolved.stateDirectoryIsCustom
             self.outputRoot = resolved.outputRoot
@@ -441,6 +456,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 envFileURL: resolved.stateDirectory.appendingPathComponent("workbench.env")
             )
         }
+        let prefs = Self.workspacePreferences(stateDirectory: stateDirectory, hasTeamID: hasTeamID)
+        self.preferences = prefs
+        self.themePreference = prefs?.string(forKey: "themePreference") ?? "system"
+        self.layoutPreference = prefs?.string(forKey: "layoutPreference") == "b" ? "b" : "a"
+        self.densityPreference = prefs?.string(forKey: "densityPreference") == "compact" ? "compact" : "comfortable"
+        self.liveInput = LiveInputSelection(defaults: prefs)
         super.init()
     }
 
@@ -1761,7 +1782,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func applyThemePreference(_ value: String) {
         let preference = ["system", "light", "dark"].contains(value) ? value : "system"
         themePreference = preference
-        UserDefaults.standard.set(preference, forKey: "themePreference")
+        preferences?.set(preference, forKey: "themePreference")
         NSApp.appearance = preference == "system" ? nil : NSAppearance(named: preference == "dark" ? .darkAqua : .aqua)
     }
 
@@ -2053,12 +2074,12 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "setLayoutPreference":
             guard let preference = body["layoutPreference"] as? String, ["a", "b"].contains(preference) else { return }
             layoutPreference = preference
-            UserDefaults.standard.set(preference, forKey: "layoutPreference")
+            preferences?.set(preference, forKey: "layoutPreference")
             publishNativeState()
         case "setDensityPreference":
             guard let preference = body["densityPreference"] as? String, ["comfortable", "compact"].contains(preference) else { return }
             densityPreference = preference
-            UserDefaults.standard.set(preference, forKey: "densityPreference")
+            preferences?.set(preference, forKey: "densityPreference")
             publishNativeState()
         case "setAudioSource":
             guard let raw = body["audioSource"] as? String, let input = LiveAudioInput(rawValue: raw) else { return }
