@@ -6,6 +6,7 @@ import json
 import re
 import time
 from collections import Counter
+from functools import lru_cache
 from typing import Any, Callable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -938,6 +939,12 @@ def run_claim_audit_pipeline(
     }
 
 
+@lru_cache(maxsize=1)
+def _audit_adjudicate_schema_json() -> str:
+    """Cache serialized JSON Schema for AuditAdjudicateOutput (immutable string)."""
+    return json.dumps(AuditAdjudicateOutput.model_json_schema(), ensure_ascii=False)
+
+
 def _run_stage3_with_fallback(
     model_service: Any,
     payload: dict[str, Any],
@@ -952,7 +959,7 @@ def _run_stage3_with_fallback(
     system = (
         AUDIT_ADJUDICATE_SYSTEM
         + "\n输出必须符合以下JSON Schema，包含字段类型、长度和数量限制：\n"
-        + json.dumps(AuditAdjudicateOutput.model_json_schema(), ensure_ascii=False)
+        + _audit_adjudicate_schema_json()
     )
     prompt: dict[str, Any] = payload
     attempt1_parsed: AuditAdjudicateOutput | None = None
