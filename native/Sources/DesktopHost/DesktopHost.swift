@@ -313,6 +313,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var relistenWorker: FileTranscription?
     private var selectedAudio: SelectedAudio?
     private var selectedAudioError = ""
+    private var audioSelectionRequestID: String?
+    private var pendingAudioPicker: (token: UUID, requestID: String?)?
     private var audioSelectionTask: Task<Void, Never>?
     private var activeInput = "live"
     private var fileTask: Task<Void, Never>?
@@ -1703,13 +1705,17 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         ]
     }
 
+    private var canPrepareSpeech: Bool {
+        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
+            && !qwenVerifyRunning && !qwenMutatingModel
+    }
+
     private var canStart: Bool {
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQA != nil { return speakerQALiveToken != nil && speakerQALiveVault != nil && hostReady && pageLoaded
                                   && activeMeeting == nil && !beginningCapture && !closing }
         #endif
-        return speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
-            && !qwenVerifyRunning && !qwenMutatingModel
+        return canPrepareSpeech
             && (speechLiveProvider == "apple_local" ? modelState == "installed"
                 : speechLiveProvider == "qwen_local" ? isQwenInstalled
                 : speechLiveReady)
@@ -1720,8 +1726,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canImport: Bool {
-        speakerQA == nil && hostReady && pageLoaded && activeMeeting == nil && !beginningCapture && !updates.installing
-            && !qwenVerifyRunning && !qwenMutatingModel
+        canPrepareSpeech
             && (speechFileProvider == "apple_local" ? fileModelState == "installed"
                 : speechFileProvider == "qwen_local" ? isQwenInstalled
                 : speechFileReady)
@@ -1798,6 +1803,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             "audioFile": selectedAudio.map { ["id": $0.id, "name": $0.info.name,
                 "durationMS": $0.info.durationMS, "bytes": $0.info.bytes, "digest": $0.digest] as [String: Any] } as Any? ?? NSNull(),
         ]
+        if let audioSelectionRequestID { payload["audioSelectionRequestId"] = audioSelectionRequestID }
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQALiveToken != nil,speakerQALiveVault != nil,let mid=speakerQALiveMeetingID() {
             payload["speakerLiveQA"]=["enabled":true,"availableMeetingId":mid]
@@ -1946,11 +1952,28 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             allowedKeys = ["action", "meetingId", "segmentId", "revision"]
         case "syncLiveSpeakerSession":
             allowedKeys = ["action", "meetingId", "enabled"]
+        case "chooseAudioFile", "discardAudioSelection":
+            allowedKeys = ["action", "requestId"]
+        case "useMeetingAudio":
+            allowedKeys = ["action", "meetingId", "fileId", "requestId"]
+        case "importAudioFile":
+            allowedKeys = ["action", "meetingId", "fileId", "expectedSpeechProvider", "expectedSpeechRevision"]
+        case "startCapture":
+            allowedKeys = ["action", "meetingId", "audioSource", "expectedSpeechProvider", "expectedSpeechRevision"]
         default:
             allowedKeys = ["action", "meetingId", "fileId", "audioSource", "themePreference", "layoutPreference",
                            "densityPreference", "testId"]
         }
         guard Set(body.keys).isSubset(of: allowedKeys) else { return }
+        let expectedSpeech = ExpectedSpeech(message: body)
+        if expectedSpeech == nil && (body["expectedSpeechProvider"] != nil || body["expectedSpeechRevision"] != nil) {
+            return
+        }
+        let requestID = body["requestId"] as? String
+        if body["requestId"] != nil {
+            guard let requestID, !requestID.isEmpty, requestID.utf8.count <= 128,
+                  requestID.allSatisfy({ $0.isASCII && ($0.isLetter || $0.isNumber || "-_.".contains($0)) }) else { return }
+        }
         #if VERA_SPEAKER_QA && VERA_SPEAKER_VAULT_LAB && VERA_SPEAKER_MATCH_QA && VERA_SPEAKER_LIVE_MATCH_QA
         if speakerQA != nil,["startCapture","stopCapture"].contains(action) {
             guard let meeting=body["meetingId"] as? String,meeting == speakerQALiveMeetingID(),pageLoaded else { return }
@@ -2022,11 +2045,13 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture") {
                 NSWorkspace.shared.open(url)
             }
-        case "chooseAudioFile": chooseAudioFile()
+        case "chooseAudioFile": chooseAudioFile(requestID: requestID)
+        case "discardAudioSelection":
+            if let requestID { discardAudioSelection(requestID: requestID) }
         case "useMeetingAudio":
             guard let meeting = body["meetingId"] as? String, validMeetingID(meeting),
                   let file = body["fileId"] as? String, activeMeeting == nil, !beginningCapture else { return }
-            useMeetingAudio(meeting: meeting, fileID: file)
+            useMeetingAudio(meeting: meeting, fileID: file, requestID: requestID)
         case "saveDeletedOriginal":
             guard body.count == 2, let meeting = body["meetingId"] as? String, validMeetingID(meeting),
                   originalSaveTask == nil else { return }
@@ -2038,7 +2063,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         case "importAudioFile":
             guard let id = body["meetingId"] as? String, validMeetingID(id),
                   let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
-            beginFileImport(meeting: id, fileID: fileID)
+            beginFileImport(meeting: id, fileID: fileID, expectedSpeech: expectedSpeech)
         case "resumeAudioImport":
             guard let id = body["meetingId"] as? String, validMeetingID(id),
                   let fileID = body["fileId"] as? String, fileID == selectedAudio?.id else { return }
@@ -2056,7 +2081,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             guard let id = body["meetingId"] as? String, validMeetingID(id), pageLoaded else { return }
             if action == "startCapture" {
                 guard let raw = body["audioSource"] as? String, let input = LiveAudioInput(rawValue: raw) else { return }
-                beginCapture(expectedMeeting: id, input: input)
+                beginCapture(expectedMeeting: id, input: input, expectedSpeech: expectedSpeech)
             }
             else { stopRequestedCapture(expectedMeeting: id) }
         case "checkModel": if modelItem.isEnabled { checkModel() }
@@ -2885,6 +2910,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private func recordUnregisteredFileImportFailure(meeting: String, message: String) {
         captureFinish = "failed"
         captureFinishMeetingId = meeting
+        captureProblem = nil
+        captureProblemCode = nil
         selectedAudioError = message
         captureState = "error"
         status = "导入失败：" + message
@@ -2921,11 +2948,46 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         return data
     }
 
+    /// The displayed speech choice and the native settings refresh can straddle a settings save.
+    /// A local-only choice may arrive before a settings revision is available.
+    private struct ExpectedSpeech {
+        let provider: String
+        let revision: Int?
+
+        init?(message: [String: Any]) {
+            guard let provider = message["expectedSpeechProvider"] as? String, !provider.isEmpty else { return nil }
+            self.provider = provider
+            if let raw = message["expectedSpeechRevision"] {
+                guard let number = raw as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let revision = raw as? Int, revision >= 0 else { return nil }
+                self.revision = revision
+            } else {
+                guard provider == "apple_local" || provider == "qwen_local" else { return nil }
+                revision = nil
+            }
+        }
+    }
+
+    private func verifySpeechSelection(_ expected: ExpectedSpeech?, provider: String) throws {
+        guard let expected else { return } // Native menu and older workbench messages.
+        guard expected.provider == provider, expected.revision == nil || expected.revision == speechRevision else {
+            notifySpeechSettingsChanged()
+            throw DesktopError(message: "转写服务或设置已变化，请重新确认转写方式和音频发送范围后重试。")
+        }
+    }
+
+    private func notifySpeechSettingsChanged() {
+        webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('zsjh-speech-settings-changed'));", completionHandler: nil)
+    }
+
     private func refreshSpeechConfiguration() async throws {
         let data = try await request("/live/v2/settings", owner: true)
         guard let settings = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let value = settings["speech"] as? [String: Any],
-              let revision = settings["revision"] as? Int, revision >= speechRevision else { return }
+              let revision = settings["revision"] as? Int else {
+            throw DesktopError(message: "无法读取语音设置，请重新确认转写服务后重试。")
+        }
+        guard revision >= speechRevision else { return }
         speechRevision = revision
         speechLiveProvider = value["live_provider"] as? String ?? "apple_local"
         speechFileProvider = value["file_provider"] as? String ?? "apple_local"
@@ -3180,18 +3242,25 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     nonisolated private static func audioDigest(_ url: URL) async throws -> String {
-        try await Task.detached(priority: .utility) {
+        let read = Task.detached(priority: .utility) {
+            try Task.checkCancellation()
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
             var digest = SHA256()
             var size = 0
             while let bytes = try file.read(upToCount: 1_048_576), !bytes.isEmpty {
+                try Task.checkCancellation()
                 size += bytes.count
                 guard size <= 2_000_000_000 else { throw DesktopError(message: "录音已变化，请重新选择。") }
                 digest.update(data: bytes)
             }
             return digest.finalize().map { String(format: "%02x", $0) }.joined()
-        }.value
+        }
+        return try await withTaskCancellationHandler {
+            try await read.value
+        } onCancel: {
+            read.cancel()
+        }
     }
 
     private static func playbackIdentity(_ url: URL) throws -> String {
@@ -3385,74 +3454,123 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         catch { throw DesktopError(message: "无法读取所选音频，请检查文件格式和访问权限。") }
     }
 
-    private func chooseAudioFile() {
+    private func chooseAudioFile(requestID: String?) {
+        guard fileTask == nil else { return }
         guard hostReady, activeMeeting == nil, !beginningCapture, let window else {
+            if audioSelectionRequestID != requestID {
+                cancelAudioSelectionWork()
+                selectedAudio = nil
+                audioSelectionRequestID = requestID
+            }
             selectedAudioError = "请先停止当前收听或导入。"; publishNativeState(); return
         }
+        // A panel is provisional. Its cancellation must preserve the last confirmed choice,
+        // including its original request ID when the user is retrying a failed import.
+        let token = UUID()
+        pendingAudioPicker = (token, requestID)
         let panel = NSOpenPanel()
         panel.title = "导入会议音频"
         panel.prompt = "选择音频"
         panel.canChooseDirectories = false; panel.allowsMultipleSelection = false
         panel.allowedContentTypes = AudioFileInfo.extensions.compactMap { UTType(filenameExtension: $0) }
         panel.beginSheetModal(for: window) { [weak self] response in
-            guard let self else { return }
-            guard response == .OK, let url = panel.url else { return }
-            self.audioSelectionTask?.cancel()
-            self.selectedAudio = nil; self.selectedAudioError = ""
-            self.audioSelectionTask = Task { [weak self] in
-                guard let self else { return }
-                do {
-                    let info = try await Self.inspectAudioFile(url)
-                    try Task.checkCancellation()
-                    guard info.name.count <= 255 else { throw DesktopError(message: "文件名过长，请缩短后重试。") }
-                    let digest = try await Self.audioDigest(url)
-                    try Task.checkCancellation()
-                    self.selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    self.selectedAudioError = (error as? DesktopError)?.message ?? "无法读取所选音频，请重新选择。"
-                }
-                self.audioSelectionTask = nil
-                self.publishNativeState()
-            }
-            self.publishNativeState()
+            self?.finishAudioPicker(token: token, url: response == .OK ? panel.url : nil)
         }
     }
 
-    private func useMeetingAudio(meeting: String, fileID: String) {
+    private func useMeetingAudio(meeting: String, fileID: String, requestID: String? = nil) {
+        readAudioSelection(requestID: requestID, fallback: "无法读取指定录音，请检查原文件。") { [weak self] in
+            guard let self else { throw CancellationError() }
+            let snapshot = try await meetingSnapshot(meeting)
+            try Task.checkCancellation()
+            guard let source = snapshot["meeting"] as? [String: Any],
+                  let recordings = source["recordings"] as? [[String: Any]],
+                  let record = recordings.first(where: { $0["id"] as? String == fileID }),
+                  ["saved", "partial"].contains(record["state"] as? String ?? ""),
+                  let relative = record["path"] as? String else { throw DesktopError(message: "找不到已保存的录音。") }
+            let url = try meetingFileURL(relative, meeting: source)
+            return try await Self.loadSelectedAudio(url, checkName: false)
+        }
+    }
+
+    private func finishAudioPicker(token: UUID, url: URL?) {
+        guard let picker = pendingAudioPicker, picker.token == token else { return }
+        pendingAudioPicker = nil
+        guard let url else { return }
+        readAudioSelection(requestID: picker.requestID, fallback: "无法读取所选音频，请重新选择。") {
+            try await Self.loadSelectedAudio(url, checkName: true)
+        }
+    }
+
+    private static func loadSelectedAudio(_ url: URL, checkName: Bool) async throws -> SelectedAudio {
+        let info = try await inspectAudioFile(url)
+        try Task.checkCancellation()
+        if checkName && info.name.count > 255 { throw DesktopError(message: "文件名过长，请缩短后重试。") }
+        let digest = try await audioDigest(url)
+        return SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
+    }
+
+    private func cancelAudioSelectionWork() {
+        pendingAudioPicker = nil
         audioSelectionTask?.cancel()
-        audioSelectionTask = Task {
+        audioSelectionTask = nil
+    }
+
+    private func discardAudioSelection(requestID: String) {
+        guard fileTask == nil else { return }
+        if pendingAudioPicker?.requestID == requestID { pendingAudioPicker = nil }
+        guard audioSelectionRequestID == requestID else { return }
+        audioSelectionTask?.cancel()
+        audioSelectionTask = nil
+        audioSelectionRequestID = nil
+        selectedAudio = nil
+        selectedAudioError = ""
+        publishNativeState()
+    }
+
+    private func readAudioSelection(requestID: String?, fallback: String,
+                                    load: @escaping @MainActor () async throws -> SelectedAudio) {
+        guard activeMeeting == nil, !beginningCapture, fileTask == nil, !closing else { return }
+        cancelAudioSelectionWork()
+        audioSelectionRequestID = requestID
+        selectedAudio = nil
+        selectedAudioError = ""
+        audioSelectionTask = Task { [weak self] in
+            guard !Task.isCancelled else { return }
+            let selection: SelectedAudio?
+            let message: String
             do {
-                let snapshot = try await meetingSnapshot(meeting)
-                guard let source = snapshot["meeting"] as? [String: Any],
-                      let recordings = source["recordings"] as? [[String: Any]],
-                      let record = recordings.first(where: { $0["id"] as? String == fileID }),
-                      ["saved", "partial"].contains(record["state"] as? String ?? ""),
-                      let relative = record["path"] as? String else { throw DesktopError(message: "找不到已保存的录音。") }
-                let url = try meetingFileURL(relative, meeting: source)
-                let info = try await Self.inspectAudioFile(url)
-                let digest = try await Self.audioDigest(url)
-                guard !Task.isCancelled, activeMeeting == nil, !beginningCapture else { return }
-                selectedAudio = SelectedAudio(id: UUID().uuidString, url: url, info: info, digest: digest)
-                selectedAudioError = ""
+                selection = try await load()
+                message = ""
             } catch {
-                guard !Task.isCancelled else { return }
-                selectedAudio = nil; selectedAudioError = (error as? DesktopError)?.message ?? "无法读取指定录音，请检查原文件。"
+                selection = nil
+                message = (error as? DesktopError)?.message ?? fallback
             }
+            // Two choices in one dialog share a request ID. Cancellation also fences
+            // a late success or error from the superseded choice within that dialog.
+            guard let self, !Task.isCancelled, audioSelectionRequestID == requestID else { return }
+            audioSelectionTask = nil
+            guard activeMeeting == nil, !beginningCapture, fileTask == nil, !closing else { return }
+            selectedAudio = selection
+            selectedAudioError = message
             publishNativeState()
         }
+        publishNativeState()
     }
 
-    private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false) {
+    private func beginFileImport(meeting: String, fileID: String, resume: Bool = false, replacing: Bool = false,
+                                 expectedSpeech: ExpectedSpeech? = nil) {
         guard activeMeeting == nil, !beginningCapture else {
             selectedAudioError = "请先停止当前收听或导入。"; publishNativeState(); return
         }
-        guard let selection = selectedAudio, selection.id == fileID, (resume || replacing || canImport),
+        guard let selection = selectedAudio, selection.id == fileID,
+              resume || replacing || canImport || (expectedSpeech != nil && canPrepareSpeech),
               !replacing || fileModelState == "installed" || isQwenInstalled else {
             recordUnregisteredFileImportFailure(meeting: meeting, message: "所选文件转写服务尚未就绪。")
             publishNativeState()
             return
         }
+        cancelAudioSelectionWork()
         selectedAudioError = ""
         beginningCapture = true
         fileTask = Task { [self] in
@@ -3494,6 +3612,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     let body = try JSONSerialization.data(withJSONObject: ["import_id": epoch])
                     registeredData = try await request("/internal/live/v2/meetings/\(meeting)/audio-import/resume", body: body, speech: true)
                 } else {
+                    // Check after the asynchronous file inspection, immediately before registration.
+                    try verifySpeechSelection(expectedSpeech, provider: provider)
                     let fileReady = provider == "apple_local" ? (fileModelState == "installed")
                         : provider == "qwen_local" ? isQwenInstalled
                         : speechFileReady
@@ -3637,7 +3757,11 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             }
             revokeSpeech(); fileLease = nil; fileTranscriber = nil; fileTask = nil; beginningCapture = false
             activeEpoch = nil; activeMeeting = nil
-            if !preserveSelectedAudio { selectedAudio = nil }
+            if !preserveSelectedAudio {
+                selectedAudio = nil
+                audioSelectionRequestID = nil
+                selectedAudioError = ""
+            }
             if registered, let coord = speakerLocalCoordinator {
                 Task { await coord.wake() }
             }
@@ -3651,14 +3775,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         publishNativeState()
     }
 
-    private func beginCapture(expectedMeeting: String?, input: LiveAudioInput? = nil) {
-        guard canStart else { publishNativeState(); return }
+    private func beginCapture(expectedMeeting: String?, input: LiveAudioInput? = nil,
+                              expectedSpeech: ExpectedSpeech? = nil) {
+        guard canStart || (expectedSpeech != nil && canPrepareSpeech) else { publishNativeState(); return }
+        cancelAudioSelectionWork()
         let requestedInput = input ?? selectedInput
         beginningCapture = true
         status = "正在准备会议…"
         pendingSpeakerIntent = nil
         Task { [self] in
-            defer { beginningCapture = false; pendingSpeakerIntent = nil }
+            defer { beginningCapture = false; pendingSpeakerIntent = nil; publishNativeState() }
             var unopened: (CaptureEventOutbox.Manifest, URL)?
             do {
                 let meeting: String
@@ -3669,13 +3795,16 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 }
                 try await validateCaptureMeeting(meeting)
                 try await refreshSpeechConfiguration()
+                guard hostReady, !quitting, try await selectedMeeting() == meeting else {
+                    throw DesktopError(message: "会议或语音服务未就绪。")
+                }
                 let provider = speechLiveProvider
+                try verifySpeechSelection(expectedSpeech, provider: provider)
                 let sources = requestedInput.sources
                 let liveReady = provider == "apple_local" ? (modelState == "installed")
                     : provider == "qwen_local" ? isQwenInstalled
                     : speechLiveReady
-                guard hostReady, liveReady,
-                      !quitting, try await selectedMeeting() == meeting else { throw DesktopError(message: "会议或语音服务未就绪。") }
+                guard liveReady else { throw DesktopError(message: "会议或语音服务未就绪。") }
                 let epoch = UUID().uuidString
                 let manifest = CaptureEventOutbox.Manifest(meetingID: meeting, epoch: epoch, sources: sources)
                 let outbox = outboxRoot.appendingPathComponent(epoch, isDirectory: true)
@@ -3718,6 +3847,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 guard hostReady, !quitting, try await selectedMeeting() == meeting, activeMeeting == nil else {
                     throw DesktopError(message: "会议已变化，未开始收听。")
                 }
+                try verifySpeechSelection(expectedSpeech, provider: speechLiveProvider)
                 captureGeneration += 1
                 selectInput(requestedInput)
                 sourceLevels = [:]; sourceFrames = [:]; transcription = [:]
@@ -3779,7 +3909,10 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     captureFinish = "failed"
                     captureFinishMeetingId = target
                 }
-                captureState = "error"; status = error.localizedDescription
+                captureProblem = error.localizedDescription
+                captureProblemCode = nil
+                status = error.localizedDescription
+                captureState = "error"
             }
         }
     }
@@ -4270,7 +4403,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                     ]) {
                         _ = try? await self.request("/live/v2/settings/speech", body: payload, method: "PUT", owner: true)
                         try? await self.refreshSpeechConfiguration()
-                        self.webView?.evaluateJavaScript("window.dispatchEvent(new CustomEvent('zsjh-speech-settings-changed'));", completionHandler: nil)
+                        self.notifySpeechSettingsChanged()
                     }
                 }
                 self.publishNativeState()
@@ -5023,6 +5156,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         recordingStatusTimer?.invalidate(); replayTask?.cancel()
         updateTask?.cancel(); updateReadinessTask?.cancel()
         outboxTask?.cancel(); speechLeaseTask?.cancel(); fileLease?.revoke()
+        cancelAudioSelectionWork()
         fileTask?.cancel()
         if speakerQA == nil {
             QwenASRClient.shared.terminateProcessSynchronously()

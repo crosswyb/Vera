@@ -18,11 +18,16 @@ class MeetingPermissions(Contract):
     auto_search: bool = False
 
 
+class MeetingPermissionsUpdate(MeetingPermissions):
+    audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
+
+
 class NewMeeting(Contract):
     title: str = Field(min_length=1, max_length=120)
     data_scope: Literal["synthetic", "real"] = "real"
     input_kind: Literal["live", "audio_file"] = "live"
     permissions: MeetingPermissions | None = None
+    audio_digest: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$", exclude=True)
 
 
 class RenameMeeting(Contract):

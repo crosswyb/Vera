@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { App } from '../App'
 import { MeetingView } from '../components/meeting/MeetingView'
 import { MeetingLearning } from '../components/meeting/MeetingLearning'
@@ -1706,6 +1706,7 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
     ['changed destination', ['file'], 'https://old.example/v1/tools/asr', true],
     ['exact file scope', ['file'], 'https://deepseek.example/v1/tools/asr', false],
     ['changed digest', ['file'], 'https://deepseek.example/v1/tools/asr', true],
+    ['cancel during authorization', [], 'https://deepseek.example/v1/tools/asr', true],
   ] as const)(
     'validates cloud file breakpoint resume consent scope (%s)',
     async (_label, authSources, authDest, requiresReconsent) => {
@@ -1741,6 +1742,8 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
       }
       const authPuts: Array<Record<string, unknown>> = []
 
+      let releaseAuthorization = () => {}
+      const pendingAuthorization = new Promise<void>(resolve => { releaseAuthorization = resolve })
       globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input.toString()
         const json = (payload: unknown) =>
@@ -1772,6 +1775,7 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
         if (url.includes('/live/v2/meetings/m-file-resume/speech-authorization') && init?.method === 'PUT') {
           const body = JSON.parse(String(init.body || '{}')) as Record<string, unknown>
           authPuts.push(body)
+          if (_label === 'cancel during authorization') await pendingAuthorization
           return json({
             state: 'authorized',
             provider: 'deepseek',
@@ -1840,13 +1844,32 @@ describe('Build 77 exception-path regressions (memory & learning dialogs)', () =
           expect(authPuts).toHaveLength(0)
         }
 
-        await waitFor(() =>
-          expect(nativeCalls).toContainEqual({
-            action: 'resumeAudioImport',
-            meetingId: 'm-file-resume',
-            fileId: 'file-local-1',
-          }),
-        )
+        if (_label === 'cancel during authorization') {
+          fireEvent.click(screen.getByRole('button', { name: '取消' }))
+          fireEvent.click(resumeBtn)
+          await act(async () => { releaseAuthorization(); await pendingAuthorization })
+          expect(screen.getByText('允许上传音频继续转写？')).toBeInTheDocument()
+          expect(nativeCalls.some(c => c.action === 'useMeetingAudio' || c.action === 'resumeAudioImport')).toBe(false)
+          unmount()
+          return
+        }
+        await waitFor(() => expect(nativeCalls).toContainEqual(expect.objectContaining({
+          action: 'useMeetingAudio', meetingId: 'm-file-resume', fileId: 'imp-1:file', requestId: expect.any(String),
+        })))
+        const requestId = nativeCalls.find(c => c.action === 'useMeetingAudio')?.requestId
+        fireEvent(window, new CustomEvent('zsjh-native-state', {
+          detail: { ...window.__ZSJH_NATIVE__, audioSelectionRequestId: 'old-dialog', audioFileError: '旧请求失败' },
+        }))
+        expect(nativeCalls.some(c => c.action === 'resumeAudioImport')).toBe(false)
+        fireEvent(window, new CustomEvent('zsjh-native-state', {
+          detail: {
+            ...window.__ZSJH_NATIVE__, audioSelectionRequestId: requestId,
+            audioFile: { ...window.__ZSJH_NATIVE__?.audioFile, id: 'file-restored' },
+          },
+        }))
+        await waitFor(() => expect(nativeCalls).toContainEqual({
+          action: 'resumeAudioImport', meetingId: 'm-file-resume', fileId: 'file-restored',
+        }))
         unmount()
       } finally {
         globalThis.fetch = originalFetch

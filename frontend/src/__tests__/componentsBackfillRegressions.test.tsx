@@ -737,6 +737,8 @@ describe('Build 77 exception-path regressions', () => {
           action: 'startCapture',
           meetingId: 'm-narrow',
           audioSource: 'system',
+          expectedSpeechProvider: 'dashscope',
+          expectedSpeechRevision: settings.revision,
         }),
       )
       unmount()

@@ -973,6 +973,7 @@ export interface NativeState {
   canSelectSource?: boolean
   canImport?: boolean
   inputKind?: 'live' | 'audio_file' | string
+  audioSelectionRequestId?: string
   audioFileError?: string
   audioSource?: AudioSourceKind
   sourceLevels?: Record<string, number>

@@ -9,6 +9,15 @@ private final class FixtureCaptureAck: URLProtocol, @unchecked Sendable {
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let url = request.url!, path = url.path
+        if path == "/live/v2/settings" {
+            precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-owner")
+            let settings = #"{"revision":8,"speech":{"live_provider":"dashscope","file_provider":"deepseek"}}"#
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data(settings.utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
         precondition(url.host == "127.0.0.1" && request.value(forHTTPHeaderField: "Authorization") == "Bearer fixture-agent")
         let isFinish = path.hasSuffix("/capture/finish")
         precondition(isFinish || path.hasSuffix("/audio-events"))
@@ -140,6 +149,100 @@ private func verifyOriginalSaveStaging() throws {
 }
 
 extension DesktopController {
+    @MainActor static func verifySpeechSelectionIsolation() async throws {
+        let host = DesktopController()
+        host.port = 9999
+        host.ownerToken = "fixture-owner"
+        let transport = URLSessionConfiguration.ephemeral
+        transport.protocolClasses = [FixtureCaptureAck.self]
+        host.session = URLSession(configuration: transport)
+        defer { host.session.invalidateAndCancel() }
+        let local = ExpectedSpeech(message: ["expectedSpeechProvider": "apple_local"])!
+        try host.verifySpeechSelection(local, provider: host.speechFileProvider)
+        try await host.refreshSpeechConfiguration()
+        for provider in [host.speechFileProvider, host.speechLiveProvider] {
+            let prior = ExpectedSpeech(message: ["expectedSpeechProvider": provider, "expectedSpeechRevision": 7])!
+            for stale in [local, prior] {
+                do {
+                    try host.verifySpeechSelection(stale, provider: provider)
+                    preconditionFailure("Stale speech settings were accepted")
+                } catch let error as DesktopError {
+                    precondition(error.message.contains("重新确认"))
+                }
+            }
+            let current = ExpectedSpeech(message: ["expectedSpeechProvider": provider, "expectedSpeechRevision": 8])!
+            try host.verifySpeechSelection(current, provider: provider)
+            try host.verifySpeechSelection(nil, provider: provider)
+        }
+        precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek"]) == nil)
+        precondition(ExpectedSpeech(message: ["expectedSpeechProvider": "deepseek", "expectedSpeechRevision": true]) == nil)
+        print("Speech selection refresh passed (file/live, provider change, revision change, retry, legacy).")
+    }
+
+    @MainActor static func verifyAudioSelectionIsolation() async throws {
+        let host = DesktopController()
+        func sample(_ id: String) -> SelectedAudio {
+            let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(id).wav")
+            return SelectedAudio(id: id, url: url,
+                                 info: AudioFileInfo(name: url.lastPathComponent, durationMS: 500, bytes: 16_044),
+                                 digest: String(repeating: "a", count: 64))
+        }
+        let first = sample("first")
+        let second = sample("second")
+        host.readAudioSelection(requestID: "previous", fallback: "fixture") { first }
+        await host.audioSelectionTask?.value
+        let picker = UUID()
+        host.pendingAudioPicker = (picker, "retry")
+        host.finishAudioPicker(token: picker, url: nil)
+        precondition(host.selectedAudio?.id == first.id && host.audioSelectionRequestID == "previous",
+                     "Cancelling the system picker lost the existing retry selection")
+
+        let abandoned = UUID()
+        host.pendingAudioPicker = (abandoned, "discarded")
+        host.discardAudioSelection(requestID: "discarded")
+        host.finishAudioPicker(token: abandoned, url: second.url)
+        precondition(host.audioSelectionTask == nil && host.selectedAudio?.id == first.id,
+                     "A late picker callback replaced a different selection")
+
+        host.selectedAudioError = "previous error"
+        host.useMeetingAudio(meeting: "m", fileID: "recording", requestID: "resume")
+        precondition(host.selectedAudio == nil && host.selectedAudioError.isEmpty && host.audioSelectionRequestID == "resume",
+                     "Meeting audio reused a previous file or error before lookup completed")
+        let lookup = host.audioSelectionTask
+        host.discardAudioSelection(requestID: "previous")
+        precondition(lookup?.isCancelled == false, "Stale discard cancelled a new meeting lookup")
+        host.discardAudioSelection(requestID: "resume")
+        await lookup?.value
+        precondition(lookup?.isCancelled == true && host.audioSelectionRequestID == nil && host.selectedAudio == nil)
+
+        // Simulate a non-cooperative reader returning after a same-dialog change or a new dialog.
+        for lateFailure in [false, true] {
+            var release: CheckedContinuation<Void, Never>?
+            host.readAudioSelection(requestID: "a", fallback: "fixture") {
+                await withCheckedContinuation { release = $0 }
+                if lateFailure { throw DesktopError(message: "obsolete failure") }
+                return first
+            }
+            let obsolete = host.audioSelectionTask
+            while release == nil { await Task.yield() }
+            let next = lateFailure ? "b" : "a"
+            host.readAudioSelection(requestID: next, fallback: "fixture") { second }
+            await host.audioSelectionTask?.value
+            release?.resume()
+            await obsolete?.value
+            precondition(host.selectedAudio?.id == second.id && host.audioSelectionRequestID == next
+                         && host.selectedAudioError.isEmpty, "An obsolete selection overwrote the newer file")
+            host.discardAudioSelection(requestID: next)
+            precondition(host.selectedAudio == nil && host.audioSelectionRequestID == nil)
+        }
+        host.readAudioSelection(requestID: "failed", fallback: "fixture") { throw DesktopError(message: "current failure") }
+        await host.audioSelectionTask?.value
+        precondition(host.audioSelectionRequestID == "failed" && host.selectedAudioError == "current failure")
+        host.discardAudioSelection(requestID: "failed")
+        precondition(host.selectedAudioError.isEmpty && host.audioSelectionRequestID == nil)
+        print("Audio selection isolation passed (picker cancel, meeting lookup, late callbacks and matched discard).")
+    }
+
     @MainActor static func verifySpeakerReceipts() async throws {
         let sid = "ls_9_23456789abcd"
         let active: [String: Any] = ["capture_epoch": "e", "speaker_live": ["enabled": true, "live_session_id": sid]]
@@ -791,6 +894,7 @@ extension DesktopController {
         preRegHost.backend = completed.1
         preRegHost.helper = completed.1
         preRegHost.fileModelState = "installed"
+        preRegHost.audioSelectionRequestID = "retry-after-pre-registration"
         preRegHost.selectedAudio = SelectedAudio(
             id: "file-smoke-1",
             url: wavURL,
@@ -799,6 +903,7 @@ extension DesktopController {
         )
         // Unloaded webView URL simulates pre-registration failure before /audio-import commits
         preRegHost.beginFileImport(meeting: "wb-unregistered-import", fileID: "file-smoke-1")
+        preRegHost.discardAudioSelection(requestID: "retry-after-pre-registration")
         let preRegDeadline = ContinuousClock.now.advanced(by: .seconds(2))
         while preRegHost.fileTask != nil, .now < preRegDeadline {
             try await Task.sleep(for: .milliseconds(10))
@@ -807,6 +912,7 @@ extension DesktopController {
                     preRegHost.captureFinish == "failed" &&
                     preRegHost.captureFinishMeetingId == "wb-unregistered-import" &&
                     preRegHost.selectedAudio?.id == "file-smoke-1" &&
+                    preRegHost.audioSelectionRequestID == "retry-after-pre-registration" &&
                     !preRegHost.selectedAudioError.isEmpty,
                     "pre-registration file import failure dropped meeting attribution or cleared selectedAudio")
 
@@ -1834,6 +1940,8 @@ struct CaptureFinishSmokeMain {
         _ = NSApplication.shared
         NSApp.setActivationPolicy(.prohibited)
         try verifyOriginalSaveStaging()
+        try await DesktopController.verifySpeechSelectionIsolation()
+        try await DesktopController.verifyAudioSelectionIsolation()
         try await DesktopController.verifyHostAuditContracts()
         try DesktopController.verifyTranscriptAudio()
         try await DesktopController.verifySpeakerReceipts()

@@ -27,6 +27,7 @@ import { VeraChatView } from './components/views/VeraChatView'
 import { GuideView } from './components/views/GuideView'
 import { SettingsView } from './components/settings/SettingsView'
 import {
+  cloudSettingsMissing,
   DeleteMeetingDialog,
   EndMeetingDialog,
   ImportAudioDialog,
@@ -111,6 +112,49 @@ import type {
 } from './lib/types'
 import type { SearchFilterKind } from './components/meeting/MeetingSearchPane'
 import type { QueueFilterKind } from './components/meeting/QuestionsPane'
+
+interface DispatchedImport {
+  meetingId: string
+  requestId: string
+  fileId: string
+  digest: string
+}
+
+interface ImportSession {
+  requestId: string
+  authGeneration: number
+  route: RouteKind
+  originMeetingId: string
+  target?: {
+    kind: 'bind' | 'retranscribe'
+    meetingId: string
+    title: string
+    permissions?: MeetingPermissions
+    digest?: string
+  }
+  retry?: DispatchedImport
+}
+
+let audioRequestSequence = 0
+function newAudioRequestId() {
+  return `audio-${Date.now()}-${++audioRequestSequence}`
+}
+
+function expectedSpeech(settings: ServiceSettingsResponse | null, scope: SpeechUploadScope) {
+  return { expectedSpeechProvider: scope.provider, expectedSpeechRevision: settings?.revision }
+}
+
+function matchesSelection(session: ImportSession, state: NativeState | null) {
+  if (state?.audioSelectionRequestId === session.requestId) return true
+  const retry = session.retry
+  return Boolean(retry && state?.audioSelectionRequestId === retry.requestId &&
+    state.audioFile?.id === retry.fileId && state.audioFile.digest === retry.digest)
+}
+
+function discardSelection(session: ImportSession) {
+  postNative({ action: 'discardAudioSelection', requestId: session.requestId })
+  if (session.retry) postNative({ action: 'discardAudioSelection', requestId: session.retry.requestId })
+}
 
 interface ParsedHash {
   route: RouteKind
@@ -505,6 +549,8 @@ export function App() {
   const homeRefreshFailedRef = useRef(false)
   homeRefreshFailedRef.current = homeRefreshFailed
   const [serviceSettings, setServiceSettings] = useState<ServiceSettingsResponse | null>(null)
+  const settingsRef = useRef(serviceSettings)
+  settingsRef.current = serviceSettings
   const [snapshot, setSnapshot] = useState<MeetingSnapshot | null>(null)
   const snapshotRef = useRef<MeetingSnapshot | null>(null)
   const lastRawSnapshotRef = useRef<MeetingSnapshot | null>(null)
@@ -702,17 +748,23 @@ export function App() {
 
   // Dialog states
   const [newMeetingOpen, setNewMeetingOpen] = useState(false)
-  const [importOpen, setImportOpen] = useState(false)
-  const [retranscribeTarget, setRetranscribeTarget] = useState<{ meetingId: string; title: string } | null>(null)
-  const [bindImportTarget, setBindImportTarget] = useState<{
-    meetingId: string
-    title: string
-    permissions?: MeetingPermissions
+  const liveStartGeneration = useRef(0)
+  const newMeetingGeneration = liveStartGeneration.current
+  const [importSession, setImportSession] = useState<ImportSession | null>(null)
+  const importAttemptRef = useRef<{
+    session: ImportSession
+    creating?: boolean
+    created?: MeetingRecord
+    confirmedTitle?: string
   } | null>(null)
+  const dispatchedImportRef = useRef<DispatchedImport | null>(null)
+  const bindImportTarget = importSession?.target?.kind === 'bind' ? importSession.target : null
+  const retranscribeTarget = importSession?.target?.kind === 'retranscribe' ? importSession.target : null
   const [speechConsentState, setSpeechConsentState] = useState<{
     open: boolean
     scope: SpeechUploadScope | null
     pendingAction: (() => Promise<void>) | null
+    resumeRequestId?: string
   }>({ open: false, scope: null, pendingAction: null })
   const [permissionTarget, setPermissionTarget] = useState<string | null>(null)
   const [endDialogOpen, setEndDialogOpen] = useState(false)
@@ -821,7 +873,17 @@ export function App() {
   const reloadAllSettingsRef = useRef<() => void>(() => {})
   const lastNativeErrorSigRef = useRef('')
   const lastCaptureFinishSigRef = useRef('')
-  const pendingResumeRef = useRef<{ meetingId: string; requestedAt: number } | null>(null)
+  const pendingResumeRef = useRef<{
+    requestId: string; meetingId: string; importId?: string; digest: string
+    authGeneration: number; timer?: number
+  } | null>(null)
+  const cancelPendingResume = useCallback(() => {
+    const pending = pendingResumeRef.current
+    if (!pending) return
+    pendingResumeRef.current = null
+    window.clearTimeout(pending.timer)
+    postNative({ action: 'discardAudioSelection', requestId: pending.requestId })
+  }, [])
 
   const { nativeState } = useNativeState({
     onVaultRoute: (mid, sid, rev) => {
@@ -1570,28 +1632,31 @@ export function App() {
       lastCaptureFinishSigRef.current = ''
     }
 
-    const pendingResume = pendingResumeRef.current
-    if (pendingResume) {
-      if (Date.now() - pendingResume.requestedAt > 15000) {
-        pendingResumeRef.current = null
-      } else if (nativeState.audioFileError) {
-        const message = nativeState.audioFileError
-        pendingResumeRef.current = null
-        notify(message)
-      } else if (nativeState.audioFile?.id) {
-        const targetMid = pendingResume.meetingId
-        pendingResumeRef.current = null
-        if (activeMeetingIdRef.current === targetMid) {
-          commitMeetingSelection(targetMid)
-          postNative({
-            action: 'resumeAudioImport',
-            meetingId: targetMid,
-            fileId: nativeState.audioFile.id,
-          })
-        }
-      }
+    const pending = pendingResumeRef.current
+    if (pending?.timer === undefined || nativeState.audioSelectionRequestId !== pending.requestId) return
+    const current = snapshotRef.current?.meeting
+    const job = current?.audio_import
+    if (pending.authGeneration !== authGenRef.current || activeMeetingIdRef.current !== pending.meetingId ||
+        current?.id !== pending.meetingId || job?.import_id !== pending.importId ||
+        job?.audio_digest !== pending.digest || !['failed', 'cancelled', 'interrupted'].includes(job.state || '')) {
+      cancelPendingResume()
+      return
     }
-  }, [nativeState, authed, notify, loadHome, scheduleFastSnapshotRefresh, commitMeetingSelection])
+    if (nativeState.audioFileError) {
+      cancelPendingResume()
+      notify(nativeState.audioFileError)
+      return
+    }
+    if (!nativeState.audioFile?.id) return
+    if (nativeState.audioFile.digest !== pending.digest) {
+      cancelPendingResume()
+      notify('归档录音与原导入文件不一致，请检查原始录音。')
+      return
+    }
+    window.clearTimeout(pending.timer)
+    pendingResumeRef.current = null
+    postNative({ action: 'resumeAudioImport', meetingId: pending.meetingId, fileId: nativeState.audioFile.id })
+  }, [nativeState, authed, notify, loadHome, scheduleFastSnapshotRefresh, cancelPendingResume])
 
   // Initial auth bootstrap
   useEffect(() => {
@@ -2003,6 +2068,7 @@ export function App() {
   }, [])
 
   const handleOpenNewMeeting = useCallback(() => {
+    liveStartGeneration.current++
     setNewMeetingOpen(true)
   }, [])
 
@@ -2044,11 +2110,82 @@ export function App() {
     [navigateTo],
   )
 
-  const openFreshImportDialog = useCallback(() => {
-    setRetranscribeTarget(null)
-    setBindImportTarget(null)
-    setImportOpen(true)
-  }, [])
+  const cancelImport = useCallback((session: ImportSession) => {
+    const attempt = importAttemptRef.current
+    if (attempt?.session !== session) return
+    importAttemptRef.current = null
+    setImportSession(null)
+    discardSelection(session)
+    if (attempt.created || attempt.creating) {
+      notify(attempt.created
+        ? '已取消导入，已创建的会议保留为待导入。'
+        : '已取消导入。若会议已创建，将保留为待导入。')
+    }
+  }, [notify])
+
+  const openImportDialog = useCallback((target?: ImportSession['target']) => {
+    cancelPendingResume()
+    const prior = importAttemptRef.current
+    if (prior) cancelImport(prior.session)
+    const state = nativeStateRef.current
+    const previous = dispatchedImportRef.current
+    const retry = target?.kind === 'bind' && previous?.meetingId === target.meetingId &&
+      state?.captureFinish === 'failed' && state.captureFinishMeetingId === target.meetingId &&
+      state.audioSelectionRequestId === previous.requestId &&
+      state.audioFile?.id === previous.fileId && state.audioFile.digest === previous.digest
+      ? previous : undefined
+    if (retry) dispatchedImportRef.current = null
+    const session = {
+      requestId: newAudioRequestId(), authGeneration: authGenRef.current, target, retry,
+      route: routeRef.current, originMeetingId: activeMeetingIdRef.current,
+    }
+    importAttemptRef.current = { session }
+    setImportSession(session)
+    return session
+  }, [cancelImport, cancelPendingResume])
+
+  const openFreshImportDialog = useCallback(() => { openImportDialog() }, [openImportDialog])
+
+  useLayoutEffect(() => {
+    if (!authed) dispatchedImportRef.current = null
+    const session = importAttemptRef.current?.session
+    if (session && (!authed || session.authGeneration !== authGeneration ||
+        route !== session.route || activeMeetingId !== session.originMeetingId)) {
+      cancelImport(session)
+    }
+    const resume = pendingResumeRef.current
+    if (resume && (!authed || resume.authGeneration !== authGeneration ||
+        route !== 'meeting' || activeMeetingId !== resume.meetingId)) {
+      cancelPendingResume()
+      setSpeechConsentState(s => s.resumeRequestId === resume.requestId ? { ...s, open: false } : s)
+    }
+  }, [activeMeetingId, route, authed, authGeneration, cancelImport, cancelPendingResume])
+
+  useEffect(() => () => {
+    cancelPendingResume()
+    const pending = importAttemptRef.current
+    importAttemptRef.current = null
+    if (pending) discardSelection(pending.session)
+  }, [cancelPendingResume])
+
+  const liveSpeechProvider =
+    serviceSettings?.speech?.live_provider || nativeState?.speechLiveProvider || 'apple_local'
+  const fileSpeechProvider =
+    serviceSettings?.speech?.file_provider || nativeState?.speechFileProvider || 'apple_local'
+
+  // The user approves the displayed service. Settings can change while a
+  // meeting, permissions or an upload authorization is being persisted.
+  const checkSpeechSettings = (scope: SpeechUploadScope, fixedProvider?: string) => {
+    const settings = settingsRef.current
+    const current = nativeStateRef.current
+    const provider = fixedProvider || (scope.kind === 'live'
+      ? settings?.speech?.live_provider || current?.speechLiveProvider
+      : settings?.speech?.file_provider || current?.speechFileProvider)
+    const latest = computeSpeechUploadScope(settings, scope.kind, scope.sources, provider)
+    if (cloudSettingsMissing(settings, latest) || latest.signature !== scope.signature || latest.revision !== scope.revision) {
+      throw new Error('语音转写设置已变化，请重新确认后再试。')
+    }
+  }
 
   const handleStartMeeting = async (opts: {
     speakerMode?:NewSpeakerMode
@@ -2061,6 +2198,14 @@ export function App() {
     allowResearch: boolean
     speechScope: SpeechUploadScope | null
   }) => {
+    const sources = opts.audioSource === 'both' ? ['system', 'microphone'] : [opts.audioSource]
+    const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    const isCurrent = () => {
+      if (liveStartGeneration.current !== newMeetingGeneration || authGenRef.current !== authGeneration) return false
+      if (opts.dataScope === 'real' && nativeAvailable) checkSpeechSettings(scope)
+      return true
+    }
+    if (!isCurrent()) return
     const created = await api<MeetingRecord>('/live/v2/meetings', {
       method: 'POST',
       body: {
@@ -2076,6 +2221,7 @@ export function App() {
         },
       },
     })
+    if (!isCurrent()) return
     const speakerReceipt=opts.dataScope==='synthetic'&&nativeAvailable&&isOwner&&home?.capabilities?.speaker_live_match_create===true&&!homeRefreshFailed&&opts.speakerMode?
       await registerNewSpeakerConsent(api,created.id,opts.speakerMode,()=>authGenRef.current===authGeneration):''
     if (opts.speechScope) {
@@ -2089,11 +2235,13 @@ export function App() {
         },
       })
     }
+    if (!isCurrent()) return
     await loadHome()
+    if (!isCurrent()) return
     commitMeetingSelection(created.id)
     if (opts.dataScope === 'real' && nativeAvailable) {
       postNative({ action: 'setAudioSource', audioSource: opts.audioSource })
-      postNative({ action: 'startCapture', meetingId: created.id, audioSource: opts.audioSource })
+      postNative({ action: 'startCapture', meetingId: created.id, audioSource: opts.audioSource, ...expectedSpeech(serviceSettings, scope) })
     }
     notify(`已创建会议「${created.title}」${speakerReceipt?'。'+speakerReceipt:''}`)
   }
@@ -2109,97 +2257,74 @@ export function App() {
     speechScope: SpeechUploadScope | null
     retranscribeMeetingId?: string | null
   }) => {
-    if (opts.retranscribeMeetingId) {
-      const targetId = opts.retranscribeMeetingId
-      if (opts.speechScope) {
-        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
-          method: 'PUT',
+    const attempt = importAttemptRef.current
+    if (!attempt || attempt.session !== importSession) return
+    const { session } = attempt
+    const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], fileSpeechProvider)
+    const isCurrent = () => {
+      if (attempt !== importAttemptRef.current || authGenRef.current !== session.authGeneration) return false
+      if (!opts.retranscribeMeetingId) checkSpeechSettings(scope)
+      const state = nativeStateRef.current
+      if (!matchesSelection(session, state) || state?.audioFile?.id !== opts.fileId ||
+          state.audioFile.digest !== opts.audioDigest) {
+        throw new Error('音频选择已变化，请重新确认。')
+      }
+      if (isActiveCaptureState(state.captureState) || state.captureState === 'stopping' ||
+          (!opts.retranscribeMeetingId && state.canImport === false)) {
+        throw new Error('请先停止当前收听或导入，确认转写服务就绪后重试。')
+      }
+      return true
+    }
+    if (!isCurrent()) return
+    let targetId = opts.retranscribeMeetingId || bindImportTarget?.meetingId || attempt.created?.id
+    const permissions = {
+      model_recipient: opts.modelRecipient,
+      search_recipient: opts.searchRecipient,
+      model: opts.allowModel,
+      search: opts.allowSearch,
+      auto_search: opts.allowSearch,
+    }
+    if (!targetId) {
+      attempt.creating = true
+      try {
+        attempt.created = await api<MeetingRecord>('/live/v2/meetings', {
+          method: 'POST',
           body: {
+            title: opts.title,
+            data_scope: 'real',
+            input_kind: 'audio_file',
             audio_digest: opts.audioDigest,
-            provider: opts.speechScope.provider,
-            kind: 'file',
-            sources: ['file'],
-            revision: opts.speechScope.revision,
+            permissions,
           },
         })
+      } finally {
+        attempt.creating = false
       }
-      setRetranscribeTarget(null)
-      commitMeetingSelection(targetId)
-      const dispatched = postNative({
-        action: 'retranscribeAudioFile',
-        meetingId: targetId,
-        fileId: opts.fileId,
-      })
-      notify(dispatched ? '正在准备重新转写本场录音…' : '请在桌面端运行重新转写。')
-      return
-    }
-
-    if (bindImportTarget && bindImportTarget.meetingId) {
-      const targetId = bindImportTarget.meetingId
-      const existingPerms =
-        activeSnapshot?.meeting.id === targetId
-          ? activeSnapshot.meeting.permissions
-          : bindImportTarget.permissions
-      const preserveManualOnlySearch =
-        existingPerms?.search === true && existingPerms.auto_search === false
+      if (!isCurrent()) return
+      targetId = attempt.created.id
+    } else if (!opts.retranscribeMeetingId) {
+      // Retry the same draft after an authorization or home refresh failure.
+      const existingPerms = activeSnapshot?.meeting.id === targetId
+        ? activeSnapshot.meeting.permissions
+        : bindImportTarget?.permissions ?? attempt.created?.permissions
+      if (existingPerms?.search && existingPerms.auto_search === false) permissions.auto_search = false
       const trimmedTitle = opts.title.trim()
-      if (trimmedTitle && trimmedTitle !== bindImportTarget.title) {
-        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}`, {
-          method: 'PATCH',
-          body: { title: trimmedTitle },
-        })
-      }
+      // The server validates the audio identity before changing grants. Avoid
+      // renaming this meeting if the chosen file belongs to another one.
       await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/permissions`, {
-        method: 'POST',
-        body: {
-          model_recipient: opts.modelRecipient,
-          search_recipient: opts.searchRecipient,
-          model: opts.allowModel,
-          search: opts.allowSearch,
-          auto_search: opts.allowSearch && !preserveManualOnlySearch,
-        },
+        method: 'POST', body: { ...permissions, audio_digest: opts.audioDigest },
       })
-      if (opts.speechScope) {
-        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
-          method: 'PUT',
-          body: {
-            audio_digest: opts.audioDigest,
-            provider: opts.speechScope.provider,
-            kind: 'file',
-            sources: ['file'],
-            revision: opts.speechScope.revision,
-          },
+      if (!isCurrent()) return
+      if (trimmedTitle !== (attempt.confirmedTitle ?? bindImportTarget?.title ?? attempt.created?.title)) {
+        await api(`/live/v2/meetings/${encodeURIComponent(targetId)}`, {
+          method: 'PATCH', body: { title: trimmedTitle },
         })
+        if (!isCurrent()) return
+        attempt.confirmedTitle = trimmedTitle
       }
-      setBindImportTarget(null)
-      await loadHome()
-      commitMeetingSelection(targetId)
-      const dispatched = postNative({
-        action: 'importAudioFile',
-        meetingId: targetId,
-        fileId: opts.fileId,
-      })
-      notify(dispatched ? '正在准备导入音频…' : '已保存导入设置，请在桌面端选择音频开始转写。')
-      return
     }
-
-    const created = await api<MeetingRecord>('/live/v2/meetings', {
-      method: 'POST',
-      body: {
-        title: opts.title,
-        data_scope: 'real',
-        input_kind: 'audio_file',
-        permissions: {
-          model_recipient: opts.modelRecipient,
-          search_recipient: opts.searchRecipient,
-          model: opts.allowModel,
-          search: opts.allowSearch,
-          auto_search: opts.allowSearch,
-        },
-      },
-    })
     if (opts.speechScope) {
-      await api(`/live/v2/meetings/${encodeURIComponent(created.id)}/speech-authorization`, {
+      await api(`/live/v2/meetings/${encodeURIComponent(targetId)}/speech-authorization`, {
         method: 'PUT',
         body: {
           audio_digest: opts.audioDigest,
@@ -2209,21 +2334,33 @@ export function App() {
           revision: opts.speechScope.revision,
         },
       })
+      if (!isCurrent()) return
     }
-    await loadHome()
-    commitMeetingSelection(created.id)
+    if (!opts.retranscribeMeetingId) {
+      await loadHome()
+      if (!isCurrent()) return
+    }
+    const selectionId = nativeStateRef.current!.audioSelectionRequestId!
+    // Commit the DOM before dispatch. Closing a successfully submitted dialog
+    // must not discard the native file while registration is still pending.
+    importAttemptRef.current = null
+    setImportSession(null)
+    commitMeetingSelection(targetId)
     const dispatched = postNative({
-      action: 'importAudioFile',
-      meetingId: created.id,
+      action: opts.retranscribeMeetingId ? 'retranscribeAudioFile' : 'importAudioFile',
+      meetingId: targetId,
       fileId: opts.fileId,
+      ...(!opts.retranscribeMeetingId && expectedSpeech(serviceSettings, scope)),
     })
-    notify(dispatched ? '正在准备导入音频…' : '已创建导入会议，请在桌面端选择音频开始转写。')
+    if (dispatched && !opts.retranscribeMeetingId) {
+      dispatchedImportRef.current = { meetingId: targetId, requestId: selectionId, fileId: opts.fileId, digest: opts.audioDigest }
+    }
+    if (opts.retranscribeMeetingId) {
+      notify(dispatched ? '正在准备重新转写本场录音…' : '请在桌面端运行重新转写。')
+    } else {
+      notify(dispatched ? '正在准备导入音频…' : '已保存导入设置，请在桌面端选择音频开始转写。')
+    }
   }
-
-  const liveSpeechProvider =
-    serviceSettings?.speech?.live_provider || nativeState?.speechLiveProvider || 'apple_local'
-  const fileSpeechProvider =
-    serviceSettings?.speech?.file_provider || nativeState?.speechFileProvider || 'apple_local'
 
   const handleStartListening = () => {
     if (!activeMeetingId) return
@@ -2256,12 +2393,32 @@ export function App() {
     const audioSource = nativeState?.audioSource || 'system'
     const sources = audioSource === 'both' ? ['system', 'microphone'] : [audioSource]
     const scope = computeSpeechUploadScope(serviceSettings, 'live', sources, liveSpeechProvider)
+    if (cloudSettingsMissing(serviceSettings, scope)) {
+      notify('无法确认云端转写设置，请检查语音转写设置后重试。')
+      return
+    }
+    const generation = ++liveStartGeneration.current
+    const stillCurrent = () => {
+      if (generation !== liveStartGeneration.current || authGenRef.current !== authGeneration ||
+          activeMeetingIdRef.current !== activeMeetingId || routeRef.current !== 'meeting') return false
+      checkSpeechSettings(scope)
+      if ((nativeStateRef.current?.audioSource || 'system') !== audioSource) {
+        throw new Error('收听音源已变化，请重新确认。')
+      }
+      return true
+    }
+    const start = () => {
+      if (!stillCurrent()) return
+      commitMeetingSelection(activeMeetingId)
+      postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource, ...expectedSpeech(serviceSettings, scope) })
+    }
     const speechAuth = activeSnapshot?.meeting.speech_authorization
     if (!matchesAuthorizedSpeechScope(speechAuth, scope)) {
       setSpeechConsentState({
         open: true,
         scope,
         pendingAction: async () => {
+          if (!stillCurrent()) return
           await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/speech-authorization`, {
             method: 'PUT',
             body: {
@@ -2271,100 +2428,91 @@ export function App() {
               revision: scope.revision,
             },
           })
-          commitMeetingSelection(activeMeetingId)
-          postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource })
+          start()
         },
       })
       return
     }
-    commitMeetingSelection(activeMeetingId)
-    postNative({ action: 'startCapture', meetingId: activeMeetingId, audioSource })
+    start()
   }
 
   const handleContinueImport = useCallback(() => {
     if (!activeMeetingId || !activeSnapshot) return
-    const existingJob = activeSnapshot.meeting.audio_import
-    const provider = existingJob?.provider || fileSpeechProvider
-    const dispatchResume = () => {
-      const currentAudio = nativeStateRef.current?.audioFile
-      const digestMatches =
-        !existingJob?.audio_digest ||
-        !currentAudio?.digest ||
-        currentAudio.digest === existingJob.audio_digest
-      if (currentAudio?.id && digestMatches) {
-        commitMeetingSelection(activeMeetingId)
-        postNative({
-          action: 'resumeAudioImport',
-          meetingId: activeMeetingId,
-          fileId: currentAudio.id,
-        })
-        return
-      }
-      const savedRecording = (activeSnapshot.meeting.recordings ?? []).find(
-        (rec) =>
-          rec.source === 'file' &&
-          (rec.state === 'saved' || rec.state === 'partial') &&
-          (!existingJob?.import_id || !rec.epoch || rec.epoch === existingJob.import_id),
-      )
-      if (!savedRecording?.id) {
-        notify('找不到已保存的原始音频，请重新选择音频导入。')
-        return
-      }
-      pendingResumeRef.current = { meetingId: activeMeetingId, requestedAt: Date.now() }
-      postNative({
-        action: 'useMeetingAudio',
-        meetingId: activeMeetingId,
-        fileId: savedRecording.id,
-      })
-    }
-
-    const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], provider)
-    const speechAuth = activeSnapshot.meeting.speech_authorization
-    if (!existingJob?.audio_digest) {
+    const job = activeSnapshot.meeting.audio_import
+    if (!job?.audio_digest) {
       notify('旧录音缺少校验信息，请重新导入原始文件。')
       return
     }
-    if (!matchesAuthorizedSpeechScope(speechAuth, scope) || speechAuth?.audio_digest !== existingJob.audio_digest) {
+    const recording = activeSnapshot.meeting.recordings?.find(rec =>
+      rec.source === 'file' && (rec.state === 'saved' || rec.state === 'partial') &&
+      (!job.import_id || !rec.epoch || rec.epoch === job.import_id))
+    if (!recording?.id) {
+      notify('找不到已保存的原始音频，请重新选择音频导入。')
+      return
+    }
+    cancelPendingResume()
+    const pending: NonNullable<typeof pendingResumeRef.current> = {
+      requestId: newAudioRequestId(), meetingId: activeMeetingId, authGeneration: authGenRef.current,
+      importId: job.import_id, digest: job.audio_digest,
+    }
+    pendingResumeRef.current = pending
+    const dispatchResume = () => {
+      if (pendingResumeRef.current !== pending || activeMeetingIdRef.current !== pending.meetingId ||
+          authGenRef.current !== pending.authGeneration) return
+      pending.timer = window.setTimeout(() => {
+        if (pendingResumeRef.current !== pending) return
+        cancelPendingResume()
+        notify('读取原始音频超时，请重试。')
+      }, 125_000)
+      const sent = postNative({
+        action: 'useMeetingAudio', meetingId: activeMeetingId, fileId: recording.id, requestId: pending.requestId,
+      })
+      if (!sent) {
+        cancelPendingResume()
+        notify('请在桌面端继续导入。')
+      }
+    }
+    const scope = computeSpeechUploadScope(serviceSettings, 'file', ['file'], job.provider || fileSpeechProvider)
+    if (cloudSettingsMissing(serviceSettings, scope)) {
+      cancelPendingResume()
+      notify('无法确认云端转写设置，请检查语音转写设置后重试。')
+      return
+    }
+    const speechAuth = activeSnapshot.meeting.speech_authorization
+    if (!matchesAuthorizedSpeechScope(speechAuth, scope) || speechAuth?.audio_digest !== pending.digest) {
       setSpeechConsentState({
-        open: true,
-        scope,
+        open: true, scope, resumeRequestId: pending.requestId,
         pendingAction: async () => {
+          if (pendingResumeRef.current !== pending) return
+          checkSpeechSettings(scope, job.provider)
           await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/speech-authorization`, {
             method: 'PUT',
             body: {
               provider: scope.provider,
               kind: 'file',
-              audio_digest: existingJob.audio_digest,
+              audio_digest: pending.digest,
               sources: ['file'],
               revision: scope.revision,
             },
           })
+          if (pendingResumeRef.current !== pending) return
+          checkSpeechSettings(scope, job.provider)
           dispatchResume()
         },
       })
       return
     }
     dispatchResume()
-  }, [activeMeetingId, activeSnapshot, fileSpeechProvider, serviceSettings, api, commitMeetingSelection, notify])
+  }, [activeMeetingId, activeSnapshot, fileSpeechProvider, serviceSettings, api, cancelPendingResume, notify])
 
   const handleRestartImportFromMeeting = useCallback(() => {
-    setRetranscribeTarget(null)
-    if (
-      activeSnapshot &&
-      activeSnapshot.meeting.state === 'active' &&
-      activeSnapshot.meeting.input_kind === 'audio_file' &&
-      !activeSnapshot.meeting.audio_import
-    ) {
-      setBindImportTarget({
-        meetingId: activeSnapshot.meeting.id,
-        title: activeSnapshot.meeting.title,
-        permissions: activeSnapshot.meeting.permissions,
-      })
+    const meeting = activeSnapshot?.meeting
+    if (meeting?.state === 'active' && meeting.input_kind === 'audio_file' && !meeting.audio_import) {
+      openImportDialog({ kind: 'bind', meetingId: meeting.id, title: meeting.title, permissions: meeting.permissions })
     } else {
-      setBindImportTarget(null)
+      openFreshImportDialog()
     }
-    setImportOpen(true)
-  }, [activeSnapshot])
+  }, [activeSnapshot, openFreshImportDialog, openImportDialog])
 
   const handleTryDemo = async () => {
     try {
@@ -3013,13 +3161,13 @@ export function App() {
         notify('当前有会议正在收听或转写，请先暂停或结束后再重新转写历史录音。')
         return
       }
-      setBindImportTarget(null)
-      postNative({ action: 'useMeetingAudio', meetingId: activeMeetingId, fileId })
-      setRetranscribeTarget({
+      const session = openImportDialog({
+        kind: 'retranscribe',
         meetingId: activeMeetingId,
         title: activeSnapshot?.meeting.title || '本场会议',
+        digest: activeSnapshot?.meeting.audio_import?.audio_digest,
       })
-      setImportOpen(true)
+      postNative({ action: 'useMeetingAudio', meetingId: activeMeetingId, fileId, requestId: session.requestId })
     },
     loadMoreSearch: () => {
       if (!searchMatch) return
@@ -3488,7 +3636,7 @@ export function App() {
           {route === 'guide' && (
             <GuideView
               onOpenFirstSetup={() => navigateTo('settings', 'start')}
-              onStartMeeting={() => setNewMeetingOpen(true)}
+              onStartMeeting={handleOpenNewMeeting}
               onImportAudio={openFreshImportDialog}
               onTryDemo={() => void handleTryDemo()}
             />
@@ -3545,7 +3693,11 @@ export function App() {
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           effectiveTheme={effectiveTheme}
-          onOpenChange={setNewMeetingOpen}
+          onOpenChange={open => {
+            if (liveStartGeneration.current !== newMeetingGeneration) return
+            if (!open) liveStartGeneration.current++
+            setNewMeetingOpen(open)
+          }}
           settings={serviceSettings}
           nativeAvailable={nativeAvailable}
           nativeState={nativeState}
@@ -3554,9 +3706,12 @@ export function App() {
         />
       )}
 
-      {importOpen && (
+      {importSession && (
         <ImportAudioDialog
-          open={importOpen}
+          key={importSession.requestId}
+          open
+          selectionRequestId={importSession.requestId}
+          expectedAudioDigest={retranscribeTarget?.digest}
           recipient={home?.capabilities?.model_enabled ? home.capabilities.model_consent : undefined}
           searchRecipient={home?.capabilities?.search_enabled ? home.capabilities.search_consent : undefined}
           initialPermissions={
@@ -3567,16 +3722,12 @@ export function App() {
               : null
           }
           effectiveTheme={effectiveTheme}
-          onOpenChange={(open) => {
-            setImportOpen(open)
-            if (!open) {
-              setRetranscribeTarget(null)
-              setBindImportTarget(null)
-            }
-          }}
+          onOpenChange={open => { if (!open) cancelImport(importSession) }}
           settings={serviceSettings}
           nativeAvailable={nativeAvailable}
-          nativeState={nativeState}
+          nativeState={nativeState && !matchesSelection(importSession, nativeState)
+            ? { ...nativeState, audioFile: null, audioFileError: '' }
+            : nativeState}
           retranscribeMeetingId={retranscribeTarget?.meetingId ?? null}
           retranscribeMeetingTitle={retranscribeTarget?.title || bindImportTarget?.title}
           onImport={handleImportAudio}
@@ -3587,7 +3738,14 @@ export function App() {
         <SpeechConsentDialog
           open={speechConsentState.open}
           effectiveTheme={effectiveTheme}
-          onOpenChange={(open) => setSpeechConsentState((s) => ({ ...s, open }))}
+          onOpenChange={(open) => {
+            const pending = pendingResumeRef.current
+            if (!open && speechConsentState.scope?.kind === 'live' &&
+                liveStartGeneration.current === newMeetingGeneration) liveStartGeneration.current++
+            if (!open && pending && pending.requestId === speechConsentState.resumeRequestId &&
+                pending.timer === undefined) cancelPendingResume()
+            setSpeechConsentState(s => s === speechConsentState ? { ...s, open } : s)
+          }}
           scope={speechConsentState.scope}
           onConfirm={async () => {
             if (speechConsentState.pendingAction) await speechConsentState.pendingAction()

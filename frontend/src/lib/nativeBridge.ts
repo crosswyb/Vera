@@ -28,6 +28,7 @@ export type NativeAction =
   | 'openSystemAudioSettings'
   | 'chooseAudioFile'
   | 'useMeetingAudio'
+  | 'discardAudioSelection'
   | 'saveDeletedOriginal'
   | 'importAudioFile'
   | 'resumeAudioImport'
@@ -72,6 +73,8 @@ export interface NativeCommandPayload {
   segmentId?: string
   revision?: number
   requestId?: string
+  expectedSpeechProvider?: string
+  expectedSpeechRevision?: number
   filename?: string
   content?: string
   enabled?: boolean
@@ -92,6 +95,11 @@ const PLAY_SOURCE_KEYS = new Set(['action', 'meetingId', 'segmentId', 'revision'
 const DELETED_ORIGINAL_KEYS = new Set(['action', 'meetingId'])
 const SAVE_MARKDOWN_KEYS = new Set(['action', 'requestId', 'meetingId', 'filename', 'content'])
 const SYNC_SPEAKER_KEYS = new Set(['action', 'meetingId', 'enabled'])
+const AUDIO_PICKER_KEYS = new Set(['action', 'requestId'])
+const MEETING_AUDIO_KEYS = new Set(['action', 'meetingId', 'fileId', 'requestId'])
+const SPEECH_KEYS = ['action', 'meetingId', 'expectedSpeechProvider', 'expectedSpeechRevision']
+const IMPORT_AUDIO_KEYS = new Set([...SPEECH_KEYS, 'fileId'])
+const START_CAPTURE_KEYS = new Set([...SPEECH_KEYS, 'audioSource'])
 
 declare global {
   interface Window {
@@ -121,6 +129,10 @@ export function isNativeAvailable(): boolean {
 export function sanitizeNativePayload(payload: NativeCommandPayload): Record<string, unknown> {
   const allowed = payload.action === 'chooseObsidianVault' ? new Set(['action'])
     : payload.action === 'openObsidianArtifact' ? new Set(['action', 'vaultId', 'fileId', 'blockId'])
+    : payload.action === 'chooseAudioFile' || payload.action === 'discardAudioSelection' ? AUDIO_PICKER_KEYS
+    : payload.action === 'useMeetingAudio' ? MEETING_AUDIO_KEYS
+    : payload.action === 'importAudioFile' ? IMPORT_AUDIO_KEYS
+    : payload.action === 'startCapture' ? START_CAPTURE_KEYS
     : payload.action === 'playTranscriptSource'  ? PLAY_SOURCE_KEYS
     : payload.action === 'saveDeletedOriginal' ? DELETED_ORIGINAL_KEYS
       : payload.action === 'saveMarkdown' ? SAVE_MARKDOWN_KEYS
