@@ -1706,6 +1706,10 @@ class WorkbenchRuntime:
         if readonly:
             with closing(sqlite3.connect(self.wb.store.path.as_uri() + "?mode=ro", uri=True, timeout=.008)) as db:
                 return self.wb.meeting_ask._recipient(db)["recipient_id"]
+        with self.wb.store.read_transaction() as db:
+            existing = self.wb.meeting_ask._recipient(db, allow_write=False)
+        if existing is not None:
+            return existing["recipient_id"]
         with self.wb.store.transaction() as db:
             return self.wb.meeting_ask._recipient(db)["recipient_id"]
 

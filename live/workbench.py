@@ -4855,7 +4855,9 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             self.store._acl(db, principal, principal["project_id"], {"agent"})
             for (raw,) in db.execute(
-                "SELECT data FROM records WHERE kind='wb_meeting' AND json_extract(data,'$.state')='ended'"
+                """SELECT data FROM records WHERE kind='wb_meeting'
+                   AND json_extract(data,'$.state')='ended'
+                   AND json_extract(data,'$.claim_audit.state')='pending'"""
             ):
                 m = json.loads(raw)
                 audit = m.get("claim_audit") or {}
