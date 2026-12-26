@@ -5,6 +5,7 @@ import re
 import unicodedata
 from datetime import datetime
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pydantic import Field
 
 from live.workbench_contracts import Contract
@@ -465,22 +466,209 @@ def is_substantive_refinement(raw_text, refined_text):
     return refined_norm not in _NON_SUBSTANTIVE_STOPWORDS
 
 
-def apply_deterministic_glossary_fixes(text, glossary):
-    """Apply unambiguous case/spacing/underscore fixes for exact glossary terms."""
-    if not text or not glossary:
-        return text
-    updated = text
+_ASCII_LETTER_RE = re.compile(r"[A-Za-z\u0130\u0131\u017f\u212a]")
+_NON_ASCII_CI_RE = re.compile(r"[\u0130\u0131\u017f\u212a]")
+_GLOSSARY_SPLIT_RE = re.compile(r"[-_.\s]+")
+_GLOSSARY_ASCII_PART_RE = re.compile(r"^[A-Za-z0-9]+$")
+_GLOSSARY_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_GLOSSARY_SEP_FULL_RE = re.compile(r"[\s_-]+")
+_GLOSSARY_TERMINAL = None
+
+
+@lru_cache(maxsize=64)
+def _compile_glossary_plan(glossary):
+    """Compile a glossary into a conflict-free single-pass token-prefix Trie plus ordered fallback rules."""
+    active = []
+    has_boundary_underscore_fallback = False
+
     for term in glossary:
         if not any("a" <= c.lower() <= "z" for c in term):
             continue
-        # Match space-or-hyphen-separated variants like "raw content" -> "raw_content" or "fun asr realtime" -> "fun-asr-realtime".
-        parts = re.split(r"[-_.\s]+", term)
+        parts = _GLOSSARY_SPLIT_RE.split(term)
         if len(parts) >= 2 and all(parts):
-            pattern = r"(?<![A-Za-z0-9_])" + r"[\s_-]+".join(re.escape(p) for p in parts) + r"(?![A-Za-z0-9_])"
-            updated = re.sub(pattern, term, updated, flags=re.IGNORECASE)
+            pattern_str = r"(?<![A-Za-z0-9_])" + r"[\s_-]+".join(re.escape(p) for p in parts) + r"(?![A-Za-z0-9_])"
         elif len(term) >= 3:
-            pattern = r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])"
-            updated = re.sub(pattern, term, updated, flags=re.IGNORECASE)
+            pattern_str = r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])"
+            parts = [term]
+        else:
+            continue
+
+        ascii_trie_ok = "\\" not in term and all(_GLOSSARY_ASCII_PART_RE.match(p) for p in parts)
+        if ascii_trie_ok:
+            parts_lower = tuple(p.lower() for p in parts)
+            touched_tokens = frozenset(parts_lower)
+        else:
+            parts_lower = None
+            touched_tokens = frozenset(m.group(0).lower() for m in _GLOSSARY_TOKEN_RE.finditer(term))
+            if term.startswith("_") or term.endswith("_"):
+                has_boundary_underscore_fallback = True
+        active.append((term, pattern_str, ascii_trie_ok, parts_lower, touched_tokens))
+
+    if not active:
+        return None
+
+    # Detect exact cross-rule overlap/chaining conflicts:
+    # Two distinct ASCII-tokenizable rules can overlap/chain iff:
+    # (1) identical token sequence, (2) one is a proper prefix of another,
+    # (3) a non-first token of one equals the first token of another (tail/interior overlap),
+    # or (4) any token overlaps a non-ASCII-tokenizable rule.
+    non_ascii_tokens = set()
+    first_token_owners = {}   # tok -> set of distinct terms starting with tok
+    tail_token_owners = {}    # tok -> set of distinct terms having tok at index >= 1
+    seq_owners = {}           # parts_lower -> set of distinct terms
+    prefix_owners = {}        # proper prefix tuple -> set of distinct terms having that proper prefix
+
+    for term, _pat, ascii_trie_ok, parts_lower, touched_tokens in active:
+        if not ascii_trie_ok:
+            non_ascii_tokens.update(touched_tokens)
+            continue
+        seq_owners.setdefault(parts_lower, set()).add(term)
+        first_token_owners.setdefault(parts_lower[0], set()).add(term)
+        for tok in parts_lower[1:]:
+            tail_token_owners.setdefault(tok, set()).add(term)
+        for k in range(1, len(parts_lower)):
+            prefix_owners.setdefault(parts_lower[:k], set()).add(term)
+
+    trie = {}
+    fallback_rules = []  # (compiled_regex, term, required_tokens_or_none)
+    has_non_ascii_fallback = False
+
+    for term, pattern_str, ascii_trie_ok, parts_lower, touched_tokens in active:
+        can_use_trie = False
+        if ascii_trie_ok and not has_boundary_underscore_fallback and touched_tokens.isdisjoint(non_ascii_tokens):
+            same_seq_conflict = len(seq_owners[parts_lower]) > 1
+            # Is this rule a proper prefix of another distinct rule?
+            is_prefix_of_other = bool(prefix_owners.get(parts_lower, set()) - {term})
+            # Is another distinct rule a proper prefix of this rule?
+            has_prefix_other = any(
+                bool(seq_owners.get(parts_lower[:k], set()) - {term})
+                for k in range(1, len(parts_lower))
+            )
+            # Does any tail/interior token of this rule start another distinct rule?
+            tail_starts_other = any(
+                bool(first_token_owners.get(tok, set()) - {term})
+                for tok in parts_lower[1:]
+            )
+            # Does this rule's first token appear as a tail/interior token of another distinct rule?
+            first_in_other_tail = bool(tail_token_owners.get(parts_lower[0], set()) - {term})
+            if not (same_seq_conflict or is_prefix_of_other or has_prefix_other or tail_starts_other or first_in_other_tail):
+                can_use_trie = True
+
+        if can_use_trie:
+            node = trie
+            for tok in parts_lower:
+                node = node.setdefault(tok, {})
+            node[_GLOSSARY_TERMINAL] = term
+        else:
+            compiled = re.compile(pattern_str, flags=re.IGNORECASE)
+            if ascii_trie_ok:
+                fallback_rules.append((compiled, term, touched_tokens))
+            else:
+                fallback_rules.append((compiled, term, None))
+                has_non_ascii_fallback = True
+
+    raw_specs = tuple((pattern_str, term) for term, pattern_str, _ok, _parts, _toks in active)
+    return (
+        trie,
+        tuple(fallback_rules),
+        has_non_ascii_fallback,
+        raw_specs,
+    )
+
+
+@lru_cache(maxsize=64)
+def _compile_glossary_full_regexes(raw_specs):
+    return tuple((re.compile(pattern_str, flags=re.IGNORECASE), term) for pattern_str, term in raw_specs)
+
+
+def _apply_glossary_trie(text, tokens, trie):
+    n_tokens = len(tokens)
+    text_len = len(text)
+    out = None
+    last_pos = 0
+    i = 0
+    while i < n_tokens:
+        start_i, _end_i, tok_i = tokens[i]
+        node = trie.get(tok_i)
+        if node is None or (start_i > 0 and text[start_i - 1] == "_"):
+            i += 1
+            continue
+        matched_term = None
+        matched_end_idx = -1
+        cur = node
+        j = i
+        while True:
+            if _GLOSSARY_TERMINAL in cur:
+                end_j = tokens[j][1]
+                if end_j == text_len or text[end_j] != "_":
+                    matched_term = cur[_GLOSSARY_TERMINAL]
+                    matched_end_idx = j
+            nxt_idx = j + 1
+            if nxt_idx >= n_tokens:
+                break
+            nxt_node = cur.get(tokens[nxt_idx][2])
+            if nxt_node is None:
+                break
+            if not _GLOSSARY_SEP_FULL_RE.fullmatch(text[tokens[j][1]:tokens[nxt_idx][0]]):
+                break
+            cur = nxt_node
+            j = nxt_idx
+        if matched_term is not None:
+            span_end = tokens[matched_end_idx][1]
+            if text[start_i:span_end] != matched_term:
+                if out is None:
+                    out = []
+                out.append(text[last_pos:start_i])
+                out.append(matched_term)
+                last_pos = span_end
+            i = matched_end_idx + 1
+        else:
+            i += 1
+    if out is None:
+        return text
+    out.append(text[last_pos:])
+    return "".join(out)
+
+
+def apply_deterministic_glossary_fixes(text, glossary):
+    """Apply unambiguous case/spacing/underscore fixes for exact glossary terms."""
+    if not text or not glossary or not _ASCII_LETTER_RE.search(text):
+        return text
+    try:
+        key = glossary if type(glossary) is tuple else tuple(glossary)
+        plan = _compile_glossary_plan(key)
+    except TypeError:
+        updated = text
+        for term in glossary:
+            if not any("a" <= c.lower() <= "z" for c in term):
+                continue
+            parts = _GLOSSARY_SPLIT_RE.split(term)
+            if len(parts) >= 2 and all(parts):
+                pattern = r"(?<![A-Za-z0-9_])" + r"[\s_-]+".join(re.escape(p) for p in parts) + r"(?![A-Za-z0-9_])"
+                updated = re.sub(pattern, term, updated, flags=re.IGNORECASE)
+            elif len(term) >= 3:
+                pattern = r"(?<![A-Za-z0-9_])" + re.escape(term) + r"(?![A-Za-z0-9_])"
+                updated = re.sub(pattern, term, updated, flags=re.IGNORECASE)
+        return updated
+    if plan is None:
+        return text
+    trie, fallback_rules, has_non_ascii_fallback, raw_specs = plan
+    if _NON_ASCII_CI_RE.search(text):
+        updated = text
+        for regex, term in _compile_glossary_full_regexes(raw_specs):
+            updated = regex.sub(term, updated)
+        return updated
+    tokens = [(m.start(), m.end(), m.group(0).lower()) for m in _GLOSSARY_TOKEN_RE.finditer(text)]
+    updated = _apply_glossary_trie(text, tokens, trie) if (trie and tokens) else text
+    if fallback_rules:
+        if has_non_ascii_fallback:
+            for regex, term, _req in fallback_rules:
+                updated = regex.sub(term, updated)
+        elif tokens:
+            present = {tok[2] for tok in tokens}
+            for regex, term, req in fallback_rules:
+                if req <= present:
+                    updated = regex.sub(term, updated)
     return updated
 
 

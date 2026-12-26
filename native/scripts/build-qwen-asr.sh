@@ -34,6 +34,9 @@ if [[ "$task_has_metal_toolchain" == "1" ]]; then
   if [[ ! -s "$task_metallib_out" ]]; then
     task_metallib_ready=0
   fi
+else
+  # A cached JSON-only build must not stage an earlier toolchain's library.
+  rm -f -- "$task_metallib_out"
 fi
 if [[ "${ZSJH_CLEAN_BUILD:-0}" != "1" && "${ZSJH_FORCE_QWEN_BUILD:-0}" != "1" && -x "$task_out_bin" && -s "$task_shaders_out" && "$task_metallib_ready" == "1" ]] &&
     "${task_key[@]}" --check "$task_stamp" "${task_inputs[@]}"; then
@@ -184,8 +187,6 @@ if has_metal_toolchain:
                 f"Failed to link mlx.metallib (exit={proc.returncode}):\n{proc.stderr}"
             )
         os.replace(metallib_tmp, metallib_out)
-elif metallib_out.exists():
-    metallib_out.unlink()
 PY
 
 task_artifacts=("$task_out_bin" "$task_shaders_out")

@@ -7,7 +7,7 @@ model calls use the caller's existing dispatch/response authorization hooks.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from hashlib import sha256
 import json
@@ -292,19 +292,79 @@ def public_source(item):
     return {k: item[k] for k in ("span", "text", "disputed")}
 
 
+_SENTENCE_BOUND_RE = re.compile(r"[。！!；;\n]")
+_OCCURRENCE_RELATIONS = frozenset(("direct", "repeat", "qualified", "changes"))
+
+
+def _find_all_non_overlapping(text, needle):
+    positions = []
+    step = len(needle) or 1
+    start = 0
+    while (pos := text.find(needle, start)) >= 0:
+        positions.append(pos)
+        start = pos + step
+    return positions
+
+
+def _ref_key(r):
+    return (
+        r["segment_id"],
+        r["revision"],
+        r["start"],
+        r["end"],
+        r["quote"],
+        r["source"],
+        r["start_ms"],
+        r["end_ms"],
+        r["relation"],
+        r["epoch"],
+        r["disputed"],
+    )
+
+
+def _interval_overlaps(starts, ends, c, d):
+    idx = bisect_right(ends, c)
+    return idx < len(starts) and starts[idx] < d
+
+
+def _interval_insert(starts, ends, c, d):
+    if not starts or c > ends[-1]:
+        starts.append(c)
+        ends.append(d)
+        return
+    if c >= starts[-1]:
+        if d > ends[-1]:
+            ends[-1] = d
+        return
+    lo = bisect_left(ends, c)
+    hi = bisect_right(starts, d)
+    if lo < hi:
+        if starts[lo] < c:
+            c = starts[lo]
+        if ends[hi - 1] > d:
+            d = ends[hi - 1]
+        starts[lo:hi] = [c]
+        ends[lo:hi] = [d]
+    else:
+        starts.insert(lo, c)
+        ends.insert(lo, d)
+
+
 def bind(quote, catalogue, allowed):
     item = catalogue.get(quote.span)
     if not item or quote.span not in allowed:
         raise ValueError("引用不在当前核准原句")
-    positions = [m.start() for m in re.finditer(re.escape(quote.quote), item["text"])]
-    if not positions:
+    text = item["text"]
+    needle = quote.quote
+    pos = text.find(needle)
+    if pos < 0:
         raise ValueError("引用不在当前核准原句")
-    if quote.occurrence is not None:
-        if quote.occurrence > len(positions):
-            raise ValueError("引用出现序号超出当前原句范围")
-        pos = positions[quote.occurrence - 1]
-    else:
-        pos = positions[0]
+    if quote.occurrence is not None and quote.occurrence > 1:
+        step = len(needle) or 1
+        for _ in range(quote.occurrence - 1):
+            pos = text.find(needle, pos + step)
+            if pos < 0:
+                raise ValueError("引用出现序号超出当前原句范围")
     start = item["offset"] + pos
     return {
         "segment_id": item["segment_id"],
@@ -410,39 +470,60 @@ def permitted_role(field, value, refs):
 
 def occurrences(refs):
     """Independent sourced utterances; double-track overlap counted once, never across epochs."""
-    groups = []
+    count = 0
+    seen_segments = set()
+    by_epoch_quote = {}
     for r in refs:
-        if (
-            r["relation"] not in ("direct", "repeat", "qualified", "changes")
-            or r["disputed"]
-        ):
+        if r["relation"] not in _OCCURRENCE_RELATIONS or r["disputed"]:
             continue
-        equivalent = False
-        for old in groups:
-            if old["segment_id"] == r["segment_id"]:
-                equivalent = True
-                break
-            if old.get("epoch") != r.get("epoch") or old["source"] == r["source"]:
-                continue
-            points = [old["start_ms"], old["end_ms"], r["start_ms"], r["end_ms"]]
-            if any(p is None for p in points):
-                continue
-            a, b, c, d = points
-            if min(b, d) > max(a, c) and old["quote"].strip() == r["quote"].strip():
-                equivalent = True
-                break
-        if not equivalent:
-            groups.append(r)
-    return len(groups)
+        sid = r["segment_id"]
+        if sid in seen_segments:
+            continue
+        start_ms = r["start_ms"]
+        end_ms = r["end_ms"]
+        if start_ms is not None and end_ms is not None and start_ms < end_ms:
+            qkey = (r.get("epoch"), r["quote"].strip())
+            src = r["source"]
+            sources_map = by_epoch_quote.get(qkey)
+            if sources_map is not None:
+                equivalent = False
+                for other_src, (starts, ends) in sources_map.items():
+                    if other_src != src and _interval_overlaps(starts, ends, start_ms, end_ms):
+                        equivalent = True
+                        break
+                if equivalent:
+                    continue
+            seen_segments.add(sid)
+            count += 1
+            if sources_map is None:
+                by_epoch_quote[qkey] = {src: ([start_ms], [end_ms])}
+            else:
+                pair = sources_map.get(src)
+                if pair is None:
+                    sources_map[src] = ([start_ms], [end_ms])
+                else:
+                    _interval_insert(pair[0], pair[1], start_ms, end_ms)
+        else:
+            seen_segments.add(sid)
+            count += 1
+    return count
 
 
 def make_facts(claims, verdicts, catalogue, mid):
     items = {}
+    rec_seen_refs = {}
+    rec_variant_by = {}
     for i, (claim, (v, allow)) in enumerate(zip(claims, verdicts, strict=True)):
         if v.disposition == "reject":
             continue
-        refs = [bind(q, catalogue, allow) for q in [*claim.refs, *v.evidence]]
-        refs = list({stable(r): r for r in refs}.values())
+        refs = []
+        local_seen = set()
+        for q in (*claim.refs, *v.evidence):
+            bound = bind(q, catalogue, allow)
+            rk = _ref_key(bound)
+            if rk not in local_seen:
+                local_seen.add(rk)
+                refs.append(bound)
         fields, roles, supports, alternatives = {}, {}, {}, {}
         for field in claim.fields:
             if field.field not in v.supported_fields:
@@ -466,25 +547,21 @@ def make_facts(claims, verdicts, catalogue, mid):
                 for bound, quoted in zip(field_refs, field.refs, strict=True):
                     original = catalogue[quoted.span]["text"]
                     bounds = [
-                        m.start() + 1 for m in re.finditer(r"[。！!；;\n]", original)
+                        m.start() + 1 for m in _SENTENCE_BOUND_RE.finditer(original)
                     ]
 
                     def sentence_at(idx):
-                        left = max((n for n in bounds if n <= idx), default=0)
-                        right = min(
-                            (n for n in bounds if n >= idx + len(quoted.quote)),
-                            default=len(original),
-                        )
+                        bi = bisect_right(bounds, idx)
+                        left = bounds[bi - 1] if bi > 0 else 0
+                        ri = bisect_left(bounds, idx + len(quoted.quote))
+                        right = bounds[ri] if ri < len(bounds) else len(original)
                         return original[left:right]
 
                     if quoted.occurrence is not None:
                         pos = bound["start"] - catalogue[quoted.span]["offset"]
                         context.append({**bound, "role_context": sentence_at(pos)})
                     else:
-                        positions = [
-                            m.start()
-                            for m in re.finditer(re.escape(quoted.quote), original)
-                        ]
+                        positions = _find_all_non_overlapping(original, quoted.quote)
                         if len(positions) > 1:
                             # Without an explicit occurrence index, every occurrence
                             # must independently pass role checks so a repeated phrase
@@ -513,7 +590,7 @@ def make_facts(claims, verdicts, catalogue, mid):
             k: [
                 {
                     "value": value,
-                    "source_refs": list({stable(x): x for x in refs_}.values()),
+                    "source_refs": list({_ref_key(x): x for x in refs_}.values()),
                 }
                 for value, refs_ in vs.items()
             ]
@@ -577,38 +654,57 @@ def make_facts(claims, verdicts, catalogue, mid):
                 "roles": roles,
                 "field_sources": supports,
                 "variants": variants,
-                "source_refs": [],
+                "source_refs": list(refs),
                 "status": state,
                 "emphasized": v.emphasis,
                 "previous_topic": claim.prior_topic,
                 "linkage": claim.linkage,
             }
+            rec_seen_refs[key] = local_seen
+            continue
         rec = items[key]
         # Distinct passes may each report a different grounded value for the
         # very same fact; never use “first writer wins” for these three fields.
         for k in ("quantity", "due", "polarity"):
-            choices = [*rec["variants"].get(k, []), *variants.get(k, [])]
+            if k not in variants and k not in fields and k not in rec["variants"]:
+                continue
+            vmap = rec_variant_by.setdefault(key, {})
+            by = vmap.get(k)
+            if by is None:
+                by = {}
+                for c in rec["variants"].get(k, ()):
+                    bucket = by.setdefault(c["value"], {})
+                    for r in c["source_refs"]:
+                        bucket[_ref_key(r)] = r
+            # Preserve the pre-cache order: grouped alternatives from both
+            # passes precede individual values and their supporting quotes.
+            for c in variants.get(k, ()):
+                bucket = by.setdefault(c["value"], {})
+                for r in c["source_refs"]:
+                    bucket[_ref_key(r)] = r
             if k in rec["fields"]:
-                choices.append(
-                    {"value": rec["fields"][k], "source_refs": rec["field_sources"][k]}
-                )
+                bucket = by.setdefault(rec["fields"][k], {})
+                for r in rec["field_sources"][k]:
+                    bucket[_ref_key(r)] = r
             if k in fields:
-                choices.append({"value": fields[k], "source_refs": supports[k]})
-            by = {}
-            for c in choices:
-                by.setdefault(c["value"], {}).update(
-                    {stable(r): r for r in c["source_refs"]}
-                )
+                bucket = by.setdefault(fields[k], {})
+                for r in supports[k]:
+                    bucket[_ref_key(r)] = r
             if len(by) > 1:
+                vmap[k] = by
                 rec["variants"][k] = [
-                    {"value": v, "source_refs": list(proofs.values())}
-                    for v, proofs in by.items()
+                    {"value": val, "source_refs": list(proofs.values())}
+                    for val, proofs in by.items()
                 ]
                 rec["fields"].pop(k, None)
                 rec["field_sources"].pop(k, None)
-        rec["source_refs"] = list(
-            {stable(x): x for x in rec["source_refs"] + refs}.values()
-        )
+        seen_for_rec = rec_seen_refs[key]
+        out_refs = rec["source_refs"]
+        for r in refs:
+            rk = _ref_key(r)
+            if rk not in seen_for_rec:
+                seen_for_rec.add(rk)
+                out_refs.append(r)
     result = list(items.values())
     ids = set()
     for f in result:

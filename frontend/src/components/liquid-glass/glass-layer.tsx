@@ -1261,6 +1261,8 @@ export function GlassLayer({
       if (!box) page.scrolled = true
       else if (box.contains(host)) page.stale = true
       else {
+        const root = backdrop ? host.closest(backdrop) : null
+        if (root && !root.contains(box)) return
         const a = box.getBoundingClientRect()
         const b = canvas.getBoundingClientRect()
         if (!(a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom)) return

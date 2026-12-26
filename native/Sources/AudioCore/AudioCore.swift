@@ -1,3 +1,4 @@
+import Accelerate
 import AppKit
 import AVFoundation
 import Foundation
@@ -441,8 +442,8 @@ private final class CaptureStream {
                 }
                 let sampleStart = self.frames
                 self.consumedInputFrames = packet.inputStartFrame + UInt64(buffer.frameLength)
-                self.observe(buffer)
                 let vadResult = self.vad.process(buffer)
+                self.observe(buffer, precomputedRMS: vadResult.rms)
                 var suspectedBleed = false
                 if self.kind == .system {
                     self.echoTracker.recordSystemPlayback(rms: vadResult.rms, timestampNs: nowNs)
@@ -707,7 +708,7 @@ private final class CaptureStream {
                 throw AudioCoreError.conversionFailed
             }
             try recording?.append(chunk)
-            observe(chunk)
+            observe(chunk, precomputedRMS: 0)
             if kind == .system {
                 echoTracker.recordSystemPlayback(rms: 0, timestampNs: DispatchTime.now().uptimeNanoseconds)
             }
@@ -722,15 +723,17 @@ private final class CaptureStream {
         }
     }
 
-    private func observe(_ buffer: AVAudioPCMBuffer) {
+    private func observe(_ buffer: AVAudioPCMBuffer, precomputedRMS: Float? = nil) {
         sampleRate = buffer.format.sampleRate
         let count = Int(buffer.frameLength)
         frames += UInt64(count)
         seconds += Double(count) / sampleRate
-        if let samples = buffer.floatChannelData, count > 0 {
-            var energy: Float = 0
-            for index in 0..<count { energy += samples[0][index] * samples[0][index] }
-            lastRMS = sqrt(energy / Float(count))
+        if let precomputedRMS {
+            lastRMS = precomputedRMS
+        } else if let samples = buffer.floatChannelData, count > 0 {
+            var rms: Float = 0
+            vDSP_rmsqv(samples[0], 1, &rms, vDSP_Length(count))
+            lastRMS = rms
         } else { lastRMS = 0 }
         if lastRMS > 0.0001 { nonSilentFrames += UInt64(count) }
         if seconds - lastLevelSeconds >= 1 { reportLevel(); lastLevelSeconds = seconds }

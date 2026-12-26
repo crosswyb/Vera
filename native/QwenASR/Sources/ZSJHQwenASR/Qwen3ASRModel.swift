@@ -170,6 +170,13 @@ final class SimpleKVCache {
     private(set) var offset: Int = 0
     private let step: Int = 256
 
+    var state: [MLXArray] {
+        if let keys, let values {
+            return [keys, values]
+        }
+        return []
+    }
+
     func updateAndFetch(keys newKeys: MLXArray, values newValues: MLXArray) -> (MLXArray, MLXArray) {
         let prev = offset
         let count = newKeys.dim(2)
@@ -212,6 +219,19 @@ private func floorDiv(_ a: MLXArray, _ b: Int) -> MLXArray {
 
 private func featureLengthAfterConvStem(_ inputLength: Int) -> Int {
     (0..<3).reduce(inputLength) { length, _ in (length + 1) / 2 }
+}
+
+@inline(__always)
+private func floorDiv2(_ x: Int) -> Int {
+    x >= 0 ? (x / 2) : ((x - 1) / 2)
+}
+
+private func featExtractOutputLength(_ inputLength: Int) -> Int {
+    let leave = inputLength % 100
+    let featLength = floorDiv2(leave - 1) + 1
+    let stage2 = floorDiv2(featLength - 1) + 1
+    let stage3 = floorDiv2(stage2 - 1) + 1
+    return stage3 + (inputLength / 100) * 13
 }
 
 private func getFeatExtractOutputLengths(_ inputLengths: MLXArray) -> MLXArray {
@@ -1066,9 +1086,7 @@ final class Qwen3ASRModel: Module {
         let melSpec = melFrontend.compute(audio)
         let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
         let numFrames = melSpec.dim(0)
-        let featureAttentionMask = MLX.ones([1, numFrames]).asType(.int32)
-        let afterCnnLens = getFeatExtractOutputLengths(featureAttentionMask.sum(axis: -1).asType(.int32))
-        let numAudioTokens = Int(afterCnnLens[0].item(Int32.self))
+        let numAudioTokens = featExtractOutputLength(numFrames)
 
         let assistantPrefix = forcedLanguage.map { "language \($0)<asr_text>" } ?? ""
         let promptTokens = tokenizer.encodePrompt(
@@ -1079,36 +1097,40 @@ final class Qwen3ASRModel: Module {
         )
         let inputIds = MLXArray(promptTokens).expandedDimensions(axis: 0)
 
-        let audioFeatures = audioTower(inputFeatures, featureAttentionMask: featureAttentionMask)
+        let audioFeatures = audioTower(inputFeatures, featureAttentionMask: nil)
         eval(audioFeatures)
 
         let embeds = model.embedTokens(inputIds)
         let inputsEmbeds = mergeAudioFeatures(
             inputsEmbeds: embeds,
             audioFeatures: audioFeatures.asType(embeds.dtype),
-            inputIds: inputIds
+            promptTokens: promptTokens
         )
         eval(inputsEmbeds)
 
         let cache = (0..<config.textConfig.numHiddenLayers).map { _ in SimpleKVCache() }
         let prefillStepSize = 2048
         let totalTokens = inputIds.dim(1)
+        guard totalTokens > 0 else { return ("", forcedLanguage) }
         var processed = 0
-        while totalTokens - processed > 1 {
-            let n = min(prefillStepSize, (totalTokens - processed) - 1)
-            let chunkIds = inputIds[0..., processed..<(processed + n)]
+        // Intermediate prefill chunks update KV cache only — skip lm_head completely
+        // to avoid hundreds of MB of discarded [1, N, vocabSize] logits allocations.
+        while totalTokens - processed > prefillStepSize {
+            let n = prefillStepSize
             let chunkEmbeds = inputsEmbeds[0..., processed..<(processed + n), 0...]
-            let chunkOut = forward(inputIds: chunkIds, inputEmbeddings: chunkEmbeds, cache: cache)
-            eval(chunkOut)
-            if totalTokens > prefillStepSize {
-                Memory.clearCache()
-            }
+            _ = model(inputIds: nil, inputsEmbeds: chunkEmbeds, cache: cache)
+            eval(cache.flatMap(\.state))
+            Memory.clearCache()
             processed += n
         }
 
-        let lastIds = inputIds[0..., processed..<totalTokens]
+        // Final prefill chunk (typically the entire prompt in a single pass when totalTokens <= prefillStepSize):
+        // project ONLY the final token hidden state through lm_head.
         let lastEmbeds = inputsEmbeds[0..., processed..<totalTokens, 0...]
-        let firstLogits = forward(inputIds: lastIds, inputEmbeddings: lastEmbeds, cache: cache)
+        let lastHidden = model(inputIds: nil, inputsEmbeds: lastEmbeds, cache: cache)
+        let lastPos = lastHidden.dim(1) - 1
+        let finalHidden = lastHidden[0..., lastPos..<(lastPos + 1), 0...]
+        let firstLogits = projectLogits(finalHidden)
         let firstTokenArr = firstLogits[0..., -1, 0...].argMax(axis: -1)
 
         let generatedTokens = decodeTokens(
@@ -1134,10 +1156,10 @@ final class Qwen3ASRModel: Module {
         guard maxTokens > 0 else { return [] }
         var generatedTokens: [Int] = []
         generatedTokens.reserveCapacity(min(maxTokens, 128))
+        asyncEval([firstToken] + cache.flatMap(\.state))
 
         if repetitionPenalty != 1.0 || syncEvery <= 1 {
             var prevTokenArr = firstToken
-            asyncEval(prevTokenArr)
             for step in 0..<maxTokens {
                 let tokenID = prevTokenArr.item(Int.self)
                 if eosSet.contains(tokenID) { break }
@@ -1176,7 +1198,6 @@ final class Qwen3ASRModel: Module {
         // Chain `curTokenArr.reshaped(1, 1)` directly on GPU with `asyncEval` and sync every
         // `syncEvery` tokens (truncating 0..syncEvery-1 speculative tokens on EOS/repeat).
         var curTokenArr = firstToken
-        asyncEval(curTokenArr)
         var lastCacheClearCount = 0
 
         while generatedTokens.count < maxTokens {
@@ -1235,38 +1256,45 @@ final class Qwen3ASRModel: Module {
         return generatedTokens
     }
 
-    func forward(
-        inputIds: MLXArray,
-        inputEmbeddings: MLXArray? = nil,
-        cache: [SimpleKVCache]? = nil
-    ) -> MLXArray {
-        let hidden = model(inputIds: inputIds, inputsEmbeds: inputEmbeddings, cache: cache)
+    private func projectLogits(_ hidden: MLXArray) -> MLXArray {
         if let lmHead {
             return lmHead(hidden)
         }
         return model.embedTokens.asLinear(hidden)
     }
 
+    func forward(
+        inputIds: MLXArray,
+        inputEmbeddings: MLXArray? = nil,
+        cache: [SimpleKVCache]? = nil
+    ) -> MLXArray {
+        let hidden = model(inputIds: inputIds, inputsEmbeds: inputEmbeddings, cache: cache)
+        return projectLogits(hidden)
+    }
+
     private func mergeAudioFeatures(
         inputsEmbeds: MLXArray,
         audioFeatures: MLXArray,
-        inputIds: MLXArray
+        promptTokens: [Int32]
     ) -> MLXArray {
-        let flatMask = (inputIds .== MLXArray(Int32(config.audioTokenId))).reshaped(-1)
+        let audioTokenID = Int32(config.audioTokenId)
+        guard let firstAudioPos = promptTokens.firstIndex(of: audioTokenID) else { return inputsEmbeds }
+        var numAudioTokens = 0
+        for id in promptTokens where id == audioTokenID {
+            numAudioTokens += 1
+        }
+        guard numAudioTokens > 0 && audioFeatures.dim(0) > 0 else { return inputsEmbeds }
+
         let batchSize = inputsEmbeds.dim(0)
         let seqLen = inputsEmbeds.dim(1)
         let hiddenDim = inputsEmbeds.dim(2)
-        let numAudioTokens = Int(flatMask.asType(.int32).sum().item(Int32.self))
-        guard numAudioTokens > 0 && audioFeatures.dim(0) > 0 else { return inputsEmbeds }
-
         let numToReplace = min(numAudioTokens, audioFeatures.dim(0))
         let flatEmbeds = inputsEmbeds.reshaped(-1, hiddenDim)
         let totalLen = flatEmbeds.dim(0)
-        let maskValues = flatMask.asType(.int32).asArray(Int32.self)
-        guard let firstAudioPos = maskValues.firstIndex(where: { $0 != 0 }) else { return inputsEmbeds }
 
         let endAudioPos = firstAudioPos + numToReplace
         var parts: [MLXArray] = []
+        parts.reserveCapacity(3)
         if firstAudioPos > 0 { parts.append(flatEmbeds[0..<firstAudioPos]) }
         parts.append(audioFeatures[0..<numToReplace])
         if endAudioPos < totalLen { parts.append(flatEmbeds[endAudioPos..<totalLen]) }

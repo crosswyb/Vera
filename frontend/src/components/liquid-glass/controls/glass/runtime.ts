@@ -41,14 +41,16 @@ export type GlassViewHandle = {
 
 const SHADER_DPR_REF = 2.27 // device px per design unit of the hero slider on a typical laptop
 
+type LayerTex = { tex: WebGLTexture | null; w: number; h: number }
+
 type View = {
   canvas: HTMLCanvasElement
   ctx: CanvasRenderingContext2D
   spec: () => GlassViewSpec
   bgCanvas: HTMLCanvasElement
   fgCanvas: HTMLCanvasElement
-  bgTex: WebGLTexture | null
-  fgTex: WebGLTexture | null
+  bgTex: LayerTex
+  fgTex: LayerTex
   u: ReturnType<typeof createUniforms>
   devW: number
   devH: number
@@ -431,30 +433,43 @@ async function createRuntime() {
   }
   alive = setUp()
 
-  /** Uploads a layer into its texture (made on first use), the backdrop with its mipmaps for the blur. */
-  function upload(tex: WebGLTexture | null, unit: number, layer: HTMLCanvasElement, mipmapped: boolean) {
+  /** Uploads a layer into its texture (made on first use), reusing storage via texSubImage2D when size is unchanged. */
+  function upload(slot: LayerTex, unit: number, layer: HTMLCanvasElement, mipmapped: boolean) {
     gl.activeTexture(gl.TEXTURE0 + unit)
-    if (!tex) {
-      tex = gl.createTexture()
-      gl.bindTexture(gl.TEXTURE_2D, tex)
+    const w = layer.width
+    const h = layer.height
+    if (!slot.tex) {
+      slot.tex = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, slot.tex)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mipmapped ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR)
-    } else gl.bindTexture(gl.TEXTURE_2D, tex)
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, layer)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, layer)
+      slot.w = w
+      slot.h = h
+    } else {
+      gl.bindTexture(gl.TEXTURE_2D, slot.tex)
+      if (slot.w !== w || slot.h !== h) {
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, layer)
+        slot.w = w
+        slot.h = h
+      } else {
+        gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, layer)
+      }
+    }
     if (mipmapped) gl.generateMipmap(gl.TEXTURE_2D)
-    return tex
   }
 
   const views = new Set<View>()
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)')
 
   // The loop runs only while a control moves, a view is dirty or the cursor light changes;
-  // at rest it stops completely, and whatever can change a control wakes it.
+  // at rest (or when no views are mounted) it stops completely.
   let raf = 0
   const wake = () => {
-    if (!raf) raf = requestAnimationFrame(tick)
+    if (views.size === 0 || raf) return
+    raf = requestAnimationFrame(tick)
   }
 
   // A lost context takes the program and every texture with it. When it comes back they are
@@ -465,7 +480,8 @@ async function createRuntime() {
   })
   glCanvas.addEventListener('webglcontextrestored', () => {
     for (const v of views) {
-      v.bgTex = v.fgTex = null
+      v.bgTex = { tex: null, w: 0, h: 0 }
+      v.fgTex = { tex: null, w: 0, h: 0 }
       v.dirty = true
     }
     glW = glCanvas.width
@@ -475,6 +491,7 @@ async function createRuntime() {
   })
 
   const io = new IntersectionObserver((entries) => {
+    if (views.size === 0) return
     for (const entry of entries) {
       for (const v of views) {
         if (v.canvas === entry.target) {
@@ -487,6 +504,7 @@ async function createRuntime() {
   })
   // Theme switches anywhere re-render every view.
   const themeChanged = () => {
+    if (views.size === 0) return
     views.forEach((v) => (v.dirty = true))
     wake()
   }
@@ -523,6 +541,7 @@ async function createRuntime() {
       pointer.x = e.clientX
       pointer.y = e.clientY
       pointer.active = true
+      if (views.size === 0) return
       pointer.moved = true
       wake()
     },
@@ -532,6 +551,7 @@ async function createRuntime() {
   window.addEventListener(
     'scroll',
     () => {
+      if (views.size === 0) return
       pointer.moved = true
       wake()
     },
@@ -539,6 +559,10 @@ async function createRuntime() {
   )
   document.documentElement.addEventListener('pointerleave', () => {
     pointer.active = false
+    if (views.size === 0) {
+      pointer.mix = 0
+      return
+    }
     pointer.moved = true
     wake()
   })
@@ -555,7 +579,7 @@ async function createRuntime() {
   window.addEventListener(
     'pointermove',
     (e) => {
-      if (!LIGHT.on || e.pointerId !== beam.id) return
+      if (views.size === 0 || !LIGHT.on || e.pointerId !== beam.id) return
       beam.x = e.clientX
       beam.y = e.clientY
       beam.over = e.target
@@ -565,7 +589,7 @@ async function createRuntime() {
   window.addEventListener(
     'pointerdown',
     (e) => {
-      if (!LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
+      if (views.size === 0 || !LIGHT.on || e.button !== 0 || HANDED_ON.has(e)) return
       beam.x = e.clientX
       beam.y = e.clientY
       beam.over = e.target
@@ -581,7 +605,7 @@ async function createRuntime() {
   window.addEventListener('pointerup', lift, { passive: true, capture: true })
   window.addEventListener('pointercancel', lift, { passive: true, capture: true })
   const key = (e: KeyboardEvent) => {
-    if (e.key !== ' ' && e.key !== 'Enter') return
+    if (views.size === 0 || (e.key !== ' ' && e.key !== 'Enter')) return
     const down = e.type === 'keydown'
     if (down && (!LIGHT.on || e.repeat)) return
     const focused = document.activeElement
@@ -598,6 +622,7 @@ async function createRuntime() {
   window.addEventListener(
     'focusout',
     () => {
+      if (views.size === 0) return
       for (const v of views) v.light.key = false
       wake()
     },
@@ -667,7 +692,7 @@ async function createRuntime() {
   }
 
   function present(v: View) {
-    if (!alive || !v.bgTex || !v.fgTex) return
+    if (!alive || !v.bgTex.tex || !v.fgTex.tex) return
     // The shared GL canvas only grows, and each view is drawn into its top-left corner. Sizing
     // it to every view in turn gave it a new drawing buffer for each control on each frame: the
     // costliest call of a page with several controls.
@@ -677,9 +702,9 @@ async function createRuntime() {
     }
     gl.viewport(0, glH - v.devH, v.devW, v.devH)
     gl.activeTexture(gl.TEXTURE0)
-    gl.bindTexture(gl.TEXTURE_2D, v.bgTex)
+    gl.bindTexture(gl.TEXTURE_2D, v.bgTex.tex)
     gl.activeTexture(gl.TEXTURE1)
-    gl.bindTexture(gl.TEXTURE_2D, v.fgTex)
+    gl.bindTexture(gl.TEXTURE_2D, v.fgTex.tex)
     const u = v.u
     block.set(u.size, at.uSize)
     block[at.uUnit] = u.unit
@@ -734,8 +759,8 @@ async function createRuntime() {
     }
     const lens = spec.draw(bg, fg, tokens, theme)
     if (alive) {
-      v.bgTex = upload(v.bgTex, 0, v.bgCanvas, true)
-      v.fgTex = upload(v.fgTex, 1, v.fgCanvas, false)
+      upload(v.bgTex, 0, v.bgCanvas, true)
+      upload(v.fgTex, 1, v.fgCanvas, false)
     }
 
     const u = v.u
@@ -787,6 +812,10 @@ async function createRuntime() {
   let last = 0
   function tick(now: number) {
     raf = 0
+    if (views.size === 0) {
+      last = 0
+      return
+    }
     const dt = last ? Math.min((now - last) / 1000, 1 / 30) : 1 / 60
     last = now
     const mixTarget = pointer.active ? 1 : 0
@@ -817,10 +846,9 @@ async function createRuntime() {
         present(v)
       }
     }
-    if (running) raf = requestAnimationFrame(tick)
+    if (running && views.size > 0) raf = requestAnimationFrame(tick)
     else last = 0
   }
-  wake()
 
   return {
     async createView(canvas: HTMLCanvasElement, spec: () => GlassViewSpec): Promise<GlassViewHandle> {
@@ -830,8 +858,8 @@ async function createRuntime() {
         spec,
         bgCanvas: makeLayer(),
         fgCanvas: makeLayer(),
-        bgTex: null,
-        fgTex: null,
+        bgTex: { tex: null, w: 0, h: 0 },
+        fgTex: { tex: null, w: 0, h: 0 },
         u: createUniforms(),
         devW: 0,
         devH: 0,
@@ -861,8 +889,17 @@ async function createRuntime() {
         dispose: () => {
           views.delete(view)
           io.unobserve(canvas)
-          gl.deleteTexture(view.bgTex)
-          gl.deleteTexture(view.fgTex)
+          gl.deleteTexture(view.bgTex.tex)
+          gl.deleteTexture(view.fgTex.tex)
+          view.bgTex = { tex: null, w: 0, h: 0 }
+          view.fgTex = { tex: null, w: 0, h: 0 }
+          if (views.size === 0) {
+            if (raf) {
+              cancelAnimationFrame(raf)
+              raf = 0
+            }
+            last = 0
+          }
         },
       }
     },

@@ -32,3 +32,30 @@ if _vera_use_swiftpm_audiocore; then
   _vera_cache_die "A stale archive must trigger the independent AudioCore build"
 fi
 print "PASS: SwiftPM module and link products stay paired across partial rebuilds"
+
+# Simulate a cached CLT-only build with an old optional artifact left behind.
+# The desktop staging step consumes any nonempty metallib it finds.
+task_fixture="$tmp/qwen-cache"
+mkdir -p "$task_fixture"/{bin,tools,native/{scripts,build,QwenASR/Sources}}
+cp "${0:A:h}/build-qwen-asr.sh" "$task_fixture/native/scripts/"
+cp "${0:A:h:h:h}/tools/build_fingerprint.py" "$task_fixture/tools/"
+(
+  cd "$task_fixture"
+  export PATH="$PWD/bin:/usr/bin:/bin"
+  unset ZSJH_CLEAN_BUILD ZSJH_FORCE_QWEN_BUILD
+  printf '#!/bin/sh\nexit 1\n' > bin/xcrun
+  printf '#!/bin/sh\necho fixture\n' > bin/swiftc
+  printf '#!/bin/sh\nexit 42\n' > bin/swift
+  printf '#!/bin/sh\nexit 0\n' > native/build/ZSJHQwenASR
+  chmod +x bin/{xcrun,swiftc,swift} native/build/ZSJHQwenASR
+  print '// placeholder' > native/QwenASR/Package.swift
+  print '{}' > native/build/mlx-default-shaders.json
+  print stale > native/build/mlx.metallib
+  /usr/bin/python3 tools/build_fingerprint.py --context 'fixture|metal=0' --save native/build/.qwen.stamp \
+    native/QwenASR/Sources native/QwenASR/Package.swift native/scripts/build-qwen-asr.sh \
+    native/build/ZSJHQwenASR native/build/mlx-default-shaders.json
+  /bin/zsh -f native/scripts/build-qwen-asr.sh >/dev/null
+  [[ ! -e native/build/mlx.metallib && -s native/build/mlx-default-shaders.json ]] ||
+    _vera_cache_die "A CLT-only cache hit must remove stale Metal libraries and retain JSON shaders"
+)
+print "PASS: Qwen cache hits remove obsolete Metal libraries"

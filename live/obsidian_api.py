@@ -14,7 +14,12 @@ from live.obsidian_files import frontmatter_vera_id
 from live.obsidian_query import VaultQuery
 from live.obsidian_render import opaque
 from live.obsidian_vault import ART, VaultService, public, scoped
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_OBS_ART_MTOK_WHERE,
+    WB_OBS_ART_XMID_WHERE,
+    require,
+)
 
 
 def register_obsidian(app, wb, project_minutes):
@@ -375,23 +380,31 @@ def register_obsidian(app, wb, project_minutes):
         )
         with wb.store.read_transaction(fenced=True) as db:
             service.owner(db, g.member)
-            all_records = scoped(db, ART, g.member)
             from live.obsidian_relations import accessible
 
-            for r in all_records:
+            anchor = val["anchor"]
+            meeting_token = val["meeting"]
+            project_id = g.member["project_id"]
+            owner_id = g.member["id"]
+            seen = set()
+
+            def try_resolve(row_id, raw_data):
+                if row_id in seen:
+                    return None
+                seen.add(row_id)
+                r = json.loads(raw_data)
                 if r["state"] != "written":
-                    continue
-                anchor = val["anchor"]
+                    return None
                 source = r.get("sources", {}).get(anchor)
                 target = (
                     source.get("source_mid", r["meeting_id"])
                     if source
                     else r["meeting_id"]
                 )
-                if opaque(r["vault_id"], target, "meeting") != val["meeting"] or (
+                if opaque(r["vault_id"], target, "meeting") != meeting_token or (
                     not source and anchor != "current"
                 ):
-                    continue
+                    return None
                 try:
                     _, v = service._scope(
                         db, g.member, r["meeting_id"], r["vault_id"], r["kind"], False
@@ -400,9 +413,9 @@ def register_obsidian(app, wb, project_minutes):
                         accessible(service, db, g.member, origin, v)
                     m = accessible(service, db, g.member, target, v)
                 except LiveError:
-                    continue
+                    return None
                 if anchor == "current":
-                    return jsonify(meeting_id=m["id"])
+                    return {"meeting_id": m["id"]}
                 if source:
                     sid = source["segment_id"]
                     raw = db.execute(
@@ -417,11 +430,62 @@ def register_obsidian(app, wb, project_minutes):
                             and not s.get("transcript_disputed")
                             and s.get("revision") == source["revision"]
                         ):
-                            return jsonify(
-                                meeting_id=m["id"],
-                                segment_id=sid,
-                                revision=source["revision"],
-                            )
+                            return {
+                                "meeting_id": m["id"],
+                                "segment_id": sid,
+                                "revision": source["revision"],
+                            }
+                return None
+
+            # SQLite versions differ on matching escaped JSON object keys
+            # in path lookups. try_resolve always verifies the decoded key.
+            anchor_filter = (
+                " AND ((instr(data,?)>0 AND json_type(data,'$.sources.'||?) IS NOT NULL)"
+                r" OR instr(data,'\u')>0)"
+            )
+            if anchor == "current":
+                primary_rows = db.execute(
+                    f"SELECT id, data FROM records WHERE {WB_OBS_ART_MTOK_WHERE}"
+                    " AND json_extract(data,'$.project_id')=?"
+                    " AND json_extract(data,'$.owner')=?"
+                    " AND json_extract(data,'$.meeting_token')=?",
+                    (project_id, owner_id, meeting_token),
+                )
+            else:
+                primary_rows = db.execute(
+                    f"SELECT id, data FROM records WHERE {WB_OBS_ART_MTOK_WHERE}"
+                    " AND json_extract(data,'$.project_id')=?"
+                    " AND json_extract(data,'$.owner')=?"
+                    " AND json_extract(data,'$.meeting_token')=?"
+                    + anchor_filter,
+                    (project_id, owner_id, meeting_token, anchor, anchor),
+                )
+            for row_id, raw_data in primary_rows:
+                resolved = try_resolve(row_id, raw_data)
+                if resolved is not None:
+                    return jsonify(resolved)
+
+            if anchor == "current":
+                fallback_rows = db.execute(
+                    f"SELECT id, data FROM records WHERE {WB_OBS_ART_XMID_WHERE}"
+                    " AND json_extract(data,'$.project_id')=?"
+                    " AND json_extract(data,'$.owner')=?"
+                    " AND (json_extract(data,'$.meeting_token') IS NULL"
+                    "      OR json_type(data,'$.sources.'||?) IS NOT NULL)",
+                    (project_id, owner_id, anchor),
+                )
+            else:
+                fallback_rows = db.execute(
+                    f"SELECT id, data FROM records WHERE {WB_OBS_ART_XMID_WHERE}"
+                    " AND json_extract(data,'$.project_id')=?"
+                    " AND json_extract(data,'$.owner')=?"
+                    + anchor_filter,
+                    (project_id, owner_id, anchor, anchor),
+                )
+            for row_id, raw_data in fallback_rows:
+                resolved = try_resolve(row_id, raw_data)
+                if resolved is not None:
+                    return jsonify(resolved)
             raise LiveError("原版本或原话已失效，不能定位", 404)
 
     @api.post("/vaults/<vid>/open-target")
