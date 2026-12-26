@@ -1169,7 +1169,14 @@ class LiveStore:
         # Old keys include the previous write version and can never be hit again.
         cache = getattr(self, "_minutes_query_cache", None)
         if cache is not None:
-            cache.clear()
+            if external:
+                cache.clear()
+            else:
+                clear_volatile = getattr(cache, "clear_volatile", None)
+                if clear_volatile is not None:
+                    clear_volatile()
+                else:
+                    cache.clear()
 
     def bump_auth_version(self, db_version=None):
         with self._version_lock:

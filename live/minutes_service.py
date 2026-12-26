@@ -5,7 +5,9 @@ from __future__ import annotations
 from collections import OrderedDict
 import json
 import logging
+import os
 import re
+import sqlite3
 import threading
 import time
 import unicodedata
@@ -89,9 +91,16 @@ EDIT_FIELDS = {
 }
 KEY = re.compile(r"^[A-Za-z0-9_-]{1,100}$")
 _MINUTES_CACHE_MAXSIZE = 32
+_MINUTES_SOURCE_SEQ_TRIGGERS = (
+    "trg_wb_min_src_ins",
+    "trg_wb_min_src_upd",
+    "trg_wb_min_src_del",
+)
 
 
 class _MinutesQueryCache:
+    _VOLATILE_BUCKETS = ("projection", "snapshot", "transcript_digest", "budget_stats")
+
     def __init__(self, maxsize=_MINUTES_CACHE_MAXSIZE):
         self._maxsize = maxsize
         self._lock = threading.Lock()
@@ -99,6 +108,8 @@ class _MinutesQueryCache:
             "projection": OrderedDict(),
             "snapshot": OrderedDict(),
             "transcript_digest": OrderedDict(),
+            "snapshot_src": OrderedDict(),
+            "transcript_digest_src": OrderedDict(),
             "budget_stats": OrderedDict(),
         }
 
@@ -117,6 +128,11 @@ class _MinutesQueryCache:
             store.move_to_end(key)
             while len(store) > self._maxsize:
                 store.popitem(last=False)
+
+    def clear_volatile(self):
+        with self._lock:
+            for name in self._VOLATILE_BUCKETS:
+                self._buckets[name].clear()
 
     def clear(self):
         with self._lock:
@@ -173,6 +189,101 @@ def _cache_still_valid(wb, db, db_path, write_version, disk_sig):
     if not clean or entry_wv != write_version:
         return False
     return (database_files_signature(db_path), _db_witness_token(wb, db)) == disk_sig
+
+
+def _read_source_seq(db):
+    try:
+        row = db.execute(
+            """SELECT (SELECT seq FROM wb_minutes_source_seq WHERE singleton=1)
+               WHERE (SELECT COUNT(*) FROM sqlite_master
+                      WHERE type='trigger' AND tbl_name='records'
+                        AND name IN ('trg_wb_min_src_ins','trg_wb_min_src_upd','trg_wb_min_src_del'))=3"""
+        ).fetchone()
+    except sqlite3.DatabaseError:
+        return None
+    if row is None or type(row[0]) is not int:
+        return None
+    return row[0]
+
+
+def _peek_external_version(store, db):
+    """Return external_version passively without mutating store.write_version.
+
+    Returns None whenever an out-of-process write is pending or a concurrent
+    in-process write advanced write_version past this transaction's snapshot.
+    """
+    tx = getattr(store._tx_local, "active", {}).get(db)
+    if tx is None or store.write_version != tx[2]:
+        return None
+    lock = getattr(store, "_version_probe_lock", None)
+    read_dv = getattr(store, "_read_probe_data_version", None)
+    if lock is None or read_dv is None:
+        return None
+    with lock:
+        dv = read_dv()
+        if dv is None or dv != store._last_probe_dv or store.write_version != tx[2]:
+            return None
+        return store.external_version
+
+
+def _source_cache_probe(wb, db):
+    """Source-seq probe surviving self-written wb_minutes_*/wb_obsidian_* mutations.
+
+    Must ONLY be called AFTER check_current(wb.store, db) passes. Falls back to
+    _cache_probe() whenever triggers are absent, external writes occur, or the
+    transaction already has uncommitted changes.
+    """
+    store = wb.store
+    fence = getattr(store, "_minutes_restore_fence", None)
+    if fence is None or fence.bootstrap_error:
+        return None
+    if getattr(db, "writable_blob_opened", False):
+        return None
+    tx_ctx = getattr(store, "tx_cache_context", None)
+    info = tx_ctx(db) if tx_ctx else None
+    if info is None:
+        return None
+    clean, entry_wv, _entry_files = info
+    if not clean or store.write_version != entry_wv:
+        return None
+    external_version = _peek_external_version(store, db)
+    if external_version is None:
+        return None
+    db_path = store._resolved_path
+    try:
+        st = os.stat(db_path)
+        stat_id = (st.st_dev, st.st_ino)
+    except OSError:
+        return None
+    source_seq = _read_source_seq(db)
+    if source_seq is None:
+        return None
+    cache = _store_minutes_cache(store)
+    if cache is None:
+        return None
+    witness_ok_fence_token = (id(fence), str(fence.authority), fence.file_name)
+    return cache, db_path, stat_id, external_version, source_seq, entry_wv, witness_ok_fence_token
+
+
+def _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source_seq, entry_wv):
+    store = wb.store
+    if getattr(db, "writable_blob_opened", False):
+        return False
+    info = store.tx_cache_context(db)
+    if info is None or store.write_version != entry_wv:
+        return False
+    clean, cur_wv, _ = info
+    if not clean or cur_wv != entry_wv:
+        return False
+    if _peek_external_version(store, db) != external_version:
+        return False
+    try:
+        st = os.stat(db_path)
+        if (st.st_dev, st.st_ino) != stat_id:
+            return False
+    except OSError:
+        return False
+    return _read_source_seq(db) == source_seq
 
 
 def _recordings_sig(m):
@@ -240,6 +351,65 @@ def init(db):
     for table, definition in TABLES.items():
         db.execute(f"CREATE TABLE IF NOT EXISTS wb_minutes_{table}({definition})")
     db.execute("INSERT OR IGNORE INTO wb_minutes_schema(id,version) VALUES(1,1)")
+    db.execute(
+        "CREATE TABLE IF NOT EXISTS wb_minutes_source_seq("
+        "singleton INTEGER PRIMARY KEY CHECK(singleton=1),seq INTEGER NOT NULL)"
+    )
+    db.execute("INSERT OR IGNORE INTO wb_minutes_source_seq(singleton,seq) VALUES(1,0)")
+    has_records = (
+        db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
+        ).fetchone()
+        is not None
+    )
+    existing_src_triggers = (
+        {
+            r[0]
+            for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND tbl_name='records' "
+                "AND name IN ('trg_wb_min_src_ins','trg_wb_min_src_upd','trg_wb_min_src_del')"
+            )
+        }
+        if has_records
+        else set()
+    )
+    if has_records and len(existing_src_triggers) < len(_MINUTES_SOURCE_SEQ_TRIGGERS):
+        non_interim_new = "coalesce(json_extract(NEW.data,'$.type'),'')!='transcript.interim'"
+        non_interim_old = "coalesce(json_extract(OLD.data,'$.type'),'')!='transcript.interim'"
+        meeting_src_changed = (
+            "(OLD.kind='wb_meeting' AND NEW.kind='wb_meeting' AND ("
+            "OLD.id<>NEW.id"
+            " OR json_extract(OLD.data,'$.project_id') IS NOT json_extract(NEW.data,'$.project_id')"
+            " OR json_extract(OLD.data,'$.recordings') IS NOT json_extract(NEW.data,'$.recordings')"
+            " OR json_extract(OLD.data,'$.state') IS NOT json_extract(NEW.data,'$.state')"
+            " OR json_extract(OLD.data,'$.data_scope') IS NOT json_extract(NEW.data,'$.data_scope')"
+            " OR json_extract(OLD.data,'$.permissions') IS NOT json_extract(NEW.data,'$.permissions')"
+            " OR json_extract(OLD.data,'$.capture_epochs') IS NOT json_extract(NEW.data,'$.capture_epochs')"
+            "))"
+            " OR (OLD.kind='wb_meeting' AND NEW.kind<>'wb_meeting')"
+            " OR (OLD.kind<>'wb_meeting' AND NEW.kind='wb_meeting')"
+        )
+        db.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS trg_wb_min_src_ins AFTER INSERT ON records
+            WHEN (NEW.kind='wb_segment' AND {non_interim_new})
+              OR NEW.kind IN ('wb_question','wb_meeting')
+            BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS trg_wb_min_src_upd AFTER UPDATE ON records
+            WHEN (NEW.kind='wb_segment' AND {non_interim_new})
+              OR (OLD.kind='wb_segment' AND {non_interim_old})
+              OR NEW.kind='wb_question' OR OLD.kind='wb_question'
+              OR {meeting_src_changed}
+            BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END"""
+        )
+        db.execute(
+            f"""CREATE TRIGGER IF NOT EXISTS trg_wb_min_src_del AFTER DELETE ON records
+            WHEN (OLD.kind='wb_segment' AND {non_interim_old})
+              OR OLD.kind IN ('wb_question','wb_meeting')
+            BEGIN UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1; END"""
+        )
+        db.execute("UPDATE wb_minutes_source_seq SET seq=seq+1 WHERE singleton=1")
 
 
 def forget(db, mid, project):
@@ -440,23 +610,44 @@ def _snapshot_index(source, cards):
 def _snapshot_cached(wb, db, m, *, mode="full"):
     """Return a full projection, its index or digest, or just the original transcript digest."""
     check_current(wb.store, db)
-    probe = _cache_probe(wb, db)
-    if probe is not None:
-        cache, db_path, data_version, write_version, disk_sig = probe
+    src_probe = _source_cache_probe(wb, db)
+    probe = None
+    if src_probe is not None:
+        cache, db_path, stat_id, external_version, source_seq, entry_wv, fence_token = src_probe
         key = (
             db_path,
-            data_version,
-            write_version,
+            stat_id,
+            external_version,
+            source_seq,
             m["project_id"],
             m["id"],
-            disk_sig,
             _recordings_sig(m),
+            fence_token,
         )
+        t_bucket = "transcript_digest_src"
+        s_bucket = "snapshot_src"
+    else:
+        probe = _cache_probe(wb, db)
+        if probe is not None:
+            cache, db_path, data_version, write_version, disk_sig = probe
+            key = (
+                db_path,
+                data_version,
+                write_version,
+                m["project_id"],
+                m["id"],
+                disk_sig,
+                _recordings_sig(m),
+            )
+            t_bucket = "transcript_digest"
+            s_bucket = "snapshot"
+
+    if src_probe is not None or probe is not None:
         if mode == "transcript":
-            digest = cache.get("transcript_digest", key)
+            digest = cache.get(t_bucket, key)
             if digest is not None:
                 return digest
-        hit = cache.get("snapshot", key) if mode != "transcript" else None
+        hit = cache.get(s_bucket, key) if mode != "transcript" else None
         if hit is not None:
             source_json, cards_json, digest, seg_rev, card_ver = hit
             if mode == "digest":
@@ -464,27 +655,40 @@ def _snapshot_cached(wb, db, m, *, mode="full"):
             if mode == "index":
                 return seg_rev, card_ver, digest
             return json.loads(source_json), json.loads(cards_json), digest
+
     source = final_segments(wb, db, m, include_disputed=True)
     if mode == "transcript":
         digest = _basis_digest(source, [])
-        if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
-            cache.put("transcript_digest", key, digest)
+        if src_probe is not None:
+            if _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source_seq, entry_wv):
+                cache.put(t_bucket, key, digest)
+        elif probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+            cache.put(t_bucket, key, digest)
         return digest
+
     cards = verified_cards(wb, db, m, source)
     digest = _basis_digest(source, cards)
     seg_rev, card_ver = _snapshot_index(source, cards)
-    if probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
-        cache.put(
-            "snapshot",
-            key,
-            (
+    entry_value = None
+    if src_probe is not None:
+        if _source_cache_still_valid(wb, db, db_path, stat_id, external_version, source_seq, entry_wv):
+            entry_value = (
                 json.dumps(source, ensure_ascii=False, separators=(",", ":")),
                 json.dumps(cards, ensure_ascii=False, separators=(",", ":")),
                 digest,
                 seg_rev,
                 card_ver,
-            ),
+            )
+            cache.put(s_bucket, key, entry_value)
+    elif probe is not None and _cache_still_valid(wb, db, db_path, write_version, disk_sig):
+        entry_value = (
+            json.dumps(source, ensure_ascii=False, separators=(",", ":")),
+            json.dumps(cards, ensure_ascii=False, separators=(",", ":")),
+            digest,
+            seg_rev,
+            card_ver,
         )
+        cache.put(s_bucket, key, entry_value)
     if mode == "digest":
         return digest
     if mode == "index":
@@ -1920,32 +2124,23 @@ def register_minutes(app, wb):
                 wb, db, m
             )
             require(cur_digest == item[0], "会议原文或纪要已更改，请重新核对", 409)
-            raw_facts = [
-                r[0]
-                for r in db.execute(
-                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
-                    (p, mid, h[0]),
-                )
-            ]
             action = body.get("action")
-            obj = None
-            if action in ("confirm", "choose_variant", "keep_variants", "rebind_task"):
-                obj, _ = _build_projection_from_parts(
-                    wb,
-                    db,
-                    m,
-                    owner,
-                    h=h,
-                    item=item,
-                    seg_rev_map=seg_rev_map,
-                    card_ver_map=card_ver_map,
-                    cur_digest=cur_digest,
-                    raw_facts=raw_facts,
-                    allow_edits=True,
-                    include_local_speakers=False,
-                )
             field = body.get("field")
             value = body.get("value")
+            raw_facts = None
+
+            def _load_raw_facts():
+                nonlocal raw_facts
+                if raw_facts is None:
+                    raw_facts = [
+                        r[0]
+                        for r in db.execute(
+                            "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? ORDER BY ord",
+                            (p, mid, h[0]),
+                        )
+                    ]
+                return raw_facts
+
             if action == "confirm":
                 require(
                     field in EDIT_FIELDS
@@ -1955,25 +2150,22 @@ def register_minutes(app, wb):
                     "修改字段无效",
                     400,
                 )
-                require(
-                    any(
-                        f["id"] == body["fact_id"]
-                        for a in obj["sections"].values()
-                        for f in a
-                    ),
-                    "事项不存在",
-                    404,
-                )
-                matched = next(
-                    (
-                        f
-                        for section in obj["sections"].values()
-                        for f in section
-                        if f["id"] == body["fact_id"] and f.get("kind") != "source"
-                    ),
-                    None,
-                )
-                require(matched is not None, "请选择可修订的事实", 400)
+                fact_row = db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? AND id=?",
+                    (p, mid, h[0], body["fact_id"]),
+                ).fetchone()
+                if fact_row is None:
+                    if body["fact_id"].startswith("s-"):
+                        is_source_id = any(
+                            "s-" + stable([r["segment_id"], r["revision"], r["start"], r["end"]])[:24] == body["fact_id"]
+                            for raw in _load_raw_facts()
+                            for r in json.loads(raw).get("source_refs", ())
+                        )
+                        require(is_source_id, "事项不存在", 404)
+                        raise LiveError("请选择可修订的事实", 400)
+                    raise LiveError("事项不存在", 404)
+                matched = json.loads(fact_row[0])
+                require(matched.get("kind") != "source", "请选择可修订的事实", 400)
                 if field == "speaker":
                     idx = body.get("source_index")
                     require(
@@ -1992,15 +2184,11 @@ def register_minutes(app, wb):
                     "候选字段无效",
                     400,
                 )
-                f = next(
-                    (
-                        row
-                        for part in obj["sections"].values()
-                        for row in part
-                        if row["id"] == body["fact_id"]
-                    ),
-                    {},
-                )
+                fact_row = db.execute(
+                    "SELECT data FROM wb_minutes_fact WHERE project=? AND mid=? AND run=? AND id=?",
+                    (p, mid, h[0], body["fact_id"]),
+                ).fetchone()
+                f = json.loads(fact_row[0]) if fact_row else {}
                 choices = f.get("variants", {}).get(field) or []
                 require(len(choices) > 1, "该字段没有待核的分歧值", 409)
                 require(
@@ -2014,6 +2202,20 @@ def register_minutes(app, wb):
                     400,
                 )
             elif action == "rebind_task":
+                obj, _ = _build_projection_from_parts(
+                    wb,
+                    db,
+                    m,
+                    owner,
+                    h=h,
+                    item=item,
+                    seg_rev_map=seg_rev_map,
+                    card_ver_map=card_ver_map,
+                    cur_digest=cur_digest,
+                    raw_facts=_load_raw_facts(),
+                    allow_edits=True,
+                    include_local_speakers=False,
+                )
                 current = next(
                     (
                         f
@@ -2092,7 +2294,7 @@ def register_minutes(app, wb):
                 seg_rev_map=seg_rev_map,
                 card_ver_map=card_ver_map,
                 cur_digest=cur_digest,
-                raw_facts=raw_facts,
+                raw_facts=_load_raw_facts(),
                 allow_edits=True,
                 include_local_speakers=False,
             )

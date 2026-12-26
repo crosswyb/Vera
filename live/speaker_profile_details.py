@@ -52,14 +52,35 @@ def update_profile_identity(store, db, kind, pid, profile, change):
     store._put(db, kind, pid, profile)
 
 
-def project_profile_details(service, db, owner, profile, samples):
+def project_profile_details(service, db, owner, profile, samples, *, verified_samples=None):
     labels, meetings, active, expiries = set(), set(), 0, []
     reviewed, cleaning = [], []
+    if verified_samples is None:
+        batch_verify = getattr(service, "_verify_samples_batch", None)
+        if batch_verify is not None:
+            verified_samples = batch_verify(db, samples)
     for sid, sample in samples:
         state = sample["state"]
         item = {"sample_id": sid, "sample_version": sample["version"], "state": state,
                 "expires_at": None, "purposes": [], "source": None}
-        if state not in {"removed", "cleanup_pending"} and service._source_current(db, sample):
+        if verified_samples is not None:
+            verified = verified_samples.get(sid) if state not in {"removed", "cleanup_pending"} else None
+            if verified is not None:
+                basis = sample["source"]
+                ref = AttributionReference(segment_id=basis["segment_id"], revision=basis["revision"])
+                labels.add(verified["display_name"])
+                meetings.add(basis["meeting_id"])
+                live_until = sample["consent"]["expires_at"]
+                expiries.append(live_until)
+                active += state == "active"
+                start, end = basis["source_range"]
+                item.update(expires_at=live_until, purposes=sample["consent"]["purposes"],
+                            source={"meeting_id": basis["meeting_id"], "reference": ref.model_dump(),
+                                    "start_ms": start, "end_ms": end})
+                reviewed.append(item)
+            elif state != "removed":
+                cleaning.append(item)  # only opaque handle to revoke, never stale source data
+        elif state not in {"removed", "cleanup_pending"} and service._source_current(db, sample):
             basis = sample["source"]
             ref = AttributionReference(segment_id=basis["segment_id"], revision=basis["revision"])
             try:
