@@ -372,6 +372,7 @@ class LiveStore:
         self._pool_lock = threading.Lock()
         self._write_pool = []
         self._read_pool = []
+        self._held_connections = {}
         self._commit_notifications = {}
         self._read_conn_dv = {}
         self._auth_cache_version = -1
@@ -1066,7 +1067,8 @@ class LiveStore:
             except sqlite3.Error:
                 pass
         with self._pool_lock:
-            conns = [*self._write_pool, *self._read_pool]
+            conns = [*self._write_pool, *self._read_pool, *self._held_connections]
+            self._held_connections.clear()
             self._write_pool.clear()
             self._read_pool.clear()
             self._read_conn_dv.clear()
@@ -1082,7 +1084,25 @@ class LiveStore:
         except Exception:
             pass
 
+    def _reclaim_connections(self):
+        # A view can keep its cursor until its frame exits, just after END.
+        # Return those connections through the normal cleanup path once all
+        # handles are gone. Keep the others visible to explicit store.close().
+        with self._pool_lock:
+            ready = [(db, flags) for db, flags in self._held_connections.items() if not db.handles]
+            for db, _ in ready:
+                del self._held_connections[db]
+        for db, (write, reusable) in ready:
+            try:
+                active = db.in_transaction
+            except sqlite3.ProgrammingError:
+                # The holder closed its connection before releasing the cursor.
+                continue
+            self._release_conn(db, write, reusable and not active)
+
     def _acquire_conn(self, write):
+        if self._held_connections:
+            self._reclaim_connections()
         patched_connect = sqlite3.connect is not _ORIG_SQLITE_CONNECT
         if not patched_connect:
             with self._pool_lock:
@@ -1126,8 +1146,9 @@ class LiveStore:
         # even though in_transaction is false. Leave that connection with its
         # caller instead of pooling it or closing their still-readable cursor.
         if isinstance(db, _PooledConnection) and db.handles:
-            if not write:
-                with self._pool_lock:
+            with self._pool_lock:
+                self._held_connections[db] = (write, reusable)
+                if not write:
                     self._read_conn_dv.pop(id(db), None)
             return
         if isinstance(db, _PooledConnection) and db.writable_blob_opened:

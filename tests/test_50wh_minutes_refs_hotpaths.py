@@ -709,6 +709,27 @@ class QueryPlanAndParityTests(unittest.TestCase):
                 self.assertEqual(len(cursor.fetchall()), 2)
                 cursor.close()
 
+    def test_store_shutdown_closes_connections_with_cursors_outside_transactions(self):
+        store = LiveStore(self.root / "held-handles.sqlite3")
+        self.addCleanup(store.close)
+        # A caller may have already closed the connection via its retained cursor.
+        with store.read_transaction() as other:
+            old = other.execute("SELECT 1 UNION ALL SELECT 2")
+        old.connection.close()
+        del old
+        # Even an exhausted cursor can be held by a view until after __exit__.
+        with store.read_transaction() as reader:
+            rows = reader.execute("SELECT 1")
+            self.assertEqual([r[0] for r in rows], [1])
+        with store.transaction() as writer:
+            pending = writer.execute("SELECT 1 UNION ALL SELECT 2")
+            self.assertEqual(pending.fetchone()[0], 1)
+        self.assertEqual(pending.fetchone()[0], 2)
+        store.close()
+        for conn in (reader, writer):
+            with self.assertRaises(sqlite3.ProgrammingError):
+                conn.execute("SELECT 1")
+
     @unittest.skipUnless(hasattr(sqlite3.Connection, "blobopen"), "SQLite incremental BLOB I/O unavailable")
     def test_incremental_write_invalidates_previous_passage_check(self):
         store = LiveStore(self.root / "blob.sqlite3")
