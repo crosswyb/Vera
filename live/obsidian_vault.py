@@ -31,7 +31,12 @@ from live.obsidian_render import (
     render,
     taskid,
 )
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_OBS_ART_KNOW_SOURCES_WHERE,
+    require,
+    safe_json_instr_needle,
+)
 
 
 GRANT = "wb_obsidian_grant"
@@ -614,10 +619,14 @@ class VaultService:
         )
         # Invalidate composite receipts containing this origin, without writing to the user vault.
         # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
+        mid_needle = safe_json_instr_needle(mid)
+        ks_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+        ks_params = [project_id, *([mid_needle] if mid_needle is not None else []), mid]
         db.execute(
-            "DELETE FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND EXISTS "
+            f"DELETE FROM records WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE} "
+            f"AND json_extract(data,'$.project_id')=?{ks_instr} AND EXISTS "
             "(SELECT 1 FROM json_each(records.data,'$.knowledge_sources') WHERE value=?)",
-            (ART, project_id, mid),
+            ks_params,
         )
         # No reading, changing or deleting the user's vault files here.
 

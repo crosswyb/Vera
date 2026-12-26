@@ -19,7 +19,12 @@ from pydantic import Field, model_validator
 from live.contracts import Contract
 from live.speaker_attribution import AttributionReference, LOCAL_CLIENTS, UNAVAILABLE, _get
 from live.speaker_profiles import OPAQUE, PROFILE
-from live.store import LiveError, require
+from live.store import (
+    LiveError,
+    WB_SPK_EV_HIST_ACTIVE_WHERE,
+    WB_SPK_EV_LINK_PERSON_WHERE,
+    require,
+)
 from live.speaker_restore_fence import require_current_speaker_state
 from live.speaker_subject_binding import bind_person, invalidate_source
 
@@ -331,15 +336,24 @@ class SpeakerConfirmedEvidence:
             require(person["version"] == change.expected_version, "人物已更新", 409)
             person.update(state="removed", version=person["version"] + 1, profile_id=None)
             self.wb.store._put(db, PERSON, pid, person)
-            selection = """FROM records WHERE kind=?
-                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
-                AND json_extract(data,'$.person_id')=?"""
             keys = owner["project_id"], owner["id"], pid
-            for key, raw in list(db.execute("SELECT id,data " + selection, (LINK, *keys))):
+            for key, raw in list(db.execute(
+                f"""SELECT id,data FROM records WHERE {WB_SPK_EV_LINK_PERSON_WHERE}
+                    AND kind='wb_speaker_evidence_link'
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                    AND json_extract(data,'$.person_id')=?""",
+                keys,
+            )):
                 linked = json.loads(raw)
                 self._retire_link(db, key, linked)
                 invalidate_source(db, self.wb, owner["project_id"], linked["meeting_id"], linked["segment_id"])
-            db.execute("DELETE " + selection, (HISTORY, *keys))
+            db.execute(
+                f"""DELETE FROM records WHERE {WB_SPK_EV_LINK_PERSON_WHERE}
+                    AND kind='wb_speaker_evidence_history'
+                    AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                    AND json_extract(data,'$.person_id')=?""",
+                keys,
+            )
             return {"state": "removed", "version": person["version"]}
 
     def _historically_approved(self, db, actor, meeting, grant, linked):
@@ -356,13 +370,18 @@ class SpeakerConfirmedEvidence:
     def _link_batches(self, db, actor, meeting, grant, *, person_id, refs):
         """Bound each SQL read, not the lifetime number of links in a meeting."""
         lower, upper = _meeting_range(meeting["id"])
-        criteria = (LINK, lower, upper, meeting["project_id"], actor["id"], grant["version"])
-        sql = """SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
-            AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
-            AND json_extract(data,'$.authorization_version')=? AND json_extract(data,'$.active')=1"""
         if person_id is not None:
-            sql += " AND json_extract(data,'$.person_id')=?"
-            criteria = (*criteria, person_id)
+            criteria = (lower, upper, meeting["project_id"], actor["id"], grant["version"], person_id)
+            sql = f"""SELECT id,data FROM records WHERE {WB_SPK_EV_LINK_PERSON_WHERE}
+                AND kind='wb_speaker_evidence_link' AND id>=? AND id<?
+                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                AND json_extract(data,'$.authorization_version')=? AND json_extract(data,'$.active')=1
+                AND json_extract(data,'$.person_id')=?"""
+        else:
+            criteria = (LINK, lower, upper, meeting["project_id"], actor["id"], grant["version"])
+            sql = """SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?
+                AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner_id')=?
+                AND json_extract(data,'$.authorization_version')=? AND json_extract(data,'$.active')=1"""
         if refs is not None:
             keys = [meeting["id"] + ":" + ref.segment_id for ref in refs]
             if keys:
@@ -455,14 +474,19 @@ class SpeakerConfirmedEvidence:
                 current={}
             return {**result,"scope":"allowed" if current==row["allowed"] else "stale"}
 
-    def history_candidate_ids(self,db,actor):
+    def history_candidate_ids(self, db, actor):
         require_current_speaker_state(self.wb.store, db)
-        scopes = db.execute("""SELECT DISTINCT json_extract(data,'$.meeting_id') FROM records WHERE kind=?
-            AND json_extract(data,'$.owner_id')=? AND json_extract(data,'$.project_id')=?
-            AND json_extract(data,'$.purpose')=? AND json_extract(data,'$.enabled')=1
-            AND json_extract(data,'$.expires_at')>?
-            ORDER BY 1 LIMIT 13""",(HISTORY,actor["id"],actor["project_id"],HISTORY_PURPOSE,self.now())).fetchall()
-        return None if len(scopes)>12 else [row[0] for row in scopes if row[0]]
+        scopes = db.execute(
+            f"""SELECT DISTINCT json_extract(data,'$.meeting_id') FROM records
+                WHERE {WB_SPK_EV_HIST_ACTIVE_WHERE}
+                  AND json_extract(data,'$.project_id')=?
+                  AND json_extract(data,'$.owner_id')=?
+                  AND json_extract(data,'$.purpose')=?
+                  AND json_extract(data,'$.expires_at')>?
+                ORDER BY 1 LIMIT 13""",
+            (actor["project_id"], actor["id"], HISTORY_PURPOSE, self.now()),
+        ).fetchall()
+        return None if len(scopes) > 12 else [row[0] for row in scopes if row[0]]
 
     def write_link_versions(self,db,actor,meeting,items):
         for item in items:

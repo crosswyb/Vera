@@ -14,7 +14,7 @@ from live.speaker_attribution import (
     AttributionReference, LOCAL_CLIENTS, NativeAttributionScope, SPEAKER_SESSION, UNAVAILABLE, _get,
     _stream_audio_end_ms,
 )
-from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _all
+from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _active_samples, _all
 from live.store import LiveError, require
 
 SCOPE = "wb_speaker_live_match_scope"
@@ -206,14 +206,17 @@ class SpeakerLiveMatchQA:
 
     def _gallery(self, db, owner, mid):
         rows, source_spans = [], {}
+        samples_by_profile = {}
+        for sid, sample in _active_samples(db, owner["project_id"], state="active"):
+            samples_by_profile.setdefault(sample["profile_id"], []).append((sid, sample))
         # "match_archived" cannot lift this gate. Only explicit A-to-B "match"
         # sources, matching the local room mono pilot, enter the exact cohort.
         for pid, profile in _all(db, PROFILE, "project_id", owner["project_id"]):
             if profile["owner_id"] != owner["id"] or profile["state"] != "available":
                 continue
             count = 0
-            for sid, sample in _all(db, SAMPLE, "profile_id", pid):
-                if (sample["state"] != "active" or "match" not in sample["consent"]["purposes"]
+            for sid, sample in samples_by_profile.get(pid, ()):
+                if ("match" not in sample["consent"]["purposes"]
                         or mid not in sample["consent"]["match_meetings"] or not self.profiles._source_current(db, sample)):
                     continue
                 source = sample["source"]

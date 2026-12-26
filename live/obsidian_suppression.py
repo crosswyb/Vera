@@ -7,7 +7,11 @@ import re
 import secrets
 import unicodedata
 from live.obsidian_files import frontmatter_all_vera_ids
-from live.store import LiveStore
+from live.store import (
+    LiveStore,
+    WB_OBS_ART_KNOW_SOURCES_WHERE,
+    safe_json_instr_needle,
+)
 
 NEG = "wb_obsidian_suppression"
 NEG_SALT = "wb_obsidian_suppression_salt"
@@ -194,14 +198,34 @@ def load(db, p, v, known):
 def preserve(db, mid, project):
     from live.obsidian_vault import ART, GRANT
 
+    mid_needle = safe_json_instr_needle(mid)
+    ks_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+    params = [
+        ART,
+        mid,
+        project,
+        project,
+        *([mid_needle] if mid_needle is not None else []),
+        mid,
+    ]
+    # Use UNION ALL + Python dedup by record id so SQLite's MERGE (UNION)
+    # sort-order heuristic never derails either branch off its target index.
     rows = db.execute(
-        "SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=? AND "
-        "(json_extract(data,'$.meeting_id')=? OR EXISTS (SELECT 1 FROM json_each(records.data,'$.knowledge_sources') WHERE value=?))",
-        (ART, project, mid, mid),
+        "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=? "
+        "AND json_extract(data,'$.project_id')=? "
+        "UNION ALL "
+        f"SELECT id, data FROM records WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE} "
+        f"AND json_extract(data,'$.project_id')=?{ks_instr} "
+        "AND EXISTS (SELECT 1 FROM json_each(records.data,'$.knowledge_sources') WHERE value=?)",
+        params,
     ).fetchall()
     grouped = {}
-    for row in rows:
-        r = json.loads(row[0])
+    seen = set()
+    for row_id, raw in rows:
+        if row_id in seen:
+            continue
+        seen.add(row_id)
+        r = json.loads(raw)
         grouped.setdefault(r["vault_id"], []).append(r)
     bumped_vaults = set()
     for vid, items in grouped.items():

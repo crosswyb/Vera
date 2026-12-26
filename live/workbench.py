@@ -1918,8 +1918,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         meeting["transcript_revision_changes"] = (meeting.get("transcript_revision_changes", []) + changes)[-64:]
         self.invalidate_detection_tasks_batch(db, meeting, target_revisions)
         if ask := getattr(self, "meeting_ask", None):
-            for sid, revision in revisions.items():
-                ask.purge_segment(db, mid, meeting["project_id"], sid, revision)
+            ask.purge_segments(db, mid, meeting["project_id"], revisions)
         self.business_memory.invalidate_segments(db, meeting, revisions)
         affected_questions = []
         for question in self._items(db, "wb_question", mid):

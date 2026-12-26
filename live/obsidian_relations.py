@@ -10,7 +10,7 @@ from live.obsidian_files import (
 )
 from live.obsidian_render import opaque
 from live.obsidian_vault import ART, REL, EXCLUDE, scoped, tags
-from live.store import require, LiveError
+from live.store import LiveError, WB_OBS_BIND_REUSABLE_WHERE, require
 
 RELATION = {
     "same_topic": "同主题",
@@ -98,15 +98,30 @@ def bindings(s, p, mid, vid):
         accessible(s, db, p, mid, v)
         own = []
         reusable = []
-        for r in scoped(db, REL, p, vid):
-            if r["meeting_id"] == mid:
-                if r.get("source_mid") and r["source_mid"] != mid:
-                    try:
-                        accessible(s, db, p, r["source_mid"], v)
-                    except LiveError:
-                        continue
-                own.append(view(r, live(s, db, p, v, r)))
-            elif r.get("scope") == "reusable" and live(s, db, p, v, r):
+        own_rows = db.execute(
+            "SELECT id, data FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?"
+            " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
+            " AND json_extract(data,'$.vault_id')=?",
+            (REL, mid, p["project_id"], p["id"], vid),
+        ).fetchall()
+        own_rows.sort(key=lambda row: row[0])
+        for _, raw in own_rows:
+            r = json.loads(raw)
+            if r.get("source_mid") and r["source_mid"] != mid:
+                try:
+                    accessible(s, db, p, r["source_mid"], v)
+                except LiveError:
+                    continue
+            own.append(view(r, live(s, db, p, v, r)))
+        reusable_rows = db.execute(
+            f"SELECT data FROM records WHERE {WB_OBS_BIND_REUSABLE_WHERE}"
+            " AND json_extract(data,'$.project_id')=? AND json_extract(data,'$.owner')=?"
+            " AND json_extract(data,'$.vault_id')=? ORDER BY id",
+            (p["project_id"], p["id"], vid),
+        ).fetchall()
+        for (raw,) in reusable_rows:
+            r = json.loads(raw)
+            if r["meeting_id"] != mid and live(s, db, p, v, r):
                 reusable.append(view(r))
         return {"items": own, "reusable": reusable, "epoch": v["epoch"]}
 
