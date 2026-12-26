@@ -84,6 +84,22 @@ _IMPORT_BYTES_RE = re.compile(
 _FRONTEND_CONTRACT_TEST = "tests/test_workbench_frontend_contract.py"
 _RELEASE_PRIVACY_TEST = "tests/test_release_privacy.py"
 
+# importlib loaders, shell invocations and metadata reads have no Python import edges.
+_FILE_CONTRACTS = {
+    "native/DesktopInfo.plist": ("release_build",),
+    "native/scripts/sign-distribution.py": ("sign_distribution_parallel",),
+    "native/scripts/publish-release.py": ("release_publish", "release_publish_perf"),
+    "native/scripts/probe_desktop_backend.py": ("release_publish_perf",),
+    "native/scripts/package-distribution.sh": ("package_distribution",),
+    "native/scripts/build-app.sh": ("build_fingerprint",),
+    "native/scripts/build-desktop.sh": ("build_fingerprint",),
+    "native/scripts/build-icon.sh": ("build_fingerprint",),
+    "native/scripts/build-qwen-asr.sh": ("build_fingerprint",),
+    "tools/build_workbench_backend.sh": ("build_fingerprint",),
+    "tools/build_speaker_qa_app.py": ("speaker_qa_packaging",),
+    "tools/test_build_speaker_qa_app.py": ("speaker_qa_packaging",),
+}
+
 
 @dataclass
 class ImportGraph:
@@ -439,6 +455,8 @@ def resolve_affected_tests(
     visited: set[str] = set()
 
     for rel in normalized:
+        for contract in _FILE_CONTRACTS.get(rel, ()):
+            selected.add(f"tests/test_{contract}.py")
         if rel in all_tests_set:
             selected.add(rel)
 

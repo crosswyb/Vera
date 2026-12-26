@@ -41,6 +41,7 @@ class CiTestShardTests(unittest.TestCase):
         for darwin_mod in (
             "tests.test_darwin_platform_contracts",
             "tests.test_package_distribution",
+            "tests.test_speaker_qa_packaging",
             "tests.test_v4_w04_finished_memory",
         ):
             self.assertIn(darwin_mod, darwin_mods)
@@ -73,11 +74,12 @@ class CiTestShardTests(unittest.TestCase):
             "native_speaker_matcher", "native_speaker_local_engine",
             "native_speaker_vault_receipts", "native_speaker_archive_range",
             "native_speaker_qa_vault_inventory", "native_speaker_cleanup_only",
+            "native_speaker_live_selection",
             "native_capture_finish_recovery", "native_release_check", "native_update_install",
         }
         chain, independent = ci_test_shard.native_smoke_specs(ROOT)
         shard_names = [name for name, _ in chain] + [name for name, _ in independent]
-        self.assertEqual(len(shard_names), 13)
+        self.assertEqual(len(shard_names), len(verify_names))
         self.assertEqual(set(shard_names), verify_names)
         self.assertEqual([name for name, _ in chain], ["native_speaker_local_engine"])
         self.assertIn("native_speaker_vault_and_feed", shard_names)
@@ -146,7 +148,7 @@ class CiTestShardTests(unittest.TestCase):
                 runner=fake_runner,
             )
             self.assertEqual(res["status"], "failed")
-            self.assertEqual(len(res["checks"]), 13)
+            self.assertEqual(len(res["checks"]), 14)
             self.assertEqual([c["name"] for c in res["failed_checks"]], ["native_release_check"])
             self.assertTrue((Path(tmp) / "native_release_check.log").is_file())
 
@@ -154,7 +156,7 @@ class CiTestShardTests(unittest.TestCase):
             required = ci_test_shard.run_native_smokes(
                 runner=fake_runner, require_speaker_models=True, speaker_model_dir="fixture",
             )
-            self.assertEqual(len(required["checks"]), 14)
+            self.assertEqual(len(required["checks"]), 15)
             self.assertEqual(required["checks"][1]["name"], "native_speaker_real_coreml_required")
             self.assertLess(events.index(("end", "native_speaker_local_engine")),
                             events.index(("start", "native_speaker_real_coreml_required")))

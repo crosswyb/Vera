@@ -204,7 +204,7 @@ jobs:
           trap 'rm -rf -- "$tmp_dir"' EXIT
 
           # Prewarm AudioCore dylib and shared support objects ONCE before fanning out so both
-          # darwin-python (DesktopHostEnvProbe) and all 13 native smokes reuse them without duplicate builds.
+          # darwin-python (DesktopHostEnvProbe) and all native smokes reuse them without duplicate builds.
           /bin/zsh native/scripts/_smoke_cache.sh --prewarm
 
           pid_darwin=""

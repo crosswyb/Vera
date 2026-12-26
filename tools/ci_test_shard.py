@@ -3,11 +3,11 @@
 Partitions `tests/test_*.py` cleanly into:
 - Linux cross-platform modules (all modules except `DARWIN_ONLY_MODULES`, including
   any newly added test file automatically), LPT-packed across `--shard i/N`.
-- Darwin-only modules (`DARWIN_ONLY_MODULES`, exact 10 modules requiring macOS
+- Darwin-only modules (`DARWIN_ONLY_MODULES`, modules requiring macOS
   Core Audio `afconvert`, Accelerate `vDSP`, Darwin ACLs, `hdiutil`/`codesign`,
   `DesktopHost` swiftc probe, `Application Support` path derivation, or APFS checks).
 
-Also runs the exact 13 native Swift smoke scripts from `tools/verify_meeting_workbench.py`
+Also runs the native Swift smoke scripts from `tools/verify_meeting_workbench.py`
 using a pre-warmed `native/build/smoke-cache` and bounded concurrency (`--jobs 2`, `--timeout 240`).
 """
 
@@ -38,6 +38,7 @@ DARWIN_ONLY_MODULES: tuple[str, ...] = (
     "tests.test_speaker_live_match_qa",
     "tests.test_speaker_match_qa",
     "tests.test_speaker_profiles",
+    "tests.test_speaker_qa_packaging",
     "tests.test_v4_w04_finished_memory",
     "tests.test_workbench_audio_codec",
 )
@@ -342,6 +343,7 @@ def native_smoke_specs(
         ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh", python_exe, str(repo_root)]),
         ("native_speaker_cleanup_only", ["/bin/zsh", "native/scripts/test-speaker-cleanup-only.sh", python_exe, str(repo_root)]),
         ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"]),
+        ("native_speaker_live_selection", ["/bin/zsh", "native/scripts/test-speaker-live-selection.sh"]),
         ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
         ("native_realtime_asr_enhancement", ["/bin/zsh", "native/scripts/test-realtime-asr.sh"]),
         ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
@@ -438,7 +440,10 @@ def run_native_smokes(
     runner: Callable[[str, Sequence[str], Path, int, dict[str, str]], dict[str, object]] = _default_native_exec,
 ) -> dict[str, object]:
     started = time.monotonic()
-    swiftpm_chain, independent = native_smoke_specs(repo_root, python_exe, speaker_model_dir)
+    # With the strict gate enabled the second invocation owns the actual model run.
+    swiftpm_chain, independent = native_smoke_specs(
+        repo_root, python_exe, "" if require_speaker_models else speaker_model_dir,
+    )
     if require_speaker_models:
         swiftpm_chain.append(("native_speaker_real_coreml_required", [
             "/bin/zsh", "native/scripts/test-speaker-local-engine.sh",

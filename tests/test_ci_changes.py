@@ -114,6 +114,18 @@ class CiChangesTests(unittest.TestCase):
         self.assertFalse(res["frontend"])
         self.assertFalse(res["python"])
 
+    def test_native_scripts_and_metadata_consumed_by_linux_contracts(self):
+        for path in (
+            "native/scripts/publish-release.py", "native/scripts/probe_desktop_backend.py",
+            "native/scripts/sign-distribution.py", "native/DesktopInfo.plist",
+        ):
+            with self.subTest(path=path):
+                result = ci_changes.classify_paths([path])
+                self.assertTrue(result["python"])
+                self.assertTrue(result["native"])
+                self.assertTrue(result["darwin_python"])
+                self.assertFalse(result["frontend"])
+
     def test_desktop_host_swift_also_enables_python_contract_suite(self):
         res = ci_changes.classify_paths(["native/Sources/DesktopHost/DesktopHost.swift"])
         self.assertTrue(res["native"])

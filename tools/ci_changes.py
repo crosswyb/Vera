@@ -86,10 +86,13 @@ NATIVE_COUPLED_TOOLS = frozenset({
     "tools/test_build_speaker_qa_app.py",
 })
 
-# DesktopHost.swift is read as text by tests/test_workbench_frontend_contract.py.
+# These files are read or loaded by Linux contract tests outside normal Python imports.
 NATIVE_PYTHON_CONTRACT_FILES = frozenset({
     "native/Sources/DesktopHost/DesktopHost.swift",
     "native/scripts/sign-distribution.py",
+    "native/scripts/publish-release.py",
+    "native/scripts/probe_desktop_backend.py",
+    "native/DesktopInfo.plist",
 })
 
 

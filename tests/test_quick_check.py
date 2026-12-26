@@ -104,6 +104,22 @@ class QuickCheckAstMappingTests(unittest.TestCase):
             tests_fe, _ = quick_check.resolve_affected_tests(root, ["frontend/src/App.tsx"], use_cache=True)
             self.assertEqual(tests_fe, ["tests/test_workbench_frontend_contract.py"])
 
+    def test_non_imported_release_and_build_dependencies_select_real_contracts(self):
+        for source, target in (
+            ("native/DesktopInfo.plist", "release_build"),
+            ("native/scripts/sign-distribution.py", "sign_distribution_parallel"),
+            ("native/scripts/probe_desktop_backend.py", "release_publish_perf"),
+            ("native/scripts/publish-release.py", "release_publish"),
+            ("native/scripts/publish-release.py", "release_publish_perf"),
+            ("native/scripts/package-distribution.sh", "package_distribution"),
+            ("native/scripts/build-desktop.sh", "build_fingerprint"),
+            ("tools/build_speaker_qa_app.py", "speaker_qa_packaging"),
+            ("tools/test_build_speaker_qa_app.py", "speaker_qa_packaging"),
+        ):
+            with self.subTest(source=source, target=target):
+                selected, _ = quick_check.resolve_affected_tests(quick_check.REPO_ROOT, [source])
+                self.assertIn(f"tests/test_{target}.py", selected)
+
     def test_hub_damping_and_transitive_override(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
