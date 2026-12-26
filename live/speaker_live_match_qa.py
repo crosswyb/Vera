@@ -12,6 +12,7 @@ from pydantic import Field, model_validator
 from live.contracts import Contract
 from live.speaker_attribution import (
     AttributionReference, LOCAL_CLIENTS, NativeAttributionScope, SPEAKER_SESSION, UNAVAILABLE, _get,
+    _stream_audio_end_ms,
 )
 from live.speaker_profiles import OPAQUE, PROFILE, SAMPLE, _all
 from live.store import LiveError, require
@@ -244,10 +245,8 @@ class SpeakerLiveMatchQA:
         return sorted(rows, key=lambda row:(row["profile_id"], row["sample_id"]))
 
     def _watermark(self, db, mid, scope, session):
-        key = f"{mid}:{scope.capture_epoch}:{scope.stream_id}:"
-        row = db.execute("""SELECT MAX(json_extract(data,'$.audio_end_ms')) FROM records
-            WHERE kind='wb_segment' AND id>=? AND id<?""", (key, key[:-1]+";")).fetchone()
-        through = row[0] if row and type(row[0]) is int else 0
+        observed = _stream_audio_end_ms(db, mid, scope, final_only=False)
+        through = observed if type(observed) is int else 0
         return max(through, session["through_ms"]) * FRAMES_PER_MS
 
     def _expires(self, scope, session, inventory, now):

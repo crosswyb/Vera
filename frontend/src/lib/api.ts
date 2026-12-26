@@ -16,6 +16,7 @@ export interface ApiRequestOptions {
   body?: unknown
   etag?: string
   fresh?: boolean
+  snapshotPoll?: boolean
   isCurrent?: () => boolean
   onAccessDenied?: () => void
   onServerTime?: (seconds: number) => void
@@ -159,6 +160,9 @@ export function createApiClient(config: ApiClientConfig) {
     if (method !== 'GET') {
       if (!fileForm) headers['Content-Type'] = 'application/json'
     } else {
+      if (opts.snapshotPoll && /^\/live\/v2\/meetings\/[^/]+\/snapshot$/.test(path)) {
+        headers['X-Vera-Snapshot-Poll'] = '1'
+      }
       if (noDiskCache) {
         headers['Cache-Control'] = 'no-store'
       }

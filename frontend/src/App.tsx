@@ -1390,6 +1390,7 @@ export function App() {
       try {
         const data = await api<MeetingSnapshot>(`/live/v2/meetings/${encodeURIComponent(mid)}/snapshot`, {
           isCurrent, onServerTime: syncServerClock,
+          snapshotPoll: !showSpinner && snapshotRef.current?.meeting.id === mid,
         })
         if (!isCurrent()) return
         if (data.meeting.id !== mid) throw new Error('会议不匹配')

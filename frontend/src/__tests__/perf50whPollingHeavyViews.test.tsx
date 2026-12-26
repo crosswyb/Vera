@@ -459,6 +459,7 @@ describe('50WH Round 2: Root Clock/Polling Isolation, O(Q) Clustering & Heavy-Vi
     }
 
     let snapshotPollCount = 0
+    const passivePolls: boolean[] = []
     let injectedServerDriftMs = 0
     // Spy on isNativeAvailable() which App() calls once at the top of every root render
     const appRenderSpy = vi.spyOn(nativeBridge, 'isNativeAvailable')
@@ -484,6 +485,7 @@ describe('50WH Round 2: Root Clock/Polling Isolation, O(Q) Clustering & Heavy-Vi
       }
       if (url.includes('/snapshot')) {
         snapshotPollCount += 1
+        passivePolls.push(headers['X-Vera-Snapshot-Poll'] === '1')
         // After poll 5, reuse ETag 304 unless drift is explicitly injected (forces fresh HTTP 200)
         if (headers['If-None-Match'] === '"etag-snap-1"' && snapshotPollCount >= 5 && injectedServerDriftMs === 0) {
           return new Response(null, { status: 304, headers: { ETag: '"etag-snap-1"' } })
@@ -543,6 +545,8 @@ describe('50WH Round 2: Root Clock/Polling Isolation, O(Q) Clustering & Heavy-Vi
     expect(durationAfter10s).not.toBe(durationBefore10s)
     expect(durationAfter10s).not.toBe(initialDurationText)
     expect(snapshotPollCount).toBeGreaterThan(pollsBeforeWindow + 10)
+    expect(passivePolls[0]).toBe(false)
+    expect(passivePolls.slice(pollsBeforeWindow).every(Boolean)).toBe(true)
     expect(appRenderSpy.mock.calls.length).toBe(rendersAfterSettle)
 
     // Large server clock jump (>500ms, e.g. +5000ms after sleep wake) DOES resync serverOffsetMs!

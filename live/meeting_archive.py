@@ -1142,6 +1142,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                 if job := m.get("audio_import"):
                     job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                 m.pop("transcript_archive_pending", None)
+                m.pop("transcript_archive_reading_refresh", None)
                 self._save(db, m)
             if m["state"] == "ended":
                 if trigger_claim_audit and hasattr(self, "_maybe_queue_auto_claim_audit"):
@@ -1508,23 +1509,28 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         if saved:
             if meeting.pop("transcript_archive_pending", None) and (job := meeting.get("audio_import")):
                 job.update(transcript_path=original["path"], transcript_state=original["state"])
+            meeting.pop("transcript_archive_reading_refresh", None)
             self._event(db, meeting, "transcript.local_archive_saved", {})
         else:
             meeting["transcript_reading"].update(state="save_failed", failure="original")
         self._save(db, meeting)
         return saved
 
+    def _refresh_original_in(self, db, meeting):
+        if not self._reading_folder_ready(db, meeting):
+            meeting["transcript_reading"].update(state="save_failed", failure="original")
+            self._save(db, meeting)
+            return None
+        return self._save_original_for_reading_only(db, meeting)
+
     def _refresh_original_for_reading(self, mid):
         with self.store.transaction() as db:
             meeting = self._read_reading_meeting(db, mid)
             if not meeting:
                 return None
-            if not self._reading_folder_ready(db, meeting):
-                meeting["transcript_reading"].update(state="save_failed", failure="original")
-                self._save(db, meeting)
-                return meeting
-            saved = self._save_original_for_reading_only(db, meeting)
-        self._publish_original_reading_refresh(mid, original_saved=saved)
+            saved = self._refresh_original_in(db, meeting)
+        if saved is not None:
+            self._publish_original_reading_refresh(mid, original_saved=saved)
         return meeting
 
     def _publish_original_reading_refresh(self, mid, *, original_saved):
@@ -1580,6 +1586,7 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
                         job.update(transcript_path=transcript["path"], transcript_state=transcript["state"])
                     if transcript.get("state") == "saved":
                         m.pop("transcript_archive_pending", None)
+                        m.pop("transcript_archive_reading_refresh", None)
             self._save(db, m)
         if pending_minutes:
             if wake_recordings:
@@ -1612,86 +1619,126 @@ class MeetingArchive(RecordingArchive, TranscriptReadingArchive):
         self._notify_work()
         return merged
 
+    def _flush_pending_transcript_archive(self, mid, *, force_reading=False):
+        """Recheck the enqueue decision under the same lock as the import write."""
+        with self.store.transaction() as db:
+            meeting = self._read_reading_meeting(db, mid)
+            if not meeting:
+                return False
+            reading = meeting["transcript_reading"]
+            if not force_reading and (reading["state"] != "pending" or time.time() <= reading["not_before"]):
+                return False  # A newer edit restarted the debounce window.
+            deferred = self._deferred_transcript_archive(meeting)
+            imported = meeting.get("input_kind") == "audio_file"
+            if not deferred and not (force_reading and self._pending_import_reading(meeting)):
+                return False
+            if imported:
+                if force_reading:
+                    reading["not_before"] = 0.0
+                if deferred:
+                    saved = self._refresh_original_in(db, meeting)
+                    if saved is None:
+                        return False
+                else:
+                    # End or recovery may already have saved the original.
+                    self._save(db, meeting)
+        if not imported:
+            self.archive_meeting(mid)  # The live HTML tail fence stays in force.
+        elif deferred:
+            self._publish_original_reading_refresh(mid, original_saved=saved)
+            return saved
+        else:
+            self.publish_transcript_reading(mid)
+        return True
+
     def meeting_file(self, principal, mid, kind):
         require(kind in {"transcript", "summary"}, "未知会议文件", 404)
-        with self.store.read_transaction(fenced=(kind == "summary")) as db:
-            m = self._meeting(db, principal, mid)
-            require(m["state"] != "expired", "会议文件已清理", 409)
-            record = m.get("base_files", {}).get(kind)
-            if kind == "summary" and getattr(self.store,"_minutes_restore_fence",None):
-                from live.minutes_service import head, make_projection, render
-                if head(db, m):
-                    owner = self.store._acl(db, principal, m["project_id"])["role"] == "owner"
-                    projection = make_projection(self, db, m, principal["id"], allow_edits=owner, include_local_speakers=False)
-                    require(projection["complete"] or projection.get("basis_stale"), "新版纪要依据已变化，请重新核对", 409)
-                    current = m.get("base_files", {}).get("minutes_v2") or {}
-                    return {"content": render(projection), "state": current.get("state", "unavailable") if owner else "model_only",
-                            "basis_stale": bool(projection.get("basis_stale")),
-                            "filename": Path(current.get("path", "03-会议纪要-阅读版.md")).name}
-            require(record is not None, "结束会议后自动生成会议文件", 404)
-            require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
-            member = self.store._acl(db, principal, m["project_id"])
-            if kind == "summary":
-                self._hydrate_meeting_summary(db, m)
-                summary = m.get("summary", {})
-                if summary.get("has_result") and not summary.get("result"):
-                    raise LiveError("无法确认完整纪要，请核对已保存文件", 409)
-                pending = rev_export.read_receipt(db, mid)
-                if pending:
-                    require(m["state"] == "ended", "会议正在清理，暂不可读取待导出修订", 409)
-                if pending and member["role"] != "owner":
-                    model = render_summary(m, [], summary["result"],
-                                           overview_needs_review=summary.get("overview_needs_review", False),
-                                           presentation=summary.get("presentation"))
-                    return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + model,
-                            "filename": Path(record["path"]).name, "state": "model_only"}
-                if pending:
-                    saved = self._visible_summary(db, m)
-                    require(digest(saved) == pending["hash"], "无法确认已保存的纪要修订", 409)
-                    return {"content": saved, "saved_content": saved, "filename": Path(record["path"]).name, "state": "unavailable"}
-            path = self.writer_for(m).path(record["path"])
-            try:
-                content = path.read_text(encoding="utf-8")
-            except (OSError, UnicodeError):
-                if kind != "summary" or not summary.get("result") or member["role"] != "owner":
-                    raise LiveError("文件未成功保存，请检查目录权限后重试", 409) from None
-                content = None
-            filename = path.name
-            if kind == "summary" and summary.get("result"):
-                if member["role"] != "owner":
-                    # Never expose the owner's corrections (including old or
-                    # externally edited files) through the document preview.
-                    content = render_summary(m, [], summary["result"],
-                                             overview_needs_review=summary.get("overview_needs_review", False),
-                                             presentation=summary.get("presentation"))
-                    return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + content,
-                            "filename": filename, "state": "model_only"}
-                if content is None or digest(content) != record.get("hash"):
-                    saved = self._visible_summary(db, m)
-                    expected = summary.get("visible_hash") or record.get("hash")
-                    require(digest(saved) == expected, "无法确认完整纪要，已保留原文件，请手动核对", 409)
-                    return {"content": content if content is not None else saved, "saved_content": saved,
-                            "filename": filename, "path": str(path),
-                            "state": "external_edit" if content is not None else "unavailable"}
-                if summary.get("visible_hash") == record.get("hash"):
-                    return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}
-            # Older generated minutes recorded a segment count in the header, or
-            # persisted before summary revisions were rendered into the markdown.
-            # Render from the saved result only when the file still matches the archive.
-            if kind == "summary" and record.get("hash") == digest(content):
-                legacy_header = "\n- 转录片段：" in content
-                revisions = {row["anchor"]: row["text"] for row in self._summary_revisions(db, mid)
-                             if row.get("text") and not row.get("withdrawn")} if member["role"] == "owner" else {}
-                if legacy_header or revisions:
+        # Never hold a read transaction across a write. A second note can arrive
+        # while the first revision's index and reading are being published.
+        for attempt in range(3):
+            if attempt:
+                self._flush_pending_transcript_archive(mid, force_reading=True)
+            with self.store.read_transaction(fenced=(kind == "summary")) as db:
+                m = self._meeting(db, principal, mid)
+                require(m["state"] != "expired", "会议文件已清理", 409)
+                if kind == "transcript" and self._deferred_transcript_archive(m):
+                    require(attempt < 2, "会议文件正在按最新转写更新", 409)
+                    continue
+                record = m.get("base_files", {}).get(kind)
+                if kind == "summary" and getattr(self.store,"_minutes_restore_fence",None):
+                    from live.minutes_service import head, make_projection, render
+                    if head(db, m):
+                        owner = self.store._acl(db, principal, m["project_id"])["role"] == "owner"
+                        projection = make_projection(self, db, m, principal["id"], allow_edits=owner, include_local_speakers=False)
+                        require(projection["complete"] or projection.get("basis_stale"), "新版纪要依据已变化，请重新核对", 409)
+                        current = m.get("base_files", {}).get("minutes_v2") or {}
+                        return {"content": render(projection), "state": current.get("state", "unavailable") if owner else "model_only",
+                                "basis_stale": bool(projection.get("basis_stale")),
+                                "filename": Path(current.get("path", "03-会议纪要-阅读版.md")).name}
+                require(record is not None, "结束会议后自动生成会议文件", 404)
+                require(record.get("state") != "stale", "会议文件正在按最新转写更新", 409)
+                member = self.store._acl(db, principal, m["project_id"])
+                if kind == "summary":
                     self._hydrate_meeting_summary(db, m)
                     summary = m.get("summary", {})
-                    result = summary.get("result")
-                    if result is not None or (legacy_header and "\n## 讨论摘录\n" in content):
-                        segments = final_segments(self, db, m) if result is None else []
-                        content = render_summary(m, segments, result, summary.get("state", "local_only"),
+                    if summary.get("has_result") and not summary.get("result"):
+                        raise LiveError("无法确认完整纪要，请核对已保存文件", 409)
+                    pending = rev_export.read_receipt(db, mid)
+                    if pending:
+                        require(m["state"] == "ended", "会议正在清理，暂不可读取待导出修订", 409)
+                    if pending and member["role"] != "owner":
+                        model = render_summary(m, [], summary["result"],
+                                               overview_needs_review=summary.get("overview_needs_review", False),
+                                               presentation=summary.get("presentation"))
+                        return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + model,
+                                "filename": Path(record["path"]).name, "state": "model_only"}
+                    if pending:
+                        saved = self._visible_summary(db, m)
+                        require(digest(saved) == pending["hash"], "无法确认已保存的纪要修订", 409)
+                        return {"content": saved, "saved_content": saved, "filename": Path(record["path"]).name, "state": "unavailable"}
+                path = self.writer_for(m).path(record["path"])
+                try:
+                    content = path.read_text(encoding="utf-8")
+                except (OSError, UnicodeError):
+                    if kind != "summary" or not summary.get("result") or member["role"] != "owner":
+                        raise LiveError("文件未成功保存，请检查目录权限后重试", 409) from None
+                    content = None
+                filename = path.name
+                if kind == "summary" and summary.get("result"):
+                    if member["role"] != "owner":
+                        # Never expose the owner's corrections (including old or
+                        # externally edited files) through the document preview.
+                        content = render_summary(m, [], summary["result"],
                                                  overview_needs_review=summary.get("overview_needs_review", False),
-                                                 presentation=summary.get("presentation"),
-                                                 revisions=revisions)
-                        if legacy_header:
-                            filename = filename.replace("03-会议纪要-本机摘录", "03-会议纪要-状态", 1)
-            return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}
+                                                 presentation=summary.get("presentation"))
+                        return {"content": "> 仅显示模型原稿，不含主持人修订。\n\n" + content,
+                                "filename": filename, "state": "model_only"}
+                    if content is None or digest(content) != record.get("hash"):
+                        saved = self._visible_summary(db, m)
+                        expected = summary.get("visible_hash") or record.get("hash")
+                        require(digest(saved) == expected, "无法确认完整纪要，已保留原文件，请手动核对", 409)
+                        return {"content": content if content is not None else saved, "saved_content": saved,
+                                "filename": filename, "path": str(path),
+                                "state": "external_edit" if content is not None else "unavailable"}
+                    if summary.get("visible_hash") == record.get("hash"):
+                        return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}
+                # Older generated minutes recorded a segment count in the header, or
+                # persisted before summary revisions were rendered into the markdown.
+                # Render from the saved result only when the file still matches the archive.
+                if kind == "summary" and record.get("hash") == digest(content):
+                    legacy_header = "\n- 转录片段：" in content
+                    revisions = {row["anchor"]: row["text"] for row in self._summary_revisions(db, mid)
+                                 if row.get("text") and not row.get("withdrawn")} if member["role"] == "owner" else {}
+                    if legacy_header or revisions:
+                        self._hydrate_meeting_summary(db, m)
+                        summary = m.get("summary", {})
+                        result = summary.get("result")
+                        if result is not None or (legacy_header and "\n## 讨论摘录\n" in content):
+                            segments = final_segments(self, db, m) if result is None else []
+                            content = render_summary(m, segments, result, summary.get("state", "local_only"),
+                                                     overview_needs_review=summary.get("overview_needs_review", False),
+                                                     presentation=summary.get("presentation"),
+                                                     revisions=revisions)
+                            if legacy_header:
+                                filename = filename.replace("03-会议纪要-本机摘录", "03-会议纪要-状态", 1)
+                return {"content": content, "filename": filename, "path": str(path), "state": record["state"]}

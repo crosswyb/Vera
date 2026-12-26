@@ -43,7 +43,8 @@ from live.feishu_sync import project_home_confirmation, project_meeting_pending
 from live.detection_recovery import DetectionRecovery
 from live.speech_settings import LOCAL_SPEECH_PROVIDERS
 from live.speech_workbench import CAPTURE_SAVED, SpeechWorkbench
-from live.transcript_reading_archive import (LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
+from live.transcript_reading_archive import (IMPORT_ARCHIVE_DEBOUNCE_SECONDS,
+    LIVE_RECORDING_TAIL_SECONDS, LIVE_TRANSCRIPT_TAIL_SECONDS,
     enroll_reading, invalidate_reading, public_reading)
 from live.store import (
     LiveError,
@@ -534,6 +535,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         row = dict(meeting)
         row.pop("transcript_reading", None)
         row.pop("audio_archive_pending", None)
+        row.pop("transcript_archive_reading_refresh", None)
         if any("verified_track_archive" in track or "legacy_verified_identity" in track for track in row.get("recordings", ())):
             row["recordings"] = [{k: v for k, v in track.items()
                                   if k not in {"verified_track_archive", "legacy_verified_identity"}}
@@ -1225,153 +1227,165 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     "segment_total": segment_total, "question_total": question_total,
                     "segment_offset": segment_offset, "question_offset": question_offset}
 
-    def snapshot(self, principal, mid, *, include_document_content=True):
-        with self.store.read_transaction() as db:
-            raw_meeting = self._meeting(db, principal, mid)
-            actor = self.store._acl(db, principal, raw_meeting["project_id"])
-            raw_meeting_for_feishu = dict(raw_meeting) if actor["role"] == "owner" else None
-            m = self._hydrate_meeting_summary(db, raw_meeting)
-            with self._ephemeral_lock:
-                lvl = self._ephemeral_levels.get(mid)
-            if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
-                m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
-            tail_meta = db.execute(
-                """SELECT id, event_seq FROM wb_segment_meta
-                   WHERE meeting_id=? AND type!='transcript.retracted'
-                   ORDER BY event_seq DESC, id DESC LIMIT ?""",
-                (mid, TRANSCRIPT_PAGE_SIZE),
-            ).fetchall()
-            if tail_meta:
-                tail_ids = [r[0] for r in reversed(tail_meta)]
-                placeholders = ",".join("?" for _ in tail_ids)
-                by_id = {
-                    row[0]: json.loads(row[1])
-                    for row in db.execute(
-                        f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
-                        tail_ids,
+    def snapshot(self, principal, mid, *, include_document_content=True, flush_archive=True):
+        # Never publish while holding the reader used to authorize the request.
+        # Passive UI refreshes must not turn bursts of notes into N file writes.
+        for attempt in range(2):
+            with self.store.read_transaction() as db:
+                raw = self._meeting(db, principal, mid)
+                actor = self.store._acl(db, principal, raw["project_id"])
+                flush = (
+                    flush_archive and not attempt and actor["role"] == "owner"
+                    and self._pending_import_reading(raw)
+                )
+                if not flush:
+                    return self._snapshot_in(db, principal, mid, raw, actor, include_document_content)
+            self._flush_pending_transcript_archive(mid, force_reading=True)
+
+    def _snapshot_in(self, db, principal, mid, raw_meeting, actor, include_document_content):
+        raw_meeting_for_feishu = dict(raw_meeting) if actor["role"] == "owner" else None
+        m = self._hydrate_meeting_summary(db, raw_meeting)
+        with self._ephemeral_lock:
+            lvl = self._ephemeral_levels.get(mid)
+        if lvl and self._capture_accepts_level(m) and lvl[0] >= m["capture"].get("updated_at", 0):
+            m["capture"] = {**m["capture"], "updated_at": lvl[0], "level": lvl[1]}
+        tail_meta = db.execute(
+            """SELECT id, event_seq FROM wb_segment_meta
+               WHERE meeting_id=? AND type!='transcript.retracted'
+               ORDER BY event_seq DESC, id DESC LIMIT ?""",
+            (mid, TRANSCRIPT_PAGE_SIZE),
+        ).fetchall()
+        if tail_meta:
+            tail_ids = [r[0] for r in reversed(tail_meta)]
+            placeholders = ",".join("?" for _ in tail_ids)
+            by_id = {
+                row[0]: json.loads(row[1])
+                for row in db.execute(
+                    f"SELECT id, data FROM records WHERE kind='wb_segment' AND id IN ({placeholders})",
+                    tail_ids,
+                )
+            }
+            segments = [self._public_utterance(by_id[sid]) for sid in tail_ids if sid in by_id]
+        else:
+            tail_ids, segments = [], []
+        cursor_seq = m["coordinator_cursor"]
+        if len(tail_meta) == TRANSCRIPT_PAGE_SIZE:
+            first_id, first_seq = tail_meta[-1][0], tail_meta[-1][1]
+            agg = db.execute(
+                """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND (event_seq<? OR (event_seq=? AND id<?)) THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
+                   FROM wb_segment_meta WHERE meeting_id=?""",
+                (first_seq, first_seq, first_id, cursor_seq, cursor_seq, mid),
+            ).fetchone()
+        else:
+            agg = db.execute(
+                """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
+                          0,
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
+                          SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
+                   FROM wb_segment_meta WHERE meeting_id=?""",
+                (cursor_seq, cursor_seq, mid),
+            ).fetchone()
+        visible_count = int(agg[0] or 0)
+        has_earlier = bool(agg[1] and segments)
+        final_total = int(agg[2] or 0)
+        processed = int(agg[3] or 0)
+        pending_chars = int(agg[4] or 0)
+        questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
+        raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
+                                    if actor["role"] == "owner" else None)
+        bm_memo = None
+        bm_config = None
+        for question in questions:
+            self._apply_ephemeral_question(question, consume=False)
+            if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
+                res = question["result"]
+                if any("text" in s for s in res["sources"]):
+                    question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
+            if question.get("memory_used"):
+                selection = question["memory_used"]
+                if actor["role"] == "owner":
+                    if bm_memo is None:
+                        bm_memo = self.business_memory._new_memo()
+                        bm_config = self.business_memory._config(db, m["project_id"])
+                    question["memory_used"] = self.business_memory.public_entries(
+                        db, m["project_id"], selection, config=bm_config, memo=bm_memo
                     )
-                }
-                segments = [self._public_utterance(by_id[sid]) for sid in tail_ids if sid in by_id]
-            else:
-                tail_ids, segments = [], []
-            cursor_seq = m["coordinator_cursor"]
-            if len(tail_meta) == TRANSCRIPT_PAGE_SIZE:
-                first_id, first_seq = tail_meta[-1][0], tail_meta[-1][1]
-                agg = db.execute(
-                    """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND (event_seq<? OR (event_seq=? AND id<?)) THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
-                       FROM wb_segment_meta WHERE meeting_id=?""",
-                    (first_seq, first_seq, first_id, cursor_seq, cursor_seq, mid),
-                ).fetchone()
-            else:
-                agg = db.execute(
-                    """SELECT SUM(CASE WHEN type!='transcript.retracted' THEN 1 ELSE 0 END),
-                              0,
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq<=? THEN 1 ELSE 0 END),
-                              SUM(CASE WHEN type='transcript.final' AND transcript_disputed=0 AND event_seq>? THEN text_len ELSE 0 END)
-                       FROM wb_segment_meta WHERE meeting_id=?""",
-                    (cursor_seq, cursor_seq, mid),
-                ).fetchone()
-            visible_count = int(agg[0] or 0)
-            has_earlier = bool(agg[1] and segments)
-            final_total = int(agg[2] or 0)
-            processed = int(agg[3] or 0)
-            pending_chars = int(agg[4] or 0)
-            questions = sorted(self._items(db, "wb_question", mid), key=lambda q: q["created_at"])
-            raw_questions_for_feishu = ({q["id"]: dict(q) for q in questions}
-                                        if actor["role"] == "owner" else None)
-            bm_memo = None
-            bm_config = None
-            for question in questions:
-                self._apply_ephemeral_question(question, consume=False)
-                if not include_document_content and isinstance(question.get("result"), dict) and question["result"].get("sources"):
-                    res = question["result"]
-                    if any("text" in s for s in res["sources"]):
-                        question["result"] = {**res, "sources": [{k: v for k, v in s.items() if k != "text"} for s in res["sources"]]}
-                if question.get("memory_used"):
-                    selection = question["memory_used"]
-                    if actor["role"] == "owner":
-                        if bm_memo is None:
-                            bm_memo = self.business_memory._new_memo()
-                            bm_config = self.business_memory._config(db, m["project_id"])
-                        question["memory_used"] = self.business_memory.public_entries(
-                            db, m["project_id"], selection, config=bm_config, memo=bm_memo
-                        )
-                    else:
-                        question["memory_used"] = []
-                if actor["role"] != "owner":
-                    question.pop("summary_term_correction", None)
-            self._snapshot_failure_diagnostics(db, mid, questions)
-            if include_document_content:
-                docs = self._items(db, "wb_document", mid)
-            else:
-                docs = [
-                    {"id": r[0], "meeting_id": r[1], "question_id": r[2], "question_version": r[3],
-                     "state": r[4], "basis_stale": bool(r[5]), "path": r[6], "hash": r[7], "created_at": r[8]}
-                    for r in db.execute(
-                        "SELECT id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at FROM wb_document_meta WHERE meeting_id=?",
-                        (mid,),
-                    )
-                ]
-            activity = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40", (mid,))][::-1]
+                else:
+                    question["memory_used"] = []
             if actor["role"] != "owner":
-                activity = [ev for ev in activity if not str(ev.get("type", "")).startswith("claim_audit.")]
-            counts = dict(Counter(q["state"] for q in questions))
-            counts["documents"] = sum(d["state"] == "saved" for d in docs)
-            recovery = self.detection_task_snapshot(db, m, questions=questions)
-            dismissed = sum(t['state'] == 'dismissed' for t in self._detection_tasks(db, mid))
-            retracted_rows = db.execute(
-                "SELECT id FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.retracted'",
-                (mid,),
-            ).fetchall()
-            retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
-            permissions = m.get("permissions") or {}
-            if (m["data_scope"] == "real" and permissions.get("search")
-                    and not self.meeting_search_allowed(db, m)):
-                m["permissions"] = permissions = {**permissions, "search": False, "auto_search": False,
-                                                  "search_recipient_changed": True}
-            if (m["data_scope"] == "real" and permissions.get("model")
-                    and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
-                m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
-            m = self._redact_meeting_for_role(m, actor["role"])
-            payload = {"server_time": time.time(), "meeting": m, "segments": segments,
-                       "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
-                                           "revision_epoch": m.get('transcript_revision_epoch', 0),
-                                           "changes": m.get('transcript_revision_changes', []),
-                                           "retracted_ids": retracted_ids},
-                       "segment_count": visible_count,
-                       "questions": questions, "documents": docs,
-                       "detection_tasks": recovery,
-                       "automation_progress": {"processed": processed, "pending": final_total - processed,
-                                               "pending_characters": pending_chars,
-                                               "strategy": "import" if m.get("input_kind") == "audio_file" else "live",
-                                               "recovering": sum(t['state'] in {'pending', 'running'} for t in recovery),
-                                               "needs_review": sum(t['state'] == 'needs_review' for t in recovery),
-                                               "dismissed": dismissed,
-                                               "complete": processed == final_total and not recovery and not dismissed,
-                                               "held_questions": sum(self._automation_held(m, q) for q in questions)},
-                       "activity": activity, "speech_gaps": self._speech_gaps(db, m),
-                       "counts": counts, "capabilities": self._public_capabilities(actor),
-                       "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
-            if actor["role"] == "owner":
-                try:
-                    feishu_pending = project_meeting_pending(
-                        db, raw_meeting_for_feishu, raw_questions_for_feishu,
-                        sync=getattr(self, "feishu_sync", None),
-                    )
-                    feishu_status = "ok"
-                except Exception:
-                    feishu_pending = {}
-                    feishu_status = "unknown"
-                    with self._ephemeral_lock:
-                        self._bump_ephemeral(mid)
-                payload["feishu_pending_status"] = feishu_status
-                payload["feishu_pending_by_question"] = feishu_pending
-            return payload
+                question.pop("summary_term_correction", None)
+        self._snapshot_failure_diagnostics(db, mid, questions)
+        if include_document_content:
+            docs = self._items(db, "wb_document", mid)
+        else:
+            docs = [
+                {"id": r[0], "meeting_id": r[1], "question_id": r[2], "question_version": r[3],
+                 "state": r[4], "basis_stale": bool(r[5]), "path": r[6], "hash": r[7], "created_at": r[8]}
+                for r in db.execute(
+                    "SELECT id, meeting_id, question_id, question_version, state, basis_stale, path, hash, created_at FROM wb_document_meta WHERE meeting_id=?",
+                    (mid,),
+                )
+            ]
+        activity = [json.loads(r[0]) for r in db.execute("SELECT data FROM events WHERE meeting=? AND json_extract(data,'$.type') NOT IN ('transcript.interim','audio.level') ORDER BY seq DESC LIMIT 40", (mid,))][::-1]
+        if actor["role"] != "owner":
+            activity = [ev for ev in activity if not str(ev.get("type", "")).startswith("claim_audit.")]
+        counts = dict(Counter(q["state"] for q in questions))
+        counts["documents"] = sum(d["state"] == "saved" for d in docs)
+        recovery = self.detection_task_snapshot(db, m, questions=questions)
+        dismissed = sum(t['state'] == 'dismissed' for t in self._detection_tasks(db, mid))
+        retracted_rows = db.execute(
+            "SELECT id FROM wb_segment_meta WHERE meeting_id=? AND type='transcript.retracted'",
+            (mid,),
+        ).fetchall()
+        retracted_ids = [r[0].split(":", 1)[1] if ":" in r[0] else r[0] for r in retracted_rows]
+        permissions = m.get("permissions") or {}
+        if (m["data_scope"] == "real" and permissions.get("search")
+                and not self.meeting_search_allowed(db, m)):
+            m["permissions"] = permissions = {**permissions, "search": False, "auto_search": False,
+                                              "search_recipient_changed": True}
+        if (m["data_scope"] == "real" and permissions.get("model")
+                and self.capabilities.get("model_enabled") and not self.meeting_model_allowed(db, m)):
+            m["permissions"] = {**permissions, "model": False, "model_recipient_changed": True}
+        m = self._redact_meeting_for_role(m, actor["role"])
+        payload = {"server_time": time.time(), "meeting": m, "segments": segments,
+                   "transcript_page": {"has_more": has_earlier, "next_before": segments[0]['event_seq'] if has_earlier else None,
+                                       "revision_epoch": m.get('transcript_revision_epoch', 0),
+                                       "changes": m.get('transcript_revision_changes', []),
+                                       "retracted_ids": retracted_ids},
+                   "segment_count": visible_count,
+                   "questions": questions, "documents": docs,
+                   "detection_tasks": recovery,
+                   "automation_progress": {"processed": processed, "pending": final_total - processed,
+                                           "pending_characters": pending_chars,
+                                           "strategy": "import" if m.get("input_kind") == "audio_file" else "live",
+                                           "recovering": sum(t['state'] in {'pending', 'running'} for t in recovery),
+                                           "needs_review": sum(t['state'] == 'needs_review' for t in recovery),
+                                           "dismissed": dismissed,
+                                           "complete": processed == final_total and not recovery and not dismissed,
+                                           "held_questions": sum(self._automation_held(m, q) for q in questions)},
+                   "activity": activity, "speech_gaps": self._speech_gaps(db, m),
+                   "counts": counts, "capabilities": self._public_capabilities(actor),
+                   "output_directory": str(Path(m["output_root"]) / m["directory"]) if m["directory"] else "已按期限清理"}
+        if actor["role"] == "owner":
+            try:
+                feishu_pending = project_meeting_pending(
+                    db, raw_meeting_for_feishu, raw_questions_for_feishu,
+                    sync=getattr(self, "feishu_sync", None),
+                )
+                feishu_status = "ok"
+            except Exception:
+                feishu_pending = {}
+                feishu_status = "unknown"
+                with self._ephemeral_lock:
+                    self._bump_ephemeral(mid)
+            payload["feishu_pending_status"] = feishu_status
+            payload["feishu_pending_by_question"] = feishu_pending
+        return payload
 
     @staticmethod
     def _public_utterance(segment):
@@ -2190,6 +2204,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 self._set_ephemeral_level(mid, time.time(), lvl)
                 return {"type": value.type, "accepted": True}
         refresh_index = False
+        interim_ack = None
         with self._interim_aware_transaction() as db:
             m = self._meeting(db, principal, mid, True)
             if not manual:
@@ -2372,17 +2387,23 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
                 self.store._put(db, "wb_segment", key, segment)
                 if (previous_segment and previous_segment.get("type") == "transcript.final"
-                        and (value.type == "transcript.retracted" or (value.type == "transcript.final" and not same_audio))
+                        and (value.type != "transcript.final" or not same_audio)
                         and (speakers := getattr(self, "speaker_local", None))):
-                    speakers.reconcile_changed_audio_in(db, m)
+                    speakers.reconcile_changed_audio_in(db, m, segment_id=sid, segment=segment)
                 if value.type == "transcript.interim" and not manual:
-                    self._interim_write_local.active = True
-                    return {"id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
-                            "meeting_id": mid, "source_event_id": source, "type": value.type,
-                            "actor_ref": principal["id"], "received_at": now, "payload": data,
-                            **_transcript_meta(segment, needs_cls=False)}
+                    interim_ack = {
+                        "id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
+                        "meeting_id": mid, "source_event_id": source, "type": value.type,
+                        "actor_ref": principal["id"], "received_at": now, "payload": data,
+                        **_transcript_meta(segment, needs_cls=False),
+                    }
+                    if not previous_segment or previous_segment.get("type") == "transcript.interim":
+                        self._interim_write_local.active = True
+                        return interim_ack
+                    # A higher revision can reopen a finalized segment. It must
+                    # invalidate its prior evidence without persisting interim events.
                 was_final_retraction = (
-                    value.type == "transcript.retracted"
+                    value.type in {"transcript.retracted", "transcript.interim"}
                     and previous_segment is not None
                     and previous_segment.get("type") == "transcript.final"
                 )
@@ -2459,9 +2480,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                         if recording["epoch"] == value.capture_epoch and recording["state"] == "recording":
                             path = self.writer_for(m).path(recording["path"])
                             recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
-            event = self.store._append(db, m, source, value.type, principal["id"], data,
-                                             is_transcript and value.type != "transcript.interim")
-            if is_transcript:
+            event = interim_ack or self.store._append(
+                db, m, source, value.type, principal["id"], data,
+                is_transcript and value.type != "transcript.interim",
+            )
+            if is_transcript and interim_ack is None:
                 s_ms = segment.get("audio_start_ms")
                 e_ms = segment.get("audio_end_ms")
                 needs_cls = bool(
@@ -2484,6 +2507,11 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             if (value.type == "transcript.final" and
                     (previous_segment is None or previous_segment["type"] == "transcript.interim")):
                 invalidate_reading(m)
+                if m["state"] == "ended":
+                    # The tail can turn a provisional utterance into new evidence.
+                    # File coalescing must not delay invalidating delivered results.
+                    self._invalidate_summary(db, m)
+                    self._invalidate_claim_audit(db, m)
             if value.type == "audio.recording" and m["state"] == "ended":
                 invalidate_reading(m, source_changed=False)
             self._save(db, m)
@@ -2521,17 +2549,39 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
                     refresh_index = bool(staled) or value.type != "transcript.retracted"
                 self._save(db, m)
+            reading_import = bool(
+                m.get("transcript_reading")
+                and m.get("input_kind") == "audio_file"
+                and m.get("audio_import", {}).get("state") == "completed"
+            )
+            defer_transcript_archive = bool(
+                is_transcript
+                and value.type != "transcript.interim"
+                and (m["state"] == "ended" or reading_import)
+                and m.get("transcript_reading")
+            )
+            if defer_transcript_archive:
+                m["transcript_archive_pending"] = True
+                is_active_import_refresh = bool(reading_import and m["state"] == "active")
+                m["transcript_archive_reading_refresh"] = is_active_import_refresh
+                if transcript := m.get("base_files", {}).get("transcript"):
+                    transcript["state"] = "stale"
+                if m.get("audio_import", {}).get("transcript_path"):
+                    m["audio_import"]["transcript_state"] = "stale"
+                if m["transcript_reading"].get("state") != "pending":
+                    invalidate_reading(m)
+                if is_active_import_refresh:
+                    m["transcript_reading"]["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
+                self._save(db, m)
         if refresh_index or value.type == "audio.recording":
             self.publish_index(mid)
-        reading_import = (m.get("transcript_reading") and m.get("input_kind") == "audio_file"
-                          and m.get("audio_import", {}).get("state") == "completed")
-        if is_transcript and value.type != "transcript.interim" and (m["state"] == "ended" or reading_import):
-            # For an already-completed import still open for notes, normal
-            # source publication updates the raw archive before any new HTML.
-            self.archive_meeting(mid, reading_refresh=bool(reading_import and m["state"] == "active"))
+        if defer_transcript_archive:
+            pass  # Debounced: coalesced by publish_due_transcript_readings() or flushed on-demand on read.
+        elif is_transcript and value.type != "transcript.interim" and m["state"] == "ended":
+            self.archive_meeting(mid)
         elif value.type == "audio.status" and value.state == "stopped":
             self.archive_meeting(mid)
-        if is_transcript and value.type != "transcript.interim":
+        if is_transcript and (value.type != "transcript.interim" or interim_ack is not None):
             self._notify_work()
         elif (value.type == "audio.status" and value.state == "stopped") or (value.type == "audio.recording" and m["state"] == "ended"):
             self._notify_work()
@@ -3975,7 +4025,10 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                     if publish and reading:
                         self._recover_reading_stages(db, m)
                     if m.get("transcript_archive_pending"):
-                        interrupted.append(m["id"])
+                        if m.get("transcript_archive_reading_refresh"):
+                            reading_interrupted_mids.add(m["id"])
+                        else:
+                            interrupted.append(m["id"])
                     elif reading.get("state") == "pending" and reading.get("needs_original_pass"):
                         reading_interrupted_mids.add(m["id"])
                 cap = m.get("capture")

@@ -250,16 +250,46 @@ class SpeakerConfirmedEvidence:
     def named_subject(self, db, actor, meeting, current, raw):
         """File manifest only: user rendering must never contain these IDs."""
         link = _get(db, LINK, meeting["id"] + ":" + current["segment_id"])
-        if (not self._owned(link, actor, meeting["project_id"]) or not link.get("active")
+        return self._named_subject_for_link(db, actor, meeting["project_id"], current, raw, link, {})
+
+    def _named_subject_for_link(self, db, actor, project, current, raw, link, person_cache):
+        if (not self._owned(link, actor, project) or not link.get("active")
                 or link["revision"] != current["revision"]
                 or link["attribution_version"] != current["attribution_version"]
                 or link["authorization_version"] != current["authorization_version"]
                 or link["source_signature"] != _quote_signature(raw)):
             return None
-        person = self._person(db, actor, meeting["project_id"], link["person_id"])
-        if person:
-            return (link["person_id"], person["version"], link["version"])
-        return None
+        pid = link["person_id"]
+        if pid not in person_cache:
+            person_cache[pid] = self._person(db, actor, project, pid)
+        person = person_cache[pid]
+        return (pid, person["version"], link["version"]) if person else None
+
+    def named_subjects_batch(self, db, actor, meeting, confirmed_rows):
+        """Batch equivalent of named_subject() for SpeakerNamedReading._snapshot()."""
+        if not confirmed_rows:
+            return {}
+        mid = meeting["id"]
+        project = meeting["project_id"]
+        lower, upper = _meeting_range(mid)
+        links = {
+            lid: json.loads(lraw)
+            for lid, lraw in db.execute(
+                "SELECT id,data FROM records WHERE kind=? AND id>=? AND id<?",
+                (LINK, lower, upper),
+            )
+        }
+        if not links:
+            return {}
+        person_cache = {}
+        out = {}
+        for current, raw in confirmed_rows:
+            sid = current["segment_id"]
+            link = links.get(mid + ":" + sid)
+            subject = self._named_subject_for_link(db, actor, project, current, raw, link, person_cache)
+            if subject:
+                out[sid] = subject
+        return out
 
     def history(self, actor, mid, change):
         with self.wb.store.transaction() as db:

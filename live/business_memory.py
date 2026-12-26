@@ -2047,10 +2047,15 @@ class BusinessMemory:
             return
         project, mid = meeting["project_id"], meeting["id"]
         key = project + ":" + mid
-        config = self._config(db, project)
-        if not config["enabled"] or not self._recipient_ready_for_auto_schedule(db, config):
+        # Read the live settings and this meeting's source grant together.
+        # An absent settings record has the same disabled default as _config.
+        row = db.execute("""SELECT c.data,s.data FROM records AS c
+            LEFT JOIN records AS s ON s.kind=? AND s.id=?
+            WHERE c.kind=? AND c.id=?""", (_SOURCE, key, _SETTINGS, project)).fetchone()
+        config = json.loads(row[0]) if row else None
+        if not config or not config["enabled"] or not self._recipient_ready_for_auto_schedule(db, config):
             return
-        source = self._read(db, _SOURCE, key)
+        source = json.loads(row[1]) if row[1] else None
         if source and (source.get("excluded") or source.get("reopen_id")):
             return
         if config.get("learn_future") is False and (not source or source.get("automatic", True)):

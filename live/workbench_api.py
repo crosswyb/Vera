@@ -671,6 +671,7 @@ def register_workbench(app, store):
     def workbench_snapshot(mid):
         # This QA-only capability has a different authority boundary from the
         # ordinary snapshot and must not be copied into a cacheable response.
+        passive_poll = request.headers.get("X-Vera-Snapshot-Poll") == "1"
         speaker_qa = app.extensions.get("speaker_attribution_synthetic")
         local_owner = request.remote_addr in LOCAL_CLIENTS and g.member["role"] == "owner"
         speaker_version = speaker_qa.review_version(g.member, mid) if local_owner and speaker_qa else None
@@ -680,7 +681,7 @@ def register_workbench(app, store):
         speaker_local_available = bool(local_owner and speaker_local is not None)
         speaker_local_enabled = speaker_local.is_enabled() if speaker_local_available else False
         if speaker_version is not None:
-            payload = wb.snapshot(g.member, mid, include_document_content=False)
+            payload = wb.snapshot(g.member, mid, include_document_content=False, flush_archive=not passive_poll)
             if cleanup_available:
                 payload["capabilities"]["speaker_cleanup_available"] = True
             if speaker_local_available:
@@ -704,11 +705,13 @@ def register_workbench(app, store):
         extra_tag = ""
         if local_owner:
             extra_tag = f":lo1:sl{int(speaker_local_available)}{int(speaker_local_enabled)}:cl{int(cleanup_available)}"
+        if passive_poll:
+            extra_tag += ":poll1"
         etag_base = wb.state_etag(g.member, "snapshot", mid)
         etag_before = f'{etag_base[:-1]}{extra_tag}"' if extra_tag and etag_base.endswith('"') else etag_base
         if (matched := match_if_none_match(request.headers.get("If-None-Match"), etag_before)):
             return "", 304, {"ETag": matched, "Cache-Control": "no-store"}
-        payload = wb.snapshot(g.member, mid, include_document_content=False)
+        payload = wb.snapshot(g.member, mid, include_document_content=False, flush_archive=not passive_poll)
         if cleanup_available:
             payload["capabilities"]["speaker_cleanup_available"] = True
         if speaker_local_available:

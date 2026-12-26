@@ -43,6 +43,14 @@ _ORIG_SQLITE_CONNECT = sqlite3.connect
 _FTS_CJK_RUN_RE = re.compile(r"[\u4e00-\u9fff]{2,}")
 _FTS_ASCII_WORD_RE = re.compile(r"[a-z0-9]+")
 
+# The original stream boundary is encoded in the record id. Older rows
+# may omit or disagree with the redundant JSON fields. Keep only those
+# rows in a sparse index for the compatibility lookup.
+WB_SEG_LEGACY_STREAM_WHERE = (
+    "kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL AND "
+    "instr(id,json_extract(data,'$.meeting_id') || ':' || json_extract(data,'$.capture_epoch') "
+    "|| ':' || json_extract(data,'$.stream_id') || ':') IS NOT 1"
+)
 WB_MEETING_SUMMARY_ACTIVE_WHERE = (
     "kind='wb_meeting' AND json_extract(data,'$.summary.state') IN ('pending','running')"
 )
@@ -247,6 +255,7 @@ class LiveStore:
                     "idx_wb_seg_reordered_v2", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
                     "wb_feishu_dispatch", "wb_feishu_versions",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
+                    "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
                 }
                 for obsolete in (
@@ -297,6 +306,19 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_reordered_v2
                     ON records({WB_SEG_REORDERED_MID_EXPR}, json_extract(data,'$.transcript_order'), coalesce(json_extract(data,'$.event_seq'), 0))
                     WHERE {WB_SEG_REORDERED_WHERE}""")
+                db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_legacy
+                    ON records(id) WHERE {WB_SEG_LEGACY_STREAM_WHERE}""")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_seg_stream_audio_end
+                    ON records(
+                        kind,
+                        json_extract(data,'$.meeting_id'),
+                        json_extract(data,'$.capture_epoch'),
+                        json_extract(data,'$.stream_id'),
+                        json_extract(data,'$.audio_end_ms'),
+                        json_extract(data,'$.type'),
+                        json_extract(data,'$.transcript_disputed'),
+                        id
+                    ) WHERE kind='wb_segment' AND json_extract(data,'$.audio_end_ms') IS NOT NULL""")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_dir ON records(json_extract(data,'$.directory'), id) WHERE kind='wb_meeting'")
                 db.execute("CREATE INDEX IF NOT EXISTS idx_wb_m_out_root ON records(json_extract(data,'$.output_root'), id) WHERE kind='wb_meeting'")
                 db.execute(f"CREATE INDEX IF NOT EXISTS idx_wb_m_nested_path_v2 ON records(id) WHERE {WB_MEETING_NESTED_PATH_WHERE}")
@@ -526,6 +548,58 @@ class LiveStore:
             db.execute("DELETE FROM wb_segment_fts_state")
             db.execute("INSERT INTO wb_segment_fts_state(id, dirty) SELECT id, 1 FROM wb_segment_meta WHERE type='transcript.final'")
         LiveStore.sync_dirty_segment_fts(db)
+        LiveStore._init_speaker_dep_seq(db)
+
+    @staticmethod
+    def _init_speaker_dep_seq(db):
+        db.execute("CREATE TABLE IF NOT EXISTS wb_speaker_dep_seq(scope TEXT PRIMARY KEY, seq INTEGER NOT NULL)")
+        expected = {f"trg_wb_spk_dep_{op}_v2" for op in ("ins", "upd", "del")}
+        prior = {f"trg_wb_spk_dep_{kind}_{op}_v1"
+                 for kind in ("seg", "spk") for op in ("ins", "upd", "del")}
+        existing = {
+            r[0] for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='trigger' AND name GLOB 'trg_wb_spk_dep_*'"
+            )
+        }
+        if expected <= existing and not existing & prior:
+            return
+        for name in sorted(existing & (prior | expected)):
+            db.execute(f"DROP TRIGGER IF EXISTS {name}")
+        # Changes made while a trigger was absent cannot be reconstructed from
+        # the counters. Invalidate all pre-existing named-reading fingerprints.
+        db.execute("""INSERT INTO wb_speaker_dep_seq(scope,seq) VALUES('person:all',1)
+                      ON CONFLICT(scope) DO UPDATE SET seq=seq+1""")
+
+        def scope(side):
+            # Match final_segments and the attribution readers: canonical keys
+            # take precedence over redundant fields written by older versions.
+            mid = (f"CASE WHEN instr({side}.id,':')>1 THEN substr({side}.id,1,instr({side}.id,':')-1) "
+                   f"ELSE coalesce(json_extract({side}.data,'$.meeting_id'),{side}.id) END")
+            return (
+                f"CASE {side}.kind "
+                f"WHEN 'wb_segment' THEN CASE WHEN coalesce(json_extract({side}.data,'$.type'),'')"
+                f"!='transcript.interim' THEN 'seg:' || {mid} END "
+                f"WHEN 'wb_speaker_stable_window' THEN 'win:' || {mid} "
+                f"WHEN 'wb_speaker_local_label' THEN 'lbl:' || {mid} "
+                f"WHEN 'wb_speaker_evidence_link' THEN 'lnk:' || {mid} "
+                "WHEN 'wb_speaker_evidence_person' THEN 'person:all' END"
+            )
+
+        # A single trigger per operation keeps unrelated records off these
+        # write paths. Moving a record invalidates both scopes, exactly once.
+        new, old = scope("NEW"), scope("OLD")
+        for op, action, expr in (("ins", "INSERT", new), ("del", "DELETE", old)):
+            db.execute(f"""CREATE TRIGGER trg_wb_spk_dep_{op}_v2 AFTER {action} ON records
+                WHEN ({expr}) IS NOT NULL BEGIN
+                    INSERT INTO wb_speaker_dep_seq(scope, seq) VALUES ({expr}, 1)
+                    ON CONFLICT(scope) DO UPDATE SET seq=seq+1;
+                END""")
+        db.execute(f"""CREATE TRIGGER trg_wb_spk_dep_upd_v2 AFTER UPDATE ON records
+            WHEN ({new}) IS NOT NULL OR ({old}) IS NOT NULL BEGIN
+                INSERT INTO wb_speaker_dep_seq(scope, seq)
+                SELECT key, 1 FROM (SELECT {new} AS key UNION SELECT {old}) WHERE key IS NOT NULL
+                ON CONFLICT(scope) DO UPDATE SET seq=seq+1;
+            END""")
 
     @staticmethod
     def sync_dirty_segment_fts(db):

@@ -20,6 +20,7 @@ from live.transcript_reading import ReadingTextError, render_reading_html
 # The same fences are used to accept live events and to publish an end snapshot.
 LIVE_TRANSCRIPT_TAIL_SECONDS = 5
 LIVE_RECORDING_TAIL_SECONDS = 15
+IMPORT_ARCHIVE_DEBOUNCE_SECONDS = 2.0
 FILENAME = "02-转写阅读版"
 _STAGED_FILENAME = re.compile(r"\.zsjh-reading-[a-f0-9]{32}\.tmp")
 _VERSIONED_FILENAME = re.compile(re.escape(FILENAME) + r"(?:-v([2-9]|[1-9][0-9]+))?\.html")
@@ -244,6 +245,20 @@ class TranscriptReadingArchive:
         meeting = json.loads(row[0])
         return meeting if self._reading_is_eligible(meeting) else None
 
+    def _deferred_transcript_archive(self, meeting):
+        # Ordinary in-progress corrections also mark the original dirty. Only
+        # the explicit True (import) or False (live tail) marker enrolls a job.
+        return bool(meeting.get("transcript_archive_pending")
+                    and "transcript_archive_reading_refresh" in meeting
+                    and self._reading_is_eligible(meeting))
+
+    def _pending_import_reading(self, meeting):
+        reading = meeting.get("transcript_reading") or {}
+        return (meeting.get("input_kind") == "audio_file" and self._reading_is_eligible(meeting)
+                and reading.get("state") == "pending"
+                and (self._deferred_transcript_archive(meeting)
+                     or (not meeting.get("transcript_archive_pending") and not reading.get("needs_original_pass"))))
+
     @contextmanager
     def _bound_reading_directory(self, db, meeting, writer):
         # Check DB ownership and names at the existing archive boundary, then
@@ -274,7 +289,8 @@ class TranscriptReadingArchive:
 
     def _prepare_reading(self, db, meeting):
         reading = meeting["transcript_reading"]
-        if reading["state"] != "pending" or time.time() <= reading["not_before"]:
+        if (reading["state"] != "pending" or time.time() <= reading["not_before"]
+                or self._deferred_transcript_archive(meeting)):
             return None
         try:
             writer = self.writer_for(meeting)
@@ -321,8 +337,12 @@ class TranscriptReadingArchive:
                     try:
                         name = _exact_name(prior["filename"])
                         if _fingerprint(directory, name) == prior["hash"] and directory.still_named():
-                            if prior.get("directory_id") != directory.identity():
-                                reading["last_saved"] = {**prior, "directory_id": directory.identity()}
+                            # Revision IDs can change without altering rendered prose.
+                            # Bind this verified artifact to the current original too.
+                            reading["last_saved"] = {
+                                **prior, "directory_id": directory.identity(),
+                                "original_source": source, "generation": reading["generation"],
+                            }
                             reading.update(state="ready")
                             reading.pop("planned", None)
                             reading.pop("failure", None)
@@ -418,17 +438,22 @@ class TranscriptReadingArchive:
 
     def publish_due_transcript_readings(self):
         with self.store.read_transaction() as db:
-            mids = [row[0] for row in db.execute(
-                """SELECT id FROM records INDEXED BY idx_records_reading_due WHERE kind='wb_meeting'
+            due_rows = db.execute(
+                """SELECT id, json_extract(data,'$.transcript_archive_pending')
+                               AND json_type(data,'$.transcript_archive_reading_refresh') IS NOT NULL
+                   FROM records INDEXED BY idx_records_reading_due WHERE kind='wb_meeting'
                    AND json_extract(data,'$.transcript_reading.state')='pending'
                    AND json_extract(data,'$.transcript_reading.not_before')<?
                    AND json_extract(data,'$.state') IN ('active','ended')
                    ORDER BY json_extract(data,'$.transcript_reading.not_before'), id LIMIT 4""",
                 (time.time(),),
-            )]
-        for mid in mids:
-            self.publish_transcript_reading(mid)
-        return bool(mids)
+            ).fetchall()
+        for mid, archive_pending in due_rows:
+            if archive_pending:
+                self._flush_pending_transcript_archive(mid)
+            else:
+                self.publish_transcript_reading(mid)
+        return bool(due_rows)
 
     def _recover_reading_stages(self, db, meeting):
         reading = meeting.get("transcript_reading") or {}
@@ -467,15 +492,18 @@ class TranscriptReadingArchive:
             return False
 
     def verify_transcript_reading(self, principal, mid):
-        with self.store.read_transaction() as db:
-            meeting = self._meeting(db, principal, mid)
-            self.store._acl(db, principal, meeting["project_id"], {"owner"})
-            require(self._reading_is_eligible(meeting), "本场没有已生成的阅读版", 409)
-            reading = meeting["transcript_reading"]
-            require(reading["state"] == "ready", "阅读版尚未保存为当前稿", 409)
-            require(self._reading_file_matches(db, meeting, reading),
-                    "阅读版文件已移动或在应用外修改，可以另存当前稿", 409, code="reading_file_changed")
-            return public_reading(meeting)
+        for attempt in range(3):
+            with self.store.read_transaction() as db:
+                meeting = self._meeting(db, principal, mid)
+                self.store._acl(db, principal, meeting["project_id"], {"owner"})
+                require(self._reading_is_eligible(meeting), "本场没有已生成的阅读版", 409)
+                reading = meeting["transcript_reading"]
+                if attempt == 2 or not self._pending_import_reading(meeting):
+                    require(reading["state"] == "ready", "阅读版尚未保存为当前稿", 409)
+                    require(self._reading_file_matches(db, meeting, reading),
+                            "阅读版文件已移动或在应用外修改，可以另存当前稿", 409, code="reading_file_changed")
+                    return public_reading(meeting)
+            self._flush_pending_transcript_archive(mid, force_reading=True)
 
     def retry_transcript_reading(self, principal, mid):
         with self.store.transaction() as db:

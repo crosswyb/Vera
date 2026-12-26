@@ -57,6 +57,29 @@ class SpeakerCaptureContractTest(unittest.TestCase):
         self.assertEqual(res.status_code, 200, res.get_json())
         return res.get_json()
 
+    def test_interim_replacing_final_must_refresh_speaker_view(self):
+        session = self.register().get_json()["speaker_live"]["live_session_id"]
+        sid = self.final()["canonical_segment_id"]
+        self.assertTrue(self.fx._classify(self.mid, session, sid))
+        before = self.client.get(self.local, headers=self.owner)
+        self.assertEqual(len(before.get_json()["segments"]), 1)
+        event = {
+            "meeting_id": self.mid, "capture_epoch": "ep1", "stream_id": "mic",
+            "seq": 2, "revision": 2, "type": "transcript.interim", "source": "microphone",
+            "segment_id": "s1", "occurred_at": "2026-12-22T08:00:03Z",
+            "audio_start_ms": 0, "audio_end_ms": 3350, "text": "合成的重新切分结果",
+        }
+        for _ in range(2):
+            response = self.client.post(self.host + "/audio-events", headers=self.native, json=event)
+            self.assertEqual(response.status_code, 200, response.get_json())
+            self.assertEqual(response.get_json()["current_type"], "transcript.interim")
+        cached = self.client.get(self.local, headers={**self.owner, "If-None-Match": before.headers["ETag"]})
+        self.assertEqual(cached.status_code, 200)
+        self.assertEqual(cached.get_json()["segments"], {})
+        self.assertNotEqual(cached.headers["ETag"], before.headers["ETag"])
+        self.assertEqual(cached.get_json()["segments"], self.client.get(self.local, headers=self.owner).get_json()["segments"])
+        self.assertTrue(self.final(rev=3, end=3500)["needs_acoustic_classification"])
+
     def test_registration_grants_once_and_config_read_cannot_allocate(self):
         self.assertEqual(self.register(authorized=False).status_code, 403)
         info = self.register().get_json()["speaker_live"]
