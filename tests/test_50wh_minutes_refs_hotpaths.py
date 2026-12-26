@@ -142,7 +142,15 @@ class QueryPlanAndParityTests(unittest.TestCase):
         self.wb.utterance(self.owner, mid, Utterance(segment_id="s1", text="星桥网关切流阈值确认。"))
         self.wb.control(self.owner, mid, "end")
         refs = MeetingReferences(self.wb)
-        refs.attach(self.owner, mid, "spec.md", "# 节一\n星桥指标 ALPHA_OK 参数\n".encode())
+        target = refs.attach(self.owner, mid, "spec.md", "# 节一\n星桥指标 ALPHA_OK 参数\n".encode())
+        # One passage is cheaper to scan than to seek on SQLite 3.45/3.46.
+        # Populate both joined tables via the normal multi-document import path.
+        for i in range(8):
+            other = self.wb.create(self.owner, NewMeeting(title=f"历史资料会议{i}", data_scope="synthetic"))
+            self.wb.control(self.owner, other["id"], "end")
+            for j in range(3):
+                text = "".join(f"# 阶段{k}\n星桥指标 历史记录 {i}-{j}-{k}\n" for k in range(5))
+                refs.attach(self.owner, other["id"], f"history-{j}.md", text.encode())
 
         # Populate enough rows so SQLite planner sees realistic cardinality after ANALYZE
         with self.store.transaction() as db:
@@ -178,6 +186,8 @@ class QueryPlanAndParityTests(unittest.TestCase):
             )
             db.execute("ANALYZE")
 
+        result = refs.search(self.owner, mid, "星桥指标")
+        self.assertEqual([hit["doc_id"] for hit in result["hits"]], [target["doc_id"]])
         with self.store.read_transaction(fenced=True) as db:
             # 1. materials correlated subquery uses idx_wb_local_passage_meta_ord
             mat_plan = _explain_text(
