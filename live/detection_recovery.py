@@ -126,12 +126,18 @@ class DetectionRecovery:
             if task['kind'] == 'scan' and task['state'] == 'dismissed' for ref in task['source_refs']}
         return batch_refs, older_context, dismissed_refs
 
-    def invalidate_detection_tasks(self, db, meeting, segment_id, revision):
+    def invalidate_detection_tasks_batch(self, db, meeting, target_revisions):
+        if not target_revisions:
+            return
+        now = time.time()
         for task in self._detection_tasks(db, meeting['id']):
             if task['state'] in DETECTION_TERMINAL_STATES:
                 continue
-            remaining = [ref for ref in task['source_refs']
-                if ref['segment_id'] != segment_id or ref['revision'] == revision]
+            remaining = [
+                ref for ref in task['source_refs']
+                if ref['segment_id'] not in target_revisions
+                or ref['revision'] == target_revisions[ref['segment_id']]
+            ]
             if len(remaining) == len(task['source_refs']):
                 continue
             task.setdefault('original_source_refs', task['source_refs'])
@@ -141,8 +147,11 @@ class DetectionRecovery:
             elif task['state'] == 'running':
                 task['state'] = 'pending'
                 task['attempts'] = max(0, task['attempts'] - 1)
-            task.update(lease=None, updated_at=time.time())
+            task.update(lease=None, updated_at=now)
             self.store._put(db, 'wb_detection_task', task['id'], task)
+
+    def invalidate_detection_tasks(self, db, meeting, segment_id, revision):
+        self.invalidate_detection_tasks_batch(db, meeting, {segment_id: revision})
 
     def _save_detection_task(self, db, m, work, kind, targets, *, proposal=None, issues=None, suffix='', known_failures=None):
         if not targets:

@@ -131,11 +131,13 @@ def _is_reordered_segment(seg):
     return order is not None and order != seg.get('event_seq')
 
 
-def _window_segments_for_ref(db, mid, target, cache=None):
+def _window_segments_for_ref(db, mid, target, cache=None, *, include_disputed=True):
     """Fetch exact [-4, +1] neighbors of `target` in (transcript_order, event_seq) order."""
     target_key = _segment_sort_key(target)
     order_s, seq_s = target_key
     target_rec_key = f"{mid}:{target['id']}"
+    meta_disputed_clause = "" if include_disputed else " AND transcript_disputed=0"
+    rec_disputed_clause = "" if include_disputed else " AND coalesce(json_extract(data,'$.transcript_disputed'),0)=0"
 
     if cache is not None:
         reordered_ids = cache.reordered_ids()
@@ -158,7 +160,7 @@ def _window_segments_for_ref(db, mid, target, cache=None):
         first_pass = False
         rows = db.execute(
             f"""SELECT id, event_seq FROM wb_segment_meta
-                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
+                WHERE meeting_id=? AND type='transcript.final'{meta_disputed_clause} AND event_seq {op} ?
                 ORDER BY event_seq DESC LIMIT 8""",
             (mid, upper),
         ).fetchall()
@@ -183,7 +185,7 @@ def _window_segments_for_ref(db, mid, target, cache=None):
         first_pass = False
         rows = db.execute(
             f"""SELECT id, event_seq FROM wb_segment_meta
-                WHERE meeting_id=? AND type='transcript.final' AND event_seq {op} ?
+                WHERE meeting_id=? AND type='transcript.final'{meta_disputed_clause} AND event_seq {op} ?
                 ORDER BY event_seq ASC LIMIT 4""",
             (mid, lower),
         ).fetchall()
@@ -204,7 +206,7 @@ def _window_segments_for_ref(db, mid, target, cache=None):
     if reordered_ids:
         for rec_id, raw in db.execute(
             f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
-                WHERE {WB_SEG_REORDERED_WHERE}
+                WHERE {WB_SEG_REORDERED_WHERE}{rec_disputed_clause}
                   AND {WB_SEG_REORDERED_MID_EXPR}=?
                   AND (json_extract(data,'$.transcript_order') < ?
                        OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') < ?))
@@ -217,7 +219,7 @@ def _window_segments_for_ref(db, mid, target, cache=None):
                 reordered_before.append(seg)
         for rec_id, raw in db.execute(
             f"""SELECT id, data FROM records INDEXED BY idx_wb_seg_reordered
-                WHERE {WB_SEG_REORDERED_WHERE}
+                WHERE {WB_SEG_REORDERED_WHERE}{rec_disputed_clause}
                   AND {WB_SEG_REORDERED_MID_EXPR}=?
                   AND (json_extract(data,'$.transcript_order') > ?
                        OR (json_extract(data,'$.transcript_order') = ? AND json_extract(data,'$.event_seq') > ?))

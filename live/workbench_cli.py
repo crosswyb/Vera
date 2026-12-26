@@ -19,7 +19,12 @@ from dotenv import load_dotenv
 from filelock import FileLock, Timeout, __version__ as filelock_version
 from werkzeug.serving import ThreadedWSGIServer
 
-from live.local_files import StateDirectoryError, private_write, require_private_state_directory
+from live.local_files import (
+    StateDirectoryError,
+    private_write,
+    require_private_state_directory,
+    validate_finished_memory_ask_env,
+)
 from live.store import GHOST_REFERENCE_TABLES, SCHEMA_USER_VERSION, LiveStore
 
 
@@ -379,7 +384,6 @@ def _main():
         parser.error("--check-provider requires doctor")
     if args.dry_run and args.command not in {"compact", "maintain-local-materials"}:
         parser.error("--dry-run requires a maintenance command")
-    from live.business_memory import validate_finished_memory_ask_env
     validate_finished_memory_ask_env(os.environ)
     if args.command == "maintain-local-materials":
         database = args.state_dir.expanduser() / "workbench.sqlite3"

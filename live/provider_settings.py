@@ -14,7 +14,7 @@ import tempfile
 import threading
 from pathlib import Path
 from typing import Literal
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import quote, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
@@ -28,6 +28,33 @@ def loopback_url(value):
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return host.lower() == "localhost"
+
+
+_URL_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_UPPER_HEX = frozenset("0123456789ABCDEF")
+
+
+def _http_client_url_is_stable(parsed, path):
+    host = (parsed.hostname or "").lower()
+    if not host or host.startswith(("*", ".")):
+        return False
+    expected_netloc = f"[{host}]" if ":" in host else host
+    if parsed.port is not None:
+        expected_netloc += f":{parsed.port}"
+    if parsed.netloc.lower() != expected_netloc:
+        return False
+    if path:
+        if any(segment in {".", ".."} for segment in path.split("/")):
+            return False
+        if quote(path, safe="!#$%&'()*+,/:;=?@~") != path:
+            return False
+        parts = path.split("%")
+        for part in parts[1:]:
+            if len(part) < 2 or part[0] not in _UPPER_HEX or part[1] not in _UPPER_HEX:
+                return False
+            if chr(int(part[:2], 16)) in _URL_UNRESERVED:
+                return False
+    return True
 
 
 def normalize_base_url(value, *, strip_completion=True, preserve_path=False):
@@ -49,10 +76,7 @@ def normalize_base_url(value, *, strip_completion=True, preserve_path=False):
     if strip_completion and path.endswith("/chat/completions"):
         path = path[:-len("/chat/completions")]
     normalized = urlunsplit((parsed.scheme, parsed.netloc.lower(), path, "", ""))
-    import requests
-    prepared_url = requests.Request("POST", normalized).prepare().url
-    expected_prepared = normalized if path else normalized + "/"
-    if prepared_url != expected_prepared:
+    if not _http_client_url_is_stable(parsed, path):
         raise ValueError("接口地址会被 HTTP 客户端改写，请使用百分号编码后的标准地址")
     return normalized
 
