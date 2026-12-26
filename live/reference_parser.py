@@ -131,16 +131,21 @@ def _safe_zip_read(zf, member_path):
     return data
 
 
+_CJK_PDF_TRANSLATE = str.maketrans({
+    cp: unicodedata.normalize("NFKC", chr(cp))
+    for cp in (*range(0x2F00, 0x2FE0), *range(0xF900, 0xFB00))
+})
+_TRAILING_HSPACE_NL_RE = re.compile(r"(?<![ \t])[ \t]++\n")
+_CJK_UNWRAP_NL_RE = re.compile(r"(?<=[\u4e00-\u9fff])\n(?=[\u4e00-\u9fff])")
+
+
 def _normalize_cjk_pdf_text(text):
     """Normalize macOS CoreText Kangxi/CJK compatibility glyphs and unwrap mid-word CJK line breaks."""
-    normalized = "".join(
-        unicodedata.normalize("NFKC", ch)
-        if ("\u2f00" <= ch <= "\u2fdf" or "\uf900" <= ch <= "\ufaff")
-        else ch
-        for ch in text
-    )
-    cleaned = re.sub(r"[ \t]+\n", "\n", normalized).strip()
-    return re.sub(r"(?<=[\u4e00-\u9fff])\n(?=[\u4e00-\u9fff])", "", cleaned)
+    normalized = text.translate(_CJK_PDF_TRANSLATE)
+    if "\n" not in normalized:
+        return normalized.strip()
+    cleaned = _TRAILING_HSPACE_NL_RE.sub("\n", normalized).strip()
+    return _CJK_UNWRAP_NL_RE.sub("", cleaned)
 
 
 def parse_pdf(raw_bytes):
