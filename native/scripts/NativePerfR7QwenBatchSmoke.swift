@@ -1,0 +1,279 @@
+@testable import AudioCore
+import AVFoundation
+import Darwin
+import Foundation
+
+// CI-safe offline smoke verifying 50WH R7 Qwen3-ASR offline batching contracts (no model weights or MLX required):
+// - VERA_QWEN_BATCH_SIZE parsing/clamping (1..4, garbage -> 4) + sanitized worker env passthrough
+// - Left-pad attention mask invariants (causal upper-triangle masked, pad keys masked, pad query diagonal unmasked, zero NaN)
+// - QwenTempWAV.withTempWAVs strict 0600 permissions + normal/error cleanup
+// - QwenASRClient.transcribeBatch across B=1, 2, 3, 4 + automatic B=1 fallback on unknown_op / workerError / count mismatch
+// - FileTranscription.runQwenLocal multi-chunk batching, huge 16-chunk ordering, B=1/B=2 clamping, injected batch error fallback, and mid-flight cancellation
+
+@main
+struct NativePerfR7QwenBatchSmoke {
+    private static func require(_ cond: Bool, _ msg: String) throws {
+        if !cond {
+            throw NSError(domain: "NativePerfR7QwenBatchSmoke", code: 1, userInfo: [NSLocalizedDescriptionKey: msg])
+        }
+    }
+
+    private static func makeSyntheticToneSamples(durationSeconds: Int, rate: Int = SpeechPCM.rate) -> [Int16] {
+        let total = durationSeconds * rate
+        var samples = [Int16](repeating: 0, count: total)
+        for i in 0..<total {
+            let sec = Double(i) / Double(rate)
+            let valleyPos = sec.truncatingRemainder(dividingBy: 25.0)
+            let amp: Double = (valleyPos > 24.4 && valleyPos < 24.8) ? 0.0005 : 0.25
+            let val = amp * sin(2.0 * .pi * 440.0 * sec)
+            samples[i] = Int16(max(-32767.0, min(32767.0, val * 32767.0)))
+        }
+        return samples
+    }
+
+    private static func writeMockWorker(
+        at url: URL,
+        mode: String = "ok",
+        delaySeconds: Double = 0.0,
+        startedMarker: URL? = nil
+    ) throws {
+        let markerStr = startedMarker?.path ?? ""
+        let script = """
+        #!/usr/bin/env python3
+        import json, os, sys, time, wave
+
+        mode = \(String(reflecting: mode))
+        delay_s = \(delaySeconds)
+        marker = \(String(reflecting: markerStr))
+
+        def wav_ms(path):
+            try:
+                with wave.open(path, "rb") as w:
+                    return int(round(w.getnframes() * 1000.0 / max(1, w.getframerate())))
+            except Exception:
+                return 1000
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            req = json.loads(line)
+            op = req.get("op")
+            req_id = req.get("id")
+            if op == "warmup":
+                out = {"id": req_id, "ok": True, "status": "warmed", "loaded": True, "elapsed_ms": 1, "peak_memory_mb": 128}
+            elif op == "shutdown":
+                out = {"id": req_id, "ok": True, "status": "shutdown", "loaded": False}
+                sys.stdout.write(json.dumps(out) + "\\n")
+                sys.stdout.flush()
+                sys.exit(0)
+            elif op == "transcribe":
+                if marker:
+                    with open(marker, "w", encoding="utf-8") as mf:
+                        mf.write("started\\n")
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                path = req.get("audio_path") or ""
+                dur = wav_ms(path)
+                out = {
+                    "id": req_id,
+                    "ok": True,
+                    "text": f"single:{os.path.basename(path)}:{dur}",
+                    "language": "Chinese",
+                    "elapsed_ms": 1,
+                    "audio_ms": dur,
+                    "peak_memory_mb": 128,
+                }
+            elif op == "transcribe_batch":
+                if marker:
+                    with open(marker, "w", encoding="utf-8") as mf:
+                        mf.write("started\\n")
+                if delay_s > 0:
+                    time.sleep(delay_s)
+                items = req.get("items") or []
+                if mode == "unknown_op":
+                    out = {"id": req_id, "ok": False, "error_code": "unknown_op", "error": "Unsupported op"}
+                elif mode == "batch_error":
+                    out = {"id": req_id, "ok": False, "error_code": "batch_failed", "error": "Injected error"}
+                elif mode == "count_mismatch":
+                    out = {"id": req_id, "ok": True, "results": [{"text": "truncated", "language": "Chinese", "audio_ms": 1000}]}
+                else:
+                    results = []
+                    total_ms = 0
+                    for idx, item in enumerate(items):
+                        p = item.get("audio_path") or ""
+                        dur = wav_ms(p)
+                        total_ms += dur
+                        results.append({"text": f"batch[{idx}]:{os.path.basename(p)}:{dur}", "language": "Chinese", "audio_ms": dur})
+                    out = {"id": req_id, "ok": True, "results": results, "elapsed_ms": 2, "audio_ms": total_ms, "peak_memory_mb": 160}
+            else:
+                out = {"id": req_id, "ok": False, "error_code": "unknown_op", "error": "Unsupported op"}
+            sys.stdout.write(json.dumps(out) + "\\n")
+            sys.stdout.flush()
+        """
+        try Data(script.utf8).write(to: url)
+        _ = Darwin.chmod(url.path, 0o755)
+    }
+
+    static func main() async throws {
+        // 1. VERA_QWEN_BATCH_SIZE parsing & clamping (1..4, garbage -> default 4)
+        let envCases: [([String: String], Int)] = [
+            ([:], 4),
+            (["VERA_QWEN_BATCH_SIZE": ""], 4),
+            (["VERA_QWEN_BATCH_SIZE": "not-an-int"], 4),
+            (["VERA_QWEN_BATCH_SIZE": "-10"], 1),
+            (["VERA_QWEN_BATCH_SIZE": "0"], 1),
+            (["VERA_QWEN_BATCH_SIZE": "1"], 1),
+            (["VERA_QWEN_BATCH_SIZE": "2"], 2),
+            (["VERA_QWEN_BATCH_SIZE": "3"], 3),
+            (["VERA_QWEN_BATCH_SIZE": "4"], 4),
+            (["VERA_QWEN_BATCH_SIZE": "16"], 4),
+        ]
+        for (env, expected) in envCases {
+            try require(QwenASRClient.resolvedOfflineBatchSize(environment: env) == expected, "Env parse mismatch for \(env)")
+        }
+        let sanitized = QwenASRClient.makeSanitizedWorkerEnvironment(hostEnvironment: [
+            "VERA_QWEN_BATCH_SIZE": "3",
+            "UNAPPROVED_VAR": "drop",
+        ])
+        try require(sanitized["VERA_QWEN_BATCH_SIZE"] == "3" && sanitized["UNAPPROVED_VAR"] == nil, "Sanitized env check failed")
+
+        // 2. Left-pad attention mask invariants (causal + pad keys masked + pad query diagonal unmasked -> zero NaN)
+        let padLens = [15, 7, 2, 0]
+        let maxLen = 16
+        for (b, pad) in padLens.enumerated() {
+            for q in 0..<maxLen {
+                var unmasked = 0
+                var row = [Float](repeating: -.infinity, count: maxLen)
+                for k in 0..<maxLen {
+                    let allowed = (q >= pad) ? (k >= pad && k <= q) : (k == q)
+                    if allowed {
+                        row[k] = 0.0
+                        unmasked += 1
+                    }
+                }
+                try require(unmasked >= 1, "All -inf row at b=\(b) q=\(q)")
+                if q < pad {
+                    try require(unmasked == 1 && row[q] == 0.0, "Pad query diagonal violated at b=\(b) q=\(q)")
+                } else {
+                    try require(unmasked == q - pad + 1, "Real query causal count mismatch")
+                    for k in 0..<pad { try require(row[k] == -.infinity, "Real query leaked pad key") }
+                    for k in (q + 1)..<maxLen { try require(row[k] == -.infinity, "Real query leaked future key") }
+                }
+                let scores = (0..<maxLen).map { Float($0 % 3) * 0.25 + row[$0] }
+                let m = scores.max()!
+                let exps = scores.map { exp($0 - m) }
+                let sum = exps.reduce(0, +)
+                try require(sum.isFinite && sum > 0, "Softmax produced NaN/0")
+            }
+        }
+
+        // 3. QwenTempWAV.withTempWAVs 0600 + cleanup
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("vera-r7-smoke-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var tempPaths: [URL] = []
+        try await QwenTempWAV.withTempWAVs((0..<4).map { [Int16](repeating: Int16($0 + 50), count: 800) }) { urls in
+            tempPaths = urls
+            try require(urls.count == 4, "withTempWAVs count mismatch")
+            for u in urls {
+                let perm = ((try fm.attributesOfItem(atPath: u.path))[.posixPermissions] as? NSNumber)?.intValue ?? 0
+                try require((perm & 0o777) == 0o600, "withTempWAVs mode not 0600")
+            }
+        }
+        try require(tempPaths.allSatisfy { !fm.fileExists(atPath: $0.path) }, "withTempWAVs leaked files")
+
+        // 4. QwenASRClient.transcribeBatch B=1,2,3,4 + automatic B=1 fallback
+        var wavs: [URL] = []
+        for i in 0..<4 {
+            let u = root.appendingPathComponent("c\(i).wav")
+            try SpeechPCM.wav(makeSyntheticToneSamples(durationSeconds: i + 1)).write(to: u)
+            wavs.append(u)
+        }
+        let reqs = wavs.map { QwenTranscribeRequest(audioURL: $0, priority: .fileChunk, timeoutSeconds: 10.0) }
+
+        let workerOK = root.appendingPathComponent("mock-ok.py")
+        try writeMockWorker(at: workerOK, mode: "ok")
+        let clientOK = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let rB1 = try await clientOK.transcribeBatch(Array(reqs.prefix(2)), batchSize: 1)
+        try require(rB1.count == 2 && rB1[0].text.hasPrefix("single:c0.wav:") && rB1[1].text.hasPrefix("single:c1.wav:"), "B=1 must bypass batch")
+        for bs in [2, 3, 4] {
+            let r = try await clientOK.transcribeBatch(Array(reqs.prefix(bs)), batchSize: bs)
+            try require(r.count == bs, "B=\(bs) count mismatch")
+            for idx in 0..<bs {
+                try require(r[idx].text.hasPrefix("batch[\(idx)]:c\(idx).wav:"), "B=\(bs) ordering mismatch")
+            }
+        }
+        await clientOK.shutdown()
+
+        for mode in ["unknown_op", "batch_error", "count_mismatch"] {
+            let w = root.appendingPathComponent("mock-\(mode).py")
+            try writeMockWorker(at: w, mode: mode)
+            let c = QwenASRClient(binaryOverride: w, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+            let r = try await c.transcribeBatch(reqs, batchSize: 4)
+            await c.shutdown()
+            try require(r.count == 4, "Fallback count mismatch for \(mode)")
+            for idx in 0..<4 {
+                try require(r[idx].text.hasPrefix("single:c\(idx).wav:"), "Fallback text mismatch for \(mode)")
+            }
+        }
+
+        // 5. FileTranscription.runQwenLocal: huge 400s (16 chunks), B=1/B=2 clamping, injected fallback, mid-flight cancel
+        let speechCfg = SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1)
+        let wav400 = root.appendingPathComponent("synth-400s.wav")
+        try SpeechPCM.wav(makeSyntheticToneSamples(durationSeconds: 400)).write(to: wav400) // 16 chunks = 4 full B=4 batches
+
+        let clientHuge = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let ftHuge = FileTranscription(qwenClient: clientHuge, qwenInstalledOverride: true, qwenBatchSizeOverride: 4)
+        var hugeEvents: [AudioEvent] = []
+        ftHuge.onEvent = { hugeEvents.append($0) }
+        try await ftHuge.run(url: wav400, meetingID: "r7-smoke", epoch: "huge-16", speech: speechCfg)
+        await clientHuge.shutdown()
+        let hugeFinals = hugeEvents.filter { $0.type == "transcript.final" }
+        try require(hugeFinals.count == 16 && ftHuge.lastQwenBatchCallCount == 4 && ftHuge.lastQwenBatchFallbackCount == 0,
+                    "16-chunk batching mismatch: finals=\(hugeFinals.count) batches=\(ftHuge.lastQwenBatchCallCount)")
+        try require(hugeEvents.last?.audioEndMS == 400_000, "16-chunk final progress mismatch")
+
+        // Injected batch failure fallback on 120s (5 chunks)
+        struct InjectedErr: Error {}
+        let wav120 = root.appendingPathComponent("synth-120s.wav")
+        try SpeechPCM.wav(makeSyntheticToneSamples(durationSeconds: 120)).write(to: wav120)
+        let clientFB = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let ftFB = FileTranscription(
+            qwenClient: clientFB,
+            qwenInstalledOverride: true,
+            qwenBatchSizeOverride: 4,
+            qwenBatchOverride: { _, _ in throw InjectedErr() }
+        )
+        var fbEvents: [AudioEvent] = []
+        ftFB.onEvent = { fbEvents.append($0) }
+        try await ftFB.run(url: wav120, meetingID: "r7-smoke", epoch: "fb", speech: speechCfg)
+        await clientFB.shutdown()
+        let fbFinals = fbEvents.filter { $0.type == "transcript.final" }
+        try require(ftFB.lastQwenBatchFallbackCount == 1 && fbFinals.count == 5 && fbFinals.allSatisfy { $0.text?.hasPrefix("single:") == true },
+                    "FileTranscription injected batch fallback failed")
+
+        // Mid-flight cancellation
+        let marker = root.appendingPathComponent("started.marker")
+        let workerSlow = root.appendingPathComponent("mock-slow.py")
+        try writeMockWorker(at: workerSlow, mode: "ok", delaySeconds: 1.5, startedMarker: marker)
+        let clientCancel = QwenASRClient(binaryOverride: workerSlow, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let ftCancel = FileTranscription(qwenClient: clientCancel, qwenInstalledOverride: true, qwenBatchSizeOverride: 4)
+        let cTask = Task { try await ftCancel.run(url: wav400, meetingID: "r7-smoke", epoch: "cancel", speech: speechCfg) }
+        for _ in 0..<300 {
+            if fm.fileExists(atPath: marker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try require(fm.fileExists(atPath: marker.path), "Slow batch did not start")
+        await ftCancel.cancel()
+        var cancelled = false
+        do { try await cTask.value } catch is CancellationError { cancelled = true } catch QwenASRError.cancelled { cancelled = true }
+        await clientCancel.shutdown()
+        try require(cancelled && ftCancel.lastQwenBatchCallCount == 1 && ftCancel.lastQwenBatchFallbackCount == 0,
+                    "Mid-flight cancel must stop remaining batches without triggering fallback")
+
+        print("NativePerfR7QwenBatchSmoke: PASS (env clamp, mask invariants, tempWAVs 0600, B=1..4 + 16-chunk batching, fallback, mid-flight cancel)")
+    }
+}

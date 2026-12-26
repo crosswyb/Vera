@@ -767,18 +767,21 @@ final class Qwen3ASRTextAttention: Module {
         self.rope = RoPE(dimensions: headDim, traditional: false, base: config.ropeTheta)
     }
 
-    @discardableResult
-    func fuseQKVProjection() -> Bool {
-        if fusedQKV != nil { return true }
+    func buildFusedQKVProjection() -> Linear? {
+        if fusedQKV != nil { return nil }
         let qDim = numHeads * headDim
         let kvDim = numKvHeads * headDim
         guard qProj.shape.0 == qDim,
               kProj.shape.0 == kvDim,
-              vProj.shape.0 == kvDim,
-              let fused = fuseLinearProjections([qProj, kProj, vProj]) else {
-            return false
+              vProj.shape.0 == kvDim else {
+            return nil
         }
-        eval(fused)
+        return fuseLinearProjections([qProj, kProj, vProj])
+    }
+
+    func installFusedQKVProjection(_ fused: Linear) {
+        let qDim = numHeads * headDim
+        let kvDim = numKvHeads * headDim
         self.fusedQKV = fused
         // Quantized matrix multiplication may choose a different reduction order
         // when a prefill changes output width. Preserve Q/K/V widths for prefill
@@ -806,13 +809,24 @@ final class Qwen3ASRTextAttention: Module {
                 "v_proj": empty,
             ]))
         }
+    }
+
+    @discardableResult
+    func fuseQKVProjection() -> Bool {
+        if fusedQKV != nil { return true }
+        guard let fused = buildFusedQKVProjection() else {
+            return false
+        }
+        eval(fused)
+        installFusedQKVProjection(fused)
         return true
     }
 
     func callAsFunction(
         _ hiddenStates: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: SimpleKVCache?
+        cache: SimpleKVCache?,
+        ropeOffsets: MLXArray? = nil
     ) -> MLXArray {
         let B = hiddenStates.dim(0)
         let L = hiddenStates.dim(1)
@@ -833,7 +847,13 @@ final class Qwen3ASRTextAttention: Module {
             v = vProj(hiddenStates).reshaped(B, L, numKvHeads, headDim).transposed(0, 2, 1, 3)
         }
 
-        if let cache {
+        if let ropeOffsets {
+            q = rope(q, offset: ropeOffsets)
+            k = rope(k, offset: ropeOffsets)
+            if let cache {
+                (k, v) = cache.updateAndFetch(keys: k, values: v)
+            }
+        } else if let cache {
             q = rope(q, offset: cache.offset)
             k = rope(k, offset: cache.offset)
             (k, v) = cache.updateAndFetch(keys: k, values: v)
@@ -867,22 +887,34 @@ final class Qwen3ASRTextMLP: Module {
         self._downProj.wrappedValue = Linear(config.intermediateSize, config.hiddenSize, bias: false)
     }
 
-    @discardableResult
-    func fuseGateUpProjection() -> Bool {
-        if fusedGateUp != nil { return true }
+    func buildFusedGateUpProjection() -> (fused: Linear, gateDim: Int)? {
+        if fusedGateUp != nil { return nil }
         let gDim = gateProj.shape.0
         let uDim = upProj.shape.0
         guard gDim > 0, uDim > 0, let fused = fuseLinearProjections([gateProj, upProj]) else {
-            return false
+            return nil
         }
-        eval(fused)
-        self.gateDim = gDim
+        return (fused, gDim)
+    }
+
+    func installFusedGateUpProjection(_ fused: Linear, gateDim: Int) {
+        self.gateDim = gateDim
         self.fusedGateUp = fused
         let empty = makeEmptyPlaceholderLinear()
         self.update(modules: ModuleChildren.unflattened([
             "gate_proj": empty,
             "up_proj": empty,
         ]))
+    }
+
+    @discardableResult
+    func fuseGateUpProjection() -> Bool {
+        if fusedGateUp != nil { return true }
+        guard let built = buildFusedGateUpProjection() else {
+            return false
+        }
+        eval(built.fused)
+        installFusedGateUpProjection(built.fused, gateDim: built.gateDim)
         return true
     }
 
@@ -920,9 +952,10 @@ final class Qwen3ASRTextDecoderLayer: Module {
     func callAsFunction(
         _ hiddenStates: MLXArray,
         mask: MLXFast.ScaledDotProductAttentionMaskMode,
-        cache: SimpleKVCache?
+        cache: SimpleKVCache?,
+        ropeOffsets: MLXArray? = nil
     ) -> MLXArray {
-        var h = hiddenStates + selfAttn(inputLayernorm(hiddenStates), mask: mask, cache: cache)
+        var h = hiddenStates + selfAttn(inputLayernorm(hiddenStates), mask: mask, cache: cache, ropeOffsets: ropeOffsets)
         h = h + mlp(postAttentionLayernorm(h))
         return h
     }
@@ -942,7 +975,9 @@ final class Qwen3ASRTextModel: Module {
     func callAsFunction(
         inputIds: MLXArray? = nil,
         inputsEmbeds: MLXArray? = nil,
-        cache: [SimpleKVCache]? = nil
+        cache: [SimpleKVCache]? = nil,
+        maskOverride: MLXFast.ScaledDotProductAttentionMaskMode? = nil,
+        ropeOffsets: MLXArray? = nil
     ) -> MLXArray {
         var h: MLXArray
         if let embeds = inputsEmbeds {
@@ -954,18 +989,67 @@ final class Qwen3ASRTextModel: Module {
         }
 
         let L = h.dim(1)
-        let mask: MLXFast.ScaledDotProductAttentionMaskMode = L <= 1 ? .none : .causal
+        let mask: MLXFast.ScaledDotProductAttentionMaskMode = maskOverride ?? (L <= 1 ? .none : .causal)
 
         for (i, layer) in layers.enumerated() {
-            h = layer(h, mask: mask, cache: cache?[i])
+            h = layer(h, mask: mask, cache: cache?[i], ropeOffsets: ropeOffsets)
         }
         return norm(h)
     }
 
-    func fuseProjections() {
-        for layer in layers {
-            _ = layer.selfAttn.fuseQKVProjection()
-            _ = layer.mlp.fuseGateUpProjection()
+    private static func appendProjectionArrays(_ linear: Linear, to arrays: inout [MLXArray]) {
+        arrays.append(linear.weight)
+        if let bias = linear.bias {
+            arrays.append(bias)
+        }
+        if let quantized = linear as? QuantizedLinear {
+            arrays.append(quantized.scales)
+            if let qBiases = quantized.biases {
+                arrays.append(qBiases)
+            }
+        }
+    }
+
+    /// Batch `eval` calls across bounded layer groups (default 14 layers = 2 flushes for 28L)
+    /// so cold-load weight fusion eliminates 54 of 56 GPU-CPU sync barriers while keeping
+    /// temporary fusion peak well below inference peak and producing bit-exact fused weights.
+    func fuseProjections(groupSize: Int = 14) {
+        let clampedGroup = max(1, groupSize)
+        var idx = 0
+        while idx < layers.count {
+            let end = min(idx + clampedGroup, layers.count)
+            var pendingQKV: [(Qwen3ASRTextAttention, Linear)] = []
+            var pendingGateUp: [(Qwen3ASRTextMLP, Linear, Int)] = []
+            var arraysToEval: [MLXArray] = []
+            pendingQKV.reserveCapacity(end - idx)
+            pendingGateUp.reserveCapacity(end - idx)
+            arraysToEval.reserveCapacity((end - idx) * 6)
+
+            for layerIdx in idx..<end {
+                let layer = layers[layerIdx]
+                if let qkv = layer.selfAttn.buildFusedQKVProjection() {
+                    pendingQKV.append((layer.selfAttn, qkv))
+                    Self.appendProjectionArrays(qkv, to: &arraysToEval)
+                }
+                if let gateUp = layer.mlp.buildFusedGateUpProjection() {
+                    pendingGateUp.append((layer.mlp, gateUp.fused, gateUp.gateDim))
+                    Self.appendProjectionArrays(gateUp.fused, to: &arraysToEval)
+                }
+            }
+
+            if !arraysToEval.isEmpty {
+                eval(arraysToEval)
+                for (attn, qkv) in pendingQKV {
+                    attn.installFusedQKVProjection(qkv)
+                }
+                for (mlp, gateUp, gDim) in pendingGateUp {
+                    mlp.installFusedGateUpProjection(gateUp, gateDim: gDim)
+                }
+                if end < layers.count {
+                    Memory.clearCache()
+                }
+            }
+            idx = end
         }
     }
 }
@@ -1049,6 +1133,425 @@ final class Qwen3ASRModel: Module {
             sanitized[newKey] = value
         }
         return sanitized
+    }
+
+    static let defaultOfflineBatchSize = 4
+    static let maxOfflineBatchSize = 4
+
+    static func resolveOfflineBatchSize(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Int {
+        guard let raw = environment["VERA_QWEN_BATCH_SIZE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty,
+              let parsed = Int(raw) else {
+            return defaultOfflineBatchSize
+        }
+        return max(1, min(parsed, maxOfflineBatchSize))
+    }
+
+    /// Build a `[B, 1, queryLen, totalKeyLen]` additive left-pad causal attention mask.
+    /// Real queries (`qPos >= padLen[b]`) attend causally to real keys (`padLen[b] <= kPos <= qPos`).
+    /// Pad queries (`qPos < padLen[b]`) unmask only their own diagonal (`kPos == qPos`) so softmax
+    /// never sees an all `-inf` row (`NaN`) while remaining fully isolated from real queries.
+    static func makeLeftPadPrefillMask(
+        padLens: [Int],
+        queryStart: Int = 0,
+        queryLen: Int,
+        totalKeyLen: Int,
+        dtype: DType
+    ) -> MLXArray {
+        let batchSize = padLens.count
+        let pad = MLXArray(padLens.map { Int32($0) }).reshaped(batchSize, 1, 1, 1)
+        let qPos = MLXArray(Int32(queryStart)..<Int32(queryStart + queryLen)).reshaped(1, 1, queryLen, 1)
+        let kPos = MLXArray(Int32(0)..<Int32(totalKeyLen)).reshaped(1, 1, 1, totalKeyLen)
+        let isRealQuery = qPos .>= pad
+        let causalUnpadded = (kPos .>= pad) .&& (kPos .<= qPos)
+        let padDiagonal = kPos .== qPos
+        let allowed = MLX.where(isRealQuery, causalUnpadded, padDiagonal)
+        return MLX.where(allowed, MLXArray(Float(0)), MLXArray(-Float.infinity)).asType(dtype)
+    }
+
+    /// Build a `[B, 1, 1, totalKeyLen]` additive left-pad key mask for single-step batched decode.
+    /// Masks out key slots `0 ..< padLen[b]` per row so KV attention matches unpadded `B=1` exactly.
+    static func makeLeftPadDecodeMask(
+        padLens: [Int],
+        totalKeyLen: Int,
+        dtype: DType
+    ) -> MLXArray {
+        let batchSize = padLens.count
+        let pad = MLXArray(padLens.map { Int32($0) }).reshaped(batchSize, 1, 1, 1)
+        let kPos = MLXArray(Int32(0)..<Int32(totalKeyLen)).reshaped(1, 1, 1, totalKeyLen)
+        let allowed = kPos .>= pad
+        return MLX.where(allowed, MLXArray(Float(0)), MLXArray(-Float.infinity)).asType(dtype)
+    }
+
+    /// Build a contiguous `[B, numHeads, 1, totalKeyLen]` boolean left-pad key mask so slicing
+    /// `[0..., 0..., 0..., 0..<stepKeyLen]` satisfies `strides[0] == strides[1] * numHeads` in
+    /// MLX `sdpa_vector`, eliminating 28 per-layer GPU mask copies on every decode step.
+    static func makeLeftPadDecodeBoolMask(
+        padLens: [Int],
+        numHeads: Int,
+        totalKeyLen: Int
+    ) -> MLXArray {
+        let batchSize = padLens.count
+        let pad = MLXArray(padLens.map { Int32($0) }).reshaped(batchSize, 1, 1, 1)
+        let kPos = MLXArray(Int32(0)..<Int32(totalKeyLen)).reshaped(1, 1, 1, totalKeyLen)
+        let allowed = kPos .>= pad
+        return MLX.repeated(allowed, count: numHeads, axis: 1)
+    }
+
+    func transcribeBatch(
+        chunks: [[Float]],
+        hotwords: [String] = [],
+        language: String? = nil,
+        maxTokensPerChunk: Int = 1024,
+        repetitionPenalty: Float = 1.0,
+        maxBatchSize: Int = Qwen3ASRModel.defaultOfflineBatchSize
+    ) -> [(text: String, language: String?)] {
+        guard !chunks.isEmpty else { return [] }
+        let cleanedHotwords = hotwords
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        let systemContext = cleanedHotwords.joined(separator: ", ")
+        let forcedLanguage = normalizeLanguageName(language)
+        let effectiveBatch = max(1, min(maxBatchSize, Self.maxOfflineBatchSize))
+        let minSamples = sampleRate
+
+        var results: [(text: String, language: String?)] = Array(repeating: ("", forcedLanguage), count: chunks.count)
+        var nonEmptyItems: [(index: Int, samples: [Float])] = []
+        nonEmptyItems.reserveCapacity(chunks.count)
+        for (idx, raw) in chunks.enumerated() {
+            guard !raw.isEmpty else {
+                results[idx] = ("", nil)
+                continue
+            }
+            if raw.count < minSamples {
+                var padded = raw
+                padded.append(contentsOf: repeatElement(Float(0), count: minSamples - raw.count))
+                nonEmptyItems.append((idx, padded))
+            } else {
+                nonEmptyItems.append((idx, raw))
+            }
+        }
+        guard !nonEmptyItems.isEmpty else { return results }
+
+        // Single-item, B=1, or non-default repetitionPenalty stay on exact B=1 single-chunk path.
+        if effectiveBatch <= 1 || nonEmptyItems.count == 1 || repetitionPenalty != 1.0 {
+            for (pos, item) in nonEmptyItems.enumerated() {
+                results[item.index] = generateSingleChunk(
+                    audio: MLXArray(item.samples),
+                    maxTokens: maxTokensPerChunk,
+                    systemContext: systemContext,
+                    forcedLanguage: forcedLanguage,
+                    repetitionPenalty: repetitionPenalty
+                )
+                if nonEmptyItems.count > 1 && pos < nonEmptyItems.count {
+                    Memory.clearCache()
+                }
+            }
+            return results
+        }
+
+        var cursor = 0
+        while cursor < nonEmptyItems.count {
+            let end = min(cursor + effectiveBatch, nonEmptyItems.count)
+            let subSlice = Array(nonEmptyItems[cursor..<end])
+            if subSlice.count == 1 {
+                let item = subSlice[0]
+                results[item.index] = generateSingleChunk(
+                    audio: MLXArray(item.samples),
+                    maxTokens: maxTokensPerChunk,
+                    systemContext: systemContext,
+                    forcedLanguage: forcedLanguage,
+                    repetitionPenalty: repetitionPenalty
+                )
+            } else {
+                let tokenBatches = generateBatchedChunkTokens(
+                    audios: subSlice.map(\.samples),
+                    maxTokens: maxTokensPerChunk,
+                    systemContext: systemContext,
+                    forcedLanguage: forcedLanguage
+                )
+                for (pos, item) in subSlice.enumerated() {
+                    let decoded = tokenizer.decode(tokenBatches[pos], skipSpecialTokens: true)
+                    results[item.index] = parseGeneratedChunk(decoded, forcedLanguage: forcedLanguage)
+                }
+            }
+            Memory.clearCache()
+            cursor = end
+        }
+        return results
+    }
+
+    func generateBatchedChunkTokens(
+        audios: [[Float]],
+        maxTokens: Int,
+        systemContext: String,
+        forcedLanguage: String?,
+        syncEvery: Int = 4
+    ) -> [[Int]] {
+        let batchSize = audios.count
+        guard batchSize > 0, maxTokens > 0 else {
+            return Array(repeating: [], count: batchSize)
+        }
+        let assistantPrefix = forcedLanguage.map { "language \($0)<asr_text>" } ?? ""
+
+        // Step 1: Encode each audio chunk sequentially to preserve exact B=1 audioTower
+        // outputs (0.00e+00) and keep peak encoder VRAM strictly bounded.
+        var mergedEmbedsList: [MLXArray] = []
+        mergedEmbedsList.reserveCapacity(batchSize)
+        var promptLens: [Int] = []
+        promptLens.reserveCapacity(batchSize)
+
+        for samples in audios {
+            let melSpec = melFrontend.compute(MLXArray(samples))
+            let inputFeatures = melSpec.transposed(1, 0).expandedDimensions(axis: 0)
+            let numFrames = melSpec.dim(0)
+            let numAudioTokens = featExtractOutputLength(numFrames)
+            let promptTokens = tokenizer.encodePrompt(
+                systemContext: systemContext,
+                numAudioTokens: numAudioTokens,
+                audioTokenID: config.audioTokenId,
+                assistantPrefix: assistantPrefix
+            )
+            guard !promptTokens.isEmpty else {
+                return Array(repeating: [], count: batchSize)
+            }
+            let inputIds = MLXArray(promptTokens).expandedDimensions(axis: 0)
+            let audioFeatures = audioTower(inputFeatures, featureAttentionMask: nil)
+            eval(audioFeatures)
+
+            let embeds = model.embedTokens(inputIds)
+            let merged = mergeAudioFeatures(
+                inputsEmbeds: embeds,
+                audioFeatures: audioFeatures.asType(embeds.dtype),
+                promptTokens: promptTokens
+            )
+            eval(merged)
+            mergedEmbedsList.append(merged)
+            promptLens.append(merged.dim(1))
+        }
+
+        let maxPromptLen = promptLens.max() ?? 0
+        guard maxPromptLen > 0 else {
+            return Array(repeating: [], count: batchSize)
+        }
+        let padLens = promptLens.map { maxPromptLen - $0 }
+        let hasPadding = padLens.contains { $0 > 0 }
+        let embedsDType = mergedEmbedsList[0].dtype
+
+        // Step 2: Left-pad shorter prompts to `maxPromptLen` and stack into `[B, maxPromptLen, D]`.
+        var paddedEmbeds: [MLXArray] = []
+        paddedEmbeds.reserveCapacity(batchSize)
+        for b in 0..<batchSize {
+            if padLens[b] > 0 {
+                paddedEmbeds.append(
+                    MLX.padded(
+                        mergedEmbedsList[b],
+                        widths: [IntOrPair((0, 0)), IntOrPair((padLens[b], 0)), IntOrPair((0, 0))]
+                    )
+                )
+            } else {
+                paddedEmbeds.append(mergedEmbedsList[b])
+            }
+        }
+        let batchedEmbeds = MLX.concatenated(paddedEmbeds, axis: 0)
+        mergedEmbedsList.removeAll()
+        paddedEmbeds.removeAll()
+
+        // Step 3: Batched prefill with per-row negative RoPE offsets (`-padLen[b]`)
+        // and diagonal-unmasked left-pad causal attention mask.
+        let cache = (0..<config.textConfig.numHiddenLayers).map { _ in SimpleKVCache() }
+        let prefillStepSize = 2048
+        var processed = 0
+        while maxPromptLen - processed > prefillStepSize {
+            let n = prefillStepSize
+            let chunkEmbeds = batchedEmbeds[0..., processed..<(processed + n), 0...]
+            let stepOffsets: MLXArray? = hasPadding
+                ? MLXArray(padLens.map { Int32(processed - $0) })
+                : nil
+            let stepMask: MLXFast.ScaledDotProductAttentionMaskMode = hasPadding
+                ? .array(Self.makeLeftPadPrefillMask(
+                    padLens: padLens,
+                    queryStart: processed,
+                    queryLen: n,
+                    totalKeyLen: processed + n,
+                    dtype: embedsDType
+                ))
+                : .causal
+            _ = model(
+                inputIds: nil,
+                inputsEmbeds: chunkEmbeds,
+                cache: cache,
+                maskOverride: stepMask,
+                ropeOffsets: stepOffsets
+            )
+            eval(cache.flatMap(\.state))
+            Memory.clearCache()
+            processed += n
+        }
+
+        let lastEmbeds = batchedEmbeds[0..., processed..<maxPromptLen, 0...]
+        let lastLen = maxPromptLen - processed
+        let lastOffsets: MLXArray? = hasPadding
+            ? MLXArray(padLens.map { Int32(processed - $0) })
+            : nil
+        let lastMask: MLXFast.ScaledDotProductAttentionMaskMode = hasPadding
+            ? .array(Self.makeLeftPadPrefillMask(
+                padLens: padLens,
+                queryStart: processed,
+                queryLen: lastLen,
+                totalKeyLen: maxPromptLen,
+                dtype: embedsDType
+            ))
+            : .causal
+        let lastHidden = model(
+            inputIds: nil,
+            inputsEmbeds: lastEmbeds,
+            cache: cache,
+            maskOverride: lastMask,
+            ropeOffsets: lastOffsets
+        )
+        let lastPos = lastHidden.dim(1) - 1
+        let finalHidden = lastHidden[0..., lastPos..<(lastPos + 1), 0...]
+        let firstLogits = projectLogits(finalHidden)
+        let firstTokensArr = firstLogits[0..., -1, 0...].argMax(axis: -1).asType(.int32)
+
+        // Step 4: Batched pipelined decode (`syncEvery = 4`) with per-row EOS termination.
+        return decodeTokensBatch(
+            firstTokens: firstTokensArr,
+            cache: cache,
+            padLens: padLens,
+            maxTokens: maxTokens,
+            eosSet: tokenizer.eosTokenIDs,
+            dtype: embedsDType,
+            syncEvery: syncEvery
+        )
+    }
+
+    func decodeTokensBatch(
+        firstTokens: MLXArray,
+        cache: [SimpleKVCache],
+        padLens: [Int],
+        maxTokens: Int,
+        eosSet: Set<Int>,
+        dtype: DType,
+        syncEvery: Int = 4
+    ) -> [[Int]] {
+        let batchSize = padLens.count
+        guard batchSize > 0, maxTokens > 0 else {
+            return Array(repeating: [], count: batchSize)
+        }
+        let clampedSync = max(1, syncEvery)
+        let hasPadding = padLens.contains { $0 > 0 }
+        let basePadArr: MLXArray? = hasPadding ? MLXArray(padLens.map { Int32($0) }) : nil
+        let initialKeyLen = cache.first?.offset ?? 0
+        let maxKeyCapacity = initialKeyLen + maxTokens + clampedSync + 2
+        let fullDecodeMask: MLXArray? = hasPadding
+            ? Self.makeLeftPadDecodeBoolMask(
+                padLens: padLens,
+                numHeads: config.textConfig.numAttentionHeads,
+                totalKeyLen: maxKeyCapacity
+            )
+            : nil
+
+        var generatedPerRow = Array(repeating: [Int](), count: batchSize)
+        for b in 0..<batchSize {
+            generatedPerRow[b].reserveCapacity(min(maxTokens, 128))
+        }
+        var finished = Array(repeating: false, count: batchSize)
+        var activeCount = batchSize
+
+        var curTokensArr = firstTokens.dtype == .int32 ? firstTokens : firstTokens.asType(.int32)
+        var initEval: [MLXArray] = [curTokensArr]
+        initEval.append(contentsOf: cache.flatMap(\.state))
+        if let basePadArr { initEval.append(basePadArr) }
+        if let fullDecodeMask { initEval.append(fullDecodeMask) }
+        asyncEval(initEval)
+
+        func stepForward(_ tokensArr: MLXArray) -> MLXArray {
+            let curOffset = cache.first?.offset ?? 0
+            let stepKeyLen = curOffset + 1
+            let stepMask: MLXFast.ScaledDotProductAttentionMaskMode = fullDecodeMask.map {
+                .array($0[0..., 0..., 0..., 0..<stepKeyLen])
+            } ?? .none
+            let stepOffsets: MLXArray? = basePadArr.map {
+                MLXArray(Int32(curOffset)) - $0
+            }
+            let nextInput = tokensArr.reshaped(batchSize, 1)
+            let hidden = model(
+                inputIds: nextInput,
+                inputsEmbeds: nil,
+                cache: cache,
+                maskOverride: stepMask,
+                ropeOffsets: stepOffsets
+            )
+            return projectLogits(hidden)[0..., -1, 0...].argMax(axis: -1).asType(.int32)
+        }
+
+        var totalSteps = 0
+        var lastCacheClearStep = 0
+
+        while totalSteps < maxTokens && activeCount > 0 {
+            let remaining = maxTokens - totalSteps
+            let batchCount = min(clampedSync, remaining)
+            var stepTokenArrays: [MLXArray] = []
+            stepTokenArrays.reserveCapacity(batchCount)
+            stepTokenArrays.append(curTokensArr)
+
+            for _ in 1..<batchCount {
+                let nextArr = stepForward(curTokensArr)
+                asyncEval(nextArr)
+                stepTokenArrays.append(nextArr)
+                curTokensArr = nextArr
+            }
+
+            var nextPrefetched: MLXArray? = nil
+            for (idx, tokArr) in stepTokenArrays.enumerated() {
+                if idx == batchCount - 1 && totalSteps + 1 < maxTokens && activeCount > 0 {
+                    let prefetched = stepForward(curTokensArr)
+                    asyncEval(prefetched)
+                    nextPrefetched = prefetched
+                }
+                let rowIDs = tokArr.asArray(Int32.self)
+                for b in 0..<batchSize {
+                    if finished[b] { continue }
+                    let tokenID = Int(rowIDs[b])
+                    if eosSet.contains(tokenID) {
+                        finished[b] = true
+                        activeCount -= 1
+                        continue
+                    }
+                    generatedPerRow[b].append(tokenID)
+                    if generatedPerRow[b].count >= 24 && Set(generatedPerRow[b].suffix(24)).count <= 3 {
+                        finished[b] = true
+                        activeCount -= 1
+                    }
+                }
+                totalSteps += 1
+                if activeCount == 0 || totalSteps >= maxTokens {
+                    break
+                }
+            }
+
+            if activeCount == 0 || totalSteps >= maxTokens {
+                break
+            }
+
+            if totalSteps - lastCacheClearStep >= 256 {
+                Memory.clearCache()
+                lastCacheClearStep = totalSteps
+            }
+
+            if let nextPrefetched {
+                curTokensArr = nextPrefetched
+            } else {
+                curTokensArr = stepForward(curTokensArr)
+                asyncEval(curTokensArr)
+            }
+        }
+
+        return generatedPerRow
     }
 
     func transcribe(
