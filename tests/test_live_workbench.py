@@ -646,6 +646,40 @@ class WorkbenchTest(unittest.TestCase):
         self.wb.commit_decisions(self.agent, work, Decisions(actions=[]))
         self.assertIsNone(self.wb.coordinator_work(self.agent))
 
+    def test_retired_purge_preserves_active_data_documents_and_registered_temporaries(self):
+        from live.workbench_retention import purge
+
+        real = self.wb.create(self.owner, NewMeeting(title="合成保留期验证", data_scope="real"))
+        mid = real["id"]
+        self.wb.utterance(self.owner, mid, Utterance(text="仅供本地验证"))
+        self.wb.question(self.owner, mid, NewQuestion(title="合成问题"))
+        relative = real["directory"] + "/fixture.md"
+        document = self.wb.writer.path(relative)
+        document.write_text("合成文档")
+        with self.store.transaction() as db:
+            self.store._put(db, "wb_document", "fixture-doc", {
+                "id": "fixture-doc", "meeting_id": mid, "path": relative, "state": "saved", "history": [],
+            })
+        user_file = document.parent / ".zsjh-user.tmp"
+        user_file.write_bytes(b"unregistered")
+        with tempfile.NamedTemporaryFile(dir=document.parent, prefix=".zsjh-", suffix=".tmp", delete=False) as staged:
+            self.wb.writer._register_temporary(staged.name, staged.fileno())
+            staged.write(b"registered")
+        for apply in (False, True):
+            result = purge(self.wb, now=real["created_at"] + 100 * 365 * 86400, apply=apply)
+            self.assertFalse(result["applied"])
+            self.assertFalse(result["automatic_deletion"])
+            self.assertEqual(result["expired_meetings"], [])
+            self.assertEqual(result["registered_files_removed"], 0)
+        snapshot = self.wb.snapshot(self.owner, mid)
+        self.assertEqual(snapshot["meeting"]["state"], "active")
+        for key in ("segments", "questions", "documents"):
+            self.assertTrue(snapshot[key], key)
+        self.assertEqual(document.read_text(), "合成文档")
+        self.assertEqual(user_file.read_bytes(), b"unregistered")
+        self.assertEqual(Path(staged.name).read_bytes(), b"registered")
+        self.wb.utterance(self.owner, mid, Utterance(text="旧数据仍可追加"))
+
     def test_temporary_cleanup_preserves_a_replacement_inode(self):
         import os
         import tempfile

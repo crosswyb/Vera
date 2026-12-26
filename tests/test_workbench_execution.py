@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from live.model_budget import ModelBudget
-from live.provider_settings import ModelService
+from live.provider_settings import ModelService, ProviderSettings
 from live.source_reader import DemoResearcher
 from live.store import LiveError
 from live.workbench_contracts import Decisions, NewMeeting, NewQuestion, QuestionAction, Utterance
@@ -126,6 +126,21 @@ class ExecutionTest(unittest.TestCase):
         generic = ModelService(provider="openai_compatible").payload("synthetic", {}, detection=True)
         self.assertNotIn("thinking", generic)
         self.assertNotIn("reasoning_effort", generic)
+
+    def test_legacy_settings_without_detection_mode_reopen_fast_without_rewriting(self):
+        path = self.root / "legacy-model.json"
+        saved = {"revision": 7, "model": {"name": "synthetic-legacy", "thinking": "enabled"},
+                 "search": {"enabled": False}}
+        original = json.dumps(saved).encode()
+        path.write_bytes(original)
+        settings = ProviderSettings(path)
+        self.assertEqual(settings.load_error, "")
+        self.assertEqual(settings.current.revision, 7)
+        self.assertEqual(settings.current.model.name, "synthetic-legacy")
+        self.assertEqual(settings.public()["model"]["detection_mode"], "fast")
+        self.assertEqual(settings.current.model.payload("fixture", {}, detection=True)["thinking"]["type"], "disabled")
+        self.assertEqual(settings.current.model.payload("fixture", {})["thinking"]["type"], "enabled")
+        self.assertEqual(path.read_bytes(), original)
 
     def test_backlog_is_drained_in_bounded_batches_without_skipping_or_replay(self):
         for n in range(41):

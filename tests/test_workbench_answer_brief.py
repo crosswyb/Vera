@@ -161,6 +161,20 @@ class AnswerBriefTest(unittest.TestCase):
         value["key_points"][0]["kind"] = "inference"
         self.assertEqual(AnswerBrief.model_validate(value).key_points[0].kind, "inference")
 
+    def test_required_brief_text_and_list_boundaries(self):
+        point = BRIEF["key_points"][0]
+        for count in (1, 3):
+            value = {**BRIEF, "key_points": [point] * count, "follow_up_questions": ["合成追问？"] * count}
+            self.assertEqual(len(AnswerBrief.model_validate(value).key_points), count)
+        for field, value in (
+            ("short_answer", ""), ("caveat", ""), ("key_points", []),
+            ("key_points", [point] * 4), ("follow_up_questions", ["合成追问？"] * 4),
+        ):
+            with self.subTest(field=field, value=value):
+                with self.assertRaises(ValidationError) as error:
+                    AnswerBrief.model_validate({**BRIEF, field: value})
+                self.assertEqual(error.exception.errors()[0]["loc"], (field,))
+
     def test_claim_indices_are_strict_and_one_based(self):
         for references in ([0], [13], [True], ["1"], [1, 1]):
             value = copy.deepcopy(BRIEF)

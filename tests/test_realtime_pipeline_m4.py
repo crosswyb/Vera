@@ -6,14 +6,38 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
+from pydantic import ValidationError
+
 from live.model_budget import ModelBudget
 from live.provider_settings import ModelService
 from live.source_reader import DeepSeekSearch, Researcher, authority_score, build_search_queries, read_sources
+from live.workbench_contracts import ResearchDraft
 from live.workbench_runtime import TextModel
 from tests.test_realtime_pipeline_m1 import _JSONResponse
 
 
 class M4AnswerQualityTest(unittest.TestCase):
+    def test_legacy_brief_without_followups_and_remote_draft_privacy(self):
+        legacy = {
+            "answer": "合成说明。",
+            "evidence_status": "model_explanation",
+            "brief": {
+                "short_answer": "旧版短答。",
+                "key_points": [{"text": "合成要点。", "kind": "explanation"}],
+                "caveat": "仅作说明。",
+            },
+        }
+        draft = ResearchDraft.model_validate(legacy)
+        self.assertIsNone(draft.brief.follow_up_questions)
+        self.assertNotIn("follow_up_questions", draft.model_dump(exclude_none=True)["brief"])
+        for field, value in (
+            ("meeting_evidence", []), ("meeting_resolution", "missing"), ("evidence_status", "meeting_context"),
+        ):
+            with self.subTest(field=field):
+                with self.assertRaises(ValidationError) as error:
+                    ResearchDraft.model_validate({**legacy, field: value})
+                self.assertEqual(error.exception.errors()[0]["loc"], (field,))
+
     def test_build_search_queries_adds_complementary_official_and_english_queries_safely(self):
         queries = build_search_queries(
             {"title": "DashScope Fun-ASR 实时语音识别热词参数"},
