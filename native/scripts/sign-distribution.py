@@ -7,6 +7,7 @@ application. Credentials and release binaries stay outside the source tree.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
@@ -28,6 +29,100 @@ MACH_O_MAGICS = {
 
 def run(arguments):
     subprocess.run([str(value) for value in arguments], check=True)
+
+
+BUNDLE_SUFFIXES = (".app", ".framework", ".xpc", ".appex", ".plugin", ".bundle")
+
+
+def positive_int(value):
+    parsed = int(value)
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be >= 1")
+    return parsed
+
+
+def collect_mach_o_binaries(app):
+    binaries = []
+    for path in app.rglob("*"):
+        if path.is_symlink():
+            if not path.resolve().is_relative_to(app):
+                raise RuntimeError(f"App contains an external symlink: {path.relative_to(app)}")
+            continue
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            if stream.read(4) in MACH_O_MAGICS:
+                binaries.append(path)
+    return sorted(binaries, key=lambda path: (-len(path.relative_to(app).parts), path.relative_to(app).as_posix()))
+
+
+def is_leaf_mach_o(binary, app):
+    rel_parts = binary.relative_to(app).parts
+    parents = rel_parts[:-1]
+    if any(part.endswith(BUNDLE_SUFFIXES) for part in parents):
+        return False
+    if "Helpers" in parents:
+        return False
+    if len(rel_parts) >= 2 and rel_parts[0] == "Contents" and rel_parts[1] == "MacOS":
+        return False
+    return True
+
+
+def sign_app_bundle(app, signing, entitlements, *, sign_workers=4, runner=run):
+    if sign_workers < 1:
+        raise ValueError("sign_workers must be >= 1")
+    binaries = collect_mach_o_binaries(app)
+    leaf_levels = {}
+    non_leaf_binaries = []
+    for binary in binaries:
+        rel_parts = binary.relative_to(app).parts
+        if is_leaf_mach_o(binary, app):
+            leaf_levels.setdefault(len(rel_parts), []).append(binary)
+        else:
+            non_leaf_binaries.append(binary)
+
+    # Phase 1: sign leaf Mach-O binaries strictly deepest-first, parallelizing only within each depth level.
+    for depth in sorted(leaf_levels.keys(), reverse=True):
+        level_binaries = sorted(leaf_levels[depth], key=lambda path: path.relative_to(app).as_posix())
+        if sign_workers == 1 or len(level_binaries) == 1:
+            for binary in level_binaries:
+                runner([*signing, binary])
+        else:
+            max_workers = min(sign_workers, len(level_binaries))
+            executor = ThreadPoolExecutor(max_workers=max_workers)
+            futures = [executor.submit(runner, [*signing, binary]) for binary in level_binaries]
+            first_error = None
+            try:
+                for future in as_completed(futures):
+                    exc = future.exception()
+                    if exc is not None and first_error is None:
+                        first_error = exc
+                        for pending in futures:
+                            pending.cancel()
+                        break
+            finally:
+                executor.shutdown(wait=True, cancel_futures=first_error is not None)
+            if first_error is not None:
+                raise first_error
+
+    # Phase 2: sign framework/helper/nested-bundle/main Mach-O binaries sequentially, deepest-first (main executable last).
+    def non_leaf_sort_key(path):
+        rel = path.relative_to(app)
+        is_main_executable = len(rel.parts) >= 2 and rel.parts[0] == "Contents" and rel.parts[1] == "MacOS"
+        return (1 if is_main_executable else 0, -len(rel.parts), rel.as_posix())
+
+    for binary in sorted(non_leaf_binaries, key=non_leaf_sort_key):
+        rel_parts = binary.relative_to(app).parts
+        extra = ["--preserve-metadata=identifier"] if "Helpers" in rel_parts else []
+        runner([*signing, *extra, binary])
+
+    # Phase 3: sign nested .app helper bundles sequentially, deepest-first.
+    for helper in sorted(app.rglob("*.app"), key=lambda path: (-len(path.parts), path.as_posix())):
+        runner([*signing, "--entitlements", entitlements, helper])
+
+    # Phase 4: sign the enclosing main .app bundle last.
+    runner([*signing, "--entitlements", entitlements, app])
+    return len(binaries)
 
 
 def notarize(artifact, label, arguments, output):
@@ -73,6 +168,12 @@ def main():
     parser.add_argument("--identity", required=True, help="Developer ID Application identity or SHA-1")
     parser.add_argument("--keychain", type=Path)
     parser.add_argument("--notary-profile", required=True)
+    parser.add_argument(
+        "--sign-workers",
+        type=positive_int,
+        default=4,
+        help="Parallel workers for leaf Mach-O signing (1 restores serial signing)",
+    )
     arguments = parser.parse_args()
     source = arguments.app.resolve()
     output = arguments.output_dir.resolve()
@@ -118,23 +219,12 @@ def main():
         signing = ["codesign", "--force", "--sign", arguments.identity, "--options", "runtime", "--timestamp"]
         if arguments.keychain:
             signing += ["--keychain", str(arguments.keychain)]
-        binaries = []
-        for path in app.rglob("*"):
-            if path.is_symlink():
-                if not path.resolve().is_relative_to(app):
-                    raise RuntimeError(f"App contains an external symlink: {path.relative_to(app)}")
-                continue
-            if not path.is_file():
-                continue
-            with path.open("rb") as stream:
-                if stream.read(4) in MACH_O_MAGICS:
-                    binaries.append(path)
-        for binary in sorted(binaries, key=lambda path: len(path.parts), reverse=True):
-            extra = ["--preserve-metadata=identifier"] if "Helpers" in binary.parts else []
-            run([*signing, *extra, binary])
-        for helper in sorted(app.rglob("*.app"), key=lambda path: len(path.parts), reverse=True):
-            run([*signing, "--entitlements", native / "Signing.entitlements", helper])
-        run([*signing, "--entitlements", native / "Signing.entitlements", app])
+        signed_mach_o_count = sign_app_bundle(
+            app,
+            signing,
+            native / "Signing.entitlements",
+            sign_workers=arguments.sign_workers,
+        )
         run(["codesign", "--verify", "--deep", "--strict", app])
         run([*privacy_command, "--app", app, "--output", output / "privacy-signed-app.json"])
 
@@ -174,7 +264,7 @@ def main():
             "version": info["CFBundleShortVersionString"],
             "build": info["CFBundleVersion"],
             "source_revision": info.get("ZSJHSourceRevision"),
-            "signed_mach_o_count": len(binaries),
+            "signed_mach_o_count": signed_mach_o_count,
             "app_notarization_id": app_receipt["id"],
             "dmg_notarization_id": dmg_receipt["id"],
             "app_stapled": True,
