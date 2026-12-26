@@ -44,7 +44,7 @@ def probe(backend, output, hold=False):
 
     provider = ThreadingHTTPServer(("127.0.0.1", 0), Provider)
     provider.daemon_threads = True
-    threading.Thread(target=provider.serve_forever, daemon=True).start()
+    threading.Thread(target=provider.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     env = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
     env["PATH"] = "/usr/bin:/bin"
     try:
@@ -89,7 +89,7 @@ def probe(backend, output, hold=False):
                         snapshot = request(f"/live/v2/meetings/{mid}/snapshot")
                         if predicate(snapshot):
                             return snapshot
-                        time.sleep(.1)
+                        time.sleep(0.02)
                     raise TimeoutError("synthetic recovery did not reach expected state")
 
                 recovered = new_meeting("recover")

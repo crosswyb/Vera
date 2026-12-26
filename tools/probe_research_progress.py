@@ -75,7 +75,7 @@ def probe(backend, post_meeting=False, large_sse=False):
             response_done.set()
 
     services = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=services.serve_forever, daemon=True).start()
+    threading.Thread(target=services.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     environment = {k: v for k, v in os.environ.items() if k in {"HOME", "USER", "TMPDIR", "LANG", "LC_ALL"}}
     environment["PATH"] = "/usr/bin:/bin"
     result = {}
@@ -120,7 +120,7 @@ def probe(backend, post_meeting=False, large_sse=False):
                         snapshot = request(f"/live/v2/meetings/{mid}/snapshot")
                         if predicate(snapshot):
                             return snapshot
-                        time.sleep(.15)
+                        time.sleep(0.02)
                     raise TimeoutError("local synthetic research did not reach expected state")
 
                 snapshot = wait_for(lambda s: s["questions"][0].get("progress", {}).get("model", {}).get("draft"))
