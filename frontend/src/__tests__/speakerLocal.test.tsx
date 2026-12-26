@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ApiError } from '../lib/api'
 import { saveMarkdownFileWithReceipt } from '../lib/nativeBridge'
@@ -1693,14 +1693,20 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     expect(profilesCalls).toBe(1)
 
     // Non-wildcard live ASR dirty notification MUST be ignored!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-live-asr' } }))
-    await new Promise((r) => setTimeout(r, 380))
-    expect(profilesCalls).toBe(1)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-live-asr' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(380) })
+      expect(profilesCalls).toBe(1)
 
-    // Global wildcard "" notification triggers debounced reload and clears warning!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
-    await waitFor(() => expect(profilesCalls).toBe(2), { timeout: 1500 })
-    await waitFor(() => expect(screen.queryByTestId('settings-speaker-vault-warning')).toBeNull())
+      // Global wildcard "" notification triggers debounced reload and clears warning!
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(350) })
+      await waitFor(() => expect(profilesCalls).toBe(2), { timeout: 1500 })
+      await waitFor(() => expect(screen.queryByTestId('settings-speaker-vault-warning')).toBeNull())
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('useSpeakerLocalMeeting refreshes profiles only on global wildcard dirty events, not per-meeting ASR events', async () => {
@@ -1766,13 +1772,19 @@ describe('SpeakerLocalBar & SpeakerSegmentControl', () => {
     expect(hookProfileCalls).toBe(1)
 
     // Per-meeting live ASR dirty notification refreshes meeting view ONLY (zero extra /profiles requests).
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty-probe' } }))
-    await new Promise((r) => setTimeout(r, 280))
-    expect(hookProfileCalls).toBe(1)
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    try {
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: 'm-dirty-probe' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(280) })
+      expect(hookProfileCalls).toBe(1)
 
-    // Global wildcard "" dirty notification (enrollment activation / sample failure) refreshes profiles live!
-    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
-    await waitFor(() => expect(hookProfileCalls).toBe(2), { timeout: 1200 })
-    await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('1/0'))
+      // Global wildcard "" dirty notification (enrollment activation / sample failure) refreshes profiles live!
+      window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: '' } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(350) })
+      await waitFor(() => expect(hookProfileCalls).toBe(2), { timeout: 1200 })
+      await waitFor(() => expect(screen.getByTestId('probe-samples')).toHaveTextContent('1/0'))
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
