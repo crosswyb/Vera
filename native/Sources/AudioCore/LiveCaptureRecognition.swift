@@ -88,6 +88,7 @@ final class LiveCaptureRecognition {
     private let speech: SpeechSessionConfig?
     private let lease: SpeechLease?
     private let makeSocket: ((URLRequest) -> any DashScopeSocket)?
+    private let retryDelay: @Sendable (Int) -> Duration
     private let onModelStatus: (String) -> Void
     private let onEvent: (String, String, String?, String?, String?, ClosedRange<Int>?) -> Void
     private let onChange: (TranscriptChange, String) -> Void
@@ -152,6 +153,7 @@ final class LiveCaptureRecognition {
 
     init(config: AudioConfig, speech: SpeechSessionConfig?, lease: SpeechLease?,
          makeSocket: ((URLRequest) -> any DashScopeSocket)?,
+         retryDelay: @escaping @Sendable (Int) -> Duration = { attempt in .seconds(min(2.0, 0.5 * pow(2.0, Double(attempt)))) },
          transcribeQwen: @escaping (QwenTranscribeRequest) async throws -> String = { try await QwenASRClient.shared.transcribe($0).text },
          onModelStatus: @escaping (String) -> Void = { _ in },
          onEvent: @escaping (String, String, String?, String?, String?, ClosedRange<Int>?) -> Void,
@@ -160,6 +162,7 @@ final class LiveCaptureRecognition {
         self.speech = speech
         self.lease = lease
         self.makeSocket = makeSocket
+        self.retryDelay = retryDelay
         self.transcribeQwen = transcribeQwen
         self.onModelStatus = onModelStatus
         self.onEvent = onEvent
@@ -252,11 +255,12 @@ final class LiveCaptureRecognition {
         guard !stopping, let speech else { pause(code: error.code); return }
         let delay = max(retryAfter ?? 0, min(2, 0.5 * pow(2, Double(retryAttempts))))
         if retryAttempts < 3, error.retryable, delay <= 5, lease?.isValid == true {
+            let sleepDuration = retryAfter.map { max(Duration.seconds($0), retryDelay(retryAttempts)) } ?? retryDelay(retryAttempts)
             retryAttempts += 1
             onEvent("asr.status", provider, "connecting", error.code, "录音继续，正在重连语音服务。", nil)
             let token = generation
             connecting = Task { [weak self] in
-                do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                do { try await Task.sleep(for: sleepDuration) } catch { return }
                 guard let self, self.generation == token, !self.stopping else { return }
                 self.connecting = nil
                 self.lease?.removeHandler(self.recoveryLeaseHandler)

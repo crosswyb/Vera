@@ -6,11 +6,14 @@ import contextlib
 import io
 import json
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
-from tools import ci_changes
+from tools import ci_changes, ci_test_shard
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class CiChangesTests(unittest.TestCase):
@@ -48,11 +51,20 @@ class CiChangesTests(unittest.TestCase):
         self.assertFalse(res["darwin_python"])
 
     def test_pure_cross_platform_python_skips_macos_and_frontend(self):
-        res = ci_changes.classify_paths(["live/claim_audit.py", "tests/test_workbench_claim_audit.py"])
-        self.assertFalse(res["frontend"])
-        self.assertTrue(res["python"])
-        self.assertFalse(res["native"])
-        self.assertFalse(res["darwin_python"])
+        for path in (
+            "live_api.py",
+            "live/obsidian_api.py",
+            "live/claim_audit.py",
+            "tests/test_workbench_claim_audit.py",
+            "tests/test_v4_w04_finished_memory_reuse.py",
+        ):
+            with self.subTest(path=path):
+                res = ci_changes.classify_paths([path])
+                self.assertFalse(res["frontend"])
+                self.assertTrue(res["python"])
+                self.assertFalse(res["native"])
+                self.assertFalse(res["darwin_python"])
+                self.assertNotEqual(res["reason"], "unknown_paths_fail_open")
 
     def test_macos_audio_acl_speaker_python_enables_darwin_python_without_native(self):
         for path in (
@@ -60,6 +72,9 @@ class CiChangesTests(unittest.TestCase):
             "live/local_files.py",
             "live/speaker_profiles.py",
             "live/obsidian_files.py",
+            "live/obsidian_relations.py",
+            "live/meeting_storage.py",
+            "tools/release_privacy.py",
         ):
             with self.subTest(path=path):
                 res = ci_changes.classify_paths([path])
@@ -68,12 +83,29 @@ class CiChangesTests(unittest.TestCase):
                 self.assertFalse(res["native"])
                 self.assertFalse(res["frontend"])
 
-    def test_darwin_only_test_file_targets_darwin_python(self):
-        res = ci_changes.classify_paths(["tests/test_v4_w04_finished_memory.py"])
-        self.assertTrue(res["darwin_python"])
-        self.assertFalse(res["python"])
-        self.assertFalse(res["native"])
-        self.assertFalse(res["frontend"])
+    def test_darwin_python_test_paths_exact_parity_with_ci_test_shard(self):
+        expected = frozenset(f"{mod.replace('.', '/')}.py" for mod in ci_test_shard.DARWIN_ONLY_MODULES)
+        self.assertEqual(ci_changes.DARWIN_PYTHON_TEST_PATHS, expected)
+        for path in sorted(expected):
+            with self.subTest(path=path):
+                res = ci_changes.classify_paths([path])
+                self.assertTrue(res["darwin_python"], res)
+                self.assertFalse(res["python"], res)
+                self.assertFalse(res["native"], res)
+                self.assertFalse(res["frontend"], res)
+
+    def test_cli_script_invocation_imports_ci_test_shard_cleanly(self):
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "tools/ci_changes.py"), "--full"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["reason"], "forced_full")
+        self.assertTrue(all(payload[k] for k in ci_changes.SCOPES))
 
     def test_native_swift_enables_native_and_darwin_python(self):
         res = ci_changes.classify_paths(["native/Sources/AudioCore/AudioEvent.swift"])

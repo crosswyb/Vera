@@ -302,17 +302,20 @@ final class CloudFileRecognition {
     private let lease: SpeechLease?
     private let session: URLSession
     private let transport: Transport?
+    private let retryDelay: @Sendable (Int) -> Duration
     private var leaseHandler: UUID?
     private var cancelled = false
 
     init(config: SpeechSessionConfig, lease: SpeechLease?, requestSeconds: TimeInterval = 120,
-         transport: Transport? = nil, session: URLSession? = nil) throws {
+         transport: Transport? = nil, session: URLSession? = nil,
+         retryDelay: @escaping @Sendable (Int) -> Duration = { _ in .seconds(1) }) throws {
         _ = try config.request(kind: "file")
         try lease?.check()
         self.config = config
         self.lease = lease
         self.session = session ?? SpeechNetworkDelegate.ephemeral(requestSeconds: requestSeconds, resourceSeconds: requestSeconds)
         self.transport = transport
+        self.retryDelay = retryDelay
         leaseHandler = lease?.onRevoke { [weak self] in self?.cancel() }
     }
 
@@ -341,16 +344,18 @@ final class CloudFileRecognition {
                 if attempt == 0, config.provider == "dashscope", lease != nil,
                    let code = (error as? URLError)?.code,
                    code == .timedOut || code == .networkConnectionLost {
-                    try await Task.sleep(for: .seconds(1))
+                    try await Task.sleep(for: retryDelay(attempt))
                     continue
                 }
                 throw CloudSpeechError.openNetwork(error)
             }
             try check()
             if response.statusCode == 429 && attempt == 0 {
-                let delay = DashScopeRecognition.retryAfter(response) ?? 1
+                let headerDelay = DashScopeRecognition.retryAfter(response)
+                let delay = headerDelay ?? 1
                 if delay <= 5 {
-                    try await Task.sleep(for: .seconds(delay))
+                    let sleepDuration = headerDelay.map { Duration.seconds($0) } ?? retryDelay(attempt)
+                    try await Task.sleep(for: sleepDuration)
                     continue
                 }
             }

@@ -1,6 +1,19 @@
 #!/bin/zsh
 set -euo pipefail
 task_native_dir="${0:A:h:h}"
+source "$task_native_dir/scripts/_smoke_cache.sh"
+vera_ensure_audiocore "$task_native_dir"
+vera_ensure_speaker_vault_obj "$task_native_dir"
+vera_ensure_speaker_matcher_obj "$task_native_dir" ""
+vera_ensure_desktop_support_objs "$task_native_dir"
+
+dh="$task_native_dir/Sources/DesktopHost"
+vera_ensure_obj "SpeakerLocalCoordinator" 1 "" \
+  "$dh/SpeakerLocalCoordinator.swift" \
+  "$dh/SpeakerVault.swift" \
+  "$dh/SpeakerMatcher.swift"
+coord_obj="$VERA_LAST_OBJ"
+
 task_fixture_dir="$(mktemp -d "${TMPDIR:-/tmp}/vera-capture-finish.XXXXXXXX")"
 trap 'rm -rf -- "$task_fixture_dir"' EXIT
 "${ZSJH_PYTHON:-python3}" - "$task_native_dir" "$task_fixture_dir" <<'PY'
@@ -20,16 +33,16 @@ helper = helper.replace('let core = AudioCore()', 'let core = AudioCore(makeSour
 helper = helper.replace('includedProcessID: command.processID,', 'transcribe: false, includedProcessID: command.processID,')
 source += chr(10) + helper
 (fixture / 'CaptureFinishFixture.swift').write_text(
-    source + '\n' + (native / 'scripts/CaptureFinishSmoke.swift').read_text())
+    '@testable import AudioCore\n' + source + '\n' + (native / 'scripts/CaptureFinishSmoke.swift').read_text())
 PY
-swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 \
-  "$task_native_dir"/Sources/AudioCore/*.swift "$task_native_dir/Sources/DesktopHost/VeraRelease.swift" \
-  "$task_native_dir/Sources/DesktopHost/VeraUpdatePackage.swift" "$task_native_dir/Sources/DesktopHost/VeraUpdateInstaller.swift" \
-  "$task_native_dir/Sources/DesktopHost/OriginalSaveStaging.swift" \
-  "$task_native_dir/Sources/DesktopHost/SpeakerVault.swift" \
-  "$task_native_dir/Sources/DesktopHost/SpeakerMatcher.swift" \
-  "$task_native_dir/Sources/DesktopHost/SpeakerLocalCoordinator.swift" \
-  "$task_fixture_dir/CaptureFinishFixture.swift" \
-  -o "$task_fixture_dir/CaptureFinishSmoke"
+
+vera_build_cached_bin "CaptureFinishSmoke" 1 "" "" \
+  --objs "$VERA_RELEASE_OBJ" "$VERA_UPDATE_PKG_OBJ" "$VERA_UPDATE_INST_OBJ" \
+         "$VERA_ORIG_STAGE_OBJ" "$VERA_SPEAKER_VAULT_OBJ" "$VERA_SPEAKER_MATCHER_OBJ" "$coord_obj" \
+  --compile "$task_fixture_dir/CaptureFinishFixture.swift" \
+  --peers "$dh/VeraRelease.swift" "$dh/VeraUpdatePackage.swift" "$dh/VeraUpdateInstaller.swift" \
+          "$dh/OriginalSaveStaging.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerMatcher.swift" \
+          "$dh/SpeakerLocalCoordinator.swift"
+
 VERA_WORKBENCH_STATE_DIR="$task_fixture_dir/state" VERA_WORKBENCH_OUTPUT_ROOT="$task_fixture_dir/output" \
-  "$task_fixture_dir/CaptureFinishSmoke" "$@"
+  "$VERA_CACHED_BIN" "$@"

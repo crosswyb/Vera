@@ -1,3 +1,4 @@
+@testable import AudioCore
 import AVFoundation
 import Foundation
 
@@ -269,7 +270,7 @@ struct CloudASRSmoke {
             let socket = FixtureSocket()
             sockets.append(socket)
             return socket
-        })
+        }, retryDelay: { _ in .milliseconds(5) })
         var events: [AudioEvent] = []
         core.onEvent = { events.append($0) }
         let lease = SpeechLease(seconds: 10)
@@ -326,6 +327,7 @@ struct CloudASRSmoke {
             config: .init(meetingID: "reconnects", recordingDirectory: directory, captureEpoch: "reconnects"),
             speech: try liveConfig(), lease: lease,
             makeSocket: { _ in let socket = FixtureSocket(); sockets.append(socket); return socket },
+            retryDelay: { _ in .milliseconds(5) },
             onEvent: { _, _, state, _, _, _ in if let state { states.append(state) } },
             onChange: { change, _ in if change.type == "transcript.final" { confirmed += 1 } })
         recognition.start()
@@ -363,13 +365,14 @@ struct CloudASRSmoke {
             config: .init(meetingID: "stopped", recordingDirectory: directory, captureEpoch: "stopped"),
             speech: try liveConfig(), lease: SpeechLease(seconds: 10),
             makeSocket: { _ in let socket = FixtureSocket(); stoppedSockets.append(socket); return socket },
+            retryDelay: { _ in .milliseconds(60) },
             onEvent: { _, _, state, _, _, _ in if state == "connecting" { stoppedConnecting += 1 } }, onChange: { _, _ in })
         stopped.start()
         try await wait("connection before stop") { stoppedSockets.first?.taskID != nil }
         stoppedSockets[0].close()
         try await wait("reconnect is scheduled before stop") { stoppedConnecting == 2 }
         await stopped.finish(graceful: false, deadline: .now.advanced(by: .seconds(1)))
-        try await Task.sleep(for: .milliseconds(650))
+        try await Task.sleep(for: .milliseconds(120))
         try require(stoppedSockets.count == 1, "stop did not cancel a scheduled reconnect")
 
         var revokedSockets: [FixtureSocket] = []
@@ -379,13 +382,14 @@ struct CloudASRSmoke {
             config: .init(meetingID: "revoked", recordingDirectory: directory, captureEpoch: "revoked"),
             speech: try liveConfig(), lease: revokedLease,
             makeSocket: { _ in let socket = FixtureSocket(); revokedSockets.append(socket); return socket },
+            retryDelay: { _ in .milliseconds(60) },
             onEvent: { _, _, state, _, _, _ in if state == "connecting" { reconnects += 1 } }, onChange: { _, _ in })
         revoked.start()
         try await wait("connection before lease revocation") { revokedSockets.first?.taskID != nil }
         revokedSockets[0].close()
         try await wait("reconnect is scheduled before lease revocation") { reconnects == 2 }
         revokedLease.revoke()
-        try await Task.sleep(for: .milliseconds(650))
+        try await Task.sleep(for: .milliseconds(120))
         try require(revokedSockets.count == 1, "revocation did not cancel a scheduled reconnect")
         await revoked.finish(graceful: false, deadline: .now.advanced(by: .seconds(1)))
     }
@@ -666,7 +670,8 @@ struct CloudASRSmoke {
             ("network disconnect after valid text", .init(body: prefix, disconnect: true), .unavailable),
         ]
         for (name, plan, expectedError) in cases {
-            let failing = try CloudFileRecognition(config: dashScope, lease: nil, session: FixtureHTTPProtocol.install(plan))
+            let failing = try CloudFileRecognition(config: dashScope, lease: nil, session: FixtureHTTPProtocol.install(plan),
+                                                   retryDelay: { _ in .milliseconds(5) })
             defer { failing.close() }
             do {
                 _ = try await failing.transcribe([1])
@@ -707,7 +712,8 @@ struct CloudASRSmoke {
         let recovered = FixtureHTTPProtocol.Plan(body: Data("data: {\"output\":{\"text\":\"重试结果\"}}\n\n".utf8))
         for interrupted in [timeout, partial] {
             let worker = try CloudFileRecognition(config: dashScope, lease: SpeechLease(seconds: 30),
-                                                   session: FixtureHTTPProtocol.install(interrupted, then: recovered))
+                                                   session: FixtureHTTPProtocol.install(interrupted, then: recovered),
+                                                   retryDelay: { _ in .milliseconds(5) })
             defer { worker.close() }
             let result = try await worker.transcribe([1])
             try require(result == "重试结果" && FixtureHTTPProtocol.requestCount == 2,
@@ -718,7 +724,8 @@ struct CloudASRSmoke {
             (.init(body: Data(), status: 401), .permission, 1),
         ] {
             let worker = try CloudFileRecognition(config: dashScope, lease: SpeechLease(seconds: 30),
-                                                   session: FixtureHTTPProtocol.install(plan))
+                                                   session: FixtureHTTPProtocol.install(plan),
+                                                   retryDelay: { _ in .milliseconds(5) })
             defer { worker.close() }
             do {
                 _ = try await worker.transcribe([1])
@@ -731,7 +738,8 @@ struct CloudASRSmoke {
 
         let lease = SpeechLease(seconds: 30)
         let worker = try CloudFileRecognition(config: dashScope, lease: lease,
-                                               session: FixtureHTTPProtocol.install(timeout, then: recovered))
+                                               session: FixtureHTTPProtocol.install(timeout, then: recovered),
+                                               retryDelay: { _ in .milliseconds(120) })
         defer { worker.close() }
         let task = Task { try await worker.transcribe([1]) }
         try await wait("initial transfer did not start") { FixtureHTTPProtocol.requestCount == 1 }
@@ -789,7 +797,7 @@ struct CloudASRSmoke {
             }
             return (Data("{\"output\":{\"text\":\"合成片段\(index)\"}}".utf8),
                     HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!)
-        })
+        }, cloudRetryDelay: { _ in .milliseconds(5) })
         failing.onEvent = { event in
             if event.type == "import.progress" { failureEnds.append(event.audioEndMS ?? -1) }
             if event.type == "transcript.final" { failureTexts.append(event.text ?? "") }

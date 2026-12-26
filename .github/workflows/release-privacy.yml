@@ -50,8 +50,45 @@ jobs:
           if (( rc_test != 0 || rc_head != 0 )); then
             exit 1
           fi
-      - name: Verify privacy regressions and both contributing histories
-        if: github.event_name == 'pull_request'
+      - name: Verify privacy regressions and PR delta against audited main
+        if: github.event_name == 'pull_request' && github.base_ref == 'main'
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+
+          # Compute the common ancestor with main (which already passed full-history Release privacy on push: main).
+          # If unrelated history (no merge-base), release_privacy.py automatically falls back to full-history scan.
+          MERGE_BASE="$(git merge-base "$BASE_SHA" "$HEAD_SHA" 2>/dev/null || true)"
+          since_args=()
+          if [[ -n "$MERGE_BASE" ]]; then
+            since_args=(--since-ref "$MERGE_BASE")
+          fi
+
+          python -m unittest tests.test_release_privacy >"$tmp_dir/unittest.log" 2>&1 &
+          pid_test=$!
+          python tools/release_privacy.py --source-root . --git-ref "$HEAD_SHA" "${since_args[@]}" >"$tmp_dir/head.log" 2>&1 &
+          pid_head=$!
+
+          rc_test=0
+          wait "$pid_test" || rc_test=$?
+          rc_head=0
+          wait "$pid_head" || rc_head=$?
+
+          echo "=== Verify privacy gate regressions (exit=$rc_test) ==="
+          cat "$tmp_dir/unittest.log"
+          echo "=== Check tracked content and PR delta ${MERGE_BASE:-<full>}..$HEAD_SHA (exit=$rc_head) ==="
+          cat "$tmp_dir/head.log"
+
+          if (( rc_test != 0 || rc_head != 0 )); then
+            exit 1
+          fi
+      - name: Verify privacy regressions and both contributing histories (non-main base)
+        if: github.event_name == 'pull_request' && github.base_ref != 'main'
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

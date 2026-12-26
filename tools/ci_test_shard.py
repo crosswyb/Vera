@@ -3,12 +3,12 @@
 Partitions `tests/test_*.py` cleanly into:
 - Linux cross-platform modules (all modules except `DARWIN_ONLY_MODULES`, including
   any newly added test file automatically), LPT-packed across `--shard i/N`.
-- Darwin-only modules (`DARWIN_ONLY_MODULES`, exact 12 modules requiring macOS
-  Core Audio `afconvert`, Accelerate `vDSP`, Darwin ACLs, `DesktopHost` swiftc
-  probe, `Application Support` path derivation, or APFS/Darwin file identity/case checks).
+- Darwin-only modules (`DARWIN_ONLY_MODULES`, exact 10 modules requiring macOS
+  Core Audio `afconvert`, Accelerate `vDSP`, Darwin ACLs, `hdiutil`/`codesign`,
+  `DesktopHost` swiftc probe, `Application Support` path derivation, or APFS checks).
 
-Also runs the exact 11 native Swift smoke scripts from `tools/verify_meeting_workbench.py`
-with deadlock-free SwiftPM ordering and bounded concurrency (`--jobs 2`, `--timeout 240`).
+Also runs the exact 13 native Swift smoke scripts from `tools/verify_meeting_workbench.py`
+using a pre-warmed `native/build/smoke-cache` and bounded concurrency (`--jobs 2`, `--timeout 240`).
 """
 
 from __future__ import annotations
@@ -26,16 +26,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Exact 12 test modules that exercise macOS-only primitives (Core Audio afconvert,
-# Accelerate vDSP, Darwin chmod +a ACLs, Swift DesktopHost probe compilation,
-# macOS Application Support path derivation, or APFS/Darwin file identity/case checks).
+# Exact 10 test modules that exercise macOS-only primitives (Core Audio afconvert,
+# Accelerate vDSP, Darwin chmod +a ACLs, hdiutil/codesign packaging, Swift DesktopHost
+# probe compilation, macOS Application Support path derivation, or APFS checks).
 DARWIN_ONLY_MODULES: tuple[str, ...] = (
     "tests.test_audio_archive_integration",
+    "tests.test_darwin_platform_contracts",
     "tests.test_merged_meeting_audio",
-    "tests.test_minutes_obsidian_audit_1225",
-    "tests.test_minutes_round3_remediation",
-    "tests.test_obsidian_crossmeeting",
-    "tests.test_performance_optimizations",
+    "tests.test_package_distribution",
     "tests.test_private_state_directory",
     "tests.test_speaker_live_match_qa",
     "tests.test_speaker_match_qa",
@@ -45,20 +43,29 @@ DARWIN_ONLY_MODULES: tuple[str, ...] = (
 )
 DARWIN_ONLY_SET = frozenset(DARWIN_ONLY_MODULES)
 
-# Known heavy runtime modules get extra LPT weight so they never stack onto the same shard.
+# Known heavy runtime modules get extra LPT weight (grounded in measured post-trim
+# timings) so they distribute evenly across Linux/Darwin shards.
 HEAVY_MODULE_WEIGHTS: dict[str, int] = {
-    "tests.test_memory_learning_quality_runtime": 500_000,
-    "tests.test_workbench_ask_session": 450_000,
-    "tests.test_memory_learning_quality_product_replay": 400_000,
-    "tests.test_business_memory_runtime": 380_000,
-    "tests.test_minutes_round3_remediation": 340_000,
-    "tests.test_workbench_ask_ui": 300_000,
-    "tests.test_workbench_detection_strategies": 280_000,
-    "tests.test_speaker_ask_guard": 260_000,
-    "tests.test_minutes_budget": 240_000,
-    "tests.test_new_search_transports": 220_000,
+    "tests.test_workbench_ask_session": 400_000,
+    "tests.test_detection_review_resolution": 370_000,
+    "tests.test_memory_learning_quality_runtime": 340_000,
+    "tests.test_speaker_local": 330_000,
+    "tests.test_clean_worktrees": 290_000,
+    "tests.test_meeting_archive": 280_000,
+    "tests.test_meeting_model_consent": 270_000,
+    "tests.test_speaker_attribution": 270_000,
+    "tests.test_live_workbench": 240_000,
+    "tests.test_minutes_round3_remediation": 230_000,
+    "tests.test_provider_settings": 210_000,
+    "tests.test_memory_learning_quality_product_replay": 180_000,
+    "tests.test_business_memory_runtime": 160_000,
+    "tests.test_memory_artifact_reuse": 160_000,
+    "tests.test_workbench_detection_strategies": 160_000,
+    "tests.test_minutes_budget": 140_000,
     "tests.test_v4_w04_finished_memory": 500_000,
+    "tests.test_package_distribution": 450_000,
     "tests.test_merged_meeting_audio": 250_000,
+    "tests.test_speaker_profiles": 180_000,
 }
 
 _PY_WORKER_CODE = """
@@ -301,23 +308,25 @@ def native_smoke_specs(
     speaker_engine_cmd = ["/bin/zsh", "native/scripts/test-speaker-local-engine.sh"]
     if speaker_model_dir:
         speaker_engine_cmd.append(speaker_model_dir)
-    # These two invoke `swift build --package-path native`; running them sequentially on one
-    # lane avoids SwiftPM `.build/.lock` contention while reusing the warm AudioCore/SpeakerWorker build.
+    # Only `test-speaker-local-engine.sh` invokes `swift build --package-path native`;
+    # keep SwiftPM steps serialized on one lane while all smoke-cache scripts run in parallel.
     swiftpm_chain = [
-        ("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
         ("native_speaker_local_engine", speaker_engine_cmd),
     ]
-    # Pure `swiftc` smokes writing into private mktemp dirs; ordered heaviest-first (LPT).
+    # Content-addressed `smoke-cache` smokes ordered heaviest-first (LPT).
     independent = [
         ("native_capture_finish_recovery", ["/bin/zsh", "native/scripts/test-capture-finish.sh"]),
+        ("native_framework_free_smoke", ["/bin/zsh", "native/scripts/smoke.sh"]),
         ("native_speaker_qa_vault_inventory", ["/bin/zsh", "native/scripts/test-speaker-qa-vault.sh", python_exe, str(repo_root)]),
-        ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh", python_exe, str(repo_root)]),
-        ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh", python_exe, str(repo_root)]),
         ("native_cloud_asr_stub", ["/bin/zsh", "native/scripts/test-cloud-asr.sh"]),
-        ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
+        ("native_speaker_archive_range", ["/bin/zsh", "native/scripts/test-speaker-a32-archive.sh", python_exe, str(repo_root)]),
+        ("native_speaker_vault_and_feed", ["/bin/zsh", "native/scripts/test-speaker-native.sh"]),
+        ("native_speaker_vault_receipts", ["/bin/zsh", "native/scripts/test-speaker-vault-wire.sh", python_exe, str(repo_root)]),
         ("native_speaker_cleanup_only", ["/bin/zsh", "native/scripts/test-speaker-cleanup-only.sh", python_exe, str(repo_root)]),
-        ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
         ("native_update_install", ["/bin/zsh", "native/scripts/test-update-install.sh"]),
+        ("native_speaker_matcher", ["/bin/zsh", "native/scripts/test-speaker-matcher.sh"]),
+        ("native_realtime_asr_enhancement", ["/bin/zsh", "native/scripts/test-realtime-asr.sh"]),
+        ("native_release_check", ["/bin/zsh", "native/scripts/test-release-check.sh"]),
     ]
     return swiftpm_chain, independent
 
@@ -364,6 +373,41 @@ def _default_native_exec(
             }
 
 
+def _prewarm_smoke_cache(repo_root: Path, timeout: int, base_env: dict[str, str]) -> dict[str, object] | None:
+    """Compile shared AudioCore dylib and DesktopHost support objects once before fanning out."""
+    cache_script = repo_root / "native/scripts/_smoke_cache.sh"
+    if not cache_script.is_file():
+        return None
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            ["/bin/zsh", str(cache_script), "--prewarm"],
+            cwd=repo_root,
+            env=base_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return None
+        return {
+            "name": "native_smoke_cache_prewarm",
+            "status": "failed",
+            "returncode": proc.returncode,
+            "seconds": round(time.monotonic() - started, 3),
+            "output": proc.stdout + proc.stderr,
+        }
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {
+            "name": "native_smoke_cache_prewarm",
+            "status": "blocked",
+            "reason": type(exc).__name__,
+            "seconds": round(time.monotonic() - started, 3),
+            "output": f"{type(exc).__name__}: {exc}\n",
+        }
+
+
 def run_native_smokes(
     *,
     repo_root: Path = ROOT,
@@ -378,6 +422,23 @@ def run_native_smokes(
     swiftpm_chain, independent = native_smoke_specs(repo_root, python_exe, speaker_model_dir)
     base_env = dict(os.environ)
     base_env.setdefault("ZSJH_PYTHON", python_exe)
+
+    if runner is _default_native_exec:
+        prewarm_err = _prewarm_smoke_cache(repo_root, timeout, base_env)
+        if prewarm_err is not None:
+            if output_dir is not None:
+                output_dir.mkdir(parents=True, exist_ok=True)
+                (output_dir / "native_smoke_cache_prewarm.log").write_text(
+                    str(prewarm_err.get("output", "")), encoding="utf-8"
+                )
+            return {
+                "status": "failed",
+                "jobs": max(1, jobs),
+                "timeout": timeout,
+                "seconds": round(time.monotonic() - started, 3),
+                "checks": [{k: v for k, v in prewarm_err.items() if k != "output"}],
+                "failed_checks": [prewarm_err],
+            }
 
     def run_chain(chain: Sequence[tuple[str, list[str]]]) -> list[dict[str, object]]:
         out = []

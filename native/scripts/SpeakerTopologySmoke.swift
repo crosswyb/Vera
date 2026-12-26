@@ -1,3 +1,4 @@
+@testable import AudioCore
 import Darwin
 import Foundation
 
