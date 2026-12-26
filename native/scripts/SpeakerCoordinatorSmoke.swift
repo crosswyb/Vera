@@ -10,7 +10,7 @@ private struct SpeakerCoordinatorSmoke {
             vaultRoot: root.appendingPathComponent("vault", isDirectory: true),
             outputRoot: root, port: port, agentToken: "fixture", localSpeakerToken: "fixture",
             useLoginKeychainUnlock: false,
-            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file"],
+            extraWorkerEnvironmentKeys: ["FIXTURE_DIR", "DELAY_embed_cut", "DELAY_analyze_file", "LIVE_READY_DELAY", "UTILITY_MODE", "UTILITY_CRASH_ON_REQ"],
             onMeetingUpdated: { _ in },
             onLiveSessionRevoked: { mid, ep, sid, unexpected in
                 let obj: [String: Any] = [
@@ -45,6 +45,10 @@ private struct SpeakerCoordinatorSmoke {
         }
         if CommandLine.arguments.contains("--poll-resilience") {
             try await coordinator.exercisePollResilience(root: root)
+            return
+        }
+        if CommandLine.arguments.contains("--r4-parallel-attach") {
+            try await coordinator.exerciseR4ParallelAttachAndCancel(root: root)
             return
         }
         let loop = Task { await coordinator.serve() }
@@ -272,5 +276,53 @@ private extension SpeakerLocalCoordinator {
         loop.cancel()
         await shutdown()
         await loop.value
+    }
+
+    func exerciseR4ParallelAttachAndCancel(root: URL) async throws {
+        // 1. Verify dual-track attachLiveSession runs concurrently via withTaskGroup:
+        // Mock worker sleeps 0.35s before emitting ready; serial takes >= 0.70s, parallel finishes < 0.65s!
+        let parallelSID = "ls_41_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_par", sessionID: parallelSID)
+        let t0 = ContinuousClock.now
+        let targets = await attachLiveSession(
+            meetingID: "m", epoch: "e_par", sessionID: parallelSID,
+            sources: [.microphone, .system], helperPID: getpid()
+        )
+        let elapsed = t0.duration(to: .now)
+        precondition(targets.count == 2 && targets.map(\.source) == [.microphone, .system],
+                     "Expected 2 ordered live targets, got \(targets)")
+        precondition(elapsed < .milliseconds(650),
+                     "Dual-track attachLiveSession took \(elapsed) (>= 650ms -> not running in parallel!)")
+        stopLiveSession(sessionID: parallelSID)
+        precondition(liveWorkers.isEmpty && startingWorkers.isEmpty)
+
+        // 2. Mid-flight cancellation / session preemption during attachLiveSession must terminate BOTH
+        // starting workers and clean up socket directories with zero orphan processes!
+        let cancelSID = "ls_42_0123456789ab"
+        adoptLiveSession(meetingID: "m", epoch: "e_cancel", sessionID: cancelSID)
+        let attachTask = Task {
+            await self.attachLiveSession(
+                meetingID: "m", epoch: "e_cancel", sessionID: cancelSID,
+                sources: [.microphone, .system], helperPID: getpid()
+            )
+        }
+        // Wait until both mock workers have recorded their PIDs in live_pids.log
+        let pidsFile = root.appendingPathComponent("live_pids.log")
+        let waitStart = ContinuousClock.now
+        while ContinuousClock.now - waitStart < .seconds(2) {
+            if let txt = try? String(contentsOf: pidsFile, encoding: .utf8) {
+                let count = txt.split(separator: "\n").count
+                if count >= 4 { break } // 2 from test 1 + 2 from test 2
+            }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        // Preempt with stopLiveSession + task cancel while both workers are still initializing!
+        stopLiveSession(sessionID: cancelSID)
+        attachTask.cancel()
+        let cancelledTargets = await attachTask.value
+        precondition(cancelledTargets.isEmpty && liveWorkers.isEmpty && startingWorkers.isEmpty,
+                     "Cancelled attachLiveSession must return [] and leave zero live/starting workers")
+        await shutdown()
+        print("R4 parallel attachLiveSession (\(elapsed)) + mid-flight cancel zero-orphan PASS")
     }
 }

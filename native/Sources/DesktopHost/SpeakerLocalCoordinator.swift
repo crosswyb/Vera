@@ -588,6 +588,11 @@ actor SpeakerLocalCoordinator {
     private var enrollmentTask: Task<Void, Never>?
     private var enrollmentKey: String?
     private var enrollmentWorker: ActiveWorkerBox?
+    private var utilityWorker: UtilityWorkerSession?
+    private var utilityIdleTask: Task<Void, Never>?
+    private var utilitySessionSupported: Bool? = nil
+    private var utilityRequestInFlight = false
+    private static let defaultUtilityIdleTimeoutSeconds: Double = 60.0
     private var templateTask: Task<Void, Never>?
     private var templateGeneration: UInt64 = 0
     private var sampleAttempts: [String: Int] = [:]
@@ -606,6 +611,79 @@ actor SpeakerLocalCoordinator {
         case timeout
         case cancelled
         case unavailable
+    }
+
+    private final class UtilityWorkerSession: @unchecked Sendable {
+        let process: Process
+        let stdinHandle: FileHandle
+        let stdoutHandle: FileHandle
+        private let ioLock = NSLock()
+        private var pendingStdout = Data()
+
+        init(process: Process, stdinHandle: FileHandle, stdoutHandle: FileHandle) {
+            self.process = process
+            self.stdinHandle = stdinHandle
+            self.stdoutHandle = stdoutHandle
+        }
+
+        func readLine(timeoutSeconds: Double, isCancelled: @escaping () -> Bool) -> (line: Data?, timedOut: Bool, eof: Bool) {
+            let deadline = Date().addingTimeInterval(timeoutSeconds)
+            let fd = stdoutHandle.fileDescriptor
+            var readBuf = [UInt8](repeating: 0, count: 16_384)
+            while true {
+                ioLock.lock()
+                if let nl = pendingStdout.firstIndex(of: 10) {
+                    let line = Data(pendingStdout[pendingStdout.startIndex..<nl])
+                    pendingStdout.removeSubrange(pendingStdout.startIndex...nl)
+                    ioLock.unlock()
+                    return (line, false, false)
+                }
+                ioLock.unlock()
+
+                if isCancelled() {
+                    return (nil, false, false)
+                }
+                let remaining = deadline.timeIntervalSinceNow
+                if remaining <= 0 {
+                    return (nil, true, false)
+                }
+                let waitMS = Int32(max(1, min(50, Int((remaining * 1000.0).rounded(.up)))))
+                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                let rc = Darwin.poll(&pfd, 1, waitMS)
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    return (nil, false, true)
+                }
+                if rc == 0 {
+                    if !process.isRunning {
+                        // Drain any last buffered bytes only if immediately readable before declaring EOF.
+                        var checkPFD = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+                        if Darwin.poll(&checkPFD, 1, 0) > 0 {
+                            let n = readBuf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+                            if n > 0 {
+                                ioLock.lock()
+                                pendingStdout.append(contentsOf: readBuf[0..<n])
+                                ioLock.unlock()
+                                continue
+                            }
+                        }
+                        return (nil, false, true)
+                    }
+                    continue
+                }
+                let n = readBuf.withUnsafeMutableBytes { Darwin.read(fd, $0.baseAddress!, $0.count) }
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    return (nil, false, true)
+                }
+                if n == 0 {
+                    return (nil, false, true)
+                }
+                ioLock.lock()
+                pendingStdout.append(contentsOf: readBuf[0..<n])
+                ioLock.unlock()
+            }
+        }
     }
 
     private final class ActiveWorkerBox: @unchecked Sendable {
@@ -932,6 +1010,228 @@ actor SpeakerLocalCoordinator {
         return json
     }
 
+    private static func resolvedUtilityIdleTimeoutSeconds() -> Double {
+        if let raw = ProcessInfo.processInfo.environment["VERA_SPEAKER_UTILITY_IDLE_SECONDS"],
+           let val = Double(raw), val.isFinite {
+            return max(0.5, min(600.0, val))
+        }
+        return defaultUtilityIdleTimeoutSeconds
+    }
+
+    private func stopUtilityWorker() {
+        utilityIdleTask?.cancel()
+        utilityIdleTask = nil
+        guard let worker = utilityWorker else { return }
+        utilityWorker = nil
+        let proc = worker.process
+        let stdinHandle = worker.stdinHandle
+        let stdoutHandle = worker.stdoutHandle
+        DispatchQueue.global(qos: .utility).async {
+            try? stdinHandle.write(contentsOf: Data("{\"cmd\":\"shutdown\"}\n".utf8))
+            try? stdinHandle.close()
+            if proc.isRunning { proc.terminate() }
+            try? stdoutHandle.close()
+        }
+    }
+
+    private func scheduleUtilityIdleReap() {
+        utilityIdleTask?.cancel()
+        let timeout = Self.resolvedUtilityIdleTimeoutSeconds()
+        utilityIdleTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .seconds(timeout))
+                await self?.reapUtilityWorkerIfIdle()
+            } catch {}
+        }
+    }
+
+    private func reapUtilityWorkerIfIdle() {
+        guard !utilityRequestInFlight else { return }
+        stopUtilityWorker()
+    }
+
+    private func startUtilityWorkerIfNeeded(trackBox: ActiveWorkerBox) async -> UtilityWorkerSession? {
+        if let existing = utilityWorker, existing.process.isRunning {
+            return existing
+        }
+        stopUtilityWorker()
+        if utilitySessionSupported == false {
+            return nil
+        }
+        guard !stopped, !Task.isCancelled, !trackBox.wasCancelled,
+              let workerURL = resolveSpeakerWorkerURL() else {
+            return nil
+        }
+        let idleMS = Int((Self.resolvedUtilityIdleTimeoutSeconds() * 1000.0).rounded())
+        let workerEnv = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
+        let hostPID = getpid()
+
+        let started: (session: UtilityWorkerSession?, unsupported: Bool) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                let proc = Process()
+                let stdinPipe = Pipe()
+                let stdoutPipe = Pipe()
+                proc.executableURL = workerURL
+                proc.arguments = [
+                    "--production-mode",
+                    "--utility-session",
+                    "--host-pid", "\(hostPID)",
+                    "--idle-timeout-ms", "\(idleMS)",
+                ]
+                proc.environment = workerEnv
+                proc.standardInput = stdinPipe
+                proc.standardOutput = stdoutPipe
+                proc.standardError = FileHandle.nullDevice
+                do {
+                    guard !trackBox.wasCancelled else {
+                        continuation.resume(returning: (nil, false))
+                        return
+                    }
+                    try proc.run()
+                    trackBox.set(proc)
+                    defer { trackBox.clear(proc) }
+                    let candidate = UtilityWorkerSession(
+                        process: proc,
+                        stdinHandle: stdinPipe.fileHandleForWriting,
+                        stdoutHandle: stdoutPipe.fileHandleForReading
+                    )
+                    // Real SpeakerWorker emits {"type":"ready","protocol":1} immediately before loading CoreML (~15ms).
+                    // Legacy or fixture workers waiting on stdin EOF time out quickly and fall back cleanly.
+                    let ready = candidate.readLine(timeoutSeconds: 0.6, isCancelled: { trackBox.wasCancelled })
+                    if let line = ready.line,
+                       let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                       obj["type"] as? String == "ready",
+                       proc.isRunning, !trackBox.wasCancelled {
+                        continuation.resume(returning: (candidate, false))
+                        return
+                    }
+                    if proc.isRunning { proc.terminate() }
+                    try? stdinPipe.fileHandleForWriting.close()
+                    try? stdoutPipe.fileHandleForReading.close()
+                    continuation.resume(returning: (nil, !trackBox.wasCancelled))
+                } catch {
+                    if proc.isRunning { proc.terminate() }
+                    continuation.resume(returning: (nil, false))
+                }
+            }
+        }
+
+        if let session = started.session {
+            guard !stopped, !Task.isCancelled, !trackBox.wasCancelled, session.process.isRunning else {
+                if session.process.isRunning { session.process.terminate() }
+                try? session.stdinHandle.close()
+                try? session.stdoutHandle.close()
+                return nil
+            }
+            utilitySessionSupported = true
+            utilityWorker = session
+            return session
+        }
+        if started.unsupported {
+            utilitySessionSupported = false
+        }
+        return nil
+    }
+
+    private func runEmbedCut(payload: [String: Any], timeoutSeconds: Double, trackBox: ActiveWorkerBox) async throws -> [String: Any] {
+        guard !Task.isCancelled, !trackBox.wasCancelled else { throw WorkerInvocationError.cancelled }
+        if utilitySessionSupported == false || utilityRequestInFlight {
+            return try await runWorkerSync(payload: payload, timeoutSeconds: timeoutSeconds, trackBox: trackBox)
+        }
+        utilityIdleTask?.cancel()
+        utilityIdleTask = nil
+        utilityRequestInFlight = true
+        defer {
+            utilityRequestInFlight = false
+            if utilityWorker != nil && !stopped {
+                scheduleUtilityIdleReap()
+            }
+        }
+
+        for attempt in 0..<2 {
+            let wasWarm = (utilityWorker?.process.isRunning == true)
+            guard let session = await startUtilityWorkerIfNeeded(trackBox: trackBox) else {
+                if Task.isCancelled || trackBox.wasCancelled {
+                    throw WorkerInvocationError.cancelled
+                }
+                return try await runWorkerSync(payload: payload, timeoutSeconds: timeoutSeconds, trackBox: trackBox)
+            }
+
+            let requestID = UUID().uuidString
+            var reqPayload = payload
+            reqPayload["request_id"] = requestID
+            let lineBytes = try JSONSerialization.data(withJSONObject: reqPayload) + Data([10])
+
+            enum UtilityOutcome {
+                case success([String: Any])
+                case workerError(String?)
+                case timeout
+                case cancelled
+                case brokenPipe
+            }
+
+            let outcome: UtilityOutcome = await withCheckedContinuation { continuation in
+                DispatchQueue.global(qos: .utility).async {
+                    trackBox.set(session.process)
+                    defer { trackBox.clear(session.process) }
+                    if trackBox.wasCancelled {
+                        continuation.resume(returning: .cancelled)
+                        return
+                    }
+                    do {
+                        try session.stdinHandle.write(contentsOf: lineBytes)
+                    } catch {
+                        continuation.resume(returning: trackBox.wasCancelled ? .cancelled : .brokenPipe)
+                        return
+                    }
+                    let reply = session.readLine(timeoutSeconds: timeoutSeconds, isCancelled: { trackBox.wasCancelled })
+                    if trackBox.wasCancelled {
+                        continuation.resume(returning: .cancelled)
+                        return
+                    }
+                    if reply.timedOut {
+                        continuation.resume(returning: .timeout)
+                        return
+                    }
+                    guard !reply.eof, let line = reply.line,
+                          let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                          obj["request_id"] as? String == requestID else {
+                        continuation.resume(returning: .brokenPipe)
+                        return
+                    }
+                    if obj["ok"] as? Bool == true {
+                        continuation.resume(returning: .success(obj))
+                    } else {
+                        continuation.resume(returning: .workerError(obj["error"] as? String))
+                    }
+                }
+            }
+
+            switch outcome {
+            case .success(let obj):
+                return obj
+            case .workerError(let errCode):
+                throw WorkerInvocationError.workerFailed(exitCode: 69, errorCode: errCode)
+            case .timeout:
+                stopUtilityWorker()
+                throw WorkerInvocationError.timeout
+            case .cancelled:
+                stopUtilityWorker()
+                throw WorkerInvocationError.cancelled
+            case .brokenPipe:
+                stopUtilityWorker()
+                if attempt == 0 && wasWarm && !Task.isCancelled && !trackBox.wasCancelled && !stopped {
+                    continue
+                }
+                if Task.isCancelled || trackBox.wasCancelled {
+                    throw WorkerInvocationError.cancelled
+                }
+                return try await runWorkerSync(payload: payload, timeoutSeconds: timeoutSeconds, trackBox: trackBox)
+            }
+        }
+        return try await runWorkerSync(payload: payload, timeoutSeconds: timeoutSeconds, trackBox: trackBox)
+    }
+
     // MARK: - Subprocess Invocation (Offline Embed & Analyze)
 
     private func runWorkerSync(payload: [String: Any], timeoutSeconds: Double, trackBox: ActiveWorkerBox) async throws -> [String: Any] {
@@ -1073,6 +1373,7 @@ actor SpeakerLocalCoordinator {
     private func cancelEnrollment() {
         enrollmentWorker?.terminateIfRunning()
         enrollmentTask?.cancel()
+        stopUtilityWorker()
     }
 
     private func revokeLocalSession(_ sessionID: String?, unexpected: Bool = false) {
@@ -1175,6 +1476,7 @@ actor SpeakerLocalCoordinator {
             if hardRejected || consecutivePendingFailures >= 3 {
                 if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
                 if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
+                stopUtilityWorker()
                 revokeLocalSession(polledSession, unexpected: !hardRejected)
             }
             return
@@ -1186,12 +1488,16 @@ actor SpeakerLocalCoordinator {
             if consecutivePendingFailures >= 3 {
                 if let polledAnalysis, polledAnalysis === activeWorkerBox { cancelActiveAnalysis() }
                 if let polledEnrollment, polledEnrollment === enrollmentWorker { cancelEnrollment() }
+                stopUtilityWorker()
                 revokeLocalSession(polledSession, unexpected: true)
             }
             return
         }
         consecutivePendingFailures = 0
         let enabled = queue["feature_enabled"] as? Bool == true
+        if !enabled {
+            stopUtilityWorker()
+        }
         if let polledAnalysis, polledAnalysis === activeWorkerBox {
             let staleClaim = polledClaim != nil && polledClaim == activeAnalysisClaimToken &&
                 (queue["active_analysis_job_id"] as? String != activeAnalysisJobID ||
@@ -1422,7 +1728,7 @@ actor SpeakerLocalCoordinator {
         do {
             let audioURL = try safeMeetingAudioURL(outputRootPath: root, relativePath: relPath,
                                                    identity: item["audio_identity"])
-            let output = try await runWorkerSync(payload: [
+            let output = try await runEmbedCut(payload: [
                 "mode": "embed_cut", "model_dir": modelDir, "audio_path": audioURL.path,
                 "start_ms": startMS, "end_ms": endMS,
             ], timeoutSeconds: 60, trackBox: worker)
@@ -1907,7 +2213,39 @@ actor SpeakerLocalCoordinator {
                                body: ["capture_epoch": epoch, "live_session_id": sessionID], timeout: 2)
     }
 
-    /// Spawns SpeakerWorker(s) off the audio capture critical path and drains any segments queued while starting.
+    private struct StartedLiveTrack: @unchecked Sendable {
+        let source: AudioSourceKind
+        let process: Process
+        let stdinHandle: FileHandle
+        let stdoutHandle: FileHandle
+        let socketDir: URL
+        let socketPath: String
+    }
+
+    private func registerStartingLiveWorker(
+        _ proc: Process,
+        for source: AudioSourceKind,
+        meetingID: String,
+        epoch: String,
+        sessionID: String
+    ) -> Bool {
+        guard !stopped, !Task.isCancelled,
+              liveMeetingID == meetingID, liveEpoch == epoch,
+              liveSessionID == sessionID, liveSessionState == .starting else {
+            if proc.isRunning { proc.terminate() }
+            return false
+        }
+        startingWorkers[source] = proc
+        return true
+    }
+
+    private func unregisterStartingLiveWorker(_ proc: Process, for source: AudioSourceKind) {
+        if startingWorkers[source] === proc {
+            startingWorkers[source] = nil
+        }
+    }
+
+    /// Spawns SpeakerWorker(s) concurrently off the audio capture critical path and drains any segments queued while starting.
     func attachLiveSession(
         meetingID: String,
         epoch: String,
@@ -1925,117 +2263,190 @@ actor SpeakerLocalCoordinator {
         guard liveSessionID == sessionID, !Task.isCancelled, liveSessionState == .starting else { return [] }
         expectedSources = Set(sources)
         let modelDir = SpeakerModelManager.shared.modelDirectoryURL.path
-        var targets: [SpeakerLiveTrackTarget] = []
+        let workerEnv = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
+        let hostPID = Int32(getpid())
 
-        for source in sources where source == .microphone || source == .system {
-            guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID,
-                  !Task.isCancelled else { break }
-            var tmpl = Array("/private/tmp/vera-spk-live-XXXXXX".utf8CString)
-            guard mkdtemp(&tmpl) != nil else { continue }
-            let sockDir = URL(fileURLWithPath: String(cString: tmpl), isDirectory: true)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sockDir.path)
-            let sockPath = sockDir.appendingPathComponent("capture.sock").path
+        var validSources: [AudioSourceKind] = []
+        var seenSources: Set<AudioSourceKind> = []
+        for source in sources where (source == .microphone || source == .system) && seenSources.insert(source).inserted {
+            validSources.append(source)
+        }
 
-            let proc = Process()
-            let stdinPipe = Pipe()
-            let stdoutPipe = Pipe()
-            proc.executableURL = workerURL
-            proc.arguments = ["--production-mode", "--live-session"]
-            proc.environment = Self.makeWorkerEnvironment(extraKeys: extraWorkerEnvironmentKeys)
-            proc.standardInput = stdinPipe
-            proc.standardOutput = stdoutPipe
-            proc.standardError = FileHandle.nullDevice
-
-            do {
-                try proc.run()
-                startingWorkers[source] = proc
-                defer { if startingWorkers[source] === proc { startingWorkers[source] = nil } }
+        let startedByOrder: [(Int, StartedLiveTrack)] = await withTaskGroup(
+            of: (Int, StartedLiveTrack?).self,
+            returning: [(Int, StartedLiveTrack)].self
+        ) { group in
+            for (orderIdx, source) in validSources.enumerated() {
                 let authFrame = authorizedStartFrames[source.rawValue] ?? 0
-                let initObj: [String: Any] = [
-                    "mode": "live_session",
-                    "model_dir": modelDir,
-                    "capture_socket": sockPath,
-                    "host_pid": Int32(getpid()),
-                    "source_pid": helperPID,
-                    "authorized_start_frame": NSNumber(value: authFrame),
-                ]
-                let initLine = try JSONSerialization.data(withJSONObject: initObj) + Data([10])
-                try stdinPipe.fileHandleForWriting.write(contentsOf: initLine)
+                group.addTask {
+                    guard !Task.isCancelled else { return (orderIdx, nil) }
+                    var tmpl = Array("/private/tmp/vera-spk-live-XXXXXX".utf8CString)
+                    guard mkdtemp(&tmpl) != nil else { return (orderIdx, nil) }
+                    let sockDir = URL(fileURLWithPath: String(cString: tmpl), isDirectory: true)
+                    try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: sockDir.path)
+                    let sockPath = sockDir.appendingPathComponent("capture.sock").path
 
-                // Wait up to 10s for SpeakerWorker CoreML cold-start ready line off the actor.
-                let readyOK: Bool = await withCheckedContinuation { cont in
-                    DispatchQueue.global(qos: .utility).async {
-                        let fh = stdoutPipe.fileHandleForReading
-                        var buf = Data()
-                        let deadline = Date().addingTimeInterval(10.0)
-                        while Date() < deadline {
-                            var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
-                            if poll(&pfd, 1, 100) > 0 {
-                                let chunk = fh.availableData
-                                if chunk.isEmpty { break }
-                                buf.append(chunk)
-                                if let nl = buf.firstIndex(of: 10) {
-                                    let line = buf.prefix(upTo: nl)
-                                    if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                                       obj["type"] as? String == "ready" {
-                                        cont.resume(returning: true)
-                                        return
+                    let proc = Process()
+                    let stdinPipe = Pipe()
+                    let stdoutPipe = Pipe()
+                    proc.executableURL = workerURL
+                    proc.arguments = ["--production-mode", "--live-session"]
+                    proc.environment = workerEnv
+                    proc.standardInput = stdinPipe
+                    proc.standardOutput = stdoutPipe
+                    proc.standardError = FileHandle.nullDevice
+
+                    do {
+                        try proc.run()
+                        let registered = await self.registerStartingLiveWorker(
+                            proc, for: source, meetingID: meetingID, epoch: epoch, sessionID: sessionID
+                        )
+                        guard registered else {
+                            if proc.isRunning { proc.terminate() }
+                            try? FileManager.default.removeItem(at: sockDir)
+                            return (orderIdx, nil)
+                        }
+
+                        let initObj: [String: Any] = [
+                            "mode": "live_session",
+                            "model_dir": modelDir,
+                            "capture_socket": sockPath,
+                            "host_pid": hostPID,
+                            "source_pid": helperPID,
+                            "authorized_start_frame": NSNumber(value: authFrame),
+                        ]
+                        let initLine = try JSONSerialization.data(withJSONObject: initObj) + Data([10])
+                        try stdinPipe.fileHandleForWriting.write(contentsOf: initLine)
+
+                        // Wait up to 10s for SpeakerWorker CoreML cold-start ready line off the actor.
+                        let readyOK: Bool = await withTaskCancellationHandler {
+                            await withCheckedContinuation { cont in
+                                DispatchQueue.global(qos: .utility).async {
+                                    let fh = stdoutPipe.fileHandleForReading
+                                    var buf = Data()
+                                    let deadline = Date().addingTimeInterval(10.0)
+                                    while Date() < deadline {
+                                        var pfd = pollfd(fd: fh.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                                        if poll(&pfd, 1, 50) > 0 {
+                                            let chunk = fh.availableData
+                                            if chunk.isEmpty { break }
+                                            buf.append(chunk)
+                                            if let nl = buf.firstIndex(of: 10) {
+                                                let line = buf.prefix(upTo: nl)
+                                                if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                                                   obj["type"] as? String == "ready" {
+                                                    cont.resume(returning: true)
+                                                    return
+                                                }
+                                                break
+                                            }
+                                        } else if !proc.isRunning {
+                                            break
+                                        }
                                     }
-                                    break
+                                    cont.resume(returning: false)
                                 }
                             }
+                        } onCancel: {
+                            if proc.isRunning { proc.terminate() }
                         }
-                        cont.resume(returning: false)
+
+                        guard readyOK, proc.isRunning, !Task.isCancelled else {
+                            if proc.isRunning { proc.terminate() }
+                            await self.unregisterStartingLiveWorker(proc, for: source)
+                            try? FileManager.default.removeItem(at: sockDir)
+                            return (orderIdx, nil)
+                        }
+
+                        let track = StartedLiveTrack(
+                            source: source,
+                            process: proc,
+                            stdinHandle: stdinPipe.fileHandleForWriting,
+                            stdoutHandle: stdoutPipe.fileHandleForReading,
+                            socketDir: sockDir,
+                            socketPath: sockPath
+                        )
+                        return (orderIdx, track)
+                    } catch {
+                        if proc.isRunning { proc.terminate() }
+                        await self.unregisterStartingLiveWorker(proc, for: source)
+                        try? FileManager.default.removeItem(at: sockDir)
+                        return (orderIdx, nil)
                     }
                 }
-                // Re-verify session wasn't stopped or switched while CoreML initialized!
-                guard readyOK, proc.isRunning, !Task.isCancelled,
-                      liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
-                    if proc.isRunning { proc.terminate() }
-                    try? FileManager.default.removeItem(at: sockDir)
-                    continue
-                }
+            }
 
-                let worker = LiveTrackWorker(source: source, process: proc, stdinHandle: stdinPipe.fileHandleForWriting, socketDir: sockDir, socketPath: sockPath)
-                liveWorkers[source] = worker
-                if let initialAnchors = liveAnchoredGroupsBySource[source], !initialAnchors.isEmpty {
-                    pushAnchoredGroupsIfNeeded(worker: worker, rawAnchors: initialAnchors)
+            var collected: [(Int, StartedLiveTrack)] = []
+            for await (orderIdx, maybeTrack) in group {
+                if let track = maybeTrack {
+                    collected.append((orderIdx, track))
                 }
-                targets.append(SpeakerLiveTrackTarget(source: source, socketPath: sockPath, workerPID: proc.processIdentifier))
+            }
+            return collected.sorted { $0.0 < $1.0 }
+        }
 
-                let capturedMeeting = meetingID
-                let capturedEpoch = epoch
-                let capturedSession = sessionID
-                let capturedSource = source
-                DispatchQueue.global(qos: .utility).async { [weak self] in
-                    let fh = stdoutPipe.fileHandleForReading
-                    var splitter = ByteLineSplitter(maxLineBytes: nil, initialCapacity: 8_192)
-                    while true {
-                        let chunk = fh.availableData
-                        if chunk.isEmpty { break }
-                        splitter.append(chunk) { line in
-                            if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-                               obj["type"] as? String == "segment_result",
-                               let res = obj["result"] as? [String: Any] {
-                                Task {
-                                    await self?.handleLiveSegmentResult(
-                                        meetingID: capturedMeeting, epoch: capturedEpoch,
-                                        sessionID: capturedSession, source: capturedSource, result: res
-                                    )
-                                }
+        // Re-verify session wasn't stopped, switched, or cancelled while CoreML initialized in parallel!
+        guard !stopped, !Task.isCancelled,
+              liveMeetingID == meetingID, liveEpoch == epoch,
+              liveSessionID == sessionID, liveSessionState == .starting else {
+            for (_, item) in startedByOrder {
+                unregisterStartingLiveWorker(item.process, for: item.source)
+                if item.process.isRunning { item.process.terminate() }
+                try? item.stdinHandle.close()
+                try? item.stdoutHandle.close()
+                try? FileManager.default.removeItem(at: item.socketDir)
+            }
+            return []
+        }
+
+        var targets: [SpeakerLiveTrackTarget] = []
+        for (_, item) in startedByOrder {
+            unregisterStartingLiveWorker(item.process, for: item.source)
+            guard item.process.isRunning else {
+                try? FileManager.default.removeItem(at: item.socketDir)
+                continue
+            }
+            let source = item.source
+            let proc = item.process
+            let stdoutHandle = item.stdoutHandle
+            let worker = LiveTrackWorker(
+                source: source,
+                process: proc,
+                stdinHandle: item.stdinHandle,
+                socketDir: item.socketDir,
+                socketPath: item.socketPath
+            )
+            liveWorkers[source] = worker
+            if let initialAnchors = liveAnchoredGroupsBySource[source], !initialAnchors.isEmpty {
+                pushAnchoredGroupsIfNeeded(worker: worker, rawAnchors: initialAnchors)
+            }
+            targets.append(SpeakerLiveTrackTarget(source: source, socketPath: item.socketPath, workerPID: proc.processIdentifier))
+
+            let capturedMeeting = meetingID
+            let capturedEpoch = epoch
+            let capturedSession = sessionID
+            let capturedSource = source
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                var splitter = ByteLineSplitter(maxLineBytes: nil, initialCapacity: 8_192)
+                while true {
+                    let chunk = stdoutHandle.availableData
+                    if chunk.isEmpty { break }
+                    splitter.append(chunk) { line in
+                        if let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                           obj["type"] as? String == "segment_result",
+                           let res = obj["result"] as? [String: Any] {
+                            Task {
+                                await self?.handleLiveSegmentResult(
+                                    meetingID: capturedMeeting, epoch: capturedEpoch,
+                                    sessionID: capturedSession, source: capturedSource, result: res
+                                )
                             }
                         }
                     }
                 }
-            } catch {
-                if proc.isRunning { proc.terminate() }
-                try? FileManager.default.removeItem(at: sockDir)
             }
         }
 
-        guard liveMeetingID == meetingID, liveEpoch == epoch, liveSessionID == sessionID else {
-            return []
-        }
         if targets.isEmpty { liveSessionState = .degraded }
         return targets
     }
@@ -2511,6 +2922,7 @@ actor SpeakerLocalCoordinator {
         stopLiveSession()
         cancelActiveAnalysis()
         cancelEnrollment()
+        stopUtilityWorker()
     }
 
     func shutdown() {
@@ -2521,6 +2933,7 @@ actor SpeakerLocalCoordinator {
         stopLiveSession()
         cancelActiveAnalysis()
         cancelEnrollment()
+        stopUtilityWorker()
         removalTask?.cancel()
     }
 }

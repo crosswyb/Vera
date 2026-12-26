@@ -193,12 +193,121 @@ public struct SpeakerModelSnapshotStatus: Sendable, Equatable {
 }
 
 /// Exact allowlist SHA-256 CoreML loader used by production SpeakerWorker.
-/// Copies verified files to a disposable 0700 temp directory before loading so
-/// CoreML runtime metadata writes never alter the verified store.
+/// Prepares a verified, deterministic 0700 runtime cache copy keyed by euid + bundle name + manifest digest
+/// so CoreML E5RT compilation caches hit across launches while every load still performs a full single-pass
+/// SHA-256 verification and never mutates the read-only verified model store.
 public enum SpeakerPinnedCoreML {
     public enum Rejection: Error { case unavailable, unapproved }
 
+    public static func manifestDigest(bundleName: String, files allowed: [String: (Int64, String)]) -> String {
+        var hasher = SHA256()
+        hasher.update(data: Data("v1\n\(bundleName)\n".utf8))
+        for (rel, meta) in allowed.sorted(by: { $0.key < $1.key }) {
+            hasher.update(data: Data("\(rel):\(meta.0):\(meta.1.lowercased())\n".utf8))
+        }
+        return hasher.finalize().prefix(8).map { String(format: "%02x", $0) }.joined()
+    }
+
+    public static func deterministicCacheRoot(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL? {
+        if environment["VERA_SPEAKER_EPHEMERAL_SCRATCH"] == "1" {
+            return nil
+        }
+        let uid = geteuid()
+        if let explicit = environment["VERA_SPEAKER_COREML_CACHE_DIR"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty, explicit.hasPrefix("/"), !explicit.contains(".."), !explicit.utf8.contains(0) {
+            return URL(fileURLWithPath: explicit, isDirectory: true)
+        }
+        if let stateDir = VeraWorkspaceIsolation.resolveExplicitDirectory(
+            environment: environment,
+            keys: ["VERA_WORKBENCH_STATE_DIR", "ZSJH_WORKBENCH_STATE_DIR"]
+        ) {
+            return stateDir.appendingPathComponent("CoreMLCache-u\(uid)", isDirectory: true)
+        }
+        let cachesBase = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Caches", isDirectory: true)
+        return cachesBase
+            .appendingPathComponent("ZSJH", isDirectory: true)
+            .appendingPathComponent("SpeakerCoreMLCache-u\(uid)", isDirectory: true)
+    }
+
+    public static func deterministicSlotDirectory(
+        forBundleNamed bundleName: String,
+        files allowed: [String: (Int64, String)],
+        cacheRoot: URL
+    ) -> URL {
+        let stem = bundleName.hasSuffix(".mlmodelc") ? String(bundleName.dropLast(".mlmodelc".count)) : bundleName
+        let digest = manifestDigest(bundleName: bundleName, files: allowed)
+        return cacheRoot.appendingPathComponent("u\(geteuid())-\(stem)-\(digest)", isDirectory: true)
+    }
+
     public static func verifyBundle(_ url: URL, files allowed: [String: (Int64, String)]) throws {
+        try verifyBundle(url, files: allowed, strictPrivateMode: false)
+    }
+
+    public static func verifyBundle(
+        _ url: URL,
+        files allowed: [String: (Int64, String)],
+        strictPrivateMode: Bool
+    ) throws {
+        let permMask: mode_t = strictPrivateMode ? 0o077 : 0o022
+        var root = stat()
+        guard url.pathExtension == "mlmodelc", lstat(url.path, &root) == 0,
+              root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid(), root.st_mode & permMask == 0 else {
+            throw Rejection.unavailable
+        }
+        let canonical = url.standardizedFileURL.resolvingSymlinksInPath()
+        let basePath = canonical.path.hasSuffix("/") ? canonical.path : canonical.path + "/"
+        guard let enumerator = FileManager.default.enumerator(at: canonical, includingPropertiesForKeys: nil) else {
+            throw Rejection.unavailable
+        }
+        var seen: Set<String> = []
+        for case let item as URL in enumerator {
+            let itemPath = item.standardizedFileURL.path
+            guard itemPath.hasPrefix(basePath) else { throw Rejection.unapproved }
+            let local = String(itemPath.dropFirst(basePath.count))
+            var info = stat()
+            guard lstat(item.path, &info) == 0, info.st_uid == geteuid(), info.st_mode & permMask == 0 else {
+                throw Rejection.unapproved
+            }
+            if info.st_mode & S_IFMT == S_IFDIR && ["analytics", "weights"].contains(local) { continue }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
+                  let (size, expected) = allowed[local], info.st_size == size else {
+                throw Rejection.unapproved
+            }
+            let fd = open(item.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard fd >= 0 else { throw Rejection.unapproved }
+            var fdInfo = stat()
+            guard fstat(fd, &fdInfo) == 0,
+                  fdInfo.st_dev == info.st_dev,
+                  fdInfo.st_ino == info.st_ino,
+                  fdInfo.st_mode & S_IFMT == S_IFREG,
+                  fdInfo.st_uid == geteuid(),
+                  fdInfo.st_nlink == 1,
+                  fdInfo.st_size == size else {
+                close(fd)
+                throw Rejection.unapproved
+            }
+            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? handle.close() }
+            var digest = SHA256()
+            var readBytes: Int64 = 0
+            while let slice = try handle.read(upToCount: 1_048_576), !slice.isEmpty {
+                readBytes += Int64(slice.count)
+                guard readBytes <= size else { throw Rejection.unapproved }
+                digest.update(data: slice)
+            }
+            guard readBytes == size,
+                  digest.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+                throw Rejection.unapproved
+            }
+            seen.insert(local)
+        }
+        guard seen == Set(allowed.keys) else { throw Rejection.unapproved }
+    }
+
+    private static func verifySourceBundleMetadata(_ url: URL, files allowed: [String: (Int64, String)]) throws {
         var root = stat()
         guard url.pathExtension == "mlmodelc", lstat(url.path, &root) == 0,
               root.st_mode & S_IFMT == S_IFDIR, root.st_uid == geteuid(), root.st_mode & 0o022 == 0 else {
@@ -220,27 +329,134 @@ public enum SpeakerPinnedCoreML {
             }
             if info.st_mode & S_IFMT == S_IFDIR && ["analytics", "weights"].contains(local) { continue }
             guard info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-                  let (size, expected) = allowed[local], info.st_size == size else {
-                throw Rejection.unapproved
-            }
-            let fd = open(item.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-            guard fd >= 0 else { throw Rejection.unapproved }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-            defer { try? handle.close() }
-            var digest = SHA256()
-            var readBytes: Int64 = 0
-            while let slice = try handle.read(upToCount: 1_048_576), !slice.isEmpty {
-                readBytes += Int64(slice.count)
-                guard readBytes <= size else { throw Rejection.unapproved }
-                digest.update(data: slice)
-            }
-            guard readBytes == size,
-                  digest.finalize().map({ String(format: "%02x", $0) }).joined() == expected else {
+                  let (size, _) = allowed[local], info.st_size == size else {
                 throw Rejection.unapproved
             }
             seen.insert(local)
         }
         guard seen == Set(allowed.keys) else { throw Rejection.unapproved }
+    }
+
+    private static func ensureOwnedPrivateCacheRoot(_ root: URL) throws -> URL {
+        let fm = FileManager.default
+        let uid = geteuid()
+        let parent = root.deletingLastPathComponent()
+        if !fm.fileExists(atPath: parent.path) {
+            try fm.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        }
+        var st = stat()
+        if lstat(root.path, &st) != 0 {
+            guard errno == ENOENT else { throw Rejection.unavailable }
+            if mkdir(root.path, 0o700) != 0 && errno != EEXIST {
+                throw Rejection.unavailable
+            }
+            guard lstat(root.path, &st) == 0 else { throw Rejection.unavailable }
+        }
+        guard (st.st_mode & S_IFMT) == S_IFDIR, st.st_uid == uid else {
+            throw Rejection.unapproved
+        }
+        if (st.st_mode & 0o077) != 0 {
+            guard chmod(root.path, 0o700) == 0,
+                  lstat(root.path, &st) == 0,
+                  (st.st_mode & S_IFMT) == S_IFDIR,
+                  st.st_uid == uid,
+                  (st.st_mode & 0o077) == 0 else {
+                throw Rejection.unapproved
+            }
+        }
+        guard let cReal = Darwin.realpath(root.path, nil) else {
+            throw Rejection.unavailable
+        }
+        defer { free(cReal) }
+        return URL(fileURLWithPath: String(cString: cReal), isDirectory: true)
+    }
+
+    private static func removeEntrySafely(_ url: URL) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return }
+        if (st.st_mode & S_IFMT) == S_IFLNK || (st.st_mode & S_IFMT) == S_IFREG {
+            _ = Darwin.unlink(url.path)
+        } else {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    private static func acquireFlock(_ fd: Int32, operation: Int32) throws {
+        while flock(fd, operation) != 0 {
+            if errno == EINTR { continue }
+            throw Rejection.unavailable
+        }
+    }
+
+    private static func copyAllowedBundleFiles(
+        from sourceBundle: URL,
+        to destBundle: URL,
+        files allowed: [String: (Int64, String)]
+    ) throws {
+        let uid = geteuid()
+        guard mkdir(destBundle.path, 0o700) == 0 else { throw Rejection.unavailable }
+        _ = chmod(destBundle.path, 0o700)
+        var createdSubdirs: Set<String> = []
+        let chunkSize = 1_048_576
+        var buffer = [UInt8](repeating: 0, count: chunkSize)
+
+        for (rel, meta) in allowed.sorted(by: { $0.key < $1.key }) {
+            let parts = rel.split(separator: "/").map(String.init)
+            if parts.count > 1 {
+                let subdir = parts.dropLast().joined(separator: "/")
+                guard ["analytics", "weights"].contains(subdir) else { throw Rejection.unapproved }
+                if createdSubdirs.insert(subdir).inserted {
+                    let subURL = destBundle.appendingPathComponent(subdir, isDirectory: true)
+                    guard mkdir(subURL.path, 0o700) == 0 else { throw Rejection.unavailable }
+                    _ = chmod(subURL.path, 0o700)
+                }
+            }
+            let srcPath = sourceBundle.appendingPathComponent(rel).path
+            let srcFD = open(srcPath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+            guard srcFD >= 0 else { throw Rejection.unapproved }
+            defer { close(srcFD) }
+            var srcStat = stat()
+            guard fstat(srcFD, &srcStat) == 0,
+                  (srcStat.st_mode & S_IFMT) == S_IFREG,
+                  srcStat.st_uid == uid,
+                  srcStat.st_nlink == 1,
+                  srcStat.st_size == meta.0 else {
+                throw Rejection.unapproved
+            }
+
+            let dstPath = destBundle.appendingPathComponent(rel).path
+            let dstFD = open(dstPath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            guard dstFD >= 0 else { throw Rejection.unavailable }
+            defer { close(dstFD) }
+            _ = fchmod(dstFD, 0o600)
+
+            var totalCopied: Int64 = 0
+            while true {
+                let nRead = buffer.withUnsafeMutableBytes { raw in
+                    Darwin.read(srcFD, raw.baseAddress!, raw.count)
+                }
+                if nRead < 0 {
+                    if errno == EINTR { continue }
+                    throw Rejection.unavailable
+                }
+                if nRead == 0 { break }
+                totalCopied += Int64(nRead)
+                guard totalCopied <= meta.0 else { throw Rejection.unapproved }
+                var written = 0
+                while written < nRead {
+                    let nWrite = buffer.withUnsafeBytes { raw in
+                        Darwin.write(dstFD, raw.baseAddress!.advanced(by: written), nRead - written)
+                    }
+                    if nWrite < 0 {
+                        if errno == EINTR { continue }
+                        throw Rejection.unavailable
+                    }
+                    if nWrite == 0 { throw Rejection.unavailable }
+                    written += nWrite
+                }
+            }
+            guard totalCopied == meta.0 else { throw Rejection.unapproved }
+        }
     }
 
     private static let scratchLock = NSLock()
@@ -257,7 +473,11 @@ public enum SpeakerPinnedCoreML {
         }
     }
 
-    public static func loadIsolated(_ sourceBundle: URL, files allowed: [String: (Int64, String)], computeUnits: MLComputeUnits = .cpuAndNeuralEngine) throws -> (model: MLModel, cleanup: () -> Void) {
+    private static func loadEphemeralScratch(
+        _ sourceBundle: URL,
+        files allowed: [String: (Int64, String)],
+        computeUnits: MLComputeUnits
+    ) throws -> (model: MLModel, cleanup: () -> Void) {
         try verifyBundle(sourceBundle, files: allowed)
         var template = Array("/private/tmp/vera-spk-coreml-XXXXXX".utf8CString)
         guard mkdtemp(&template) != nil else { throw Rejection.unavailable }
@@ -281,6 +501,117 @@ public enum SpeakerPinnedCoreML {
             try? FileManager.default.removeItem(atPath: scratchPath)
             throw error
         }
+    }
+
+    private static func isValidPrivateSlot(_ slotDir: URL, bundle destBundle: URL, files allowed: [String: (Int64, String)]) -> Bool {
+        var slotSt = stat()
+        guard lstat(slotDir.path, &slotSt) == 0,
+              (slotSt.st_mode & S_IFMT) == S_IFDIR,
+              slotSt.st_uid == geteuid(),
+              (slotSt.st_mode & 0o077) == 0 else {
+            return false
+        }
+        do {
+            try verifyBundle(destBundle, files: allowed, strictPrivateMode: true)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    public static func loadIsolated(
+        _ sourceBundle: URL,
+        files allowed: [String: (Int64, String)],
+        computeUnits: MLComputeUnits = .cpuAndNeuralEngine,
+        cacheRootOverride: URL? = nil
+    ) throws -> (model: MLModel, cleanup: () -> Void) {
+        let resolvedCacheRoot: URL?
+        if let override = cacheRootOverride {
+            resolvedCacheRoot = override
+        } else {
+            resolvedCacheRoot = deterministicCacheRoot()
+        }
+        guard let cacheRoot = resolvedCacheRoot else {
+            return try loadEphemeralScratch(sourceBundle, files: allowed, computeUnits: computeUnits)
+        }
+
+        // Fast lstat-only structural check on sourceBundle (missing/uninstalled/symlinked source fails immediately).
+        try verifySourceBundleMetadata(sourceBundle, files: allowed)
+
+        let canonicalRoot = try ensureOwnedPrivateCacheRoot(cacheRoot)
+        let bundleName = sourceBundle.lastPathComponent
+        let slotDir = deterministicSlotDirectory(forBundleNamed: bundleName, files: allowed, cacheRoot: canonicalRoot)
+        let destBundle = slotDir.appendingPathComponent(bundleName, isDirectory: true)
+        let lockURL = canonicalRoot.appendingPathComponent(".lock-\(slotDir.lastPathComponent)")
+
+        let lockFD = open(lockURL.path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard lockFD >= 0 else {
+            throw (errno == ELOOP) ? Rejection.unapproved : Rejection.unavailable
+        }
+        defer {
+            _ = flock(lockFD, LOCK_UN)
+            close(lockFD)
+        }
+        var lockSt = stat()
+        guard fstat(lockFD, &lockSt) == 0,
+              (lockSt.st_mode & S_IFMT) == S_IFREG,
+              lockSt.st_uid == geteuid(),
+              lockSt.st_nlink == 1 else {
+            throw Rejection.unapproved
+        }
+        _ = fchmod(lockFD, 0o600)
+
+        let config = MLModelConfiguration()
+        config.computeUnits = computeUnits
+
+        // Fast path under shared lock: single-pass full SHA-256 verification directly on deterministic slot ->
+        // zero-copy MLModel(contentsOf:) hitting CoreML E5RT compiled cache.
+        try acquireFlock(lockFD, operation: LOCK_SH)
+        if isValidPrivateSlot(slotDir, bundle: destBundle, files: allowed) {
+            let model = try MLModel(contentsOf: destBundle, configuration: config)
+            return (model, {})
+        }
+
+        // Cache miss or integrity/permission/symlink anomaly: upgrade to exclusive lock and atomically rebuild.
+        _ = flock(lockFD, LOCK_UN)
+        try acquireFlock(lockFD, operation: LOCK_EX)
+
+        // Re-check after acquiring LOCK_EX in case a sibling process just populated the slot.
+        if isValidPrivateSlot(slotDir, bundle: destBundle, files: allowed) {
+            try acquireFlock(lockFD, operation: LOCK_SH)
+            let model = try MLModel(contentsOf: destBundle, configuration: config)
+            return (model, {})
+        }
+
+        let stagingName = ".staging-\(getpid())-\(UUID().uuidString)"
+        let stagingSlot = canonicalRoot.appendingPathComponent(stagingName, isDirectory: true)
+        let stagingPath = stagingSlot.path
+        guard mkdir(stagingPath, 0o700) == 0 else { throw Rejection.unavailable }
+        _ = chmod(stagingPath, 0o700)
+        scratchLock.withLock { _ = activeScratchPaths.insert(stagingPath) }
+        var promoted = false
+        defer {
+            scratchLock.withLock { _ = activeScratchPaths.remove(stagingPath) }
+            if !promoted {
+                try? FileManager.default.removeItem(atPath: stagingPath)
+            }
+        }
+
+        let stagedBundle = stagingSlot.appendingPathComponent(bundleName, isDirectory: true)
+        try copyAllowedBundleFiles(from: sourceBundle, to: stagedBundle, files: allowed)
+        // Single-pass full SHA-256 verification on staged copy before atomic publish.
+        try verifyBundle(stagedBundle, files: allowed, strictPrivateMode: true)
+
+        removeEntrySafely(slotDir)
+        guard Darwin.rename(stagingPath, slotDir.path) == 0 else {
+            throw Rejection.unavailable
+        }
+        promoted = true
+
+        // Downgrade to shared lock while CoreML opens the verified deterministic bundle.
+        try acquireFlock(lockFD, operation: LOCK_SH)
+        let model = try MLModel(contentsOf: destBundle, configuration: config)
+        return (model, {})
     }
 }
 
