@@ -529,6 +529,34 @@ struct NativePerfR3AudioQwenSmoke {
         let qFellBack = await MainActor.run { qwenResume.lastResumeFellBackToFullDecode }
         try require(qUsedRange && !qFellBack && qwenEvs.last?.audioEndMS == 60_000, "runQwenLocal timeRange resume failed")
 
+        // A reader that ignores the requested range may still return valid PCM.
+        // Confirm its first timestamp before acknowledging any chunk of a long file.
+        let ignoredSeek = root.appendingPathComponent("ignored-seek.wav")
+        try SpeechPCM.wav([Int16](repeating: 0, count: 100 * SpeechPCM.rate)).write(to: ignoredSeek)
+        for config in [speechCfg, qwenCfg] {
+            let transcription = await MainActor.run {
+                let ignoreRange: FileTranscription.DecoderOpener = { asset, format, _ in
+                    try await FileAudioDecoder.open(asset, format: format, range: nil)
+                }
+                if config.provider == "dashscope" {
+                    return FileTranscription(cloudTransport: { _ in throw CloudSpeechError.invalidAudio },
+                                             decoderOpener: ignoreRange)
+                }
+                return FileTranscription(qwenClient: .shared, qwenInstalledOverride: true, decoderOpener: ignoreRange)
+            }
+            var offsets: [Int] = []
+            await MainActor.run {
+                transcription.onEvent = { event in
+                    if let ms = event.audioEndMS { offsets.append(ms) }
+                }
+            }
+            try await transcription.run(url: ignoredSeek, meetingID: "m-r3", epoch: "ignored-seek",
+                                        speech: config, lease: SpeechLease(seconds: 30), startMS: 10_000)
+            let fallback = await MainActor.run { transcription.lastResumeFellBackToFullDecode }
+            try require(fallback && offsets.last == 100_000 && offsets == Array(Set(offsets)).sorted(),
+                        "An ignored seek must restart before any progress is reported")
+        }
+
         let qwenFallback = await MainActor.run {
             FileTranscription(
                 qwenClient: .shared,

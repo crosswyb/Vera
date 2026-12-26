@@ -344,13 +344,12 @@ public final class FileTranscription {
 
     /// Opens a decoder for resuming at `requestedStartMS`. When `requestedStartMS >= 5_000`,
     /// seeks with a 1,000 ms preroll to warm AAC/MP3 MDCT overlap and the resampler; if opening
-    /// or probing the first buffer fails or yields 0 frames, transparently falls back to t=0.
+    /// or validating the first buffer fails, fall back before committing any audio.
     private func openResumeDecoder(asset: AVURLAsset, requestedStartMS: Int, startFrame: Int) async throws -> ResumeDecoderAttempt {
         lastResumeUsedTimeRange = false
         lastResumeFellBackToFullDecode = false
         if requestedStartMS >= Self.timeRangeResumeMinStartMS {
             let prerollStartMS = max(0, requestedStartMS - Self.timeRangeResumePrerollMS)
-            let prerollStartFrame = Int((Double(prerollStartMS) * Double(SpeechPCM.rate) / 1000).rounded())
             let range = CMTimeRange(
                 start: CMTime(value: Int64(prerollStartMS), timescale: 1000),
                 duration: .positiveInfinity
@@ -358,39 +357,32 @@ public final class FileTranscription {
             do {
                 let ranged = try await decoderOpener(asset, nil, range)
                 do {
-                    if let first = try ranged.nextBuffer() {
-                        let effectiveSeekFrame: Int
-                        if let firstPTS = ranged.firstPresentationTimeSeconds, firstPTS.isFinite {
-                            let ptsMS = firstPTS * 1000.0
-                            if ptsMS >= Double(prerollStartMS) - 500.0 && ptsMS <= Double(requestedStartMS) {
-                                effectiveSeekFrame = Int((firstPTS * Double(SpeechPCM.rate)).rounded())
-                            } else {
-                                effectiveSeekFrame = prerollStartFrame
-                            }
-                        } else {
-                            effectiveSeekFrame = prerollStartFrame
-                        }
-                        lastResumeUsedTimeRange = true
-                        return ResumeDecoderAttempt(
-                            decoder: ranged,
-                            firstBuffer: first,
-                            prefixFramesToSkip: max(0, startFrame - effectiveSeekFrame),
-                            usedTimeRange: true
-                        )
-                    } else {
-                        ranged.cancel()
-                        lastResumeFellBackToFullDecode = true
+                    // A usable buffer does not prove a seek succeeded. An ignored
+                    // range can otherwise publish several misaligned chunks before
+                    // the total duration check at EOF detects the discrepancy.
+                    guard let first = try ranged.nextBuffer(),
+                          let pts = ranged.firstPresentationTimeSeconds, pts.isFinite,
+                          pts * 1000 >= Double(prerollStartMS - 500),
+                          pts * 1000 <= Double(requestedStartMS) else {
+                        throw CloudSpeechError.invalidAudio
                     }
-                } catch is CancellationError {
-                    ranged.cancel()
-                    throw CancellationError()
+                    let seekFrame = Int((pts * Double(SpeechPCM.rate)).rounded())
+                    lastResumeUsedTimeRange = true
+                    return ResumeDecoderAttempt(
+                        decoder: ranged,
+                        firstBuffer: first,
+                        prefixFramesToSkip: max(0, startFrame - seekFrame),
+                        usedTimeRange: true
+                    )
                 } catch {
                     ranged.cancel()
-                    lastResumeFellBackToFullDecode = true
+                    throw error
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
+                try Task.checkCancellation()
+                guard !cancelled else { throw CancellationError() }
                 lastResumeFellBackToFullDecode = true
             }
         }
