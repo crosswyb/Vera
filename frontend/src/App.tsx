@@ -303,6 +303,10 @@ interface TranscriptHistory {
   recheckRefinements?: boolean
 }
 
+function isInterimSegment(segment: TranscriptSegment): boolean {
+  return segment.type === 'transcript.interim' || segment.interim === true
+}
+
 // A fallback can settle in place without a new event or revision. Only a
 // fresh snapshot (not a cached 304) warrants revisiting pending history.
 function queueRefinementChecks(history: TranscriptHistory, latestIds: Set<string>): TranscriptHistory {
@@ -313,7 +317,7 @@ function queueRefinementChecks(history: TranscriptHistory, latestIds: Set<string
     return history.recheckRefinements ? history : { ...history, recheckRefinements: true }
   }
   const positions = pending
-    .filter(s => !s.interim && segmentKey(s) && !latestIds.has(segmentKey(s)))
+    .filter(s => !isInterimSegment(s) && segmentKey(s) && !latestIds.has(segmentKey(s)))
     .map(segmentEventSeq)
     .filter((seq): seq is number => seq !== null && Number.isSafeInteger(seq) && seq > 0)
     .sort((a, b) => a - b)
@@ -358,18 +362,26 @@ function advanceTranscriptWindow(
   if (previous === current) return history
   const retracted = new Set(current.transcript_page?.retracted_ids ?? [])
   const latestIds = new Set(current.segments.map(segmentKey))
-  const before = current.segments.length ? segmentEventSeq(current.segments[0]) : null
+  const first = current.segments[0]
+  const before = current.transcript_page?.next_before ?? (first ? segmentEventSeq(first) : null)
   const slidOut = previous.segments.filter((segment) => {
     const key = segmentKey(segment)
-    if (!key || latestIds.has(key) || retracted.has(key)) return false
+    if (!key || isInterimSegment(segment) || latestIds.has(key) || retracted.has(key)) return false
     const seq = segmentEventSeq(segment)
-    if (seq !== null && before !== null) return seq < before
+    if (seq !== null && before !== null) {
+      // Older servers use the first visible sequence even if a durable
+      // final sorts just before a provisional row at the same position.
+      return seq < before || (seq === before && first && isInterimSegment(first) && key < segmentKey(first))
+    }
     return current.segments.length >= 120
   })
 
   // A revision keeps its segment ID but moves to a new event. Only event
   // positions establish continuity, even when all previous IDs were retracted.
-  const after = previous.segments.reduce((max, segment) => Math.max(max, segmentEventSeq(segment) ?? 0), 0)
+  // An interim borrows the next event number. It cannot certify that the
+  // corresponding durable final has been fetched.
+  const after = previous.segments.reduce((max, segment) =>
+    isInterimSegment(segment) ? max : Math.max(max, segmentEventSeq(segment) ?? 0), 0)
   let gaps = history.gaps
   if (current.transcript_page?.has_more && before !== null && after > 0 && before > after + 1) {
     const gap = { after, before, failures: 0 }
@@ -2430,7 +2442,12 @@ export function App() {
     : ''
   const visibleSegmentsCacheRef = useRef<LiveVisibleSegmentsCache | null>(null)
   const visibleSegments = useMemo(() => {
-    const latest = activeSnapshot?.segments ?? []
+    // Snapshot rows identify provisional text by type. The transcript and
+    // speaker controls consume the older boolean presentation flag.
+    const rows = activeSnapshot?.segments ?? []
+    const latest = rows.some(s => s.type === 'transcript.interim' && !s.interim)
+      ? rows.map(s => s.type === 'transcript.interim' && !s.interim ? { ...s, interim: true } : s)
+      : rows
     const older = activeOlderPage?.segments ?? []
     const nextCache = mergeLiveVisibleSegments(visibleSegmentsCacheRef.current, {
       meetingId: activeSnapshot?.meeting.id ?? '',

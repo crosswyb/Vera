@@ -1,4 +1,4 @@
-import { act, cleanup, render } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import App from '../App'
 import { clearApiEtagCache, createApiClient, getApiEtagCacheStats } from '../lib/api'
@@ -6,6 +6,7 @@ import { formatDeltaCursorQuery } from '../lib/snapshotMerge'
 
 afterEach(() => {
   cleanup()
+  vi.restoreAllMocks()
   clearApiEtagCache()
   vi.unstubAllGlobals()
   vi.useRealTimers()
@@ -91,4 +92,80 @@ it.each([[4200, 1], [3200, 1100]])('keeps the %i KiB baseline and %i KiB delta w
   })
   expect(merged.questions.length + merged.documents.length).toBeGreaterThan(4 * 1024 * 1024)
   expect(getApiEtagCacheStats()).toEqual({ entries: 0, bytes: 0 })
+})
+
+it.each(['end', 'promote', 'retract', 'gap'])('retains loaded finals across a provisional sequence tie and %s', async (outcome) => {
+  vi.useFakeTimers()
+  vi.setSystemTime(1_766_000_100_000)
+  vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(60_000)
+  window.sessionStorage.setItem('wb_access', 'synthetic')
+  window.history.replaceState(null, '', '#meeting/cursor-test/transcript')
+  const lines = Array.from({ length: 126 }, (_, i) => ({
+    meeting_id: meeting.id, segment_id: 'ep:microphone:' + (i + 1), source: 'microphone',
+    type: 'transcript.final', event_seq: i + 1, revision: 1, text: '正式第' + (i + 1) + '句',
+  }))
+  const provisional = {
+    ...lines[3], segment_id: 'ep:system:pending', source: 'system',
+    type: 'transcript.interim', text: '暂存发言', event_seq: outcome === 'gap' ? 123 : 4,
+  }
+  const promoted = { ...provisional, type: 'transcript.final', event_seq: 124, revision: 2, text: '系统声定稿' }
+  const ranges: string[] = []
+  let phase = 0
+  vi.stubGlobal('fetch', async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/home')) return Response.json({ member: { role: 'owner' }, meetings: [meeting], materials: [] })
+    if (path.endsWith('/segments?before=4')) return Response.json({ segments: lines.slice(0, 3), has_more: false })
+    if (path.includes('/segments?')) {
+      ranges.push(path.split('?')[1])
+      return Response.json({ segments: [lines[122]], has_more: false })
+    }
+    if (!path.includes('/snapshot')) return Response.json({})
+    const tag = '"window-' + phase + '"'
+    if (new Headers(init?.headers).get('If-None-Match') === tag) {
+      return new Response(null, { status: 304, headers: { ETag: tag } })
+    }
+    let segments = [lines[3], provisional, ...lines.slice(4, 122)]
+    if (outcome === 'gap') {
+      segments = phase === 0 ? [...lines.slice(3, 122), provisional] : lines.slice(123)
+    } else if (phase === 1) {
+      segments = [provisional, ...lines.slice(4, 123)]
+    } else if (phase === 2) {
+      segments = [...lines.slice(4, 123), outcome === 'promote' ? promoted : lines[123]]
+    }
+    const retracted = phase === 2 && outcome === 'retract' ? [provisional.segment_id] : []
+    // The earlier full-only server used 4 at the tie. The paired delta
+    // server uses 5 to allow paging the excluded final at sequence 4.
+    const legacyBoundary = phase === 1 && outcome === 'retract'
+    return Response.json({
+      meeting: outcome === 'end' && phase === 2 ? { ...meeting, state: 'ended' } : meeting,
+      segments, questions: [], documents: [],
+      transcript_page: {
+        has_more: true, next_before: phase === 0 || legacyBoundary ? 4 : outcome === 'gap' ? 124 : 5,
+        retracted_ids: retracted, revision_epoch: retracted.length,
+      },
+    }, { headers: { ETag: tag } })
+  })
+  const flush = async (ms = 0) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms) }) }
+  const poll = async () => {
+    window.dispatchEvent(new CustomEvent('zsjh-meeting-dirty', { detail: { meetingId: meeting.id } }))
+    await flush(60)
+    await flush()
+  }
+  render(<App />)
+  await flush()
+  fireEvent.click(screen.getByText(/查看更早发言/))
+  await flush()
+  expect(screen.getByText('正式第1句')).toBeInTheDocument()
+  const row = screen.getByText('暂存发言').closest('[data-segment-id]')
+  expect.soft(row).toHaveTextContent('识别中')
+  expect.soft(row).not.toHaveTextContent('原话 / 回听')
+  phase = 1
+  await poll()
+  expect.soft(screen.queryAllByText('正式第4句')).toHaveLength(1)
+  phase = 2
+  await poll()
+  await poll()
+  expect.soft(screen.queryByText('暂存发言')).not.toBeInTheDocument()
+  expect.soft(screen.queryAllByText('正式第123句')).toHaveLength(1)
+  expect.soft(screen.queryAllByText('系统声定稿')).toHaveLength(outcome === 'promote' ? 1 : 0)
+  expect(ranges).toEqual(outcome === 'gap' ? ['before=124&after=122'] : [])
 })
