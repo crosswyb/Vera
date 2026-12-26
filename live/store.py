@@ -567,6 +567,8 @@ class LiveStore:
                     "idx_wb_m_audio_arch_pend_v2", "idx_wb_m_no_output_root", "idx_wb_m_recover_extra",
                     "idx_wb_seg_reordered_v2", "idx_wb_m_dir", "idx_wb_m_out_root", "idx_wb_m_nested_path_v2",
                     "wb_feishu_dispatch", "wb_feishu_versions",
+                    "idx_feishu_job_proj_created", "idx_feishu_receipt_proj_del", "idx_feishu_receipt_exp",
+                    "idx_spk_analysis_job_id", "idx_wb_local_material_mid_created",
                     "idx_wb_q_meta_mid", "idx_wb_d_meta_mid", "idx_wb_seg_meta_seq", "idx_wb_seg_meta_seq_id",
                     "idx_wb_seg_stream_audio_end", "idx_wb_seg_stream_legacy",
                     "idx_wb_seg_meta_disputed", "idx_wb_seg_meta_retracted", "idx_wb_seg_fts_dirty",
@@ -691,6 +693,12 @@ class LiveStore:
                 db.execute(f"""CREATE INDEX IF NOT EXISTS idx_wb_spk_ev_link_person
                     ON records(kind, json_extract(data,'$.project_id'), json_extract(data,'$.owner_id'), json_extract(data,'$.person_id'), id)
                     WHERE {WB_SPK_EV_LINK_PERSON_WHERE}""")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
+                db.execute("""CREATE INDEX IF NOT EXISTS idx_spk_analysis_job_id
+                    ON records(json_extract(data,'$.project_id'), json_extract(data,'$.analysis_job.job_id'))
+                    WHERE kind='wb_voice_local_meeting' AND json_extract(data,'$.analysis_job.job_id') IS NOT NULL""")
                 self._init_derived_schema(db)
                 if db.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_USER_VERSION:
                     self.run_storage_migration_v2(db)
@@ -731,6 +739,8 @@ class LiveStore:
             doc_id TEXT PRIMARY KEY, meeting_id TEXT NOT NULL, file_name TEXT NOT NULL,
             chunk_count INTEGER NOT NULL, created_at REAL NOT NULL, extraction_note TEXT NOT NULL DEFAULT '',
             UNIQUE(meeting_id, file_name))""")
+        db.execute("""CREATE INDEX IF NOT EXISTS idx_wb_local_material_mid_created
+            ON wb_local_material(meeting_id, created_at, doc_id)""")
         if "extraction_note" not in {row[1] for row in db.execute("PRAGMA table_info(wb_local_material)")}:
             db.execute("ALTER TABLE wb_local_material ADD COLUMN extraction_note TEXT NOT NULL DEFAULT ''")
             db.execute("""UPDATE wb_local_material SET extraction_note='旧版资料未记录逐页提取情况，仅检索已提取的文字。'

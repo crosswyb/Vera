@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from urllib.parse import urlsplit
 
 from live.artifact_writer import digest
-from live.feishu_receipts import RECEIPT, expire, finish_detached
+from live.feishu_receipts import RECEIPT, expire, finish_detached, has_expired_receipts
 from live.feishu_cli import DOC, FeishuCLI, _plain_markdown, _safe_text, official_url
 from live.meeting_references import has_local_material
 from live.store import (
@@ -498,20 +498,25 @@ class FeishuSync:
         self.store, self.cli = store, cli
         self.on_work_available = None
         self.next_expiry_check = time.monotonic() + 3600
+        needed_indexes = (
+            'wb_feishu_dispatch',
+            'wb_feishu_versions',
+            'idx_feishu_job_proj_created',
+            'idx_feishu_receipt_proj_del',
+            'idx_feishu_receipt_exp',
+        )
         with self.store.read_transaction() as db:
             existing = {
                 row[0]
                 for row in db.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('wb_feishu_dispatch','wb_feishu_versions')"
+                    """SELECT name FROM sqlite_master WHERE type='index'
+                       AND name IN ('wb_feishu_dispatch','wb_feishu_versions',
+                                    'idx_feishu_job_proj_created','idx_feishu_receipt_proj_del',
+                                    'idx_feishu_receipt_exp')"""
                 )
             }
-            has_expired = bool(
-                db.execute(
-                    "SELECT 1 FROM records WHERE kind=? AND json_extract(data,'$.expires_at')<=? LIMIT 1",
-                    (RECEIPT, time.time()),
-                ).fetchone()
-            )
-        if len(existing) < 2 or has_expired:
+            has_expired = has_expired_receipts(db, indexed="idx_feishu_receipt_exp" in existing)
+        if len(existing) < len(needed_indexes) or has_expired:
             with self.store.transaction() as db:
                 if has_expired:
                     expire(db)
@@ -519,6 +524,12 @@ class FeishuSync:
                     db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_dispatch ON records(json_extract(data,'$.state'),json_extract(data,'$.updated_at')) WHERE kind='wb_feishu_job'")
                 if "wb_feishu_versions" not in existing:
                     db.execute("CREATE INDEX IF NOT EXISTS wb_feishu_versions ON records(json_extract(data,'$.question_id'),json_extract(data,'$.revision'),json_extract(data,'$.created_at')) WHERE kind='wb_feishu_job'")
+                if "idx_feishu_job_proj_created" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_job_proj_created ON records(json_extract(data,'$.project_id'), json_extract(data,'$.created_at') DESC, id) WHERE kind='wb_feishu_job'")
+                if "idx_feishu_receipt_proj_del" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_proj_del ON records(json_extract(data,'$.project_id'), json_extract(data,'$.deleted_at') DESC, id) WHERE kind='wb_feishu_deleted_receipt'")
+                if "idx_feishu_receipt_exp" not in existing:
+                    db.execute("CREATE INDEX IF NOT EXISTS idx_feishu_receipt_exp ON records(json_extract(data,'$.expires_at'), id) WHERE kind='wb_feishu_deleted_receipt' AND json_extract(data,'$.expires_at') IS NOT NULL")
 
     def _notify(self):
         callback = self.on_work_available
@@ -658,9 +669,12 @@ class FeishuSync:
     def recent(self, principal, *, for_display=False, db=None):
         with self.store.read_transaction() if db is None else nullcontext(db) as db:
             self.store._acl(db, principal, principal['project_id'], {'owner'})
-            jobs = [json.loads(row[0]) for row in db.execute("""SELECT data FROM records WHERE kind=?
-                    AND json_extract(data,'$.project_id')=? ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50""",
-                    (JOB, principal['project_id']))]
+            jobs = [json.loads(row[0]) for row in db.execute(
+                    """SELECT data FROM records
+                       WHERE kind='wb_feishu_job'
+                         AND json_extract(data,'$.project_id')=?
+                       ORDER BY json_extract(data,'$.created_at') DESC LIMIT 50""",
+                    (principal['project_id'],))]
             if for_display:
                 for job in jobs:
                     job['approvals'] = _approval_history(job)

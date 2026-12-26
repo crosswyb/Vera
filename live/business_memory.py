@@ -1084,7 +1084,9 @@ class BusinessMemory:
                     if pair is not None:
                         seg_cache[pair] = seg
 
-    def _preload_project_validation_caches(self, db, project, memo, *, include_snapshots=False, all_meetings=None):
+    def _preload_project_validation_caches(
+        self, db, project, memo, *, include_snapshots=False, all_meetings=None, seg_stats=None
+    ):
         prefix, upper = project + ":", project + ";"
         if all_meetings is None:
             all_meetings = [
@@ -1119,17 +1121,9 @@ class BusinessMemory:
         ):
             art_revoked[row_id] = True
         memo["artifact_revoked_complete"] = True
-        seg_stats = None
         if include_snapshots:
-            seg_stats = {
-                r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0))
-                for r in db.execute(
-                    """SELECT meeting_id, COUNT(*), COALESCE(MAX(event_seq), 0), COALESCE(SUM(text_len), 0)
-                       FROM wb_segment_meta
-                       WHERE type='transcript.final' AND transcript_disputed=0
-                       GROUP BY meeting_id"""
-                )
-            }
+            if seg_stats is None:
+                seg_stats = self._view_segment_stats(db)
             snapshots_by_mid = memo["snapshots"]
             for m in all_meetings:
                 mid = m["id"]
@@ -1145,6 +1139,20 @@ class BusinessMemory:
     def _hotwords_epoch(db):
         row = db.execute("SELECT token FROM wb_business_memory_epoch WHERE id=1").fetchone()
         return row[0] if row else ""
+
+    @staticmethod
+    def _view_segment_stats(db):
+        # Per-meeting totals are part of the settings response. Aggregate
+        # changes in different meetings can cancel each other out.
+        return {
+            r[0]: (int(r[1] or 0), int(r[2] or 0), int(r[3] or 0))
+            for r in db.execute(
+                """SELECT meeting_id, COUNT(*), COALESCE(MAX(event_seq), 0), COALESCE(SUM(text_len), 0)
+                   FROM wb_segment_meta
+                   WHERE type='transcript.final' AND transcript_disputed=0
+                   GROUP BY meeting_id"""
+            )
+        }
 
     def _migrate_artifact_sources(self, db):
         marker = "finished_memory_source_receipts_v1"
@@ -4119,26 +4127,39 @@ class BusinessMemory:
         quality_view = self._quality_trial()
         today = _today()
         artifact_ask_available = self._artifact_ask_available()
-        # PRAGMA data_version is only comparable on the same SQLite connection.
-        # A new pooled reader can start at the same counter after a revocation.
-        cache_key = (db, project, recipient_id, quality_view, today)
+        # Decouple _view_cache from unrelated in-process store.write_version bumps.
+        # trg_bm_epoch_* + trg_bm_epoch_v2_* cover all memory/meeting/dirty-seg writes;
+        # _view_segment_stats covers transcript_chars on active/unreferenced meetings;
+        # store.sync_external_version() -> external_version covers out-of-process writes
+        # (even if triggers were bypassed or epoch tokens were reset by a legacy client).
+        cache_key = (project, recipient_id, quality_view, today)
         cache_ver = None
+        ext_ver = None
+        seg_stats = None
         if expected_version is not None:
+            sync_fn = getattr(self.store, "sync_external_version", None)
+            if sync_fn is not None:
+                sync_fn()
+            ext_ver = getattr(self.store, "external_version", 0)
             bm_epoch = self._hotwords_epoch(db)
-            data_ver = db.execute("PRAGMA data_version").fetchone()[0]
-            if self.store.write_version == expected_version:
-                cache_ver = (data_ver, expected_version, bm_epoch, artifact_ask_available)
-                raw_json = None
-                with self._view_cache_lock:
-                    cached = self._view_cache.get(cache_key)
-                    if cached is not None and cached[0] == cache_ver:
-                        raw_json = cached[1]
-                if raw_json is not None:
-                    return json.loads(raw_json)
+            seg_stats = self._view_segment_stats(db)
+            cache_ver = (ext_ver, bm_epoch, seg_stats, artifact_ask_available)
+            raw_json = None
+            with self._view_cache_lock:
+                cached = self._view_cache.get(cache_key)
+                if cached is not None and cached[0] == cache_ver:
+                    raw_json = cached[1]
+                    # Refresh LRU recency
+                    self._view_cache.pop(cache_key, None)
+                    self._view_cache[cache_key] = cached
+            if raw_json is not None:
+                return json.loads(raw_json)
         config = self._config(db, project)
         prefix, upper = project + ":", project + ";"
         memo = self._new_memo()
-        all_meetings, seg_stats = self._preload_project_validation_caches(db, project, memo, include_snapshots=True)
+        all_meetings, seg_stats = self._preload_project_validation_caches(
+            db, project, memo, include_snapshots=True, seg_stats=seg_stats
+        )
         meetings_by_id = memo["meetings"]
         sources_by_mid = memo["sources"]
         jobs_by_mid = {
@@ -4286,15 +4307,17 @@ class BusinessMemory:
                    "entries": entries, "sources": sources}
         if (cache_ver is not None
                 and self.store.sync_external_version() == expected_version
+                and getattr(self.store, "external_version", 0) == ext_ver
                 and self._artifact_ask_available() == cache_ver[3]
                 and self._quality_trial() == quality_view
                 and _today() == today):
             raw_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
             with self._view_cache_lock:
                 if (self.store.write_version == expected_version
+                        and getattr(self.store, "external_version", 0) == ext_ver
                         and self._artifact_ask_available() == artifact_ask_available):
                     for key, (version, _) in list(self._view_cache.items()):
-                        if version[1:] != cache_ver[1:] or (key[0] is db and version[0] != data_ver):
+                        if version[:3] != cache_ver[:3]:
                             self._view_cache.pop(key, None)
                     self._view_cache.pop(cache_key, None)
                     while len(self._view_cache) >= _MAX_VIEW_CACHE_ENTRIES:

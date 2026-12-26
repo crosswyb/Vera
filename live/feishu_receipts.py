@@ -1,6 +1,7 @@
 """Short-lived local delivery facts after deletion. Never an outbox; no send path."""
 
 import json
+import sqlite3
 import time
 from contextlib import nullcontext
 
@@ -61,17 +62,45 @@ def finish_detached(db, job, update):
     db.execute('UPDATE records SET data=? WHERE kind=? AND id=?', (encode(receipt), RECEIPT, job['id']))
 
 
+_EXPIRED = """WHERE kind='wb_feishu_deleted_receipt'
+                AND json_extract(data,'$.expires_at') IS NOT NULL
+                AND json_extract(data,'$.expires_at')<=?"""
+
+
+def _expiry_query(db, sql, *, indexed=True):
+    params = (time.time(),)
+    if indexed:
+        try:
+            return db.execute(sql.format(index="INDEXED BY idx_feishu_receipt_exp"), params)
+        except sqlite3.OperationalError as exc:
+            # A restored store may have a partial index with an older predicate.
+            # Do not mask unrelated database failures or modify the user's index.
+            if str(exc).lower() not in ("no such index: idx_feishu_receipt_exp", "no query solution"):
+                raise
+    return db.execute(sql.format(index=""), params)
+
+
+def has_expired_receipts(db, *, indexed):
+    sql = "SELECT 1 FROM records {index} " + _EXPIRED + " LIMIT 1"
+    return _expiry_query(db, sql, indexed=indexed).fetchone() is not None
+
+
 def expire(db):
-    db.execute("DELETE FROM records WHERE kind=? AND json_extract(data,'$.expires_at')<=?", (RECEIPT, time.time()))
+    _expiry_query(db, "DELETE FROM records {index} " + _EXPIRED)
 
 
 def list_receipts(store, principal, *, db=None):
     with store.read_transaction() if db is None else nullcontext(db) as db:
         pid = principal['project_id']
         store._acl(db, principal, pid, {'owner'})
-        rows = db.execute("""SELECT data FROM records WHERE kind=? AND json_extract(data,'$.project_id')=?
-                             AND json_extract(data,'$.expires_at')>? ORDER BY json_extract(data,'$.deleted_at') DESC, id""",
-                          (RECEIPT, pid, time.time()))
+        rows = db.execute(
+            """SELECT data FROM records
+               WHERE kind='wb_feishu_deleted_receipt'
+                 AND json_extract(data,'$.project_id')=?
+                 AND +json_extract(data,'$.expires_at')>?
+               ORDER BY json_extract(data,'$.deleted_at') DESC, id""",
+            (pid, time.time()),
+        )
         fields = ('id', 'document', 'message', 'deleted_at', 'expires_at', 'closed_at')
         result = []
         for (data,) in rows:
