@@ -9,6 +9,7 @@ import Foundation
 final class FileAudioDecoder: @unchecked Sendable {
     private let reader: AVAssetReader
     private let output: AVAssetReaderTrackOutput
+    private(set) var firstPresentationTimeSeconds: Double?
 
     static func open(_ asset: AVURLAsset, format: AVAudioFormat? = nil,
                      range: CMTimeRange? = nil) async throws -> FileAudioDecoder {
@@ -50,6 +51,15 @@ final class FileAudioDecoder: @unchecked Sendable {
             guard frames > 0, frames <= Int(Int32.max),
                   let description = CMSampleBufferGetFormatDescription(sample) else {
                 throw AudioCoreError.invalidConfig("无法读取音频样本，请检查文件是否完整。")
+            }
+            if firstPresentationTimeSeconds == nil {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                if pts.isValid && pts.isNumeric {
+                    let seconds = CMTimeGetSeconds(pts)
+                    if seconds.isFinite {
+                        firstPresentationTimeSeconds = seconds
+                    }
+                }
             }
             let format = AVAudioFormat(cmAudioFormatDescription: description)
             guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else {

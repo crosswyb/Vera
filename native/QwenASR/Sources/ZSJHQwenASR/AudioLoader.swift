@@ -1,5 +1,7 @@
+import Accelerate
 import AVFoundation
 import CoreMedia
+import Darwin
 import Foundation
 
 struct LoadedAudioSlice {
@@ -12,85 +14,179 @@ struct LoadedAudioSlice {
 enum AudioLoader {
     static let targetSampleRate: Double = 16_000
 
-    /// Direct zero-AVAssetReader parser for 16 kHz mono 16-bit PCM RIFF WAV slices written by QwenTempWAV.
+    private static func preadExact(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int, offset: Int64) -> Bool {
+        var total = 0
+        while total < count {
+            let n = Darwin.pread(fd, buffer.advanced(by: total), count - total, off_t(offset + Int64(total)))
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            total += n
+        }
+        return true
+    }
+
+    /// Direct zero-AVAssetReader parser for 16 kHz mono 16-bit PCM RIFF WAV slices of arbitrary size.
+    /// Uses `pread` to skip arbitrary metadata chunks (LIST/INFO/JUNK/etc.) and read only the requested slice,
+    /// then converts Int16 -> Float and computes RMS/peak via Accelerate vDSP.
     private static func fastLoadPCM16Mono16kWAV(url: URL, startMS: Int?, endMS: Int?) -> LoadedAudioSlice? {
-        guard url.pathExtension.lowercased() == "wav",
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let fileSize = (attrs[.size] as? NSNumber)?.intValue,
-              fileSize >= 44, fileSize <= 64 * 1024 * 1024,
-              let data = try? Data(contentsOf: url, options: .mappedIfSafe),
-              data.count >= 44 else {
+        guard url.pathExtension.lowercased() == "wav" else {
             return nil
         }
-        func readU16LE(_ offset: Int) -> UInt16 {
-            UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8)
+        let fd = Darwin.open(url.path, O_RDONLY)
+        guard fd >= 0 else { return nil }
+        defer { Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG else {
+            return nil
         }
-        func readU32LE(_ offset: Int) -> UInt32 {
-            UInt32(data[offset]) | (UInt32(data[offset + 1]) << 8) | (UInt32(data[offset + 2]) << 16) | (UInt32(data[offset + 3]) << 24)
+        let fileSize = Int64(st.st_size)
+        guard fileSize >= 44 else { return nil }
+
+        var riffHeader = [UInt8](repeating: 0, count: 12)
+        let headerOK = riffHeader.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return preadExact(fd: fd, buffer: base, count: 12, offset: 0)
         }
+        guard headerOK else { return nil }
         // RIFF .... WAVE
-        guard data[0] == 0x52, data[1] == 0x49, data[2] == 0x46, data[3] == 0x46,
-              data[8] == 0x57, data[9] == 0x41, data[10] == 0x56, data[11] == 0x45 else {
+        guard riffHeader[0] == 0x52, riffHeader[1] == 0x49, riffHeader[2] == 0x46, riffHeader[3] == 0x46,
+              riffHeader[8] == 0x57, riffHeader[9] == 0x41, riffHeader[10] == 0x56, riffHeader[11] == 0x45 else {
             return nil
         }
-        var cursor = 12
+
+        @inline(__always)
+        func readU16LE(_ bytes: [UInt8], _ offset: Int) -> UInt16 {
+            UInt16(bytes[offset]) | (UInt16(bytes[offset + 1]) << 8)
+        }
+        @inline(__always)
+        func readU32LE(_ bytes: [UInt8], _ offset: Int) -> UInt32 {
+            UInt32(bytes[offset])
+                | (UInt32(bytes[offset + 1]) << 8)
+                | (UInt32(bytes[offset + 2]) << 16)
+                | (UInt32(bytes[offset + 3]) << 24)
+        }
+
+        var cursor: Int64 = 12
         var fmtValid = false
-        var pcmOffset = 0
-        var pcmByteCount = 0
-        while cursor + 8 <= data.count {
-            let c0 = data[cursor], c1 = data[cursor + 1], c2 = data[cursor + 2], c3 = data[cursor + 3]
-            let chunkSize = Int(readU32LE(cursor + 4))
+        var foundData = false
+        var pcmOffset: Int64 = 0
+        var pcmByteCount: Int64 = 0
+        var chunkHeader = [UInt8](repeating: 0, count: 8)
+        var fmtBytes = [UInt8](repeating: 0, count: 16)
+        var scannedChunks = 0
+        let maxChunks = 1024
+
+        while cursor + 8 <= fileSize {
+            scannedChunks += 1
+            if scannedChunks > maxChunks { return nil }
+            let hdrOK = chunkHeader.withUnsafeMutableBytes { raw -> Bool in
+                guard let base = raw.baseAddress else { return false }
+                return preadExact(fd: fd, buffer: base, count: 8, offset: cursor)
+            }
+            guard hdrOK else { return nil }
+            let c0 = chunkHeader[0], c1 = chunkHeader[1], c2 = chunkHeader[2], c3 = chunkHeader[3]
+            let chunkSize = Int64(readU32LE(chunkHeader, 4))
             let payloadStart = cursor + 8
-            guard chunkSize >= 0, payloadStart <= data.count else { return nil }
-            let clampedEnd = min(data.count, payloadStart + chunkSize)
+            guard payloadStart <= fileSize else { return nil }
+            let clampedSize = min(fileSize - payloadStart, chunkSize)
+
             if c0 == 0x66 && c1 == 0x6D && c2 == 0x74 && c3 == 0x20 { // "fmt "
-                guard clampedEnd - payloadStart >= 16 else { return nil }
-                let audioFormat = readU16LE(payloadStart)
-                let channels = readU16LE(payloadStart + 2)
-                let sampleRate = readU32LE(payloadStart + 4)
-                let blockAlign = readU16LE(payloadStart + 12)
-                let bitsPerSample = readU16LE(payloadStart + 14)
+                guard clampedSize >= 16 else { return nil }
+                let fmtOK = fmtBytes.withUnsafeMutableBytes { raw -> Bool in
+                    guard let base = raw.baseAddress else { return false }
+                    return preadExact(fd: fd, buffer: base, count: 16, offset: payloadStart)
+                }
+                guard fmtOK else { return nil }
+                let audioFormat = readU16LE(fmtBytes, 0)
+                let channels = readU16LE(fmtBytes, 2)
+                let sampleRate = readU32LE(fmtBytes, 4)
+                let blockAlign = readU16LE(fmtBytes, 12)
+                let bitsPerSample = readU16LE(fmtBytes, 14)
                 guard audioFormat == 1, channels == 1, sampleRate == 16_000, blockAlign == 2, bitsPerSample == 16 else {
                     return nil
                 }
                 fmtValid = true
+                if foundData { break }
             } else if c0 == 0x64 && c1 == 0x61 && c2 == 0x74 && c3 == 0x61 { // "data"
                 pcmOffset = payloadStart
-                pcmByteCount = clampedEnd - payloadStart
-                break
+                pcmByteCount = clampedSize
+                foundData = true
+                if fmtValid { break }
             }
+
             let paddedSize = chunkSize + (chunkSize & 1)
-            if payloadStart > Int.max - paddedSize { break }
+            if paddedSize > Int64.max - payloadStart { break }
             cursor = payloadStart + paddedSize
         }
-        guard fmtValid, pcmOffset > 0, pcmByteCount >= 0 else { return nil }
+
+        guard fmtValid, foundData, pcmOffset > 0, pcmByteCount >= 0 else { return nil }
         let totalFrames = pcmByteCount / 2
-        let lowerFrame = startMS.map { max(0, min(totalFrames, min($0, Int.max / 16) * 16)) } ?? 0
-        let upperFrame = endMS.map { max(lowerFrame, min(totalFrames, min($0, Int.max / 16) * 16)) } ?? totalFrames
-        let frameCount = upperFrame - lowerFrame
-        guard frameCount > 0 else {
+        let lowerFrame: Int64 = startMS.map { ms in
+            guard ms > 0 else { return 0 }
+            let frames = Int64(ms) > Int64.max / 16 ? totalFrames : Int64(ms) * 16
+            return min(totalFrames, frames)
+        } ?? 0
+        let upperFrame: Int64 = endMS.map { ms in
+            guard ms > 0 else { return lowerFrame }
+            let frames = Int64(ms) > Int64.max / 16 ? totalFrames : Int64(ms) * 16
+            return max(lowerFrame, min(totalFrames, frames))
+        } ?? totalFrames
+        let frameCount64 = upperFrame - lowerFrame
+        guard frameCount64 > 0 else {
             return LoadedAudioSlice(samples: [], rms: 0, peak: 0, durationMS: 0)
         }
-        var samples = [Float](repeating: 0, count: frameCount)
-        var sumSquares: Double = 0
-        var peak: Float = 0
-        let invScale: Float = 1.0 / 32768.0
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
-            var byteIdx = pcmOffset + lowerFrame * 2
-            for i in 0..<frameCount {
-                let lo = UInt16(base[byteIdx])
-                let hi = UInt16(base[byteIdx + 1]) << 8
-                let s16 = Int16(bitPattern: lo | hi)
-                let val = Float(s16) * invScale
-                samples[i] = val
-                let absVal = abs(val)
-                if absVal > peak { peak = absVal }
-                sumSquares += Double(val) * Double(val)
-                byteIdx += 2
+        guard frameCount64 <= Int64(Int.max / MemoryLayout<Float>.size) else { return nil }
+        let frameCount = Int(frameCount64)
+        let byteCount = frameCount * MemoryLayout<Int16>.size
+        let sliceOffset = pcmOffset + lowerFrame * 2
+
+        var readSucceeded = false
+        let pcm16 = [Int16](unsafeUninitializedCapacity: frameCount) { buffer, initializedCount in
+            guard let base = buffer.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            if preadExact(fd: fd, buffer: UnsafeMutableRawPointer(base), count: byteCount, offset: sliceOffset) {
+                #if _endian(big)
+                for i in 0..<frameCount {
+                    buffer[i] = Int16(littleEndian: buffer[i])
+                }
+                #endif
+                initializedCount = frameCount
+                readSucceeded = true
+            } else {
+                initializedCount = 0
             }
         }
-        let rms = Float(sqrt(sumSquares / Double(frameCount)))
+        guard readSucceeded else { return nil }
+
+        var rms: Float = 0
+        var peak: Float = 0
+        var invScale: Float = 1.0 / 32768.0
+        let length = vDSP_Length(frameCount)
+        let samples = [Float](unsafeUninitializedCapacity: frameCount) { dstBuf, initializedCount in
+            guard let dst = dstBuf.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            pcm16.withUnsafeBufferPointer { srcBuf in
+                guard let src = srcBuf.baseAddress else {
+                    initializedCount = 0
+                    return
+                }
+                vDSP_vflt16(src, 1, dst, 1, length)
+                vDSP_vsmul(dst, 1, &invScale, dst, 1, length)
+                vDSP_rmsqv(dst, 1, &rms, length)
+                vDSP_maxmgv(dst, 1, &peak, length)
+                initializedCount = frameCount
+            }
+        }
+        guard samples.count == frameCount else { return nil }
         let durationMS = Int((Double(frameCount) * 1000.0 / targetSampleRate).rounded())
         return LoadedAudioSlice(samples: samples, rms: rms, peak: peak, durationMS: durationMS)
     }

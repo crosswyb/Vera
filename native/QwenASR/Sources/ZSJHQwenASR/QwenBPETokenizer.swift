@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Pure Foundation Byte-Level BPE tokenizer for Qwen2 / Qwen3-ASR checkpoints.
@@ -12,16 +13,66 @@ final class QwenBPETokenizer {
         let special: Bool
     }
 
-    private let vocab: [String: Int]
+    private struct AddedTokenSpan {
+        let id: Int
+        let offset: Int
+        let length: Int
+        let lastByte: UInt8
+    }
+
+    private struct ByteBitmap256 {
+        var w0: UInt64 = 0
+        var w1: UInt64 = 0
+        var w2: UInt64 = 0
+        var w3: UInt64 = 0
+
+        mutating func insert(_ byte: UInt8) {
+            let bit: UInt64 = 1 &<< UInt64(byte & 63)
+            switch byte >> 6 {
+            case 0: w0 |= bit
+            case 1: w1 |= bit
+            case 2: w2 |= bit
+            default: w3 |= bit
+            }
+        }
+
+        @inline(__always)
+        func contains(_ byte: UInt8) -> Bool {
+            let bit: UInt64 = 1 &<< UInt64(byte & 63)
+            switch byte >> 6 {
+            case 0: return (w0 & bit) != 0
+            case 1: return (w1 & bit) != 0
+            case 2: return (w2 & bit) != 0
+            default: return (w3 & bit) != 0
+            }
+        }
+    }
+
+    private struct MergeEntry {
+        let rank: UInt32
+        let mergedID: UInt32
+    }
+
+    private struct BPEHeapItem {
+        /// `(UInt64(rank) << 32) | UInt64(leftNodeIndex)` enforces exact left-to-right tie-breaking.
+        let key: UInt64
+        let right: Int32
+        let mergedID: UInt32
+        let leftVer: UInt32
+        let rightVer: UInt32
+    }
+
     private let idToVocabDense: [String?]
     private let idToVocabOverflow: [Int: String]
     private let useVocabSymbolIDs: Bool
-    private let extraSymbolIDs: [String: UInt32]
-    private let mergeRanks: [UInt64: Int]
+    private let extraSymbolToVocabID: [Int?]
+    private let mergeTable: [UInt64: MergeEntry]
     private let addedByContent: [String: AddedToken]
     private let addedByID: [Int: AddedToken]
-    private let sortedAddedContents: [String]
-    private let byteToUnicode: [String]
+    private let hasAddedTokens: Bool
+    private let addedFirstByteMask: ByteBitmap256
+    private let addedByFirstByte: [[AddedTokenSpan]]
+    private let addedBytesArena: [UInt8]
     private let byteToSymbolID: [UInt32]
     private let unicodeToByte: [UnicodeScalar: UInt8]
     private let preTokenizerRegex: NSRegularExpression
@@ -49,7 +100,6 @@ final class QwenBPETokenizer {
         } else {
             throw NSError(domain: "QwenBPETokenizer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid vocab.json"])
         }
-        self.vocab = rawVocab
 
         var maxDenseID = -1
         for (_, id) in rawVocab where id >= 0 && id < 2_000_000 {
@@ -77,6 +127,7 @@ final class QwenBPETokenizer {
             throw CocoaError(.fileReadInapplicableStringEncoding)
         }
         var extraIDs: [String: UInt32] = [:]
+        var extraToVocab: [Int?] = []
         var nextExtraID = Self.extraSymbolBase
         @inline(__always)
         func internSymbolID(_ token: String) -> UInt32 {
@@ -88,14 +139,15 @@ final class QwenBPETokenizer {
             }
             let assigned = nextExtraID
             extraIDs[token] = assigned
+            extraToVocab.append(rawVocab[token])
             nextExtraID &+= 1
             return assigned
         }
 
         let estimatedLines = Self.countNewlines(in: mergesData) + 1
-        var ranks: [UInt64: Int] = [:]
-        ranks.reserveCapacity(estimatedLines)
-        var rankIndex = 0
+        var table: [UInt64: MergeEntry] = [:]
+        table.reserveCapacity(estimatedLines)
+        var rankIndex: UInt32 = 0
         mergesData.withUnsafeBytes { raw in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
             let count = raw.count
@@ -135,14 +187,16 @@ final class QwenBPETokenizer {
                 let first = String(decoding: UnsafeBufferPointer(start: base.advanced(by: lineStart), count: spacePos - lineStart), as: UTF8.self)
                 let second = String(decoding: UnsafeBufferPointer(start: base.advanced(by: spacePos + 1), count: lineEnd - (spacePos + 1)), as: UTF8.self)
                 if !first.isEmpty && !second.isEmpty {
-                    let key = Self.packPair(internSymbolID(first), internSymbolID(second))
-                    ranks[key] = rankIndex
-                    rankIndex += 1
+                    let firstID = internSymbolID(first)
+                    let secondID = internSymbolID(second)
+                    let mergedID = internSymbolID(first + second)
+                    let key = Self.packPair(firstID, secondID)
+                    table[key] = MergeEntry(rank: rankIndex, mergedID: mergedID)
+                    rankIndex &+= 1
                 }
             }
         }
-        self.extraSymbolIDs = extraIDs
-        self.mergeRanks = ranks
+        self.mergeTable = table
 
         var byContent: [String: AddedToken] = [:]
         var byID: [Int: AddedToken] = [:]
@@ -164,7 +218,23 @@ final class QwenBPETokenizer {
         }
         self.addedByContent = byContent
         self.addedByID = byID
-        self.sortedAddedContents = byContent.keys.sorted { $0.utf8.count > $1.utf8.count }
+        self.hasAddedTokens = !byContent.isEmpty
+
+        var firstMask = ByteBitmap256()
+        var buckets = [[AddedTokenSpan]](repeating: [], count: 256)
+        var arena: [UInt8] = []
+        let sortedAdded = byContent.values.sorted { $0.content.utf8.count > $1.content.utf8.count }
+        for token in sortedAdded {
+            let bytes = Array(token.content.utf8)
+            guard let first = bytes.first, let last = bytes.last else { continue }
+            firstMask.insert(first)
+            let span = AddedTokenSpan(id: token.id, offset: arena.count, length: bytes.count, lastByte: last)
+            arena.append(contentsOf: bytes)
+            buckets[Int(first)].append(span)
+        }
+        self.addedFirstByteMask = firstMask
+        self.addedByFirstByte = buckets
+        self.addedBytesArena = arena
 
         var eos: Set<Int> = [151645, 151643]
         if let imEnd = byContent["<|im_end|>"]?.id { eos.insert(imEnd) }
@@ -172,23 +242,32 @@ final class QwenBPETokenizer {
         self.eosTokenIDs = eos
 
         let (b2u, u2b) = Self.buildByteTables()
-        self.byteToUnicode = b2u
         self.unicodeToByte = u2b
         self.byteToSymbolID = b2u.map { sym in
             if uniqueIDs, let id = rawVocab[sym], id >= 0 && id < Int(Self.extraSymbolBase) {
                 return UInt32(id)
             }
-            return extraIDs[sym] ?? Self.unknownSymbolID
+            if let existing = extraIDs[sym] {
+                return existing
+            }
+            if rawVocab[sym] != nil {
+                return internSymbolID(sym)
+            }
+            return Self.unknownSymbolID
         }
+        self.extraSymbolToVocabID = extraToVocab
         self.preTokenizerRegex = try NSRegularExpression(pattern: Self.qwen2Pattern, options: [])
     }
 
     @inline(__always)
-    private func lookupSymbolID(_ symbol: String) -> UInt32 {
-        if useVocabSymbolIDs, let id = vocab[symbol], id >= 0 && id < Int(Self.extraSymbolBase) {
-            return UInt32(id)
+    private func vocabID(for symbolID: UInt32) -> Int? {
+        if symbolID == Self.unknownSymbolID { return nil }
+        if useVocabSymbolIDs && symbolID < Self.extraSymbolBase {
+            return Int(symbolID)
         }
-        return extraSymbolIDs[symbol] ?? Self.unknownSymbolID
+        let extraIdx = Int(symbolID &- Self.extraSymbolBase)
+        guard extraIdx >= 0 && extraIdx < extraSymbolToVocabID.count else { return nil }
+        return extraSymbolToVocabID[extraIdx]
     }
 
     @inline(__always)
@@ -212,6 +291,7 @@ final class QwenBPETokenizer {
            let audioStart = addedByContent["<|audio_start|>"]?.id,
            let audioEnd = addedByContent["<|audio_end|>"]?.id {
             var p: [Int] = [imStart]
+            // Untrusted user hotwords must stay on encodePlainSpan so they cannot inject control tokens.
             p.append(contentsOf: encodePlainSpan("system\n\(systemContext)"))
             p.append(imEnd)
             p.append(contentsOf: encodePlainSpan("\n"))
@@ -223,13 +303,25 @@ final class QwenBPETokenizer {
             var s: [Int] = [audioEnd, imEnd]
             s.append(contentsOf: encodePlainSpan("\n"))
             s.append(imStart)
-            s.append(contentsOf: encodePlainSpan("assistant\n\(assistantPrefix)"))
+            s.append(contentsOf: encodePlainSpan("assistant\n"))
+            // Trusted assistantPrefix (e.g. "language Chinese<asr_text>") must resolve added tokens like <asr_text> (151704).
+            if !assistantPrefix.isEmpty {
+                s.append(contentsOf: encode(assistantPrefix))
+            }
             suffixIDs = s
         } else {
-            let prefix = "<|im_start|>system\n\(systemContext)<|im_end|>\n<|im_start|>user\n<|audio_start|>"
-            let suffix = "<|audio_end|><|im_end|>\n<|im_start|>assistant\n\(assistantPrefix)"
-            prefixIDs = encode(prefix)
-            suffixIDs = encode(suffix)
+            var p = encode("<|im_start|>system\n")
+            if !systemContext.isEmpty {
+                p.append(contentsOf: encodePlainSpan(systemContext))
+            }
+            p.append(contentsOf: encode("<|im_end|>\n<|im_start|>user\n<|audio_start|>"))
+            prefixIDs = p
+
+            var s = encode("<|audio_end|><|im_end|>\n<|im_start|>assistant\n")
+            if !assistantPrefix.isEmpty {
+                s.append(contentsOf: encode(assistantPrefix))
+            }
+            suffixIDs = s
         }
         var result: [Int32] = []
         result.reserveCapacity(prefixIDs.count + max(0, numAudioTokens) + suffixIDs.count)
@@ -243,33 +335,64 @@ final class QwenBPETokenizer {
 
     func encode(_ text: String) -> [Int] {
         guard !text.isEmpty else { return [] }
-        var ids: [Int] = []
-        var cursor = text.startIndex
-        while cursor < text.endIndex {
-            var earliestRange: Range<String.Index>?
-            var earliestToken: AddedToken?
-            let remaining = text[cursor...]
-            for content in sortedAddedContents {
-                if let range = remaining.range(of: content) {
-                    if earliestRange == nil || range.lowerBound < earliestRange!.lowerBound {
-                        earliestRange = range
-                        earliestToken = addedByContent[content]
-                        if range.lowerBound == cursor { break }
+        if !hasAddedTokens {
+            return encodePlainSpan(text)
+        }
+        var copy = text
+        return copy.withUTF8 { utf8 -> [Int] in
+            let count = utf8.count
+            guard count > 0, let base = utf8.baseAddress else { return [] }
+            return addedBytesArena.withUnsafeBufferPointer { arenaBuf -> [Int] in
+                guard let arenaBase = arenaBuf.baseAddress else { return encodePlainSpan(text) }
+                var ids: [Int] = []
+                var plainStart = 0
+                var pos = 0
+                let mask = addedFirstByteMask
+                while pos < count {
+                    let b = base[pos]
+                    if mask.contains(b) {
+                        let candidates = addedByFirstByte[Int(b)]
+                        let remaining = count - pos
+                        var matchedID: Int?
+                        var matchedLen = 0
+                        for candidate in candidates {
+                            let len = candidate.length
+                            if len > remaining { continue }
+                            if len == 1 {
+                                matchedID = candidate.id
+                                matchedLen = 1
+                                break
+                            }
+                            if base[pos + len - 1] != candidate.lastByte { continue }
+                            if len == 2 || memcmp(base.advanced(by: pos + 1), arenaBase.advanced(by: candidate.offset + 1), len - 2) == 0 {
+                                matchedID = candidate.id
+                                matchedLen = len
+                                break
+                            }
+                        }
+                        if let tokenID = matchedID {
+                            if plainStart < pos {
+                                let span = String(decoding: UnsafeBufferPointer(start: base.advanced(by: plainStart), count: pos - plainStart), as: UTF8.self)
+                                ids.append(contentsOf: encodePlainSpan(span))
+                            }
+                            ids.append(tokenID)
+                            pos += matchedLen
+                            plainStart = pos
+                            continue
+                        }
                     }
+                    pos += 1
                 }
-            }
-            if let range = earliestRange, let token = earliestToken {
-                if cursor < range.lowerBound {
-                    ids.append(contentsOf: encodePlainSpan(String(text[cursor..<range.lowerBound])))
+                if plainStart == 0 {
+                    return encodePlainSpan(text)
                 }
-                ids.append(token.id)
-                cursor = range.upperBound
-            } else {
-                ids.append(contentsOf: encodePlainSpan(String(text[cursor...])))
-                break
+                if plainStart < count {
+                    let span = String(decoding: UnsafeBufferPointer(start: base.advanced(by: plainStart), count: count - plainStart), as: UTF8.self)
+                    ids.append(contentsOf: encodePlainSpan(span))
+                }
+                return ids
             }
         }
-        return ids
     }
 
     func decode(_ tokens: [Int], skipSpecialTokens: Bool = true) -> String {
@@ -306,80 +429,183 @@ final class QwenBPETokenizer {
 
     private func encodePlainSpan(_ rawSpan: String) -> [Int] {
         guard !rawSpan.isEmpty else { return [] }
-        let normalized = rawSpan.precomposedStringWithCanonicalMapping
+        let isASCII = rawSpan.utf8.allSatisfy { $0 < 0x80 }
+        let normalized = isASCII ? rawSpan : rawSpan.precomposedStringWithCanonicalMapping
         let nsString = normalized as NSString
         let fullRange = NSRange(location: 0, length: nsString.length)
         let matches = preTokenizerRegex.matches(in: normalized, options: [], range: fullRange)
         var result: [Int] = []
+        result.reserveCapacity(matches.count)
+
+        // Reusable local scratch buffers across regex matches within this call (thread-safe).
+        var symbolIDs: [UInt32] = []
+        var prevNode: [Int32] = []
+        var nextNode: [Int32] = []
+        var nodeVer: [UInt32] = []
+        var heap: [BPEHeapItem] = []
+
         for match in matches where match.range.length > 0 {
             let piece = nsString.substring(with: match.range)
-            let utf8Count = piece.utf8.count
-            var symbols: [String] = []
-            var symbolIDs: [UInt32] = []
-            symbols.reserveCapacity(utf8Count)
-            symbolIDs.reserveCapacity(utf8Count)
+            symbolIDs.removeAll(keepingCapacity: true)
             for byte in piece.utf8 {
-                let idx = Int(byte)
-                symbols.append(byteToUnicode[idx])
-                symbolIDs.append(byteToSymbolID[idx])
+                symbolIDs.append(byteToSymbolID[Int(byte)])
             }
-            for merged in applyBPE(symbols, ids: symbolIDs) {
-                if let id = vocab[merged] {
-                    result.append(id)
+            let n = symbolIDs.count
+            if n == 0 { continue }
+            if n == 1 {
+                if let id = vocabID(for: symbolIDs[0]) { result.append(id) }
+                continue
+            }
+            if n == 2 {
+                let firstID = symbolIDs[0]
+                let secondID = symbolIDs[1]
+                if firstID != Self.unknownSymbolID, secondID != Self.unknownSymbolID,
+                   let entry = mergeTable[Self.packPair(firstID, secondID)] {
+                    if let id = vocabID(for: entry.mergedID) { result.append(id) }
+                } else {
+                    if let id = vocabID(for: firstID) { result.append(id) }
+                    if let id = vocabID(for: secondID) { result.append(id) }
                 }
+                continue
             }
+            applyBPE(
+                symbols: &symbolIDs,
+                prev: &prevNode,
+                next: &nextNode,
+                version: &nodeVer,
+                heap: &heap,
+                output: &result
+            )
         }
         return result
     }
 
-    private func applyBPE(_ initial: [String], ids initialIDs: [UInt32]) -> [String] {
-        guard initial.count > 1 else { return initial }
-        var word = initial
-        var wordIDs = initialIDs
-        var nextWord: [String] = []
-        var nextIDs: [UInt32] = []
-        nextWord.reserveCapacity(word.count)
-        nextIDs.reserveCapacity(word.count)
-        while word.count > 1 {
-            var bestRank = Int.max
-            var bestFirstID: UInt32 = Self.unknownSymbolID
-            var bestSecondID: UInt32 = Self.unknownSymbolID
-            var bestAt = -1
-            let limit = wordIDs.count - 1
-            for i in 0..<limit {
-                let firstID = wordIDs[i]
-                let secondID = wordIDs[i + 1]
-                if firstID == Self.unknownSymbolID || secondID == Self.unknownSymbolID { continue }
-                let key = Self.packPair(firstID, secondID)
-                if let rank = mergeRanks[key], rank < bestRank {
-                    bestRank = rank
-                    bestFirstID = firstID
-                    bestSecondID = secondID
-                    bestAt = i
-                }
+    @inline(__always)
+    private static func heapPush(_ heap: inout [BPEHeapItem], _ item: BPEHeapItem) {
+        heap.append(item)
+        var idx = heap.count - 1
+        while idx > 0 {
+            let parent = (idx - 1) >> 1
+            if heap[idx].key < heap[parent].key {
+                heap.swapAt(idx, parent)
+                idx = parent
+            } else {
+                break
             }
-            guard bestAt >= 0 else { break }
-            let mergedString = word[bestAt] + word[bestAt + 1]
-            let mergedID = lookupSymbolID(mergedString)
-
-            nextWord.removeAll(keepingCapacity: true)
-            nextIDs.removeAll(keepingCapacity: true)
-            var index = 0
-            while index < word.count {
-                if index < word.count - 1 && wordIDs[index] == bestFirstID && wordIDs[index + 1] == bestSecondID {
-                    nextWord.append(mergedString)
-                    nextIDs.append(mergedID)
-                    index += 2
-                } else {
-                    nextWord.append(word[index])
-                    nextIDs.append(wordIDs[index])
-                    index += 1
-                }
-            }
-            swap(&word, &nextWord)
-            swap(&wordIDs, &nextIDs)
         }
-        return word
+    }
+
+    @inline(__always)
+    private static func heapPop(_ heap: inout [BPEHeapItem]) -> BPEHeapItem {
+        let top = heap[0]
+        let last = heap.removeLast()
+        if !heap.isEmpty {
+            heap[0] = last
+            let count = heap.count
+            var idx = 0
+            while true {
+                let left = (idx << 1) + 1
+                if left >= count { break }
+                let right = left + 1
+                let smallest = (right < count && heap[right].key < heap[left].key) ? right : left
+                if heap[smallest].key < heap[idx].key {
+                    heap.swapAt(idx, smallest)
+                    idx = smallest
+                } else {
+                    break
+                }
+            }
+        }
+        return top
+    }
+
+    /// O(L log L) BPE using a UInt32 doubly-linked list + binary min-heap keyed by `(rank, leftIndex)`.
+    /// Preserves exact left-to-right tie-breaking and `useVocabSymbolIDs == false` aliased-ID semantics.
+    private func applyBPE(
+        symbols: inout [UInt32],
+        prev: inout [Int32],
+        next: inout [Int32],
+        version: inout [UInt32],
+        heap: inout [BPEHeapItem],
+        output: inout [Int]
+    ) {
+        let n = symbols.count
+        guard n > 1, n <= Int(Int32.max) else {
+            for sym in symbols {
+                if let id = vocabID(for: sym) { output.append(id) }
+            }
+            return
+        }
+
+        prev.removeAll(keepingCapacity: true)
+        next.removeAll(keepingCapacity: true)
+        version.removeAll(keepingCapacity: true)
+        heap.removeAll(keepingCapacity: true)
+        prev.reserveCapacity(n)
+        next.reserveCapacity(n)
+        version.reserveCapacity(n)
+        heap.reserveCapacity(n)
+
+        for i in 0..<n {
+            prev.append(Int32(i - 1))
+            next.append(i + 1 < n ? Int32(i + 1) : -1)
+            version.append(0)
+        }
+
+        @inline(__always)
+        func pushPairIfMergeable(_ l: Int, _ r: Int) {
+            let firstID = symbols[l]
+            let secondID = symbols[r]
+            if firstID == Self.unknownSymbolID || secondID == Self.unknownSymbolID { return }
+            guard let entry = mergeTable[Self.packPair(firstID, secondID)] else { return }
+            let key = (UInt64(entry.rank) << 32) | UInt64(UInt32(l))
+            Self.heapPush(&heap, BPEHeapItem(
+                key: key,
+                right: Int32(r),
+                mergedID: entry.mergedID,
+                leftVer: version[l],
+                rightVer: version[r]
+            ))
+        }
+
+        for i in 0..<(n - 1) {
+            pushPairIfMergeable(i, i + 1)
+        }
+
+        while !heap.isEmpty {
+            let item = Self.heapPop(&heap)
+            let l = Int(item.key & 0xFFFF_FFFF)
+            let r = Int(item.right)
+            if version[l] != item.leftVer || next[l] != item.right || version[r] != item.rightVer {
+                continue
+            }
+
+            symbols[l] = item.mergedID
+            version[l] &+= 1
+            version[r] = UInt32.max // mark deleted
+
+            let afterR = Int(next[r])
+            next[l] = Int32(afterR)
+            if afterR != -1 {
+                prev[afterR] = Int32(l)
+            }
+
+            let beforeL = Int(prev[l])
+            if beforeL != -1 {
+                pushPairIfMergeable(beforeL, l)
+            }
+            if afterR != -1 {
+                pushPairIfMergeable(l, afterR)
+            }
+        }
+
+        var cur = 0
+        while cur != -1 {
+            if let id = vocabID(for: symbols[cur]) {
+                output.append(id)
+            }
+            cur = Int(next[cur])
+        }
     }
 
     private static func countNewlines(in data: Data) -> Int {
