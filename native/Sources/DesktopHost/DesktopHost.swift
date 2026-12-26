@@ -137,6 +137,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     private var startupFailed = false
     private var workbenchConnected = false
     private var workbenchConnectionTimeout: Task<Void, Never>?
+    private var initialStartupInProgress = false
     private var recoveryInProgress = false
     private var recoveryMessage: String?
     private var recoveryFragment: String?
@@ -621,6 +622,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private func performInitialStartup() async {
+        guard !closing, !initialStartupInProgress, !recoveryInProgress else { return }
+        initialStartupInProgress = true
+        defer { initialStartupInProgress = false }
         var helperLaunchedConcurrently = false
         var concurrentHelperError: Error?
         do {
@@ -628,6 +632,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 try await bootBackend()
                 guard !closing, let speakerQA else { return }
                 try await restrictQAWebKit(in:speakerQA)
+                guard !closing else { return }
                 showStartupProgress("正在加载隔离验收应用…")
                 status = speakerQA.cleanupOnly ? "隔离数据清理 · 已关闭处理" : "隔离验收 · 仅合成资料"
                 loadWorkbench()
@@ -1125,7 +1130,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     @objc private func retryStartup() {
-        guard !closing, !recoveryInProgress else { return }
+        guard !closing, !initialStartupInProgress, !recoveryInProgress else { return }
         if hostReady {
             reloadWorkbench()
             return
@@ -1163,7 +1168,8 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
     }
 
     private var canReconnectBackend: Bool {
-        guard speakerQA == nil, !closing, !quitting, !recoveryInProgress, !beginningCapture, !updates.installing else { return false }
+        guard speakerQA == nil, !closing, !quitting, !initialStartupInProgress,
+              !recoveryInProgress, !beginningCapture, !updates.installing else { return false }
         if activeMeeting == nil, activeOutbox == nil { return true }
         guard activeOutbox != nil, activeInput == "live" else { return false }
         if helper?.isRunning != true { return true }
@@ -1243,6 +1249,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 self.port = 0
                 self.speechTestID = nil
                 try await self.bootBackend()
+                guard !self.closing else { return }
                 if self.helper?.isRunning != true {
                     self.bridgeFailed = false
                     self.releaseInterruptedCapture()
@@ -1256,6 +1263,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
                 if self.activeOutbox == nil {
                     self.status = "本机服务已重新连接"
                     self.checkModel()
+                    // A failed first launch can precede the initial model probes.
+                    if self.qwenModelSnapshot == nil { self.checkQwenModel() }
+                    if self.speakerModelSnapshot == nil { self.checkSpeakerModels() }
                 }
             } catch {
                 self.status = error.localizedDescription
@@ -1348,6 +1358,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
             showStartupProgress("正在创建本机工作区…")
             notifyAsyncWaitOnce()
             try await runInitialization(executable, environment: backendEnvironment)
+            guard !closing else { throw CancellationError() }
         }
         showStartupProgress("正在启动本机服务…")
         let process = Process()
@@ -4961,7 +4972,9 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
         } else { activeMeeting = nil }
         captureState = "error"
         status = message; stopItem.isEnabled = false; startItem.isEnabled = false
-        if !pageLoaded { showStartupFailure(message) }
+        // Only the initial startup task can offer a retry while it owns the
+        // backend handshake. A parallel helper failure is reported on return.
+        if !pageLoaded, !initialStartupInProgress { showStartupFailure(message) }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
@@ -5056,6 +5069,7 @@ private final class DesktopController: NSObject, NSApplicationDelegate, WKNaviga
 
     func applicationWillTerminate(_ notification: Notification) {
         closing = true; healthTask?.cancel(); stopWatchdog?.cancel()
+        completeReady(CancellationError())
         teardownSpeakerLocalCoordinator()
         #if VERA_SPEAKER_QA
         speakerCleanupTask?.cancel(); speakerCleanupTask = nil

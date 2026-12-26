@@ -897,6 +897,30 @@ extension DesktopController {
                     earlyStatusHost.status == "请先安装中文识别模型",
                     "early audio.model_status did not populate modelState/status before workbench load")
 
+        // A helper exit during backend startup must not let Retry replace the
+        // process whose ready continuation is still waiting for its handshake.
+        let pendingHost = DesktopController()
+        pendingHost.initialStartupInProgress = true
+        pendingHost.failBridge("合成音频组件退出")
+        try require(pendingHost.bridgeFailed && !pendingHost.startupFailed && !pendingHost.canReconnectBackend,
+                    "early helper exit exposed Retry before initial startup settled")
+        let syntheticReady = Data(#"{"type":"ready","port":12345,"owner_token":"fixture-owner","agent_token":"fixture-agent"}"#.utf8)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            pendingHost.readyWaiter = continuation
+            pendingHost.retryStartup()
+            pendingHost.backendLine(syntheticReady)
+        }
+        pendingHost.initialStartupInProgress = false
+        try require(pendingHost.port == 12345 && !pendingHost.recoveryInProgress && pendingHost.canReconnectBackend,
+                    "startup failure did not release Retry after the original handshake")
+
+        let closedHost = DesktopController()
+        closedHost.closing = true
+        let originalStatus = closedHost.status
+        await closedHost.performInitialStartup()
+        try require(closedHost.status == originalStatus && closedHost.backend == nil && closedHost.helper == nil,
+                    "a deferred cold start ran after termination")
+
         print("Capture finish and recovery passed: recording blocks reconnect, ended archives browse without interrupting capture, stopped inputs and a dead helper allow recovery, the unsealed journal remains, save retries remain explicit, startup DOM race fences hold, sleep save status copy is truthful, and parallel startup teardown/early model_status contracts hold.")
     }
 }
