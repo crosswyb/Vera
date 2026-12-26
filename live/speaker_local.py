@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import re
@@ -24,6 +25,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+import weakref
 from bisect import bisect_left
 from collections import OrderedDict
 from copy import deepcopy
@@ -39,6 +41,7 @@ from live.speaker_attribution import LOCAL_CLIENTS, _get
 from live.store import LiveError, match_if_none_match, require
 
 _LOG = logging.getLogger(__name__)
+_COHORT_CONN_TOKEN_COUNTER = itertools.count(1)
 
 
 def _is_readonly_sqlite_error(exc: BaseException) -> bool:
@@ -633,8 +636,14 @@ class SpeakerLocalService:
         self._cache_lock = threading.Lock()
         self._cache_version = -1
         self._reconcile_boot = getattr(wb, "boot_id", None) or secrets.token_hex(16)
-        self._sample_cohort_cache: dict[tuple[sqlite3.Connection, str, str], tuple[int, dict]] = {}
+        self._sample_cohort_cache: dict[tuple[int, str, str], tuple[int, dict]] = {}
+        self._cohort_conn_tokens: set[int] = set()
         self._meeting_view_cache: OrderedDict[tuple, tuple[dict, float, float, int]] = OrderedDict()
+        self._meeting_view_keys_by_scope: dict[tuple[str, str, str], tuple] = {}
+        self._meeting_view_entry_bytes: dict[tuple, int] = {}
+        self._meeting_view_cache_bytes = 0
+        self._replay_state_cache: OrderedDict[str, tuple[str, dict, int]] = OrderedDict()
+        self._replay_state_cache_bytes = 0
         self._ensure_indexes()
 
     def _wake_after_commit(self, db) -> None:
@@ -643,6 +652,48 @@ class SpeakerLocalService:
             self.wb.store.notify_after_commit(db, notify)
 
     _MEETING_VIEW_CACHE_MAXSIZE = 32
+    _MEETING_VIEW_CACHE_MAX_BYTES = 16 * 1024 * 1024
+    _REPLAY_STATE_CACHE_MAXSIZE = 4
+    _REPLAY_STATE_CACHE_MAX_BYTES = 8 * 1024 * 1024
+
+    @staticmethod
+    def _estimate_meeting_view_bytes(view: dict) -> int:
+        segs = view.get("segments")
+        groups = view.get("groups")
+        n_segs = len(segs) if isinstance(segs, dict) else 0
+        n_groups = len(groups) if isinstance(groups, list) else 0
+        return 4096 + n_segs * 2048 + n_groups * 1024
+
+    def _evict_meeting_view_key_locked(self, key: tuple) -> None:
+        if self._meeting_view_cache.pop(key, None) is not None:
+            self._meeting_view_cache_bytes = max(
+                0, self._meeting_view_cache_bytes - self._meeting_view_entry_bytes.pop(key, 0)
+            )
+        scope = key[1:4]
+        if self._meeting_view_keys_by_scope.get(scope) == key:
+            self._meeting_view_keys_by_scope.pop(scope, None)
+
+    @staticmethod
+    def _evict_cohort_conn(service_ref, token: int) -> None:
+        svc = service_ref()
+        if svc is None:
+            return
+        with svc._cache_lock:
+            svc._cohort_conn_tokens.discard(token)
+            stale = [k for k in svc._sample_cohort_cache if k[0] == token]
+            for k in stale:
+                svc._sample_cohort_cache.pop(k, None)
+
+    def _cohort_conn_token(self, db) -> int | None:
+        token = getattr(db, "_sl_cohort_conn_token", None)
+        if token is not None:
+            return token
+        token = next(_COHORT_CONN_TOKEN_COUNTER)
+        try:
+            setattr(db, "_sl_cohort_conn_token", token)
+        except AttributeError:
+            return None
+        return token
 
     @staticmethod
     def _clone_meeting_view(view: dict) -> dict:
@@ -1852,18 +1903,22 @@ class SpeakerLocalService:
         # The caller captures the generation before establishing the SQLite
         # snapshot. A concurrent revocation must not label old samples as new.
         data_version = None
+        conn_token = None
+        cache_key = None
         if cache_version is not None and cache_version == self.wb.store.write_version:
             # SQLite data_version is local to a connection. Two pooled readers
             # can have equal counters on opposite sides of a profile pause.
-            data_version = db.execute("PRAGMA data_version").fetchone()[0]
-            cache_key = (db, project_id, owner_id)
-            with self._cache_lock:
-                if self._cache_version == cache_version:
-                    cached = self._sample_cohort_cache.get(cache_key)
-                    if cached is not None and cached[0] == data_version:
-                        cohort = cached[1]
-                        if cohort["valid_from"] < now < cohort["valid_until"]:
-                            return cohort
+            conn_token = self._cohort_conn_token(db)
+            if conn_token is not None:
+                data_version = db.execute("PRAGMA data_version").fetchone()[0]
+                cache_key = (conn_token, project_id, owner_id)
+                with self._cache_lock:
+                    if self._cache_version == cache_version:
+                        cached = self._sample_cohort_cache.get(cache_key)
+                        if cached is not None and cached[0] == data_version:
+                            cohort = cached[1]
+                            if cohort["valid_from"] < now < cohort["valid_until"]:
+                                return cohort
 
         profiles_by_id = {
             pid: p
@@ -1931,7 +1986,8 @@ class SpeakerLocalService:
             "valid_until": valid_until,
             "digests": {},
         }
-        if cache_version is not None and data_version is not None and not any_expired_project:
+        if cache_version is not None and data_version is not None and cache_key is not None and not any_expired_project:
+            need_finalizer = False
             with self._cache_lock:
                 if cache_version != self.wb.store.write_version or cache_version < self._cache_version:
                     return entry
@@ -1941,6 +1997,14 @@ class SpeakerLocalService:
                 if len(self._sample_cohort_cache) >= 32:
                     self._sample_cohort_cache.clear()
                 self._sample_cohort_cache[cache_key] = (data_version, entry)
+                if conn_token not in self._cohort_conn_tokens:
+                    self._cohort_conn_tokens.add(conn_token)
+                    need_finalizer = True
+            if need_finalizer:
+                try:
+                    weakref.finalize(db, SpeakerLocalService._evict_cohort_conn, weakref.ref(self), conn_token)
+                except TypeError:
+                    pass
         return entry
 
     @staticmethod
@@ -3876,6 +3940,8 @@ class SpeakerLocalService:
                                 now=now,
                             )
                         return self._clone_meeting_view(cached_view)
+                    with self._cache_lock:
+                        self._evict_meeting_view_key_locked(cache_key)
 
             if is_proj_mstate:
                 parsed_mstate = json.loads(raw_mstate)
@@ -3910,18 +3976,48 @@ class SpeakerLocalService:
                     and self.vault_health_signature(owner["project_id"], owner["id"]) == health_sig
                 ):
                     cached_copy = self._clone_meeting_view(view)
+                    est_bytes = self._estimate_meeting_view_bytes(cached_copy)
                     valid_from = max(local_meta["valid_from"], cohort["valid_from"])
+                    scope = cache_key[1:4]
                     with self._cache_lock:
                         if getattr(self.wb.store, "external_version", 0) == external_ver:
+                            if not self._meeting_view_cache:
+                                self._meeting_view_cache_bytes = 0
+                                self._meeting_view_entry_bytes.clear()
+                                self._meeting_view_keys_by_scope.clear()
+                            stale_ext = [k for k in self._meeting_view_cache if k[0] != external_ver]
+                            for stale_key in stale_ext:
+                                self._evict_meeting_view_key_locked(stale_key)
+                            old_scope_key = self._meeting_view_keys_by_scope.get(scope)
+                            if old_scope_key is not None and old_scope_key != cache_key:
+                                self._evict_meeting_view_key_locked(old_scope_key)
+                            if cache_key in self._meeting_view_cache:
+                                self._meeting_view_cache_bytes = max(
+                                    0, self._meeting_view_cache_bytes - self._meeting_view_entry_bytes.pop(cache_key, 0)
+                                )
                             self._meeting_view_cache[cache_key] = (
                                 cached_copy,
                                 valid_from,
                                 local_meta["min_next_expiry_ts"],
                                 local_meta["meeting_version"],
                             )
+                            self._meeting_view_keys_by_scope[scope] = cache_key
+                            self._meeting_view_entry_bytes[cache_key] = est_bytes
+                            self._meeting_view_cache_bytes += est_bytes
                             self._meeting_view_cache.move_to_end(cache_key)
-                            while len(self._meeting_view_cache) > self._MEETING_VIEW_CACHE_MAXSIZE:
-                                self._meeting_view_cache.popitem(last=False)
+                            while (
+                                len(self._meeting_view_cache) > self._MEETING_VIEW_CACHE_MAXSIZE
+                                or (
+                                    len(self._meeting_view_cache) > 1
+                                    and self._meeting_view_cache_bytes > self._MEETING_VIEW_CACHE_MAX_BYTES
+                                )
+                            ):
+                                oldest_key, _ = self._meeting_view_cache.popitem(last=False)
+                                self._meeting_view_cache_bytes = max(
+                                    0, self._meeting_view_cache_bytes - self._meeting_view_entry_bytes.pop(oldest_key, 0)
+                                )
+                                if self._meeting_view_keys_by_scope.get(oldest_key[1:4]) == oldest_key:
+                                    self._meeting_view_keys_by_scope.pop(oldest_key[1:4], None)
             return view
 
     def set_meeting_consent(self, actor: dict, mid: str, req: MeetingSpeakerConsent) -> dict:
@@ -5177,25 +5273,132 @@ class SpeakerLocalService:
             self.wb.store._put(db, MEETING_KIND, mid, state)
             return {"accepted": True}
 
+    def _evict_replay_state(self, mid: str) -> None:
+        with self._cache_lock:
+            old = self._replay_state_cache.pop(mid, None)
+            if old is not None:
+                self._replay_state_cache_bytes = max(0, self._replay_state_cache_bytes - old[2])
+
+    def _has_active_live_or_job_row(self, db, project_id: str, mid: str) -> bool | None:
+        """Fast O(log N) covering probe on idx_spk_active_mtgs; None if index unavailable."""
+        try:
+            return db.execute(
+                """SELECT 1 FROM records INDEXED BY idx_spk_active_mtgs
+                   WHERE kind='wb_voice_local_meeting'
+                     AND json_extract(data, '$.project_id')=?
+                     AND id=?
+                     AND (
+                         json_extract(data, '$.analysis_job.state') IN ('queued', 'running')
+                         OR json_extract(data, '$.active_live_session.session_id') IS NOT NULL
+                     )
+                   LIMIT 1""",
+                (project_id, mid),
+            ).fetchone() is not None
+        except sqlite3.OperationalError:
+            return None
+
+    def _replay_summary_for_raw(self, mid: str, raw: str) -> dict:
+        with self._cache_lock:
+            cached = self._replay_state_cache.get(mid)
+            if cached is not None and cached[0] == raw:
+                self._replay_state_cache.move_to_end(mid)
+                return cached[1]
+        state = json.loads(raw)
+        raw_session = state.get("active_live_session")
+        session_copy = None
+        if isinstance(raw_session, dict):
+            session_copy = dict(raw_session)
+            frames = raw_session.get("authorized_start_frames")
+            if isinstance(frames, dict):
+                session_copy["authorized_start_frames"] = dict(frames)
+        seg_stamps = None
+        if (
+            state.get("enabled")
+            and session_copy
+            and session_copy.get("session_id")
+            and "drain_until" not in session_copy
+        ):
+            seg_stamps = {
+                sid: (
+                    info.get("basis") or _segment_basis(info),
+                    info.get("acoustic_revision", 0),
+                    info.get("analysis_gen"),
+                )
+                for sid, info in (state.get("segments") or {}).items()
+                if isinstance(info, dict)
+            }
+        summary = {
+            "enabled": bool(state.get("enabled")),
+            "live_gen": state.get("live_gen"),
+            "consent_gen": state.get("consent_gen"),
+            "active_live_session": session_copy,
+            "seg_stamps": seg_stamps,
+        }
+        raw_bytes = len(raw)
+        if raw_bytes <= self._REPLAY_STATE_CACHE_MAX_BYTES:
+            with self._cache_lock:
+                old = self._replay_state_cache.pop(mid, None)
+                if old is not None:
+                    self._replay_state_cache_bytes = max(0, self._replay_state_cache_bytes - old[2])
+                self._replay_state_cache[mid] = (raw, summary, raw_bytes)
+                self._replay_state_cache_bytes += raw_bytes
+                self._replay_state_cache.move_to_end(mid)
+                while (
+                    len(self._replay_state_cache) > self._REPLAY_STATE_CACHE_MAXSIZE
+                    or (
+                        len(self._replay_state_cache) > 1
+                        and self._replay_state_cache_bytes > self._REPLAY_STATE_CACHE_MAX_BYTES
+                    )
+                ):
+                    _, evicted = self._replay_state_cache.popitem(last=False)
+                    self._replay_state_cache_bytes = max(0, self._replay_state_cache_bytes - evicted[2])
+        return summary
+
     def needs_replay_in(self, db, meeting, seg):
         basis = _segment_basis(seg)
         if (not basis or seg.get("type") != "transcript.final" or seg.get("retracted")
                 or seg.get("transcript_disputed") or seg.get("manually_corrected")):
             return False
-        state = _get(db, MEETING_KIND, meeting["id"])
-        session = self._valid_session(state, self._settings_in(db), basis[0])
+        mid = meeting["id"]
+        project_id = meeting.get("project_id")
+        if project_id:
+            active_hit = self._has_active_live_or_job_row(db, project_id, mid)
+            if active_hit is False:
+                if mid in self._replay_state_cache:
+                    self._evict_replay_state(mid)
+                return False
+        settings = self._settings_in(db)
+        if not settings["enabled"]:
+            return False
+        raw_row = db.execute(
+            "SELECT data FROM records WHERE kind=? AND id=?", (MEETING_KIND, mid)
+        ).fetchone()
+        if raw_row is None:
+            if mid in self._replay_state_cache:
+                self._evict_replay_state(mid)
+            return False
+        summary = self._replay_summary_for_raw(mid, raw_row[0])
+        session = self._valid_session(summary, settings, basis[0])
         if not session or "drain_until" in session:
             return False
         floor = session["authorized_start_frames"].get(basis[1])
         if floor is None or basis[2] * 16 < floor:
             return False
-        result = (state.get("segments") or {}).get(seg["segment_id"]) or {}
-        if not result or result.get("analysis_gen") is None:
-            live_row = _get(db, LIVE_SEG_KIND, f"{meeting['id']}:{seg['segment_id']}")
+        seg_stamps = summary.get("seg_stamps")
+        stamp = seg_stamps.get(seg["segment_id"]) if seg_stamps is not None else None
+        if stamp is None or stamp[2] is None:
+            live_row = _get(db, LIVE_SEG_KIND, f"{mid}:{seg['segment_id']}")
             if live_row and isinstance(live_row.get("info"), dict):
-                result = live_row["info"]
-        return ((result.get("basis") or _segment_basis(result)) != basis
-                or result.get("acoustic_revision", 0) != seg.get("acoustic_revision", 0))
+                live_info = live_row["info"]
+                r_basis = live_info.get("basis") or _segment_basis(live_info)
+                r_ac_rev = live_info.get("acoustic_revision", 0)
+            elif stamp is not None:
+                r_basis, r_ac_rev, _ = stamp
+            else:
+                r_basis, r_ac_rev = None, 0
+        else:
+            r_basis, r_ac_rev, _ = stamp
+        return r_basis != basis or r_ac_rev != seg.get("acoustic_revision", 0)
 
     def _live_reconcile_watermark(self, db, meeting: dict, mstate: dict, active_sess: dict) -> list | None:
         # A different process can recut audio without changing either count
