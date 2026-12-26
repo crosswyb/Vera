@@ -110,10 +110,11 @@ class Signals:
 
 
 class IndexMonitor:
-    def __init__(self, service, *, period=60, settle=0.4):
+    def __init__(self, service, *, period=60, settle=0.4, poll_interval=0.20):
         self.ref = weakref.ref(service)
         self.period = period
         self.settle = settle
+        self.poll_interval = poll_interval
         self.condition = threading.Condition()
         self.jobs = {}
         self.signals = {}
@@ -265,7 +266,15 @@ class IndexMonitor:
                                     del service
                 with self.condition:
                     if self.generation == generation and not self.closed:
-                        self.condition.wait(timeout=min(0.20, self.period))
+                        wait_for = min(self.poll_interval, self.period)
+                        if self.schedule:
+                            soonest = min(self.schedule.values()) - time.monotonic()
+                            if soonest > 0:
+                                wait_for = min(wait_for, soonest)
+                            else:
+                                wait_for = 0
+                        if wait_for > 0:
+                            self.condition.wait(timeout=wait_for)
         finally:
             for signal in self.signals.values():
                 signal.close()
