@@ -335,7 +335,6 @@ struct QwenASRMLXPerfR7BatchSmoke {
                     padLens: pads,
                     maxTokens: 16,
                     eosSet: syntheticEOS,
-                    dtype: embeds.dtype,
                     syncEvery: 4
                 )
                 try require(got.count == bs, "B=\(bs) output count mismatch")

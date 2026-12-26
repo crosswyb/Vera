@@ -85,6 +85,8 @@ final class QwenASRWorker {
     /// Minimum RMS + peak gate to avoid LLM hallucination on pure digital silence.
     private static let silenceRMSFloor: Float = 0.00035
     private static let silencePeakFloor: Float = 0.0025
+    /// Hard cap on IPC batch item count so oversized requests cannot load unbounded audio into RAM.
+    private static let maxBatchItems = Qwen3ASRModel.maxOfflineBatchSize
 
     func handle(_ request: WorkerRequest) async -> (response: WorkerResponse, shouldExit: Bool) {
         let started = ContinuousClock.now
@@ -202,6 +204,13 @@ final class QwenASRWorker {
             }
             guard let items = request.items, !items.isEmpty else {
                 return (Self.fail(id: request.id, code: "missing_items", message: "items is required."), false)
+            }
+            guard items.count <= Self.maxBatchItems else {
+                return (Self.fail(
+                    id: request.id,
+                    code: "batch_too_large",
+                    message: "Batch item count \(items.count) exceeds maximum allowed \(Self.maxBatchItems)."
+                ), false)
             }
             do {
                 let model = try ensureLoaded(modelDir: rawDir)

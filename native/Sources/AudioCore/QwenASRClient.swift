@@ -224,11 +224,26 @@ public actor QwenASRClient {
     private let maxLiveBacklog: Int
     private nonisolated let syncProcessBox = SyncProcessBox()
 
+    private struct BatchPartitionKey: Equatable {
+        let hotwords: [String]
+        let language: String?
+        let chunkDuration: Float
+        let maxTokens: Int
+
+        init(_ request: QwenTranscribeRequest) {
+            self.hotwords = Array(request.hotwords.prefix(40))
+            self.language = request.language?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            self.chunkDuration = request.chunkDuration
+            self.maxTokens = request.maxTokens
+        }
+    }
+
     private var queue: [QueuedJob] = []
     private var nextSequence: UInt64 = 0
     private var isProcessing = false
     private var activeJobID: UUID?
     private var activeJobCancelled = false
+    private var activeJobMemoryPressure = false
     private var activeProcess: ActiveProcess?
     private var idleTimerTask: Task<Void, Never>?
     private var keepAliveLeases: Set<UUID> = []
@@ -358,9 +373,10 @@ public actor QwenASRClient {
         }
     }
 
-    /// Offline multi-chunk batch transcription. Falls back transparently to sequential `B=1`
-    /// `transcribe(...)` whenever `requests.count <= 1`, `batchSize <= 1`, or the worker rejects
-    /// or fails a non-cancelled batch request (for example an older worker without `transcribe_batch`).
+    /// Offline multi-chunk batch transcription. Partitions heterogeneous requests into contiguous
+    /// runs matching `(hotwords.prefix(40), language, chunkDuration, maxTokens)`, chunks each run
+    /// into slices of at most `effectiveBatchSize` (`<= 4`) per IPC call, and falls back
+    /// transparently to sequential `B=1` `transcribe(...)` on recoverable batch errors.
     public func transcribeBatch(
         _ requests: [QwenTranscribeRequest],
         modelDirectory: URL? = nil,
@@ -381,39 +397,86 @@ public actor QwenASRClient {
             return sequential
         }
 
-        do {
-            let responses = try await enqueueBatch(
-                requests,
-                batchSize: effectiveBatchSize,
-                modelDirectory: modelDirectory
-            )
-            if responses.count == requests.count {
-                return responses
+        // Partition into contiguous homogeneous runs so per-item hotwords, language,
+        // chunkDuration, and maxTokens are never silently overwritten by requests[0].
+        var runs: [[QwenTranscribeRequest]] = []
+        var currentRun: [QwenTranscribeRequest] = []
+        var currentKey: BatchPartitionKey?
+        for req in requests {
+            let key = BatchPartitionKey(req)
+            if currentKey == key {
+                currentRun.append(req)
+            } else {
+                if !currentRun.isEmpty {
+                    runs.append(currentRun)
+                }
+                currentRun = [req]
+                currentKey = key
             }
-        } catch is CancellationError {
-            throw QwenASRError.cancelled
-        } catch QwenASRError.cancelled {
-            throw QwenASRError.cancelled
-        } catch QwenASRError.binaryNotFound {
-            throw QwenASRError.binaryNotFound
-        } catch QwenASRError.modelNotInstalled {
-            throw QwenASRError.modelNotInstalled
-        } catch QwenASRError.memoryPressureDegraded {
-            throw QwenASRError.memoryPressureDegraded
-        } catch {
-            if Task.isCancelled {
-                throw QwenASRError.cancelled
-            }
+        }
+        if !currentRun.isEmpty {
+            runs.append(currentRun)
         }
 
-        // Transparent B=1 fallback preserving exact chunk order.
-        var fallback: [QwenTranscribeResponse] = []
-        fallback.reserveCapacity(requests.count)
-        for req in requests {
-            try Task.checkCancellation()
-            fallback.append(try await transcribe(req, modelDirectory: modelDirectory))
+        var results: [QwenTranscribeResponse] = []
+        results.reserveCapacity(requests.count)
+        var batchOpUnsupported = false
+
+        for run in runs {
+            var cursor = 0
+            while cursor < run.count {
+                try Task.checkCancellation()
+                let end = min(cursor + effectiveBatchSize, run.count)
+                let slice = Array(run[cursor..<end])
+                cursor = end
+
+                if slice.count == 1 || batchOpUnsupported {
+                    for req in slice {
+                        try Task.checkCancellation()
+                        results.append(try await transcribe(req, modelDirectory: modelDirectory))
+                    }
+                    continue
+                }
+
+                do {
+                    let responses = try await enqueueBatch(
+                        slice,
+                        batchSize: effectiveBatchSize,
+                        modelDirectory: modelDirectory
+                    )
+                    if responses.count == slice.count {
+                        results.append(contentsOf: responses)
+                        continue
+                    }
+                } catch is CancellationError {
+                    throw QwenASRError.cancelled
+                } catch QwenASRError.cancelled {
+                    throw QwenASRError.cancelled
+                } catch QwenASRError.binaryNotFound {
+                    throw QwenASRError.binaryNotFound
+                } catch QwenASRError.modelNotInstalled {
+                    throw QwenASRError.modelNotInstalled
+                } catch QwenASRError.memoryPressureDegraded {
+                    throw QwenASRError.memoryPressureDegraded
+                } catch let QwenASRError.workerError(code, _) where code == "unknown_op" {
+                    if Task.isCancelled {
+                        throw QwenASRError.cancelled
+                    }
+                    batchOpUnsupported = true
+                } catch {
+                    if Task.isCancelled {
+                        throw QwenASRError.cancelled
+                    }
+                }
+
+                // Transparent B=1 fallback preserving exact chunk order for this slice.
+                for req in slice {
+                    try Task.checkCancellation()
+                    results.append(try await transcribe(req, modelDirectory: modelDirectory))
+                }
+            }
         }
-        return fallback
+        return results
     }
 
     private func enqueueBatch(
@@ -500,6 +563,9 @@ public actor QwenASRClient {
         queue.removeAll()
         for job in pending {
             job.fail(with: QwenASRError.memoryPressureDegraded)
+        }
+        if activeJobID != nil {
+            activeJobMemoryPressure = true
         }
         forceKillProcess()
     }
@@ -604,9 +670,11 @@ public actor QwenASRClient {
         let job = queue.removeFirst()
         activeJobID = job.id
         activeJobCancelled = false
+        activeJobMemoryPressure = false
         defer {
             activeJobID = nil
             activeJobCancelled = false
+            activeJobMemoryPressure = false
             isProcessing = false
             if queue.isEmpty {
                 scheduleIdleTimerIfNeeded()
@@ -617,6 +685,7 @@ public actor QwenASRClient {
 
         do {
             let modelDir = try await resolveVerifiedModelDirectory(explicit: job.modelDirectory)
+            if activeJobMemoryPressure { throw QwenASRError.memoryPressureDegraded }
             guard !activeJobCancelled else { throw QwenASRError.cancelled }
             switch job.payload {
             case let .single(request, continuation):
@@ -633,6 +702,9 @@ public actor QwenASRClient {
                     max_tokens: request.maxTokens
                 )
                 let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: request.timeoutSeconds)
+                if activeJobMemoryPressure {
+                    throw QwenASRError.memoryPressureDegraded
+                }
                 if activeJobCancelled {
                     throw QwenASRError.cancelled
                 }
@@ -670,7 +742,7 @@ public actor QwenASRClient {
                 }
                 let batchTimeout = max(
                     first.timeoutSeconds,
-                    requests.reduce(0.0) { max($0, $1.timeoutSeconds) } * Double(min(requests.count, 4))
+                    requests.reduce(0.0) { max($0, $1.timeoutSeconds) } * Double(requests.count)
                 )
                 let ipcReq = QwenIPCRequest(
                     id: job.id.uuidString,
@@ -684,6 +756,9 @@ public actor QwenASRClient {
                     max_tokens: first.maxTokens
                 )
                 let resp = try await sendIPCRequest(ipcReq, timeoutSeconds: batchTimeout)
+                if activeJobMemoryPressure {
+                    throw QwenASRError.memoryPressureDegraded
+                }
                 if activeJobCancelled {
                     throw QwenASRError.cancelled
                 }
@@ -712,7 +787,9 @@ public actor QwenASRClient {
                 continuation.resume(returning: normalizedResponses)
             }
         } catch {
-            if activeJobCancelled {
+            if activeJobMemoryPressure {
+                job.fail(with: QwenASRError.memoryPressureDegraded)
+            } else if activeJobCancelled {
                 job.fail(with: QwenASRError.cancelled)
             } else {
                 job.fail(with: error)

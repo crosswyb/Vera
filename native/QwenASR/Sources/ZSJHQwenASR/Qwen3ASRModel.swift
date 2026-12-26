@@ -1245,7 +1245,7 @@ final class Qwen3ASRModel: Module {
                     forcedLanguage: forcedLanguage,
                     repetitionPenalty: repetitionPenalty
                 )
-                if nonEmptyItems.count > 1 && pos < nonEmptyItems.count {
+                if pos + 1 < nonEmptyItems.count {
                     Memory.clearCache()
                 }
             }
@@ -1424,7 +1424,6 @@ final class Qwen3ASRModel: Module {
             padLens: padLens,
             maxTokens: maxTokens,
             eosSet: tokenizer.eosTokenIDs,
-            dtype: embedsDType,
             syncEvery: syncEvery
         )
     }
@@ -1435,7 +1434,6 @@ final class Qwen3ASRModel: Module {
         padLens: [Int],
         maxTokens: Int,
         eosSet: Set<Int>,
-        dtype: DType,
         syncEvery: Int = 4
     ) -> [[Int]] {
         let batchSize = padLens.count
@@ -1543,12 +1541,8 @@ final class Qwen3ASRModel: Module {
                 lastCacheClearStep = totalSteps
             }
 
-            if let nextPrefetched {
-                curTokensArr = nextPrefetched
-            } else {
-                curTokensArr = stepForward(curTokensArr)
-                asyncEval(curTokensArr)
-            }
+            guard let nextPrefetched else { break }
+            curTokensArr = nextPrefetched
         }
 
         return generatedPerRow

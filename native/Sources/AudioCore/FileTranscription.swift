@@ -751,6 +751,7 @@ public final class FileTranscription {
         let durationFrames = Int((Double(info.durationMS) * Double(SpeechPCM.rate) / 1000).rounded())
         let expectedFrames = max(0, durationFrames - startFrame)
         var publishedMS = requestedStartMS
+        var submittedAnyQwenChunk = false
         var emittedAnyChunk = false
         lastQwenBatchCallCount = 0
         lastQwenBatchFallbackCount = 0
@@ -824,6 +825,7 @@ public final class FileTranscription {
                             priority: .fileChunk,
                             timeoutSeconds: 90.0
                         )
+                        submittedAnyQwenChunk = true
                         return try await self.transcribeWithQwen(req).text
                     }
                 }
@@ -839,6 +841,7 @@ public final class FileTranscription {
                         )
                     }
                     do {
+                        submittedAnyQwenChunk = true
                         lastQwenBatchCallCount += 1
                         let responses = try await self.transcribeBatchWithQwen(requests, batchSize: batchSize)
                         guard responses.count == speechIndices.count else {
@@ -851,9 +854,29 @@ public final class FileTranscription {
                         throw CancellationError()
                     } catch QwenASRError.cancelled {
                         throw QwenASRError.cancelled
+                    } catch QwenASRError.binaryNotFound {
+                        throw QwenASRError.binaryNotFound
+                    } catch QwenASRError.modelNotInstalled {
+                        throw QwenASRError.modelNotInstalled
+                    } catch QwenASRError.memoryPressureDegraded {
+                        throw QwenASRError.memoryPressureDegraded
                     } catch {
                         try Task.checkCancellation()
                         guard !cancelled else { throw CancellationError() }
+                        // Production `QwenASRClient.transcribeBatch` already performs one internal B=1
+                        // fallback; only run a local B=1 fallback here for test-injected overrides or a
+                        // malformed batch count (`invalidProtocolResponse`) to avoid retry amplification.
+                        let allowLocalFallback: Bool
+                        if qwenBatchOverride != nil {
+                            allowLocalFallback = true
+                        } else if case QwenASRError.invalidProtocolResponse = error {
+                            allowLocalFallback = true
+                        } else {
+                            allowLocalFallback = false
+                        }
+                        guard allowLocalFallback else {
+                            throw error
+                        }
                         lastQwenBatchFallbackCount += 1
                         for (pos, idx) in speechIndices.enumerated() {
                             try Task.checkCancellation()
@@ -899,6 +922,7 @@ public final class FileTranscription {
                             priority: .fileChunk,
                             timeoutSeconds: 90.0
                         )
+                        submittedAnyQwenChunk = true
                         return try await self.transcribeWithQwen(req).text
                     }
                     try await emitChunkOutput(item, rawText: rawText)
@@ -969,8 +993,10 @@ public final class FileTranscription {
                 qwenPass = try await runQwenDecodePass(attempt: initialAttempt)
             } catch is CancellationError {
                 throw CancellationError()
+            } catch QwenASRError.cancelled {
+                throw QwenASRError.cancelled
             } catch {
-                if emittedAnyChunk || cancelled || Task.isCancelled {
+                if submittedAnyQwenChunk || emittedAnyChunk || cancelled || Task.isCancelled || (error is QwenASRError) {
                     throw error
                 }
                 pendingBatch.removeAll(keepingCapacity: true)

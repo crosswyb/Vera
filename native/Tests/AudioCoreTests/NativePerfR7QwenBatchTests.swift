@@ -25,9 +25,11 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
         logPath: URL,
         mode: String = "ok",
         delaySeconds: Double = 0.0,
-        startedMarker: URL? = nil
+        startedMarker: URL? = nil,
+        spawnLogPath: URL? = nil
     ) throws {
         let markerStr = startedMarker?.path ?? ""
+        let spawnStr = spawnLogPath?.path ?? ""
         let script = """
         #!/usr/bin/env python3
         import json, os, sys, time, wave
@@ -36,6 +38,12 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
         mode = \(String(reflecting: mode))
         delay_s = \(delaySeconds)
         marker = \(String(reflecting: markerStr))
+        spawn_log = \(String(reflecting: spawnStr))
+
+        if spawn_log:
+            with open(spawn_log, "a", encoding="utf-8") as sf:
+                sf.write(f"{os.getpid()}\\n")
+                sf.flush()
 
         def wav_ms(path):
             try:
@@ -43,6 +51,13 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
                     return int(round(w.getnframes() * 1000.0 / max(1, w.getframerate())))
             except Exception:
                 return 1000
+
+        def param_tag(req):
+            hw = ",".join(req.get("hotwords") or [])
+            lang = req.get("language") or ""
+            cd = req.get("chunk_duration")
+            mt = req.get("max_tokens")
+            return f"lang={lang}|hw={hw}|cd={cd}|mt={mt}"
 
         for line in sys.stdin:
             line = line.strip()
@@ -52,7 +67,16 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
             op = req.get("op")
             req_id = req.get("id")
             with open(log_path, "a", encoding="utf-8") as fh:
-                fh.write(json.dumps({"op": op, "batch_size": req.get("batch_size"), "n_items": len(req.get("items") or [])}) + "\\n")
+                fh.write(json.dumps({
+                    "op": op,
+                    "batch_size": req.get("batch_size"),
+                    "n_items": len(req.get("items") or []),
+                    "language": req.get("language"),
+                    "hotwords": req.get("hotwords"),
+                    "chunk_duration": req.get("chunk_duration"),
+                    "max_tokens": req.get("max_tokens"),
+                }) + "\\n")
+                fh.flush()
 
             if op == "warmup":
                 out = {"id": req_id, "ok": True, "status": "warmed", "loaded": True, "elapsed_ms": 1, "peak_memory_mb": 128}
@@ -67,17 +91,21 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
                         mf.write("started\\n")
                 if delay_s > 0:
                     time.sleep(delay_s)
-                path = req.get("audio_path") or ""
-                dur = wav_ms(path)
-                out = {
-                    "id": req_id,
-                    "ok": True,
-                    "text": f"single:{os.path.basename(path)}:{dur}",
-                    "language": "Chinese",
-                    "elapsed_ms": 2,
-                    "audio_ms": dur,
-                    "peak_memory_mb": 128,
-                }
+                if mode == "always_fail":
+                    out = {"id": req_id, "ok": False, "error_code": "transcribe_failed", "error": "Synthetic single failure"}
+                else:
+                    path = req.get("audio_path") or ""
+                    dur = wav_ms(path)
+                    tag = f"|{param_tag(req)}" if mode == "echo_params" else ""
+                    out = {
+                        "id": req_id,
+                        "ok": True,
+                        "text": f"single:{os.path.basename(path)}:{dur}{tag}",
+                        "language": "Chinese",
+                        "elapsed_ms": 2,
+                        "audio_ms": dur,
+                        "peak_memory_mb": 128,
+                    }
             elif op == "transcribe_batch":
                 if marker:
                     with open(marker, "w", encoding="utf-8") as mf:
@@ -85,9 +113,11 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
                 if delay_s > 0:
                     time.sleep(delay_s)
                 items = req.get("items") or []
-                if mode == "unknown_op":
+                if len(items) > 4:
+                    out = {"id": req_id, "ok": False, "error_code": "batch_too_large", "error": f"Too many items: {len(items)}"}
+                elif mode == "unknown_op":
                     out = {"id": req_id, "ok": False, "error_code": "unknown_op", "error": "Unsupported op: transcribe_batch"}
-                elif mode == "batch_error":
+                elif mode in ("batch_error", "always_fail"):
                     out = {"id": req_id, "ok": False, "error_code": "injected_batch_error", "error": "Synthetic batch failure"}
                 elif mode == "count_mismatch":
                     out = {
@@ -101,12 +131,13 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
                 else:
                     results = []
                     total_ms = 0
+                    tag = f"|{param_tag(req)}" if mode == "echo_params" else ""
                     for idx, item in enumerate(items):
                         p = item.get("audio_path") or ""
                         dur = wav_ms(p)
                         total_ms += dur
                         results.append({
-                            "text": f"batch[{idx}]:{os.path.basename(p)}:{dur}",
+                            "text": f"batch[{idx}]:{os.path.basename(p)}:{dur}{tag}",
                             "language": "Chinese",
                             "audio_ms": dur,
                         })
@@ -125,6 +156,20 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
         """
         try Data(script.utf8).write(to: url)
         _ = Darwin.chmod(url.path, 0o755)
+    }
+
+    private static func readJSONLog(_ url: URL) throws -> [[String: Any]] {
+        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+        let raw = try String(contentsOf: url, encoding: .utf8)
+        return try raw.split(separator: "\n").compactMap { line in
+            guard !line.isEmpty else { return nil }
+            return try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any]
+        }
+    }
+
+    private static func readSpawnCount(_ url: URL) throws -> Int {
+        guard FileManager.default.fileExists(atPath: url.path) else { return 0 }
+        return try String(contentsOf: url, encoding: .utf8).split(separator: "\n").filter { !$0.isEmpty }.count
     }
 
     func testBatchSizeEnvParsingClampingAndSanitizedWorkerEnv() {
@@ -401,6 +446,206 @@ final class NativePerfR7QwenBatchTests: XCTestCase {
         XCTAssertTrue(sawCancel, "Mid-flight cancel must throw CancellationError or QwenASRError.cancelled")
         XCTAssertEqual(ftCancel.lastQwenBatchCallCount, 1, "Must not launch remaining batches after cancellation")
         XCTAssertEqual(ftCancel.lastQwenBatchFallbackCount, 0, "Cancellation must never trigger B=1 fallback")
+    }
+
+    func testTranscribeBatchHeterogeneousPartitioningAndChunkedIPCSlices() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("vera-r7-partition-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var wavs: [URL] = []
+        for i in 0..<4 {
+            let u = root.appendingPathComponent("p\(i).wav")
+            try SpeechPCM.wav(Self.makeSyntheticToneSamples(durationSeconds: i + 1)).write(to: u)
+            wavs.append(u)
+        }
+
+        // 1. Heterogeneous runs preserve per-item language, hotwords, chunkDuration, maxTokens
+        let heteroLog = root.appendingPathComponent("hetero.log")
+        let workerHetero = root.appendingPathComponent("worker-hetero.py")
+        try Self.writeMockQwenWorker(at: workerHetero, logPath: heteroLog, mode: "echo_params")
+        let clientHetero = QwenASRClient(binaryOverride: workerHetero, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let heteroReqs: [QwenTranscribeRequest] = [
+            QwenTranscribeRequest(audioURL: wavs[0], hotwords: ["alpha"], language: "Chinese", chunkDuration: 30, maxTokens: 512),
+            QwenTranscribeRequest(audioURL: wavs[1], hotwords: ["alpha"], language: " chinese ", chunkDuration: 30, maxTokens: 512),
+            QwenTranscribeRequest(audioURL: wavs[2], hotwords: ["alpha"], language: "English", chunkDuration: 30, maxTokens: 512),
+            QwenTranscribeRequest(audioURL: wavs[3], hotwords: ["beta"], language: "English", chunkDuration: 30, maxTokens: 512),
+            QwenTranscribeRequest(audioURL: wavs[0], hotwords: ["beta"], language: "English", chunkDuration: 20, maxTokens: 256),
+            QwenTranscribeRequest(audioURL: wavs[1], hotwords: ["beta"], language: "English", chunkDuration: 20, maxTokens: 256),
+        ]
+        let res = try await clientHetero.transcribeBatch(heteroReqs, batchSize: 4)
+        await clientHetero.shutdown()
+        XCTAssertEqual(res.count, 6)
+        XCTAssertTrue(res[0].text.contains("batch[0]:p0.wav:") && res[0].text.contains("lang=Chinese|hw=alpha|cd=30|mt=512"))
+        XCTAssertTrue(res[1].text.contains("batch[1]:p1.wav:") && res[1].text.contains("lang=Chinese|hw=alpha|cd=30|mt=512"))
+        XCTAssertTrue(res[2].text.contains("single:p2.wav:") && res[2].text.contains("lang=English|hw=alpha|cd=30|mt=512"))
+        XCTAssertTrue(res[3].text.contains("single:p3.wav:") && res[3].text.contains("lang=English|hw=beta|cd=30|mt=512"))
+        XCTAssertTrue(res[4].text.contains("batch[0]:p0.wav:") && res[4].text.contains("lang=English|hw=beta|cd=20|mt=256"))
+        XCTAssertTrue(res[5].text.contains("batch[1]:p1.wav:") && res[5].text.contains("lang=English|hw=beta|cd=20|mt=256"))
+
+        // 2. Homogeneous >4 requests are chunked into <=4 IPC slices (10 -> 4+4+2, 5 -> 4+single)
+        let chunkLog = root.appendingPathComponent("chunk.log")
+        let workerChunk = root.appendingPathComponent("worker-chunk.py")
+        try Self.writeMockQwenWorker(at: workerChunk, logPath: chunkLog, mode: "ok")
+        let clientChunk = QwenASRClient(binaryOverride: workerChunk, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let tenReqs = (0..<10).map { QwenTranscribeRequest(audioURL: wavs[$0 % 4], priority: .fileChunk, timeoutSeconds: 10.0) }
+        let tenRes = try await clientChunk.transcribeBatch(tenReqs, batchSize: 4)
+        let fiveRes = try await clientChunk.transcribeBatch(Array(tenReqs.prefix(5)), batchSize: 4)
+        await clientChunk.shutdown()
+        XCTAssertEqual(tenRes.count, 10)
+        XCTAssertEqual(fiveRes.count, 5)
+        let ops = try Self.readJSONLog(chunkLog)
+            .filter { ($0["op"] as? String) != "shutdown" }
+            .map { "\($0["op"] as? String ?? ""):\($0["n_items"] as? Int ?? 0)" }
+        XCTAssertEqual(ops, ["transcribe_batch:4", "transcribe_batch:4", "transcribe_batch:2", "transcribe_batch:4", "transcribe:0"])
+    }
+
+    @MainActor
+    func testMemoryPressureNoRespawnFatalPropagationNoDoubleFallbackAndResumeErrorFencing() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("vera-r7-hardening-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        var wavs: [URL] = []
+        for i in 0..<4 {
+            let u = root.appendingPathComponent("m\(i).wav")
+            try SpeechPCM.wav(Self.makeSyntheticToneSamples(durationSeconds: i + 1)).write(to: u)
+            wavs.append(u)
+        }
+        let reqs = wavs.map { QwenTranscribeRequest(audioURL: $0, priority: .fileChunk, timeoutSeconds: 10.0) }
+        let wav120 = root.appendingPathComponent("synth-120s.wav")
+        try SpeechPCM.wav(Self.makeSyntheticToneSamples(durationSeconds: 120)).write(to: wav120)
+        let wav150 = root.appendingPathComponent("synth-150s.wav")
+        try SpeechPCM.wav(Self.makeSyntheticToneSamples(durationSeconds: 150)).write(to: wav150)
+        let speechCfg = SpeechSessionConfig.localQwen(hotwords: [], fallbackToApple: false, revision: 1)
+
+        // 1. Active + queued terminateImmediatelyForMemoryPressure throws .memoryPressureDegraded with zero respawn
+        let mpMarker = root.appendingPathComponent("mp.marker")
+        let mpLog = root.appendingPathComponent("mp.log")
+        let mpSpawns = root.appendingPathComponent("mp.spawns")
+        let workerMP = root.appendingPathComponent("worker-mp.py")
+        try Self.writeMockQwenWorker(at: workerMP, logPath: mpLog, mode: "ok", delaySeconds: 2.0, startedMarker: mpMarker, spawnLogPath: mpSpawns)
+        let clientMP = QwenASRClient(binaryOverride: workerMP, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let activeTask = Task { try await clientMP.transcribeBatch(reqs, batchSize: 4) }
+        for _ in 0..<300 {
+            if fm.fileExists(atPath: mpMarker.path) { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(fm.fileExists(atPath: mpMarker.path))
+        let queuedTask = Task { try await clientMP.transcribeBatch(reqs, batchSize: 4) }
+        for _ in 0..<100 {
+            if await clientMP.queuedJobCount >= 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        await clientMP.terminateImmediatelyForMemoryPressure()
+        do {
+            _ = try await activeTask.value
+            XCTFail("Expected active batch to throw memoryPressureDegraded")
+        } catch QwenASRError.memoryPressureDegraded {}
+        do {
+            _ = try await queuedTask.value
+            XCTFail("Expected queued batch to throw memoryPressureDegraded")
+        } catch QwenASRError.memoryPressureDegraded {}
+        let mpRunning = await clientMP.isWorkerRunning
+        XCTAssertFalse(mpRunning)
+        XCTAssertEqual(try Self.readSpawnCount(mpSpawns), 1)
+        let mpOps = try Self.readJSONLog(mpLog).map { $0["op"] as? String ?? "" }
+        XCTAssertFalse(mpOps.contains("transcribe"))
+
+        // 2. FileTranscription.flushPendingBatch rethrows fatal errors without B=1 fallback or respawn
+        for fatalErr in [QwenASRError.memoryPressureDegraded, .binaryNotFound, .modelNotInstalled] {
+            let fLog = root.appendingPathComponent("f-\(UUID().uuidString).log")
+            let fSpawns = root.appendingPathComponent("f-\(UUID().uuidString).spawns")
+            let fWorker = root.appendingPathComponent("worker-f-\(UUID().uuidString).py")
+            try Self.writeMockQwenWorker(at: fWorker, logPath: fLog, mode: "ok", spawnLogPath: fSpawns)
+            let clientF = QwenASRClient(binaryOverride: fWorker, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+            let ftF = FileTranscription(
+                qwenClient: clientF,
+                qwenInstalledOverride: true,
+                qwenBatchSizeOverride: 4,
+                qwenBatchOverride: { _, _ in throw fatalErr }
+            )
+            do {
+                try await ftF.run(url: wav120, meetingID: "r7-hardening", epoch: "fatal", speech: speechCfg)
+                XCTFail("Expected \(fatalErr)")
+            } catch let err as QwenASRError {
+                XCTAssertEqual(err, fatalErr)
+            }
+            await clientF.shutdown()
+            XCTAssertEqual(ftF.lastQwenBatchFallbackCount, 0)
+            XCTAssertEqual(try Self.readSpawnCount(fSpawns), 0)
+        }
+
+        // 3. Production path (qwenBatchOverride == nil) avoids double B=1 retry amplification
+        let failAllLog = root.appendingPathComponent("fail-all.log")
+        let workerFailAll = root.appendingPathComponent("worker-fail-all.py")
+        try Self.writeMockQwenWorker(at: workerFailAll, logPath: failAllLog, mode: "always_fail")
+        let clientFailAll = QwenASRClient(binaryOverride: workerFailAll, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+        let ftNoDouble = FileTranscription(qwenClient: clientFailAll, qwenInstalledOverride: true, qwenBatchSizeOverride: 4)
+        do {
+            try await ftNoDouble.run(url: wav120, meetingID: "r7-hardening", epoch: "no-double", speech: speechCfg)
+            XCTFail("Expected workerError")
+        } catch QwenASRError.workerError {}
+        await clientFailAll.shutdown()
+        XCTAssertEqual(ftNoDouble.lastQwenBatchFallbackCount, 0)
+        let failAllOps = try Self.readJSONLog(failAllLog).map { $0["op"] as? String ?? "" }.filter { $0 != "shutdown" }
+        XCTAssertEqual(failAllOps, ["transcribe_batch", "transcribe"])
+
+        // 4. Resumed runQwenLocal (startMS >= 5000, usedTimeRange == true) throws immediately on first-batch QwenASRError
+        let okLog = root.appendingPathComponent("ok-res.log")
+        let workerOK = root.appendingPathComponent("worker-ok-res.py")
+        try Self.writeMockQwenWorker(at: workerOK, logPath: okLog, mode: "ok")
+        for resumeErr in [QwenASRError.cancelled, .memoryPressureDegraded] {
+            var rangedOpens = 0
+            var fullOpens = 0
+            let clientRes = QwenASRClient(binaryOverride: workerOK, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+            let ftRes = FileTranscription(
+                qwenClient: clientRes,
+                qwenInstalledOverride: true,
+                decoderOpener: { asset, format, range in
+                    if range != nil { rangedOpens += 1 } else { fullOpens += 1 }
+                    return try await FileAudioDecoder.open(asset, format: format, range: range)
+                },
+                qwenBatchSizeOverride: 4,
+                qwenBatchOverride: { _, _ in throw resumeErr }
+            )
+            do {
+                try await ftRes.run(url: wav150, meetingID: "r7-hardening", epoch: "resume", speech: speechCfg, startMS: 10_000)
+                XCTFail("Expected \(resumeErr)")
+            } catch let err as QwenASRError {
+                XCTAssertEqual(err, resumeErr)
+            }
+            await clientRes.shutdown()
+            XCTAssertTrue(ftRes.lastResumeUsedTimeRange)
+            XCTAssertFalse(ftRes.lastResumeFellBackToFullDecode)
+            XCTAssertEqual(rangedOpens, 1)
+            XCTAssertEqual(fullOpens, 0)
+        }
+        do {
+            var rangedOpens = 0
+            var fullOpens = 0
+            let clientResW = QwenASRClient(binaryOverride: workerFailAll, modelDirectoryOverride: root, idleTimeoutSeconds: 10)
+            let ftResW = FileTranscription(
+                qwenClient: clientResW,
+                qwenInstalledOverride: true,
+                decoderOpener: { asset, format, range in
+                    if range != nil { rangedOpens += 1 } else { fullOpens += 1 }
+                    return try await FileAudioDecoder.open(asset, format: format, range: range)
+                },
+                qwenBatchSizeOverride: 4
+            )
+            do {
+                try await ftResW.run(url: wav150, meetingID: "r7-hardening", epoch: "resume-w", speech: speechCfg, startMS: 10_000)
+                XCTFail("Expected workerError")
+            } catch QwenASRError.workerError {}
+            await clientResW.shutdown()
+            XCTAssertTrue(ftResW.lastResumeUsedTimeRange)
+            XCTAssertFalse(ftResW.lastResumeFellBackToFullDecode)
+            XCTAssertEqual(rangedOpens, 1)
+            XCTAssertEqual(fullOpens, 0)
+        }
     }
 
     func testRealQwenModelBatchVsSingleParityWhenInstalled() async throws {
