@@ -39,7 +39,6 @@ from tests.test_v4_w04_finished_memory_reuse import (
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SMOKE_CACHE_DIR = ROOT / "native/build/smoke-cache"
 
 _PROBE_HARNESS = """
 extension DesktopController {
@@ -128,15 +127,29 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
     @staticmethod
     def _compile_desktop_host_env_probe(build_dir: Path) -> Path:
         native_dir = ROOT / "native"
+        ac_proc = subprocess.run(
+            ["/bin/zsh", str(native_dir / "scripts/_smoke_cache.sh"), "--audiocore-dir"],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
+        )
+        if ac_proc.returncode != 0:
+            raise RuntimeError(
+                f"Failed to resolve cached AudioCore dir:\n{ac_proc.stdout}\n{ac_proc.stderr}"
+            )
+        ac_dir = Path(ac_proc.stdout.strip().splitlines()[-1]).resolve()
+        if not (ac_dir / "libAudioCore.dylib").is_file() or not (ac_dir / "AudioCore.swiftmodule").is_file():
+            raise RuntimeError(f"AudioCore cache dir incomplete: {ac_dir}")
+
         desktop_host_path = native_dir / "Sources/DesktopHost/DesktopHost.swift"
         source = desktop_host_path.read_text(encoding="utf-8")
         marker = "\n@main\nstruct DesktopHostMain {"
         if source.count(marker) != 1:
             raise AssertionError("Expected exact DesktopHostMain entry marker in DesktopHost.swift")
-        library_source = source.split(marker)[0].replace("import AudioCore\n", "")
+        library_source = source.split(marker)[0]
         probe_source = library_source + "\n" + _PROBE_HARNESS
 
-        audio_core_paths = sorted((native_dir / "Sources/AudioCore").glob("*.swift"))
         desktop_support_paths = [
             native_dir / "Sources/DesktopHost/VeraRelease.swift",
             native_dir / "Sources/DesktopHost/VeraUpdatePackage.swift",
@@ -156,10 +169,12 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
         ).stdout.strip()
 
         hasher = hashlib.sha256()
-        hasher.update(b"desktop-host-env-probe-v1\n")
+        hasher.update(b"desktop-host-env-probe-v2\n")
         hasher.update(swift_ver.encode("utf-8"))
         hasher.update(b"\n")
-        for path in (*audio_core_paths, *desktop_support_paths):
+        hasher.update(ac_dir.name.encode("utf-8"))
+        hasher.update(b"\n")
+        for path in desktop_support_paths:
             hasher.update(str(path.relative_to(native_dir)).encode("utf-8"))
             hasher.update(b"\0")
             hasher.update(path.read_bytes())
@@ -168,14 +183,15 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
         hasher.update(probe_source.encode("utf-8"))
         digest = hasher.hexdigest()[:32]
 
-        SMOKE_CACHE_DIR.mkdir(parents=True, exist_ok=True)
-        cached_binary = SMOKE_CACHE_DIR / f"desktop-host-env-probe-{digest}"
+        cache_dir = ac_dir.parent
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cached_binary = cache_dir / f"desktop-host-env-probe-{digest}"
         if cached_binary.is_file() and os.access(cached_binary, os.X_OK):
             return cached_binary
 
         fixture_swift = build_dir / "DesktopHostEnvProbe.swift"
         fixture_swift.write_text(probe_source, encoding="utf-8")
-        tmp_binary = SMOKE_CACHE_DIR / f".desktop-host-env-probe-{digest}.{os.getpid()}.tmp"
+        tmp_binary = cache_dir / f".desktop-host-env-probe-{digest}.{os.getpid()}.tmp"
         cmd = [
             "swiftc",
             "-parse-as-library",
@@ -183,9 +199,23 @@ class W04CliAndDesktopHostOptOutMatrixTests(unittest.TestCase):
             "5",
             "-target",
             "arm64-apple-macos26.0",
-            *(str(p) for p in audio_core_paths),
+            "-num-threads",
+            "3",
+            "-I",
+            str(ac_dir),
             *(str(p) for p in desktop_support_paths),
             str(fixture_swift),
+            "-L",
+            str(ac_dir),
+            "-lAudioCore",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            f"@executable_path/{ac_dir.name}",
+            "-Xlinker",
+            "-rpath",
+            "-Xlinker",
+            str(ac_dir),
             "-o",
             str(tmp_binary),
         ]

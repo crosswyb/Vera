@@ -77,41 +77,36 @@ jobs:
         with:
           path: ${{ steps.pnpm-store.outputs.store_path }}
           key: ${{ runner.os }}-pnpm-v10-${{ hashFiles('frontend/pnpm-lock.yaml') }}
-      - name: Frontend typecheck, unit tests, bundle parity, and JS syntax
+      - name: Frontend typecheck, bundle parity, JS syntax, and unit tests
         shell: bash
         run: |
           set -euo pipefail
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$tmp_dir"' EXIT
 
-          # typecheck (tsc --noEmit) and vitest only read frontend/src; vite build writes static/app.
+          # Run tsc --noEmit and vite build concurrently first (~6-8s), leaving all CPUs uncontended for Vitest.
           pnpm --dir frontend run typecheck >"$tmp_dir/typecheck.log" 2>&1 &
           pid_tsc=$!
-          pnpm --dir frontend test >"$tmp_dir/vitest.log" 2>&1 &
-          pid_test=$!
           pnpm --dir frontend exec vite build >"$tmp_dir/vite.log" 2>&1 &
           pid_build=$!
 
           rc_tsc=0
           wait "$pid_tsc" || rc_tsc=$?
-          rc_test=0
-          wait "$pid_test" || rc_test=$?
           rc_build=0
           wait "$pid_build" || rc_build=$?
 
           echo "=== Frontend typecheck (exit=$rc_tsc) ==="
           cat "$tmp_dir/typecheck.log"
-          echo "=== Frontend unit tests (exit=$rc_test) ==="
-          cat "$tmp_dir/vitest.log"
           echo "=== Frontend Vite bundle build (exit=$rc_build) ==="
           cat "$tmp_dir/vite.log"
 
-          if (( rc_tsc != 0 || rc_test != 0 || rc_build != 0 )); then
+          if (( rc_tsc != 0 || rc_build != 0 )); then
             exit 1
           fi
 
           git diff --exit-code -- static/app
           python3 tools/ci_test_shard.py --js-syntax
+          pnpm --dir frontend test
 
   python-linux:
     needs: changes
@@ -208,18 +203,16 @@ jobs:
           tmp_dir="$(mktemp -d)"
           trap 'rm -rf -- "$tmp_dir"' EXIT
 
-          # Cap combined concurrency to 3 active workers on 3-vCPU macos-26 runners to avoid thrashing.
-          darwin_workers=2
-          if [[ "$RUN_DARWIN_PYTHON" == "true" && "$RUN_NATIVE" == "true" ]]; then
-            darwin_workers=1
-          fi
+          # Prewarm AudioCore dylib and shared support objects ONCE before fanning out so both
+          # darwin-python (DesktopHostEnvProbe) and all 13 native smokes reuse them without duplicate builds.
+          /bin/zsh native/scripts/_smoke_cache.sh --prewarm
 
           pid_darwin=""
           pid_native=""
           if [[ "$RUN_DARWIN_PYTHON" == "true" ]]; then
             python tools/ci_test_shard.py \
               --platform darwin \
-              --workers "$darwin_workers" \
+              --workers 2 \
               --timeout 240 \
               --output .zsjh/ci-darwin-python >"$tmp_dir/darwin-python.log" 2>&1 &
             pid_darwin=$!

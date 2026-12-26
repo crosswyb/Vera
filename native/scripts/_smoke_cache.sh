@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Content-addressed build cache for native Swift smoke scripts under native/build/smoke-cache.
-# Safe to source from native/scripts/test-*.sh OR invoke directly with `--prewarm`.
+# Safe to source from native/scripts/test-*.sh OR invoke directly with `--prewarm` / `--audiocore-dir`.
 
 _vera_cache_die() {
   print -u2 -- "_smoke_cache: $*"
@@ -17,6 +17,17 @@ vera_smoke_cache_init() {
   fi
   if [[ -z "${VERA_SWIFTC_VER:-}" ]]; then
     VERA_SWIFTC_VER="$(swiftc --version 2>&1 | head -n 2 | tr '\n' ' ')"
+  fi
+  if [[ -z "${VERA_SMOKE_JOBS:-}" ]]; then
+    local _ncpu
+    _ncpu="$(sysctl -n hw.logicalcpu 2>/dev/null || echo 3)"
+    if (( _ncpu > 4 )); then
+      VERA_SMOKE_JOBS=4
+    elif (( _ncpu < 1 )); then
+      VERA_SMOKE_JOBS=1
+    else
+      VERA_SMOKE_JOBS="$_ncpu"
+    fi
   fi
 }
 
@@ -77,6 +88,7 @@ vera_ensure_audiocore() {
       local tmp_dir="$VERA_SMOKE_CACHE_DIR/.tmp-audiocore-${ac_key}-$$-${RANDOM}"
       mkdir -p "$tmp_dir"
       if ! swiftc -parse-as-library -swift-version 5 -enable-testing -target arm64-apple-macos26.0 \
+        -j "$VERA_SMOKE_JOBS" -num-threads "$VERA_SMOKE_JOBS" \
         -emit-module -emit-library -module-name AudioCore \
         -Xlinker -install_name -Xlinker @rpath/libAudioCore.dylib \
         -o "$tmp_dir/libAudioCore.dylib" \
@@ -195,6 +207,60 @@ vera_ensure_vault_lab_objs() {
     "$dh/SpeakerSealedTrackAudio.swift"
     "$dh/SpeakerSelectedEmbeddingLab.swift"
   )
+  # Compile missing lab objects in parallel (bounded to VERA_SMOKE_JOBS), then resolve paths cleanly.
+  local -a pids=()
+  local -a alive=()
+  local failed=0
+  local -a targets=(
+    "SpeakerVault"
+    "SpeakerPinnedModelLab"
+    "SpeakerVaultLabBridge"
+    "SpeakerSealedTrackAudio"
+    "SpeakerSelectedEmbeddingLab"
+  )
+  local t p
+  for t in "${targets[@]}"; do
+    while (( ${#pids} >= VERA_SMOKE_JOBS )); do
+      alive=()
+      for p in "${pids[@]}"; do
+        if kill -0 "$p" 2>/dev/null; then
+          alive+=("$p")
+        else
+          wait "$p" || failed=1
+        fi
+      done
+      pids=("${alive[@]}")
+      (( ${#pids} >= VERA_SMOKE_JOBS )) && sleep 0.05
+    done
+    case "$t" in
+      SpeakerVault)
+        ( vera_ensure_speaker_vault_obj "$native_dir" ) &
+        ;;
+      SpeakerPinnedModelLab)
+        ( vera_ensure_obj "SpeakerPinnedModelLab" 0 "$flags_str" "$ac/SpeakerPinnedModelLab.swift" \
+            "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSealedTrackAudio.swift" "$dh/SpeakerSelectedEmbeddingLab.swift" ) &
+        ;;
+      SpeakerVaultLabBridge)
+        ( vera_ensure_obj "SpeakerVaultLabBridge" 0 "$flags_str" "$dh/SpeakerVaultLabBridge.swift" \
+            "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerSealedTrackAudio.swift" "$dh/SpeakerSelectedEmbeddingLab.swift" ) &
+        ;;
+      SpeakerSealedTrackAudio)
+        ( vera_ensure_obj "SpeakerSealedTrackAudio" 0 "$flags_str" "$dh/SpeakerSealedTrackAudio.swift" \
+            "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSelectedEmbeddingLab.swift" ) &
+        ;;
+      SpeakerSelectedEmbeddingLab)
+        ( vera_ensure_obj "SpeakerSelectedEmbeddingLab" 0 "$flags_str" "$dh/SpeakerSelectedEmbeddingLab.swift" \
+            "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSealedTrackAudio.swift" ) &
+        ;;
+    esac
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do
+    wait "$p" || failed=1
+  done
+  (( failed == 0 )) || return 1
+
+  # All 5 objects now exist on disk; resolve exported paths via instant cache hits.
   vera_ensure_speaker_vault_obj "$native_dir"
   vera_ensure_obj "SpeakerPinnedModelLab" 0 "$flags_str" "$ac/SpeakerPinnedModelLab.swift" \
     "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSealedTrackAudio.swift" "$dh/SpeakerSelectedEmbeddingLab.swift"
@@ -278,32 +344,65 @@ vera_build_cached_bin() {
       local tmp_bin="$tmp_dir/${bin_name}"
       if (( ${#prebuilt_objs} == 0 )); then
         if ! swiftc -parse-as-library -swift-version 5 -target arm64-apple-macos26.0 -module-name SmokeMain \
-          "${ac_inc[@]}" "${extra_flags[@]}" "${compile_files[@]}" "${ac_link[@]}" -o "$tmp_bin"; then
+          -j "$VERA_SMOKE_JOBS" "${ac_inc[@]}" "${extra_flags[@]}" "${compile_files[@]}" "${ac_link[@]}" -o "$tmp_bin"; then
           rm -rf -- "$tmp_dir"
           _vera_cache_unlock "bin-${bin_name}-${bin_key}"
           return 1
         fi
       else
         local -a part_objs=()
+        local -a part_pids=()
+        local -a alive=()
+        local -a all_peers=()
+        local part_failed=0
         local idx=0
-        local f other
+        local f other p part_o
         for f in "${compile_files[@]}"; do
           idx=$(( idx + 1 ))
-          local part_o="$tmp_dir/part_${idx}.o"
-          local -a all_peers=("${peer_files[@]}")
+          part_o="$tmp_dir/part_${idx}.o"
+          part_objs+=("$part_o")
+          all_peers=("${peer_files[@]}")
           for other in "${compile_files[@]}"; do
             [[ "$other" == "$f" ]] || all_peers+=("$other")
           done
-          if ! swiftc -frontend -c -parse-as-library -swift-version 5 \
-            -sdk "$VERA_SDK_PATH" -target arm64-apple-macos26.0 -module-name SmokeMain \
-            "${ac_inc[@]}" "${extra_flags[@]}" \
-            -primary-file "$f" "${all_peers[@]}" -o "$part_o"; then
-            rm -rf -- "$tmp_dir"
-            _vera_cache_unlock "bin-${bin_name}-${bin_key}"
-            return 1
+          if (( ${#compile_files} == 1 )); then
+            if ! swiftc -frontend -c -parse-as-library -swift-version 5 \
+              -sdk "$VERA_SDK_PATH" -target arm64-apple-macos26.0 -module-name SmokeMain \
+              "${ac_inc[@]}" "${extra_flags[@]}" \
+              -primary-file "$f" "${all_peers[@]}" -o "$part_o"; then
+              part_failed=1
+              break
+            fi
+          else
+            while (( ${#part_pids} >= VERA_SMOKE_JOBS )); do
+              alive=()
+              for p in "${part_pids[@]}"; do
+                if kill -0 "$p" 2>/dev/null; then
+                  alive+=("$p")
+                else
+                  wait "$p" || part_failed=1
+                fi
+              done
+              part_pids=("${alive[@]}")
+              (( ${#part_pids} >= VERA_SMOKE_JOBS )) && sleep 0.05
+            done
+            (
+              swiftc -frontend -c -parse-as-library -swift-version 5 \
+                -sdk "$VERA_SDK_PATH" -target arm64-apple-macos26.0 -module-name SmokeMain \
+                "${ac_inc[@]}" "${extra_flags[@]}" \
+                -primary-file "$f" "${all_peers[@]}" -o "$part_o"
+            ) &
+            part_pids+=($!)
           fi
-          part_objs+=("$part_o")
         done
+        for p in "${part_pids[@]}"; do
+          wait "$p" || part_failed=1
+        done
+        if (( part_failed != 0 )); then
+          rm -rf -- "$tmp_dir"
+          _vera_cache_unlock "bin-${bin_name}-${bin_key}"
+          return 1
+        fi
         if ! swiftc -target arm64-apple-macos26.0 \
           "${prebuilt_objs[@]}" "${part_objs[@]}" "${ac_link[@]}" -o "$tmp_bin"; then
           rm -rf -- "$tmp_dir"
@@ -327,14 +426,101 @@ vera_build_cached_bin() {
   VERA_CACHED_BIN="$final_bin"
 }
 
+_vera_prewarm_one_obj() {
+  local target="$1"
+  local dh="$VERA_NATIVE_DIR/Sources/DesktopHost"
+  local ac="$VERA_NATIVE_DIR/Sources/AudioCore"
+  local lab_flags="-DVERA_SPEAKER_VAULT_LAB"
+  case "$target" in
+    SpeakerVault)
+      vera_ensure_obj "SpeakerVault" 0 "" "$dh/SpeakerVault.swift"
+      ;;
+    SpeakerMatcher)
+      vera_ensure_obj "SpeakerMatcher" 0 "" "$dh/SpeakerMatcher.swift" "$dh/SpeakerVault.swift"
+      ;;
+    VeraRelease)
+      vera_ensure_obj "VeraRelease" 0 "" "$dh/VeraRelease.swift" "$dh/VeraUpdatePackage.swift"
+      ;;
+    VeraUpdatePackage)
+      vera_ensure_obj "VeraUpdatePackage" 0 "" "$dh/VeraUpdatePackage.swift" "$dh/VeraRelease.swift"
+      ;;
+    VeraUpdateInstaller)
+      vera_ensure_obj "VeraUpdateInstaller" 0 "" "$dh/VeraUpdateInstaller.swift" "$dh/VeraRelease.swift" "$dh/VeraUpdatePackage.swift"
+      ;;
+    OriginalSaveStaging)
+      vera_ensure_obj "OriginalSaveStaging" 0 "" "$dh/OriginalSaveStaging.swift"
+      ;;
+    SpeakerPinnedModelLab)
+      vera_ensure_obj "SpeakerPinnedModelLab" 0 "$lab_flags" "$ac/SpeakerPinnedModelLab.swift" \
+        "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSealedTrackAudio.swift" "$dh/SpeakerSelectedEmbeddingLab.swift"
+      ;;
+    SpeakerVaultLabBridge)
+      vera_ensure_obj "SpeakerVaultLabBridge" 0 "$lab_flags" "$dh/SpeakerVaultLabBridge.swift" \
+        "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerSealedTrackAudio.swift" "$dh/SpeakerSelectedEmbeddingLab.swift"
+      ;;
+    SpeakerSealedTrackAudio)
+      vera_ensure_obj "SpeakerSealedTrackAudio" 0 "$lab_flags" "$dh/SpeakerSealedTrackAudio.swift" \
+        "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSelectedEmbeddingLab.swift"
+      ;;
+    SpeakerSelectedEmbeddingLab)
+      vera_ensure_obj "SpeakerSelectedEmbeddingLab" 0 "$lab_flags" "$dh/SpeakerSelectedEmbeddingLab.swift" \
+        "$ac/SpeakerPinnedModelLab.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerVaultLabBridge.swift" "$dh/SpeakerSealedTrackAudio.swift"
+      ;;
+    SpeakerLocalCoordinator)
+      vera_ensure_obj "SpeakerLocalCoordinator" 1 "" \
+        "$dh/SpeakerLocalCoordinator.swift" "$dh/SpeakerVault.swift" "$dh/SpeakerMatcher.swift"
+      ;;
+    *)
+      _vera_cache_die "Unknown prewarm target: $target"
+      ;;
+  esac
+}
+
 vera_smoke_cache_prewarm() {
   local native_dir="$1"
   vera_smoke_cache_init "$native_dir"
+  # Step 1: Compile AudioCore dylib/swiftmodule across VERA_SMOKE_JOBS threads.
   vera_ensure_audiocore "$VERA_NATIVE_DIR"
-  vera_ensure_speaker_vault_obj "$VERA_NATIVE_DIR"
-  vera_ensure_speaker_matcher_obj "$VERA_NATIVE_DIR" ""
-  vera_ensure_desktop_support_objs "$VERA_NATIVE_DIR"
-  vera_ensure_vault_lab_objs "$VERA_NATIVE_DIR" "-DVERA_SPEAKER_VAULT_LAB"
+
+  # Step 2: Compile all 11 shared support objects in parallel (bounded to VERA_SMOKE_JOBS).
+  # Ordered heaviest-first so long objects (SpeakerLocalCoordinator, SpeakerVault) start immediately.
+  local -a obj_targets=(
+    "SpeakerLocalCoordinator"
+    "SpeakerVault"
+    "SpeakerMatcher"
+    "SpeakerVaultLabBridge"
+    "SpeakerSelectedEmbeddingLab"
+    "SpeakerSealedTrackAudio"
+    "VeraUpdatePackage"
+    "VeraRelease"
+    "VeraUpdateInstaller"
+    "OriginalSaveStaging"
+    "SpeakerPinnedModelLab"
+  )
+  local -a pids=()
+  local -a alive=()
+  local failed=0
+  local target p
+  for target in "${obj_targets[@]}"; do
+    while (( ${#pids} >= VERA_SMOKE_JOBS )); do
+      alive=()
+      for p in "${pids[@]}"; do
+        if kill -0 "$p" 2>/dev/null; then
+          alive+=("$p")
+        else
+          wait "$p" || failed=1
+        fi
+      done
+      pids=("${alive[@]}")
+      (( ${#pids} >= VERA_SMOKE_JOBS )) && sleep 0.05
+    done
+    ( _vera_prewarm_one_obj "$target" ) &
+    pids+=($!)
+  done
+  for p in "${pids[@]}"; do
+    wait "$p" || failed=1
+  done
+  return "$failed"
 }
 
 if [[ "${ZSH_EVAL_CONTEXT:-}" == "toplevel" ]]; then
