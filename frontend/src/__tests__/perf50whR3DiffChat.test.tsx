@@ -922,7 +922,7 @@ describe('50WH R3 Group 2: 4 adverse conditions (oversized, streaming, zero-heig
     }
   })
 
-  it('Adverse 2: slow/chunked streaming updates auto-stick to bottom when following, and respect manual scroll-up', async () => {
+  it.each(['before display', 'after display'])('Adverse 2: follow slow replies until manual scroll-up %s', async (scrollWhen) => {
     const restoreViewport = mockViewportHeight(600)
     try {
       const turns = makeSyntheticTurns(60, 'STREAM')
@@ -971,6 +971,16 @@ describe('50WH R3 Group 2: 4 adverse conditions (oversized, streaming, zero-heig
       // Pending placeholder appears at bottom
       expect(await screen.findByText('正在检索会议依据并整理回答…')).toBeInTheDocument()
 
+      const readFirstTurn = async () => {
+        Object.defineProperty(chatScroller, 'scrollHeight', { value: 14000, configurable: true })
+        chatScroller.scrollTop = 0
+        fireEvent.scroll(chatScroller)
+        await waitFor(() =>
+          expect(container.querySelector('[data-turn-id="syn-turn-STREAM-1"]')).not.toBeNull(),
+        )
+      }
+      if (scrollWhen === 'before display') await readFirstTurn()
+
       // Step 1: initial answered token arrives -> triggers display confirmation
       await act(async () => {
         askPhase.resolve({ turn_id: 'syn-turn-STREAM-61', status: 'answered', question: '流式追问测试' })
@@ -989,19 +999,16 @@ describe('50WH R3 Group 2: 4 adverse conditions (oversized, streaming, zero-heig
       await act(async () => {
         displayPhase.resolve(currentTurns[60])
       })
-      await waitFor(() =>
-        expect(container.querySelector('[data-turn-id="syn-turn-STREAM-61"]')).not.toBeNull(),
-      )
-      const bottomAfterChunk1 = chatScroller.scrollTop
-      expect(bottomAfterChunk1).toBeGreaterThan(0)
-
-      // Step 3: simulate user scrolling UP to read Turn #1 before final sync chunk arrives
-      Object.defineProperty(chatScroller, 'scrollHeight', { value: 14000, configurable: true })
-      chatScroller.scrollTop = 0
-      fireEvent.scroll(chatScroller)
-      await waitFor(() =>
-        expect(container.querySelector('[data-turn-id="syn-turn-STREAM-1"]')).not.toBeNull(),
-      )
+      if (scrollWhen === 'after display') {
+        await waitFor(() =>
+          expect(container.querySelector('[data-turn-id="syn-turn-STREAM-61"]')).not.toBeNull(),
+        )
+        expect(chatScroller.scrollTop).toBeGreaterThan(0)
+        await readFirstTurn()
+      } else {
+        expect(chatScroller.scrollTop).toBe(0)
+        expect(container.querySelector('[data-turn-id="syn-turn-STREAM-1"]')).not.toBeNull()
+      }
 
       // Final enriched answer arrives while user is scrolled up -> MUST NOT yank scrollTop back to bottom!
       const finalTurns = [

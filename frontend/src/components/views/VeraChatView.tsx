@@ -930,7 +930,6 @@ export function VeraChatView({
   const sessionsScrollRef = useRef<HTMLDivElement | null>(null)
   const sessionsListRef = useRef<HTMLDivElement | null>(null)
   const stickToBottomRef = useRef(true)
-  const prevTurnsCountRef = useRef(0)
   const prevSessionIdRef = useRef<string | null>(initialSessionId ?? null)
   const sessionLocateSeqRef = useRef(0)
   const [sessionLocateKey, setSessionLocateKey] = useState<string | null>(() =>
@@ -1241,12 +1240,8 @@ export function VeraChatView({
   turnsVirtualizedRef.current = turnsVirtual.isVirtualized
 
   useLayoutEffect(() => {
-    const sessionChanged = prevSessionIdRef.current !== currentSessionId
-    const countIncreased = turns.length > prevTurnsCountRef.current
-    prevSessionIdRef.current = currentSessionId
-    prevTurnsCountRef.current = turns.length
-
-    if (sessionChanged || countIncreased || pendingQuestion) {
+    if (prevSessionIdRef.current !== currentSessionId) {
+      prevSessionIdRef.current = currentSessionId
       stickToBottomRef.current = true
     }
     if (!stickToBottomRef.current) return
@@ -1365,6 +1360,9 @@ export function VeraChatView({
       // Starting a new question supersedes any unresolved choose/approve turn on the backend.
       setTurns((prev) => prev.filter((t) => t.status !== 'choose' && t.status !== 'approve'))
       setVaultTurn(n=>n+1)
+      // Start following on submit. A reply arriving after the reader has scrolled up
+      // must not turn following back on, even when it adds a new card.
+      stickToBottomRef.current = true
       setPendingQuestion(opts.questionText)
     }
     const scopeEpoch=privacyEpoch.current
