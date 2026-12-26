@@ -120,6 +120,13 @@ def _track(path, container, codec):
         actual_container = file_fmt.value.to_bytes(4, 'big').decode('ascii', errors='replace').strip()
         if actual_container != container:
             raise ValueError('unexpected container')
+        # AudioFile defaults to track zero. An M4A with additional tracks must
+        # never authorize deletion of the capture, even if track zero matches.
+        # Single-stream CAF files do not support the AudioTrackCount property.
+        if container == 'm4af':
+            track_count = C.c_uint32()
+            if _prop(b'atct', track_count) or track_count.value != 1:
+                raise ValueError('unexpected audio track count')
         actual_codec = data_fmt.format.to_bytes(4, 'big').decode('ascii', errors='replace').strip()
         if actual_codec != codec:
             raise ValueError('unexpected audio codec')
