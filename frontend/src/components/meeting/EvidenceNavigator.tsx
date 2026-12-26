@@ -53,6 +53,8 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
   const request = useRef<AbortController | null>(null)
   const dialog = useRef<HTMLDialogElement>(null)
   const origin = useRef<{ button: HTMLElement; dossierTop: number; transcriptTop?: number } | null>(null)
+  const ctxRef = useRef(ctx)
+  ctxRef.current = ctx
   const list = lists[group]
 
   function restore() {
@@ -74,12 +76,14 @@ export function EvidenceNavigator({ question: q, context: ctx, initialGroup }: {
     dialog.current?.close?.()
     const stream = document.getElementById('transcript-list')
     if (stream && origin.current?.transcriptTop !== undefined) stream.scrollTop = origin.current.transcriptTop
+    ctxRef.current?.clearPinnedSegment?.()
     setPreview(null)
     restore()
   }
 
   useLayoutEffect(() => () => {
     request.current?.abort()
+    ctxRef.current?.clearPinnedSegment?.()
     if (origin.current) queueMicrotask(restore)
   }, [])
 

@@ -534,7 +534,7 @@ export function App() {
   const cardPresent = !!activeSnapshot?.questions.some(q => q.id === selectedQuestionId && q.meeting_id === activeMeetingId)
   useLayoutEffect(clearQuestionFeedback, [clearQuestionFeedback, route, authed, authGeneration, activeMeetingId, selectedQuestionId, cardPresent])
 
-  function denyEvidenceAccess() {
+  const denyEvidenceAccess = useCallback(() => {
     // A snapshot that began before this local read was denied cannot restore
     // access. The next authorized poll may reopen it; do not retry the action.
     snapshotInFlightRef.current = null
@@ -545,7 +545,7 @@ export function App() {
     setMeetingSearch(null)
     setMeetingSearchLoading(false)
     setSnapshotFailed(true)
-  }
+  }, [])
   function canActOnQuestion(mid: string, q: QuestionRecord) {
     const snap = snapshotRef.current
     const current = selectCurrentQuestionById(snap?.questions ?? [], q.id, mid)
@@ -1867,7 +1867,7 @@ export function App() {
         if (searchSeqRef.current === seq) setMeetingSearchLoading(false)
       }
     },
-    [api, activeMeetingId, notify, authed],
+    [api, activeMeetingId, notify, authed, denyEvidenceAccess],
   )
 
   // Retire in-flight requests, including append, before the debounce starts.
@@ -2264,9 +2264,54 @@ export function App() {
     return mergeDeduplicatedSegments(older, latest, retractedSet)
   }, [activeSnapshot?.segments, activeSnapshot?.transcript_page?.retracted_ids, activeOlderPage])
 
-  const evidenceCurrent = (mid: string, generation: number) => evidenceReadyRef.current &&
-    routeRef.current === 'meeting' && activeMeetingIdRef.current === mid && authGenRef.current === generation
-  const awaitingRefresh = (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id]))
+  const evidenceCurrent = useCallback(
+    (mid: string, generation: number) =>
+      evidenceReadyRef.current &&
+      routeRef.current === 'meeting' &&
+      activeMeetingIdRef.current === mid &&
+      authGenRef.current === generation,
+    [],
+  )
+  const awaitingRefresh = useCallback(
+    (id: string) => pendingQuestions.has(JSON.stringify([activeMeetingId, id])),
+    [pendingQuestions, activeMeetingId],
+  )
+  const handleAddUtterance = useCallback(
+    async (meetingId: string, text: string) => {
+      if (!meetingId) return
+      await api(`/live/v2/meetings/${encodeURIComponent(meetingId)}/utterances`, {
+        method: 'POST',
+        body: { text },
+      })
+      if (routeRef.current === 'meeting' && activeMeetingIdRef.current === meetingId) {
+        await loadSnapshot(meetingId, false)
+      }
+    },
+    [api, loadSnapshot],
+  )
+  const searchMatch = useMemo(
+    () =>
+      route === 'meeting' &&
+      meetingSearch?.meetingId === activeMeetingId &&
+      meetingSearch.authGeneration === authGeneration &&
+      meetingSearch.query === searchQuery.trim() &&
+      activeSnapshot &&
+      ['active', 'ended'].includes(activeSnapshot.meeting.state) &&
+      evidenceReady &&
+      !snapshotFailed
+        ? { query: meetingSearch.query, result: meetingSearch.result }
+        : null,
+    [
+      route,
+      meetingSearch,
+      activeMeetingId,
+      authGeneration,
+      searchQuery,
+      activeSnapshot,
+      evidenceReady,
+      snapshotFailed,
+    ],
+  )
   const currentSnapshotQuestions = useMemo(
     () => selectCurrentQuestions(activeSnapshot?.questions ?? []),
     [activeSnapshot?.questions],
@@ -2352,10 +2397,7 @@ export function App() {
     return <LoginView error={loginError} loading={authLoading} onSubmit={handleManualLogin} />
   }
 
-  const searchPage = route === 'meeting' && meetingSearch?.meetingId === activeMeetingId &&
-    meetingSearch.authGeneration === authGeneration && meetingSearch.query === searchQuery.trim() &&
-    activeSnapshot && ['active', 'ended'].includes(activeSnapshot.meeting.state) && evidenceReady && !snapshotFailed
-    ? meetingSearch.result : null
+  const searchPage = searchMatch?.result ?? null
   const detectionPending = !!activeSnapshot && (!evidenceReady || pendingControls.has(activeMeetingId))
   async function controlDetection(action: 'pause_research' | 'resume_research' | 'retry_coordinator') {
     const mid = activeMeetingId
@@ -2377,12 +2419,12 @@ export function App() {
       }
     }
   }
-  const activeMeetingSearchResult = searchPage && activeSnapshot ? projectMeetingSearch({
+  const activeMeetingSearchResult = searchMatch && activeSnapshot ? projectMeetingSearch({
     meetingId: activeMeetingId, page: activeSnapshot.transcript_page, segments: visibleSegments,
     available: true, authGeneration, current: evidenceCurrent, awaitingRefresh,
     feishuPendingStatus: activeSnapshot.feishu_pending_status,
     feishuPendingByQuestion: activeSnapshot.feishu_pending_by_question,
-  }, searchPage, searchQuery, currentSnapshotQuestions) : null
+  }, searchMatch.result, searchMatch.query, currentSnapshotQuestions) : null
   const canSelectHit = (id: string) => evidenceCurrent(activeMeetingId, authGeneration) &&
     snapshotRef.current === activeSnapshot && activeMeetingSearchResult?.questions.some(hit => hit.id === id)
 
@@ -2439,8 +2481,6 @@ export function App() {
           themePreference={themePref}
           layout={layoutPref}
           nativeState={nativeState}
-          serverOffsetMs={serverOffsetMs}
-          nowMs={nowMs}
           searchQuery={searchQuery}
           searchInputRef={searchInputRef}
           meetingSearchResult={activeMeetingSearchResult}
@@ -2598,6 +2638,7 @@ export function App() {
               searchQuery={deferredSearchQuery}
               searchFilter={searchFilter}
               searchResult={searchPage}
+              searchPayload={searchMatch}
               searchLoading={meetingSearchLoading}
               syncStatus={syncStatus}
               onRetryTranscriptGap={gapNeedsRetry ? retryTranscriptGap : undefined}
@@ -2698,14 +2739,7 @@ export function App() {
                 setFocusedSegmentId(sid)
                 setFocusRequestSeq((n) => n + 1)
               }}
-              onAddUtterance={async (text) => {
-                if (!activeMeetingId) return
-                await api(`/live/v2/meetings/${encodeURIComponent(activeMeetingId)}/utterances`, {
-                  method: 'POST',
-                  body: { text },
-                })
-                await loadSnapshot(activeMeetingId, false)
-              }}
+              onAddUtterance={handleAddUtterance}
               onOpenQuestionDialog={(prefill = '', editQuestion, auditPromoteContext) => {
                 if (!activeMeetingId || (auditPromoteContext && !canRequestAuditModel)) return
                 if (editQuestion) clearQuestionFeedback()
@@ -3058,11 +3092,11 @@ export function App() {
               onRestartImport={handleRestartImportFromMeeting}
               onSearchFilterChange={setSearchFilter}
               onLoadMoreSearch={() => {
-                if (!searchPage) return
+                if (!searchMatch) return
                 void runMeetingSearch(
-                  searchQuery,
-                  searchPage.segments.length,
-                  searchPage.questions.length,
+                  searchMatch.query,
+                  searchMatch.result.segments.length,
+                  searchMatch.result.questions.length,
                   true,
                 )
               }}
