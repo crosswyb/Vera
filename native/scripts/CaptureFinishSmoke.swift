@@ -1828,6 +1828,260 @@ private func verifyAuthorizedFirstSecond() async throws {
     print("First authorized second passed, 50 timestamped packets, 16,000 samples, uncertain 640-frame gap preserved.")
 }
 
+private final class FixtureBatchOutboxProtocol: URLProtocol, @unchecked Sendable {
+    enum Mode {
+        case normalBatch
+        case partialFailAt3
+        case disconnectOnceThenRecover
+        case legacyStatus(Int)
+    }
+    private static let lock = NSLock()
+    static var mode: Mode = .normalBatch
+    static var paths: [String] = []
+    static var batchSizes: [Int] = []
+    static var disconnectFired = false
+
+    static func reset(_ nextMode: Mode) {
+        lock.withLock {
+            mode = nextMode
+            paths = []
+            batchSizes = []
+            disconnectFired = false
+        }
+    }
+
+    static func snapshot() -> (paths: [String], batchSizes: [Int]) {
+        lock.withLock { (paths, batchSizes) }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    private func bodyData() -> Data {
+        if let d = request.httpBody { return d }
+        guard let stream = request.httpBodyStream else { return Data() }
+        stream.open()
+        defer { stream.close() }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while stream.hasBytesAvailable {
+            let n = stream.read(&buf, maxLength: buf.count)
+            if n <= 0 { break }
+            out.append(buf, count: n)
+        }
+        return out
+    }
+
+    override func startLoading() {
+        let url = request.url!
+        let path = url.path
+        let rawBody = bodyData()
+        let curMode: Mode = Self.lock.withLock {
+            Self.paths.append(path)
+            return Self.mode
+        }
+
+        if path.hasSuffix("/audio-events/batch") {
+            let parsed = (try? JSONSerialization.jsonObject(with: rawBody)) as? [String: Any]
+            let events = (parsed?["events"] as? [[String: Any]]) ?? []
+            Self.lock.withLock { Self.batchSizes.append(events.count) }
+
+            switch curMode {
+            case .legacyStatus(let code):
+                let resp = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(#"{"error":"unsupported"}"#.utf8))
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            case .disconnectOnceThenRecover:
+                let shouldDrop: Bool = Self.lock.withLock {
+                    if !Self.disconnectFired { Self.disconnectFired = true; return true }
+                    return false
+                }
+                if shouldDrop {
+                    client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+                    return
+                }
+            case .partialFailAt3:
+                let accepted = min(3, events.count)
+                let results: [[String: Any]] = (0..<accepted).map { idx in
+                    let ev = events[idx]
+                    let seg = ev["segment_id"] as? String ?? "s\(idx)"
+                    let sMS = ev["audio_start_ms"] as? Int ?? (idx * 500)
+                    let eMS = ev["audio_end_ms"] as? Int ?? ((idx + 1) * 500)
+                    return [
+                        "seq": idx + 1,
+                        "canonical_segment_id": "ep:sys:\(seg)",
+                        "current_revision": 1,
+                        "acoustic_revision": 1,
+                        "audio_start_ms": sMS,
+                        "audio_end_ms": eMS,
+                        "needs_acoustic_classification": true,
+                    ]
+                }
+                let payload: [String: Any] = [
+                    "accepted_count": accepted,
+                    "failed_index": accepted,
+                    "error_status": 409,
+                    "error_body": ["error": "conflict"],
+                    "results": results,
+                    "last_seq": accepted,
+                ]
+                let data = try! JSONSerialization.data(withJSONObject: payload)
+                let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: data)
+                client?.urlProtocolDidFinishLoading(self)
+                return
+            case .normalBatch:
+                break
+            }
+            let results: [[String: Any]] = events.enumerated().map { idx, ev in
+                let seg = ev["segment_id"] as? String ?? "s\(idx)"
+                return [
+                    "seq": idx + 1,
+                    "canonical_segment_id": "ep:sys:\(seg)",
+                    "current_revision": 1,
+                    "acoustic_revision": 1,
+                    "audio_start_ms": ev["audio_start_ms"] as? Int ?? 0,
+                    "audio_end_ms": ev["audio_end_ms"] as? Int ?? 500,
+                    "needs_acoustic_classification": false,
+                ]
+            }
+            let payload: [String: Any] = [
+                "accepted_count": events.count,
+                "results": results,
+                "last_seq": events.count,
+            ]
+            let data = try! JSONSerialization.data(withJSONObject: payload)
+            let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+            client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: data)
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+
+        let resp = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data("{}".utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+extension DesktopController {
+    @MainActor static func verifyOutboxBatchReplayAndFallback() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("vera-r7-host-outbox-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        func makeHost() -> DesktopController {
+            let host = DesktopController()
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.protocolClasses = [FixtureBatchOutboxProtocol.self]
+            host.session = URLSession(configuration: cfg)
+            host.resumeSession = host.session
+            host.port = 12345
+            host.agentToken = "fixture-agent"
+            host.speechToken = "fixture-speech"
+            return host
+        }
+
+        func populateOutbox(_ dir: URL, meeting: String, epoch: String, count: Int) throws -> CaptureEventOutbox.Manifest {
+            let manifest = CaptureEventOutbox.Manifest(meetingID: meeting, epoch: epoch, sources: [.system])
+            try manifest.write(to: dir)
+            let encoder = JSONEncoder()
+            for i in 1...count {
+                var ev = AudioEvent(meetingID: meeting, captureEpoch: epoch, streamID: "system-\(epoch)",
+                                    seq: i, type: "transcript.final", source: .system)
+                ev.segmentID = "seg-\(i)"
+                ev.revision = 1
+                ev.audioStartMS = (i - 1) * 500
+                ev.audioEndMS = i * 500
+                ev.text = "合成批量测试第\(i)句"
+                let name = String(format: "%012d.event.json", i)
+                try encoder.encode(ev).write(to: dir.appendingPathComponent(name))
+            }
+            return manifest
+        }
+
+        // 1. 200-event batch replay collapses 200 RTTs into 4 batch RTTs (64+64+64+8)
+        let dir200 = root.appendingPathComponent("batch-200", isDirectory: true)
+        let m200 = try populateOutbox(dir200, meeting: "m-batch-200", epoch: UUID().uuidString, count: 200)
+        FixtureBatchOutboxProtocol.reset(.normalBatch)
+        let host1 = makeHost()
+        _ = try await host1.drainOutbox(m200, directory: dir200)
+        let snap1 = FixtureBatchOutboxProtocol.snapshot()
+        let pending200 = try CaptureEventOutbox.pendingCount(in: dir200)
+        precondition(pending200 == 0, "All 200 outbox records must be drained")
+        precondition(snap1.paths.count == 4 && snap1.batchSizes == [64, 64, 64, 8],
+                     "Expected 4 batch RTTs [64,64,64,8], got \(snap1.batchSizes)")
+
+        // 2. Mid-batch partial failure (accepted_count=3, failed_index=3, 409):
+        //    deletes strictly files 1..3, preserves 4..6 on disk, and enqueues PendingLiveClassifyDispatch ONLY for 1..3 in FIFO order!
+        let dirPartial = root.appendingPathComponent("batch-partial", isDirectory: true)
+        let epPartial = UUID().uuidString
+        let mPartial = try populateOutbox(dirPartial, meeting: "m-partial", epoch: epPartial, count: 6)
+        FixtureBatchOutboxProtocol.reset(.partialFailAt3)
+        let host2 = makeHost()
+        let coord = SpeakerLocalCoordinator(vaultRoot: root, outputRoot: root, port: 0,
+                                            agentToken: "", localSpeakerToken: "",
+                                            useLoginKeychainUnlock: false, onMeetingUpdated: { _ in })
+        host2.speakerLocalCoordinator = coord
+        host2.activeMeeting = "m-partial"
+        host2.activeEpoch = epPartial
+        host2.activeSpeakerSessionID = "ls_7_abcdef012345"
+        // Hold liveClassifyDrainTask non-nil so newly enqueued items stay observable in pendingLiveClassifyQueue in FIFO order!
+        let holdDrain: Task<Void, Never> = Task { @MainActor in _ = try? await Task.sleep(for: .seconds(5)) }
+        host2.liveClassifyDrainTask = holdDrain
+        defer { holdDrain.cancel() }
+        var sawPartialErr = false
+        do {
+            _ = try await host2.drainOutbox(mPartial, directory: dirPartial)
+        } catch let err as HTTPFailure {
+            sawPartialErr = (err.status == 409)
+        }
+        precondition(sawPartialErr, "Partial batch failure must surface 409 HTTPFailure")
+        let remainingPartial = try CaptureEventOutbox.pending(in: dirPartial).map(\.lastPathComponent)
+        precondition(remainingPartial == ["000000000004.event.json", "000000000005.event.json", "000000000006.event.json"],
+                     "Only committed prefix 1..3 may be deleted; remaining=\(remainingPartial)")
+        let queuedIDs = host2.pendingLiveClassifyQueue.map(\.segmentID)
+        precondition(queuedIDs == ["ep:sys:seg-1", "ep:sys:seg-2", "ep:sys:seg-3"],
+                     "PendingLiveClassifyDispatch must preserve exact FIFO order for committed prefix ONLY, got \(queuedIDs)")
+
+        // 3. Mid-drain HTTP disconnect retry without duplicates or loss
+        let dirDrop = root.appendingPathComponent("batch-drop", isDirectory: true)
+        let mDrop = try populateOutbox(dirDrop, meeting: "m-drop", epoch: UUID().uuidString, count: 10)
+        FixtureBatchOutboxProtocol.reset(.disconnectOnceThenRecover)
+        let host3 = makeHost()
+        var dropped = false
+        do { _ = try await host3.drainOutbox(mDrop, directory: dirDrop) } catch { dropped = true }
+        let pendingDropBefore = try CaptureEventOutbox.pendingCount(in: dirDrop)
+        precondition(dropped && pendingDropBefore == 10,
+                     "Disconnected batch must leave all 10 files intact on disk")
+        _ = try await host3.drainOutbox(mDrop, directory: dirDrop)
+        let pendingDropAfter = try CaptureEventOutbox.pendingCount(in: dirDrop)
+        precondition(pendingDropAfter == 0, "Retry after disconnect must drain all 10 files cleanly")
+
+        // 4. Bulletproof 404 and 405 legacy backend fallback to single-event /audio-events
+        for code in [404, 405] {
+            let dirLegacy = root.appendingPathComponent("batch-legacy-\(code)", isDirectory: true)
+            let mLegacy = try populateOutbox(dirLegacy, meeting: "m-legacy-\(code)", epoch: UUID().uuidString, count: 5)
+            FixtureBatchOutboxProtocol.reset(.legacyStatus(code))
+            let hostLegacy = makeHost()
+            _ = try await hostLegacy.drainOutbox(mLegacy, directory: dirLegacy)
+            let snapL = FixtureBatchOutboxProtocol.snapshot()
+            let pendingLegacy = try CaptureEventOutbox.pendingCount(in: dirLegacy)
+            precondition(pendingLegacy == 0, "Legacy \(code) fallback must drain all 5 records")
+            precondition(snapL.paths.first?.hasSuffix("/audio-events/batch") == true, "Must probe /batch first")
+            precondition(snapL.paths.dropFirst().count == 5 && snapL.paths.dropFirst().allSatisfy { $0.hasSuffix("/audio-events") },
+                         "Legacy \(code) fallback must switch immediately to single /audio-events, got \(snapL.paths)")
+        }
+        print("DesktopHost outbox batching PASS: 200->4 RTTs, partial 409 prefix deletion + FIFO PendingLiveClassifyDispatch, disconnect retry, 404 & 405 fallback.")
+    }
+}
+
 @main
 struct CaptureFinishSmokeMain {
     @MainActor static func main() async throws {
@@ -1846,6 +2100,7 @@ struct CaptureFinishSmokeMain {
         try await verifyAuthorizedFirstSecond()
         try await DesktopController.verifyQuitRequiresLocalReceipt()
         try await DesktopController.verifyConfigRecovery()
+        try await DesktopController.verifyOutboxBatchReplayAndFallback()
         if CommandLine.arguments.contains("--headless-quit-only") { return }
         try await DesktopController.verifyCaptureFinishWatchdog()
     }

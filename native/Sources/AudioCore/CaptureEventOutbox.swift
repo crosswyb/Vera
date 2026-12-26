@@ -199,6 +199,143 @@ public enum CaptureEventOutbox {
         type == "transcript.interim" || type == "audio.level"
     }
 
+    public static let defaultMaxBatchEvents = 64
+    public static let defaultMaxBatchBytes = 512 * 1024
+
+    public struct QueuedRecord: Sendable {
+        public let url: URL
+        public let meetingID: String
+        public let data: Data
+
+        public init(url: URL, meetingID: String, data: Data) {
+            self.url = url
+            self.meetingID = meetingID
+            self.data = data
+        }
+    }
+
+    public struct PlannedBatch: Sendable {
+        public let meetingID: String
+        public let records: [QueuedRecord]
+    }
+
+    public struct BatchItemResult: Sendable, Equatable {
+        public let canonicalSegmentID: String?
+        public let currentRevision: Int?
+        public let acousticRevision: Int?
+        public let audioStartMS: Int?
+        public let audioEndMS: Int?
+        public let needsAcousticClassification: Bool
+        public let seq: Int?
+    }
+
+    public struct BatchResponse: Sendable, Equatable {
+        public let acceptedCount: Int
+        public let failedIndex: Int?
+        public let errorStatus: Int?
+        public let items: [BatchItemResult]
+        public let lastSeq: Int?
+    }
+
+    /// Groups consecutive outbox records belonging to the same meeting up to `maxEvents` and `maxBytes`
+    /// while preserving strict FIFO order across all records and meeting transitions.
+    public static func planBatches(
+        _ records: [QueuedRecord],
+        maxEvents: Int = defaultMaxBatchEvents,
+        maxBytes: Int = defaultMaxBatchBytes
+    ) -> [PlannedBatch] {
+        guard !records.isEmpty else { return [] }
+        let limitEvents = max(1, maxEvents)
+        let limitBytes = max(1024, maxBytes)
+        var batches: [PlannedBatch] = []
+        var currentMeeting = records[0].meetingID
+        var currentRecords: [QueuedRecord] = []
+        var currentBytes = 12 // `{"events":[]}`
+
+        for record in records {
+            let addedBytes = record.data.count + (currentRecords.isEmpty ? 0 : 1)
+            let sameMeeting = record.meetingID == currentMeeting
+            let fitsCount = currentRecords.count < limitEvents
+            let fitsBytes = currentRecords.isEmpty || (currentBytes + addedBytes <= limitBytes)
+            if !currentRecords.isEmpty && (!sameMeeting || !fitsCount || !fitsBytes) {
+                batches.append(PlannedBatch(meetingID: currentMeeting, records: currentRecords))
+                currentMeeting = record.meetingID
+                currentRecords = []
+                currentBytes = 12
+            }
+            if currentRecords.isEmpty {
+                currentMeeting = record.meetingID
+                currentBytes = 12 + record.data.count
+            } else {
+                currentBytes += 1 + record.data.count
+            }
+            currentRecords.append(record)
+        }
+        if !currentRecords.isEmpty {
+            batches.append(PlannedBatch(meetingID: currentMeeting, records: currentRecords))
+        }
+        return batches
+    }
+
+    /// Validates that each raw JSON blob looks like a JSON object and joins them into
+    /// `{"events":[...]}` without redundant decode/re-encode overhead.
+    public static func encodeBatchBody(_ payloads: [Data]) -> Data? {
+        guard !payloads.isEmpty else { return nil }
+        var totalBytes = 12 // `{"events":[` (11) + `]}` (2) - 1
+        for payload in payloads {
+            guard let first = payload.first(where: { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }),
+                  let last = payload.last(where: { !($0 == 0x20 || $0 == 0x09 || $0 == 0x0A || $0 == 0x0D) }),
+                  first == 0x7B, last == 0x7D else {
+                return nil
+            }
+            totalBytes += payload.count + 1
+        }
+        var out = Data(capacity: totalBytes)
+        out.append(contentsOf: #"{"events":["#.utf8)
+        for (idx, payload) in payloads.enumerated() {
+            if idx > 0 { out.append(0x2C) } // ','
+            out.append(payload)
+        }
+        out.append(contentsOf: "]}".utf8)
+        return out
+    }
+
+    public static func parseBatchResponse(_ data: Data, expectedMaxCount: Int) -> BatchResponse? {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let acceptedCount = root["accepted_count"] as? Int,
+              acceptedCount >= 0, acceptedCount <= expectedMaxCount,
+              let rawResults = root["results"] as? [[String: Any]],
+              rawResults.count == acceptedCount else {
+            return nil
+        }
+        let failedIndex = root["failed_index"] as? Int
+        if let failedIndex, failedIndex != acceptedCount {
+            return nil
+        }
+        let errorStatus = root["error_status"] as? Int
+        let lastSeq = root["last_seq"] as? Int
+        var items: [BatchItemResult] = []
+        items.reserveCapacity(rawResults.count)
+        for row in rawResults {
+            items.append(BatchItemResult(
+                canonicalSegmentID: row["canonical_segment_id"] as? String,
+                currentRevision: row["current_revision"] as? Int,
+                acousticRevision: row["acoustic_revision"] as? Int,
+                audioStartMS: row["audio_start_ms"] as? Int,
+                audioEndMS: row["audio_end_ms"] as? Int,
+                needsAcousticClassification: (row["needs_acoustic_classification"] as? Bool) == true,
+                seq: row["seq"] as? Int
+            ))
+        }
+        return BatchResponse(
+            acceptedCount: acceptedCount,
+            failedIndex: failedIndex,
+            errorStatus: errorStatus,
+            items: items,
+            lastSeq: lastSeq
+        )
+    }
+
     public final class Writer: @unchecked Sendable {
         private let directory: URL
         private let manifest: Manifest

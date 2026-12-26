@@ -5,6 +5,7 @@ model calls run outside these transactions; version/generation fences decide
 whether a returned result is still relevant.
 """
 
+import copy
 import hashlib
 import json
 import os
@@ -18,6 +19,8 @@ import unicodedata
 from collections import Counter, OrderedDict
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
+
+from pydantic import ValidationError
 
 from live.artifact_writer import digest, render_document
 from live.business_memory import BusinessMemory
@@ -2250,6 +2253,493 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                            audio_start_ms=0, audio_end_ms=0, text=value.text)
         return self.audio(principal, mid, event, manual=True, event_id=value.event_id)
 
+    MAX_AUDIO_BATCH_EVENTS = 128
+
+    @staticmethod
+    def _compact_audio_batch_result(event: dict) -> dict:
+        return {k: v for k, v in event.items() if k != "payload"}
+
+    def _apply_audio_post_commit_effects(self, mid: str, effects_list: list[dict]):
+        if not effects_list:
+            return
+        refresh_index = False
+        archive_meeting = False
+        notify_work = False
+        for eff in effects_list:
+            op = eff.get("ephemeral_level")
+            if op is not None:
+                if op[0] == "set":
+                    self._set_ephemeral_level(mid, time.time(), op[1])
+                elif op[0] == "clear":
+                    self._clear_ephemeral_level(mid)
+            if eff.get("refresh_index"):
+                refresh_index = True
+            if eff.get("archive_meeting"):
+                archive_meeting = True
+            if eff.get("notify_work"):
+                notify_work = True
+        if refresh_index:
+            self.publish_index(mid)
+        if archive_meeting:
+            self.archive_meeting(mid)
+        if notify_work:
+            self._notify_work()
+
+    def _audio_item_in_tx(self, db, principal, mid, value, *, manual=False, event_id="",
+                          preloaded_meeting=None, defer_meeting_save=False):
+        require(value.meeting_id == mid, "音频会议 ID 不匹配", 400)
+        data = value.model_dump(exclude_none=True)
+        effects = {
+            "is_pure_interim": False,
+            "refresh_index": False,
+            "archive_meeting": False,
+            "notify_work": False,
+            "ephemeral_level": None,
+            "meeting_dirty": False,
+        }
+        if preloaded_meeting is not None:
+            m = preloaded_meeting
+        else:
+            m = self._meeting(db, principal, mid, True)
+            if not manual:
+                self.store._acl(db, principal, m["project_id"], {"agent"})
+
+        def _mark_or_save_meeting():
+            if defer_meeting_save:
+                effects["meeting_dirty"] = True
+            else:
+                self._save(db, m)
+
+        if not manual:
+            if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
+                if value.type == "audio.level":
+                    re_job = m["audio_retranscription"]
+                    require(re_job["state"] == "processing" and value.provider in {None, "apple_local"},
+                            "不是当前本机重转写任务", 409)
+                    return {"type": value.type, "accepted": True}, effects
+                if defer_meeting_save:
+                    self._save(db, m)
+                return self._stage_retranscription(db, m, value, data), effects
+        if value.type == "audio.level" and not manual:
+            source_lvl = f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}"
+            previous_lvl = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source_lvl)).fetchone()
+            if previous_lvl:
+                prior = json.loads(previous_lvl[0])
+                require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
+                return prior, effects
+            needs_durable_write = False
+            epoch_lvl = self._capture_event_binding(m, value) if value.source != "file" else None
+            if value.source == "file":
+                job = m.get("audio_import", {})
+                require(m.get("input_kind") == "audio_file" and job.get("import_id") == value.capture_epoch
+                        and job.get("state") == "processing", "不是当前音频导入任务", 409)
+                if value.stream_id == "file-" + value.capture_epoch and value.seq > int(job.get("last_event_seq") or 0):
+                    needs_durable_write = True
+            else:
+                require(m.get("input_kind", "live") == "live", "音频导入会议不接收实时采音", 409)
+                if epoch_lvl is not None and (value.frames_received or value.audio_end_ms):
+                    raw_epoch = (m.get("capture_epochs") or {}).get(value.capture_epoch)
+                    if raw_epoch is not None and not raw_epoch.get("observed_audio"):
+                        needs_durable_write = True
+            require(m["state"] == "active", "会议已经结束" if m["state"] == "ended" else "会议数据已到期，不再接收内容", 409)
+            if not needs_durable_write:
+                lvl = value.level if value.level is not None else min(value.rms or 0, 1)
+                effects["ephemeral_level"] = ("set", lvl)
+                return {"type": value.type, "accepted": True}, effects
+        if value.provider == "qwen_local" and value.text and value.type.startswith("transcript."):
+            from live.transcript_refiner import collect_speech_hotwords, normalize_qwen_transcript
+
+            def _lazy_prior_refs():
+                sid_lookup = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                prior_row = db.execute(
+                    "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
+                    (mid + ":" + sid_lookup,),
+                ).fetchone()
+                if not prior_row:
+                    return ()
+                prior_seg = json.loads(prior_row[0])
+                return (prior_seg.get("raw_asr_text") or "", prior_seg.get("text") or "")
+
+            normalized = normalize_qwen_transcript(
+                value.text,
+                reference_texts=_lazy_prior_refs,
+                hotwords=lambda: collect_speech_hotwords(self, db, m),
+            )
+            if normalized != value.text:
+                value = value.model_copy(update={"text": normalized})
+                data = value.model_dump(exclude_none=True)
+        source = f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}"
+        if manual:
+            source = "manual:" + (event_id or f"{principal['id']}:{value.segment_id}:{value.revision}")
+            # The receive clock is not part of a manual event's identity.
+            data.pop("occurred_at", None)
+
+        def _transcript_meta(seg_row, *, needs_cls: bool) -> dict:
+            if not seg_row:
+                return {
+                    "canonical_segment_id": f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}",
+                    "current_revision": int(value.revision),
+                    "current_type": value.type,
+                    "audio_start_ms": value.audio_start_ms,
+                    "audio_end_ms": value.audio_end_ms,
+                    "needs_acoustic_classification": False,
+                }
+            return {
+                "canonical_segment_id": seg_row["segment_id"],
+                "current_revision": int(seg_row["revision"]),
+                "current_type": seg_row["type"],
+                "acoustic_revision": seg_row.get("acoustic_revision", 0),
+                "audio_start_ms": seg_row.get("audio_start_ms"),
+                "audio_end_ms": seg_row.get("audio_end_ms"),
+                "needs_acoustic_classification": bool(needs_cls),
+            }
+
+        previous = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source)).fetchone()
+        if previous:
+            prior = json.loads(previous[0])
+            require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
+            if value.type.startswith("transcript."):
+                sid_p = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+                cur_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid_p,)).fetchone()
+                cur_seg = json.loads(cur_row[0]) if cur_row else None
+                needs_cls = bool(
+                    cur_seg and not manual and value.type == "transcript.final"
+                    and value.source in {"microphone", "system"} and m["state"] == "active"
+                    and cur_seg.get("revision") == prior.get("current_revision", value.revision)
+                    and (speakers := getattr(self, "speaker_local", None))
+                    and speakers.needs_replay_in(db, m, cur_seg)
+                )
+                prior = {**prior, **_transcript_meta(cur_seg, needs_cls=needs_cls)}
+            return prior, effects
+        epoch = self._capture_event_binding(m, value) if not manual and value.source != "file" else None
+        if value.source == "file":
+            job = m.get("audio_import", {})
+            require(m.get("input_kind") == "audio_file" and job.get("import_id") == value.capture_epoch
+                    and job.get("state") == "processing", "不是当前音频导入任务", 409)
+            if value.stream_id == "file-" + value.capture_epoch:
+                job["last_event_seq"] = max(int(job.get("last_event_seq") or 0), value.seq)
+            if value.type.startswith("transcript."):
+                require(value.audio_end_ms <= job["duration_ms"], "转写时间超出音频范围", 400)
+        elif not manual:
+            require(m.get("input_kind", "live") == "live", "音频导入会议不接收实时采音", 409)
+        is_transcript = value.type.startswith("transcript.")
+        require(m["state"] in {"active", "ended"}, "会议数据已到期，不再接收内容", 409)
+        if m["state"] == "ended":
+            require((is_transcript and value.type != "transcript.interim"
+                     and time.time() - m["ended_at"] <= LIVE_TRANSCRIPT_TAIL_SECONDS)
+                    or (value.type == "audio.recording"
+                        and time.time() - m["ended_at"] <= LIVE_RECORDING_TAIL_SECONDS),
+                    "会议已经结束", 409)
+        refresh_index = False
+        interim_ack = None
+        previous_segment = None
+        segment = None
+        same_audio = False
+        is_acoustic_refinement = False
+        is_fallback_unrefined = False
+        sid = None
+        if is_transcript:
+            sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
+            key = mid + ":" + sid
+            row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
+            previous_segment = json.loads(row[0]) if row else None
+            if previous_segment is None and value.code == "fallback_unrefined":
+                return {"type": value.type, "accepted": True, **_transcript_meta(None, needs_cls=False)}, effects
+            require(m["state"] != "ended" or previous_segment is not None, "结束后只接受已有片段的尾部修订", 409)
+            effective_revision = value.revision
+            if previous_segment:
+                if previous_segment.get("source_event_id") == source and value.type == "transcript.interim" and not manual:
+                    require(previous_segment.get("interim_payload") == data, "相同事件 ID 携带不同内容", 409)
+                    return {"id": f"{mid}:interim:{sid}:{previous_segment['revision']}",
+                            "seq": previous_segment["event_seq"], "meeting_id": mid,
+                            "source_event_id": source, "type": value.type,
+                            "actor_ref": principal["id"],
+                            "received_at": previous_segment["received_at"], "payload": data,
+                            **_transcript_meta(previous_segment, needs_cls=False)}, effects
+                if previous_segment.get("manually_corrected"):
+                    if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
+                        cleaned = dict(previous_segment)
+                        cleaned.pop("asr_state", None)
+                        if cleaned.get("code") == "pending_refinement":
+                            cleaned.pop("code", None)
+                        self.store._put(db, "wb_segment", key, cleaned)
+                        _mark_or_save_meeting()
+                        previous_segment = cleaned
+                    return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}, effects
+                if (previous_segment["type"] == "transcript.retracted"
+                        and value.supersedes_revision is not None
+                        and value.supersedes_revision < previous_segment["revision"]):
+                    return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}, effects
+                if value.supersedes_revision is not None and value.revision <= previous_segment["revision"]:
+                    if value.code == "fallback_unrefined":
+                        if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
+                            cleaned = dict(previous_segment)
+                            cleaned["asr_state"] = "fallback_unrefined"
+                            cleaned["code"] = "fallback_unrefined"
+                            self.store._put(db, "wb_segment", key, cleaned)
+                            _mark_or_save_meeting()
+                            previous_segment = cleaned
+                        return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}, effects
+                    if value.provider == "qwen_local" or value.code == "refined":
+                        if previous_segment["type"] == "transcript.final" and not previous_segment.get("manually_corrected"):
+                            effective_revision = previous_segment["revision"] + 1
+                            data["revision"] = effective_revision
+                        else:
+                            return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}, effects
+                require(effective_revision > previous_segment["revision"], "片段修订过期", 409)
+            now = time.time()
+            event_seq = (previous_segment["event_seq"] if previous_segment and value.type == "transcript.interim"
+                         else m["seq"] + 1)
+            first_received_at = (
+                min(previous_segment.get("first_received_at", previous_segment.get("received_at", now)),
+                    previous_segment.get("received_at", now))
+                if previous_segment and previous_segment["type"] != "transcript.interim"
+                else now
+            )
+            segment = {**data, "id": sid, "segment_id": sid, "meeting_id": mid,
+                       "event_seq": event_seq, "received_at": now, "first_received_at": first_received_at}
+            is_acoustic_refinement = (
+                value.type == "transcript.final"
+                and (value.provider == "qwen_local" or value.code == "refined")
+            )
+            is_fallback_unrefined = (
+                value.type == "transcript.final" and value.code == "fallback_unrefined"
+            )
+            if value.type == "transcript.final":
+                same_audio = (
+                    previous_segment is not None and previous_segment.get("type") == "transcript.final"
+                    and all(previous_segment.get(k) == segment.get(k)
+                            for k in ("capture_epoch", "source", "audio_start_ms", "audio_end_ms"))
+                )
+                segment["acoustic_revision"] = (
+                    previous_segment.get("acoustic_revision", 0)
+                    if same_audio else effective_revision
+                )
+                if value.code == "pending_refinement":
+                    segment["asr_state"] = "pending_refinement"
+                elif is_acoustic_refinement:
+                    segment["asr_state"] = "refined"
+                    segment["asr_refined"] = True
+                    if previous_segment and previous_segment.get("type") == "transcript.final":
+                        segment["raw_asr_text"] = previous_segment.get("raw_asr_text", previous_segment.get("text", ""))
+                elif is_fallback_unrefined:
+                    segment["asr_state"] = "fallback_unrefined"
+            if value.type == "transcript.interim" and not manual:
+                segment["source_event_id"] = source
+                segment["interim_payload"] = data
+            if previous_segment and previous_segment["type"] != "transcript.interim":
+                segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
+            self.store._put(db, "wb_segment", key, segment)
+            if (previous_segment and previous_segment.get("type") == "transcript.final"
+                    and (value.type != "transcript.final" or not same_audio)
+                    and (speakers := getattr(self, "speaker_local", None))):
+                speakers.reconcile_changed_audio_in(db, m, segment_id=sid, segment=segment)
+            if value.type == "transcript.interim" and not manual:
+                interim_ack = {
+                    "id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
+                    "meeting_id": mid, "source_event_id": source, "type": value.type,
+                    "actor_ref": principal["id"], "received_at": now, "payload": data,
+                    **_transcript_meta(segment, needs_cls=False),
+                }
+                if not previous_segment or previous_segment.get("type") == "transcript.interim":
+                    effects["is_pure_interim"] = True
+                    return interim_ack, effects
+                # A higher revision can reopen a finalized segment. It must
+                # invalidate its prior evidence without persisting interim events.
+            was_final_retraction = (
+                value.type in {"transcript.retracted", "transcript.interim"}
+                and previous_segment is not None
+                and previous_segment.get("type") == "transcript.final"
+            )
+            if (
+                (value.type == "transcript.final" or was_final_retraction)
+                and not (m["state"] == "ended" and m.get("research_paused"))
+                and not m.get("coordinator_error")
+                and m["coordinator_state"] not in {"failed", "outcome_unknown", "running", "retry_wait"}
+            ):
+                if m["coordinator_state"] != "pending":
+                    m["pending_since"] = now
+                m["coordinator_state"] = "pending"
+        elif value.type.startswith("asr."):
+            self._apply_speech_event(m, value, epoch)
+        else:
+            if value.type == "audio.recording":
+                self._recording_event(m, value)
+                if value.source == "file":
+                    m["audio_import"]["original_state"] = value.state
+            if value.type == "import.progress":
+                require(value.source == "file" and value.audio_end_ms is not None, "导入进度无效", 400)
+                job = m["audio_import"]
+                require(job["processed_ms"] <= value.audio_end_ms <= job["duration_ms"], "导入进度超出范围", 400)
+                job["processed_ms"] = value.audio_end_ms
+                _mark_or_save_meeting()
+                return {"type": value.type, "accepted": True}, effects
+            if value.type == "audio.level":
+                m["capture"].update(updated_at=time.time(), level=value.level if value.level is not None else min(value.rms or 0, 1))
+                _mark_or_save_meeting()
+                return {"type": value.type, "accepted": True}, effects
+            if value.type == "audio.gap" and epoch is not None:
+                control = value.stream_id == "control-" + value.capture_epoch
+                gap_sources = list(epoch.get("sources") or ()) if control else [value.source]
+                for src in gap_sources:
+                    gap = {"source": src, "start_ms": value.audio_start_ms,
+                           "end_ms": value.audio_end_ms, "code": value.code}
+                    if gap not in epoch["gaps"]:
+                        epoch["gaps"].append(gap)
+                    tx_src = m.setdefault("transcription", {}).setdefault(src, {})
+                    if tx_src.get("capture_epoch") != value.capture_epoch:
+                        tx_src.clear()
+                        tx_src.update(capture_epoch=value.capture_epoch, gaps=[])
+                    tx_gaps = tx_src.setdefault("gaps", [])
+                    if gap not in tx_gaps:
+                        tx_gaps.append(gap)
+                    tx_src["updated_at"] = time.time()
+            if value.type not in {"audio.recording", "audio.model_status", "model.status"}:
+                prev_capture = m.get("capture") or {}
+                prev_interrupted = prev_capture.get("interrupted_code")
+                prev_interrupted_epoch = prev_capture.get("interrupted_epoch")
+                normalized_status = value.state or value.status or value.type.removeprefix("audio.")
+                if value.type == "audio.gap" and value.code:
+                    next_interrupted = value.code
+                    next_interrupted_epoch = value.capture_epoch
+                elif value.type == "audio.ready" or (
+                        value.type == "audio.status"
+                        and normalized_status in {"running", "listening", "recording"}):
+                    next_interrupted = None
+                    next_interrupted_epoch = None
+                else:
+                    next_interrupted = prev_interrupted
+                    next_interrupted_epoch = prev_interrupted_epoch
+                effects["ephemeral_level"] = ("clear", None)
+                m["capture"] = {"status": normalized_status, "updated_at": time.time(),
+                                "source": value.source,
+                                "level": value.level if value.level is not None else min(value.rms or 0, 1),
+                                "code": value.code}
+                if next_interrupted:
+                    m["capture"]["interrupted_code"] = next_interrupted
+                    if next_interrupted_epoch:
+                        m["capture"]["interrupted_epoch"] = next_interrupted_epoch
+            if value.type == "audio.status" and value.state == "stopped":
+                for recording in m.get("recordings", []):
+                    if recording["epoch"] == value.capture_epoch and recording["state"] == "recording":
+                        path = self.writer_for(m).path(recording["path"])
+                        recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
+        if interim_ack is not None:
+            event = interim_ack
+        else:
+            m["seq"] += 1
+            event = {
+                "id": m["id"] + ":" + str(m["seq"]),
+                "seq": m["seq"],
+                "meeting_id": m["id"],
+                "source_event_id": source,
+                "type": value.type,
+                "actor_ref": principal["id"],
+                "received_at": time.time(),
+                "payload": data,
+            }
+            if is_transcript and value.type != "transcript.interim":
+                m["semantic_seq"] = m["seq"]
+            if is_transcript:
+                s_ms = segment.get("audio_start_ms")
+                e_ms = segment.get("audio_end_ms")
+                needs_cls = bool(
+                    not manual
+                    and value.source != "file"
+                    and m["state"] == "active"
+                    and segment.get("type") == "transcript.final"
+                    and isinstance(s_ms, int)
+                    and isinstance(e_ms, int)
+                    and 0 <= s_ms < e_ms
+                    and not same_audio
+                    and (speakers := getattr(self, "speaker_local", None))
+                    and speakers.needs_replay_in(db, m, segment)
+                )
+                event.update(_transcript_meta(segment, needs_cls=needs_cls))
+                event_json = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+            else:
+                event_json = encode(event)
+            db.execute("INSERT INTO events VALUES(?,?,?,?)", (m["id"], m["seq"], source, event_json))
+        if (value.type == "transcript.final" and
+                (previous_segment is None or previous_segment["type"] == "transcript.interim")):
+            invalidate_reading(m)
+            if m["state"] == "ended":
+                # The tail can turn a provisional utterance into new evidence.
+                # File coalescing must not delay invalidating delivered results.
+                self._invalidate_summary(db, m)
+                self._invalidate_claim_audit(db, m)
+        if value.type == "audio.recording" and m["state"] == "ended":
+            invalidate_reading(m, source_changed=False)
+        _mark_or_save_meeting()
+        if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
+            new_revs = {sid: segment["revision"]}
+            is_pass2_upgrade = (
+                (is_acoustic_refinement or is_fallback_unrefined)
+                and (previous_segment.get("asr_state") == "pending_refinement" or value.supersedes_revision is not None)
+            )
+            if is_pass2_upgrade:
+                from live.transcript_refiner import is_substantive_refinement
+                old_cursor = m.get("coordinator_cursor", 0)
+                already_scanned = previous_segment["event_seq"] <= old_cursor
+                substantive = is_substantive_refinement(previous_segment.get("text", ""), value.text or "")
+                staled = self._refresh_transcript_dependents(
+                    db, m, [previous_segment],
+                    reconsider=(already_scanned and substantive),
+                    automatic=True,
+                    new_revisions=new_revs,
+                )
+                refresh_index = bool(staled)
+                if already_scanned and not substantive:
+                    other_unread = db.execute(
+                        """SELECT 1 FROM wb_segment_meta
+                           WHERE meeting_id=? AND type='transcript.final'
+                             AND transcript_disputed=0 AND event_seq>? AND id!=?
+                           LIMIT 1""",
+                        (mid, old_cursor, mid + ":" + sid),
+                    ).fetchone() is not None
+                    if not other_unread:
+                        m["coordinator_cursor"] = m["semantic_seq"]
+                        if m.get("coordinator_state") == "pending":
+                            m["coordinator_state"] = "idle"
+            else:
+                staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
+                refresh_index = bool(staled) or value.type != "transcript.retracted"
+            _mark_or_save_meeting()
+        reading_import = bool(
+            m.get("transcript_reading")
+            and m.get("input_kind") == "audio_file"
+            and m.get("audio_import", {}).get("state") == "completed"
+        )
+        defer_transcript_archive = bool(
+            is_transcript
+            and value.type != "transcript.interim"
+            and (m["state"] == "ended" or reading_import)
+            and m.get("transcript_reading")
+        )
+        if defer_transcript_archive:
+            m["transcript_archive_pending"] = True
+            is_active_import_refresh = bool(reading_import and m["state"] == "active")
+            m["transcript_archive_reading_refresh"] = is_active_import_refresh
+            if transcript := m.get("base_files", {}).get("transcript"):
+                transcript["state"] = "stale"
+            if m.get("audio_import", {}).get("transcript_path"):
+                m["audio_import"]["transcript_state"] = "stale"
+            if m["transcript_reading"].get("state") != "pending":
+                invalidate_reading(m)
+            if is_active_import_refresh:
+                m["transcript_reading"]["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
+            _mark_or_save_meeting()
+        effects["refresh_index"] = bool(refresh_index or value.type == "audio.recording")
+        if not defer_transcript_archive:
+            if (is_transcript and value.type != "transcript.interim" and m["state"] == "ended") or (
+                    value.type == "audio.status" and value.state == "stopped"):
+                effects["archive_meeting"] = True
+        if (is_transcript and (value.type != "transcript.interim" or interim_ack is not None)) or (
+                (value.type == "audio.status" and value.state == "stopped")
+                or (value.type == "audio.recording" and m["state"] == "ended")):
+            effects["notify_work"] = True
+        return event, effects
+
     def audio(self, principal, mid, value, manual=False, event_id=""):
         require(value.meeting_id == mid, "音频会议 ID 不匹配", 400)
         data = value.model_dump(exclude_none=True)
@@ -2287,389 +2777,91 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 lvl = value.level if value.level is not None else min(value.rms or 0, 1)
                 self._set_ephemeral_level(mid, time.time(), lvl)
                 return {"type": value.type, "accepted": True}
-        refresh_index = False
-        interim_ack = None
+        with self._interim_aware_transaction() as db:
+            event, eff = self._audio_item_in_tx(db, principal, mid, value, manual=manual, event_id=event_id)
+            if eff["is_pure_interim"]:
+                self._interim_write_local.active = True
+        self._apply_audio_post_commit_effects(mid, [eff])
+        return event
+
+    def audio_batch(self, principal, mid, raw_body):
+        require(isinstance(raw_body, dict), "请求必须是 JSON 对象", 400)
+        require(set(raw_body.keys()) == {"events"}, "批量音频事件请求只接受 events 字段", 400)
+        raw_events = raw_body["events"]
+        require(isinstance(raw_events, list) and len(raw_events) >= 1, "批量音频事件不能为空", 400)
+        require(len(raw_events) <= self.MAX_AUDIO_BATCH_EVENTS,
+                f"单次批量音频事件不能超过 {self.MAX_AUDIO_BATCH_EVENTS} 条", 400)
+
+        results = []
+        committed_effects = []
+        all_pure_interim = True
+        failed_index = None
+        error_status = None
+        error_body = None
+        last_seq = None
+
         with self._interim_aware_transaction() as db:
             m = self._meeting(db, principal, mid, True)
-            if not manual:
-                self.store._acl(db, principal, m["project_id"], {"agent"})
-                if value.source == "file" and m.get("audio_retranscription", {}).get("import_id") == value.capture_epoch:
-                    return self._stage_retranscription(db, m, value, data)
-            if value.provider == "qwen_local" and value.text and value.type.startswith("transcript."):
-                from live.transcript_refiner import collect_speech_hotwords, normalize_qwen_transcript
-
-                def _lazy_prior_refs():
-                    sid_lookup = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
-                    prior_row = db.execute(
-                        "SELECT data FROM records WHERE kind='wb_segment' AND id=?",
-                        (mid + ":" + sid_lookup,),
-                    ).fetchone()
-                    if not prior_row:
-                        return ()
-                    prior_seg = json.loads(prior_row[0])
-                    return (prior_seg.get("raw_asr_text") or "", prior_seg.get("text") or "")
-
-                normalized = normalize_qwen_transcript(
-                    value.text,
-                    reference_texts=_lazy_prior_refs,
-                    hotwords=lambda: collect_speech_hotwords(self, db, m),
-                )
-                if normalized != value.text:
-                    value = value.model_copy(update={"text": normalized})
-                    data = value.model_dump(exclude_none=True)
-            source = f"audio:{value.capture_epoch}:{value.stream_id}:{value.seq}"
-            if manual:
-                source = "manual:" + (event_id or f"{principal['id']}:{value.segment_id}:{value.revision}")
-                # The receive clock is not part of a manual event's identity.
-                data.pop("occurred_at", None)
-            def _transcript_meta(seg_row, *, needs_cls: bool) -> dict:
-                if not seg_row:
-                    return {
-                        "canonical_segment_id": f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}",
-                        "current_revision": int(value.revision),
-                        "current_type": value.type,
-                        "audio_start_ms": value.audio_start_ms,
-                        "audio_end_ms": value.audio_end_ms,
-                        "needs_acoustic_classification": False,
-                    }
-                return {
-                    "canonical_segment_id": seg_row["segment_id"],
-                    "current_revision": int(seg_row["revision"]),
-                    "current_type": seg_row["type"],
-                    "acoustic_revision": seg_row.get("acoustic_revision", 0),
-                    "audio_start_ms": seg_row.get("audio_start_ms"),
-                    "audio_end_ms": seg_row.get("audio_end_ms"),
-                    "needs_acoustic_classification": bool(needs_cls),
-                }
-
-            previous = db.execute("SELECT data FROM events WHERE meeting=? AND source=?", (mid, source)).fetchone()
-            if previous:
-                prior = json.loads(previous[0])
-                require(prior["payload"] == data, "相同事件 ID 携带不同内容", 409)
-                if value.type.startswith("transcript."):
-                    sid_p = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
-                    cur_row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (mid + ":" + sid_p,)).fetchone()
-                    cur_seg = json.loads(cur_row[0]) if cur_row else None
-                    needs_cls = bool(
-                        cur_seg and not manual and value.type == "transcript.final"
-                        and value.source in {"microphone", "system"} and m["state"] == "active"
-                        and cur_seg.get("revision") == prior.get("current_revision", value.revision)
-                        and (speakers := getattr(self, "speaker_local", None))
-                        and speakers.needs_replay_in(db, m, cur_seg)
+            self.store._acl(db, principal, m["project_id"], {"agent"})
+            meeting_dirty = False
+            for idx, raw_item in enumerate(raw_events):
+                sp = f"audio_batch_{idx}"
+                db.execute(f"SAVEPOINT {sp}")
+                m_before = copy.deepcopy(m)
+                try:
+                    if not isinstance(raw_item, dict):
+                        raise LiveError("请求必须是 JSON 对象", 400)
+                    item_value = AudioEvent.model_validate(raw_item)
+                    res, eff = self._audio_item_in_tx(
+                        db, principal, mid, item_value,
+                        manual=False, event_id="",
+                        preloaded_meeting=m, defer_meeting_save=True,
                     )
-                    prior = {**prior, **_transcript_meta(cur_seg, needs_cls=needs_cls)}
-                return prior
-            epoch = self._capture_event_binding(m, value) if not manual and value.source != "file" else None
-            if value.source == "file":
-                job = m.get("audio_import", {})
-                require(m.get("input_kind") == "audio_file" and job.get("import_id") == value.capture_epoch
-                        and job.get("state") == "processing", "不是当前音频导入任务", 409)
-                if value.stream_id == "file-" + value.capture_epoch:
-                    job["last_event_seq"] = max(int(job.get("last_event_seq") or 0), value.seq)
-                if value.type.startswith("transcript."):
-                    require(value.audio_end_ms <= job["duration_ms"], "转写时间超出音频范围", 400)
-            elif not manual:
-                require(m.get("input_kind", "live") == "live", "音频导入会议不接收实时采音", 409)
-            is_transcript = value.type.startswith("transcript.")
-            require(m["state"] in {"active", "ended"}, "会议数据已到期，不再接收内容", 409)
-            if m["state"] == "ended":
-                require((is_transcript and value.type != "transcript.interim"
-                         and time.time() - m["ended_at"] <= LIVE_TRANSCRIPT_TAIL_SECONDS)
-                        or (value.type == "audio.recording"
-                            and time.time() - m["ended_at"] <= LIVE_RECORDING_TAIL_SECONDS),
-                        "会议已经结束", 409)
-            if is_transcript:
-                sid = f"{value.capture_epoch}:{value.stream_id}:{value.segment_id}"
-                key = mid + ":" + sid
-                row = db.execute("SELECT data FROM records WHERE kind='wb_segment' AND id=?", (key,)).fetchone()
-                previous_segment = json.loads(row[0]) if row else None
-                if previous_segment is None and value.code == "fallback_unrefined":
-                    return {"type": value.type, "accepted": True, **_transcript_meta(None, needs_cls=False)}
-                require(m["state"] != "ended" or previous_segment is not None, "结束后只接受已有片段的尾部修订", 409)
-                effective_revision = value.revision
-                if previous_segment:
-                    if previous_segment.get("source_event_id") == source and value.type == "transcript.interim" and not manual:
-                        require(previous_segment.get("interim_payload") == data, "相同事件 ID 携带不同内容", 409)
-                        return {"id": f"{mid}:interim:{sid}:{previous_segment['revision']}",
-                                "seq": previous_segment["event_seq"], "meeting_id": mid,
-                                "source_event_id": source, "type": value.type,
-                                "actor_ref": principal["id"],
-                                "received_at": previous_segment["received_at"], "payload": data,
-                                **_transcript_meta(previous_segment, needs_cls=False)}
-                    if previous_segment.get("manually_corrected"):
-                        if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
-                            cleaned = dict(previous_segment)
-                            cleaned.pop("asr_state", None)
-                            if cleaned.get("code") == "pending_refinement":
-                                cleaned.pop("code", None)
-                            self.store._put(db, "wb_segment", key, cleaned)
-                            self._save(db, m)
-                            previous_segment = cleaned
-                        return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
-                    if (previous_segment["type"] == "transcript.retracted"
-                            and value.supersedes_revision is not None
-                            and value.supersedes_revision < previous_segment["revision"]):
-                        return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
-                    if value.supersedes_revision is not None and value.revision <= previous_segment["revision"]:
-                        if value.code == "fallback_unrefined":
-                            if previous_segment.get("asr_state") == "pending_refinement" or previous_segment.get("code") == "pending_refinement":
-                                cleaned = dict(previous_segment)
-                                cleaned["asr_state"] = "fallback_unrefined"
-                                cleaned["code"] = "fallback_unrefined"
-                                self.store._put(db, "wb_segment", key, cleaned)
-                                self._save(db, m)
-                                previous_segment = cleaned
-                            return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
-                        if value.provider == "qwen_local" or value.code == "refined":
-                            if previous_segment["type"] == "transcript.final" and not previous_segment.get("manually_corrected"):
-                                effective_revision = previous_segment["revision"] + 1
-                                data["revision"] = effective_revision
-                            else:
-                                return {"type": value.type, "accepted": True, **_transcript_meta(previous_segment, needs_cls=False)}
-                    require(effective_revision > previous_segment["revision"], "片段修订过期", 409)
-                now = time.time()
-                event_seq = (previous_segment["event_seq"] if previous_segment and value.type == "transcript.interim"
-                             else m["seq"] + 1)
-                first_received_at = (
-                    min(previous_segment.get("first_received_at", previous_segment.get("received_at", now)),
-                        previous_segment.get("received_at", now))
-                    if previous_segment and previous_segment["type"] != "transcript.interim"
-                    else now
-                )
-                segment = {**data, "id": sid, "segment_id": sid, "meeting_id": mid,
-                           "event_seq": event_seq, "received_at": now, "first_received_at": first_received_at}
-                is_acoustic_refinement = (
-                    value.type == "transcript.final"
-                    and (value.provider == "qwen_local" or value.code == "refined")
-                )
-                is_fallback_unrefined = (
-                    value.type == "transcript.final" and value.code == "fallback_unrefined"
-                )
-                if value.type == "transcript.final":
-                    same_audio = (
-                        previous_segment is not None and previous_segment.get("type") == "transcript.final"
-                        and all(previous_segment.get(k) == segment.get(k)
-                                for k in ("capture_epoch", "source", "audio_start_ms", "audio_end_ms"))
-                    )
-                    segment["acoustic_revision"] = (
-                        previous_segment.get("acoustic_revision", 0)
-                        if same_audio else effective_revision
-                    )
-                    if value.code == "pending_refinement":
-                        segment["asr_state"] = "pending_refinement"
-                    elif is_acoustic_refinement:
-                        segment["asr_state"] = "refined"
-                        segment["asr_refined"] = True
-                        if previous_segment and previous_segment.get("type") == "transcript.final":
-                            segment["raw_asr_text"] = previous_segment.get("raw_asr_text", previous_segment.get("text", ""))
-                    elif is_fallback_unrefined:
-                        segment["asr_state"] = "fallback_unrefined"
-                if value.type == "transcript.interim" and not manual:
-                    segment["source_event_id"] = source
-                    segment["interim_payload"] = data
-                if previous_segment and previous_segment["type"] != "transcript.interim":
-                    segment["transcript_order"] = previous_segment.get("transcript_order", previous_segment["event_seq"])
-                self.store._put(db, "wb_segment", key, segment)
-                if (previous_segment and previous_segment.get("type") == "transcript.final"
-                        and (value.type != "transcript.final" or not same_audio)
-                        and (speakers := getattr(self, "speaker_local", None))):
-                    speakers.reconcile_changed_audio_in(db, m, segment_id=sid, segment=segment)
-                if value.type == "transcript.interim" and not manual:
-                    interim_ack = {
-                        "id": f"{mid}:interim:{sid}:{effective_revision}", "seq": event_seq,
-                        "meeting_id": mid, "source_event_id": source, "type": value.type,
-                        "actor_ref": principal["id"], "received_at": now, "payload": data,
-                        **_transcript_meta(segment, needs_cls=False),
-                    }
-                    if not previous_segment or previous_segment.get("type") == "transcript.interim":
-                        self._interim_write_local.active = True
-                        return interim_ack
-                    # A higher revision can reopen a finalized segment. It must
-                    # invalidate its prior evidence without persisting interim events.
-                was_final_retraction = (
-                    value.type in {"transcript.retracted", "transcript.interim"}
-                    and previous_segment is not None
-                    and previous_segment.get("type") == "transcript.final"
-                )
-                if (
-                    (value.type == "transcript.final" or was_final_retraction)
-                    and not (m["state"] == "ended" and m.get("research_paused"))
-                    and not m.get("coordinator_error")
-                    and m["coordinator_state"] not in {"failed", "outcome_unknown", "running", "retry_wait"}
-                ):
-                    if m["coordinator_state"] != "pending":
-                        m["pending_since"] = now
-                    m["coordinator_state"] = "pending"
-            elif value.type.startswith("asr."):
-                self._apply_speech_event(m, value, epoch)
-            else:
-                if value.type == "audio.recording":
-                    self._recording_event(m, value)
-                    if value.source == "file":
-                        m["audio_import"]["original_state"] = value.state
-                if value.type == "import.progress":
-                    require(value.source == "file" and value.audio_end_ms is not None, "导入进度无效", 400)
-                    job = m["audio_import"]
-                    require(job["processed_ms"] <= value.audio_end_ms <= job["duration_ms"], "导入进度超出范围", 400)
-                    job["processed_ms"] = value.audio_end_ms
-                    self._save(db, m)
-                    return {"type": value.type, "accepted": True}
-                if value.type == "audio.level":
-                    m["capture"].update(updated_at=time.time(), level=value.level if value.level is not None else min(value.rms or 0, 1))
-                    self._save(db, m)
-                    return {"type": value.type, "accepted": True}
-                if value.type == "audio.gap" and epoch is not None:
-                    control = value.stream_id == "control-" + value.capture_epoch
-                    gap_sources = list(epoch.get("sources") or ()) if control else [value.source]
-                    for src in gap_sources:
-                        gap = {"source": src, "start_ms": value.audio_start_ms,
-                               "end_ms": value.audio_end_ms, "code": value.code}
-                        if gap not in epoch["gaps"]:
-                            epoch["gaps"].append(gap)
-                        tx_src = m.setdefault("transcription", {}).setdefault(src, {})
-                        if tx_src.get("capture_epoch") != value.capture_epoch:
-                            tx_src.clear()
-                            tx_src.update(capture_epoch=value.capture_epoch, gaps=[])
-                        tx_gaps = tx_src.setdefault("gaps", [])
-                        if gap not in tx_gaps:
-                            tx_gaps.append(gap)
-                        tx_src["updated_at"] = time.time()
-                if value.type not in {"audio.recording", "audio.model_status", "model.status"}:
-                    prev_capture = m.get("capture") or {}
-                    prev_interrupted = prev_capture.get("interrupted_code")
-                    prev_interrupted_epoch = prev_capture.get("interrupted_epoch")
-                    normalized_status = value.state or value.status or value.type.removeprefix("audio.")
-                    if value.type == "audio.gap" and value.code:
-                        next_interrupted = value.code
-                        next_interrupted_epoch = value.capture_epoch
-                    elif value.type == "audio.ready" or (
-                            value.type == "audio.status"
-                            and normalized_status in {"running", "listening", "recording"}):
-                        next_interrupted = None
-                        next_interrupted_epoch = None
-                    else:
-                        next_interrupted = prev_interrupted
-                        next_interrupted_epoch = prev_interrupted_epoch
-                    self._clear_ephemeral_level(mid)
-                    m["capture"] = {"status": normalized_status, "updated_at": time.time(),
-                                    "source": value.source,
-                                    "level": value.level if value.level is not None else min(value.rms or 0, 1),
-                                    "code": value.code}
-                    if next_interrupted:
-                        m["capture"]["interrupted_code"] = next_interrupted
-                        if next_interrupted_epoch:
-                            m["capture"]["interrupted_epoch"] = next_interrupted_epoch
-                if value.type == "audio.status" and value.state == "stopped":
-                    for recording in m.get("recordings", []):
-                        if recording["epoch"] == value.capture_epoch and recording["state"] == "recording":
-                            path = self.writer_for(m).path(recording["path"])
-                            recording.update(state="partial" if path.is_file() and path.stat().st_size > 0 else "missing")
-            event = interim_ack or self.store._append(
-                db, m, source, value.type, principal["id"], data,
-                is_transcript and value.type != "transcript.interim",
-            )
-            if is_transcript and interim_ack is None:
-                s_ms = segment.get("audio_start_ms")
-                e_ms = segment.get("audio_end_ms")
-                needs_cls = bool(
-                    not manual
-                    and value.source != "file"
-                    and m["state"] == "active"
-                    and segment.get("type") == "transcript.final"
-                    and isinstance(s_ms, int)
-                    and isinstance(e_ms, int)
-                    and 0 <= s_ms < e_ms
-                    and not same_audio
-                    and (speakers := getattr(self, "speaker_local", None))
-                    and speakers.needs_replay_in(db, m, segment)
-                )
-                event.update(_transcript_meta(segment, needs_cls=needs_cls))
-                db.execute(
-                    "UPDATE events SET data=? WHERE meeting=? AND seq=?",
-                    (json.dumps(event, ensure_ascii=False, separators=(",", ":")), mid, event["seq"]),
-                )
-            if (value.type == "transcript.final" and
-                    (previous_segment is None or previous_segment["type"] == "transcript.interim")):
-                invalidate_reading(m)
-                if m["state"] == "ended":
-                    # The tail can turn a provisional utterance into new evidence.
-                    # File coalescing must not delay invalidating delivered results.
-                    self._invalidate_summary(db, m)
-                    self._invalidate_claim_audit(db, m)
-            if value.type == "audio.recording" and m["state"] == "ended":
-                invalidate_reading(m, source_changed=False)
-            self._save(db, m)
-            if is_transcript and previous_segment and previous_segment["type"] != "transcript.interim":
-                new_revs = {sid: segment["revision"]}
-                is_pass2_upgrade = (
-                    (is_acoustic_refinement or is_fallback_unrefined)
-                    and (previous_segment.get("asr_state") == "pending_refinement" or value.supersedes_revision is not None)
-                )
-                if is_pass2_upgrade:
-                    from live.transcript_refiner import is_substantive_refinement
-                    old_cursor = m.get("coordinator_cursor", 0)
-                    already_scanned = previous_segment["event_seq"] <= old_cursor
-                    substantive = is_substantive_refinement(previous_segment.get("text", ""), value.text or "")
-                    staled = self._refresh_transcript_dependents(
-                        db, m, [previous_segment],
-                        reconsider=(already_scanned and substantive),
-                        automatic=True,
-                        new_revisions=new_revs,
-                    )
-                    refresh_index = bool(staled)
-                    if already_scanned and not substantive:
-                        other_unread = db.execute(
-                            """SELECT 1 FROM wb_segment_meta
-                               WHERE meeting_id=? AND type='transcript.final'
-                                 AND transcript_disputed=0 AND event_seq>? AND id!=?
-                               LIMIT 1""",
-                            (mid, old_cursor, mid + ":" + sid),
-                        ).fetchone() is not None
-                        if not other_unread:
-                            m["coordinator_cursor"] = m["semantic_seq"]
-                            if m.get("coordinator_state") == "pending":
-                                m["coordinator_state"] = "idle"
-                else:
-                    staled = self._refresh_transcript_dependents(db, m, [previous_segment], new_revisions=new_revs)
-                    refresh_index = bool(staled) or value.type != "transcript.retracted"
+                    db.execute(f"RELEASE SAVEPOINT {sp}")
+                except LiveError as exc:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    db.execute(f"RELEASE SAVEPOINT {sp}")
+                    m = m_before
+                    failed_index = idx
+                    error_status = exc.status
+                    error_body = {"error": str(exc), **exc.details}
+                    break
+                except ValidationError:
+                    db.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    db.execute(f"RELEASE SAVEPOINT {sp}")
+                    m = m_before
+                    failed_index = idx
+                    error_status = 400
+                    error_body = {"error": "字段或动作不符合实时契约"}
+                    break
+                compact = self._compact_audio_batch_result(res)
+                results.append(compact)
+                if isinstance(compact.get("seq"), int):
+                    last_seq = compact["seq"]
+                committed_effects.append(eff)
+                if eff.get("meeting_dirty"):
+                    meeting_dirty = True
+                if not eff["is_pure_interim"]:
+                    all_pure_interim = False
+            if meeting_dirty:
                 self._save(db, m)
-            reading_import = bool(
-                m.get("transcript_reading")
-                and m.get("input_kind") == "audio_file"
-                and m.get("audio_import", {}).get("state") == "completed"
-            )
-            defer_transcript_archive = bool(
-                is_transcript
-                and value.type != "transcript.interim"
-                and (m["state"] == "ended" or reading_import)
-                and m.get("transcript_reading")
-            )
-            if defer_transcript_archive:
-                m["transcript_archive_pending"] = True
-                is_active_import_refresh = bool(reading_import and m["state"] == "active")
-                m["transcript_archive_reading_refresh"] = is_active_import_refresh
-                if transcript := m.get("base_files", {}).get("transcript"):
-                    transcript["state"] = "stale"
-                if m.get("audio_import", {}).get("transcript_path"):
-                    m["audio_import"]["transcript_state"] = "stale"
-                if m["transcript_reading"].get("state") != "pending":
-                    invalidate_reading(m)
-                if is_active_import_refresh:
-                    m["transcript_reading"]["not_before"] = time.time() + IMPORT_ARCHIVE_DEBOUNCE_SECONDS
-                self._save(db, m)
-        if refresh_index or value.type == "audio.recording":
-            self.publish_index(mid)
-        if defer_transcript_archive:
-            pass  # Debounced: coalesced by publish_due_transcript_readings() or flushed on-demand on read.
-        elif is_transcript and value.type != "transcript.interim" and m["state"] == "ended":
-            self.archive_meeting(mid)
-        elif value.type == "audio.status" and value.state == "stopped":
-            self.archive_meeting(mid)
-        if is_transcript and (value.type != "transcript.interim" or interim_ack is not None):
-            self._notify_work()
-        elif (value.type == "audio.status" and value.state == "stopped") or (value.type == "audio.recording" and m["state"] == "ended"):
-            self._notify_work()
-        return event
+            self._interim_write_local.active = bool(results and all_pure_interim)
+
+        if committed_effects:
+            self._apply_audio_post_commit_effects(mid, committed_effects)
+
+        response = {
+            "accepted_count": len(results),
+            "failed_index": failed_index,
+            "error_status": error_status,
+            "error_body": error_body,
+            "results": results,
+            "last_result": results[-1] if results else None,
+            "last_seq": last_seq,
+        }
+        if failed_index == 0 and not results:
+            return {**(error_body or {"error": "批量音频事件处理失败"}), **response}, int(error_status or 400)
+        return response, 200
 
     def _refs(self, db, m, refs):
         for ref in refs:
