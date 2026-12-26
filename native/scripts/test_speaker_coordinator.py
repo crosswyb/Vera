@@ -112,6 +112,11 @@ def compile_fixture(folder):
     coordinator = folder / "Coordinator.swift"
     coordinator.write_text((source / "SpeakerLocalCoordinator.swift").read_text() + "\n" +
                            (NATIVE / "scripts/SpeakerCoordinatorSmoke.swift").read_text())
+    # The compiled binary must outlive its build shell. In bypass mode keep
+    # the private cache alongside this fixture until the Python runner exits.
+    build_env = os.environ.copy()
+    if build_env.get("VERA_NO_SMOKE_CACHE") == "1":
+        build_env.update(VERA_NO_SMOKE_CACHE="0", VERA_SMOKE_CACHE_DIR=str(folder / "build"))
     cached = subprocess.check_output([
         "/bin/zsh", "-c",
         'set -euo pipefail; source "$1/scripts/_smoke_cache.sh"; '
@@ -122,7 +127,7 @@ def compile_fixture(folder):
         '--peers "$1/Sources/DesktopHost/SpeakerVault.swift" "$1/Sources/DesktopHost/SpeakerMatcher.swift"; '
         'print -r -- "$VERA_CACHED_BIN"',
         "_", str(NATIVE), str(coordinator),
-    ], text=True).strip().splitlines()[-1]
+    ], env=build_env, text=True).strip().splitlines()[-1]
     os.symlink(cached, folder / "Smoke")
 
 

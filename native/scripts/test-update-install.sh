@@ -29,10 +29,10 @@ smoke_bin="$VERA_CACHED_BIN"
 task_stage='starting the loopback download fixture'
 "${ZSJH_PYTHON:-python3}" "$task_native_dir/scripts/update_download_fixture.py" "$task_fixture_dir" &
 task_server_pid=$!
-for task_attempt in {1..200}; do
+for task_attempt in {1..1000}; do
   [[ -s "$task_fixture_dir/download-server.json" ]] && break
   kill -0 "$task_server_pid"
-  sleep 0.1
+  sleep 0.02
 done
 if [[ ! -s "$task_fixture_dir/download-server.json" ]]; then
   print -u2 'Loopback download fixture did not become ready within 20 seconds.'

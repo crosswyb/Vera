@@ -28,8 +28,11 @@ vera_ensure_vault_lab_objs "$root" "$flags_str"
 extra_objs=()
 extra_peers=()
 if (( ${#types} > 0 )); then
-  vera_ensure_speaker_matcher_obj "$root" "$flags_str"
-  extra_objs+=("$VERA_SPEAKER_MATCHER_OBJ")
+  # QA matching references the selected encoder generations and needs the
+  # vault-lab peers as well as SpeakerVault when compiling the matcher.
+  vera_ensure_obj "SpeakerMatcher" 0 "$flags_str" \
+    "$root/Sources/DesktopHost/SpeakerMatcher.swift" "${VERA_VAULT_LAB_PEERS[@]}"
+  extra_objs+=("$VERA_LAST_OBJ")
   extra_peers+=("$root/Sources/DesktopHost/SpeakerMatcher.swift")
 fi
 

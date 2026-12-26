@@ -12,8 +12,8 @@ tmp="$(mktemp -d "${TMPDIR:-/tmp}/vera-speaker-worker-lab.XXXXXXXX")"
 trap 'rm -rf -- "$tmp"' EXIT
 print -r -- "$$" > "$tmp/.vera-speaker-worker-build-v1"
 swift build --product SpeakerWorker --package-path "$root" --scratch-path "$spm_cache" -Xswiftc -DVERA_SPEAKER_WORKER_LAB
-bin="$(swift build --show-bin-path --product SpeakerWorker --package-path "$root" --scratch-path "$spm_cache" -Xswiftc -DVERA_SPEAKER_WORKER_LAB)"
-swiftc -parse-as-library -swift-version 5 -DVERA_SPEAKER_WORKER_LAB -target arm64-apple-macos26.0 \
-  "$root/Sources/AudioCore/SpeakerPeerChannel.swift" "$root/Sources/AudioCore/SpeakerWorkerLabWire.swift" \
-  "$root/scripts/SpeakerWorkerLabSmoke.swift" -o "$tmp/host"
-"$tmp/host" "$bin/SpeakerWorker" "$1"
+bin="$(swift build --show-bin-path --package-path "$root" --scratch-path "$spm_cache" -Xswiftc -DVERA_SPEAKER_WORKER_LAB)"
+vera_build_cached_bin "SpeakerWorkerLabSmoke" 0 "-DVERA_SPEAKER_WORKER_LAB" "" \
+  --compile "$root/Sources/AudioCore/SpeakerPeerChannel.swift" "$root/Sources/AudioCore/SpeakerWorkerLabWire.swift" \
+            "$root/scripts/SpeakerWorkerLabSmoke.swift"
+"$VERA_CACHED_BIN" "$bin/SpeakerWorker" "$1"
