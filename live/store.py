@@ -172,8 +172,14 @@ WB_SPK_EV_LINK_PERSON_WHERE = (
 _ETAG_TOKEN_RE = re.compile(r'(?:W/)?"[^"]*"')
 
 
+# Raw text is only a prefilter. Older JSON writers may spell an ASCII
+# identifier with a Unicode escape or escape its slash. In those rows the
+# exact JSON comparison must decide membership.
+JSON_IDENTIFIER_CANDIDATE = r" AND (instr(data,?)>0 OR instr(data,'\u')>0 OR instr(data,'\/')>0)"
+
+
 def safe_json_instr_needle(value):
-    """Return value if it is guaranteed unescaped inside serialized JSON strings."""
+    """Return an identifier eligible for the JSON_IDENTIFIER_CANDIDATE filter."""
     if (
         isinstance(value, str)
         and value

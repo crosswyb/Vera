@@ -32,6 +32,7 @@ from live.obsidian_render import (
     taskid,
 )
 from live.store import (
+    JSON_IDENTIFIER_CANDIDATE,
     LiveError,
     WB_OBS_ART_KNOW_SOURCES_WHERE,
     require,
@@ -620,7 +621,7 @@ class VaultService:
         # Invalidate composite receipts containing this origin, without writing to the user vault.
         # Surviving per-source decisions are intentionally not rolled back or promoted; the group view rebuilds from them.
         mid_needle = safe_json_instr_needle(mid)
-        ks_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+        ks_instr = JSON_IDENTIFIER_CANDIDATE if mid_needle is not None else ""
         ks_params = [project_id, *([mid_needle] if mid_needle is not None else []), mid]
         db.execute(
             f"DELETE FROM records WHERE {WB_OBS_ART_KNOW_SOURCES_WHERE} "

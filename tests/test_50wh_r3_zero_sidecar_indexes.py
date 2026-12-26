@@ -416,6 +416,29 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
     # ------------------------------------------------------------------
     # 2. Ask purge_segments / purge_segment / purge_meeting N-1 legacy
     # ------------------------------------------------------------------
+    def test_purge_decodes_identifiers_in_legacy_json(self):
+        mid = "m-original"
+        ref = {"meeting_id": mid, "segment_id": "clip/1", "revision": 3}
+        with self.store.transaction() as db:
+            for name, ids in (("legacy", None), ("multi", [mid, "m-other"]), ("single", [mid])):
+                turn = {"turn_id": "1", "project": self.pid, "status": "answered", "sequence": 1,
+                        "question": "保留范围", "answer": "过期内容", "provenance": [ref]}
+                if ids:
+                    turn["source_meeting_ids"] = ids
+                raw = json.dumps(turn).replace(mid, r"m\u002doriginal").replace("clip/1", r"clip\/1")
+                self.assertEqual(json.loads(raw), turn)
+                db.execute("INSERT INTO records VALUES ('wb_ask_turn',?,?)", (name + ":1", raw))
+            self.wb.meeting_ask.purge_segment(db, mid, self.pid, "clip/1", 3)
+            for name in ("legacy", "multi", "single"):
+                with self.subTest(name=name):
+                    self.assertEqual(self.store._get(db, "wb_ask_turn", name + ":1")["status"], "forgotten")
+            db.execute("UPDATE records SET data=replace(data,?,?) WHERE kind='wb_ask_turn'",
+                       (mid, r"m\u002doriginal"))
+            self.wb.meeting_ask.purge_meeting(db, mid, self.pid)
+            for name in ("legacy", "multi", "single"):
+                with self.subTest(deleted=name):
+                    self.assertEqual(self.store._get(db, "wb_ask_turn", name + ":1")["question"], "")
+
     def test_02_ask_purge_batch_forgotten_and_legacy_equivalence(self):
         ask = self.wb.meeting_ask
         mid_a, mid_b, mid_u = "m-ask-a", "m-ask-b", "会议-非ASCII-甲"
@@ -689,6 +712,21 @@ class ZeroSidecarIndexesR3Tests(unittest.TestCase):
         )
         self.assertEqual(r_leg_anc.status_code, 200)
         self.assertEqual(r_leg_anc.get_json(), {"meeting_id": m3, "segment_id": "s3", "revision": 1})
+
+        # Equivalent JSON escapes must not make old links unreachable or exclude
+        # this artifact from suppression and deletion of the original meeting.
+        with self.store.transaction() as db:
+            db.execute("UPDATE records SET data=replace(replace(data,?,?),?,?) WHERE kind=? AND id=?",
+                       (m1, r"m\u002dobs-1", "ancxmid1", r"\u0061ncxmid1", ART, "art-know-xmid"))
+        with self.subTest(escaped_anchor=True):
+            escaped = self.client.post(
+                "/live/v2/vaults/resolve-link",
+                json={"meeting": opaque(vid, m1, "meeting"), "anchor": "ancxmid1"},
+                headers=self.native_h,
+                environ_base={"REMOTE_ADDR": "127.0.0.1"},
+            )
+            self.assertEqual(escaped.status_code, 200)
+            self.assertEqual(escaped.get_json(), r_xmid.get_json())
 
         # Injection attempt in anchor rejected with 400
         r_bad = self.client.post(

@@ -437,6 +437,12 @@ def register_obsidian(app, wb, project_minutes):
                             }
                 return None
 
+            # SQLite versions differ on matching escaped JSON object keys
+            # in path lookups. try_resolve always verifies the decoded key.
+            anchor_filter = (
+                " AND ((instr(data,?)>0 AND json_type(data,'$.sources.'||?) IS NOT NULL)"
+                r" OR instr(data,'\u')>0)"
+            )
             if anchor == "current":
                 primary_rows = db.execute(
                     f"SELECT id, data FROM records WHERE {WB_OBS_ART_MTOK_WHERE}"
@@ -451,8 +457,7 @@ def register_obsidian(app, wb, project_minutes):
                     " AND json_extract(data,'$.project_id')=?"
                     " AND json_extract(data,'$.owner')=?"
                     " AND json_extract(data,'$.meeting_token')=?"
-                    " AND instr(data,?)>0"
-                    " AND json_type(data,'$.sources.'||?) IS NOT NULL",
+                    + anchor_filter,
                     (project_id, owner_id, meeting_token, anchor, anchor),
                 )
             for row_id, raw_data in primary_rows:
@@ -474,8 +479,7 @@ def register_obsidian(app, wb, project_minutes):
                     f"SELECT id, data FROM records WHERE {WB_OBS_ART_XMID_WHERE}"
                     " AND json_extract(data,'$.project_id')=?"
                     " AND json_extract(data,'$.owner')=?"
-                    " AND instr(data,?)>0"
-                    " AND json_type(data,'$.sources.'||?) IS NOT NULL",
+                    + anchor_filter,
                     (project_id, owner_id, anchor, anchor),
                 )
             for row_id, raw_data in fallback_rows:

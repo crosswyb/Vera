@@ -30,6 +30,7 @@ from live.model_transport import ModelHTTPError, ModelRequestError, ModelSession
 from live.output_validation import OutputValidationError, failure_details, failure_message
 from live.speaker_ask_guard import PersonAsk, local_speaker_answer, parse_person_ask
 from live.store import (
+    JSON_IDENTIFIER_CANDIDATE,
     LiveError,
     WB_ASK_TURN_ACTIVE_ARTIFACT_WHERE,
     WB_ASK_TURN_MULTI_OR_LEGACY_WHERE,
@@ -644,7 +645,7 @@ class MeetingAsk:
         )
         single_params = [project, mid]
         if seg_needle is not None:
-            single_sql += " AND instr(data,?)>0"
+            single_sql += JSON_IDENTIFIER_CANDIDATE
             single_params.append(seg_needle)
 
         multi_sql = (
@@ -655,10 +656,10 @@ class MeetingAsk:
         )
         multi_params = [project]
         if mid_needle is not None:
-            multi_sql += " AND instr(data,?)>0"
+            multi_sql += JSON_IDENTIFIER_CANDIDATE
             multi_params.append(mid_needle)
         if seg_needle is not None:
-            multi_sql += " AND instr(data,?)>0"
+            multi_sql += JSON_IDENTIFIER_CANDIDATE
             multi_params.append(seg_needle)
 
         rows = db.execute(single_sql, single_params).fetchall()
@@ -738,7 +739,7 @@ class MeetingAsk:
             "'$.source_meeting_ids',json('[]'),'$.artifact_receipt',NULL,'$.artifact_ids',json('[]'))"
         )
         mid_needle = safe_json_instr_needle(mid)
-        multi_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+        multi_instr = JSON_IDENTIFIER_CANDIDATE if mid_needle is not None else ""
         multi_params = [project, *([mid_needle] if mid_needle is not None else []), mid, mid, mid, mid, mid, mid, mid]
         # Run multi/legacy branch before single-source so wiped single-source rows
         # (source_meeting_ids -> []) are not re-visited in the same purge.

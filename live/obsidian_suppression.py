@@ -8,6 +8,7 @@ import secrets
 import unicodedata
 from live.obsidian_files import frontmatter_all_vera_ids
 from live.store import (
+    JSON_IDENTIFIER_CANDIDATE,
     LiveStore,
     WB_OBS_ART_KNOW_SOURCES_WHERE,
     safe_json_instr_needle,
@@ -199,7 +200,7 @@ def preserve(db, mid, project):
     from live.obsidian_vault import ART, GRANT
 
     mid_needle = safe_json_instr_needle(mid)
-    ks_instr = " AND instr(data,?)>0" if mid_needle is not None else ""
+    ks_instr = JSON_IDENTIFIER_CANDIDATE if mid_needle is not None else ""
     params = [
         ART,
         mid,
