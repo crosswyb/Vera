@@ -1206,8 +1206,12 @@ class LegacyPlainTaskTests(unittest.TestCase):
     def test_legacy_plain_respects_checked_tasks_on_subsequent_authorized_pages(self):
         from live.obsidian_vault import ART
 
-        for kind, keep_tid in (("minutes", True), ("personal", True), ("personal", False)):
-            with self.subTest(kind=kind, keep_tid=keep_tid):
+        for kind, variant in (
+            ("minutes", "keep-id"), ("personal", "keep-id"), ("personal", "unkeyed"),
+            ("minutes", "link"), ("personal", "link"), ("minutes", "open-link"),
+            ("personal", "dated-link"), ("minutes", "nested"), ("personal", "inline-comment"),
+        ):
+            with self.subTest(kind=kind, variant=variant):
                 case, original = self._fixture(stale_links=True)
                 with case.store.read_transaction() as db:
                     later = next(case.vault / a["path"] for a in case.store._all(db, ART)
@@ -1215,8 +1219,21 @@ class LegacyPlainTaskTests(unittest.TestCase):
                 line = next(x for x in original.read_text().splitlines() if " ^t-" in x)
                 checked = line.replace("- ", "- [x] ", 1)
                 link = next(x for x in later.read_text().splitlines() if "首次任务位置" in x)
-                later.write_text(later.read_text().replace(link, checked if keep_tid else checked.split(" ^t-", 1)[0]))
+                converted = link.replace("- ", "- [x] ", 1)
+                replacement = {
+                    "keep-id": checked,
+                    "unkeyed": checked.split(" ^t-", 1)[0],
+                    "link": converted,
+                    "open-link": link.replace("- ", "- [ ] ", 1),
+                    "dated-link": converted + " ✅ 2026-12-26",
+                    "nested": "- 本周待办\n    " + checked,
+                    "inline-comment": checked.replace(" ^t-", " %% 已同步 %% ^t-"),
+                }[variant]
+                later.write_text(later.read_text().replace(link, replacement))
                 self._assert_rebind(case)
+                with case.store.read_transaction() as db:
+                    owners = [case.vault / r["path"] for r in case.store._all(db, ART) if r.get("anchors")]
+                self.assertEqual(owners, [original])
 
     def test_legacy_checks_user_edits_on_older_unrelated_revision(self):
         case, original = self._fixture(earlier_page=True)

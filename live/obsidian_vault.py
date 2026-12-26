@@ -144,9 +144,13 @@ def _task_body_lines(content):
         if header:
             header = line not in ("---", "...")
             continue
-        if not line or line.startswith(("    ", "\t")):
+        if not line:
             continue
         trimmed = line.lstrip()
+        if line.startswith(("    ", "\t")):
+            if not comment and not fence:
+                yield line, False
+            continue
         if fence:
             if trimmed.startswith(fence) and not trimmed.strip(fence[0]):
                 fence = ""
@@ -155,29 +159,38 @@ def _task_body_lines(content):
             fence = trimmed[: len(trimmed) - len(trimmed.lstrip(trimmed[0]))]
             continue
         if comment or "%%" in line or "<!--" in line:
+            if not comment:
+                yield line, False
             for token in re.finditer(r"<!--|-->|%%", line):
                 if token[0] == comment:
                     comment = ""
                 elif not comment and token[0] != "-->":
                     comment = "-->" if token[0] == "<!--" else "%%"
             continue
-        yield line
+        yield line, True
 
 
 def _task_blocks(content, known, checked_ids, unkeyed):
     by_block = {}
-    for line in _task_body_lines(content):
+    for line, can_own in _task_body_lines(content):
         body, sep, block = line.rpartition(" ^")
         label = body if sep else line
         checkbox = re.match(r"(?:[-+*]|\d{1,9}[.)])[ \t]+\[.\][ \t]+(.+)", label.lstrip(" >\t"))
         if checkbox:
+            # Users can turn a generated link into a task. A reference, a nested
+            # item or an inline comment can veto migration, never prove ownership.
+            linked = {
+                tid for tid in re.findall(r"#\^(t-[a-f0-9]{16})(?=\||\]\])", checkbox[1])
+                if tid in known
+            }
+            checked_ids.update(linked)
             if sep and block in known:
                 checked_ids.add(block)
-            else:
+            elif not linked:
                 caption = normalized(checkbox[1])
                 unkeyed.add(caption)
                 unkeyed.add(caption.partition(" ✅")[0])
-        if sep and block in known:
+        if can_own and sep and block in known:
             by_block[block] = (line, bool(checkbox)) if block not in by_block else (None, False)
     return by_block
 
