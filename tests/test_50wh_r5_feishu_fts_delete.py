@@ -665,6 +665,193 @@ class AskEvidenceHighDFAndTitlePrefilter50WHTests(unittest.TestCase):
             lin_res = ev.global_candidates(owner, q_rare)
         self.assertEqual(fts_res, lin_res)
 
+    def test_mixed_df_phase2_preserves_bm25_for_medium_rare_older_meetings_and_stays_fast(self):
+        """P1 regression: a mixed query combining 1 ubiquitous term (DF=3,000 in recent
+        segments) + 1 medium-rare term (250 < DF <= 2,000 in older segments) MUST run
+        BM25 on the DF<=2,000 subset first so older medium-rare meetings are never
+        drowned out by `ORDER BY rowid DESC`, while keeping ubiquitous terms off bm25().
+        """
+        store = LiveStore(self.root / "ask_mixed_df.sqlite3")
+        wb = Workbench(store, self.root / "meetings_mixed")
+        seed = store.seed(fixture=True)
+        owner = store.authenticate(seed["members"][0]["token"])
+        pid = owner["project_id"]
+        ev = MeetingAskEvidence(wb)
+        base_ts = datetime(2026, 6, 1, 10, 0).timestamp()
+
+        mids = []
+        with store.transaction() as db:
+            s_rows = []
+            fts_rows = []
+            # 5 older meetings x 100 segs = 500 older segments (250 < DF=500 <= 2000;
+            # also > _FTS_PHASE2_LIMIT=400 so even within the medium-rare term alone,
+            # the oldest meeting at rowid 1 needs BM25 IDF/TF ranking rather than rowid DESC!)
+            for i in range(5):
+                mid = f"wb-mix-old-{i:02d}"
+                mids.append(mid)
+                store._put(
+                    db,
+                    "wb_meeting",
+                    mid,
+                    {
+                        "id": mid,
+                        "project_id": pid,
+                        "title": f"历史专题{i:02d}",
+                        "state": "ended",
+                        "mode": "work",
+                        "data_scope": "synthetic",
+                        "created_at": base_ts + i * 3600,
+                        "updated_at": base_ts + i * 3600,
+                        "coordinator_state": "idle",
+                        "recordings": [],
+                        "permissions": {},
+                    },
+                )
+                for s in range(100):
+                    sid = f"s-{s:03d}"
+                    key = f"{mid}:{sid}"
+                    if i == 0 and s == 0:
+                        text = "星澜 星澜 星澜 架构评审最终拍板，后续按此执行。"
+                    else:
+                        text = f"早期专题第{i}场第{s}段记录，涉及星澜子模块细节。"
+                    raw = json.dumps(
+                        {
+                            "id": sid,
+                            "segment_id": sid,
+                            "meeting_id": mid,
+                            "revision": 1,
+                            "event_seq": s + 1,
+                            "type": "transcript.final",
+                            "text": text,
+                            "audio_start_ms": s * 1000,
+                            "audio_end_ms": s * 1000 + 800,
+                            "source": "file",
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    s_rows.append(("wb_segment", key, raw))
+                    fts_rows.append((key, mid, fts_segment_tokens(text)))
+
+            # 30 recent meetings x 100 segs = 3,000 recent segments with ubiquitous '方案' & '汇报' (DF=3,000 > 2,000)
+            for i in range(30):
+                mid = f"wb-mix-new-{i:02d}"
+                mids.append(mid)
+                store._put(
+                    db,
+                    "wb_meeting",
+                    mid,
+                    {
+                        "id": mid,
+                        "project_id": pid,
+                        "title": f"近期例会{i:02d}",
+                        "state": "ended",
+                        "mode": "work",
+                        "data_scope": "synthetic",
+                        "created_at": base_ts + (10 + i) * 3600,
+                        "updated_at": base_ts + (10 + i) * 3600,
+                        "coordinator_state": "idle",
+                        "recordings": [],
+                        "permissions": {},
+                    },
+                )
+                for s in range(100):
+                    sid = f"s-{s:03d}"
+                    key = f"{mid}:{sid}"
+                    text = f"第{i}场第{s}段常规方案汇报内容，同步最新排期状态。"
+                    raw = json.dumps(
+                        {
+                            "id": sid,
+                            "segment_id": sid,
+                            "meeting_id": mid,
+                            "revision": 1,
+                            "event_seq": s + 1,
+                            "type": "transcript.final",
+                            "text": text,
+                            "audio_start_ms": s * 1000,
+                            "audio_end_ms": s * 1000 + 800,
+                            "source": "file",
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    s_rows.append(("wb_segment", key, raw))
+                    fts_rows.append((key, mid, fts_segment_tokens(text)))
+
+            db.executemany("INSERT INTO records VALUES(?,?,?)", s_rows)
+            db.execute("DELETE FROM wb_segment_fts")
+            db.execute("DELETE FROM wb_segment_fts_state")
+            db.executemany("INSERT INTO wb_segment_fts_state(id, dirty) VALUES(?, 0)", [(k,) for k, _, _ in fts_rows])
+            db.executemany(
+                "INSERT INTO wb_segment_fts(rowid, seg_key, mid, tokens) "
+                "SELECT rowid, ?, ?, ? FROM wb_segment_fts_state WHERE id=?",
+                [(k, mid, tok, k) for k, mid, tok in fts_rows],
+            )
+
+        # 1) Mixed query: ubiquitous '方案' (DF=3,000 in 30 recent meetings) + medium-rare
+        # '星澜' (DF=500 in 5 older meetings). Neither is in selective (<=250) and they
+        # never co-occur, so Phase 2 MUST split them and run BM25 on '星澜' first!
+        q_mixed = "方案 星澜"
+        sql_traces = []
+        with store._pool_lock:
+            for conn in (*store._read_pool, *store._write_pool):
+                conn.set_trace_callback(lambda s, b=sql_traces: b.append(s))
+        try:
+            got_meetings, _ = ev.global_candidates(owner, q_mixed)
+        finally:
+            with store._pool_lock:
+                for conn in (*store._read_pool, *store._write_pool):
+                    conn.set_trace_callback(None)
+
+        got_ids = [m["meeting_id"] for m in got_meetings]
+        # Older medium-rare meetings MUST win over 3,000 recent ubiquitous '方案' segments!
+        self.assertTrue(got_ids)
+        self.assertTrue(all(mid.startswith("wb-mix-old-") for mid in got_ids), got_ids)
+        # Verify exact parity with linear scan oracle
+        with patch.object(ev, "_prefilter_fts_hits", return_value=None):
+            lin_meetings, _ = ev.global_candidates(owner, q_mixed)
+        self.assertEqual(got_ids, [m["meeting_id"] for m in lin_meetings])
+
+        # Verify SQLite did NOT run a bm25() docsize storm on the 3,000-row ubiquitous term!
+        bm25_queries = [s for s in sql_traces if "bm25(wb_segment_fts)" in s]
+        self.assertTrue(bm25_queries, "Expected BM25 query for medium-rare DF<=2000 subset")
+        self.assertTrue(
+            all("方案" not in s for s in bm25_queries),
+            f"Ubiquitous term must not enter bm25(): {bm25_queries}",
+        )
+        # Total SQL traces stay well below a 3,000-row bm25() storm (>6,000 internal docsize reads)
+        self.assertLess(len(sql_traces), 2500)
+
+        # 2) Two non-common terms ('汇报' DF=3000 recent + '星澜' DF=500 older, > _FTS_PHASE2_LIMIT=400):
+        # Phase 1B conj returns 0 hits -> Phase 2A runs BM25 on '星澜' alone so rowid=1
+        # (wb-mix-old-00:s-000, highest TF) is STILL recalled instead of dropped by rowid DESC!
+        with store.read_transaction() as db:
+            prefilter_traces = []
+            db.set_trace_callback(prefilter_traces.append)
+            try:
+                bundle = ev._prefilter_fts_hits(db, set(mids), (("星澜", "汇报"), (), (), ()))
+            finally:
+                db.set_trace_callback(None)
+            self.assertIsNotNone(bundle)
+            hits_by_mid, _, _ = bundle
+            for old_i in range(5):
+                self.assertIn(f"wb-mix-old-{old_i:02d}", hits_by_mid)
+            self.assertIn("wb-mix-old-00:s-000", hits_by_mid["wb-mix-old-00"])
+            self.assertEqual(hits_by_mid["wb-mix-old-00"][0], "wb-mix-old-00:s-000")
+            bm25_prefilter = [s for s in prefilter_traces if "bm25(wb_segment_fts)" in s]
+            self.assertTrue(bm25_prefilter)
+            self.assertTrue(all("汇报" not in s for s in bm25_prefilter), bm25_prefilter)
+            self.assertLess(len(prefilter_traces), 2000)
+
+            # 3) Exact 400-segment medium-rare subset (4 older meetings x 100 = 400) + 3,000 recent:
+            subset_mids = {m for m in mids if m != "wb-mix-old-04"}
+            bundle_400 = ev._prefilter_fts_hits(db, subset_mids, (("星澜", "汇报"), (), (), ()))
+            self.assertIsNotNone(bundle_400)
+            hits_400, _, _ = bundle_400
+            for old_i in range(4):
+                self.assertIn(f"wb-mix-old-{old_i:02d}", hits_400)
+            self.assertIn("wb-mix-old-00:s-000", hits_400["wb-mix-old-00"])
+
 
 class WorkbenchSearchAndDelete50WHTests(unittest.TestCase):
     def setUp(self):
@@ -920,6 +1107,195 @@ class WorkbenchSearchAndDelete50WHTests(unittest.TestCase):
             list(pool.map(del_one, conc_mids))
         self.assertEqual(errors, [])
         self.assertEqual(self.wb.search_meeting(self.owner, keep_mid, "保留")["segment_total"], 1)
+
+    def test_delete_meeting_trigger_drift_and_count_divergence_fallback(self):
+        """P1 privacy regression: dropping any trg_wb_{seg,q,d}_meta_* trigger OR
+        introducing row-count divergence between records and wb_*_meta MUST force
+        delete_meeting() onto the json_extract fallback and delete 100% of rows
+        (while keeping clean-DB deletes on the fast meta-index path).
+        """
+        m_keep = self.wb.create(self.owner, NewMeeting(title="漂移对照组保留", data_scope="synthetic"))
+        keep_mid = m_keep["id"]
+        with self.store.transaction() as db:
+            self.store._put(
+                db,
+                "wb_segment",
+                f"{keep_mid}:ks1",
+                {"id": "ks1", "segment_id": "ks1", "meeting_id": keep_mid, "type": "transcript.final", "event_seq": 1, "revision": 1, "text": "保留发言"},
+            )
+            self.store._put(
+                db,
+                "wb_question",
+                "q-keep-drift",
+                {"id": "q-keep-drift", "meeting_id": keep_mid, "title": "保留问题", "state": "done", "generation": 1},
+            )
+            self.store._put(
+                db,
+                "wb_document",
+                "d-keep-drift",
+                {"id": "d-keep-drift", "meeting_id": keep_mid, "question_id": "q-keep-drift", "state": "saved"},
+            )
+
+        # Case 1: Missing INSERT triggers (e.g. N-1 downgrade) -> rows in records absent from wb_*_meta
+        m1 = self.wb.create(self.owner, NewMeeting(title="缺失插入触发器", data_scope="synthetic"))
+        mid1 = m1["id"]
+        with self.store.transaction() as db:
+            db.execute("DROP TRIGGER trg_wb_seg_meta_ins_v5")
+            db.execute("DROP TRIGGER trg_wb_q_meta_ins_v2")
+            db.execute("DROP TRIGGER trg_wb_d_meta_ins_v2")
+            self.store._put(
+                db,
+                "wb_segment",
+                "drift-unprefixed-seg-1",
+                {"id": "drift-unprefixed-seg-1", "segment_id": "drift-unprefixed-seg-1", "meeting_id": mid1, "type": "transcript.final", "event_seq": 1, "revision": 1, "text": "敏感未同步段"},
+            )
+            self.store._put(
+                db,
+                "wb_question",
+                "q-drift-1",
+                {"id": "q-drift-1", "meeting_id": mid1, "title": "敏感未同步问题", "state": "done", "generation": 1},
+            )
+            self.store._put(
+                db,
+                "wb_document",
+                "d-drift-1",
+                {"id": "d-drift-1", "meeting_id": mid1, "question_id": "q-drift-1", "state": "saved"},
+            )
+            # Confirm rows are absent from meta tables before delete
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_meta WHERE meeting_id=?", (mid1,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_question_meta WHERE meeting_id=?", (mid1,)).fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_document_meta WHERE meeting_id=?", (mid1,)).fetchone()[0], 0)
+
+        self.assertTrue(self.wb.delete_meeting(self.owner, mid1, mid1)["deleted"])
+        with self.store.read_transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE json_extract(data,'$.meeting_id')=?", (mid1,)).fetchone()[0],
+                0,
+            )
+
+        # Restore triggers & meta parity for Case 2
+        with self.store.transaction() as db:
+            LiveStore._init_derived_schema(db)
+
+        # Case 2: Missing DELETE triggers -> records AND derived meta/FTS must ALL be 100% purged
+        m2 = self.wb.create(self.owner, NewMeeting(title="缺失删除触发器", data_scope="synthetic"))
+        mid2 = m2["id"]
+        with self.store.transaction() as db:
+            self.store._put(
+                db,
+                "wb_segment",
+                f"{mid2}:s1",
+                {"id": "s1", "segment_id": "s1", "meeting_id": mid2, "type": "transcript.final", "event_seq": 1, "revision": 1, "text": "私密前缀发言"},
+            )
+            self.store._put(
+                db,
+                "wb_segment",
+                "drift-unprefixed-seg-2",
+                {"id": "drift-unprefixed-seg-2", "segment_id": "drift-unprefixed-seg-2", "meeting_id": mid2, "type": "transcript.final", "event_seq": 2, "revision": 1, "text": "私密无前缀发言"},
+            )
+            self.store._put(
+                db,
+                "wb_question",
+                "q-drift-2",
+                {"id": "q-drift-2", "meeting_id": mid2, "title": "私密问题标题", "state": "done", "generation": 1},
+            )
+            self.store._put(
+                db,
+                "wb_document",
+                "d-drift-2",
+                {"id": "d-drift-2", "meeting_id": mid2, "question_id": "q-drift-2", "state": "saved", "path": "/tmp/secret.md"},
+            )
+            LiveStore.sync_dirty_segment_fts(db)
+            db.execute("DROP TRIGGER trg_wb_seg_meta_del_v5")
+            db.execute("DROP TRIGGER trg_wb_q_meta_del_v2")
+            db.execute("DROP TRIGGER trg_wb_d_meta_del_v2")
+
+        self.assertTrue(self.wb.delete_meeting(self.owner, mid2, mid2)["deleted"])
+        with self.store.read_transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE json_extract(data,'$.meeting_id')=?", (mid2,)).fetchone()[0],
+                0,
+            )
+            for tbl in ("wb_segment_meta", "wb_question_meta", "wb_document_meta"):
+                self.assertEqual(db.execute(f"SELECT COUNT(*) FROM {tbl} WHERE meeting_id=?", (mid2,)).fetchone()[0], 0, tbl)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_fts WHERE mid=?", (mid2,)).fetchone()[0], 0)
+            self.assertEqual(
+                db.execute(
+                    "SELECT COUNT(*) FROM wb_segment_fts_state WHERE id IN (?, ?)",
+                    (f"{mid2}:s1", "drift-unprefixed-seg-2"),
+                ).fetchone()[0],
+                0,
+            )
+
+        # Restore triggers & meta parity for Case 3
+        with self.store.transaction() as db:
+            LiveStore._init_derived_schema(db)
+
+        # Case 3: All triggers exist, BUT meta table row counts diverged (external drift)
+        m3 = self.wb.create(self.owner, NewMeeting(title="计数漂移会议", data_scope="synthetic"))
+        mid3 = m3["id"]
+        with self.store.transaction() as db:
+            self.store._put(
+                db,
+                "wb_segment",
+                "drift-unprefixed-seg-3",
+                {"id": "drift-unprefixed-seg-3", "segment_id": "drift-unprefixed-seg-3", "meeting_id": mid3, "type": "transcript.final", "event_seq": 1, "revision": 1, "text": "计数漂移发言"},
+            )
+            self.store._put(
+                db,
+                "wb_question",
+                "q-drift-3",
+                {"id": "q-drift-3", "meeting_id": mid3, "title": "计数漂移问题", "state": "done", "generation": 1},
+            )
+            self.store._put(
+                db,
+                "wb_document",
+                "d-drift-3",
+                {"id": "d-drift-3", "meeting_id": mid3, "question_id": "q-drift-3", "state": "saved"},
+            )
+            # Directly delete from meta tables while triggers remain intact -> count divergence!
+            db.execute("DELETE FROM wb_segment_meta WHERE id='drift-unprefixed-seg-3'")
+            db.execute("DELETE FROM wb_question_meta WHERE id='q-drift-3'")
+            db.execute("DELETE FROM wb_document_meta WHERE id='d-drift-3'")
+            self.assertFalse(self.store.meta_index_trusted(db, "wb_segment"))
+            self.assertFalse(self.store.meta_index_trusted(db, "wb_question"))
+            self.assertFalse(self.store.meta_index_trusted(db, "wb_document"))
+
+        self.assertTrue(self.wb.delete_meeting(self.owner, mid3, mid3)["deleted"])
+        with self.store.read_transaction() as db:
+            self.assertEqual(
+                db.execute("SELECT COUNT(*) FROM records WHERE json_extract(data,'$.meeting_id')=?", (mid3,)).fetchone()[0],
+                0,
+            )
+
+        # Case 4: Clean DB (triggers + parity intact) STILL uses fast meta-index delete path!
+        with self.store.transaction() as db:
+            LiveStore._init_derived_schema(db)
+        m4 = self.wb.create(self.owner, NewMeeting(title="健康快速路径", data_scope="synthetic"))
+        mid4 = m4["id"]
+        self.wb.utterance(self.owner, mid4, Utterance(segment_id="ok1", text="健康发言"))
+        sqls = []
+        with self.store._pool_lock:
+            for c in (*self.store._read_pool, *self.store._write_pool):
+                c.set_trace_callback(lambda s, b=sqls: b.append(s))
+        try:
+            self.assertTrue(self.wb.delete_meeting(self.owner, mid4, mid4)["deleted"])
+        finally:
+            with self.store._pool_lock:
+                for c in (*self.store._read_pool, *self.store._write_pool):
+                    c.set_trace_callback(None)
+        self.assertTrue(any("FROM wb_segment_meta WHERE meeting_id=" in s for s in sqls))
+        self.assertTrue(any("FROM wb_question_meta WHERE meeting_id=" in s for s in sqls))
+        self.assertTrue(any("FROM wb_document_meta WHERE meeting_id=" in s for s in sqls))
+        self.assertFalse(
+            any("DELETE FROM records WHERE kind='wb_segment' AND json_extract" in s for s in sqls)
+        )
+
+        # Survivor meeting untouched across all 4 drift & fast-path deletions!
+        with self.store.read_transaction() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_segment_meta WHERE meeting_id=?", (keep_mid,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_question_meta WHERE meeting_id=?", (keep_mid,)).fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM wb_document_meta WHERE meeting_id=?", (keep_mid,)).fetchone()[0], 1)
 
 
 if __name__ == "__main__":

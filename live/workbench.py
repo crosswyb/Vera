@@ -1148,9 +1148,13 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             "AND json_extract(data,'$.meeting_id')=?", (mid, mid),
         )
         # idx_records_meeting_id also covers legacy rows absent from the projection.
-        db.execute(
-            f"DELETE FROM records WHERE kind='{kind}' AND json_extract(data,'$.meeting_id')=?", (mid,),
-        )
+        if db.execute(
+            f"SELECT 1 FROM records WHERE kind='{kind}' AND json_extract(data,'$.meeting_id')=? LIMIT 1",
+            (mid,),
+        ).fetchone():
+            db.execute(
+                f"DELETE FROM records WHERE kind='{kind}' AND json_extract(data,'$.meeting_id')=?", (mid,),
+            )
         # Normal delete triggers have already removed the projections. Only
         # orphaned or misattributed entries can remain. Rebuild the latter
         # through the original triggers without changing the owner's content.
@@ -1178,6 +1182,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
             # let recovery or a late model result recreate the meeting's files.
             m.update(state="deleting", research_paused=True, generation=m["generation"] + 1, coordinator_state="idle")
             db.execute("PRAGMA secure_delete=ON")
+            self.store.ensure_deletion_indexes(db)
             fence_deleted_meeting(db, mid, m["project_id"])
             cleanup = getattr(self, "speaker_cleanup", None)
             speaker_owned = bool(cleanup and cleanup.fence_meeting_deletion(db, mid, m["project_id"], principal["id"]))
@@ -1231,6 +1236,7 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
         with self.store.transaction() as db:
             db.execute("PRAGMA secure_delete=ON")
             m = self._meeting_for_deletion(db, principal, mid)
+            self.store.ensure_deletion_indexes(db, mid)
             try:
                 directory = self._deletion_directory(db, m)
                 if m.get("directory"):
@@ -1243,22 +1249,18 @@ class Workbench(DetectionRecovery, MeetingArchive, MeetingStorage, SpeechWorkben
                 m.update(state="delete_failed", deletion_error=error)
                 self._save(db, m)
             else:
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_segment' AND id>=? AND id<?",
-                    (mid + ":", mid + ";"),
-                )
+                # Legacy rows may have only the key prefix. An explicit
+                # owner in the source record takes precedence over that prefix.
+                for kind in ("wb_segment", "wb_retranscript", SUMMARY_REVISION_RECORD):
+                    db.execute(
+                        "DELETE FROM records WHERE kind=? AND id>=? AND id<? "
+                        "AND coalesce(json_extract(data,'$.meeting_id'), ?) = ?",
+                        (kind, mid + ":", mid + ";", mid, mid),
+                    )
                 self._delete_indexed_meeting_rows(db, "wb_segment", mid)
-                db.execute(
-                    "DELETE FROM records WHERE kind='wb_retranscript' AND id>=? AND id<?",
-                    (mid + ":", mid + ";"),
-                )
                 db.execute(
                     "DELETE FROM records WHERE kind='wb_retranscript' AND json_extract(data,'$.meeting_id')=?",
                     (mid,),
-                )
-                db.execute(
-                    "DELETE FROM records WHERE kind=? AND id>=? AND id<?",
-                    (SUMMARY_REVISION_RECORD, mid + ":", mid + ";"),
                 )
                 db.execute(
                     "DELETE FROM records WHERE kind=? AND json_extract(data,'$.meeting_id')=?",

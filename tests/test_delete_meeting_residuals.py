@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from live.meeting_archive import SUMMARY_REVISION_RECORD
 from live.store import LiveStore
 from live.workbench import Workbench
 from live.workbench_contracts import NewMeeting
@@ -75,3 +76,58 @@ class MeetingDeletionOwnershipTest(unittest.TestCase):
         self.addCleanup(self.store.close)
         self.wb = Workbench(self.store, self.root / 'meetings')
         self.check_deletion()
+
+    def test_missing_triggers_with_swapped_owners_repair_the_survivor(self):
+        with self.store.transaction() as db:
+            for name in ('trg_wb_q_meta_del_v2', 'trg_wb_d_meta_del_v2', 'trg_wb_seg_meta_del_v5'):
+                db.execute(f'DROP TRIGGER {name}')
+            for kind in self.kinds:
+                db.execute(f'UPDATE {kind}_meta SET meeting_id=CASE WHEN meeting_id=? THEN ? ELSE ? END',
+                           (self.target, self.keep, self.target))
+        self.check_deletion()
+        with self.store.read_transaction() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT seg_key, mid FROM wb_segment_fts')],
+                             [('keep-wb_segment', self.keep)])
+            self.assertEqual([row[0] for row in db.execute('SELECT id FROM wb_segment_fts_state')],
+                             ['keep-wb_segment'])
+
+    def test_missing_fts_state_cannot_leave_transcript_tokens_behind(self):
+        with self.store.transaction() as db:
+            db.execute("DELETE FROM wb_segment_fts_state WHERE id='old-wb_segment'")
+        self.check_deletion()
+
+    def test_swapped_fts_rowids_cannot_delete_another_meetings_index(self):
+        with self.store.transaction() as db:
+            ids = [row[0] for row in db.execute("SELECT rowid FROM wb_segment_fts_state")]
+            self.assertEqual(len(ids), 2)
+            db.execute("UPDATE wb_segment_fts_state SET rowid=-rowid")
+            db.execute("UPDATE wb_segment_fts_state SET rowid=?+rowid", (sum(ids),))
+        self.check_deletion()
+        with self.store.read_transaction() as db:
+            self.assertEqual([tuple(row) for row in db.execute('SELECT seg_key, mid FROM wb_segment_fts')],
+                             [('keep-wb_segment', self.keep)])
+
+    def test_same_name_trigger_missing_the_fts_cleanup_is_repaired(self):
+        with self.store.transaction() as db:
+            db.execute("DROP TRIGGER trg_wb_seg_meta_del_v5")
+            db.execute("""CREATE TRIGGER trg_wb_seg_meta_del_v5 AFTER DELETE ON records
+                       WHEN OLD.kind='wb_segment' BEGIN
+                       DELETE FROM wb_segment_meta WHERE id=OLD.id; END""")
+        self.check_deletion()
+
+    def test_explicit_owner_takes_priority_over_a_stale_prefix(self):
+        with self.store.transaction() as db:
+            key = self.target + ':legacy'
+            self.store._put(db, 'wb_segment', key, {
+                'meeting_id': self.keep, 'segment_id': 'legacy', 'event_seq': 2,
+                'type': 'transcript.final', 'text': '保留发言', 'revision': 1,
+            })
+            for kind in ('wb_retranscript', SUMMARY_REVISION_RECORD):
+                self.store._put(db, kind, key, {'meeting_id': self.keep})
+            self.store.sync_dirty_segment_fts(db)
+            expected = self.read_survivors(db)
+        self.assertTrue(self.wb.delete_meeting(self.owner, self.target, self.target)['deleted'])
+        with self.store.read_transaction() as db:
+            self.assertEqual(self.read_survivors(db), expected)
+            self.assertEqual(db.execute('SELECT mid FROM wb_segment_fts WHERE seg_key=?', (key,)).fetchone()[0],
+                             self.keep)
