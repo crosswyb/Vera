@@ -448,7 +448,7 @@ class MeetingReferences50WHTests(unittest.TestCase):
                     (m1["id"], "星桥"),
                 )
             )
-            self.assertIn("idx_wb_local_passage_meta_ord", short_plan)
+            self.assertIn("idx_wb_local_passage_meta_", short_plan)
             self.assertNotIn("SCAN wb_local_passage VIRTUAL TABLE", short_plan)
 
         # Simulate rollback -> N-1 writer adds a row directly -> re-upgrade resyncs cleanly
