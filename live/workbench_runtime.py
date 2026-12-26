@@ -1613,6 +1613,9 @@ class WorkbenchRuntime:
             workbench.on_work_available = self.notify
 
     def notify(self):
+        self.next_audio_check = 0
+        self.next_reading_check = 0
+        self.next_learning_check = 0
         self.wake_event.set()
 
     @classmethod
@@ -1672,6 +1675,7 @@ class WorkbenchRuntime:
             self.model, self.researcher = services
             self.wb.capabilities.update(caps)
             self.retire_configuration(previous, services)
+        self.notify()
 
     def start(self, *, maintain_attachment_index=False):
         self.lock.acquire(timeout=0)
@@ -1748,6 +1752,7 @@ class WorkbenchRuntime:
                 if work:
                     self.learning_job = self._submit_worker(self.learning_pool, "learning", self._learn,
                                                             actor, work, service)
+                    self.next_learning_check = 0
                     return True
         return False
 
